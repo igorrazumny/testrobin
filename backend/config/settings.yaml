@@ -1,0 +1,12 @@
+# TestRobin Backend Settings
+server:
+  host: "0.0.0.0"
+  port: 8100
+
+coldvault:
+  base_url: "https://coldvault.ai/api/v1"
+  # API key via COLDVAULT_API_KEY env var
+
+websocket:
+  ping_interval: 30
+  ping_timeout: 10
