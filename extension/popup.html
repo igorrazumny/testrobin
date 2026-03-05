@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    body {
+      width: 280px;
+      padding: 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+      color: #333;
+    }
+    h1 {
+      font-size: 16px;
+      margin: 0 0 12px;
+    }
+    .status {
+      padding: 8px;
+      border-radius: 4px;
+      margin-bottom: 12px;
+      font-weight: 500;
+    }
+    .status.connected { background: #E8F5E9; color: #2E7D32; }
+    .status.disconnected { background: #FFEBEE; color: #C62828; }
+    button {
+      display: block;
+      width: 100%;
+      padding: 8px;
+      margin-bottom: 8px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      background: #fff;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    button:hover { background: #f5f5f5; }
+    button.primary { background: #1976D2; color: #fff; border: none; }
+    button.primary:hover { background: #1565C0; }
+    button.danger { background: #D32F2F; color: #fff; border: none; }
+    button.danger:hover { background: #C62828; }
+    #info { color: #666; font-size: 11px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <h1>TestRobin</h1>
+  <div id="statusBar" class="status disconnected">Disconnected</div>
+  <button id="connectBtn" class="primary">Connect to Backend</button>
+  <button id="readDomBtn">Read Page DOM</button>
+  <div id="info"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
