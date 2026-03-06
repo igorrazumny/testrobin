@@ -43,10 +43,16 @@ def health():
     }
 
 
+MAX_UPLOAD_SIZE = 5 * 1024 * 1024  # 5 MB
+
+
 @app.post("/test-cases/upload")
 def upload_test_case(file: UploadFile):
     """Upload a test case file and parse it into steps."""
-    content = file.file.read().decode("utf-8")
+    raw = file.file.read(MAX_UPLOAD_SIZE + 1)
+    if len(raw) > MAX_UPLOAD_SIZE:
+        return {"error": "File too large (max 5 MB)"}
+    content = raw.decode("utf-8")
     parsed = parse_test_case(content, file.filename)
     logger.info("Parsed %d steps from %s", len(parsed["steps"]), file.filename)
     return parsed

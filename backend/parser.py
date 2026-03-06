@@ -94,7 +94,11 @@ def _parse_csv(content: str, filename: str) -> dict:
             except (json.JSONDecodeError, ValueError):
                 test_data = test_data_raw
 
-        step_num = int(normalized.get("#", normalized.get("step_number", i)))
+        raw_num = normalized.get("#", normalized.get("step_number", ""))
+        try:
+            step_num = int(raw_num) if raw_num else i
+        except (ValueError, TypeError):
+            step_num = i
 
         steps.append({
             "step_number": step_num,
