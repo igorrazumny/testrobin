@@ -9,6 +9,7 @@ const BACKEND_WS_URL = "ws://localhost:8100/ws";
 
 let ws = null;
 let activeTabId = null;
+let sessionId = crypto.randomUUID();
 
 // --- WebSocket Connection ---
 
@@ -19,6 +20,8 @@ function connect() {
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
+    // Register with backend
+    sendToBackend({ type: "register", session_id: sessionId });
     updateBadge("ON", "#4CAF50");
   };
 
@@ -84,6 +87,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     sendResponse({
       connected: ws && ws.readyState === WebSocket.OPEN,
       activeTabId: activeTabId,
+      sessionId: sessionId,
     });
     return;
   }
