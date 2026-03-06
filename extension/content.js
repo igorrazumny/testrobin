@@ -201,7 +201,15 @@ function doClick(el) {
 function doType(el, value) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  el.value = value;
+  // Set value via native setter to work with React/Vue controlled inputs
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(el), 'value'
+  )?.set;
+  if (nativeSetter) {
+    nativeSetter.call(el, value);
+  } else {
+    el.value = value;
+  }
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { status: "done", action_type: "type", value: value };
