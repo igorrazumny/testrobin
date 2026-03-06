@@ -7,6 +7,7 @@ import os
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.compiler import compile_steps
 from backend.parser import parse_test_case
 
 logging.basicConfig(level=logging.INFO)
@@ -56,6 +57,23 @@ def upload_test_case(file: UploadFile):
     parsed = parse_test_case(content, file.filename)
     logger.info("Parsed %d steps from %s", len(parsed["steps"]), file.filename)
     return parsed
+
+
+@app.post("/test-cases/compile")
+def compile_test_case(file: UploadFile):
+    """Upload, parse, and compile a test case into executable steps."""
+    raw = file.file.read(MAX_UPLOAD_SIZE + 1)
+    if len(raw) > MAX_UPLOAD_SIZE:
+        return {"error": "File too large (max 5 MB)"}
+    content = raw.decode("utf-8")
+    parsed = parse_test_case(content, file.filename)
+    compiled = compile_steps(parsed["steps"])
+    logger.info("Compiled %d steps from %s", len(compiled), file.filename)
+    return {
+        "title": parsed["title"],
+        "source_file": parsed["source_file"],
+        "steps": compiled,
+    }
 
 
 @app.websocket("/ws")
