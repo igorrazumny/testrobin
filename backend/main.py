@@ -4,8 +4,10 @@ import json
 import logging
 import os
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+
+from backend.parser import parse_test_case
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
@@ -39,6 +41,15 @@ def health():
         "service": "testrobin",
         "connections": len(active_connections),
     }
+
+
+@app.post("/test-cases/upload")
+def upload_test_case(file: UploadFile):
+    """Upload a test case file and parse it into steps."""
+    content = file.file.read().decode("utf-8")
+    parsed = parse_test_case(content, file.filename)
+    logger.info("Parsed %d steps from %s", len(parsed["steps"]), file.filename)
+    return parsed
 
 
 @app.websocket("/ws")
