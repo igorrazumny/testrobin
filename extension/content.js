@@ -22,9 +22,52 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "execute_action") {
+    // Update overlay before execution
+    if (window.__testrobin) {
+      const stepNum = msg.step || 0;
+      window.__testrobin.updateStep(stepNum, "running", msg.action?.target || "");
+    }
     const result = executeAction(msg.action);
+    // Update overlay after execution
+    if (window.__testrobin) {
+      const stepNum = msg.step || 0;
+      const status = result.status === "done" ? "passed" : "failed";
+      window.__testrobin.completeStep(stepNum, status);
+    }
     sendResponse({ source: "content", type: "action_result", data: result });
     return;
+  }
+
+  if (msg.type === "start_run") {
+    // Initialize overlay with step list
+    if (window.__testrobin) {
+      window.__testrobin.startRun(msg.steps || []);
+    }
+    sendResponse({ source: "content", type: "run_started" });
+    return;
+  }
+
+  if (msg.type === "finish_run") {
+    if (window.__testrobin) {
+      window.__testrobin.finishRun(msg.summary || {});
+    }
+    sendResponse({ source: "content", type: "run_finished" });
+    return;
+  }
+
+  if (msg.type === "hitl_confirm") {
+    // Request user confirmation via overlay
+    if (window.__testrobin) {
+      window.__testrobin.requestConfirmation(msg.step, msg.prompt).then((decision) => {
+        chrome.runtime.sendMessage({
+          type: "hitl_response",
+          step: msg.step,
+          decision: decision,
+        });
+      });
+    }
+    sendResponse({ source: "content", type: "hitl_pending" });
+    return true; // Keep channel open for async response
   }
 });
 
