@@ -80,7 +80,7 @@ function isVisible(el) {
 function getLabel(el) {
   // Check for associated <label>
   if (el.id) {
-    const label = document.querySelector(`label[for="${el.id}"]`);
+    const label = document.querySelector(`label[for="${escapeCSS(el.id)}"]`);
     if (label) return label.textContent.trim();
   }
   // Check parent label
@@ -140,18 +140,27 @@ function executeAction(action) {
 
 // --- Element Finding (grounding) ---
 
+function escapeCSS(str) {
+  return CSS.escape ? CSS.escape(str) : str.replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~]/g, '\\$&');
+}
+
 function findElement(target) {
   if (!target) return null;
+  const safe = escapeCSS(target);
 
   // Strategy 1: By CSS selector (if target looks like a selector)
   if (target.startsWith('#') || target.startsWith('.') || target.startsWith('[')) {
-    const el = document.querySelector(target);
-    if (el) return el;
+    try {
+      const el = document.querySelector(target);
+      if (el) return el;
+    } catch (e) { /* invalid selector, continue */ }
   }
 
   // Strategy 2: By aria-label
-  const byAria = document.querySelector(`[aria-label="${target}"]`);
-  if (byAria) return byAria;
+  try {
+    const byAria = document.querySelector(`[aria-label="${safe}"]`);
+    if (byAria) return byAria;
+  } catch (e) { /* continue */ }
 
   // Strategy 3: By label text → associated input
   const labels = document.querySelectorAll('label');
@@ -161,17 +170,17 @@ function findElement(target) {
         const input = document.getElementById(label.htmlFor);
         if (input) return input;
       }
-      // Check for nested input
       const nested = label.querySelector('input, textarea, select');
       if (nested) return nested;
     }
   }
 
-  // Strategy 4: By placeholder text
-  const byPlaceholder = document.querySelector(
-    `input[placeholder*="${target}" i], textarea[placeholder*="${target}" i]`
-  );
-  if (byPlaceholder) return byPlaceholder;
+  // Strategy 4: By placeholder text (text search, no CSS injection)
+  const inputs = document.querySelectorAll('input, textarea');
+  for (const input of inputs) {
+    const ph = (input.placeholder || '').toLowerCase();
+    if (ph.includes(target.toLowerCase())) return input;
+  }
 
   // Strategy 5: By button/link text
   const clickables = document.querySelectorAll('button, a, [role="button"]');
@@ -181,9 +190,11 @@ function findElement(target) {
     }
   }
 
-  // Strategy 6: By name attribute
-  const byName = document.querySelector(`[name="${target}"], [name*="${target}" i]`);
-  if (byName) return byName;
+  // Strategy 6: By name attribute (text search, no CSS injection)
+  const named = document.querySelectorAll('[name]');
+  for (const el of named) {
+    if (el.name.toLowerCase().includes(target.toLowerCase())) return el;
+  }
 
   return null;
 }
@@ -193,7 +204,6 @@ function findElement(target) {
 function doClick(el) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  el.click();
   el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
   return { status: "done", action_type: "click" };
 }
@@ -201,15 +211,7 @@ function doClick(el) {
 function doType(el, value) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  // Set value via native setter to work with React/Vue controlled inputs
-  const nativeSetter = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(el), 'value'
-  )?.set;
-  if (nativeSetter) {
-    nativeSetter.call(el, value);
-  } else {
-    el.value = value;
-  }
+  setNativeValue(el, value);
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { status: "done", action_type: "type", value: value };
@@ -223,7 +225,7 @@ function doScroll(el) {
 function doSelect(el, value) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  el.value = value;
+  setNativeValue(el, value);
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { status: "done", action_type: "select", value: value };
 }
@@ -231,10 +233,21 @@ function doSelect(el, value) {
 function doClear(el) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  el.value = '';
+  setNativeValue(el, '');
   el.dispatchEvent(new Event('input', { bubbles: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { status: "done", action_type: "clear" };
+}
+
+function setNativeValue(el, value) {
+  const setter = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(el), 'value'
+  )?.set;
+  if (setter) {
+    setter.call(el, value);
+  } else {
+    el.value = value;
+  }
 }
 
 console.log("[TestRobin] Content script loaded on", window.location.href);

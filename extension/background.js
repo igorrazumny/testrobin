@@ -10,32 +10,38 @@ const BACKEND_WS_URL = "ws://localhost:8100/ws";
 let ws = null;
 let activeTabId = null;
 let sessionId = crypto.randomUUID();
+let intentionalDisconnect = false;
 
 // --- WebSocket Connection ---
 
 function connect() {
   if (ws && ws.readyState === WebSocket.OPEN) return;
+  intentionalDisconnect = false;
 
   ws = new WebSocket(BACKEND_WS_URL);
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
-    // Register with backend
     sendToBackend({ type: "register", session_id: sessionId });
     updateBadge("ON", "#4CAF50");
   };
 
   ws.onmessage = (event) => {
-    const msg = JSON.parse(event.data);
-    console.log("[TestRobin] Received:", msg.type);
-    routeToContentScript(msg);
+    try {
+      const msg = JSON.parse(event.data);
+      console.log("[TestRobin] Received:", msg.type);
+      routeToContentScript(msg);
+    } catch (err) {
+      console.error("[TestRobin] Invalid JSON from backend:", err);
+    }
   };
 
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
     updateBadge("OFF", "#F44336");
-    // Reconnect after 3 seconds
-    setTimeout(connect, 3000);
+    if (!intentionalDisconnect) {
+      setTimeout(connect, 3000);
+    }
   };
 
   ws.onerror = (err) => {
@@ -78,6 +84,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "disconnect") {
+    intentionalDisconnect = true;
     if (ws) ws.close();
     sendResponse({ ok: true });
     return;
@@ -90,6 +97,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sessionId: sessionId,
     });
     return;
+  }
+
+  // Screenshot capture (async — must return true)
+  if (msg.type === "capture_screenshot") {
+    captureScreenshot().then((dataUrl) => {
+      sendResponse({ screenshot: dataUrl });
+    });
+    return true;
   }
 
   // Forward content script results to backend
@@ -114,16 +129,6 @@ async function captureScreenshot() {
     return null;
   }
 }
-
-// Expose screenshot to content script requests
-chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === "capture_screenshot") {
-    captureScreenshot().then((dataUrl) => {
-      sendResponse({ screenshot: dataUrl });
-    });
-    return true; // async response
-  }
-});
 
 // --- Badge ---
 
