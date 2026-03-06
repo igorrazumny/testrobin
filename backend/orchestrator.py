@@ -1,0 +1,287 @@
+"""TestRobin AI Orchestrator — agentic loop for test execution."""
+
+import asyncio
+import logging
+import time
+from enum import Enum
+
+logger = logging.getLogger("testrobin")
+
+
+class StepStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    PASSED = "passed"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+    ERROR = "error"
+
+
+class RunStatus(str, Enum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
+class StepResult:
+    """Result of executing a single step."""
+
+    __slots__ = ("step_number", "status", "action_sent", "result_data",
+                 "started_at", "finished_at", "retries", "error")
+
+    def __init__(self, step_number: int):
+        self.step_number = step_number
+        self.status = StepStatus.PENDING
+        self.action_sent: dict | None = None
+        self.result_data: dict | None = None
+        self.started_at: float | None = None
+        self.finished_at: float | None = None
+        self.retries = 0
+        self.error: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "step_number": self.step_number,
+            "status": self.status.value,
+            "action_sent": self.action_sent,
+            "result_data": self.result_data,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "retries": self.retries,
+            "error": self.error,
+        }
+
+
+class ExecutionRun:
+    """Tracks the full execution of a test case."""
+
+    def __init__(self, run_id: str, session_id: str, steps: list[dict]):
+        self.run_id = run_id
+        self.session_id = session_id
+        self.steps = steps
+        self.status = RunStatus.PENDING
+        self.results: list[StepResult] = []
+        self.current_step = 0
+        self.started_at: float | None = None
+        self.finished_at: float | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "session_id": self.session_id,
+            "status": self.status.value,
+            "total_steps": len(self.steps),
+            "current_step": self.current_step,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "results": [r.to_dict() for r in self.results],
+            "summary": self._summary(),
+        }
+
+    def _summary(self) -> dict:
+        passed = sum(1 for r in self.results if r.status == StepStatus.PASSED)
+        failed = sum(1 for r in self.results if r.status == StepStatus.FAILED)
+        skipped = sum(1 for r in self.results if r.status == StepStatus.SKIPPED)
+        errors = sum(1 for r in self.results if r.status == StepStatus.ERROR)
+        return {
+            "passed": passed,
+            "failed": failed,
+            "skipped": skipped,
+            "errors": errors,
+            "total": len(self.steps),
+        }
+
+
+# --- Active runs ---
+active_runs: dict[str, ExecutionRun] = {}
+
+# Default timeouts
+STEP_TIMEOUT = 30  # seconds to wait for extension response
+MAX_RETRIES = 2
+
+
+async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> ExecutionRun:
+    """Execute all steps in a run sequentially."""
+    run.status = RunStatus.RUNNING
+    run.started_at = time.time()
+    active_runs[run.run_id] = run
+    logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))
+
+    try:
+        for i, step in enumerate(run.steps):
+            run.current_step = i + 1
+            result = await _execute_step(step, i + 1, ws_send, ws_receive_queue)
+            run.results.append(result)
+
+            if result.status == StepStatus.FAILED:
+                logger.warning("Step %d failed: %s", i + 1, result.error)
+                # Continue executing remaining steps (don't abort on single failure)
+
+            elif result.status == StepStatus.ERROR:
+                logger.error("Step %d error: %s", i + 1, result.error)
+                # Mark remaining steps as skipped on hard error
+                for j in range(i + 1, len(run.steps)):
+                    skip = StepResult(run.steps[j]["step_number"])
+                    skip.status = StepStatus.SKIPPED
+                    skip.error = "Skipped due to previous error"
+                    run.results.append(skip)
+                break
+
+        run.status = RunStatus.COMPLETED
+
+    except Exception as e:
+        logger.error("Run %s aborted: %s", run.run_id, e)
+        run.status = RunStatus.ABORTED
+        # Mark any remaining steps as skipped
+        for j in range(len(run.results), len(run.steps)):
+            skip = StepResult(run.steps[j]["step_number"])
+            skip.status = StepStatus.SKIPPED
+            skip.error = f"Run aborted: {e}"
+            run.results.append(skip)
+
+    finally:
+        run.finished_at = time.time()
+        logger.info("Run %s finished: %s", run.run_id, run.status.value)
+
+    return run
+
+
+async def _execute_step(
+    step: dict, step_index: int, ws_send, ws_receive_queue
+) -> StepResult:
+    """Execute a single step: send command, wait for result, retry on failure."""
+    result = StepResult(step.get("step_number", step_index))
+    result.action_sent = step
+    result.started_at = time.time()
+    result.status = StepStatus.RUNNING
+
+    for attempt in range(MAX_RETRIES + 1):
+        result.retries = attempt
+
+        try:
+            # Send command to extension
+            command = {
+                "type": "execute_action",
+                "step": step.get("step_number", step_index),
+                "action": {
+                    "action_type": step["action_type"],
+                    "target": step.get("target", ""),
+                    "value": step.get("value"),
+                },
+            }
+            await ws_send(command)
+            logger.info("Step %d: sent %s on %s",
+                        step_index, step["action_type"], step.get("target", "?"))
+
+            # Wait for result from extension
+            response = await _wait_for_step_result(
+                step.get("step_number", step_index), ws_receive_queue
+            )
+
+            if response is None:
+                result.status = StepStatus.ERROR
+                result.error = f"Timeout waiting for step {step_index} result"
+                result.finished_at = time.time()
+                return result
+
+            result.result_data = response
+
+            status = response.get("status", "unknown")
+
+            if status == "done":
+                # Verify expected result if provided
+                expected = step.get("expected_result", "")
+                if expected and not _verify_result(expected, response):
+                    if attempt < MAX_RETRIES:
+                        logger.info("Step %d: verification failed, retrying (%d/%d)",
+                                    step_index, attempt + 1, MAX_RETRIES)
+                        continue
+                    result.status = StepStatus.FAILED
+                    result.error = f"Expected result not met: {expected}"
+                else:
+                    result.status = StepStatus.PASSED
+
+                result.finished_at = time.time()
+                return result
+
+            elif status in ("error", "element_not_found"):
+                error_msg = (response.get("error")
+                             or f"Element not found: {step.get('target', '?')}"
+                             if status == "element_not_found"
+                             else response.get("error", "Unknown error"))
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: %s, retrying (%d/%d)",
+                                step_index, error_msg, attempt + 1, MAX_RETRIES)
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = error_msg
+                result.finished_at = time.time()
+                return result
+
+            else:
+                result.status = StepStatus.ERROR
+                result.error = f"Unknown response status: {status}"
+                result.finished_at = time.time()
+                return result
+
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                logger.info("Step %d: exception '%s', retrying (%d/%d)",
+                            step_index, e, attempt + 1, MAX_RETRIES)
+                continue
+            result.status = StepStatus.ERROR
+            result.error = str(e)
+            result.finished_at = time.time()
+            return result
+
+    # Should not reach here, but safety net
+    result.status = StepStatus.ERROR
+    result.error = "Exhausted retries"
+    result.finished_at = time.time()
+    return result
+
+
+async def _wait_for_step_result(step_number: int, queue) -> dict | None:
+    """Wait for action_result matching step_number. Returns None on timeout."""
+    deadline = time.time() + STEP_TIMEOUT
+    stashed = []
+
+    try:
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+
+            msg_type = msg.get("type", "")
+            msg_step = msg.get("step")
+
+            if msg_type == "action_result" and msg_step == step_number:
+                return msg.get("data", {})
+
+            # Not our message — stash it for later
+            stashed.append(msg)
+
+        return None
+
+    finally:
+        # Put stashed messages back
+        for m in stashed:
+            queue.put_nowait(m)
+
+
+def _verify_result(expected: str, response: dict) -> bool:
+    """Basic verification. Vision AI verification in Phase 2 (TR-401)."""
+    if not expected:
+        return True
+
+    # If extension reported success, trust it for now
+    if response.get("status") == "done":
+        return True
+
+    return False
