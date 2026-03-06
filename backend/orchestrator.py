@@ -93,18 +93,33 @@ class ExecutionRun:
         }
 
 
-# --- Active runs ---
+# --- Active runs (capped to prevent memory leak) ---
 active_runs: dict[str, ExecutionRun] = {}
+MAX_ACTIVE_RUNS = 100
 
 # Default timeouts
 STEP_TIMEOUT = 30  # seconds to wait for extension response
 MAX_RETRIES = 2
+
+VALID_ACTIONS = {"click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"}
+
+
+def _sanitize_log(value: str, max_len: int = 100) -> str:
+    """Sanitize user-provided strings for safe logging."""
+    safe = value.replace("\n", " ").replace("\r", "")
+    return safe[:max_len] if len(safe) > max_len else safe
 
 
 async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> ExecutionRun:
     """Execute all steps in a run sequentially."""
     run.status = RunStatus.RUNNING
     run.started_at = time.time()
+    # Evict oldest completed runs if at capacity
+    if len(active_runs) >= MAX_ACTIVE_RUNS:
+        done = [k for k, v in active_runs.items()
+                if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED)]
+        for k in done[:len(done) // 2 + 1]:
+            del active_runs[k]
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))
 
@@ -156,23 +171,30 @@ async def _execute_step(
     result.started_at = time.time()
     result.status = StepStatus.RUNNING
 
+    action_type = step.get("action_type", "click")
+    if action_type not in VALID_ACTIONS:
+        result.status = StepStatus.ERROR
+        result.error = f"Invalid action_type: {_sanitize_log(str(action_type))}"
+        result.finished_at = time.time()
+        return result
+
     for attempt in range(MAX_RETRIES + 1):
         result.retries = attempt
 
         try:
-            # Send command to extension
             command = {
                 "type": "execute_action",
                 "step": step.get("step_number", step_index),
                 "action": {
-                    "action_type": step["action_type"],
+                    "action_type": action_type,
                     "target": step.get("target", ""),
                     "value": step.get("value"),
                 },
             }
             await ws_send(command)
             logger.info("Step %d: sent %s on %s",
-                        step_index, step["action_type"], step.get("target", "?"))
+                        step_index, action_type,
+                        _sanitize_log(step.get("target", "?")))
 
             # Wait for result from extension
             response = await _wait_for_step_result(

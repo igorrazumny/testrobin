@@ -1,13 +1,18 @@
 """TestRobin Backend — FastAPI application."""
 
+import asyncio
 import json
 import logging
 import os
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
 
 from backend.compiler import compile_steps
+from backend.orchestrator import ExecutionRun, active_runs, execute_run
 from backend.parser import parse_test_case
 
 logging.basicConfig(level=logging.INFO)
@@ -33,6 +38,13 @@ app.add_middleware(
 # --- Active extension connections ---
 # session_id -> WebSocket
 active_connections: dict[str, WebSocket] = {}
+
+# --- Per-session message queues for orchestrator ---
+# session_id -> asyncio.Queue (filled by WebSocket, consumed by orchestrator)
+session_queues: dict[str, asyncio.Queue] = {}
+
+# Thread pool for running orchestration in background
+_executor = ThreadPoolExecutor(max_workers=4)
 
 
 @app.get("/health")
@@ -99,18 +111,21 @@ async def websocket_endpoint(ws: WebSocket):
             if msg_type == "register":
                 session_id = msg.get("session_id", "default")
                 active_connections[session_id] = ws
+                session_queues[session_id] = asyncio.Queue()
                 logger.info("Extension registered: %s", session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
-            elif msg_type == "action_result":
-                logger.info("Action result for step %s: %s",
-                            msg.get("step"), msg.get("data", {}).get("status"))
-                # Will be consumed by orchestrator in TR-204
-
-            elif msg_type == "dom_state":
-                logger.info("DOM state received: %d elements",
-                            msg.get("data", {}).get("elementCount", 0))
-                # Will be consumed by orchestrator in TR-204
+            elif msg_type in ("action_result", "dom_state"):
+                # Route to orchestrator queue
+                queue = session_queues.get(session_id)
+                if queue:
+                    queue.put_nowait(msg)
+                if msg_type == "action_result":
+                    logger.info("Action result for step %s: %s",
+                                msg.get("step"), msg.get("data", {}).get("status"))
+                else:
+                    logger.info("DOM state received: %d elements",
+                                msg.get("data", {}).get("elementCount", 0))
 
             elif msg_type == "pong":
                 logger.debug("Pong from extension")
@@ -125,6 +140,8 @@ async def websocket_endpoint(ws: WebSocket):
     finally:
         if session_id and session_id in active_connections:
             del active_connections[session_id]
+        if session_id and session_id in session_queues:
+            del session_queues[session_id]
 
 
 async def send_to_extension(session_id: str, message: dict) -> bool:
@@ -135,3 +152,53 @@ async def send_to_extension(session_id: str, message: dict) -> bool:
         return False
     await ws.send_json(message)
     return True
+
+
+# --- Run execution endpoints ---
+
+
+class StartRunRequest(BaseModel):
+    session_id: str
+    steps: list[dict]
+
+
+@app.post("/runs/start")
+async def start_run(req: StartRunRequest):
+    """Start executing compiled steps on a connected extension.
+
+    Requires an active WebSocket connection for the given session_id.
+    Returns the run_id immediately; execution happens in background.
+    """
+    if req.session_id not in active_connections:
+        return {"error": f"No extension connected for session: {req.session_id}"}
+
+    if not req.steps:
+        return {"error": "No steps to execute"}
+
+    run_id = str(uuid.uuid4())
+    run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps)
+
+    ws = active_connections[req.session_id]
+    queue = session_queues.get(req.session_id)
+    if not queue:
+        queue = asyncio.Queue()
+        session_queues[req.session_id] = queue
+
+    # Launch orchestrator in background task
+    asyncio.get_event_loop().create_task(
+        execute_run(run, ws.send_json, queue)
+    )
+
+    logger.info("Run %s started for session %s (%d steps)",
+                run_id, req.session_id, len(req.steps))
+
+    return {"run_id": run_id, "status": "started", "total_steps": len(req.steps)}
+
+
+@app.get("/runs/{run_id}")
+def get_run(run_id: str):
+    """Get the status and results of an execution run."""
+    run = active_runs.get(run_id)
+    if not run:
+        return {"error": f"Run not found: {run_id}"}
+    return run.to_dict()
