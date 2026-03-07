@@ -177,29 +177,31 @@ def test_validate_missing_file():
 
 
 def test_validate_valid_dataset():
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
-        for i in range(15):
-            record = {"messages": [
-                {"role": "system", "content": "sys"},
-                {"role": "user", "content": f"q{i}"},
-                {"role": "assistant", "content": f"a{i}"},
-            ]}
-            f.write(json.dumps(record) + "\n")
-        f.flush()
-        result = validate_dataset(f.name)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fpath = Path(tmpdir) / "valid.jsonl"
+        with open(fpath, "w") as f:
+            for i in range(15):
+                record = {"messages": [
+                    {"role": "system", "content": "sys"},
+                    {"role": "user", "content": f"q{i}"},
+                    {"role": "assistant", "content": f"a{i}"},
+                ]}
+                f.write(json.dumps(record) + "\n")
+        result = validate_dataset(str(fpath))
         assert result["valid"] is True
         assert result["total_examples"] == 15
 
 
 def test_validate_too_small():
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".jsonl", delete=False) as f:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        fpath = Path(tmpdir) / "small.jsonl"
         record = {"messages": [
             {"role": "user", "content": "q"},
             {"role": "assistant", "content": "a"},
         ]}
-        f.write(json.dumps(record) + "\n")
-        f.flush()
-        result = validate_dataset(f.name)
+        with open(fpath, "w") as f:
+            f.write(json.dumps(record) + "\n")
+        result = validate_dataset(str(fpath))
         assert result["valid"] is False
         assert any("too small" in e.lower() for e in result["errors"])
 
