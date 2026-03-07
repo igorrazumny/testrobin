@@ -71,12 +71,17 @@ def _read_and_parse(file: UploadFile) -> dict:
     if len(raw) > MAX_UPLOAD_SIZE:
         return {"error": "File too large (max 5 MB)"}
 
-    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
-    if ext in ("pdf", "docx"):
-        return parse_test_case_bytes(raw, file.filename)
-    else:
-        content = raw.decode("utf-8")
-        return parse_test_case(content, file.filename)
+    fname = file.filename or "upload.txt"
+    ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
+
+    try:
+        if ext in ("pdf", "docx"):
+            return parse_test_case_bytes(raw, fname)
+        else:
+            content = raw.decode("utf-8")
+            return parse_test_case(content, fname)
+    except Exception as e:
+        return {"error": f"Parse error: {e}"}
 
 
 @app.post("/test-cases/upload")

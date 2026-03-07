@@ -4,7 +4,6 @@ import csv
 import io
 import json
 import logging
-import re
 
 import pdfplumber
 from docx import Document as DocxDocument
