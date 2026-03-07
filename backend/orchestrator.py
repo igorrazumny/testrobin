@@ -162,6 +162,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
                         skip.status = StepStatus.SKIPPED
                         skip.error = "Skipped: consecutive errors indicate systemic failure"
                         run.results.append(skip)
+                    run.status = RunStatus.ABORTED
                     break
             else:
                 consecutive_errors = 0

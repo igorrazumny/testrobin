@@ -81,7 +81,7 @@ class CorrectionCache:
         if entry:
             entry.hits += 1
             entry.last_used_at = time.time()
-            self._save()
+            # No save on read — hits/timestamps persisted on next store()
         return entry
 
     def store(self, app_domain: str, target_intent: str,
@@ -157,5 +157,13 @@ class CorrectionCache:
             logger.warning("Failed to save correction cache: %s", e)
 
 
-# Global cache instance
-correction_cache = CorrectionCache()
+# Lazy-initialized global cache (not instantiated at import time)
+_correction_cache: CorrectionCache | None = None
+
+
+def get_correction_cache() -> CorrectionCache:
+    """Get the global correction cache (lazy init)."""
+    global _correction_cache
+    if _correction_cache is None:
+        _correction_cache = CorrectionCache()
+    return _correction_cache
