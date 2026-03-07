@@ -20,7 +20,9 @@ from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
+from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
+from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
 from backend.traces import export_traces, get_trace, save_trace, trace_stats
@@ -348,6 +350,58 @@ def get_report(run_id: str):
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# --- Parallel execution endpoint (TR-606) ---
+
+
+class ParallelRunRequest(BaseModel):
+    session_ids: list[str]
+    steps: list[dict]
+
+
+@app.post("/runs/parallel")
+async def start_parallel_run(req: ParallelRunRequest):
+    """Start parallel execution across multiple sessions."""
+    missing = [sid for sid in req.session_ids if sid not in active_connections]
+    if missing:
+        return {"error": f"Sessions not connected: {missing}"}
+    if not req.steps:
+        return {"error": "No steps to execute"}
+
+    run_id = str(uuid.uuid4())
+    prun = ParallelRun(run_id=run_id, session_ids=req.session_ids, steps=req.steps)
+
+    senders = {sid: active_connections[sid].send_json for sid in req.session_ids}
+    queues = {sid: session_queues.get(sid, asyncio.Queue()) for sid in req.session_ids}
+
+    async def _run_parallel():
+        await execute_parallel_run(prun, senders, queues)
+        save_trace(prun.to_dict())
+
+    asyncio.get_event_loop().create_task(_run_parallel())
+    return {"run_id": run_id, "status": "started", "sessions": len(req.session_ids)}
+
+
+# --- LoRA pipeline endpoints (TR-604) ---
+
+
+@app.post("/training/build")
+def build_dataset(days: int = 30):
+    """Build training dataset from execution traces."""
+    return build_training_dataset(days=days)
+
+
+@app.get("/training/datasets")
+def list_datasets():
+    """List available training datasets."""
+    return get_dataset_info()
+
+
+@app.post("/training/validate")
+def validate_training_dataset(dataset_path: str):
+    """Validate a training dataset for fine-tuning readiness."""
+    return validate_dataset(dataset_path)
 
 
 # --- Agent version endpoint (for auto-update checks) ---
