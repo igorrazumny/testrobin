@@ -17,9 +17,11 @@ from pydantic import BaseModel
 
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
+from backend.generator import generate_test_cases
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
+from backend.traces import export_traces, get_trace, save_trace, trace_stats
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
@@ -123,6 +125,41 @@ def compile_test_case(file: UploadFile):
         "source_file": parsed["source_file"],
         "steps": compiled,
     }
+
+
+class GenerateRequest(BaseModel):
+    requirements: str
+
+
+@app.post("/test-cases/generate")
+def generate_from_requirements(req: GenerateRequest):
+    """Generate test cases from user requirements text (TR-601)."""
+    result = generate_test_cases(req.requirements)
+    if "error" in result:
+        return result
+    logger.info("Generated %d test cases from requirements (%s)",
+                result["count"], result["source"])
+    return result
+
+
+# --- Trace collection endpoints (TR-603) ---
+
+
+@app.get("/traces/{run_id}")
+def get_run_trace(run_id: str):
+    """Get the execution trace for a completed run."""
+    trace = get_trace(run_id)
+    if not trace:
+        return {"error": f"No trace found for run: {run_id}"}
+    return trace
+
+
+@app.get("/traces")
+def list_traces(days: int = 7):
+    """Export traces from the last N days for training data."""
+    records = export_traces(days=days)
+    stats = trace_stats()
+    return {"traces": records, "stats": stats}
 
 
 @app.websocket("/ws")
@@ -229,10 +266,12 @@ async def start_run(req: StartRunRequest):
         queue = asyncio.Queue()
         session_queues[req.session_id] = queue
 
-    # Launch orchestrator in background task
-    asyncio.get_event_loop().create_task(
-        execute_run(run, ws.send_json, queue)
-    )
+    # Launch orchestrator in background task, save trace on completion
+    async def _run_and_trace():
+        await execute_run(run, ws.send_json, queue)
+        save_trace(run.to_dict())
+
+    asyncio.get_event_loop().create_task(_run_and_trace())
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))
