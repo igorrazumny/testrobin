@@ -138,15 +138,33 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))
 
+    consecutive_errors = 0
+    max_consecutive_errors = 2  # abort after 2 consecutive hard errors
+
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue)
             run.results.append(result)
 
-            if result.status in (StepStatus.FAILED, StepStatus.ERROR):
-                logger.warning("Step %d %s: %s", i + 1, result.status.value, result.error)
-                # Continue executing remaining steps (graceful degradation)
+            if result.status == StepStatus.FAILED:
+                logger.warning("Step %d failed: %s", i + 1, result.error)
+                consecutive_errors = 0  # failures are expected, reset counter
+
+            elif result.status == StepStatus.ERROR:
+                consecutive_errors += 1
+                logger.error("Step %d error (%d consecutive): %s",
+                             i + 1, consecutive_errors, result.error)
+                if consecutive_errors >= max_consecutive_errors:
+                    logger.error("Aborting run: %d consecutive errors", consecutive_errors)
+                    for j in range(i + 1, len(run.steps)):
+                        skip = StepResult(run.steps[j].get("step_number", j + 1))
+                        skip.status = StepStatus.SKIPPED
+                        skip.error = "Skipped: consecutive errors indicate systemic failure"
+                        run.results.append(skip)
+                    break
+            else:
+                consecutive_errors = 0
 
         run.status = RunStatus.COMPLETED
 
