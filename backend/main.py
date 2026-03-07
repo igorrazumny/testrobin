@@ -398,9 +398,17 @@ def list_datasets():
     return get_dataset_info()
 
 
+class ValidateRequest(BaseModel):
+    dataset_name: str
+
+
 @app.post("/training/validate")
-def validate_training_dataset(dataset_path: str):
+def validate_training_dataset(req: ValidateRequest):
     """Validate a training dataset for fine-tuning readiness."""
+    from backend.lora_pipeline import DATASET_DIR
+    # Restrict to DATASET_DIR — prevent path traversal
+    safe_name = Path(req.dataset_name).name  # strip any path components
+    dataset_path = str(DATASET_DIR / safe_name)
     return validate_dataset(dataset_path)
 
 

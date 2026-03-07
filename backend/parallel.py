@@ -8,11 +8,8 @@ Results are aggregated back into a single run report.
 import asyncio
 import logging
 import time
-import uuid
-from concurrent.futures import ThreadPoolExecutor
 
 from backend.orchestrator import (
-    ExecutionRun,
     RunStatus,
     StepResult,
     StepStatus,
@@ -21,9 +18,6 @@ from backend.orchestrator import (
 )
 
 logger = logging.getLogger("testrobin")
-
-# Thread pool for parallel execution coordination
-_parallel_executor = ThreadPoolExecutor(max_workers=2)
 
 
 class ParallelRun:
