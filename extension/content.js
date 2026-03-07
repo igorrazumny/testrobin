@@ -22,20 +22,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "execute_action") {
-    // Update overlay before execution
+    const stepNum = msg.step || 0;
     if (window.__testrobin) {
-      const stepNum = msg.step || 0;
       window.__testrobin.updateStep(stepNum, "running", msg.action?.target || "");
     }
-    const result = executeAction(msg.action);
-    // Update overlay after execution
-    if (window.__testrobin) {
-      const stepNum = msg.step || 0;
-      const status = result.status === "done" ? "passed" : "failed";
-      window.__testrobin.completeStep(stepNum, status);
-    }
-    sendResponse({ source: "content", type: "action_result", data: result });
-    return;
+    // Capture before screenshot, execute, capture after screenshot
+    captureAndExecute(msg.action, stepNum).then((result) => {
+      if (window.__testrobin) {
+        const status = result.status === "done" ? "passed" : "failed";
+        window.__testrobin.completeStep(stepNum, status);
+      }
+      chrome.runtime.sendMessage(
+        { source: "content", type: "action_result", step: stepNum, data: result }
+      );
+    });
+    sendResponse({ source: "content", type: "action_ack" });
+    return true; // Keep channel open for async
   }
 
   if (msg.type === "start_run") {
@@ -291,6 +293,34 @@ function setNativeValue(el, value) {
   } else {
     el.value = value;
   }
+}
+
+// --- Screenshot + Execute ---
+
+async function captureAndExecute(action, stepNum) {
+  const beforeShot = await requestScreenshot();
+  const beforeDom = readPageState();
+  const result = executeAction(action);
+  // Small delay to let UI update after action
+  await new Promise((r) => setTimeout(r, 200));
+  const afterShot = await requestScreenshot();
+  const afterDom = readPageState();
+  result.evidence = {
+    before_screenshot: beforeShot,
+    after_screenshot: afterShot,
+    before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
+    after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
+    timestamp: new Date().toISOString(),
+  };
+  return result;
+}
+
+function requestScreenshot() {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage({ type: "capture_screenshot" }, (resp) => {
+      resolve(resp?.screenshot || null);
+    });
+  });
 }
 
 console.log("[TestRobin] Content script loaded on", window.location.href);
