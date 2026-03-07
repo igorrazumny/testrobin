@@ -11,9 +11,13 @@ from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
+from fastapi.responses import Response
+
 from backend.compiler import compile_steps
+from backend.evidence import EvidenceRecord, active_evidence
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
 from backend.parser import parse_test_case
+from backend.report import generate_report
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
@@ -202,3 +206,20 @@ def get_run(run_id: str):
     if not run:
         return {"error": f"Run not found: {run_id}"}
     return run.to_dict()
+
+
+@app.get("/reports/{run_id}")
+def get_report(run_id: str):
+    """Generate and download DOCX evidence report for a run."""
+    record = active_evidence.get(run_id)
+    if not record:
+        return {"error": f"No evidence record for run: {run_id}"}
+
+    docx_bytes = generate_report(record)
+    filename = f"testrobin_evidence_{run_id[:8]}.docx"
+
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
