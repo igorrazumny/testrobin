@@ -41,9 +41,12 @@ app.add_middleware(
 )
 
 
-# --- Active extension connections ---
+# --- Active connections (extension + local agent) ---
 # session_id -> WebSocket
 active_connections: dict[str, WebSocket] = {}
+
+# session_id -> "extension" | "local"
+session_types: dict[str, str] = {}
 
 # --- Per-session message queues for orchestrator ---
 # session_id -> asyncio.Queue (filled by WebSocket, consumed by orchestrator)
@@ -59,6 +62,19 @@ def health():
         "status": "ok",
         "service": "testrobin",
         "connections": len(active_connections),
+        "agents": sum(1 for t in session_types.values() if t == "local"),
+        "extensions": sum(1 for t in session_types.values() if t == "extension"),
+    }
+
+
+@app.get("/sessions")
+def list_sessions():
+    """List active sessions with their type (extension/local)."""
+    return {
+        "sessions": [
+            {"session_id": sid, "type": session_types.get(sid, "unknown")}
+            for sid in active_connections
+        ]
     }
 
 
@@ -131,9 +147,11 @@ async def websocket_endpoint(ws: WebSocket):
 
             if msg_type == "register":
                 session_id = msg.get("session_id", "default")
+                agent_type = msg.get("agent_type", "extension")
                 active_connections[session_id] = ws
+                session_types[session_id] = agent_type
                 session_queues[session_id] = asyncio.Queue()
-                logger.info("Extension registered: %s", session_id)
+                logger.info("%s registered: %s", agent_type.title(), session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
             elif msg_type in ("action_result", "dom_state"):
@@ -161,18 +179,24 @@ async def websocket_endpoint(ws: WebSocket):
     finally:
         if session_id and session_id in active_connections:
             del active_connections[session_id]
+        if session_id and session_id in session_types:
+            del session_types[session_id]
         if session_id and session_id in session_queues:
             del session_queues[session_id]
 
 
-async def send_to_extension(session_id: str, message: dict) -> bool:
-    """Send a command to a connected extension."""
+async def send_to_session(session_id: str, message: dict) -> bool:
+    """Send a command to a connected extension or local agent."""
     ws = active_connections.get(session_id)
     if not ws:
         logger.warning("No connection for session: %s", session_id)
         return False
     await ws.send_json(message)
     return True
+
+
+# Backward compatibility alias
+send_to_extension = send_to_session
 
 
 # --- Run execution endpoints ---
@@ -185,13 +209,13 @@ class StartRunRequest(BaseModel):
 
 @app.post("/runs/start")
 async def start_run(req: StartRunRequest):
-    """Start executing compiled steps on a connected extension.
+    """Start executing compiled steps on a connected extension or agent.
 
     Requires an active WebSocket connection for the given session_id.
     Returns the run_id immediately; execution happens in background.
     """
     if req.session_id not in active_connections:
-        return {"error": f"No extension connected for session: {req.session_id}"}
+        return {"error": f"No session connected: {req.session_id}"}
 
     if not req.steps:
         return {"error": "No steps to execute"}

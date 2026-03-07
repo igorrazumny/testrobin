@@ -210,7 +210,7 @@ def test_execute_endpoint():
     })
     assert r.status_code == 200
     assert "error" in r.json()
-    assert "No extension connected" in r.json()["error"]
+    assert "No session connected" in r.json()["error"]
 
 
 def test_get_run_not_found():
