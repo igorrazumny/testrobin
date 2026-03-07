@@ -15,8 +15,10 @@ from fastapi.responses import Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from backend.brainstorm import ask_brainstorm
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
+from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -139,6 +141,49 @@ def generate_from_requirements(req: GenerateRequest):
         return result
     logger.info("Generated %d test cases from requirements (%s)",
                 result["count"], result["source"])
+    return result
+
+
+class GapAnalysisRequest(BaseModel):
+    requirements: str
+    test_cases: list[dict]
+
+
+@app.post("/test-cases/gaps")
+def analyze_test_gaps(req: GapAnalysisRequest):
+    """Analyze coverage gaps between requirements and existing tests (TR-602)."""
+    result = analyze_gaps(req.requirements, req.test_cases)
+    if "error" in result:
+        return result
+    logger.info("Gap analysis: %d requirements, %d%% covered (%s)",
+                result["summary"]["total_requirements"],
+                result["summary"]["coverage_pct"],
+                result.get("source", "unknown"))
+    return result
+
+
+class BrainstormRequest(BaseModel):
+    step_description: str
+    target: str
+    action_type: str
+    error_history: list[str]
+    app_context: str = ""
+
+
+@app.post("/brainstorm")
+def brainstorm_help(req: BrainstormRequest):
+    """Ask ColdVault brainstorm for help when agent is stuck (TR-605)."""
+    result = ask_brainstorm(
+        step_description=req.step_description,
+        target=req.target,
+        action_type=req.action_type,
+        error_history=req.error_history,
+        app_context=req.app_context,
+    )
+    logger.info("Brainstorm: %d suggestions for '%s' (%s)",
+                len(result.get("suggestions", [])),
+                req.target,
+                result.get("source", "unknown"))
     return result
 
 
