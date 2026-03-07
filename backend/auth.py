@@ -45,7 +45,9 @@ def verify_token(token: str) -> dict | None:
     or raises ValueError on invalid token.
     """
     if not AUTH0_DOMAIN:
-        return None  # auth disabled in dev mode
+        # Auth disabled — only safe in development. In production,
+        # AUTH0_DOMAIN must be set to enforce authentication.
+        return None
 
     if not token:
         raise ValueError("Missing token")
