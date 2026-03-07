@@ -7,11 +7,13 @@ import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
+from pathlib import Path
+
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-
 from fastapi.responses import Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
@@ -223,3 +225,9 @@ def get_report(run_id: str):
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# --- Dashboard static files (must be last — catches all unmatched routes) ---
+_dashboard_dir = Path(__file__).resolve().parent.parent / "dashboard"
+if _dashboard_dir.exists():
+    app.mount("/", StaticFiles(directory=str(_dashboard_dir), html=True), name="dashboard")
