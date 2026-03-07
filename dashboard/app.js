@@ -1,4 +1,4 @@
-const { useState, useCallback, useRef } = React;
+const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = "http://localhost:8100";
 
@@ -11,6 +11,8 @@ function App() {
   const [compiling, setCompiling] = useState(false);
   const [error, setError] = useState(null);
   const [dragOver, setDragOver] = useState(false);
+  const [runId, setRunId] = useState(null);
+  const [runStatus, setRunStatus] = useState(null);
   const fileRef = useRef(null);
 
   const handleUpload = useCallback(async (file) => {
@@ -79,8 +81,44 @@ function App() {
     setSourceFile("");
     setError(null);
     setEditingStep(null);
+    setRunId(null);
+    setRunStatus(null);
     if (fileRef.current) fileRef.current.value = "";
   }, []);
+
+  const handleExecute = useCallback(async (sessionId) => {
+    if (!steps || !sessionId) return;
+    setError(null);
+    try {
+      const resp = await fetch(`${API_BASE}/runs/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, steps }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      setRunId(data.run_id);
+    } catch (e) {
+      setError(`Execute failed: ${e.message}`);
+    }
+  }, [steps]);
+
+  // Poll run status
+  useEffect(() => {
+    if (!runId) return;
+    const poll = setInterval(async () => {
+      try {
+        const resp = await fetch(`${API_BASE}/runs/${runId}`);
+        const data = await resp.json();
+        if (data.error) return;
+        setRunStatus(data);
+        if (data.status === "completed" || data.status === "aborted") {
+          clearInterval(poll);
+        }
+      } catch (e) { /* ignore polling errors */ }
+    }, 1000);
+    return () => clearInterval(poll);
+  }, [runId]);
 
   return (
     <div className="app">
@@ -103,17 +141,22 @@ function App() {
           onFileChange={handleFileChange}
         />
       ) : (
-        <StepReview
-          title={title}
-          sourceFile={sourceFile}
-          steps={steps}
-          editingStep={editingStep}
-          compiling={compiling}
-          onEdit={setEditingStep}
-          onUpdate={updateStep}
-          onCompile={handleCompile}
-          onReset={handleReset}
-        />
+        <>
+          <StepReview
+            title={title}
+            sourceFile={sourceFile}
+            steps={steps}
+            editingStep={editingStep}
+            compiling={compiling}
+            onEdit={setEditingStep}
+            onUpdate={updateStep}
+            onCompile={handleCompile}
+            onReset={handleReset}
+            onExecute={handleExecute}
+            hasCompiled={steps.length > 0 && !!steps[0].action_type}
+          />
+          {runStatus && <ExecutionPanel runStatus={runStatus} />}
+        </>
       )}
     </div>
   );
@@ -144,8 +187,8 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
   );
 }
 
-function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, onUpdate, onCompile, onReset }) {
-  const hasCompiled = steps.length > 0 && steps[0].action_type;
+function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, onUpdate, onCompile, onReset, onExecute, hasCompiled }) {
+  const [sessionId, setSessionId] = useState("");
 
   return (
     <>
@@ -193,9 +236,72 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
             {compiling ? "Compiling..." : "Compile Steps"}
           </button>
         )}
+        {hasCompiled && (
+          <>
+            <input
+              className="step-edit"
+              placeholder="Session ID (from extension)"
+              value={sessionId}
+              onChange={(e) => setSessionId(e.target.value)}
+              style={{ width: "220px" }}
+            />
+            <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId}>
+              Execute
+            </button>
+          </>
+        )}
         <button className="btn btn-secondary" onClick={onReset}>Upload New</button>
       </div>
     </>
+  );
+}
+
+function ExecutionPanel({ runStatus }) {
+  const { status, current_step, total_steps, results, summary, run_id } = runStatus;
+  const pct = total_steps > 0 ? ((results?.length || 0) / total_steps) * 100 : 0;
+  const isDone = status === "completed" || status === "aborted";
+  const statusClass = isDone ? (summary?.failed > 0 ? "failed" : "passed") : "running";
+
+  const handleDownload = async () => {
+    try {
+      const resp = await fetch(`${API_BASE}/reports/${run_id}`);
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `testrobin_evidence_${run_id.slice(0, 8)}.docx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) { /* ignore */ }
+  };
+
+  return (
+    <div className="card">
+      <h2>Execution</h2>
+      <div className="status-bar">
+        <span className={`status-badge ${statusClass}`}>{status}</span>
+        {!isDone && <span>Step {current_step} of {total_steps}</span>}
+        {isDone && summary && (
+          <span>{summary.passed} passed, {summary.failed} failed, {summary.errors} errors</span>
+        )}
+      </div>
+      <div style={{ height: "4px", background: "#333", borderRadius: "2px", marginBottom: "12px" }}>
+        <div style={{ height: "100%", width: `${pct}%`, background: "#4cc9f0", transition: "width 0.3s" }} />
+      </div>
+      {results && results.map((r, i) => (
+        <div key={i} className="step-item">
+          <div className="step-num">{r.step_number}</div>
+          <div className="step-desc">{r.status}</div>
+          {r.error && <span style={{ color: "#ea868f", fontSize: "12px" }}>{r.error}</span>}
+        </div>
+      ))}
+      {isDone && (
+        <div className="actions" style={{ marginTop: "12px" }}>
+          <button className="btn btn-primary" onClick={handleDownload}>Download Report</button>
+        </div>
+      )}
+    </div>
   );
 }
 
