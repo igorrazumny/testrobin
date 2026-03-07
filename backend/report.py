@@ -87,8 +87,9 @@ def _add_meta_table(doc: Document, record: EvidenceRecord):
 
 def _add_step_section(doc: Document, step_ev):
     """Add a section for one step with evidence."""
+    intent = (step_ev.intent or "Unknown")[:80]
     heading = doc.add_heading(
-        f"Step {step_ev.step_number}: {step_ev.intent[:80]}", level=2
+        f"Step {step_ev.step_number}: {intent}", level=2
     )
 
     # Step details table
