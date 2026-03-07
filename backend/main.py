@@ -266,6 +266,21 @@ def get_report(run_id: str):
     )
 
 
+# --- Agent version endpoint (for auto-update checks) ---
+
+AGENT_LATEST_VERSION = os.getenv("TESTROBIN_AGENT_VERSION", "0.1.0")
+
+
+@app.get("/agent/version")
+def agent_version():
+    """Return latest agent version for auto-update checks."""
+    return {
+        "latest_version": AGENT_LATEST_VERSION,
+        "download_url": "",
+        "release_notes": "",
+    }
+
+
 # --- Dashboard static files (must be last — catches all unmatched routes) ---
 _dashboard_dir = Path(__file__).resolve().parent.parent / "dashboard"
 if _dashboard_dir.exists():
