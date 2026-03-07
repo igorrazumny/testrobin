@@ -16,6 +16,8 @@ logger = logging.getLogger("testrobin")
 AUTH0_DOMAIN = os.getenv("AUTH0_DOMAIN", "")
 AUTH0_AUDIENCE = os.getenv("AUTH0_AUDIENCE", "https://testrobin.9robots.ai")
 AUTH0_ALGORITHMS = ["RS256"]
+# Explicit dev mode flag — auth disabled ONLY when explicitly set
+AUTH_DEV_MODE = os.getenv("TESTROBIN_DEV_MODE", "false").lower() == "true"
 
 # JWKS cache
 _jwks_cache: dict | None = None
@@ -45,9 +47,9 @@ def verify_token(token: str) -> dict | None:
     or raises ValueError on invalid token.
     """
     if not AUTH0_DOMAIN:
-        # Auth disabled — only safe in development. In production,
-        # AUTH0_DOMAIN must be set to enforce authentication.
-        return None
+        if AUTH_DEV_MODE:
+            return None  # auth explicitly disabled via TESTROBIN_DEV_MODE=true
+        raise ValueError("AUTH0_DOMAIN not configured. Set TESTROBIN_DEV_MODE=true to disable auth.")
 
     if not token:
         raise ValueError("Missing token")

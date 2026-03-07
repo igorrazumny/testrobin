@@ -8,13 +8,34 @@ import pytest
 from backend.auth import verify_token, get_user_id
 
 
-def test_auth_disabled_returns_none():
-    """When AUTH0_DOMAIN is empty, auth is disabled."""
-    with patch.dict(os.environ, {"AUTH0_DOMAIN": ""}, clear=False):
-        from backend import auth
-        auth.AUTH0_DOMAIN = ""
+def test_auth_disabled_in_dev_mode():
+    """When AUTH0_DOMAIN is empty and DEV_MODE is true, auth returns None."""
+    from backend import auth
+    original_domain = auth.AUTH0_DOMAIN
+    original_dev = auth.AUTH_DEV_MODE
+    auth.AUTH0_DOMAIN = ""
+    auth.AUTH_DEV_MODE = True
+    try:
         result = verify_token("any-token")
         assert result is None
+    finally:
+        auth.AUTH0_DOMAIN = original_domain
+        auth.AUTH_DEV_MODE = original_dev
+
+
+def test_auth_fails_closed_without_dev_mode():
+    """When AUTH0_DOMAIN is empty and DEV_MODE is false, auth raises."""
+    from backend import auth
+    original_domain = auth.AUTH0_DOMAIN
+    original_dev = auth.AUTH_DEV_MODE
+    auth.AUTH0_DOMAIN = ""
+    auth.AUTH_DEV_MODE = False
+    try:
+        with pytest.raises(ValueError, match="AUTH0_DOMAIN not configured"):
+            verify_token("any-token")
+    finally:
+        auth.AUTH0_DOMAIN = original_domain
+        auth.AUTH_DEV_MODE = original_dev
 
 
 def test_auth_disabled_user_id():
@@ -34,28 +55,26 @@ def test_get_user_id_missing_sub():
 
 def test_verify_empty_token():
     """Empty token raises ValueError when auth is enabled."""
-    with patch.dict(os.environ, {"AUTH0_DOMAIN": "test.auth0.com"}, clear=False):
-        from backend import auth
-        original = auth.AUTH0_DOMAIN
-        auth.AUTH0_DOMAIN = "test.auth0.com"
-        try:
-            with pytest.raises(ValueError, match="Missing token"):
-                verify_token("")
-        finally:
-            auth.AUTH0_DOMAIN = original
+    from backend import auth
+    original = auth.AUTH0_DOMAIN
+    auth.AUTH0_DOMAIN = "test.auth0.com"
+    try:
+        with pytest.raises(ValueError, match="Missing token"):
+            verify_token("")
+    finally:
+        auth.AUTH0_DOMAIN = original
 
 
 def test_verify_invalid_token_header():
     """Malformed token raises ValueError."""
-    with patch.dict(os.environ, {"AUTH0_DOMAIN": "test.auth0.com"}, clear=False):
-        from backend import auth
-        original = auth.AUTH0_DOMAIN
-        auth.AUTH0_DOMAIN = "test.auth0.com"
-        try:
-            with pytest.raises(ValueError, match="Invalid token"):
-                verify_token("not-a-jwt")
-        finally:
-            auth.AUTH0_DOMAIN = original
+    from backend import auth
+    original = auth.AUTH0_DOMAIN
+    auth.AUTH0_DOMAIN = "test.auth0.com"
+    try:
+        with pytest.raises(ValueError, match="Invalid token"):
+            verify_token("not-a-jwt")
+    finally:
+        auth.AUTH0_DOMAIN = original
 
 
 def test_health_no_auth_required():
