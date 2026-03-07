@@ -18,7 +18,7 @@ from pydantic import BaseModel
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
-from backend.parser import parse_test_case
+from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
 
 logging.basicConfig(level=logging.INFO)
@@ -65,14 +65,26 @@ def health():
 MAX_UPLOAD_SIZE = 5 * 1024 * 1024  # 5 MB
 
 
-@app.post("/test-cases/upload")
-def upload_test_case(file: UploadFile):
-    """Upload a test case file and parse it into steps."""
+def _read_and_parse(file: UploadFile) -> dict:
+    """Read upload file and parse into steps (text or binary)."""
     raw = file.file.read(MAX_UPLOAD_SIZE + 1)
     if len(raw) > MAX_UPLOAD_SIZE:
         return {"error": "File too large (max 5 MB)"}
-    content = raw.decode("utf-8")
-    parsed = parse_test_case(content, file.filename)
+
+    ext = file.filename.rsplit(".", 1)[-1].lower() if "." in file.filename else ""
+    if ext in ("pdf", "docx"):
+        return parse_test_case_bytes(raw, file.filename)
+    else:
+        content = raw.decode("utf-8")
+        return parse_test_case(content, file.filename)
+
+
+@app.post("/test-cases/upload")
+def upload_test_case(file: UploadFile):
+    """Upload a test case file and parse it into steps."""
+    parsed = _read_and_parse(file)
+    if "error" in parsed:
+        return parsed
     logger.info("Parsed %d steps from %s", len(parsed["steps"]), file.filename)
     return parsed
 
@@ -80,11 +92,9 @@ def upload_test_case(file: UploadFile):
 @app.post("/test-cases/compile")
 def compile_test_case(file: UploadFile):
     """Upload, parse, and compile a test case into executable steps."""
-    raw = file.file.read(MAX_UPLOAD_SIZE + 1)
-    if len(raw) > MAX_UPLOAD_SIZE:
-        return {"error": "File too large (max 5 MB)"}
-    content = raw.decode("utf-8")
-    parsed = parse_test_case(content, file.filename)
+    parsed = _read_and_parse(file)
+    if "error" in parsed:
+        return parsed
     compiled = compile_steps(parsed["steps"])
     logger.info("Compiled %d steps from %s", len(compiled), file.filename)
     return {

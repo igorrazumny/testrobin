@@ -4,6 +4,10 @@ import csv
 import io
 import json
 import logging
+import re
+
+import pdfplumber
+from docx import Document as DocxDocument
 
 logger = logging.getLogger("testrobin")
 
@@ -21,12 +25,28 @@ def parse_test_case(content: str, filename: str) -> dict:
     """
     ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
 
+    if ext in ("pdf", "docx"):
+        raise ValueError(f".{ext} files must be parsed via parse_test_case_bytes()")
+
     if ext == "json":
         return _parse_json(content, filename)
     elif ext == "csv":
         return _parse_csv(content, filename)
     else:
         return _parse_text(content, filename)
+
+
+def parse_test_case_bytes(raw: bytes, filename: str) -> dict:
+    """Parse a binary test case file (PDF/DOCX) into normalized steps."""
+    ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+    if ext == "pdf":
+        return _parse_pdf(raw, filename)
+    elif ext == "docx":
+        return _parse_docx(raw, filename)
+    else:
+        # Fall back to text parsing
+        return parse_test_case(raw.decode("utf-8"), filename)
 
 
 def _parse_json(content: str, filename: str) -> dict:
@@ -200,3 +220,177 @@ def _normalize_step(step_number: int, step: dict) -> dict:
                             or ""),
         "test_data": step.get("test_data") or step.get("data"),
     }
+
+
+def _parse_pdf(raw: bytes, filename: str) -> dict:
+    """Parse PDF test case — extract text, then parse as structured text."""
+    pages_text = []
+    with pdfplumber.open(io.BytesIO(raw)) as pdf:
+        for page in pdf.pages:
+            # Try table extraction first
+            tables = page.extract_tables()
+            if tables:
+                for table in tables:
+                    for row in table:
+                        if row:
+                            pages_text.append("\t".join(c or "" for c in row))
+            else:
+                text = page.extract_text()
+                if text:
+                    pages_text.append(text)
+
+    if not pages_text:
+        return {"title": filename, "source_file": filename, "steps": []}
+
+    combined = "\n".join(pages_text)
+
+    # Check if it looks tabular (tab-separated rows from table extraction)
+    if "\t" in combined:
+        return _parse_tabular_text(combined, filename)
+
+    return _parse_text(combined, filename)
+
+
+def _parse_docx(raw: bytes, filename: str) -> dict:
+    """Parse DOCX test case — extract from tables or paragraphs."""
+    doc = DocxDocument(io.BytesIO(raw))
+
+    # Try tables first (structured test cases often use tables)
+    if doc.tables:
+        steps = _extract_steps_from_tables(doc.tables)
+        if steps:
+            return {"title": filename, "source_file": filename, "steps": steps}
+
+    # Fall back to paragraph text
+    lines = []
+    for para in doc.paragraphs:
+        text = para.text.strip()
+        if text:
+            lines.append(text)
+
+    if not lines:
+        return {"title": filename, "source_file": filename, "steps": []}
+
+    return _parse_text("\n".join(lines), filename)
+
+
+def _extract_steps_from_tables(tables) -> list[dict]:
+    """Extract steps from DOCX tables with flexible header matching."""
+    for table in tables:
+        if len(table.rows) < 2:
+            continue
+
+        # Read header row
+        headers = [cell.text.strip().lower().replace(" ", "_") for cell in table.rows[0].cells]
+
+        # Find column indices
+        desc_idx = _find_col(headers, ("description", "step_description", "action", "step"))
+        if desc_idx is None:
+            continue
+
+        exp_idx = _find_col(headers, ("expected_result", "expected", "result"))
+        data_idx = _find_col(headers, ("test_data", "data", "value"))
+        num_idx = _find_col(headers, ("#", "step_number", "no", "num"))
+
+        steps = []
+        for i, row in enumerate(table.rows[1:], 1):
+            cells = [cell.text.strip() for cell in row.cells]
+            description = cells[desc_idx] if desc_idx < len(cells) else ""
+            if not description:
+                continue
+
+            step_num = i
+            if num_idx is not None and num_idx < len(cells):
+                try:
+                    step_num = int(cells[num_idx])
+                except (ValueError, TypeError):
+                    pass
+
+            expected = ""
+            if exp_idx is not None and exp_idx < len(cells):
+                expected = cells[exp_idx]
+
+            test_data = None
+            if data_idx is not None and data_idx < len(cells):
+                raw_data = cells[data_idx]
+                if raw_data:
+                    try:
+                        test_data = json.loads(raw_data)
+                    except (json.JSONDecodeError, ValueError):
+                        test_data = raw_data
+
+            steps.append({
+                "step_number": step_num,
+                "description": description,
+                "expected_result": expected,
+                "test_data": test_data,
+            })
+
+        if steps:
+            return steps
+
+    return []
+
+
+def _find_col(headers: list[str], candidates: tuple[str, ...]) -> int | None:
+    """Find index of first matching column header."""
+    for candidate in candidates:
+        for i, h in enumerate(headers):
+            if candidate in h:
+                return i
+    return None
+
+
+def _parse_tabular_text(text: str, filename: str) -> dict:
+    """Parse tab-separated text extracted from PDF tables."""
+    lines = [line.strip() for line in text.strip().splitlines() if line.strip()]
+    if not lines:
+        return {"title": filename, "source_file": filename, "steps": []}
+
+    # First line is likely header
+    headers = [h.strip().lower().replace(" ", "_") for h in lines[0].split("\t")]
+
+    desc_idx = _find_col(headers, ("description", "step_description", "action", "step"))
+    exp_idx = _find_col(headers, ("expected_result", "expected", "result"))
+    data_idx = _find_col(headers, ("test_data", "data", "value"))
+    num_idx = _find_col(headers, ("#", "step_number", "no", "num"))
+
+    # If no description column found, fall back to text parsing
+    if desc_idx is None:
+        return _parse_text(text.replace("\t", " "), filename)
+
+    steps = []
+    for i, line in enumerate(lines[1:], 1):
+        cols = [c.strip() for c in line.split("\t")]
+        description = cols[desc_idx] if desc_idx < len(cols) else ""
+        if not description:
+            continue
+
+        step_num = i
+        if num_idx is not None and num_idx < len(cols):
+            try:
+                step_num = int(cols[num_idx])
+            except (ValueError, TypeError):
+                pass
+
+        expected = ""
+        if exp_idx is not None and exp_idx < len(cols):
+            expected = cols[exp_idx]
+
+        test_data = None
+        if data_idx is not None and data_idx < len(cols):
+            raw_data = cols[data_idx]
+            if raw_data:
+                try:
+                    test_data = json.loads(raw_data)
+                except (json.JSONDecodeError, ValueError):
+                    test_data = raw_data
+
+        steps.append({
+            "step_number": step_num,
+            "description": description,
+            "expected_result": expected,
+            "test_data": test_data,
+        })
+
+    return {"title": filename, "source_file": filename, "steps": steps}

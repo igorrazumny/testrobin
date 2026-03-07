@@ -173,13 +173,13 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
         onDragLeave={onDragLeave}
         onClick={() => fileRef.current?.click()}
       >
-        <p>{uploading ? "Uploading..." : "Drop a CSV, JSON, or TXT file here"}</p>
+        <p>{uploading ? "Uploading..." : "Drop a CSV, JSON, TXT, PDF, or DOCX file here"}</p>
         <p className="file-info">or click to browse</p>
       </div>
       <input
         ref={fileRef}
         type="file"
-        accept=".csv,.json,.txt"
+        accept=".csv,.json,.txt,.pdf,.docx"
         onChange={onFileChange}
         style={{ display: "none" }}
       />
