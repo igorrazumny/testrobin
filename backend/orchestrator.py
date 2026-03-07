@@ -97,11 +97,26 @@ class ExecutionRun:
 active_runs: dict[str, ExecutionRun] = {}
 MAX_ACTIVE_RUNS = 100
 
-# Default timeouts
-STEP_TIMEOUT = 30  # seconds to wait for extension response
+# Per-action-type timeouts (seconds)
+ACTION_TIMEOUTS = {
+    "click": 10,
+    "type": 15,
+    "clear": 10,
+    "select": 15,
+    "scroll": 20,
+    "navigate": 30,
+    "wait": 30,
+    "verify": 30,
+}
+DEFAULT_TIMEOUT = 30
 MAX_RETRIES = 2
+BACKOFF_BASE = 1.0  # exponential backoff base (seconds)
 
-VALID_ACTIONS = {"click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"}
+VALID_ACTIONS = set(ACTION_TIMEOUTS.keys())
+
+# Error classification
+TRANSIENT_ERRORS = {"timeout", "network_error", "connection_lost"}
+PERMANENT_ERRORS = {"element_not_found", "invalid_selector", "action_not_supported"}
 
 
 def _sanitize_log(value: str, max_len: int = 100) -> str:
@@ -129,19 +144,9 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue)
             run.results.append(result)
 
-            if result.status == StepStatus.FAILED:
-                logger.warning("Step %d failed: %s", i + 1, result.error)
-                # Continue executing remaining steps (don't abort on single failure)
-
-            elif result.status == StepStatus.ERROR:
-                logger.error("Step %d error: %s", i + 1, result.error)
-                # Mark remaining steps as skipped on hard error
-                for j in range(i + 1, len(run.steps)):
-                    skip = StepResult(run.steps[j]["step_number"])
-                    skip.status = StepStatus.SKIPPED
-                    skip.error = "Skipped due to previous error"
-                    run.results.append(skip)
-                break
+            if result.status in (StepStatus.FAILED, StepStatus.ERROR):
+                logger.warning("Step %d %s: %s", i + 1, result.status.value, result.error)
+                # Continue executing remaining steps (graceful degradation)
 
         run.status = RunStatus.COMPLETED
 
@@ -178,8 +183,17 @@ async def _execute_step(
         result.finished_at = time.time()
         return result
 
+    step_timeout = ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT)
+
     for attempt in range(MAX_RETRIES + 1):
         result.retries = attempt
+
+        # Exponential backoff on retries
+        if attempt > 0:
+            delay = BACKOFF_BASE * (2 ** (attempt - 1))
+            logger.info("Step %d: backoff %.1fs before retry %d/%d",
+                        step_index, delay, attempt, MAX_RETRIES)
+            await asyncio.sleep(delay)
 
         try:
             command = {
@@ -192,27 +206,31 @@ async def _execute_step(
                 },
             }
             await ws_send(command)
-            logger.info("Step %d: sent %s on %s",
+            logger.info("Step %d: sent %s on %s (timeout=%ds)",
                         step_index, action_type,
-                        _sanitize_log(step.get("target", "?")))
+                        _sanitize_log(step.get("target", "?")),
+                        step_timeout)
 
-            # Wait for result from extension
             response = await _wait_for_step_result(
-                step.get("step_number", step_index), ws_receive_queue
+                step.get("step_number", step_index),
+                ws_receive_queue,
+                timeout=step_timeout,
             )
 
             if response is None:
+                error_msg = f"Timeout ({step_timeout}s) waiting for step {step_index}"
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: %s, retrying", step_index, error_msg)
+                    continue
                 result.status = StepStatus.ERROR
-                result.error = f"Timeout waiting for step {step_index} result"
+                result.error = error_msg
                 result.finished_at = time.time()
                 return result
 
             result.result_data = response
-
             status = response.get("status", "unknown")
 
             if status == "done":
-                # Verify expected result if provided
                 expected = step.get("expected_result", "")
                 if expected and not _verify_result(expected, response):
                     if attempt < MAX_RETRIES:
@@ -223,15 +241,20 @@ async def _execute_step(
                     result.error = f"Expected result not met: {expected}"
                 else:
                     result.status = StepStatus.PASSED
-
                 result.finished_at = time.time()
                 return result
 
-            elif status in ("error", "element_not_found"):
+            elif status in PERMANENT_ERRORS:
+                # Permanent errors: no retry, fail immediately
                 error_msg = (response.get("error")
-                             or f"Element not found: {step.get('target', '?')}"
-                             if status == "element_not_found"
-                             else response.get("error", "Unknown error"))
+                             or f"{status}: {step.get('target', '?')}")
+                result.status = StepStatus.FAILED
+                result.error = error_msg
+                result.finished_at = time.time()
+                return result
+
+            elif status in ("error",) or status in TRANSIENT_ERRORS:
+                error_msg = response.get("error", f"Transient error: {status}")
                 if attempt < MAX_RETRIES:
                     logger.info("Step %d: %s, retrying (%d/%d)",
                                 step_index, error_msg, attempt + 1, MAX_RETRIES)
@@ -257,16 +280,15 @@ async def _execute_step(
             result.finished_at = time.time()
             return result
 
-    # Should not reach here, but safety net
     result.status = StepStatus.ERROR
     result.error = "Exhausted retries"
     result.finished_at = time.time()
     return result
 
 
-async def _wait_for_step_result(step_number: int, queue) -> dict | None:
+async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_TIMEOUT) -> dict | None:
     """Wait for action_result matching step_number. Returns None on timeout."""
-    deadline = time.time() + STEP_TIMEOUT
+    deadline = time.time() + timeout
     stashed = []
 
     try:

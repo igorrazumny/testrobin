@@ -115,21 +115,20 @@ async def test_step_retry_then_pass():
 
 
 @pytest.mark.asyncio
-async def test_element_not_found_retries():
+async def test_element_not_found_permanent():
+    """element_not_found is a permanent error — fails immediately, no retries."""
     steps = [_make_step(1)]
     run = ExecutionRun("r5", "s1", steps)
     sender = FakeSender()
     queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
-        {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
         {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
     ])
 
     result = await execute_run(run, sender, queue)
 
     assert result.results[0].status == StepStatus.FAILED
-    assert "not found" in result.results[0].error.lower()
-    assert result.results[0].retries == 2
+    assert "element_not_found" in result.results[0].error
+    assert result.results[0].retries == 0  # no retry for permanent errors
 
 
 @pytest.mark.asyncio
@@ -223,3 +222,56 @@ def test_get_run_not_found():
     r = client.get("/runs/no-such-run")
     assert r.status_code == 200
     assert "error" in r.json()
+
+
+def test_action_timeouts_config():
+    """Verify per-action timeout configuration."""
+    from backend.orchestrator import ACTION_TIMEOUTS, VALID_ACTIONS
+    # Every valid action has a timeout
+    assert VALID_ACTIONS == set(ACTION_TIMEOUTS.keys())
+    # Fast actions have shorter timeouts
+    assert ACTION_TIMEOUTS["click"] < ACTION_TIMEOUTS["navigate"]
+    assert ACTION_TIMEOUTS["clear"] < ACTION_TIMEOUTS["verify"]
+
+
+def test_error_classification():
+    """Verify error classification sets."""
+    from backend.orchestrator import TRANSIENT_ERRORS, PERMANENT_ERRORS
+    # No overlap between transient and permanent
+    assert not TRANSIENT_ERRORS & PERMANENT_ERRORS
+    assert "element_not_found" in PERMANENT_ERRORS
+    assert "timeout" in TRANSIENT_ERRORS
+
+
+@pytest.mark.asyncio
+async def test_transient_error_retries():
+    """Transient errors (network) should be retried with backoff."""
+    steps = [_make_step(1)]
+    run = ExecutionRun("r-trans", "s1", steps)
+    sender = FakeSender()
+    queue = _q([
+        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "network issue"}},
+        {"type": "action_result", "step": 1, "data": {"status": "done"}},
+    ])
+
+    result = await execute_run(run, sender, queue)
+    assert result.results[0].status == StepStatus.PASSED
+    assert result.results[0].retries == 1
+
+
+@pytest.mark.asyncio
+async def test_graceful_degradation():
+    """Errors don't abort remaining steps — all steps execute."""
+    steps = [_make_step(1), _make_step(2)]
+    run = ExecutionRun("r-graceful", "s1", steps)
+    sender = FakeSender()
+    queue = _q([
+        {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
+        {"type": "action_result", "step": 2, "data": {"status": "done"}},
+    ])
+
+    result = await execute_run(run, sender, queue)
+    assert result.status == RunStatus.COMPLETED
+    assert result.results[0].status == StepStatus.FAILED
+    assert result.results[1].status == StepStatus.PASSED
+    assert len(result.results) == 2  # both steps executed
