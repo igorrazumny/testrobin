@@ -1,0 +1,290 @@
+"""Tests for element grounding engine (TR-203)."""
+
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from backend.grounding import (
+    _cache_key,
+    _extract_origin,
+    get_cache_stats,
+    learn_selector,
+    lookup_selector,
+    rank_candidates,
+    record_failure,
+    score_match,
+    vision_fallback,
+)
+
+
+# --- Origin extraction ---
+
+
+def test_extract_origin_https():
+    assert _extract_origin("https://pkm.emerson.com/app/page") == "https://pkm.emerson.com"
+
+
+def test_extract_origin_http():
+    assert _extract_origin("http://localhost:3000/test") == "http://localhost:3000"
+
+
+def test_extract_origin_no_path():
+    assert _extract_origin("https://example.com") == "https://example.com"
+
+
+def test_extract_origin_fallback():
+    assert _extract_origin("not-a-url") == "not-a-url"
+
+
+# --- Cache key ---
+
+
+def test_cache_key_format():
+    key = _cache_key("https://pkm.emerson.com/page", "Save button")
+    assert key == "https://pkm.emerson.com::save button"
+
+
+def test_cache_key_normalizes_whitespace():
+    key = _cache_key("https://app.com/x", "  Material ID  ")
+    assert key == "https://app.com::material id"
+
+
+# --- Selector learning + lookup ---
+
+
+def _with_temp_cache(fn):
+    """Run fn with a temporary grounding cache file."""
+    import backend.grounding as mod
+    old_path = mod.GROUNDING_CACHE_PATH
+    old_cache = mod._selector_cache
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mod.GROUNDING_CACHE_PATH = Path(tmpdir) / "cache.json"
+            mod._selector_cache = None
+            fn()
+    finally:
+        mod.GROUNDING_CACHE_PATH = old_path
+        mod._selector_cache = old_cache
+
+
+def test_learn_and_lookup():
+    def _test():
+        learn_selector("https://app.com/p", "Save", "#save-btn", "css_id")
+        entry = lookup_selector("https://app.com/p", "Save")
+        assert entry is not None
+        assert entry["selector"] == "#save-btn"
+        assert entry["strategy"] == "css_id"
+        assert entry["successes"] == 1
+    _with_temp_cache(_test)
+
+
+def test_lookup_miss():
+    def _test():
+        entry = lookup_selector("https://app.com/p", "Nonexistent")
+        assert entry is None
+    _with_temp_cache(_test)
+
+
+def test_learn_increments_success():
+    def _test():
+        learn_selector("https://app.com", "Btn", "#b", "id")
+        learn_selector("https://app.com", "Btn", "#b", "id")
+        entry = lookup_selector("https://app.com", "Btn")
+        assert entry["successes"] == 2
+        assert entry["confidence"] == 1.0  # capped at 1.0
+    _with_temp_cache(_test)
+
+
+def test_learn_replaces_higher_confidence():
+    def _test():
+        learn_selector("https://a.com", "X", "#old", "id", confidence=0.5)
+        learn_selector("https://a.com", "X", "#new", "aria", confidence=0.9)
+        entry = lookup_selector("https://a.com", "X")
+        assert entry["selector"] == "#new"
+    _with_temp_cache(_test)
+
+
+def test_learn_keeps_better_existing():
+    def _test():
+        learn_selector("https://a.com", "X", "#good", "id", confidence=0.9)
+        learn_selector("https://a.com", "X", "#worse", "text", confidence=0.3)
+        entry = lookup_selector("https://a.com", "X")
+        assert entry["selector"] == "#good"
+    _with_temp_cache(_test)
+
+
+# --- Failure recording ---
+
+
+def test_record_failure_reduces_confidence():
+    def _test():
+        learn_selector("https://a.com", "F", "#f", "id", confidence=0.8)
+        record_failure("https://a.com", "F")
+        entry = lookup_selector("https://a.com", "F")
+        assert entry is not None
+        assert entry["confidence"] < 0.8
+    _with_temp_cache(_test)
+
+
+def test_record_failure_removes_bad_entry():
+    def _test():
+        learn_selector("https://a.com", "Bad", "#bad", "id", confidence=0.2)
+        for _ in range(5):
+            record_failure("https://a.com", "Bad")
+        entry = lookup_selector("https://a.com", "Bad")
+        assert entry is None
+    _with_temp_cache(_test)
+
+
+def test_record_failure_no_entry():
+    def _test():
+        # Should not raise
+        record_failure("https://a.com", "Missing")
+    _with_temp_cache(_test)
+
+
+# --- Cache stats ---
+
+
+def test_cache_stats_empty():
+    def _test():
+        stats = get_cache_stats()
+        assert stats["total_entries"] == 0
+        assert stats["avg_confidence"] == 0
+    _with_temp_cache(_test)
+
+
+def test_cache_stats_with_entries():
+    def _test():
+        learn_selector("https://a.com", "A", "#a", "id")
+        learn_selector("https://b.com", "B", "#b", "id")
+        stats = get_cache_stats()
+        assert stats["total_entries"] == 2
+        assert len(stats["origins"]) == 2
+    _with_temp_cache(_test)
+
+
+# --- Score match ---
+
+
+def test_score_exact():
+    assert score_match("Save", "Save") == 1.0
+
+
+def test_score_exact_case_insensitive():
+    assert score_match("save button", "Save Button") == 1.0
+
+
+def test_score_containment():
+    assert score_match("Save", "Click Save Now") == 0.9
+
+
+def test_score_reverse_containment():
+    assert score_match("Save Button Click", "Save") == 0.8
+
+
+def test_score_word_overlap():
+    s = score_match("material id field", "enter material number")
+    assert 0 < s < 1.0
+
+
+def test_score_no_match():
+    assert score_match("Save", "Delete") == 0.0
+
+
+def test_score_empty():
+    assert score_match("", "anything") == 0.0
+    assert score_match("anything", "") == 0.0
+
+
+# --- Rank candidates ---
+
+
+def test_rank_candidates():
+    candidates = [
+        {"text": "Delete record", "id": "del"},
+        {"text": "Save record", "id": "save"},
+        {"text": "Cancel", "id": "cancel"},
+    ]
+    ranked = rank_candidates("Save", candidates)
+    assert ranked[0]["id"] == "save"
+    assert ranked[0]["match_score"] > 0
+
+
+def test_rank_candidates_uses_label():
+    candidates = [
+        {"text": "", "label": "Save Button", "id": "1"},
+        {"text": "Delete", "label": "", "id": "2"},
+    ]
+    ranked = rank_candidates("Save", candidates)
+    assert ranked[0]["id"] == "1"
+
+
+def test_rank_candidates_empty():
+    assert rank_candidates("Save", []) == []
+
+
+# --- Vision fallback ---
+
+
+def test_vision_fallback_no_api_key():
+    with patch("backend.grounding.COLDVAULT_API_KEY", ""):
+        result = vision_fallback("base64data", "Save button")
+        assert result["found"] is False
+        assert "No API key" in result.get("error", "")
+
+
+def test_vision_fallback_api_call():
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "found": True,
+            "description": "Blue save button top-right",
+            "suggested_selector": "#save-btn",
+            "element_type": "button",
+            "context_text": "Save Changes",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.COLDVAULT_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_fallback("base64data", "Save button")
+        assert result["found"] is True
+        assert result["suggested_selector"] == "#save-btn"
+        assert result["source"] == "vision"
+
+
+def test_vision_fallback_api_error():
+    with patch("backend.grounding.COLDVAULT_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", side_effect=Exception("timeout")):
+        result = vision_fallback("base64data", "Save")
+        assert result["found"] is False
+        assert "timeout" in result.get("error", "")
+
+
+# --- API endpoints ---
+
+
+def test_grounding_lookup_endpoint():
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+    r = client.post("/grounding/lookup", json={
+        "app_url": "https://nonexistent.com",
+        "target": "whatever",
+    })
+    assert r.status_code == 200
+    assert r.json()["found"] is False
+
+
+def test_grounding_stats_endpoint():
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+    r = client.get("/grounding/stats")
+    assert r.status_code == 200
+    assert "total_entries" in r.json()
