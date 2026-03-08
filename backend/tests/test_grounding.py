@@ -288,14 +288,13 @@ def test_grounding_vision_size_limit():
         from backend.main import app
 
         client = TestClient(app)
-        # Send oversized screenshot (> 10 MB base64)
+        # Send oversized screenshot (> 10 MB base64) — Pydantic rejects at validation
         huge = "A" * (10 * 1024 * 1024 + 1)
         r = client.post("/grounding/vision", json={
             "screenshot_b64": huge,
             "target": "Save button",
         })
-        assert r.status_code == 413
-        assert r.json()["found"] is False
+        assert r.status_code == 422  # Pydantic validation error
     _with_temp_cache(_test)
 
 

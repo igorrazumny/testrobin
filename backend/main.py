@@ -10,11 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import (
@@ -471,21 +470,13 @@ def grounding_failure(req: GroundingFailureRequest):
 
 
 class VisionFallbackRequest(BaseModel):
-    screenshot_b64: str
+    screenshot_b64: str = Field(max_length=10 * 1024 * 1024)  # ~10 MB base64
     target: str
-
-
-MAX_SCREENSHOT_B64 = 10 * 1024 * 1024  # ~10 MB base64 ≈ ~7.5 MB image
 
 
 @app.post("/grounding/vision")
 def grounding_vision(req: VisionFallbackRequest):
     """Use vision AI to describe an element when DOM strategies fail."""
-    if len(req.screenshot_b64) > MAX_SCREENSHOT_B64:
-        return JSONResponse(
-            status_code=413,
-            content={"found": False, "error": "Screenshot too large (max ~7.5 MB)"},
-        )
     result = vision_fallback(req.screenshot_b64, req.target)
     return result
 
