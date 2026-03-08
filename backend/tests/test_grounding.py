@@ -268,23 +268,27 @@ def test_vision_fallback_api_error():
 
 
 def test_grounding_lookup_endpoint():
-    from fastapi.testclient import TestClient
-    from backend.main import app
+    def _test():
+        from fastapi.testclient import TestClient
+        from backend.main import app
 
-    client = TestClient(app)
-    r = client.post("/grounding/lookup", json={
-        "app_url": "https://nonexistent.com",
-        "target": "whatever",
-    })
-    assert r.status_code == 200
-    assert r.json()["found"] is False
+        client = TestClient(app)
+        r = client.post("/grounding/lookup", json={
+            "app_url": "https://nonexistent.com",
+            "target": "whatever",
+        })
+        assert r.status_code == 200
+        assert r.json()["found"] is False
+    _with_temp_cache(_test)
 
 
 def test_grounding_stats_endpoint():
-    from fastapi.testclient import TestClient
-    from backend.main import app
+    def _test():
+        from fastapi.testclient import TestClient
+        from backend.main import app
 
-    client = TestClient(app)
-    r = client.get("/grounding/stats")
-    assert r.status_code == 200
-    assert "total_entries" in r.json()
+        client = TestClient(app)
+        r = client.get("/grounding/stats")
+        assert r.status_code == 200
+        assert "total_entries" in r.json()
+    _with_temp_cache(_test)

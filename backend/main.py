@@ -474,9 +474,14 @@ class VisionFallbackRequest(BaseModel):
     target: str
 
 
+MAX_SCREENSHOT_B64 = 10 * 1024 * 1024  # ~10 MB base64 ≈ ~7.5 MB image
+
+
 @app.post("/grounding/vision")
 def grounding_vision(req: VisionFallbackRequest):
     """Use vision AI to describe an element when DOM strategies fail."""
+    if len(req.screenshot_b64) > MAX_SCREENSHOT_B64:
+        return {"found": False, "error": "Screenshot too large (max ~7.5 MB)"}
     result = vision_fallback(req.screenshot_b64, req.target)
     return result
 
