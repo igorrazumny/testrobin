@@ -3,7 +3,7 @@
 import os
 
 # Backend connection
-BACKEND_URL = os.getenv("TESTROBIN_BACKEND_URL", "ws://localhost:8000/ws/agent")
+BACKEND_URL = os.getenv("TESTROBIN_BACKEND_URL", "ws://localhost:8100/ws")
 AGENT_ID = os.getenv("TESTROBIN_AGENT_ID", "local-agent-1")
 
 # Execution safety

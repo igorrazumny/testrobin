@@ -5,20 +5,30 @@
  * between backend and content scripts.
  */
 
-const BACKEND_WS_URL = "ws://localhost:8100/ws";
+const DEFAULT_WS_URL = "ws://localhost:8100/ws";
 
 let ws = null;
 let activeTabId = null;
 let sessionId = crypto.randomUUID();
 let intentionalDisconnect = false;
 
+async function getWsUrl() {
+  try {
+    const { backendWsUrl } = await chrome.storage.local.get("backendWsUrl");
+    return backendWsUrl || DEFAULT_WS_URL;
+  } catch {
+    return DEFAULT_WS_URL;
+  }
+}
+
 // --- WebSocket Connection ---
 
-function connect() {
+async function connect() {
   if (ws && ws.readyState === WebSocket.OPEN) return;
   intentionalDisconnect = false;
 
-  ws = new WebSocket(BACKEND_WS_URL);
+  const url = await getWsUrl();
+  ws = new WebSocket(url);
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");

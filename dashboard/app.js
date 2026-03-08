@@ -1,6 +1,6 @@
 const { useState, useCallback, useRef, useEffect } = React;
 
-const API_BASE = "http://localhost:8100";
+const API_BASE = window.location.origin;
 
 function App() {
   const [steps, setSteps] = useState(null);

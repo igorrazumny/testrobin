@@ -42,7 +42,7 @@ app = FastAPI(title="TestRobin", version="0.1.0")
 # CORS — allow dashboard and extension origins
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",
-    "http://localhost:3000",
+    "http://localhost:3000,http://localhost:8100,https://testrobin.ai",
 ).split(",")
 
 app.add_middleware(
