@@ -69,13 +69,18 @@ else
         --command="md5sum /app/testrobin/.env 2>/dev/null | cut -d' ' -f1" 2>/dev/null || echo "none")
 
     if [ "$LOCAL_HASH" != "$VM_HASH" ]; then
-        echo "[2/4] Syncing .env to VM..."
-        gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" \
-            --command="mkdir -p /app/testrobin"
-        gcloud compute scp "$ENV_FILE" "$VM_NAME":/app/testrobin/.env \
-            --zone="$ZONE" --project="$PROJECT_ID" --quiet
-        ENV_CHANGED=true
-        echo "  .env updated on VM"
+        echo "[2/4] .env changed. Sync to VM? [y/N]"
+        read -r CONFIRM
+        if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ]; then
+            gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" \
+                --command="mkdir -p /app/testrobin"
+            gcloud compute scp "$ENV_FILE" "$VM_NAME":/app/testrobin/.env \
+                --zone="$ZONE" --project="$PROJECT_ID" --quiet
+            ENV_CHANGED=true
+            echo "  .env updated on VM"
+        else
+            echo "  .env sync skipped"
+        fi
     else
         echo "[2/4] .env unchanged, skipping"
     fi
@@ -107,6 +112,10 @@ if ! git fetch --depth 1 origin "$DEPLOY_SHA" --quiet 2>/dev/null; then
     exit 1
 fi
 git checkout "$DEPLOY_SHA" --quiet
+
+# Inject bumped VERSION into build context (local bump, origin/main checkout)
+echo "$NEW_VERSION" > "$BUILD_DIR/VERSION"
+
 cd "$PROJECT_ROOT"
 
 gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet 2>/dev/null
