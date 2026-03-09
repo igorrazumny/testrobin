@@ -45,9 +45,12 @@ ALLOWED_ORIGINS = os.getenv(
     "http://localhost:3000,http://localhost:8100,https://testrobin.ai",
 ).split(",")
 
+CORS_ORIGIN_REGEX = os.getenv("CORS_ORIGIN_REGEX", r"https://testrobin-.*\.run\.app")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
