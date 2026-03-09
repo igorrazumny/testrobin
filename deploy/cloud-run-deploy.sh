@@ -157,7 +157,8 @@ echo "  URL: https://$CUSTOM_DOMAIN"
 # -----------------------------------------------------------------------------
 echo ""
 echo "Health check..."
-HEALTH_URL="https://${CUSTOM_DOMAIN}/health"
+# Use Cloud Run service URL for health check (custom domain may not have TLS cert yet)
+HEALTH_URL="${SERVICE_URL}/health"
 
 for i in $(seq 1 6); do
     HEALTH=$(curl -s --connect-timeout 5 "$HEALTH_URL" 2>/dev/null || true)
