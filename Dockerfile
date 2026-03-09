@@ -1,11 +1,6 @@
-# TestRobin production container — nginx + FastAPI (single worker for WebSocket state)
+# TestRobin production container — Cloud Run (single worker for WebSocket state)
 
 FROM python:3.11-slim
-
-RUN apt-get update && apt-get install -y \
-    nginx \
-    && rm -rf /var/lib/apt/lists/* \
-    && rm -f /etc/nginx/sites-enabled/default
 
 WORKDIR /app
 
@@ -16,14 +11,10 @@ COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY VERSION /app/
 
-COPY nginx/nginx.conf /etc/nginx/conf.d/default.conf
-COPY docker/entrypoint.sh /app/docker/entrypoint.sh
-RUN chmod +x /app/docker/entrypoint.sh
-
 RUN mkdir -p /app/data/traces /app/data/datasets /app/data/corrections
 
-ENV PORT=8100
+ENV PORT=8080
 
-EXPOSE 80
+EXPOSE 8080
 
-ENTRYPOINT ["/app/docker/entrypoint.sh"]
+CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
