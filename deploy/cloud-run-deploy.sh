@@ -133,10 +133,10 @@ SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
     --format='value(status.url)')
 
 # Ensure custom domain mapping exists (idempotent — skips if already mapped)
-if ! gcloud run domain-mappings describe --domain="$CUSTOM_DOMAIN" \
+if ! gcloud beta run domain-mappings describe --domain="$CUSTOM_DOMAIN" \
     --region="$REGION" --project="$PROJECT_ID" &>/dev/null; then
     echo "  Mapping $CUSTOM_DOMAIN..."
-    gcloud run domain-mappings create \
+    gcloud beta run domain-mappings create \
         --service="$SERVICE_NAME" \
         --domain="$CUSTOM_DOMAIN" \
         --region="$REGION" \
