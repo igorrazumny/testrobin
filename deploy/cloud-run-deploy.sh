@@ -11,6 +11,7 @@ PROJECT_ID="${TESTROBIN_PROJECT_ID:?set TESTROBIN_PROJECT_ID to the Google Cloud
 REGION="${TESTROBIN_REGION:-us-central1}"
 REPO_NAME="${TESTROBIN_REPO_NAME:-coldvault-repo}"
 SERVICE_NAME="${TESTROBIN_SERVICE_NAME:-testrobin}"
+CUSTOM_DOMAIN="${TESTROBIN_DOMAIN:-testrobin.9robots.ai}"
 IMAGE_NAME="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/testrobin:latest"
 
 # Cloud Run mounts these from GCP Secret Manager (names, not values)
@@ -132,17 +133,31 @@ SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
     --region="$REGION" \
     --format='value(status.url)')
 
+# Ensure custom domain mapping exists (idempotent — skips if already mapped)
+if ! gcloud run domain-mappings describe --domain="$CUSTOM_DOMAIN" \
+    --region="$REGION" --project="$PROJECT_ID" &>/dev/null; then
+    echo "  Mapping $CUSTOM_DOMAIN..."
+    gcloud run domain-mappings create \
+        --service="$SERVICE_NAME" \
+        --domain="$CUSTOM_DOMAIN" \
+        --region="$REGION" \
+        --project="$PROJECT_ID" \
+        --quiet
+else
+    echo "  Domain $CUSTOM_DOMAIN already mapped"
+fi
+
 DEPLOY_END=$(date +%s)
 DEPLOY_TIME=$((DEPLOY_END - DEPLOY_START))
 echo "  Deployed in ${DEPLOY_TIME}s"
-echo "  URL: $SERVICE_URL"
+echo "  URL: https://$CUSTOM_DOMAIN"
 
 # -----------------------------------------------------------------------------
 # 4. Health Check
 # -----------------------------------------------------------------------------
 echo ""
 echo "Health check..."
-HEALTH_URL="${SERVICE_URL}/health"
+HEALTH_URL="https://${CUSTOM_DOMAIN}/health"
 
 for i in $(seq 1 6); do
     HEALTH=$(curl -s --connect-timeout 5 "$HEALTH_URL" 2>/dev/null || true)
@@ -173,5 +188,5 @@ echo "  Git SHA:    $DEPLOY_SHORT"
 echo "  Build:      ${BUILD_TIME}s"
 echo "  Deploy:     ${DEPLOY_TIME}s"
 echo "  Total:      ${TOTAL_TIME}s"
-echo "  Service:    $SERVICE_URL"
+echo "  Service:    https://$CUSTOM_DOMAIN"
 echo ""
