@@ -69,9 +69,14 @@ else
         --command="md5sum /app/testrobin/.env 2>/dev/null | cut -d' ' -f1" 2>/dev/null || echo "none")
 
     if [ "$LOCAL_HASH" != "$VM_HASH" ]; then
-        echo "[2/4] .env changed. Sync to VM? [y/N]"
-        read -r CONFIRM
-        if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ]; then
+        CONFIRM="n"
+        if [ -t 0 ]; then
+            echo "[2/4] .env changed. Sync to VM? [y/N]"
+            read -r CONFIRM
+        else
+            echo "[2/4] .env changed but running non-interactively — skipping (use --sync-env)"
+        fi
+        if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ] || [ "${1:-}" = "--sync-env" ]; then
             gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" \
                 --command="mkdir -p /app/testrobin"
             gcloud compute scp "$ENV_FILE" "$VM_NAME":/app/testrobin/.env \
