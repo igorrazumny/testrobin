@@ -125,8 +125,14 @@ def _sanitize_log(value: str, max_len: int = 100) -> str:
     return safe[:max_len] if len(safe) > max_len else safe
 
 
-async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> ExecutionRun:
-    """Execute all steps in a run sequentially."""
+async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
+                      on_step_complete=None) -> ExecutionRun:
+    """Execute all steps in a run sequentially.
+
+    Args:
+        on_step_complete: Optional callback(step_dict, step_result) called after
+            each step finishes (including skipped steps).
+    """
     run.status = RunStatus.RUNNING
     run.started_at = time.time()
     # Evict oldest completed runs if at capacity
@@ -146,6 +152,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
             run.current_step = i + 1
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue)
             run.results.append(result)
+            if on_step_complete:
+                on_step_complete(step, result)
 
             if result.status == StepStatus.FAILED:
                 logger.warning("Step %d failed: %s", i + 1, result.error)
@@ -162,12 +170,15 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
                         skip.status = StepStatus.SKIPPED
                         skip.error = "Skipped: consecutive errors indicate systemic failure"
                         run.results.append(skip)
+                        if on_step_complete:
+                            on_step_complete(run.steps[j], skip)
                     run.status = RunStatus.ABORTED
                     break
             else:
                 consecutive_errors = 0
 
-        run.status = RunStatus.COMPLETED
+        if run.status != RunStatus.ABORTED:
+            run.status = RunStatus.COMPLETED
 
     except Exception as e:
         logger.error("Run %s aborted: %s", run.run_id, e)
@@ -178,6 +189,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue) -> Execution
             skip.status = StepStatus.SKIPPED
             skip.error = f"Run aborted: {e}"
             run.results.append(skip)
+            if on_step_complete:
+                on_step_complete(run.steps[j], skip)
 
     finally:
         run.finished_at = time.time()

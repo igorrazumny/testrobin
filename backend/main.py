@@ -299,6 +299,8 @@ send_to_extension = send_to_session
 class StartRunRequest(BaseModel):
     session_id: str
     steps: list[dict]
+    title: str = ""
+    source_file: str = ""
 
 
 @app.post("/runs/start")
@@ -323,9 +325,35 @@ async def start_run(req: StartRunRequest):
         queue = asyncio.Queue()
         session_queues[req.session_id] = queue
 
+    # Create evidence record so /reports/{run_id} works
+    title = req.title or f"Run {run_id[:8]}"
+    source_file = req.source_file or "api"
+    record = EvidenceRecord(run_id=run_id, title=title, source_file=source_file)
+    active_evidence[run_id] = record
+
+    def _on_step_complete(step, result):
+        """Callback: record evidence for each completed step."""
+        # Use extension's raw status when available (evidence module expects
+        # "done" not "passed"), fall back to orchestrator status
+        raw_status = (result.result_data or {}).get("status", result.status.value)
+        result_data = {
+            "status": raw_status,
+            "error": result.error,
+            "started_at": result.started_at,
+            "finished_at": result.finished_at,
+        }
+        # Preserve extension evidence (screenshots, DOM) if available
+        if result.result_data:
+            result_data["evidence"] = result.result_data.get("evidence", {})
+        record.add_step_evidence(step, result_data)
+
     # Launch orchestrator in background task, save trace on completion
     async def _run_and_trace():
-        await execute_run(run, ws.send_json, queue)
+        try:
+            await execute_run(run, ws.send_json, queue,
+                              on_step_complete=_on_step_complete)
+        finally:
+            record.finalize()
         save_trace(run.to_dict())
 
     asyncio.get_event_loop().create_task(_run_and_trace())
