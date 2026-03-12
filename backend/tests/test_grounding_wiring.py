@@ -147,9 +147,10 @@ async def test_grounding_learn_cached_strategy(mock_lookup, mock_learn):
 
 
 @pytest.mark.asyncio
+@patch("backend.orchestrator.ask_brainstorm", return_value={"suggestions": []})
 @patch("backend.orchestrator.record_failure")
 @patch("backend.orchestrator.lookup_selector")
-async def test_grounding_failure_recorded_on_permanent_error(mock_lookup, mock_fail):
+async def test_grounding_failure_recorded_on_permanent_error(mock_lookup, mock_fail, _):
     """record_failure is called on permanent errors (element_not_found)."""
     mock_lookup.return_value = None
     steps = [_make_step(1, target="Missing button")]
@@ -165,9 +166,10 @@ async def test_grounding_failure_recorded_on_permanent_error(mock_lookup, mock_f
 
 
 @pytest.mark.asyncio
+@patch("backend.orchestrator.ask_brainstorm", return_value={"suggestions": []})
 @patch("backend.orchestrator.record_failure")
 @patch("backend.orchestrator.lookup_selector")
-async def test_grounding_failure_recorded_after_retries_exhausted(mock_lookup, mock_fail):
+async def test_grounding_failure_recorded_after_retries_exhausted(mock_lookup, mock_fail, _):
     """record_failure called after all retries fail on transient errors."""
     mock_lookup.return_value = None
     steps = [_make_step(1, target="Flaky button")]
@@ -185,10 +187,11 @@ async def test_grounding_failure_recorded_after_retries_exhausted(mock_lookup, m
 
 
 @pytest.mark.asyncio
+@patch("backend.orchestrator.ask_brainstorm", return_value={"suggestions": []})
 @patch("backend.orchestrator.vision_fallback")
 @patch("backend.orchestrator.record_failure")
 @patch("backend.orchestrator.lookup_selector")
-async def test_vision_fallback_called_with_screenshot(mock_lookup, mock_fail, mock_vision):
+async def test_vision_fallback_called_with_screenshot(mock_lookup, mock_fail, mock_vision, _):
     """vision_fallback is called when screenshot is in the error response."""
     mock_lookup.return_value = None
     mock_vision.return_value = {
@@ -217,10 +220,11 @@ async def test_vision_fallback_called_with_screenshot(mock_lookup, mock_fail, mo
 
 
 @pytest.mark.asyncio
+@patch("backend.orchestrator.ask_brainstorm", return_value={"suggestions": []})
 @patch("backend.orchestrator.vision_fallback")
 @patch("backend.orchestrator.record_failure")
 @patch("backend.orchestrator.lookup_selector")
-async def test_vision_fallback_skipped_without_screenshot(mock_lookup, mock_fail, mock_vision):
+async def test_vision_fallback_skipped_without_screenshot(mock_lookup, mock_fail, mock_vision, _):
     """vision_fallback is NOT called when no screenshot in response."""
     mock_lookup.return_value = None
     steps = [_make_step(1, target="Login")]

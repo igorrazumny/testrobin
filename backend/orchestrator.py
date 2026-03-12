@@ -5,6 +5,7 @@ import logging
 import time
 from enum import Enum
 
+from backend.brainstorm import ask_brainstorm
 from backend.grounding import learn_selector, lookup_selector, record_failure, vision_fallback
 
 logger = logging.getLogger("testrobin")
@@ -156,6 +157,12 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.current_step = i + 1
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
                                          app_url=run.app_url)
+
+            # Brainstorm re-planning: on failure, ask for help and retry once
+            if result.status == StepStatus.FAILED and run.app_url:
+                result = await _brainstorm_retry(
+                    step, i + 1, result, ws_send, ws_receive_queue, run.app_url)
+
             run.results.append(result)
             if on_step_complete:
                 on_step_complete(step, result)
@@ -351,6 +358,60 @@ async def _execute_step(
     result.error = "Exhausted retries"
     result.finished_at = time.time()
     return result
+
+
+async def _brainstorm_retry(
+    step: dict, step_index: int, failed_result: StepResult,
+    ws_send, ws_receive_queue, app_url: str,
+) -> StepResult:
+    """Ask brainstorm for help after a step fails, retry with best suggestion.
+
+    Returns the retry result if successful, otherwise the original failed result.
+    """
+    target = step.get("target", "")
+    action_type = step.get("action_type", "click")
+    error_history = [failed_result.error or "Unknown error"]
+
+    logger.info("Step %d: asking brainstorm for help with '%s'",
+                step_index, _sanitize_log(target))
+
+    bs_result = ask_brainstorm(
+        step_description=step.get("intent", step.get("description", "")),
+        target=target,
+        action_type=action_type,
+        error_history=error_history,
+        app_context=app_url,
+    )
+
+    suggestions = bs_result.get("suggestions", [])
+    if not suggestions:
+        logger.info("Step %d: brainstorm returned no suggestions", step_index)
+        return failed_result
+
+    # Pick the highest-confidence suggestion
+    best = max(suggestions, key=lambda s: s.get("confidence", 0))
+    logger.info("Step %d: brainstorm suggests %s on '%s' (conf=%.2f): %s",
+                step_index, best.get("action_type", action_type),
+                _sanitize_log(best.get("target", target)),
+                best.get("confidence", 0),
+                _sanitize_log(best.get("reasoning", "")))
+
+    # Build modified step from suggestion
+    modified_step = {
+        **step,
+        "target": best.get("target", target),
+        "action_type": best.get("action_type", action_type),
+    }
+
+    retry_result = await _execute_step(
+        modified_step, step_index, ws_send, ws_receive_queue, app_url=app_url)
+
+    if retry_result.status == StepStatus.PASSED:
+        logger.info("Step %d: brainstorm suggestion worked", step_index)
+        return retry_result
+
+    logger.info("Step %d: brainstorm suggestion also failed", step_index)
+    return failed_result
 
 
 def _try_vision_fallback(app_url: str, target: str, response: dict,
