@@ -141,6 +141,17 @@ def compile_test_case(file: UploadFile):
     }
 
 
+class CompileStepsRequest(BaseModel):
+    steps: list[dict]
+
+
+@app.post("/test-cases/compile-steps")
+def compile_steps_json(req: CompileStepsRequest):
+    """Compile pre-parsed steps into executable format (for generated test cases)."""
+    compiled = compile_steps(req.steps)
+    return {"steps": compiled}
+
+
 class GenerateRequest(BaseModel):
     requirements: str
 

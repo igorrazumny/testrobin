@@ -38,6 +38,19 @@
     .actions { display:flex; gap:8px; margin-top:16px; }
     .hidden { display:none; }
     .file-info { color:#aaa; font-size:13px; margin-top:8px; }
+    .tab-bar { display:flex; gap:4px; margin-bottom:16px; }
+    .tab-btn { padding:8px 20px; border:none; border-radius:4px 4px 0 0; font-size:14px; font-weight:600; cursor:pointer; background:#1a1a2e; color:#aaa; transition:background 0.15s; }
+    .tab-btn.active { background:#4cc9f0; color:#0f0f1a; }
+    .tab-btn:hover:not(.active) { background:#222; }
+    .tc-card { background:#16213e; border-radius:6px; margin-bottom:8px; overflow:hidden; }
+    .tc-header { display:flex; align-items:center; padding:10px 12px; cursor:pointer; gap:8px; }
+    .tc-header:hover { background:rgba(76,201,240,0.05); }
+    .tc-title { flex:1; font-size:14px; }
+    .tc-body { padding:0 12px 12px; }
+    .cat-badge { font-size:11px; padding:2px 8px; border-radius:10px; font-weight:600; }
+    .cat-badge.happy_path { background:rgba(25,135,84,0.2); color:#75b798; }
+    .cat-badge.negative { background:rgba(220,53,69,0.2); color:#ea868f; }
+    .cat-badge.edge_case { background:rgba(255,193,7,0.2); color:#ffda6a; }
   </style>
 </head>
 <body>

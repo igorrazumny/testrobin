@@ -106,3 +106,21 @@ def test_compile_endpoint():
     assert len(data["steps"]) == 2
     assert data["steps"][0]["action_type"] == "click"
     assert data["steps"][1]["action_type"] == "type"
+
+
+def test_compile_steps_json_endpoint():
+    """POST /test-cases/compile-steps compiles JSON steps directly."""
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    client = TestClient(app)
+    steps = [
+        {"step_number": 1, "description": "Click Login button", "expected_result": "Page loads"},
+        {"step_number": 2, "description": 'Enter "admin" in username', "expected_result": "Field filled"},
+    ]
+    r = client.post("/test-cases/compile-steps", json={"steps": steps})
+    assert r.status_code == 200
+    data = r.json()
+    assert len(data["steps"]) == 2
+    assert data["steps"][0]["action_type"] == "click"
+    assert data["steps"][1]["action_type"] == "type"

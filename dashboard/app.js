@@ -13,6 +13,7 @@ function App() {
   const [dragOver, setDragOver] = useState(false);
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
+  const [activeTab, setActiveTab] = useState("upload");
   const fileRef = useRef(null);
 
   const handleUpload = useCallback(async (file) => {
@@ -36,24 +37,24 @@ function App() {
   }, []);
 
   const handleCompile = useCallback(async () => {
-    if (!fileRef.current?.files[0]) return;
+    if (!steps) return;
     setCompiling(true);
     setError(null);
     try {
-      const form = new FormData();
-      form.append("file", fileRef.current.files[0]);
-      const resp = await fetch(`${API_BASE}/test-cases/compile`, { method: "POST", body: form });
+      const resp = await fetch(`${API_BASE}/test-cases/compile-steps`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ steps }),
+      });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
-      setTitle(data.title);
-      setSourceFile(data.source_file);
       setSteps(data.steps || []);
     } catch (e) {
       setError(`Compile failed: ${e.message}`);
     } finally {
       setCompiling(false);
     }
-  }, []);
+  }, [steps]);
 
   const handleDrop = useCallback((e) => {
     e.preventDefault();
@@ -84,6 +85,12 @@ function App() {
     setRunId(null);
     setRunStatus(null);
     if (fileRef.current) fileRef.current.value = "";
+  }, []);
+
+  const handleAcceptGenerated = useCallback((tcTitle, tcSteps) => {
+    setTitle(tcTitle);
+    setSourceFile("generated");
+    setSteps(tcSteps);
   }, []);
 
   const handleExecute = useCallback(async (sessionId) => {
@@ -131,15 +138,25 @@ function App() {
       )}
 
       {!steps ? (
-        <UploadCard
-          fileRef={fileRef}
-          uploading={uploading}
-          dragOver={dragOver}
-          onDrop={handleDrop}
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onFileChange={handleFileChange}
-        />
+        <>
+          <div className="tab-bar">
+            <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
+            <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
+          </div>
+          {activeTab === "upload" ? (
+            <UploadCard
+              fileRef={fileRef}
+              uploading={uploading}
+              dragOver={dragOver}
+              onDrop={handleDrop}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onFileChange={handleFileChange}
+            />
+          ) : (
+            <GeneratePanel onAccept={handleAcceptGenerated} />
+          )}
+        </>
       ) : (
         <>
           <StepReview
@@ -302,6 +319,108 @@ function ExecutionPanel({ runStatus }) {
         </div>
       )}
     </div>
+  );
+}
+
+function GeneratePanel({ onAccept }) {
+  const [requirements, setRequirements] = useState("");
+  const [generating, setGenerating] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [expanded, setExpanded] = useState(null);
+
+  const handleGenerate = async () => {
+    if (!requirements.trim()) return;
+    setGenerating(true);
+    setError(null);
+    setResult(null);
+    try {
+      const resp = await fetch(`${API_BASE}/test-cases/generate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requirements }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      setResult(data);
+    } catch (e) {
+      setError(`Generation failed: ${e.message}`);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleReject = (index) => {
+    setResult((prev) => ({
+      ...prev,
+      test_cases: prev.test_cases.filter((_, i) => i !== index),
+      count: prev.count - 1,
+    }));
+    if (expanded === index) setExpanded(null);
+  };
+
+  return (
+    <>
+      <div className="card">
+        <h2>Generate from Requirements</h2>
+        <textarea
+          className="step-edit"
+          placeholder="Enter requirements (one per line)&#10;&#10;Example:&#10;1. The form should validate material IDs&#10;2. User must be able to search by batch number"
+          value={requirements}
+          onChange={(e) => setRequirements(e.target.value)}
+          rows={6}
+          style={{ resize: "vertical" }}
+        />
+        <div className="actions">
+          <button className="btn btn-primary" onClick={handleGenerate} disabled={generating || !requirements.trim()}>
+            {generating ? "Generating..." : "Generate Test Cases"}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
+          <p style={{ color: "#ea868f" }}>{error}</p>
+        </div>
+      )}
+
+      {result && result.test_cases.length > 0 && (
+        <div className="card">
+          <h2>{result.count} Test Cases Generated</h2>
+          <p className="file-info">Source: {result.source}</p>
+          {result.test_cases.map((tc, i) => (
+            <div key={i} className="tc-card">
+              <div className="tc-header" onClick={() => setExpanded(expanded === i ? null : i)}>
+                <span className={`cat-badge ${tc.category}`}>{tc.category.replace("_", " ")}</span>
+                <span className="tc-title">{tc.title}</span>
+                <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+              </div>
+              {expanded === i && (
+                <div className="tc-body">
+                  {tc.preconditions && <p className="file-info">Preconditions: {tc.preconditions}</p>}
+                  <ul className="step-list">
+                    {tc.steps.map((step, j) => (
+                      <li key={j} className="step-item">
+                        <div className="step-num">{step.step_number}</div>
+                        <div className="step-desc">
+                          {step.description}
+                          {step.expected_result && <div className="file-info">Expected: {step.expected_result}</div>}
+                          {step.test_data && <div className="file-info">Data: {step.test_data}</div>}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                  <div className="actions">
+                    <button className="btn btn-success" onClick={() => onAccept(tc.title, tc.steps)}>Accept</button>
+                    <button className="btn btn-danger" onClick={() => handleReject(i)}>Reject</button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </>
   );
 }
 
