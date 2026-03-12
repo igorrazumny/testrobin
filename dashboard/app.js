@@ -142,6 +142,7 @@ function App() {
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
+            <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
           </div>
           {activeTab === "upload" ? (
             <UploadCard
@@ -153,8 +154,10 @@ function App() {
               onDragLeave={() => setDragOver(false)}
               onFileChange={handleFileChange}
             />
-          ) : (
+          ) : activeTab === "generate" ? (
             <GeneratePanel onAccept={handleAcceptGenerated} />
+          ) : (
+            <GapAnalysisPanel />
           )}
         </>
       ) : (
@@ -420,6 +423,130 @@ function GeneratePanel({ onAccept }) {
           ))}
         </div>
       )}
+    </>
+  );
+}
+
+function GapAnalysisPanel() {
+  const [requirements, setRequirements] = useState("");
+  const [testCaseText, setTestCaseText] = useState("");
+  const [analyzing, setAnalyzing] = useState(false);
+  const [result, setResult] = useState(null);
+  const [error, setError] = useState(null);
+  const [expanded, setExpanded] = useState(null);
+
+  const handleAnalyze = async () => {
+    if (!requirements.trim()) return;
+    setAnalyzing(true);
+    setError(null);
+    setResult(null);
+    try {
+      const testCases = testCaseText.split("\n")
+        .filter((l) => l.trim())
+        .map((l) => ({ title: l.trim(), steps: [], category: "happy_path" }));
+      const resp = await fetch(`${API_BASE}/test-cases/gaps`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ requirements, test_cases: testCases }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      setResult(data);
+    } catch (e) {
+      setError(`Analysis failed: ${e.message}`);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
+
+  const s = result?.summary;
+  const covPct = s ? s.coverage_pct : 0;
+  const barColor = covPct >= 80 ? "#198754" : covPct >= 50 ? "#ffc107" : "#dc3545";
+
+  return (
+    <>
+      <div className="card">
+        <h2>Gap Analysis</h2>
+        <p className="file-info" style={{ marginBottom: "8px" }}>Compare requirements against existing test cases to find coverage gaps.</p>
+        <textarea
+          className="step-edit"
+          placeholder="Requirements (one per line)&#10;&#10;1. The form should validate material IDs&#10;2. User must be able to search by batch number"
+          value={requirements}
+          onChange={(e) => setRequirements(e.target.value)}
+          rows={5}
+          style={{ resize: "vertical", marginBottom: "8px" }}
+        />
+        <textarea
+          className="step-edit"
+          placeholder="Existing test case titles (one per line)&#10;&#10;Happy path: validate material ID&#10;Negative: reject invalid material ID"
+          value={testCaseText}
+          onChange={(e) => setTestCaseText(e.target.value)}
+          rows={4}
+          style={{ resize: "vertical" }}
+        />
+        <div className="actions">
+          <button className="btn btn-primary" onClick={handleAnalyze} disabled={analyzing || !requirements.trim()}>
+            {analyzing ? "Analyzing..." : "Analyze Coverage"}
+          </button>
+        </div>
+      </div>
+
+      {error && (
+        <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
+          <p style={{ color: "#ea868f" }}>{error}</p>
+        </div>
+      )}
+
+      {result && s && (
+        <div className="card">
+          <h2>Coverage: {covPct}%</h2>
+          <div className="cov-bar">
+            <div className="cov-bar-fill" style={{ width: `${covPct}%`, background: barColor }} />
+          </div>
+          <div className="cov-summary">
+            <div className="cov-stat"><div className="num">{s.total_requirements}</div><div className="label">Total</div></div>
+            <div className="cov-stat"><div className="num" style={{ color: "#75b798" }}>{s.fully_covered}</div><div className="label">Fully Covered</div></div>
+            <div className="cov-stat"><div className="num" style={{ color: "#ffda6a" }}>{s.partially_covered}</div><div className="label">Partial</div></div>
+            <div className="cov-stat"><div className="num" style={{ color: "#ea868f" }}>{s.not_covered}</div><div className="label">Not Covered</div></div>
+          </div>
+          <p className="file-info">Source: {result.source}</p>
+        </div>
+      )}
+
+      {result && result.coverage.map((item, i) => (
+        <div key={i} className="cov-item" onClick={() => setExpanded(expanded === i ? null : i)}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <span className={`cov-badge ${item.status}`}>{item.status.replace("_", " ")}</span>
+            <span className="cov-req">{item.requirement}</span>
+            <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+          </div>
+          {expanded === i && (
+            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #333" }}>
+              {item.covered_by.length > 0 && (
+                <p className="file-info">Covered by: {item.covered_by.join(", ")}</p>
+              )}
+              {item.missing_scenarios.length > 0 && (
+                <div style={{ marginTop: "4px" }}>
+                  <p style={{ fontSize: "12px", color: "#ea868f" }}>Missing:</p>
+                  <ul style={{ paddingLeft: "16px", fontSize: "12px", color: "#ea868f" }}>
+                    {item.missing_scenarios.map((m, j) => <li key={j}>{m}</li>)}
+                  </ul>
+                </div>
+              )}
+              {item.suggested_tests.length > 0 && (
+                <div style={{ marginTop: "4px" }}>
+                  <p style={{ fontSize: "12px", color: "#4cc9f0" }}>Suggested tests:</p>
+                  <ul style={{ paddingLeft: "16px", fontSize: "12px" }}>
+                    {item.suggested_tests.map((t, j) => (
+                      <li key={j}><span className={`cat-badge ${t.category}`}>{t.category.replace("_", " ")}</span> {t.title} — {t.reason}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      ))}
     </>
   );
 }
