@@ -301,6 +301,7 @@ class StartRunRequest(BaseModel):
     steps: list[dict]
     title: str = ""
     source_file: str = ""
+    app_url: str = ""
 
 
 @app.post("/runs/start")
@@ -317,7 +318,8 @@ async def start_run(req: StartRunRequest):
         return {"error": "No steps to execute"}
 
     run_id = str(uuid.uuid4())
-    run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps)
+    run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps,
+                       app_url=req.app_url)
 
     ws = active_connections[req.session_id]
     queue = session_queues.get(req.session_id)

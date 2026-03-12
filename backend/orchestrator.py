@@ -5,6 +5,8 @@ import logging
 import time
 from enum import Enum
 
+from backend.grounding import learn_selector, lookup_selector, record_failure, vision_fallback
+
 logger = logging.getLogger("testrobin")
 
 
@@ -56,10 +58,12 @@ class StepResult:
 class ExecutionRun:
     """Tracks the full execution of a test case."""
 
-    def __init__(self, run_id: str, session_id: str, steps: list[dict]):
+    def __init__(self, run_id: str, session_id: str, steps: list[dict],
+                 app_url: str = ""):
         self.run_id = run_id
         self.session_id = session_id
         self.steps = steps
+        self.app_url = app_url
         self.status = RunStatus.PENDING
         self.results: list[StepResult] = []
         self.current_step = 0
@@ -150,7 +154,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
-            result = await _execute_step(step, i + 1, ws_send, ws_receive_queue)
+            result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
+                                         app_url=run.app_url)
             run.results.append(result)
             if on_step_complete:
                 on_step_complete(step, result)
@@ -200,7 +205,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
 
 async def _execute_step(
-    step: dict, step_index: int, ws_send, ws_receive_queue
+    step: dict, step_index: int, ws_send, ws_receive_queue,
+    app_url: str = ""
 ) -> StepResult:
     """Execute a single step: send command, wait for result, retry on failure."""
     result = StepResult(step.get("step_number", step_index))
@@ -215,6 +221,19 @@ async def _execute_step(
         result.finished_at = time.time()
         return result
 
+    target = step.get("target", "")
+
+    # Grounding: look up a previously learned selector
+    grounded_selector = None
+    if app_url and target:
+        cached = lookup_selector(app_url, target)
+        if cached:
+            grounded_selector = cached["selector"]
+            logger.info("Step %d: grounding hit for '%s' -> '%s' (conf=%.2f)",
+                        step_index, _sanitize_log(target),
+                        _sanitize_log(grounded_selector),
+                        cached["confidence"])
+
     step_timeout = ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT)
 
     for attempt in range(MAX_RETRIES + 1):
@@ -228,12 +247,14 @@ async def _execute_step(
             await asyncio.sleep(delay)
 
         try:
+            # Use grounded selector if available, fall back to original target
+            effective_target = grounded_selector or target
             command = {
                 "type": "execute_action",
                 "step": step.get("step_number", step_index),
                 "action": {
                     "action_type": action_type,
-                    "target": step.get("target", ""),
+                    "target": effective_target,
                     "value": step.get("value"),
                 },
             }
@@ -273,6 +294,13 @@ async def _execute_step(
                     result.error = f"Expected result not met: {expected}"
                 else:
                     result.status = StepStatus.PASSED
+                    # Grounding: learn the selector that worked
+                    if app_url and target:
+                        learn_selector(
+                            app_url=app_url, target=target,
+                            selector=effective_target,
+                            strategy="dom" if not grounded_selector else "cached",
+                        )
                 result.finished_at = time.time()
                 return result
 
@@ -282,6 +310,10 @@ async def _execute_step(
                              or f"{status}: {step.get('target', '?')}")
                 result.status = StepStatus.FAILED
                 result.error = error_msg
+                # Grounding: record failure + try vision fallback
+                if app_url and target:
+                    record_failure(app_url, target)
+                    _try_vision_fallback(app_url, target, response, result)
                 result.finished_at = time.time()
                 return result
 
@@ -293,6 +325,9 @@ async def _execute_step(
                     continue
                 result.status = StepStatus.FAILED
                 result.error = error_msg
+                # Grounding: record failure after all retries exhausted
+                if app_url and target:
+                    record_failure(app_url, target)
                 result.finished_at = time.time()
                 return result
 
@@ -316,6 +351,32 @@ async def _execute_step(
     result.error = "Exhausted retries"
     result.finished_at = time.time()
     return result
+
+
+def _try_vision_fallback(app_url: str, target: str, response: dict,
+                         result: StepResult) -> None:
+    """Attempt vision fallback when DOM-based grounding fails.
+
+    If the extension provided a screenshot in the response, use vision AI
+    to find the element. Stores the suggestion in result_data for the
+    next retry or manual review.
+    """
+    evidence = response.get("evidence", {})
+    screenshot = evidence.get("after_screenshot") or evidence.get("before_screenshot")
+    if not screenshot or "," not in screenshot:
+        return
+
+    # Extract base64 data (strip data URL prefix)
+    b64_data = screenshot.split(",", 1)[1]
+    vision_result = vision_fallback(b64_data, target)
+    if vision_result.get("found"):
+        logger.info("Vision fallback found '%s': %s",
+                    _sanitize_log(target),
+                    _sanitize_log(vision_result.get("suggested_selector", "")))
+        # Store vision suggestion in result_data for downstream use
+        if result.result_data is None:
+            result.result_data = {}
+        result.result_data["vision_suggestion"] = vision_result
 
 
 async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_TIMEOUT) -> dict | None:
