@@ -1,5 +1,12 @@
 # TestRobin production container — Cloud Run (single worker for WebSocket state)
 
+# Stage 1: Compile JSX → plain JS
+FROM node:20-slim AS jsx-build
+WORKDIR /build
+COPY dashboard/app.js .
+RUN npx --yes @babel/cli@7 --presets=@babel/preset-react@7 app.js -o app.compiled.js
+
+# Stage 2: Python app
 FROM python:3.11-slim
 
 WORKDIR /app
@@ -7,14 +14,10 @@ WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Pre-compile JSX → plain JS (eliminates runtime Babel dependency)
-RUN pip install --no-cache-dir nodeenv && nodeenv --prebuilt -p && npm install -g @babel/cli @babel/core @babel/preset-react
-
 COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
+COPY --from=jsx-build /build/app.compiled.js /app/dashboard/app.compiled.js
 COPY VERSION /app/
-
-RUN npx babel /app/dashboard/app.js --presets=@babel/preset-react -o /app/dashboard/app.compiled.js
 
 RUN mkdir -p /app/data/traces /app/data/datasets /app/data/corrections
 
