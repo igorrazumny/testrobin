@@ -419,12 +419,12 @@ def get_report(run_id: str):
     if not record:
         return {"error": f"No evidence record for run: {run_id}"}
 
-    docx_bytes = generate_report(record)
-    filename = f"testrobin_evidence_{run_id[:8]}.docx"
+    pdf_bytes = generate_report(record)
+    filename = f"testrobin_evidence_{run_id[:8]}.pdf"
 
     return Response(
-        content=docx_bytes,
-        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        content=pdf_bytes,
+        media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
