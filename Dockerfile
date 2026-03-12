@@ -3,8 +3,9 @@
 # Stage 1: Compile JSX → plain JS
 FROM node:20-slim AS jsx-build
 WORKDIR /build
+RUN npm install @babel/cli @babel/core @babel/preset-react
 COPY dashboard/app.js .
-RUN npx --yes @babel/cli@7 --presets=@babel/preset-react@7 app.js -o app.compiled.js
+RUN npx babel app.js --presets=@babel/preset-react -o app.compiled.js
 
 # Stage 2: Python app
 FROM python:3.11-slim
