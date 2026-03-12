@@ -381,6 +381,24 @@ async def start_run(req: StartRunRequest):
     return {"run_id": run_id, "status": "started", "total_steps": len(req.steps)}
 
 
+@app.get("/runs")
+def list_runs():
+    """List all execution runs with status summary."""
+    runs = sorted(active_runs.values(),
+                  key=lambda r: r.started_at or 0, reverse=True)
+    return {
+        "runs": [{
+            "run_id": r.run_id,
+            "session_id": r.session_id,
+            "status": r.status.value,
+            "total_steps": len(r.steps),
+            "started_at": r.started_at,
+            "finished_at": r.finished_at,
+            "summary": r._summary(),
+        } for r in runs],
+    }
+
+
 @app.get("/runs/{run_id}")
 def get_run(run_id: str):
     """Get the status and results of an execution run."""

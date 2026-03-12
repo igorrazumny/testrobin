@@ -143,6 +143,7 @@ function App() {
             <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
             <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
+            <button className={`tab-btn ${activeTab === "history" ? "active" : ""}`} onClick={() => setActiveTab("history")}>Run History</button>
           </div>
           {activeTab === "upload" ? (
             <UploadCard
@@ -156,8 +157,10 @@ function App() {
             />
           ) : activeTab === "generate" ? (
             <GeneratePanel onAccept={handleAcceptGenerated} />
-          ) : (
+          ) : activeTab === "gaps" ? (
             <GapAnalysisPanel />
+          ) : (
+            <RunHistoryPanel />
           )}
         </>
       ) : (
@@ -586,6 +589,86 @@ function GapAnalysisPanel() {
                   </ul>
                 </div>
               )}
+            </div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
+function RunHistoryPanel() {
+  const [runs, setRuns] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [expanded, setExpanded] = useState(null);
+
+  useEffect(() => {
+    setLoading(true);
+    fetch(`${API_BASE}/runs`)
+      .then((r) => r.json())
+      .then((data) => { setRuns(data.runs || []); setLoading(false); })
+      .catch((e) => { setError(`Failed to load runs: ${e.message}`); setLoading(false); });
+  }, []);
+
+  const fmtTime = (ts) => {
+    if (!ts) return "—";
+    const d = new Date(ts * 1000);
+    return d.toLocaleString();
+  };
+
+  const statusColor = (s) => {
+    if (s === "completed") return "#75b798";
+    if (s === "aborted") return "#ea868f";
+    if (s === "running") return "#4cc9f0";
+    return "#aaa";
+  };
+
+  const handleDownload = async (runId) => {
+    try {
+      const resp = await fetch(`${API_BASE}/reports/${runId}`);
+      if (!resp.ok) return;
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `testrobin_evidence_${runId.slice(0, 8)}.docx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) { /* ignore */ }
+  };
+
+  if (loading) return <div className="card"><p>Loading runs...</p></div>;
+  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#ea868f" }}>{error}</p></div>;
+  if (!runs || runs.length === 0) return <div className="card"><p style={{ color: "#aaa" }}>No runs yet. Execute a test case to see history here.</p></div>;
+
+  return (
+    <>
+      <div className="card">
+        <h2>Run History ({runs.length})</h2>
+      </div>
+      {runs.map((run, i) => (
+        <div key={run.run_id} className="hist-item" onClick={() => setExpanded(expanded === i ? null : i)}>
+          <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+            <span className="status-badge" style={{ background: "rgba(0,0,0,0.2)", color: statusColor(run.status) }}>{run.status}</span>
+            <span style={{ flex: 1, fontSize: "14px" }}>{run.run_id.slice(0, 8)}</span>
+            <span style={{ fontSize: "12px", color: "#aaa" }}>{run.total_steps} steps</span>
+            <span style={{ fontSize: "12px", color: "#aaa" }}>{fmtTime(run.started_at)}</span>
+            <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+          </div>
+          {expanded === i && (
+            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #333" }}>
+              <p className="file-info">Session: {run.session_id}</p>
+              <p className="file-info">Started: {fmtTime(run.started_at)}</p>
+              <p className="file-info">Finished: {fmtTime(run.finished_at)}</p>
+              {run.summary && (
+                <p className="file-info">
+                  {run.summary.passed} passed, {run.summary.failed} failed, {run.summary.skipped} skipped, {run.summary.errors} errors
+                </p>
+              )}
+              <div className="actions" style={{ marginTop: "8px" }}>
+                <button className="btn btn-primary" onClick={(e) => { e.stopPropagation(); handleDownload(run.run_id); }}>Download Report</button>
+              </div>
             </div>
           )}
         </div>
