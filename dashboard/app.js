@@ -147,7 +147,7 @@ function App() {
     <div className="app">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "24px" }}>
         <h1 style={{ marginBottom: 0 }}>TestRobin</h1>
-        <span style={{ color: "#666", fontSize: "12px" }}>v{appVersion}</span>
+        <span style={{ color: "#444", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
       </div>
 
       {error && (
@@ -280,16 +280,23 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
         )}
         {hasCompiled && (
           <>
-            <input
-              className="step-edit"
-              placeholder="Session ID (from extension)"
-              value={sessionId}
-              onChange={(e) => setSessionId(e.target.value)}
-              style={{ width: "220px" }}
-            />
-            <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId}>
-              Execute
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: 1 }}>
+              <input
+                className="step-edit"
+                placeholder="Session ID (from extension)"
+                value={sessionId}
+                onChange={(e) => setSessionId(e.target.value)}
+                style={{ width: "220px" }}
+              />
+              <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId}>
+                Execute
+              </button>
+            </div>
+            {!sessionId && (
+              <div style={{ fontSize: "12px", color: "#aaa", marginTop: "4px", width: "100%" }}>
+                To execute: install the TestRobin Chrome Extension, open the target page, and enter the session ID shown in the extension popup.
+              </div>
+            )}
           </>
         )}
         <button className="btn btn-secondary" onClick={onReset}>Upload New</button>
