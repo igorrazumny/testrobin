@@ -538,10 +538,109 @@ function findByFuzzyMatch(target) {
   return bestEl;
 }
 
+// --- Visual Observation Mode ---
+
+function getSpeedSettings() {
+  if (window.__testrobin && window.__testrobin.getSpeed) {
+    return window.__testrobin.getSpeed();
+  }
+  return { highlight: 800, afterAction: 400 };
+}
+
+function _injectHighlightStyles() {
+  if (document.getElementById("testrobin-highlight-styles")) return;
+  const style = document.createElement("style");
+  style.id = "testrobin-highlight-styles";
+  style.textContent = `
+    @keyframes testrobin-pulse {
+      0% { box-shadow: 0 0 0 3px rgba(0, 200, 255, 0.7); }
+      50% { box-shadow: 0 0 0 6px rgba(0, 200, 255, 0.3); }
+      100% { box-shadow: 0 0 0 3px rgba(0, 200, 255, 0.7); }
+    }
+    .testrobin-highlight {
+      outline: 2px solid #00c8ff !important;
+      outline-offset: 2px !important;
+      animation: testrobin-pulse 0.6s ease-in-out 2 !important;
+      transition: outline 0.2s ease !important;
+    }
+    .testrobin-highlight-success {
+      outline: 2px solid #19875480 !important;
+      outline-offset: 2px !important;
+    }
+    #testrobin-cursor {
+      position: fixed;
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      background: rgba(0, 200, 255, 0.5);
+      border: 2px solid #00c8ff;
+      pointer-events: none;
+      z-index: 2147483646;
+      transition: all 0.4s cubic-bezier(0.25, 0.1, 0.25, 1);
+      opacity: 0;
+    }
+    #testrobin-cursor.visible { opacity: 1; }
+    #testrobin-cursor.click {
+      transform: scale(0.6);
+      background: rgba(0, 200, 255, 0.8);
+    }
+  `;
+  document.head.appendChild(style);
+}
+
+function _getCursor() {
+  let cursor = document.getElementById("testrobin-cursor");
+  if (!cursor) {
+    cursor = document.createElement("div");
+    cursor.id = "testrobin-cursor";
+    document.body.appendChild(cursor);
+  }
+  return cursor;
+}
+
+async function highlightElement(el) {
+  _injectHighlightStyles();
+
+  // Smooth scroll to element
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  await new Promise(r => setTimeout(r, 300));
+
+  // Move visual cursor to element
+  const rect = el.getBoundingClientRect();
+  const cursor = _getCursor();
+  cursor.style.left = (rect.left + rect.width / 2 - 10) + "px";
+  cursor.style.top = (rect.top + rect.height / 2 - 10) + "px";
+  cursor.classList.add("visible");
+
+  // Highlight the element
+  el.classList.add("testrobin-highlight");
+
+  // Pause so user can see what will be acted on
+  const speed = getSpeedSettings();
+  await new Promise(r => setTimeout(r, speed.highlight));
+}
+
+function removeHighlight(el) {
+  el.classList.remove("testrobin-highlight");
+  el.classList.add("testrobin-highlight-success");
+  const cursor = document.getElementById("testrobin-cursor");
+  if (cursor) cursor.classList.remove("visible");
+  // Clean up after animation
+  setTimeout(() => {
+    el.classList.remove("testrobin-highlight-success");
+  }, 1000);
+}
+
+async function animateClick(el) {
+  const cursor = _getCursor();
+  cursor.classList.add("click");
+  await new Promise(r => setTimeout(r, 150));
+  cursor.classList.remove("click");
+}
+
 // --- DOM Actions ---
 
 function doClick(el) {
-  el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
   // Full mouse event sequence for React/Vue/Angular compatibility
   const opts = { bubbles: true, cancelable: true, view: window };
@@ -555,7 +654,6 @@ function doType(el, value) {
   if (!value && value !== "") {
     return { status: "failed", action_type: "type", note: "no value provided to type" };
   }
-  el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
   setNativeValue(el, value);
   el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -569,7 +667,6 @@ function doScroll(el) {
 }
 
 function doSelect(el, value) {
-  el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
   setNativeValue(el, value);
   el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -577,7 +674,6 @@ function doSelect(el, value) {
 }
 
 function doClear(el) {
-  el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
   setNativeValue(el, '');
   el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -599,11 +695,38 @@ function setNativeValue(el, value) {
 // --- Screenshot + Execute ---
 
 async function captureAndExecute(action, stepNum) {
+  const speed = getSpeedSettings();
+  const actionType = action.action_type;
+
+  // For element-based actions, find and highlight before capturing
+  let targetEl = null;
+  if (!["navigate", "wait", "verify"].includes(actionType)) {
+    const target = action.target;
+    targetEl = target ? findElement(target) : null;
+    if (targetEl && speed.highlight > 0) {
+      await highlightElement(targetEl);
+    }
+  }
+
   const beforeShot = await requestScreenshot();
   const beforeDom = readPageState();
+
+  // Execute the action
   const result = await executeAction(action);
-  // Small delay to let UI update after action
-  await new Promise((r) => setTimeout(r, 200));
+
+  // Animate click feedback
+  if (targetEl && actionType === "click" && speed.highlight > 0) {
+    await animateClick(targetEl);
+  }
+
+  // Clean up highlight
+  if (targetEl) {
+    removeHighlight(targetEl);
+  }
+
+  // Delay after action so user can see the result
+  await new Promise((r) => setTimeout(r, speed.afterAction));
+
   const afterShot = await requestScreenshot();
   const afterDom = readPageState();
   result.evidence = {
