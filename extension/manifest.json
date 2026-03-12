@@ -10,8 +10,7 @@
     "tabs"
   ],
   "host_permissions": [
-    "https://testrobin.ai/*",
-    "http://localhost:8100/*"
+    "<all_urls>"
   ],
   "background": {
     "service_worker": "background.js"

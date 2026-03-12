@@ -5,7 +5,7 @@
  * between backend and content scripts.
  */
 
-const DEFAULT_WS_URL = "ws://localhost:8100/ws";
+const DEFAULT_WS_URL = "wss://testrobin.9robots.ai/ws";
 
 let ws = null;
 let activeTabId = null;
@@ -34,6 +34,13 @@ async function connect() {
     console.log("[TestRobin] Connected to backend");
     sendToBackend({ type: "register", session_id: sessionId });
     updateBadge("ON", "#4CAF50");
+    // Keep MV3 service worker alive with periodic pings
+    if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
+    globalThis._keepAlive = setInterval(() => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ping" }));
+      }
+    }, 20000);
   };
 
   ws.onmessage = (event) => {
@@ -49,6 +56,7 @@ async function connect() {
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
     updateBadge("OFF", "#F44336");
+    if (typeof _keepAlive !== "undefined") clearInterval(globalThis._keepAlive);
     if (!intentionalDisconnect) {
       setTimeout(connect, 3000);
     }
@@ -75,7 +83,9 @@ function routeToContentScript(msg) {
     console.warn("[TestRobin] No active tab set, cannot route message");
     return;
   }
-  chrome.tabs.sendMessage(activeTabId, msg);
+  chrome.tabs.sendMessage(activeTabId, msg).catch((err) => {
+    console.warn("[TestRobin] Failed to route to tab", activeTabId, ":", err.message);
+  });
 }
 
 // Listen for messages from content scripts and popup
@@ -83,6 +93,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "set_active_tab") {
     activeTabId = sender.tab ? sender.tab.id : msg.tabId;
     console.log("[TestRobin] Active tab set:", activeTabId);
+    // Re-inject content scripts to ensure fresh connection after extension reload
+    if (activeTabId) {
+      injectContentScripts(activeTabId);
+    }
     sendResponse({ ok: true });
     return;
   }
@@ -125,11 +139,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
+// --- Content Script Injection ---
+
+async function injectContentScripts(tabId) {
+  try {
+    // Check if content script is already alive on this tab
+    const response = await chrome.tabs.sendMessage(tabId, { type: "ping" })
+      .catch(() => null);
+    if (response && response.type === "pong") {
+      console.log("[TestRobin] Content script already active on tab", tabId);
+      return;
+    }
+  } catch {
+    // No response — need to inject
+  }
+
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tabId },
+      files: ["overlay.js", "content.js"],
+    });
+    console.log("[TestRobin] Content scripts injected into tab", tabId);
+  } catch (err) {
+    console.warn("[TestRobin] Failed to inject content scripts:", err.message);
+  }
+}
+
 // --- Screenshot Capture ---
 
 async function captureScreenshot() {
   if (!activeTabId) return null;
   try {
+    // Ensure the target tab is visible before capture
+    await chrome.tabs.update(activeTabId, { active: true });
+    await new Promise(r => setTimeout(r, 150));
     const dataUrl = await chrome.tabs.captureVisibleTab(null, {
       format: "png",
     });
