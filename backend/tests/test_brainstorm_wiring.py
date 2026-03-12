@@ -13,7 +13,7 @@ from backend.orchestrator import (
 )
 
 
-def _make_step(num, action="click", target="Submit button", value=None):
+def _make_step(num, action="click", target="Next button", value=None):
     return {
         "step_number": num,
         "intent": f"Click {target}",
@@ -93,7 +93,7 @@ async def test_brainstorm_suggestion_retried_and_succeeds(mock_lookup, mock_bs, 
         }],
         "analysis": "Original target too vague",
     }
-    steps = [_make_step(1, target="Submit")]
+    steps = [_make_step(1, target="Next")]
     run = ExecutionRun("r-bs3", "s1", steps, app_url="https://app.example.com")
     sender = FakeSender()
     queue = _q([

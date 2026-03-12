@@ -248,7 +248,7 @@ async def websocket_endpoint(ws: WebSocket):
                 logger.info("%s registered: %s", agent_type.title(), session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
-            elif msg_type in ("action_result", "dom_state"):
+            elif msg_type in ("action_result", "dom_state", "hitl_response"):
                 # Route to orchestrator queue
                 queue = session_queues.get(session_id)
                 if queue:
@@ -347,7 +347,10 @@ async def start_run(req: StartRunRequest):
         # Preserve extension evidence (screenshots, DOM) if available
         if result.result_data:
             result_data["evidence"] = result.result_data.get("evidence", {})
-        record.add_step_evidence(step, result_data)
+        ev = record.add_step_evidence(step, result_data)
+        # Record HITL intervention in evidence for ALCOA+ audit trail
+        if result.result_data and result.result_data.get("hitl_intervention"):
+            ev.hitl_intervention = result.result_data["hitl_intervention"]
 
     # Launch orchestrator in background task, save trace on completion
     async def _run_and_trace():

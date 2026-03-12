@@ -123,11 +123,27 @@ VALID_ACTIONS = set(ACTION_TIMEOUTS.keys())
 TRANSIENT_ERRORS = {"timeout", "network_error", "connection_lost"}
 PERMANENT_ERRORS = {"element_not_found", "invalid_selector", "action_not_supported"}
 
+# Destructive action keywords that trigger HITL confirmation gates (TR-804)
+DESTRUCTIVE_KEYWORDS = {
+    "submit", "delete", "remove", "approve", "reject",
+    "publish", "release", "sign", "finalize",
+}
+HITL_TIMEOUT = 300  # 5 minutes for human to respond
+
 
 def _sanitize_log(value: str, max_len: int = 100) -> str:
     """Sanitize user-provided strings for safe logging."""
     safe = value.replace("\n", " ").replace("\r", "")
     return safe[:max_len] if len(safe) > max_len else safe
+
+
+def _is_destructive(step: dict) -> bool:
+    """Check if a step requires human confirmation before execution."""
+    if step.get("destructive"):
+        return True
+    text = (step.get("intent", "") + " " + step.get("target", "")).lower()
+    words = set(text.replace("-", " ").replace("_", " ").split())
+    return bool(words & DESTRUCTIVE_KEYWORDS)
 
 
 async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
@@ -155,6 +171,26 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
+
+            # TR-804: Confirmation gate for destructive actions
+            hitl_decision = None
+            if _is_destructive(step):
+                hitl_decision = await _request_confirmation(
+                    i + 1, step, ws_send, ws_receive_queue)
+                if hitl_decision != "confirm":
+                    result = StepResult(step.get("step_number", i + 1))
+                    result.status = StepStatus.SKIPPED
+                    result.error = f"HITL: user chose '{hitl_decision}'"
+                    result.started_at = time.time()
+                    result.finished_at = time.time()
+                    result.result_data = {
+                        "hitl_intervention": {"decision": hitl_decision}
+                    }
+                    run.results.append(result)
+                    if on_step_complete:
+                        on_step_complete(step, result)
+                    continue
+
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
                                          app_url=run.app_url)
 
@@ -162,6 +198,12 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             if result.status == StepStatus.FAILED and run.app_url:
                 result = await _brainstorm_retry(
                     step, i + 1, result, ws_send, ws_receive_queue, run.app_url)
+
+            # Record HITL confirmation in result for evidence trail
+            if hitl_decision == "confirm":
+                if result.result_data is None:
+                    result.result_data = {}
+                result.result_data["hitl_intervention"] = {"decision": "confirm"}
 
             run.results.append(result)
             if on_step_complete:
@@ -412,6 +454,70 @@ async def _brainstorm_retry(
 
     logger.info("Step %d: brainstorm suggestion also failed", step_index)
     return failed_result
+
+
+async def _request_confirmation(
+    step_index: int, step: dict, ws_send, ws_receive_queue,
+) -> str:
+    """Send HITL confirmation request and wait for user decision.
+
+    Returns: "confirm", "skip", or "take_over"
+    """
+    prompt = (f"{step.get('action_type', 'click')} "
+              f"'{step.get('target', '?')}' — "
+              f"{step.get('intent', 'Destructive action')}")
+
+    await ws_send({
+        "type": "hitl_confirm",
+        "step": step.get("step_number", step_index),
+        "prompt": prompt,
+    })
+    logger.info("Step %d: HITL confirmation requested (destructive action)",
+                step_index)
+
+    decision = await _wait_for_hitl_response(
+        step.get("step_number", step_index), ws_receive_queue,
+        timeout=HITL_TIMEOUT)
+
+    if decision is None:
+        logger.warning("Step %d: HITL confirmation timed out, skipping",
+                       step_index)
+        return "skip"
+
+    logger.info("Step %d: HITL decision: %s", step_index, decision)
+    return decision
+
+
+async def _wait_for_hitl_response(
+    step_number: int, queue, timeout: int = HITL_TIMEOUT,
+) -> str | None:
+    """Wait for hitl_response matching step_number. Returns decision or None."""
+    deadline = time.time() + timeout
+    stashed = []
+
+    try:
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+
+            msg_type = msg.get("type", "")
+            msg_step = msg.get("step")
+
+            if msg_type == "hitl_response" and msg_step == step_number:
+                return msg.get("decision", "skip")
+
+            stashed.append(msg)
+
+        return None
+    finally:
+        for m in stashed:
+            queue.put_nowait(m)
 
 
 def _try_vision_fallback(app_url: str, target: str, response: dict,
