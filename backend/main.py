@@ -1,6 +1,7 @@
 """TestRobin Backend — FastAPI application."""
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -404,6 +405,36 @@ def get_report(run_id: str):
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@app.get("/evidence/{run_id}")
+def get_evidence_json(run_id: str):
+    """Get evidence summary for a run (without raw screenshot data)."""
+    record = active_evidence.get(run_id)
+    if not record:
+        return {"error": f"No evidence for run: {run_id}"}
+    return record.to_dict()
+
+
+@app.get("/evidence/{run_id}/screenshots/{step_num}/{phase}")
+def get_screenshot(run_id: str, step_num: int, phase: str):
+    """Get a screenshot image for a specific step (before or after)."""
+    if phase not in ("before", "after"):
+        return {"error": "Phase must be 'before' or 'after'"}
+    record = active_evidence.get(run_id)
+    if not record:
+        return {"error": "No evidence"}
+    for s in record.steps:
+        if s.step_number == step_num:
+            shot = s.before_screenshot if phase == "before" else s.after_screenshot
+            if shot and "," in shot:
+                b64_data = shot.split(",", 1)[1]
+                return Response(
+                    content=base64.b64decode(b64_data),
+                    media_type="image/png",
+                )
+            return {"error": "No screenshot"}
+    return {"error": "Step not found"}
 
 
 # --- Parallel execution endpoint (TR-606) ---

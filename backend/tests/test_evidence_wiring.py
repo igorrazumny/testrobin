@@ -248,3 +248,53 @@ def test_reports_endpoint_404_without_evidence():
     r = client.get("/reports/nonexistent-run")
     assert r.status_code == 200
     assert "error" in r.json()
+
+
+def test_evidence_json_endpoint():
+    """GET /evidence/{run_id} returns evidence summary."""
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    run_id = "test-evidence-json"
+    record = EvidenceRecord(run_id=run_id, title="Test", source_file="test.csv")
+    record.add_step_evidence(_make_step(1), {"status": "done", "evidence": {}})
+    record.finalize()
+    active_evidence[run_id] = record
+
+    client = TestClient(app)
+    r = client.get(f"/evidence/{run_id}")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["run_id"] == run_id
+    assert len(data["steps"]) == 1
+    assert data["overall_status"] == "passed"
+
+    del active_evidence[run_id]
+
+
+def test_screenshot_endpoint_returns_image():
+    """GET /evidence/{run_id}/screenshots/{step}/{phase} returns PNG."""
+    from fastapi.testclient import TestClient
+    from backend.main import app
+
+    run_id = "test-screenshot-ep"
+    record = EvidenceRecord(run_id=run_id, title="Test", source_file="test.csv")
+    record.add_step_evidence(_make_step(1), {
+        "status": "done",
+        "evidence": {
+            "before_screenshot": "data:image/png;base64,aGVsbG8=",
+            "after_screenshot": "data:image/png;base64,d29ybGQ=",
+        },
+    })
+    active_evidence[run_id] = record
+
+    client = TestClient(app)
+    r = client.get(f"/evidence/{run_id}/screenshots/1/before")
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/png"
+    assert r.content == b"hello"
+
+    r2 = client.get(f"/evidence/{run_id}/screenshots/1/after")
+    assert r2.content == b"world"
+
+    del active_evidence[run_id]

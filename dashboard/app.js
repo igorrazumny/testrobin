@@ -278,9 +278,21 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
 
 function ExecutionPanel({ runStatus }) {
   const { status, current_step, total_steps, results, summary, run_id } = runStatus;
+  const [evidence, setEvidence] = useState(null);
+  const [expandedStep, setExpandedStep] = useState(null);
   const pct = total_steps > 0 ? ((results?.length || 0) / total_steps) * 100 : 0;
   const isDone = status === "completed" || status === "aborted";
   const statusClass = isDone ? (summary?.failed > 0 ? "failed" : "passed") : "running";
+
+  useEffect(() => {
+    if (!run_id || !isDone) return;
+    fetch(`${API_BASE}/evidence/${run_id}`)
+      .then((r) => r.json())
+      .then((data) => { if (!data.error) setEvidence(data); })
+      .catch(() => {});
+  }, [run_id, isDone]);
+
+  const getStepEv = (stepNum) => evidence?.steps?.find((s) => s.step_number === stepNum);
 
   const handleDownload = async () => {
     try {
@@ -309,13 +321,44 @@ function ExecutionPanel({ runStatus }) {
       <div style={{ height: "4px", background: "#333", borderRadius: "2px", marginBottom: "12px" }}>
         <div style={{ height: "100%", width: `${pct}%`, background: "#4cc9f0", transition: "width 0.3s" }} />
       </div>
-      {results && results.map((r, i) => (
-        <div key={i} className="step-item">
-          <div className="step-num">{r.step_number}</div>
-          <div className="step-desc">{r.status}</div>
-          {r.error && <span style={{ color: "#ea868f", fontSize: "12px" }}>{r.error}</span>}
-        </div>
-      ))}
+      {results && results.map((r, i) => {
+        const ev = getStepEv(r.step_number);
+        const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
+        return (
+          <div key={i}>
+            <div className="step-item" onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}
+                 style={{ cursor: hasShots ? "pointer" : "default" }}>
+              <div className="step-num">{r.step_number}</div>
+              <div className="step-desc">
+                {r.status}
+                {hasShots && <span className="ev-icon" title="Screenshots available">[img]</span>}
+              </div>
+              {r.error && <span style={{ color: "#ea868f", fontSize: "12px" }}>{r.error}</span>}
+            </div>
+            {expandedStep === i && ev && (
+              <div className="ev-detail">
+                <div className="ev-shots">
+                  {ev.has_before_screenshot && (
+                    <div className="ev-shot">
+                      <div className="ev-label">Before</div>
+                      <img src={`${API_BASE}/evidence/${run_id}/screenshots/${r.step_number}/before`} alt="Before" />
+                    </div>
+                  )}
+                  {ev.has_after_screenshot && (
+                    <div className="ev-shot">
+                      <div className="ev-label">After</div>
+                      <img src={`${API_BASE}/evidence/${run_id}/screenshots/${r.step_number}/after`} alt="After" />
+                    </div>
+                  )}
+                </div>
+                {ev.hitl_intervention && (
+                  <p className="file-info">HITL: {ev.hitl_intervention.decision}</p>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
       {isDone && (
         <div className="actions" style={{ marginTop: "12px" }}>
           <button className="btn btn-primary" onClick={handleDownload}>Download Report</button>
