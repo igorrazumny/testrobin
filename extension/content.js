@@ -152,18 +152,29 @@ function getBoundingInfo(el) {
 
 // --- Action Execution ---
 
-function executeAction(action) {
+async function executeAction(action) {
   const actionType = action.action_type;
   const target = action.target;
   const value = action.value;
 
-  // Find the target element
-  const el = findElement(target);
-  if (!el) {
-    return { status: "element_not_found", target: target };
-  }
-
   try {
+    // Actions that don't need element lookup
+    if (actionType === "navigate") {
+      return doNavigate(target);
+    }
+    if (actionType === "wait") {
+      return await doWait(target, action.expected_result);
+    }
+    if (actionType === "verify") {
+      return doVerify(target, action.expected_result);
+    }
+
+    // Actions that need a DOM element
+    const el = findElement(target);
+    if (!el) {
+      return { status: "element_not_found", target: target };
+    }
+
     switch (actionType) {
       case "click":
         return doClick(el);
@@ -183,6 +194,146 @@ function executeAction(action) {
   }
 }
 
+function doNavigate(target) {
+  // Extract URL from target
+  const urlMatch = target.match(/https?:\/\/[^\s"']+/);
+  const url = urlMatch ? urlMatch[0] : target;
+
+  // If already on this page, pass
+  if (window.location.href.startsWith(url) || window.location.origin === url) {
+    return { status: "done", action_type: "navigate", note: "already on page" };
+  }
+
+  // Never navigate away from the TestRobin dashboard — open in a new tab instead
+  const currentUrl = window.location.href.toLowerCase();
+  if (currentUrl.includes("testrobin") && !url.toLowerCase().includes("testrobin")) {
+    window.open(url, "_blank");
+    return { status: "done", action_type: "navigate", url: url,
+             note: "opened in new tab (preserved dashboard)" };
+  }
+
+  window.location.href = url;
+  return { status: "done", action_type: "navigate", url: url };
+}
+
+async function doWait(target, expectedResult) {
+  // Parse timeout from target/expected (default 30s, max 120s)
+  const timeoutMatch = (target || "").match(/(\d+)\s*seconds?/i) ||
+                       (expectedResult || "").match(/(\d+)\s*seconds?/i);
+  const timeoutMs = Math.min((timeoutMatch ? parseInt(timeoutMatch[1]) : 30) * 1000, 120000);
+  const pollIntervalMs = 2000;
+  const startTime = Date.now();
+
+  // Snapshot initial state to detect changes
+  const initialElementCount = document.querySelectorAll("*").length;
+
+  while (Date.now() - startTime < timeoutMs) {
+    const result = checkWaitCondition(target, expectedResult, initialElementCount);
+    if (result.met) {
+      return { status: "done", action_type: "wait", note: result.note,
+               elapsed_ms: Date.now() - startTime };
+    }
+    await new Promise(r => setTimeout(r, pollIntervalMs));
+  }
+
+  return { status: "failed", action_type: "wait",
+           note: "timed out after " + (timeoutMs / 1000) + "s — condition not met",
+           elapsed_ms: Date.now() - startTime };
+}
+
+function checkWaitCondition(target, expectedResult, initialElementCount) {
+  const bodyText = document.body.innerText || "";
+  const targetLower = (target || "").toLowerCase();
+
+  // Check for response-like elements (chat messages, response containers)
+  const responseSelectors = [
+    "[class*='response']", "[class*='message']", "[class*='answer']",
+    "[class*='reply']", "[class*='chat-bubble']", "[class*='output']",
+    "[role='article']", "[data-message]", "[class*='markdown']",
+    "[class*='assistant']", "[class*='bot']"
+  ];
+  const responseEls = responseSelectors.flatMap(sel => {
+    try { return [...document.querySelectorAll(sel)]; } catch { return []; }
+  });
+
+  // Check for new content since action started
+  const currentElementCount = document.querySelectorAll("*").length;
+  const domGrew = currentElementCount > initialElementCount + 5;
+
+  // Check for loading indicators (still waiting)
+  const loadingSelectors = [
+    "[class*='loading']", "[class*='spinner']", "[class*='typing']",
+    "[class*='generating']", "[class*='pending']"
+  ];
+  const isLoading = loadingSelectors.some(sel => {
+    try {
+      const els = document.querySelectorAll(sel);
+      return [...els].some(el => isVisible(el));
+    } catch { return false; }
+  });
+  if (isLoading) {
+    return { met: false, note: "loading indicator still visible" };
+  }
+
+  // Has substantial response content appeared?
+  const hasResponseContent = responseEls.some(el => {
+    const text = el.textContent?.trim() || "";
+    return text.length > 20 && isVisible(el);
+  });
+
+  if (hasResponseContent && domGrew) {
+    return { met: true, note: "response content appeared" };
+  }
+
+  // Fallback: target text found in body
+  if (targetLower && bodyText.toLowerCase().includes(targetLower)) {
+    return { met: true, note: "target text found on page" };
+  }
+
+  // Fallback: significant DOM growth with content
+  if (domGrew && bodyText.length > 500) {
+    return { met: true, note: "page content grew significantly" };
+  }
+
+  return { met: false, note: "waiting for content" };
+}
+
+function doVerify(target, expectedResult) {
+  const bodyText = document.body.innerText || "";
+  const bodyLower = bodyText.toLowerCase();
+
+  // Check for error indicators
+  const hasError = bodyLower.includes("error") && !bodyLower.includes("no error");
+  const hasFailed = bodyLower.includes("failed") && !bodyLower.includes("not failed");
+
+  // Check expected result if provided
+  if (expectedResult) {
+    const expLower = expectedResult.toLowerCase();
+    // "does not contain error" style expectations
+    if (expLower.includes("does not contain") || expLower.includes("no error")) {
+      if (hasError || hasFailed) {
+        return { status: "failed", action_type: "verify", note: "error content found on page" };
+      }
+      return { status: "done", action_type: "verify", note: "no error content found" };
+    }
+    // "coherent and addresses" style expectations — check page has substantial content
+    if (expLower.includes("coherent") || expLower.includes("meaningful") || expLower.includes("relevant")) {
+      const contentLength = bodyText.trim().length;
+      if (contentLength > 200) {
+        return { status: "done", action_type: "verify", note: "substantial content present (" + contentLength + " chars)" };
+      }
+      return { status: "failed", action_type: "verify", note: "insufficient content on page" };
+    }
+  }
+
+  // Default: page has content and no obvious errors
+  if (bodyText.trim().length > 50 && !hasError) {
+    return { status: "done", action_type: "verify", note: "page has content, no errors" };
+  }
+
+  return { status: "failed", action_type: "verify", note: "verification could not confirm expected state" };
+}
+
 // --- Element Finding (grounding) ---
 
 function escapeCSS(str) {
@@ -191,6 +342,17 @@ function escapeCSS(str) {
 
 function findElement(target) {
   if (!target) return null;
+
+  // Support || delimited alternatives (e.g., "Send||Ask||Debate")
+  if (target.includes("||")) {
+    const alternatives = target.split("||").map(t => t.trim()).filter(Boolean);
+    for (const alt of alternatives) {
+      const el = findElement(alt);
+      if (el) return el;
+    }
+    return null;
+  }
+
   const targetLower = target.toLowerCase();
   const safe = escapeCSS(target);
 
@@ -249,19 +411,20 @@ function findElement(target) {
     }
   }
 
-  // 2b: placeholder text
-  const inputs = document.querySelectorAll('input, textarea');
-  for (const input of inputs) {
-    const ph = (input.placeholder || '').toLowerCase();
-    if (ph.includes(targetLower)) return input;
-  }
-
-  // 2c: button/link text content
+  // 2b: button/link text content (check before placeholder — "Ask" should
+  // find the Ask button, not the "Ask me anything..." placeholder)
   const clickables = document.querySelectorAll('button, a, [role="button"]');
   for (const el of clickables) {
     if (el.textContent.trim().toLowerCase().includes(targetLower)) {
       return el;
     }
+  }
+
+  // 2c: placeholder text
+  const inputs = document.querySelectorAll('input, textarea');
+  for (const input of inputs) {
+    const ph = (input.placeholder || '').toLowerCase();
+    if (ph.includes(targetLower)) return input;
   }
 
   // Level 3: Text proximity — find visible text, then nearest interactive element
@@ -380,11 +543,18 @@ function findByFuzzyMatch(target) {
 function doClick(el) {
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
-  el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+  // Full mouse event sequence for React/Vue/Angular compatibility
+  const opts = { bubbles: true, cancelable: true, view: window };
+  el.dispatchEvent(new MouseEvent('mousedown', opts));
+  el.dispatchEvent(new MouseEvent('mouseup', opts));
+  el.dispatchEvent(new MouseEvent('click', opts));
   return { status: "done", action_type: "click" };
 }
 
 function doType(el, value) {
+  if (!value && value !== "") {
+    return { status: "failed", action_type: "type", note: "no value provided to type" };
+  }
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
   el.focus();
   setNativeValue(el, value);
@@ -431,7 +601,7 @@ function setNativeValue(el, value) {
 async function captureAndExecute(action, stepNum) {
   const beforeShot = await requestScreenshot();
   const beforeDom = readPageState();
-  const result = executeAction(action);
+  const result = await executeAction(action);
   // Small delay to let UI update after action
   await new Promise((r) => setTimeout(r, 200));
   const afterShot = await requestScreenshot();

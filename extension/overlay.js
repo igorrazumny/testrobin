@@ -18,6 +18,12 @@
       <button id="tr-minimize" title="Minimize">_</button>
     </div>
     <div id="tr-body">
+      <div id="tr-speed-control">
+        <label id="tr-speed-label">Speed:</label>
+        <button class="tr-speed-btn" data-speed="fast">Fast</button>
+        <button class="tr-speed-btn" data-speed="normal">Normal</button>
+        <button class="tr-speed-btn active" data-speed="slow">Slow</button>
+      </div>
       <div id="tr-step-info">
         <div id="tr-step-label">No active run</div>
         <div id="tr-step-desc"></div>
@@ -69,6 +75,11 @@
     .tr-step-badge.running { color:#ffda6a; }
     .tr-step-badge.skipped { color:#888; }
     .tr-step-badge.pending { color:#555; }
+    #tr-speed-control { display:flex; align-items:center; gap:4px; margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid #2a2a3e; }
+    #tr-speed-label { font-size:11px; color:#888; margin-right:4px; }
+    .tr-speed-btn { background:#2a2a3e; border:1px solid #444; color:#aaa; border-radius:4px; padding:3px 10px; font-size:11px; cursor:pointer; transition:all 0.2s; }
+    .tr-speed-btn:hover { border-color:#4cc9f0; color:#e0e0e0; }
+    .tr-speed-btn.active { background:#4cc9f0; color:#1a1a2e; border-color:#4cc9f0; font-weight:600; }
   `;
 
   document.head.appendChild(style);
@@ -94,6 +105,22 @@
   // --- Minimize ---
   overlay.querySelector("#tr-minimize").addEventListener("click", () => {
     overlay.classList.toggle("tr-minimized");
+  });
+
+  // --- Speed control ---
+  const SPEED_SETTINGS = {
+    fast: { highlight: 0, afterAction: 100, label: "Regression" },
+    normal: { highlight: 800, afterAction: 400, label: "Normal" },
+    slow: { highlight: 2000, afterAction: 1000, label: "Demo" },
+  };
+  let currentSpeed = "slow";
+
+  overlay.querySelectorAll(".tr-speed-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      overlay.querySelectorAll(".tr-speed-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      currentSpeed = btn.dataset.speed;
+    });
   });
 
   // --- State ---
@@ -151,6 +178,10 @@
       overlay.querySelector("#tr-actions").style.display = "flex";
       setStatus("waiting", "Waiting");
       return new Promise((resolve) => { pendingResolve = resolve; });
+    },
+
+    getSpeed() {
+      return SPEED_SETTINGS[currentSpeed] || SPEED_SETTINGS.normal;
     },
 
     finishRun(summary) {
