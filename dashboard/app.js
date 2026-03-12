@@ -14,7 +14,16 @@ function App() {
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
   const [activeTab, setActiveTab] = useState("upload");
+  const [appVersion, setAppVersion] = useState("...");
   const fileRef = useRef(null);
+
+  // Fetch version on mount
+  useEffect(() => {
+    fetch(`${API_BASE}/health`)
+      .then(r => r.json())
+      .then(d => setAppVersion(d.version || "unknown"))
+      .catch(() => setAppVersion("offline"));
+  }, []);
 
   const handleUpload = useCallback(async (file) => {
     if (!file) return;
@@ -37,19 +46,26 @@ function App() {
   }, []);
 
   const handleCompile = useCallback(async () => {
-    if (!steps) return;
+    console.log("[TestRobin] Compile clicked, steps:", steps?.length);
+    if (!steps) { console.warn("[TestRobin] No steps to compile"); return; }
     setCompiling(true);
     setError(null);
+    const url = `${API_BASE}/test-cases/compile-steps`;
+    const body = JSON.stringify({ steps });
+    console.log("[TestRobin] POST", url, "body size:", body.length);
     try {
-      const resp = await fetch(`${API_BASE}/test-cases/compile-steps`, {
+      const resp = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ steps }),
+        body,
       });
+      console.log("[TestRobin] Compile response:", resp.status, resp.statusText);
       const data = await resp.json();
+      console.log("[TestRobin] Compile data:", JSON.stringify(data).slice(0, 200));
       if (data.error) { setError(data.error); return; }
       setSteps(data.steps || []);
     } catch (e) {
+      console.error("[TestRobin] Compile error:", e);
       setError(`Compile failed: ${e.message}`);
     } finally {
       setCompiling(false);
@@ -129,7 +145,10 @@ function App() {
 
   return (
     <div className="app">
-      <h1>TestRobin</h1>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "24px" }}>
+        <h1 style={{ marginBottom: 0 }}>TestRobin</h1>
+        <span style={{ color: "#666", fontSize: "12px" }}>v{appVersion}</span>
+      </div>
 
       {error && (
         <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>

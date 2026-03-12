@@ -38,7 +38,10 @@ from backend.traces import export_traces, get_trace, save_trace, trace_stats
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
 
-app = FastAPI(title="TestRobin", version="0.1.0")
+_version_file = Path(__file__).resolve().parent.parent / "VERSION"
+APP_VERSION = _version_file.read_text().strip() if _version_file.exists() else "dev"
+
+app = FastAPI(title="TestRobin", version=APP_VERSION)
 
 # CORS — allow dashboard and extension origins
 ALLOWED_ORIGINS = os.getenv(
@@ -78,6 +81,7 @@ def health():
     return {
         "status": "ok",
         "service": "testrobin",
+        "version": APP_VERSION,
         "connections": len(active_connections),
         "agents": sum(1 for t in session_types.values() if t == "local"),
         "extensions": sum(1 for t in session_types.values() if t == "extension"),
