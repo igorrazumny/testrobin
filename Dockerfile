@@ -7,9 +7,14 @@ WORKDIR /app
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Pre-compile JSX → plain JS (eliminates runtime Babel dependency)
+RUN pip install --no-cache-dir nodeenv && nodeenv --prebuilt -p && npm install -g @babel/cli @babel/core @babel/preset-react
+
 COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY VERSION /app/
+
+RUN npx babel /app/dashboard/app.js --presets=@babel/preset-react -o /app/dashboard/app.compiled.js
 
 RUN mkdir -p /app/data/traces /app/data/datasets /app/data/corrections
 
