@@ -650,20 +650,21 @@ function doType(el, value) {
   }
   el.focus();
 
-  // For contenteditable elements (rich text editors), use execCommand
-  if (el.isContentEditable) {
-    el.textContent = "";
-    document.execCommand("insertText", false, value);
-    return { status: "done", action_type: "type", value: value };
-  }
+  // Use execCommand('insertText') — the most reliable way to type into
+  // React 18 controlled inputs. It fires the native events that React's
+  // event delegation actually listens for, updating internal fiber state.
+  // Works for input, textarea, and contenteditable elements.
+  if (el.select) el.select(); // select all to replace existing text
+  const ok = document.execCommand("insertText", false, value);
 
-  // For standard inputs/textareas: use native setter + React-compatible events
-  setNativeValue(el, value);
-  // React 18 requires InputEvent (not just Event) to trigger onChange handlers
-  el.dispatchEvent(new InputEvent('input', {
-    bubbles: true, cancelable: true, inputType: 'insertText', data: value
-  }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
+  if (!ok) {
+    // Fallback for edge cases where execCommand is not supported
+    setNativeValue(el, value);
+    el.dispatchEvent(new InputEvent('input', {
+      bubbles: true, cancelable: true, inputType: 'insertText', data: value
+    }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
   return { status: "done", action_type: "type", value: value };
 }
 

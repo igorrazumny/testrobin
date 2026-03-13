@@ -165,31 +165,34 @@ async function injectContentScripts(tabId) {
   }
 }
 
-// --- Screenshot Capture (throttled to avoid Chrome quota) ---
+// --- Screenshot Capture (serialized to avoid Chrome quota) ---
 
-let _lastCapture = 0;
-const _MIN_CAPTURE_INTERVAL = 1000; // Chrome allows ~2 captures/sec
+// Chrome's MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND is strict.
+// Serialize all captures through a single queue to guarantee spacing.
+let _captureQueue = Promise.resolve(null);
 
-async function captureScreenshot() {
+function captureScreenshot() {
+  // Chain onto the queue so only one capture runs at a time
+  _captureQueue = _captureQueue.then(() => _doCaptureScreenshot());
+  return _captureQueue;
+}
+
+async function _doCaptureScreenshot() {
   if (!activeTabId) return null;
   try {
-    // Throttle: wait if last capture was too recent
-    const now = Date.now();
-    const elapsed = now - _lastCapture;
-    if (elapsed < _MIN_CAPTURE_INTERVAL) {
-      await new Promise(r => setTimeout(r, _MIN_CAPTURE_INTERVAL - elapsed));
-    }
-
     // Ensure the target tab is visible before capture
     await chrome.tabs.update(activeTabId, { active: true });
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, 200));
     const dataUrl = await chrome.tabs.captureVisibleTab(null, {
       format: "png",
     });
-    _lastCapture = Date.now();
+    // Mandatory cooldown after capture to stay within Chrome's quota
+    await new Promise(r => setTimeout(r, 1200));
     return dataUrl;
   } catch (err) {
     console.error("[TestRobin] Screenshot failed:", err);
+    // Cooldown even on failure to avoid hammering
+    await new Promise(r => setTimeout(r, 1200));
     return null;
   }
 }
