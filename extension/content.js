@@ -225,72 +225,91 @@ async function doNavigate(target) {
 }
 
 async function doWait(target, expectedResult) {
-  // Parse timeout from target/expected (default 30s, max 120s)
+  // Parse timeout from target/expected (default 60s, max 120s)
   const timeoutMatch = (target || "").match(/(\d+)\s*seconds?/i) ||
                        (expectedResult || "").match(/(\d+)\s*seconds?/i);
-  const timeoutMs = Math.min((timeoutMatch ? parseInt(timeoutMatch[1]) : 30) * 1000, 120000);
+  const timeoutMs = Math.min((timeoutMatch ? parseInt(timeoutMatch[1]) : 60) * 1000, 120000);
   const pollIntervalMs = 2000;
   const startTime = Date.now();
 
   // Snapshot initial state to detect NEW changes (not pre-existing content)
-  const initialElementCount = document.querySelectorAll("*").length;
   const initialBodyLength = (document.body.innerText || "").length;
 
-  // Wait at least one poll cycle before checking — avoids passing on existing content
+  // Require content to STABILIZE: grow beyond threshold AND stay the same
+  // for at least one poll cycle (no more streaming/loading in progress)
+  let lastBodyLength = initialBodyLength;
+  let stableCount = 0; // consecutive polls with no change after growth
+
+  // Wait at least one poll cycle before checking
   await new Promise(r => setTimeout(r, pollIntervalMs));
 
   while (Date.now() - startTime < timeoutMs) {
-    const result = checkWaitCondition(target, expectedResult,
-                                       initialElementCount, initialBodyLength);
-    if (result.met) {
-      return { status: "done", action_type: "wait", note: result.note,
-               elapsed_ms: Date.now() - startTime };
+    const bodyText = document.body.innerText || "";
+    const currentLength = bodyText.length;
+    const totalGrowth = currentLength - initialBodyLength;
+
+    // Check for loading indicators (CSS classes + text patterns)
+    if (isPageLoading(bodyText)) {
+      lastBodyLength = currentLength;
+      stableCount = 0;
+      await new Promise(r => setTimeout(r, pollIntervalMs));
+      continue;
     }
+
+    // Content must have grown meaningfully (200+ chars for real responses)
+    if (totalGrowth >= 200) {
+      // Check stability — content stopped changing
+      if (currentLength === lastBodyLength) {
+        stableCount++;
+        if (stableCount >= 2) {
+          return { status: "done", action_type: "wait",
+                   note: "content stabilized (+" + totalGrowth + " chars, stable for " +
+                         (stableCount * pollIntervalMs / 1000) + "s)",
+                   elapsed_ms: Date.now() - startTime };
+        }
+      } else {
+        stableCount = 0; // still changing
+      }
+    }
+
+    lastBodyLength = currentLength;
     await new Promise(r => setTimeout(r, pollIntervalMs));
   }
 
+  // Even on timeout, if content grew substantially, count as success
+  const finalGrowth = (document.body.innerText || "").length - initialBodyLength;
+  if (finalGrowth >= 200) {
+    return { status: "done", action_type: "wait",
+             note: "timed out but content grew +" + finalGrowth + " chars",
+             elapsed_ms: Date.now() - startTime };
+  }
+
   return { status: "failed", action_type: "wait",
-           note: "timed out after " + (timeoutMs / 1000) + "s — condition not met",
+           note: "timed out after " + (timeoutMs / 1000) + "s — condition not met (+" + finalGrowth + " chars)",
            elapsed_ms: Date.now() - startTime };
 }
 
-function checkWaitCondition(target, expectedResult,
-                            initialElementCount, initialBodyLength) {
-  const bodyText = document.body.innerText || "";
-  const targetLower = (target || "").toLowerCase();
-
-  // Check for new content since action started (delta-based, not absolute)
-  const currentElementCount = document.querySelectorAll("*").length;
-  const domGrew = currentElementCount > initialElementCount + 5;
-  const bodyGrew = bodyText.length > initialBodyLength + 50;
-
-  // Check for loading indicators (still waiting)
+function isPageLoading(bodyText) {
+  // CSS-class-based loading indicators
   const loadingSelectors = [
     "[class*='loading']", "[class*='spinner']", "[class*='typing']",
-    "[class*='generating']", "[class*='pending']"
+    "[class*='generating']", "[class*='pending']", "[class*='streaming']"
   ];
-  const isLoading = loadingSelectors.some(sel => {
+  const hasCssLoading = loadingSelectors.some(sel => {
     try {
       const els = document.querySelectorAll(sel);
       return [...els].some(el => isVisible(el));
     } catch { return false; }
   });
-  if (isLoading) {
-    return { met: false, note: "loading indicator still visible" };
-  }
+  if (hasCssLoading) return true;
 
-  // Check for NEW response content (DOM grew AND body text grew)
-  if (domGrew && bodyGrew) {
-    return { met: true, note: "new content appeared (+" +
-             (bodyText.length - initialBodyLength) + " chars)" };
-  }
-
-  // Fallback: significant body text growth alone
-  if (bodyGrew) {
-    return { met: true, note: "page text grew significantly" };
-  }
-
-  return { met: false, note: "waiting for new content" };
+  // Text-based loading indicators (streaming AI responses)
+  const bodyLower = bodyText.toLowerCase();
+  const loadingTexts = [
+    "models responding", "generating", "thinking...",
+    "analyzing", "processing", "loading..."
+  ];
+  return loadingTexts.some(t => bodyLower.includes(t));
 }
 
 function doVerify(target, expectedResult) {

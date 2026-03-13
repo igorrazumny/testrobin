@@ -215,13 +215,13 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
         onDragLeave={onDragLeave}
         onClick={() => fileRef.current?.click()}
       >
-        <p>{uploading ? "Uploading..." : "Drop a CSV, JSON, TXT, PDF, or DOCX file here"}</p>
+        <p>{uploading ? "Uploading..." : "Drop a CSV, JSON, TXT, or PDF file here"}</p>
         <p className="file-info">or click to browse</p>
       </div>
       <input
         ref={fileRef}
         type="file"
-        accept=".csv,.json,.txt,.pdf,.docx"
+        accept=".csv,.json,.txt,.pdf"
         onChange={onFileChange}
         style={{ display: "none" }}
       />
@@ -342,7 +342,7 @@ function ExecutionPanel({ runStatus }) {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `testrobin_evidence_${run_id.slice(0, 8)}.docx`;
+      a.download = `testrobin_evidence_${run_id.slice(0, 8)}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) { /* ignore */ }
@@ -669,7 +669,7 @@ function RunHistoryPanel() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `testrobin_evidence_${runId.slice(0, 8)}.docx`;
+      a.download = `testrobin_evidence_${runId.slice(0, 8)}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) { /* ignore */ }
