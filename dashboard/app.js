@@ -339,7 +339,11 @@ function ExecutionPanel({ runStatus }) {
     setDownloading(true);
     try {
       const resp = await fetch(`${API_BASE}/reports/${run_id}`);
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        alert(err.error || `Report failed (${resp.status})`);
+        return;
+      }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -347,7 +351,7 @@ function ExecutionPanel({ runStatus }) {
       a.download = `testrobin_evidence_${run_id.slice(0, 8)}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (e) { /* ignore */ }
+    } catch (e) { alert("Report download failed: " + e.message); }
     finally { setDownloading(false); }
   };
 
@@ -671,7 +675,11 @@ function RunHistoryPanel() {
     setDownloadingId(runId);
     try {
       const resp = await fetch(`${API_BASE}/reports/${runId}`);
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => ({}));
+        alert(err.error || `Report failed (${resp.status})`);
+        return;
+      }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -679,7 +687,7 @@ function RunHistoryPanel() {
       a.download = `testrobin_evidence_${runId.slice(0, 8)}.pdf`;
       a.click();
       URL.revokeObjectURL(url);
-    } catch (e) { /* ignore */ }
+    } catch (e) { alert("Report download failed: " + e.message); }
     finally { setDownloadingId(null); }
   };
 

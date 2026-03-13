@@ -417,9 +417,19 @@ def get_report(run_id: str):
     """Generate and download PDF evidence report for a run."""
     record = active_evidence.get(run_id)
     if not record:
-        return {"error": f"No evidence record for run: {run_id}"}
+        return JSONResponse(
+            status_code=404,
+            content={"error": f"No evidence record for run: {run_id}"},
+        )
 
-    pdf_bytes = generate_report(record)
+    try:
+        pdf_bytes = generate_report(record)
+    except Exception as e:
+        logger.error("PDF generation failed for %s: %s", run_id, e)
+        return JSONResponse(
+            status_code=500,
+            content={"error": f"PDF generation failed: {e}"},
+        )
     filename = f"testrobin_evidence_{run_id[:8]}.pdf"
 
     return Response(
