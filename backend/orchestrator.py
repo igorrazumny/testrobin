@@ -211,8 +211,10 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                 "intent": s.get("intent", s.get("description", ""))}
                                for j, s in enumerate(run.steps)],
                 })
-                # Also update completed steps so overlay shows correct progress
-                for prev_result in run.results:
+                # Update completed steps (including this navigate step) so overlay
+                # shows correct progress on the new tab
+                all_completed = list(run.results) + [result]
+                for prev_result in all_completed:
                     await ws_send({
                         "type": "step_update",
                         "step": prev_result.step_number,

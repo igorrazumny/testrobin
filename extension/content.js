@@ -181,7 +181,7 @@ async function executeAction(action) {
       return doNavigate(target);
     }
     if (actionType === "wait") {
-      return await doWait(target, action.expected_result);
+      return await doWait();
     }
     if (actionType === "verify") {
       return doVerify(target, action.expected_result);
