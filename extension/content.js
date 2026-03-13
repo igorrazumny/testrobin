@@ -194,7 +194,7 @@ async function executeAction(action) {
   }
 }
 
-function doNavigate(target) {
+async function doNavigate(target) {
   // Extract URL from target
   const urlMatch = target.match(/https?:\/\/[^\s"']+/);
   const url = urlMatch ? urlMatch[0] : target;
@@ -204,16 +204,24 @@ function doNavigate(target) {
     return { status: "done", action_type: "navigate", note: "already on page" };
   }
 
-  // Never navigate away from the TestRobin dashboard — open in a new tab instead
-  const currentUrl = window.location.href.toLowerCase();
-  if (currentUrl.includes("testrobin") && !url.toLowerCase().includes("testrobin")) {
-    window.open(url, "_blank");
-    return { status: "done", action_type: "navigate", url: url,
-             note: "opened in new tab (preserved dashboard)" };
-  }
-
-  window.location.href = url;
-  return { status: "done", action_type: "navigate", url: url };
+  // Open target in a new tab via background script — this ensures activeTabId
+  // is updated and content scripts are injected before we return "done".
+  // Without this, subsequent steps would be routed to the wrong tab.
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(
+      { type: "open_and_activate", url: url },
+      (resp) => {
+        if (resp && resp.ok) {
+          resolve({ status: "done", action_type: "navigate", url: url,
+                    note: "opened in new tab, tab ready" });
+        } else {
+          // Fallback: direct navigation
+          window.location.href = url;
+          resolve({ status: "done", action_type: "navigate", url: url });
+        }
+      }
+    );
+  });
 }
 
 async function doWait(target, expectedResult) {

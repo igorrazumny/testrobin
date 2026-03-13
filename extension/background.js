@@ -131,6 +131,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // Navigate: open URL in new tab, wait for load, set as active tab
+  if (msg.type === "open_and_activate") {
+    openAndActivateTab(msg.url).then((tabId) => {
+      sendResponse({ ok: true, tabId: tabId });
+    }).catch((err) => {
+      console.error("[TestRobin] open_and_activate failed:", err);
+      sendResponse({ ok: false, error: err.message });
+    });
+    return true; // async response
+  }
+
   // Forward content script results to backend
   if (msg.source === "content") {
     sendToBackend(msg);
@@ -163,6 +174,51 @@ async function injectContentScripts(tabId) {
   } catch (err) {
     console.warn("[TestRobin] Failed to inject content scripts:", err.message);
   }
+}
+
+// --- Tab Navigation ---
+
+async function openAndActivateTab(url) {
+  // Check if a tab with this URL is already open
+  const existing = await chrome.tabs.query({ url: url + "*" });
+  let tab;
+
+  if (existing.length > 0) {
+    // Reuse existing tab
+    tab = existing[0];
+    await chrome.tabs.update(tab.id, { active: true });
+    console.log("[TestRobin] Reusing existing tab", tab.id, "for", url);
+  } else {
+    // Open new tab
+    tab = await chrome.tabs.create({ url: url, active: true });
+    console.log("[TestRobin] Opened new tab", tab.id, "for", url);
+  }
+
+  // Wait for the tab to finish loading
+  if (tab.status !== "complete") {
+    await new Promise((resolve) => {
+      function listener(tabId, info) {
+        if (tabId === tab.id && info.status === "complete") {
+          chrome.tabs.onUpdated.removeListener(listener);
+          resolve();
+        }
+      }
+      chrome.tabs.onUpdated.addListener(listener);
+      // Safety timeout: don't wait forever
+      setTimeout(() => {
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve();
+      }, 15000);
+    });
+  }
+
+  // Set as active tab and inject content scripts
+  activeTabId = tab.id;
+  await injectContentScripts(tab.id);
+  // Extra settle time for content script to initialize
+  await new Promise(r => setTimeout(r, 500));
+  console.log("[TestRobin] Tab ready, activeTabId =", activeTabId);
+  return tab.id;
 }
 
 // --- Screenshot Capture (serialized to avoid Chrome quota) ---
