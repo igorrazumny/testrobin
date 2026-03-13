@@ -180,6 +180,12 @@
       return new Promise((resolve) => { pendingResolve = resolve; });
     },
 
+    stepStatus(stepNum, message) {
+      const descEl = overlay.querySelector("#tr-step-desc");
+      descEl.textContent = message || "";
+      setStatus("waiting", `Step ${stepNum} — waiting`);
+    },
+
     getSpeed() {
       return SPEED_SETTINGS[currentSpeed] || SPEED_SETTINGS.normal;
     },

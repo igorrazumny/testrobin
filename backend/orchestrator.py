@@ -6,7 +6,8 @@ import time
 from enum import Enum
 
 from backend.brainstorm import ask_brainstorm
-from backend.grounding import learn_selector, lookup_selector, record_failure, vision_fallback
+from backend.grounding import (learn_selector, lookup_selector, record_failure,
+                                vision_fallback, vision_validate_completion)
 
 logger = logging.getLogger("testrobin")
 
@@ -110,7 +111,7 @@ ACTION_TIMEOUTS = {
     "select": 15,
     "scroll": 20,
     "navigate": 30,
-    "wait": 30,
+    "wait": 120,
     "verify": 30,
 }
 DEFAULT_TIMEOUT = 30
@@ -347,6 +348,20 @@ async def _execute_step(
             status = response.get("status", "unknown")
 
             if status == "done":
+                # AI validation gate for wait/verify steps
+                if action_type in ("wait", "verify"):
+                    ai_ok = _ai_validate_completion(
+                        step, step_index, response)
+                    if not ai_ok:
+                        # Escalating wait: AI says not done yet
+                        escalation = await _escalating_wait(
+                            step, step_index, ws_send,
+                            ws_receive_queue, result)
+                        if escalation is not None:
+                            return escalation
+                        # escalation returned None = AI eventually said OK,
+                        # fall through to pass
+
                 expected = step.get("expected_result", "")
                 if expected and not _verify_result(expected, response):
                     if attempt < MAX_RETRIES:
@@ -558,6 +573,124 @@ def _try_vision_fallback(app_url: str, target: str, response: dict,
         if result.result_data is None:
             result.result_data = {}
         result.result_data["vision_suggestion"] = vision_result
+
+
+def _ai_validate_completion(step: dict, step_index: int,
+                             response: dict) -> bool:
+    """Use AI vision to check if the page is truly done loading.
+
+    Uses the after_screenshot from the step's evidence (already captured
+    by the content script). Three-stage: vision model assesses, two light
+    models vote PASS/FAIL.
+
+    Returns True if AI says complete, False if still loading.
+    """
+    try:
+        evidence = response.get("evidence", {})
+        screenshot = evidence.get("after_screenshot", "")
+        if not screenshot or "," not in screenshot:
+            logger.info("Step %d: no screenshot for AI validation, assuming pass",
+                        step_index)
+            return True
+
+        b64_data = screenshot.split(",", 1)[1]
+        step_desc = step.get("intent", step.get("description", ""))
+        expected = step.get("expected_result", "")
+
+        result = vision_validate_completion(b64_data, step_desc, expected)
+        logger.info("Step %d: AI validation: complete=%s reason=%s",
+                    step_index, result.get("complete"), result.get("reason"))
+        return result.get("complete", True)
+
+    except Exception as e:
+        logger.warning("Step %d: AI validation error: %s — assuming pass",
+                       step_index, e)
+        return True
+
+
+# Escalating wait intervals (seconds): 15s, 30s, 60s, 60s, 60s
+WAIT_ESCALATION = [15, 30, 60, 60, 60]
+MAX_WAIT_TOTAL = 300  # 5 minutes absolute max
+
+
+async def _escalating_wait(step: dict, step_index: int,
+                           ws_send, ws_receive_queue,
+                           result: StepResult):
+    """Escalating AI-driven wait loop for wait/verify steps.
+
+    When initial AI validation says "not complete", this function:
+    1. Sends overlay status update ("Still loading, checking in Ns...")
+    2. Waits the escalation interval
+    3. Re-sends the wait action to get fresh screenshot
+    4. AI validates again
+    5. Repeats with escalating intervals until AI says done or max timeout
+
+    Returns None if AI eventually says complete (caller should pass the step).
+    Returns a StepResult if max timeout exceeded (caller should return it).
+    """
+    step_num = step.get("step_number", step_index)
+    step_desc = step.get("intent", step.get("description", ""))
+    start_time = time.time()
+
+    for check_num, wait_secs in enumerate(WAIT_ESCALATION, 1):
+        elapsed = time.time() - start_time
+        if elapsed >= MAX_WAIT_TOTAL:
+            break
+
+        # Tell user what's happening via overlay
+        await ws_send({
+            "type": "step_status",
+            "step": step_num,
+            "message": f"Still loading — checking again in {wait_secs}s "
+                       f"(check {check_num}/{len(WAIT_ESCALATION)}, "
+                       f"{int(elapsed)}s elapsed)",
+        })
+        logger.info("Step %d: AI says not complete, waiting %ds (check %d)",
+                    step_index, wait_secs, check_num)
+
+        await asyncio.sleep(wait_secs)
+
+        # Re-send the wait action to get a fresh screenshot
+        command = {
+            "type": "execute_action",
+            "step": step_num,
+            "action": {
+                "action_type": step.get("action_type", "wait"),
+                "target": step.get("target", ""),
+                "value": step.get("value"),
+            },
+        }
+        await ws_send(command)
+        response = await _wait_for_step_result(
+            step_num, ws_receive_queue, timeout=30)
+
+        if response is None:
+            continue  # no response, try next escalation
+
+        result.result_data = response
+
+        # AI validates the fresh screenshot
+        ai_ok = _ai_validate_completion(step, step_index, response)
+        if ai_ok:
+            await ws_send({
+                "type": "step_status",
+                "step": step_num,
+                "message": f"Content confirmed complete after {int(time.time() - start_time)}s",
+            })
+            return None  # caller should pass the step
+
+    # Exhausted all escalation intervals
+    total = int(time.time() - start_time)
+    result.status = StepStatus.FAILED
+    result.error = (f"AI validation: page still not complete after "
+                    f"{total}s of escalating waits for: {step_desc}")
+    result.finished_at = time.time()
+    await ws_send({
+        "type": "step_status",
+        "step": step_num,
+        "message": f"FAILED — content not complete after {total}s",
+    })
+    return result
 
 
 async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_TIMEOUT) -> dict | None:

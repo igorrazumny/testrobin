@@ -188,6 +188,127 @@ def vision_fallback(screenshot_b64: str, target: str) -> dict:
         return {"found": False, "error": str(e)}
 
 
+def _call_chat(prompt: str, screenshot_b64: str = None,
+               model: str = "gpt-4o") -> str:
+    """Generic ColdVault chat API call. Returns the text response."""
+    content = [{"type": "text", "text": prompt}]
+    if screenshot_b64:
+        content.append({"type": "image_url", "image_url": {
+            "url": f"data:image/png;base64,{screenshot_b64}"
+        }})
+
+    resp = requests.post(
+        f"{COLDVAULT_URL}/chat",
+        headers={
+            "Authorization": f"Bearer {COLDVAULT_API_KEY}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "messages": [{"role": "user", "content": content}],
+            "model": model,
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    return data.get("choices", [{}])[0].get("message", {}).get("content", "")
+
+
+def _trunc(text: str, max_len: int = 100) -> str:
+    """Truncate for logging."""
+    return text[:max_len] + "..." if len(text) > max_len else text
+
+
+# --- AI Completion Validation ---
+
+COMPLETION_ASSESS_PROMPT = """You are TestRobin, an automated test execution tool.
+
+Look at this screenshot of a web application. The test step was:
+Step description: {step_description}
+Expected result: {expected_result}
+
+Analyze the screenshot and describe what you see:
+- Is the page still loading, streaming, or processing something?
+- Is there a complete, final response visible?
+- Does the visible content match what the test step expected?
+
+Describe what you observe. Be specific about whether content appears
+complete or if there are loading indicators, spinners, or partial content."""
+
+COMPLETION_JUDGE_PROMPT = """A test automation tool asked an AI to evaluate a screenshot.
+The test step was: {step_description}
+Expected: {expected_result}
+
+The AI's assessment was:
+{assessment}
+
+Based on this assessment, is the test step result PASS or FAIL?
+- PASS means: the expected outcome is visible and the page is done loading
+- FAIL means: the page is still loading, content is incomplete, or the
+  expected outcome is not visible
+
+Answer with just one word: PASS or FAIL"""
+
+
+def vision_validate_completion(screenshot_b64: str, step_description: str,
+                               expected_result: str) -> dict:
+    """Use AI vision to validate that a page has finished loading/responding.
+
+    Three-stage approach:
+    1. Strong model assesses the screenshot (free-form)
+    2. Two light models classify the assessment as PASS/FAIL
+    3. Majority vote determines result
+    """
+    if not COLDVAULT_API_KEY:
+        logger.info("No API key — skipping AI completion validation")
+        return {"complete": True, "reason": "no API key, assuming complete"}
+
+    try:
+        # Stage 1: Get assessment from vision model
+        assess_prompt = COMPLETION_ASSESS_PROMPT.format(
+            step_description=step_description,
+            expected_result=expected_result or "N/A",
+        )
+        assessment = _call_chat(assess_prompt, screenshot_b64=screenshot_b64,
+                                model="gpt-4o")
+        logger.info("AI assessment: %s", _trunc(assessment, 200))
+
+        # Stage 2: Two light models judge PASS/FAIL
+        judge_prompt = COMPLETION_JUDGE_PROMPT.format(
+            step_description=step_description,
+            expected_result=expected_result or "N/A",
+            assessment=assessment,
+        )
+        votes = []
+        for model in ("gpt-4o-mini", "claude-3-5-haiku-20241022"):
+            try:
+                verdict = _call_chat(judge_prompt, model=model)
+                vote = "PASS" if "PASS" in verdict.upper() else "FAIL"
+                votes.append(vote)
+                logger.info("Judge %s voted: %s", model, vote)
+            except Exception as e:
+                logger.warning("Judge %s failed: %s", model, e)
+
+        # Stage 3: Majority vote (default PASS if judges fail)
+        if not votes:
+            return {"complete": True, "reason": "judges unavailable, assuming pass",
+                    "assessment": assessment}
+
+        pass_count = sum(1 for v in votes if v == "PASS")
+        is_pass = pass_count > len(votes) / 2
+
+        return {
+            "complete": is_pass,
+            "reason": f"AI vote: {pass_count}/{len(votes)} PASS",
+            "assessment": assessment,
+            "votes": votes,
+        }
+
+    except Exception as e:
+        logger.warning("AI completion validation failed: %s", e)
+        return {"complete": True, "reason": f"validation error: {e}"}
+
+
 def _call_vision_api(screenshot_b64: str, target: str) -> dict:
     """Call ColdVault vision API for element description."""
     prompt = VISION_PROMPT.format(target=target)

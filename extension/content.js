@@ -57,6 +57,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === "step_status") {
+    // Orchestrator sending wait/progress status update
+    if (window.__testrobin) {
+      window.__testrobin.stepStatus(msg.step, msg.message);
+    }
+    sendResponse({ source: "content", type: "status_ack" });
+    return;
+  }
+
   if (msg.type === "hitl_confirm") {
     // Request user confirmation via overlay
     if (window.__testrobin) {
