@@ -224,11 +224,16 @@ async function doWait(target, expectedResult) {
   const pollIntervalMs = 2000;
   const startTime = Date.now();
 
-  // Snapshot initial state to detect changes
+  // Snapshot initial state to detect NEW changes (not pre-existing content)
   const initialElementCount = document.querySelectorAll("*").length;
+  const initialBodyLength = (document.body.innerText || "").length;
+
+  // Wait at least one poll cycle before checking — avoids passing on existing content
+  await new Promise(r => setTimeout(r, pollIntervalMs));
 
   while (Date.now() - startTime < timeoutMs) {
-    const result = checkWaitCondition(target, expectedResult, initialElementCount);
+    const result = checkWaitCondition(target, expectedResult,
+                                       initialElementCount, initialBodyLength);
     if (result.met) {
       return { status: "done", action_type: "wait", note: result.note,
                elapsed_ms: Date.now() - startTime };
@@ -241,24 +246,15 @@ async function doWait(target, expectedResult) {
            elapsed_ms: Date.now() - startTime };
 }
 
-function checkWaitCondition(target, expectedResult, initialElementCount) {
+function checkWaitCondition(target, expectedResult,
+                            initialElementCount, initialBodyLength) {
   const bodyText = document.body.innerText || "";
   const targetLower = (target || "").toLowerCase();
 
-  // Check for response-like elements (chat messages, response containers)
-  const responseSelectors = [
-    "[class*='response']", "[class*='message']", "[class*='answer']",
-    "[class*='reply']", "[class*='chat-bubble']", "[class*='output']",
-    "[role='article']", "[data-message]", "[class*='markdown']",
-    "[class*='assistant']", "[class*='bot']"
-  ];
-  const responseEls = responseSelectors.flatMap(sel => {
-    try { return [...document.querySelectorAll(sel)]; } catch { return []; }
-  });
-
-  // Check for new content since action started
+  // Check for new content since action started (delta-based, not absolute)
   const currentElementCount = document.querySelectorAll("*").length;
   const domGrew = currentElementCount > initialElementCount + 5;
+  const bodyGrew = bodyText.length > initialBodyLength + 50;
 
   // Check for loading indicators (still waiting)
   const loadingSelectors = [
@@ -275,27 +271,18 @@ function checkWaitCondition(target, expectedResult, initialElementCount) {
     return { met: false, note: "loading indicator still visible" };
   }
 
-  // Has substantial response content appeared?
-  const hasResponseContent = responseEls.some(el => {
-    const text = el.textContent?.trim() || "";
-    return text.length > 20 && isVisible(el);
-  });
-
-  if (hasResponseContent && domGrew) {
-    return { met: true, note: "response content appeared" };
+  // Check for NEW response content (DOM grew AND body text grew)
+  if (domGrew && bodyGrew) {
+    return { met: true, note: "new content appeared (+" +
+             (bodyText.length - initialBodyLength) + " chars)" };
   }
 
-  // Fallback: target text found in body
-  if (targetLower && bodyText.toLowerCase().includes(targetLower)) {
-    return { met: true, note: "target text found on page" };
+  // Fallback: significant body text growth alone
+  if (bodyGrew) {
+    return { met: true, note: "page text grew significantly" };
   }
 
-  // Fallback: significant DOM growth with content
-  if (domGrew && bodyText.length > 500) {
-    return { met: true, note: "page content grew significantly" };
-  }
-
-  return { met: false, note: "waiting for content" };
+  return { met: false, note: "waiting for new content" };
 }
 
 function doVerify(target, expectedResult) {
@@ -642,9 +629,16 @@ async function animateClick(el) {
 
 function doClick(el) {
   el.focus();
-  // Full mouse event sequence for React/Vue/Angular compatibility
-  const opts = { bubbles: true, cancelable: true, view: window };
+  // Full pointer + mouse event sequence for React 18 / Vue / Angular compatibility
+  // React 18 uses pointer events for event delegation
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  const opts = { bubbles: true, cancelable: true, view: window,
+                 clientX: cx, clientY: cy };
+  el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1 }));
   el.dispatchEvent(new MouseEvent('mousedown', opts));
+  el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1 }));
   el.dispatchEvent(new MouseEvent('mouseup', opts));
   el.dispatchEvent(new MouseEvent('click', opts));
   return { status: "done", action_type: "click" };
@@ -655,8 +649,20 @@ function doType(el, value) {
     return { status: "failed", action_type: "type", note: "no value provided to type" };
   }
   el.focus();
+
+  // For contenteditable elements (rich text editors), use execCommand
+  if (el.isContentEditable) {
+    el.textContent = "";
+    document.execCommand("insertText", false, value);
+    return { status: "done", action_type: "type", value: value };
+  }
+
+  // For standard inputs/textareas: use native setter + React-compatible events
   setNativeValue(el, value);
-  el.dispatchEvent(new Event('input', { bubbles: true }));
+  // React 18 requires InputEvent (not just Event) to trigger onChange handlers
+  el.dispatchEvent(new InputEvent('input', {
+    bubbles: true, cancelable: true, inputType: 'insertText', data: value
+  }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
   return { status: "done", action_type: "type", value: value };
 }

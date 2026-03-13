@@ -276,8 +276,8 @@ async def websocket_endpoint(ws: WebSocket):
                     logger.info("DOM state received: %d elements",
                                 msg.get("data", {}).get("elementCount", 0))
 
-            elif msg_type == "pong":
-                logger.debug("Pong from extension")
+            elif msg_type in ("pong", "ping"):
+                pass  # keepalive, no action needed
 
             else:
                 logger.warning("Unknown message type: %s", msg_type)
@@ -414,7 +414,7 @@ def get_run(run_id: str):
 
 @app.get("/reports/{run_id}")
 def get_report(run_id: str):
-    """Generate and download DOCX evidence report for a run."""
+    """Generate and download PDF evidence report for a run."""
     record = active_evidence.get(run_id)
     if not record:
         return {"error": f"No evidence record for run: {run_id}"}

@@ -95,7 +95,7 @@ def generate_report(record: EvidenceRecord) -> bytes:
     pdf.cell(0, 10, "Execution Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
     _summary_table(pdf, record)
-    return pdf.output()
+    return bytes(pdf.output())
 
 
 def _row(pdf, col_w, label, value, bold_val=False):
