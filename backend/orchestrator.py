@@ -203,6 +203,22 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
                                          app_url=run.app_url)
 
+            # After navigate: re-send start_run so new tab's overlay knows the run
+            if step.get("action_type") == "navigate" and result.status == StepStatus.PASSED:
+                await ws_send({
+                    "type": "start_run",
+                    "steps": [{"step_number": s.get("step_number", j + 1),
+                                "intent": s.get("intent", s.get("description", ""))}
+                               for j, s in enumerate(run.steps)],
+                })
+                # Also update completed steps so overlay shows correct progress
+                for prev_result in run.results:
+                    await ws_send({
+                        "type": "step_update",
+                        "step": prev_result.step_number,
+                        "status": prev_result.status.value,
+                    })
+
             # Brainstorm re-planning: on failure, ask for help and retry once
             if result.status == StepStatus.FAILED and run.app_url:
                 result = await _brainstorm_retry(

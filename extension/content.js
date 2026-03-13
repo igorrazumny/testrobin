@@ -57,6 +57,15 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  if (msg.type === "step_update") {
+    // Orchestrator re-syncing step status (e.g., after navigate to new tab)
+    if (window.__testrobin) {
+      window.__testrobin.completeStep(msg.step, msg.status);
+    }
+    sendResponse({ source: "content", type: "update_ack" });
+    return;
+  }
+
   if (msg.type === "step_status") {
     // Orchestrator sending wait/progress status update
     if (window.__testrobin) {
@@ -233,92 +242,11 @@ async function doNavigate(target) {
   });
 }
 
-async function doWait(target, expectedResult) {
-  // Parse timeout from target/expected (default 60s, max 120s)
-  const timeoutMatch = (target || "").match(/(\d+)\s*seconds?/i) ||
-                       (expectedResult || "").match(/(\d+)\s*seconds?/i);
-  const timeoutMs = Math.min((timeoutMatch ? parseInt(timeoutMatch[1]) : 60) * 1000, 120000);
-  const pollIntervalMs = 2000;
-  const startTime = Date.now();
-
-  // Snapshot initial state to detect NEW changes (not pre-existing content)
-  const initialBodyLength = (document.body.innerText || "").length;
-
-  // Require content to STABILIZE: grow beyond threshold AND stay the same
-  // for at least one poll cycle (no more streaming/loading in progress)
-  let lastBodyLength = initialBodyLength;
-  let stableCount = 0; // consecutive polls with no change after growth
-
-  // Wait at least one poll cycle before checking
-  await new Promise(r => setTimeout(r, pollIntervalMs));
-
-  while (Date.now() - startTime < timeoutMs) {
-    const bodyText = document.body.innerText || "";
-    const currentLength = bodyText.length;
-    const totalGrowth = currentLength - initialBodyLength;
-
-    // Check for loading indicators (CSS classes + text patterns)
-    if (isPageLoading(bodyText)) {
-      lastBodyLength = currentLength;
-      stableCount = 0;
-      await new Promise(r => setTimeout(r, pollIntervalMs));
-      continue;
-    }
-
-    // Content must have grown meaningfully (200+ chars for real responses)
-    if (totalGrowth >= 200) {
-      // Check stability — content stopped changing
-      if (currentLength === lastBodyLength) {
-        stableCount++;
-        if (stableCount >= 2) {
-          return { status: "done", action_type: "wait",
-                   note: "content stabilized (+" + totalGrowth + " chars, stable for " +
-                         (stableCount * pollIntervalMs / 1000) + "s)",
-                   elapsed_ms: Date.now() - startTime };
-        }
-      } else {
-        stableCount = 0; // still changing
-      }
-    }
-
-    lastBodyLength = currentLength;
-    await new Promise(r => setTimeout(r, pollIntervalMs));
-  }
-
-  // Even on timeout, if content grew substantially, count as success
-  const finalGrowth = (document.body.innerText || "").length - initialBodyLength;
-  if (finalGrowth >= 200) {
-    return { status: "done", action_type: "wait",
-             note: "timed out but content grew +" + finalGrowth + " chars",
-             elapsed_ms: Date.now() - startTime };
-  }
-
-  return { status: "failed", action_type: "wait",
-           note: "timed out after " + (timeoutMs / 1000) + "s — condition not met (+" + finalGrowth + " chars)",
-           elapsed_ms: Date.now() - startTime };
-}
-
-function isPageLoading(bodyText) {
-  // CSS-class-based loading indicators
-  const loadingSelectors = [
-    "[class*='loading']", "[class*='spinner']", "[class*='typing']",
-    "[class*='generating']", "[class*='pending']", "[class*='streaming']"
-  ];
-  const hasCssLoading = loadingSelectors.some(sel => {
-    try {
-      const els = document.querySelectorAll(sel);
-      return [...els].some(el => isVisible(el));
-    } catch { return false; }
-  });
-  if (hasCssLoading) return true;
-
-  // Text-based loading indicators (streaming AI responses)
-  const bodyLower = bodyText.toLowerCase();
-  const loadingTexts = [
-    "models responding", "generating", "thinking...",
-    "analyzing", "processing", "loading..."
-  ];
-  return loadingTexts.some(t => bodyLower.includes(t));
+async function doWait() {
+  // Thin client: just report current page state + screenshot.
+  // All wait/polling/AI logic is in the backend orchestrator.
+  return { status: "done", action_type: "wait",
+           note: "screenshot captured for backend AI validation" };
 }
 
 function doVerify(target, expectedResult) {

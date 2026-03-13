@@ -320,6 +320,7 @@ function ExecutionPanel({ runStatus }) {
   const { status, current_step, total_steps, results, summary, run_id } = runStatus;
   const [evidence, setEvidence] = useState(null);
   const [expandedStep, setExpandedStep] = useState(null);
+  const [downloading, setDownloading] = useState(false);
   const pct = total_steps > 0 ? ((results?.length || 0) / total_steps) * 100 : 0;
   const isDone = status === "completed" || status === "aborted";
   const statusClass = isDone ? (summary?.failed > 0 ? "failed" : "passed") : "running";
@@ -335,6 +336,7 @@ function ExecutionPanel({ runStatus }) {
   const getStepEv = (stepNum) => evidence?.steps?.find((s) => s.step_number === stepNum);
 
   const handleDownload = async () => {
+    setDownloading(true);
     try {
       const resp = await fetch(`${API_BASE}/reports/${run_id}`);
       if (!resp.ok) return;
@@ -346,6 +348,7 @@ function ExecutionPanel({ runStatus }) {
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) { /* ignore */ }
+    finally { setDownloading(false); }
   };
 
   return (
@@ -401,7 +404,9 @@ function ExecutionPanel({ runStatus }) {
       })}
       {isDone && (
         <div className="actions" style={{ marginTop: "12px" }}>
-          <button className="btn btn-primary" onClick={handleDownload}>Download Report</button>
+          <button className="btn btn-primary" onClick={handleDownload} disabled={downloading}>
+            {downloading ? "Preparing report..." : "Download Report"}
+          </button>
         </div>
       )}
     </div>
@@ -639,6 +644,7 @@ function RunHistoryPanel() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [expanded, setExpanded] = useState(null);
+  const [downloadingId, setDownloadingId] = useState(null);
 
   useEffect(() => {
     setLoading(true);
@@ -662,6 +668,7 @@ function RunHistoryPanel() {
   };
 
   const handleDownload = async (runId) => {
+    setDownloadingId(runId);
     try {
       const resp = await fetch(`${API_BASE}/reports/${runId}`);
       if (!resp.ok) return;
@@ -673,6 +680,7 @@ function RunHistoryPanel() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) { /* ignore */ }
+    finally { setDownloadingId(null); }
   };
 
   if (loading) return <div className="card"><p>Loading runs...</p></div>;
@@ -704,7 +712,9 @@ function RunHistoryPanel() {
                 </p>
               )}
               <div className="actions" style={{ marginTop: "8px" }}>
-                <button className="btn btn-primary" onClick={(e) => { e.stopPropagation(); handleDownload(run.run_id); }}>Download Report</button>
+                <button className="btn btn-primary" onClick={(e) => { e.stopPropagation(); handleDownload(run.run_id); }} disabled={downloadingId === run.run_id}>
+                  {downloadingId === run.run_id ? "Preparing report..." : "Download Report"}
+                </button>
               </div>
             </div>
           )}
