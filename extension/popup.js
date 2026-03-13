@@ -8,6 +8,17 @@ const readDomBtn = document.getElementById("readDomBtn");
 const info = document.getElementById("info");
 const sessionInfo = document.getElementById("sessionInfo");
 const sessionIdEl = document.getElementById("sessionId");
+const copySessionBtn = document.getElementById("copySessionBtn");
+const copyFeedback = document.getElementById("copyFeedback");
+
+copySessionBtn.addEventListener("click", () => {
+  const id = sessionIdEl.textContent;
+  if (id) {
+    navigator.clipboard.writeText(id);
+    copyFeedback.style.display = "inline";
+    setTimeout(() => { copyFeedback.style.display = "none"; }, 1500);
+  }
+});
 
 // Show current target tab info (but don't change it)
 chrome.runtime.sendMessage({ type: "get_status" }, (resp) => {

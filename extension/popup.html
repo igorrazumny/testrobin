@@ -43,7 +43,11 @@
 <body>
   <h1>TestRobin</h1>
   <div id="statusBar" class="status disconnected">Disconnected</div>
-  <div id="sessionInfo" style="font-size:11px;color:#666;margin-bottom:8px;word-break:break-all;display:none;">Session ID: <span id="sessionId"></span></div>
+  <div id="sessionInfo" style="font-size:11px;color:#666;margin-bottom:8px;word-break:break-all;display:none;">
+    Session ID: <span id="sessionId"></span>
+    <button id="copySessionBtn" style="display:inline;width:auto;padding:2px 8px;margin:0 0 0 6px;font-size:10px;vertical-align:middle;">Copy</button>
+    <span id="copyFeedback" style="color:#2E7D32;font-size:10px;display:none;">Copied</span>
+  </div>
   <button id="connectBtn" class="primary">Connect to Backend</button>
   <button id="readDomBtn">Read Page DOM</button>
   <div id="info"></div>

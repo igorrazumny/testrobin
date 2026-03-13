@@ -232,6 +232,17 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
 function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, onUpdate, onCompile, onReset, onExecute, hasCompiled }) {
   const [sessionId, setSessionId] = useState("");
 
+  // Auto-fetch first connected session
+  useEffect(() => {
+    if (sessionId) return; // don't overwrite manual input
+    fetch("/sessions").then(r => r.json()).then(data => {
+      const sessions = data.sessions || [];
+      if (sessions.length > 0) {
+        setSessionId(sessions[0].session_id);
+      }
+    }).catch(() => {});
+  }, [hasCompiled]);
+
   return (
     <>
       <div className="card">
