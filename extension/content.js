@@ -243,8 +243,10 @@ async function doNavigate(target) {
 }
 
 async function doWait() {
-  // Thin client: just report current page state + screenshot.
-  // All wait/polling/AI logic is in the backend orchestrator.
+  // Thin client: wait briefly for page to settle, then return for backend AI validation.
+  // The 3s floor ensures the screenshot captures a more realistic page state
+  // (not a loading spinner). Backend orchestrator drives the full wait loop.
+  await new Promise(r => setTimeout(r, 3000));
   return { status: "done", action_type: "wait",
            note: "screenshot captured for backend AI validation" };
 }

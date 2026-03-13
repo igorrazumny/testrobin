@@ -11,7 +11,7 @@ import requests
 
 logger = logging.getLogger("testrobin")
 
-COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai/api/v1")
+COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai")
 COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
 
 # xAI direct API for Grok (light judge model)
@@ -196,37 +196,53 @@ def _call_chat(prompt: str, screenshot_b64: str = None,
                model: str = "gpt-5.4", provider: str = "coldvault") -> str:
     """Call an AI model. Routes to ColdVault or xAI based on provider.
 
-    provider="coldvault" → ColdVault API (GPT-5.4, etc.)
-    provider="xai" → xAI direct API (Grok models)
+    provider="coldvault" → ColdVault /api/chat (custom format: message + models + images)
+    provider="xai" → xAI direct API (OpenAI-compatible /chat/completions)
     """
-    content = [{"type": "text", "text": prompt}]
-    if screenshot_b64:
-        content.append({"type": "image_url", "image_url": {
-            "url": f"data:image/png;base64,{screenshot_b64}"
-        }})
-
     if provider == "xai":
-        api_url = XAI_API_URL
-        api_key = XAI_API_KEY
+        # xAI: OpenAI-compatible format
+        content = [{"type": "text", "text": prompt}]
+        if screenshot_b64:
+            content.append({"type": "image_url", "image_url": {
+                "url": f"data:image/png;base64,{screenshot_b64}"
+            }})
+        resp = requests.post(
+            f"{XAI_API_URL}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {XAI_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "messages": [{"role": "user", "content": content}],
+                "model": model,
+            },
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("choices", [{}])[0].get("message", {}).get("content", "")
     else:
-        api_url = COLDVAULT_URL
-        api_key = COLDVAULT_API_KEY
-
-    resp = requests.post(
-        f"{api_url}/chat/completions" if provider == "xai" else f"{api_url}/chat",
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "messages": [{"role": "user", "content": content}],
-            "model": model,
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    return data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        # ColdVault: custom API format
+        payload = {
+            "message": prompt,
+            "mode": "standard",
+            "models": [model],
+            "vault_mode": False,  # Partner mode for frontier models
+        }
+        if screenshot_b64:
+            payload["images"] = [f"data:image/png;base64,{screenshot_b64}"]
+        resp = requests.post(
+            f"{COLDVAULT_URL}/api/chat",
+            headers={
+                "Authorization": f"Bearer {COLDVAULT_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("response", "")
 
 
 def _trunc(text: str, max_len: int = 100) -> str:
@@ -337,8 +353,8 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         }
 
     except Exception as e:
-        logger.warning("AI completion validation failed: %s", e)
-        return {"complete": True, "reason": f"validation error: {e}"}
+        logger.error("AI completion validation failed: %s", e)
+        return {"complete": False, "reason": f"validation error: {e}"}
 
 
 def _call_vision_api(screenshot_b64: str, target: str) -> dict:
@@ -346,28 +362,24 @@ def _call_vision_api(screenshot_b64: str, target: str) -> dict:
     prompt = VISION_PROMPT.format(target=target)
 
     resp = requests.post(
-        f"{COLDVAULT_URL}/chat",
+        f"{COLDVAULT_URL}/api/chat",
         headers={
             "Authorization": f"Bearer {COLDVAULT_API_KEY}",
             "Content-Type": "application/json",
         },
         json={
-            "messages": [
-                {"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:image/png;base64,{screenshot_b64}"
-                    }},
-                ]},
-            ],
-            "model": "gpt-5.4",
+            "message": prompt,
+            "mode": "standard",
+            "models": ["gpt-5.4"],
+            "images": [f"data:image/png;base64,{screenshot_b64}"],
+            "vault_mode": False,
         },
         timeout=30,
     )
     resp.raise_for_status()
 
     data = resp.json()
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    content = data.get("response", "")
 
     content = content.strip()
     if content.startswith("```"):
