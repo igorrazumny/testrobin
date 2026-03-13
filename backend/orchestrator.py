@@ -352,7 +352,20 @@ async def _execute_step(
                 if action_type in ("wait", "verify"):
                     ai_ok = _ai_validate_completion(
                         step, step_index, response)
-                    if not ai_ok:
+                    if ai_ok is None:
+                        # Judges disagree — ask user via HITL
+                        step_num = step.get("step_number", step_index)
+                        decision = await _request_confirmation(
+                            step_num,
+                            f"AI judges disagree on whether this step is "
+                            f"complete. Does the page look ready?",
+                            ws_send, ws_receive_queue)
+                        if decision == "skip":
+                            # User says not ready — escalate
+                            ai_ok = False
+                        else:
+                            ai_ok = True
+                    if ai_ok is False:
                         # Escalating wait: AI says not done yet
                         escalation = await _escalating_wait(
                             step, step_index, ws_send,
@@ -576,14 +589,13 @@ def _try_vision_fallback(app_url: str, target: str, response: dict,
 
 
 def _ai_validate_completion(step: dict, step_index: int,
-                             response: dict) -> bool:
+                             response: dict):
     """Use AI vision to check if the page is truly done loading.
 
-    Uses the after_screenshot from the step's evidence (already captured
-    by the content script). Three-stage: vision model assesses, two light
-    models vote PASS/FAIL.
-
-    Returns True if AI says complete, False if still loading.
+    Returns:
+        True — judges agree: page is complete
+        False — judges agree: page still loading
+        None — judges disagree, caller should ask user
     """
     try:
         evidence = response.get("evidence", {})
@@ -671,11 +683,20 @@ async def _escalating_wait(step: dict, step_index: int,
 
         # AI validates the fresh screenshot
         ai_ok = _ai_validate_completion(step, step_index, response)
+        if ai_ok is None:
+            # Judges disagree during escalation — ask user
+            decision = await _request_confirmation(
+                step_num,
+                f"AI judges disagree (check {check_num}). "
+                f"Does the page look ready?",
+                ws_send, ws_receive_queue)
+            ai_ok = (decision != "skip")
         if ai_ok:
             await ws_send({
                 "type": "step_status",
                 "step": step_num,
-                "message": f"Content confirmed complete after {int(time.time() - start_time)}s",
+                "message": f"Content confirmed complete after "
+                           f"{int(time.time() - start_time)}s",
             })
             return None  # caller should pass the step
 

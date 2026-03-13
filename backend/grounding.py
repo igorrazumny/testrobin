@@ -14,6 +14,10 @@ logger = logging.getLogger("testrobin")
 COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai/api/v1")
 COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
 
+# xAI direct API for Grok (light judge model)
+XAI_API_URL = "https://api.x.ai/v1"
+XAI_API_KEY = os.getenv("XAI_API_KEY", "")
+
 # Learned selectors stored as JSON file (simple, no DB dependency)
 GROUNDING_CACHE_PATH = Path(os.getenv(
     "TESTROBIN_GROUNDING_CACHE", "data/grounding_cache.json"
@@ -189,18 +193,29 @@ def vision_fallback(screenshot_b64: str, target: str) -> dict:
 
 
 def _call_chat(prompt: str, screenshot_b64: str = None,
-               model: str = "gpt-4o") -> str:
-    """Generic ColdVault chat API call. Returns the text response."""
+               model: str = "gpt-5.4", provider: str = "coldvault") -> str:
+    """Call an AI model. Routes to ColdVault or xAI based on provider.
+
+    provider="coldvault" → ColdVault API (GPT-5.4, etc.)
+    provider="xai" → xAI direct API (Grok models)
+    """
     content = [{"type": "text", "text": prompt}]
     if screenshot_b64:
         content.append({"type": "image_url", "image_url": {
             "url": f"data:image/png;base64,{screenshot_b64}"
         }})
 
+    if provider == "xai":
+        api_url = XAI_API_URL
+        api_key = XAI_API_KEY
+    else:
+        api_url = COLDVAULT_URL
+        api_key = COLDVAULT_API_KEY
+
     resp = requests.post(
-        f"{COLDVAULT_URL}/chat",
+        f"{api_url}/chat/completions" if provider == "xai" else f"{api_url}/chat",
         headers={
-            "Authorization": f"Bearer {COLDVAULT_API_KEY}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
         json={
@@ -264,42 +279,59 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         return {"complete": True, "reason": "no API key, assuming complete"}
 
     try:
-        # Stage 1: Get assessment from vision model
+        # Stage 1: Strong model assesses the screenshot
         assess_prompt = COMPLETION_ASSESS_PROMPT.format(
             step_description=step_description,
             expected_result=expected_result or "N/A",
         )
         assessment = _call_chat(assess_prompt, screenshot_b64=screenshot_b64,
-                                model="gpt-4o")
+                                model="gpt-5.4")
         logger.info("AI assessment: %s", _trunc(assessment, 200))
 
-        # Stage 2: Two light models judge PASS/FAIL
+        # Stage 2: Two light models judge PASS/FAIL (majority vote)
+        # Judge 1: Grok light via xAI direct API
+        # Judge 2: GPT light via ColdVault API
         judge_prompt = COMPLETION_JUDGE_PROMPT.format(
             step_description=step_description,
             expected_result=expected_result or "N/A",
             assessment=assessment,
         )
+        judges = [
+            ("grok-4.20-experimental-beta-0304-non-reasoning", "xai"),
+            ("gpt-5-mini", "coldvault"),
+        ]
         votes = []
-        for model in ("gpt-4o-mini", "claude-3-5-haiku-20241022"):
+        for model, provider in judges:
+            if provider == "xai" and not XAI_API_KEY:
+                continue
+            if provider == "coldvault" and not COLDVAULT_API_KEY:
+                continue
             try:
-                verdict = _call_chat(judge_prompt, model=model)
+                verdict = _call_chat(judge_prompt, model=model,
+                                     provider=provider)
                 vote = "PASS" if "PASS" in verdict.upper() else "FAIL"
                 votes.append(vote)
                 logger.info("Judge %s voted: %s", model, vote)
             except Exception as e:
                 logger.warning("Judge %s failed: %s", model, e)
 
-        # Stage 3: Majority vote (default PASS if judges fail)
         if not votes:
-            return {"complete": True, "reason": "judges unavailable, assuming pass",
+            return {"complete": True, "reason": "no judges available",
                     "assessment": assessment}
 
-        pass_count = sum(1 for v in votes if v == "PASS")
-        is_pass = pass_count > len(votes) / 2
+        # Judges must AGREE. Disagreement = "undecided" for caller to handle
+        if len(votes) == 2 and votes[0] != votes[1]:
+            return {
+                "complete": None,  # undecided — caller should ask user
+                "reason": "judges disagree",
+                "assessment": assessment,
+                "votes": votes,
+            }
 
+        is_pass = votes[0] == "PASS"
         return {
             "complete": is_pass,
-            "reason": f"AI vote: {pass_count}/{len(votes)} PASS",
+            "reason": f"judges agree: {votes[0]}",
             "assessment": assessment,
             "votes": votes,
         }
@@ -328,7 +360,7 @@ def _call_vision_api(screenshot_b64: str, target: str) -> dict:
                     }},
                 ]},
             ],
-            "model": "gpt-4o",
+            "model": "gpt-5.4",
         },
         timeout=30,
     )
