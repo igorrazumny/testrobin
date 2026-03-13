@@ -179,14 +179,22 @@ async function injectContentScripts(tabId) {
 // --- Tab Navigation ---
 
 async function openAndActivateTab(url) {
+  // Build a proper match pattern for chrome.tabs.query
+  // "https://coldvault.ai" → "https://coldvault.ai/*"
+  let matchPattern = url;
+  if (!matchPattern.endsWith("/")) matchPattern += "/";
+  matchPattern += "*";
+
   // Check if a tab with this URL is already open
-  const existing = await chrome.tabs.query({ url: url + "*" });
+  const existing = await chrome.tabs.query({ url: matchPattern });
   let tab;
 
   if (existing.length > 0) {
-    // Reuse existing tab
-    tab = existing[0];
+    // Reuse existing tab (prefer one that's fully loaded)
+    tab = existing.find(t => t.status === "complete") || existing[0];
     await chrome.tabs.update(tab.id, { active: true });
+    // Also bring its window to front
+    await chrome.windows.update(tab.windowId, { focused: true });
     console.log("[TestRobin] Reusing existing tab", tab.id, "for", url);
   } else {
     // Open new tab
@@ -215,8 +223,8 @@ async function openAndActivateTab(url) {
   // Set as active tab and inject content scripts
   activeTabId = tab.id;
   await injectContentScripts(tab.id);
-  // Extra settle time for content script to initialize
-  await new Promise(r => setTimeout(r, 500));
+  // Allow page to settle (SPA hydration, React rendering, auth redirects)
+  await new Promise(r => setTimeout(r, 2000));
   console.log("[TestRobin] Tab ready, activeTabId =", activeTabId);
   return tab.id;
 }
