@@ -165,6 +165,14 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))
 
+    # Notify extension overlay of the run (populates step list + total count)
+    await ws_send({
+        "type": "start_run",
+        "steps": [{"step_number": s.get("step_number", i + 1),
+                    "intent": s.get("intent", s.get("description", ""))}
+                   for i, s in enumerate(run.steps)],
+    })
+
     consecutive_errors = 0
     max_consecutive_errors = 2  # abort after 2 consecutive hard errors
 
@@ -249,6 +257,12 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     finally:
         run.finished_at = time.time()
         logger.info("Run %s finished: %s", run.run_id, run.status.value)
+        # Notify extension overlay of completion
+        summary = run._summary()
+        try:
+            await ws_send({"type": "finish_run", "summary": summary})
+        except Exception:
+            pass  # Extension may have disconnected
 
     return run
 
