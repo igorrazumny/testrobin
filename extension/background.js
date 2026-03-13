@@ -165,17 +165,28 @@ async function injectContentScripts(tabId) {
   }
 }
 
-// --- Screenshot Capture ---
+// --- Screenshot Capture (throttled to avoid Chrome quota) ---
+
+let _lastCapture = 0;
+const _MIN_CAPTURE_INTERVAL = 1000; // Chrome allows ~2 captures/sec
 
 async function captureScreenshot() {
   if (!activeTabId) return null;
   try {
+    // Throttle: wait if last capture was too recent
+    const now = Date.now();
+    const elapsed = now - _lastCapture;
+    if (elapsed < _MIN_CAPTURE_INTERVAL) {
+      await new Promise(r => setTimeout(r, _MIN_CAPTURE_INTERVAL - elapsed));
+    }
+
     // Ensure the target tab is visible before capture
     await chrome.tabs.update(activeTabId, { active: true });
     await new Promise(r => setTimeout(r, 150));
     const dataUrl = await chrome.tabs.captureVisibleTab(null, {
       format: "png",
     });
+    _lastCapture = Date.now();
     return dataUrl;
   } catch (err) {
     console.error("[TestRobin] Screenshot failed:", err);
