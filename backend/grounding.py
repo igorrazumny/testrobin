@@ -193,7 +193,7 @@ def vision_fallback(screenshot_b64: str, target: str) -> dict:
 
 
 def _call_chat(prompt: str, screenshot_b64: str = None,
-               model: str = "gpt-5.4", provider: str = "coldvault") -> str:
+               model: str = "GPT-5.2", provider: str = "coldvault") -> str:
     """Call an AI model. Routes to ColdVault or xAI based on provider.
 
     provider="coldvault" → ColdVault /api/chat (custom format: message + models + images)
@@ -301,7 +301,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
             expected_result=expected_result or "N/A",
         )
         assessment = _call_chat(assess_prompt, screenshot_b64=screenshot_b64,
-                                model="gpt-5.4")
+                                model="GPT-5.2")
         logger.info("AI assessment: %s", _trunc(assessment, 200))
 
         # Stage 2: Two light models judge PASS/FAIL (majority vote)
@@ -314,7 +314,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         )
         judges = [
             ("grok-4.20-experimental-beta-0304-non-reasoning", "xai"),
-            ("gpt-5-mini", "coldvault"),
+            ("GPT-5 Mini", "coldvault"),
         ]
         votes = []
         for model, provider in judges:
@@ -370,7 +370,7 @@ def _call_vision_api(screenshot_b64: str, target: str) -> dict:
         json={
             "message": prompt,
             "mode": "standard",
-            "models": ["gpt-5.4"],
+            "models": ["GPT-5.2"],
             "images": [f"data:image/png;base64,{screenshot_b64}"],
             "vault_mode": False,
         },
