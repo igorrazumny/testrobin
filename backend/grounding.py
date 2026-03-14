@@ -254,6 +254,7 @@ def _extract_json(raw: str) -> dict:
     """Extract and parse JSON from LLM response text.
 
     Handles markdown code fences, surrounding prose, and trailing text.
+    Raises json.JSONDecodeError with context on parse failure.
     """
     clean = raw.strip()
     # Strip markdown code fences
@@ -263,12 +264,16 @@ def _extract_json(raw: str) -> dict:
         if "```" in inner:
             inner = inner.rsplit("```", 1)[0]
         clean = inner.strip()
-    # Find the JSON object boundaries
+    # Find the JSON object boundaries (first { to last })
     start = clean.find("{")
     end = clean.rfind("}")
     if start >= 0 and end > start:
         clean = clean[start:end + 1]
-    return json.loads(clean)
+    try:
+        return json.loads(clean)
+    except json.JSONDecodeError:
+        logger.warning("Failed to parse JSON from LLM: %s", _trunc(clean, 200))
+        raise
 
 
 # --- AI Completion Validation ---
