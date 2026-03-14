@@ -11,6 +11,7 @@ let ws = null;
 let activeTabId = null;
 let sessionId = crypto.randomUUID();
 let intentionalDisconnect = false;
+let runLocked = false;  // When true, reject set_active_tab from content scripts
 
 async function getWsUrl() {
   try {
@@ -47,6 +48,14 @@ async function connect() {
     try {
       const msg = JSON.parse(event.data);
       console.log("[TestRobin] Received:", msg.type);
+      // Lock activeTabId during a run to prevent hijacking
+      if (msg.type === "start_run") {
+        runLocked = true;
+        console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
+      } else if (msg.type === "finish_run") {
+        runLocked = false;
+        console.log("[TestRobin] Run finished — activeTabId unlocked");
+      }
       routeToContentScript(msg);
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);
@@ -55,6 +64,7 @@ async function connect() {
 
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
+    runLocked = false;  // Clear lock on disconnect
     updateBadge("OFF", "#F44336");
     if (typeof _keepAlive !== "undefined") clearInterval(globalThis._keepAlive);
     if (!intentionalDisconnect) {
@@ -91,6 +101,13 @@ function routeToContentScript(msg) {
 // Listen for messages from content scripts and popup
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "set_active_tab") {
+    // During a run, only popup (no sender.tab) and openAndActivateTab can change activeTabId
+    if (runLocked && sender.tab) {
+      console.log("[TestRobin] Ignoring set_active_tab from tab", sender.tab.id,
+                   "— run is active, activeTabId locked to", activeTabId);
+      sendResponse({ ok: false, reason: "run_locked" });
+      return;
+    }
     activeTabId = sender.tab ? sender.tab.id : msg.tabId;
     console.log("[TestRobin] Active tab set:", activeTabId);
     // Re-inject content scripts to ensure fresh connection after extension reload

@@ -5,8 +5,10 @@
  * Reads DOM, executes actions, captures state.
  */
 
-// Register with background service worker
-chrome.runtime.sendMessage({ type: "set_active_tab" });
+// NOTE: Do NOT auto-register as active tab here.
+// With content_scripts matching <all_urls>, this script loads on EVERY page
+// (Gmail, Google, etc.) and would hijack activeTabId from the test target.
+// activeTabId is set explicitly by: popup.js (Connect) and openAndActivateTab (navigate).
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
