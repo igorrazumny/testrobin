@@ -48,13 +48,16 @@ async function connect() {
     try {
       const msg = JSON.parse(event.data);
       console.log("[TestRobin] Received:", msg.type);
-      // Lock activeTabId during a run to prevent hijacking
+      // Lock activeTabId during a run to prevent hijacking.
+      // Always lock unconditionally — even if activeTabId is null now,
+      // navigate (openAndActivateTab) will set it, and the lock must
+      // already be active to prevent content scripts from overriding it.
       if (msg.type === "start_run") {
+        runLocked = true;
         if (activeTabId) {
-          runLocked = true;
           console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
         } else {
-          console.warn("[TestRobin] Run started but no activeTabId — skipping lock (navigate will set it)");
+          console.warn("[TestRobin] Run started, lock active — activeTabId will be set by navigate");
         }
       } else if (msg.type === "finish_run") {
         runLocked = false;
