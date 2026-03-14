@@ -426,6 +426,21 @@ async def _execute_step(
                 result.finished_at = time.time()
                 return result
 
+            elif status == "failed":
+                # Content script explicitly reported failure (e.g., doVerify)
+                error_msg = response.get("note", response.get("error",
+                             f"Action failed: {step.get('target', '?')}"))
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: %s, retrying (%d/%d)",
+                                step_index, error_msg, attempt + 1, MAX_RETRIES)
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = error_msg
+                if app_url and target:
+                    record_failure(app_url, target)
+                result.finished_at = time.time()
+                return result
+
             elif status in ("error",) or status in TRANSIENT_ERRORS:
                 error_msg = response.get("error", f"Transient error: {status}")
                 if attempt < MAX_RETRIES:

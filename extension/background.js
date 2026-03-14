@@ -244,10 +244,14 @@ function captureScreenshot() {
 async function _doCaptureScreenshot() {
   if (!activeTabId) return null;
   try {
-    // Ensure the target tab is visible before capture
+    // Get the target tab's window ID so we capture the correct window
+    const tab = await chrome.tabs.get(activeTabId);
+    // Ensure the target tab is active AND its window is focused
     await chrome.tabs.update(activeTabId, { active: true });
-    await new Promise(r => setTimeout(r, 200));
-    const dataUrl = await chrome.tabs.captureVisibleTab(null, {
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await new Promise(r => setTimeout(r, 300));
+    // Capture the specific window (not null which uses "current" window)
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
       format: "png",
     });
     // Mandatory cooldown after capture to stay within Chrome's quota

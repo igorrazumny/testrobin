@@ -53,8 +53,10 @@ async def test_single_step_pass():
     assert result.status == RunStatus.COMPLETED
     assert len(result.results) == 1
     assert result.results[0].status == StepStatus.PASSED
-    assert len(sender.sent) == 1
-    assert sender.sent[0]["type"] == "execute_action"
+    types = [m["type"] for m in sender.sent]
+    assert "start_run" in types
+    assert "execute_action" in types
+    assert "finish_run" in types
 
 
 @pytest.mark.asyncio
@@ -163,8 +165,8 @@ async def test_command_format():
 
     await execute_run(run, sender, queue)
 
-    cmd = sender.sent[0]
-    assert cmd["type"] == "execute_action"
+    # Find the execute_action message (start_run is sent first)
+    cmd = next(m for m in sender.sent if m["type"] == "execute_action")
     assert cmd["step"] == 1
     assert cmd["action"]["action_type"] == "type"
     assert cmd["action"]["target"] == "username field"

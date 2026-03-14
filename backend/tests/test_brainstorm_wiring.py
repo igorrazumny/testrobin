@@ -108,7 +108,8 @@ async def test_brainstorm_suggestion_retried_and_succeeds(mock_lookup, mock_bs, 
     assert result.status == RunStatus.COMPLETED
     assert result.results[0].status == StepStatus.PASSED
     # Verify the retry used the brainstorm's suggested target
-    assert sender.sent[-1]["action"]["target"] == "#submit-form button"
+    actions = [m for m in sender.sent if m.get("type") == "execute_action"]
+    assert actions[-1]["action"]["target"] == "#submit-form button"
 
 
 @pytest.mark.asyncio
@@ -180,7 +181,8 @@ async def test_brainstorm_picks_highest_confidence(mock_lookup, mock_bs):
     await execute_run(run, sender, queue)
 
     # Should have used the highest confidence target
-    retry_cmd = sender.sent[-1]
+    actions = [m for m in sender.sent if m.get("type") == "execute_action"]
+    retry_cmd = actions[-1]
     assert retry_cmd["action"]["target"] == "#best-selector"
     assert retry_cmd["action"]["action_type"] == "click"
 

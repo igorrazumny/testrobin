@@ -238,13 +238,13 @@ def test_vision_fallback_no_api_key():
 def test_vision_fallback_api_call():
     mock_response = MagicMock()
     mock_response.json.return_value = {
-        "choices": [{"message": {"content": json.dumps({
+        "response": json.dumps({
             "found": True,
             "description": "Blue save button top-right",
             "suggested_selector": "#save-btn",
             "element_type": "button",
             "context_text": "Save Changes",
-        })}}],
+        }),
     }
     mock_response.raise_for_status = MagicMock()
 

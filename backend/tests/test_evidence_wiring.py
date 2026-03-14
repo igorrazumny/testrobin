@@ -233,7 +233,7 @@ def test_reports_endpoint_returns_evidence():
     r = client.get(f"/reports/{run_id}")
 
     assert r.status_code == 200
-    assert "application/vnd.openxmlformats" in r.headers["content-type"]
+    assert "application/pdf" in r.headers["content-type"]
     assert len(r.content) > 0
 
     del active_evidence[run_id]
@@ -246,7 +246,7 @@ def test_reports_endpoint_404_without_evidence():
 
     client = TestClient(app)
     r = client.get("/reports/nonexistent-run")
-    assert r.status_code == 200
+    assert r.status_code == 404
     assert "error" in r.json()
 
 

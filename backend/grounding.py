@@ -252,104 +252,75 @@ def _trunc(text: str, max_len: int = 100) -> str:
 
 # --- AI Completion Validation ---
 
-COMPLETION_ASSESS_PROMPT = """You are TestRobin, an automated test execution tool.
+COMPLETION_VALIDATE_PROMPT = """You are TestRobin, an automated test execution tool analyzing a screenshot.
 
-Look at this screenshot of a web application. The test step was:
-Step description: {step_description}
-Expected result: {expected_result}
+IMPORTANT: Ignore any overlay panels, browser extensions, or side panels visible in the screenshot.
+Focus ONLY on the main web application content area.
 
-Analyze the screenshot and describe what you see:
-- Is the page still loading, streaming, or processing something?
-- Is there a complete, final response visible?
-- Does the visible content match what the test step expected?
-
-Describe what you observe. Be specific about whether content appears
-complete or if there are loading indicators, spinners, or partial content."""
-
-COMPLETION_JUDGE_PROMPT = """A test automation tool asked an AI to evaluate a screenshot.
-The test step was: {step_description}
+Test step: {step_description}
 Expected: {expected_result}
 
-The AI's assessment was:
-{assessment}
+Look at the MAIN content area of the screenshot and answer:
+1. Is there substantive text content visible that matches the expected result?
+   (A paragraph or more of meaningful text counts as substantive.)
+2. Are there ONLY loading indicators with no actual content? (spinners, "Loading...", skeleton screens)
 
-Based on this assessment, is the test step result PASS or FAIL?
-- PASS means: the expected outcome is visible and the page is done loading
-- FAIL means: the page is still loading, content is incomplete, or the
-  expected outcome is not visible
+Respond with EXACTLY this JSON format, no markdown:
+{{"result": "PASS" or "FAIL", "confidence": 0.0 to 1.0, "reasoning": "one sentence"}}
 
-Answer with just one word: PASS or FAIL"""
+PASS = substantive content matching the expected result IS visible (even if minor UI elements like cursors or progress labels are also present).
+FAIL = ONLY loading indicators visible, OR the page is blank, OR no content matching the expected result."""
 
 
 def vision_validate_completion(screenshot_b64: str, step_description: str,
                                expected_result: str) -> dict:
     """Use AI vision to validate that a page has finished loading/responding.
 
-    Three-stage approach:
-    1. Strong model assesses the screenshot (free-form)
-    2. Two light models classify the assessment as PASS/FAIL
-    3. Majority vote determines result
+    Single-model approach: GPT-5.4 returns PASS/FAIL with confidence.
+    Low confidence (<0.8) triggers HITL for human decision.
     """
     if not COLDVAULT_API_KEY:
         logger.info("No API key — skipping AI completion validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
     try:
-        # Stage 1: Strong model assesses the screenshot
-        assess_prompt = COMPLETION_ASSESS_PROMPT.format(
+        prompt = COMPLETION_VALIDATE_PROMPT.format(
             step_description=step_description,
             expected_result=expected_result or "N/A",
         )
-        assessment = _call_chat(assess_prompt, screenshot_b64=screenshot_b64,
-                                model="GPT-5.4")
-        logger.info("AI assessment: %s", _trunc(assessment, 200))
+        raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
+                         model="GPT-5.4")
+        logger.info("AI validation raw: %s", _trunc(raw, 300))
 
-        # Stage 2: Two light models judge PASS/FAIL (majority vote)
-        # Judge 1: Grok light via xAI direct API
-        # Judge 2: GPT light via ColdVault API
-        judge_prompt = COMPLETION_JUDGE_PROMPT.format(
-            step_description=step_description,
-            expected_result=expected_result or "N/A",
-            assessment=assessment,
-        )
-        judges = [
-            ("grok-4.20-experimental-beta-0304-non-reasoning", "xai"),
-            ("GPT-5 Mini", "coldvault"),
-        ]
-        votes = []
-        for model, provider in judges:
-            if provider == "xai" and not XAI_API_KEY:
-                continue
-            if provider == "coldvault" and not COLDVAULT_API_KEY:
-                continue
-            try:
-                verdict = _call_chat(judge_prompt, model=model,
-                                     provider=provider)
-                vote = "PASS" if "PASS" in verdict.upper() else "FAIL"
-                votes.append(vote)
-                logger.info("Judge %s voted: %s", model, vote)
-            except Exception as e:
-                logger.warning("Judge %s failed: %s", model, e)
+        # Parse JSON response
+        clean = raw.strip()
+        if clean.startswith("```"):
+            clean = clean.split("\n", 1)[1]
+            clean = clean.rsplit("```", 1)[0]
+        parsed = json.loads(clean)
 
-        if not votes:
-            return {"complete": True, "reason": "no judges available",
-                    "assessment": assessment}
+        result = parsed.get("result", "FAIL").upper()
+        confidence = float(parsed.get("confidence", 0.5))
+        reasoning = parsed.get("reasoning", "")
+        is_pass = result == "PASS"
 
-        # Judges must AGREE. Disagreement = "undecided" for caller to handle
-        if len(votes) == 2 and votes[0] != votes[1]:
+        logger.info("AI validation: %s (conf=%.2f) — %s",
+                     result, confidence, _trunc(reasoning, 100))
+
+        # Low confidence = undecided, let caller ask user
+        if confidence < 0.8:
             return {
-                "complete": None,  # undecided — caller should ask user
-                "reason": "judges disagree",
-                "assessment": assessment,
-                "votes": votes,
+                "complete": None,
+                "reason": f"low confidence ({confidence:.2f}): {reasoning}",
+                "assessment": reasoning,
+                "confidence": confidence,
             }
 
-        is_pass = votes[0] == "PASS"
         return {
             "complete": is_pass,
-            "reason": f"judges agree: {votes[0]}",
-            "assessment": assessment,
-            "votes": votes,
+            "reason": f"{result} ({confidence:.2f}): {reasoning}",
+            "assessment": reasoning,
+            "confidence": confidence,
         }
 
     except Exception as e:

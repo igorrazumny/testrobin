@@ -92,7 +92,8 @@ async def test_grounding_cached_selector_used(mock_lookup, mock_learn):
     await execute_run(run, sender, queue)
 
     # Command should use cached selector, not original target
-    sent_target = sender.sent[0]["action"]["target"]
+    actions = [m for m in sender.sent if m.get("type") == "execute_action"]
+    sent_target = actions[0]["action"]["target"]
     assert sent_target == "#login-btn"
 
 

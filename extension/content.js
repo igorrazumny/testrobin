@@ -671,9 +671,25 @@ async function captureAndExecute(action, stepNum) {
   const speed = getSpeedSettings();
   const actionType = action.action_type;
 
+  // Wait actions: skip before screenshot (nothing changes during a sleep).
+  // Only the after screenshot matters — that's what AI validation checks.
+  if (actionType === "wait") {
+    const result = await executeAction(action);
+    const afterShot = await requestScreenshot();
+    const afterDom = readPageState();
+    result.evidence = {
+      before_screenshot: null,
+      after_screenshot: afterShot,
+      before_dom: null,
+      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
+      timestamp: new Date().toISOString(),
+    };
+    return result;
+  }
+
   // For element-based actions, find and highlight before capturing
   let targetEl = null;
-  if (!["navigate", "wait", "verify"].includes(actionType)) {
+  if (!["navigate", "verify"].includes(actionType)) {
     const target = action.target;
     targetEl = target ? findElement(target) : null;
     if (targetEl && speed.highlight > 0) {
