@@ -250,6 +250,27 @@ def _trunc(text: str, max_len: int = 100) -> str:
     return text[:max_len] + "..." if len(text) > max_len else text
 
 
+def _extract_json(raw: str) -> dict:
+    """Extract and parse JSON from LLM response text.
+
+    Handles markdown code fences, surrounding prose, and trailing text.
+    """
+    clean = raw.strip()
+    # Strip markdown code fences
+    if clean.startswith("```"):
+        lines = clean.split("\n")
+        inner = "\n".join(lines[1:])
+        if "```" in inner:
+            inner = inner.rsplit("```", 1)[0]
+        clean = inner.strip()
+    # Find the JSON object boundaries
+    start = clean.find("{")
+    end = clean.rfind("}")
+    if start >= 0 and end > start:
+        clean = clean[start:end + 1]
+    return json.loads(clean)
+
+
 # --- AI Completion Validation ---
 
 COMPLETION_VALIDATE_PROMPT = """You are TestRobin, an automated test execution tool analyzing a screenshot.
@@ -266,7 +287,11 @@ Look at the MAIN content area of the screenshot and answer:
 2. Are there ONLY loading indicators with no actual content? (spinners, "Loading...", skeleton screens)
 
 Respond with EXACTLY this JSON format, no markdown:
-{{"result": "PASS" or "FAIL", "confidence": 0.0 to 1.0, "reasoning": "one sentence"}}
+{{"result": "PASS", "confidence": 0.95, "reasoning": "description of what you see"}}
+
+result: must be exactly "PASS" or "FAIL" (string).
+confidence: number from 0.0 to 1.0.
+reasoning: one sentence describing what you see.
 
 PASS = substantive content matching the expected result IS visible (even if minor UI elements like cursors or progress labels are also present).
 FAIL = ONLY loading indicators visible, OR the page is blank, OR no content matching the expected result."""
@@ -292,22 +317,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
                          model="GPT-5.4")
         logger.info("AI validation raw: %s", _trunc(raw, 300))
 
-        # Parse JSON response — strip markdown fences robustly
-        clean = raw.strip()
-        if clean.startswith("```"):
-            # Handle ```json\n...\n``` or ```\n...\n```
-            lines = clean.split("\n")
-            # Skip first line (``` or ```json) and last line (```)
-            inner = "\n".join(lines[1:])
-            if "```" in inner:
-                inner = inner.rsplit("```", 1)[0]
-            clean = inner.strip()
-        # Also handle bare JSON with surrounding text
-        if not clean.startswith("{"):
-            start = clean.find("{")
-            if start >= 0:
-                clean = clean[start:]
-        parsed = json.loads(clean)
+        parsed = _extract_json(raw)
 
         result = parsed.get("result", "FAIL").upper()
         try:
@@ -365,12 +375,7 @@ def _call_vision_api(screenshot_b64: str, target: str) -> dict:
     data = resp.json()
     content = data.get("response", "")
 
-    content = content.strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[1]
-        content = content.rsplit("```", 1)[0]
-
-    result = json.loads(content)
+    result = _extract_json(content)
     result["source"] = "vision"
     return result
 

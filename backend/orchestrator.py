@@ -553,8 +553,8 @@ async def _request_confirmation(
         "step": step_num,
         "prompt": prompt,
     })
-    logger.info("Step %d: HITL confirmation requested (destructive action)",
-                step_index)
+    label = "destructive action" if isinstance(step, dict) else "AI validation"
+    logger.info("Step %d: HITL confirmation requested (%s)", step_index, label)
 
     decision = await _wait_for_hitl_response(
         step_num, ws_receive_queue, timeout=HITL_TIMEOUT)
