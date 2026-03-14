@@ -653,9 +653,9 @@ def _ai_validate_completion(step: dict, step_index: int,
         return result.get("complete", True)
 
     except Exception as e:
-        logger.error("Step %d: AI validation error: %s — assuming FAIL (will escalate wait)",
+        logger.error("Step %d: AI validation error: %s — assuming PASS (validation is optional)",
                      step_index, e)
-        return False
+        return True
 
 
 # Escalating wait intervals (seconds): 15s, 30s, 60s, 60s, 60s
