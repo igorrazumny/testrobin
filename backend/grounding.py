@@ -270,10 +270,13 @@ def _extract_json(raw: str) -> dict:
     if start >= 0 and end > start:
         clean = clean[start:end + 1]
     try:
-        return json.loads(clean)
+        parsed = json.loads(clean)
     except json.JSONDecodeError:
         logger.warning("Failed to parse JSON from LLM: %s", _trunc(clean, 200))
         raise
+    if not isinstance(parsed, dict):
+        raise ValueError(f"Expected JSON object, got {type(parsed).__name__}")
+    return parsed
 
 
 # --- AI Completion Validation ---
