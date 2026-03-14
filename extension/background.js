@@ -50,11 +50,12 @@ async function connect() {
       console.log("[TestRobin] Received:", msg.type);
       // Lock activeTabId during a run to prevent hijacking
       if (msg.type === "start_run") {
-        if (!activeTabId) {
-          console.warn("[TestRobin] Run started but activeTabId is null — lock ineffective");
+        if (activeTabId) {
+          runLocked = true;
+          console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
+        } else {
+          console.warn("[TestRobin] Run started but no activeTabId — skipping lock (navigate will set it)");
         }
-        runLocked = true;
-        console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
       } else if (msg.type === "finish_run") {
         runLocked = false;
         console.log("[TestRobin] Run finished — activeTabId unlocked");
