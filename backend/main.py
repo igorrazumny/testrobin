@@ -368,10 +368,22 @@ async def start_run(req: StartRunRequest):
         if result.result_data and result.result_data.get("hitl_intervention"):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
+    # Safe sender: uses current connection (survives reconnects), absorbs errors
+    async def _safe_send(message):
+        current_ws = active_connections.get(req.session_id)
+        if not current_ws:
+            logger.warning("No active connection for session %s (run %s)",
+                           req.session_id, run_id)
+            return
+        try:
+            await current_ws.send_json(message)
+        except Exception as e:
+            logger.warning("WebSocket send failed (run %s): %s", run_id, e)
+
     # Launch orchestrator in background task, save trace on completion
     async def _run_and_trace():
         try:
-            await execute_run(run, ws.send_json, queue,
+            await execute_run(run, _safe_send, queue,
                               on_step_complete=_on_step_complete)
         finally:
             record.finalize()
