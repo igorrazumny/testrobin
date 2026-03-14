@@ -50,6 +50,9 @@ async function connect() {
       console.log("[TestRobin] Received:", msg.type);
       // Lock activeTabId during a run to prevent hijacking
       if (msg.type === "start_run") {
+        if (!activeTabId) {
+          console.warn("[TestRobin] Run started but activeTabId is null — lock ineffective");
+        }
         runLocked = true;
         console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
       } else if (msg.type === "finish_run") {
