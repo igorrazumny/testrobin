@@ -532,27 +532,32 @@ async def _brainstorm_retry(
 
 
 async def _request_confirmation(
-    step_index: int, step: dict, ws_send, ws_receive_queue,
+    step_index: int, step, ws_send, ws_receive_queue,
 ) -> str:
     """Send HITL confirmation request and wait for user decision.
 
+    Args:
+        step: Either a dict (destructive action gate) or a string (AI validation prompt).
     Returns: "confirm", "skip", or "take_over"
     """
-    prompt = (f"{step.get('action_type', 'click')} "
-              f"'{step.get('target', '?')}' — "
-              f"{step.get('intent', 'Destructive action')}")
+    if isinstance(step, str):
+        prompt = step
+    else:
+        prompt = (f"{step.get('action_type', 'click')} "
+                  f"'{step.get('target', '?')}' — "
+                  f"{step.get('intent', 'Destructive action')}")
 
+    step_num = step.get("step_number", step_index) if isinstance(step, dict) else step_index
     await ws_send({
         "type": "hitl_confirm",
-        "step": step.get("step_number", step_index),
+        "step": step_num,
         "prompt": prompt,
     })
     logger.info("Step %d: HITL confirmation requested (destructive action)",
                 step_index)
 
     decision = await _wait_for_hitl_response(
-        step.get("step_number", step_index), ws_receive_queue,
-        timeout=HITL_TIMEOUT)
+        step_num, ws_receive_queue, timeout=HITL_TIMEOUT)
 
     if decision is None:
         logger.warning("Step %d: HITL confirmation timed out, skipping",

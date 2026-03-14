@@ -292,15 +292,28 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
                          model="GPT-5.4")
         logger.info("AI validation raw: %s", _trunc(raw, 300))
 
-        # Parse JSON response
+        # Parse JSON response — strip markdown fences robustly
         clean = raw.strip()
         if clean.startswith("```"):
-            clean = clean.split("\n", 1)[1]
-            clean = clean.rsplit("```", 1)[0]
+            # Handle ```json\n...\n``` or ```\n...\n```
+            lines = clean.split("\n")
+            # Skip first line (``` or ```json) and last line (```)
+            inner = "\n".join(lines[1:])
+            if "```" in inner:
+                inner = inner.rsplit("```", 1)[0]
+            clean = inner.strip()
+        # Also handle bare JSON with surrounding text
+        if not clean.startswith("{"):
+            start = clean.find("{")
+            if start >= 0:
+                clean = clean[start:]
         parsed = json.loads(clean)
 
         result = parsed.get("result", "FAIL").upper()
-        confidence = float(parsed.get("confidence", 0.5))
+        try:
+            confidence = max(0.0, min(1.0, float(parsed.get("confidence", 0.5))))
+        except (ValueError, TypeError):
+            confidence = 0.5
         reasoning = parsed.get("reasoning", "")
         is_pass = result == "PASS"
 
