@@ -220,7 +220,7 @@ def _call_chat(prompt: str, screenshot_b64: str = None,
         )
         resp.raise_for_status()
         data = resp.json()
-        return data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        return data.get("choices", [{}])[0].get("message", {}).get("content") or ""
     else:
         # ColdVault: custom API format
         payload = {
@@ -242,11 +242,13 @@ def _call_chat(prompt: str, screenshot_b64: str = None,
         )
         resp.raise_for_status()
         data = resp.json()
-        return data.get("response", "")
+        return data.get("response") or ""
 
 
 def _trunc(text: str, max_len: int = 100) -> str:
     """Truncate for logging."""
+    if not text:
+        return ""
     return text[:max_len] + "..." if len(text) > max_len else text
 
 
