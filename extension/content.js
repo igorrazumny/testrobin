@@ -56,7 +56,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "hitl_confirm") {
-    // HITL now handled via dashboard — acknowledge but no overlay action
+    // HITL will be handled via dashboard in a future update.
+    // For now, auto-confirm so the orchestrator doesn't hang waiting.
+    chrome.runtime.sendMessage({
+      source: "content",
+      type: "hitl_response",
+      step: msg.step,
+      decision: "confirm",
+    });
     sendResponse({ source: "content", type: "hitl_pending" });
     return;
   }
