@@ -56,15 +56,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "hitl_confirm") {
-    // HITL will be handled via dashboard in a future update.
-    // For now, auto-confirm so the orchestrator doesn't hang waiting.
+    // INTENTIONAL: Auto-confirm until dashboard HITL UI is implemented.
+    // Without this, the orchestrator hangs indefinitely waiting for a
+    // response that can never arrive (overlay was the only UI, now removed).
+    // Uses chrome.runtime.sendMessage (not sendResponse) because the
+    // orchestrator receives decisions via background onMessage → WebSocket.
+    console.warn("[TestRobin] HITL auto-confirmed (no overlay UI) — step", msg.step);
     chrome.runtime.sendMessage({
       source: "content",
       type: "hitl_response",
       step: msg.step,
       decision: "confirm",
+      auto: true,  // Marks this as auto-confirmed, not human-verified
     });
-    sendResponse({ source: "content", type: "hitl_pending" });
+    sendResponse({ source: "content", type: "hitl_ack" });
     return;
   }
 });
