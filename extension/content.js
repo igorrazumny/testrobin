@@ -25,15 +25,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "execute_action") {
     const stepNum = msg.step || 0;
-    if (window.__testrobin) {
-      window.__testrobin.updateStep(stepNum, "running", msg.action?.target || "");
-    }
     // Capture before screenshot, execute, capture after screenshot
     captureAndExecute(msg.action, stepNum).then((result) => {
-      if (window.__testrobin) {
-        const status = result.status === "done" ? "passed" : "failed";
-        window.__testrobin.completeStep(stepNum, status);
-      }
       chrome.runtime.sendMessage(
         { source: "content", type: "action_result", step: stepNum, data: result }
       );
@@ -43,53 +36,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "start_run") {
-    // Initialize overlay with step list
-    if (window.__testrobin) {
-      window.__testrobin.startRun(msg.steps || []);
-    }
     sendResponse({ source: "content", type: "run_started" });
     return;
   }
 
   if (msg.type === "finish_run") {
-    if (window.__testrobin) {
-      window.__testrobin.finishRun(msg.summary || {});
-    }
     sendResponse({ source: "content", type: "run_finished" });
     return;
   }
 
   if (msg.type === "step_update") {
-    // Orchestrator re-syncing step status (e.g., after navigate to new tab)
-    if (window.__testrobin) {
-      window.__testrobin.completeStep(msg.step, msg.status);
-    }
     sendResponse({ source: "content", type: "update_ack" });
     return;
   }
 
   if (msg.type === "step_status") {
-    // Orchestrator sending wait/progress status update
-    if (window.__testrobin) {
-      window.__testrobin.stepStatus(msg.step, msg.message);
-    }
     sendResponse({ source: "content", type: "status_ack" });
     return;
   }
 
   if (msg.type === "hitl_confirm") {
-    // Request user confirmation via overlay
-    if (window.__testrobin) {
-      window.__testrobin.requestConfirmation(msg.step, msg.prompt).then((decision) => {
-        chrome.runtime.sendMessage({
-          type: "hitl_response",
-          step: msg.step,
-          decision: decision,
-        });
-      });
-    }
+    // HITL now handled via dashboard — acknowledge but no overlay action
     sendResponse({ source: "content", type: "hitl_pending" });
-    return true; // Keep channel open for async response
+    return;
   }
 });
 
@@ -496,9 +465,7 @@ function findByFuzzyMatch(target) {
 // --- Visual Observation Mode ---
 
 function getSpeedSettings() {
-  if (window.__testrobin && window.__testrobin.getSpeed) {
-    return window.__testrobin.getSpeed();
-  }
+  // Default observation-mode speed (overlay no longer provides speed control)
   return { highlight: 800, afterAction: 400 };
 }
 

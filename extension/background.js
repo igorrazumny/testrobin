@@ -192,7 +192,7 @@ async function injectContentScripts(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId: tabId },
-      files: ["overlay.js", "content.js"],
+      files: ["content.js"],
     });
     console.log("[TestRobin] Content scripts injected into tab", tabId);
   } catch (err) {
