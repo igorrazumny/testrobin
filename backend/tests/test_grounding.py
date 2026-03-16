@@ -229,7 +229,7 @@ def test_rank_candidates_empty():
 
 
 def test_vision_fallback_no_api_key():
-    with patch("backend.grounding.COLDVAULT_API_KEY", ""):
+    with patch("backend.grounding.OPENAI_API_KEY", ""):
         result = vision_fallback("base64data", "Save button")
         assert result["found"] is False
         assert "No API key" in result.get("error", "")
@@ -238,17 +238,17 @@ def test_vision_fallback_no_api_key():
 def test_vision_fallback_api_call():
     mock_response = MagicMock()
     mock_response.json.return_value = {
-        "response": json.dumps({
+        "choices": [{"message": {"content": json.dumps({
             "found": True,
             "description": "Blue save button top-right",
             "suggested_selector": "#save-btn",
             "element_type": "button",
             "context_text": "Save Changes",
-        }),
+        })}}],
     }
     mock_response.raise_for_status = MagicMock()
 
-    with patch("backend.grounding.COLDVAULT_API_KEY", "test-key"), \
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
          patch("backend.grounding.requests.post", return_value=mock_response):
         result = vision_fallback("base64data", "Save button")
         assert result["found"] is True
@@ -257,7 +257,7 @@ def test_vision_fallback_api_call():
 
 
 def test_vision_fallback_api_error():
-    with patch("backend.grounding.COLDVAULT_API_KEY", "test-key"), \
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
          patch("backend.grounding.requests.post", side_effect=Exception("timeout")):
         result = vision_fallback("base64data", "Save")
         assert result["found"] is False

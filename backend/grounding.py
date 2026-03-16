@@ -318,6 +318,13 @@ Look at the MAIN content area of the screenshot and answer:
 1. Is there substantive text content visible that matches the expected result?
    (A paragraph or more of meaningful text counts as substantive.)
 2. Are there ONLY loading indicators with no actual content? (spinners, "Loading...", skeleton screens)
+3. Is the response STILL BEING GENERATED? Look for these streaming indicators:
+   - Text that ends mid-sentence or mid-word (incomplete thought)
+   - A blinking cursor or typing indicator at the end of text
+   - Text that appears to be growing/streaming (partial paragraphs, no conclusion)
+   - "Generating...", "Thinking...", "Writing...", progress dots, or similar
+   - Response that has content but clearly hasn't finished (no closing statement, abrupt cutoff)
+   - A visible streaming animation or token-by-token text appearance
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "description of what you see"}}
@@ -326,8 +333,8 @@ result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
 reasoning: one sentence describing what you see.
 
-PASS = substantive content matching the expected result IS visible (even if minor UI elements like cursors or progress labels are also present).
-FAIL = ONLY loading indicators visible, OR the page is blank, OR no content matching the expected result."""
+PASS = a COMPLETE, FINISHED response matching the expected result is visible. The response has ended — no streaming in progress.
+FAIL = page is blank, only loading indicators, no matching content, OR the response is STILL BEING GENERATED (streaming/incomplete). A partial response that is still appearing is a FAIL."""
 
 # Before/after comparison prompt (preferred — much more reliable)
 COMPLETION_COMPARE_PROMPT = """You are TestRobin, an automated test tool comparing two screenshots of the same web page.
@@ -340,9 +347,18 @@ Expected: {expected_result}
 
 Compare the two images and determine:
 Has NEW meaningful content appeared in the AFTER image that was NOT present in the BEFORE image?
+AND — critically — is that new content COMPLETE (fully generated, not still streaming)?
 
-Examples of meaningful new content: a chat response, form results, data tables, confirmation messages, loaded page sections.
-NOT meaningful: only a loading spinner appeared, cursor changed, minor layout shift, same content.
+Examples of meaningful COMPLETE new content: a finished chat response, form results, data tables, confirmation messages, loaded page sections.
+
+NOT a pass — these are all FAIL:
+- Only a loading spinner appeared, cursor changed, minor layout shift, same content
+- New text appeared but is STILL BEING GENERATED (streaming). Signs of streaming:
+  * Text ends mid-sentence or mid-word
+  * A blinking cursor or typing indicator at the end of the new text
+  * Text appears partial — no conclusion, no complete thought
+  * "Generating...", "Thinking...", progress dots visible
+  * The response is clearly growing/in-progress (compare text length — if it looks like only a fraction of a full response, it's probably still streaming)
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "what changed between before and after"}}
@@ -351,8 +367,8 @@ result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
 reasoning: one sentence describing the change (or lack thereof).
 
-PASS = new substantive content appeared in AFTER that was not in BEFORE.
-FAIL = no meaningful new content, or only loading indicators appeared."""
+PASS = new substantive content appeared in AFTER that was not in BEFORE, AND that content is COMPLETE (fully rendered, not still streaming).
+FAIL = no meaningful new content, only loading indicators, OR new content is still being generated/streamed (incomplete response)."""
 
 
 # Response quality prompt (for verify steps — we already know content appeared)
@@ -370,6 +386,12 @@ Evaluate:
 1. Is there a visible response to the user's question?
 2. Is the response meaningful, coherent, and relevant to what was asked?
    (It does NOT need to be perfect — just substantive and on-topic.)
+3. Is the response COMPLETE? A response that is still being generated/streamed is NOT complete.
+   Signs of an incomplete/streaming response:
+   - Text ends mid-sentence or mid-word
+   - Blinking cursor or typing indicator at the end
+   - "Generating...", "Thinking...", progress indicators
+   - The response looks truncated — starts an idea but doesn't finish it
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "description of the response quality"}}
@@ -378,8 +400,8 @@ result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
 reasoning: one sentence about the response quality.
 
-PASS = a meaningful, relevant response to the user's question is visible.
-FAIL = no response visible, or response is clearly irrelevant/empty/an error message."""
+PASS = a meaningful, relevant, COMPLETE response to the user's question is visible. The response has finished generating.
+FAIL = no response visible, response is irrelevant/empty/error, OR the response is still being generated (streaming in progress, incomplete text)."""
 
 
 def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
