@@ -205,7 +205,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     continue
 
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
-                                         app_url=run.app_url)
+                                         app_url=run.app_url, run=run)
 
             # After navigate: re-send start_run so new tab's overlay knows the run
             if step.get("action_type") == "navigate" and result.status == StepStatus.PASSED:
@@ -293,7 +293,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
 async def _execute_step(
     step: dict, step_index: int, ws_send, ws_receive_queue,
-    app_url: str = ""
+    app_url: str = "", run: "ExecutionRun | None" = None
 ) -> StepResult:
     """Execute a single step: send command, wait for result, retry on failure."""
     result = StepResult(step.get("step_number", step_index))
