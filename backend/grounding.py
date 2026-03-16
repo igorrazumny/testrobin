@@ -379,8 +379,10 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
         return {"complete": True, "reason": "no API key, assuming complete"}
 
     try:
+        # Escape braces in user text to prevent str.format() errors
+        safe_prompt = user_prompt.replace("{", "{{").replace("}", "}}")
         prompt = RESPONSE_QUALITY_PROMPT.format(
-            user_prompt=user_prompt,
+            user_prompt=safe_prompt,
             step_description=step_description,
             expected_result=expected_result or "N/A",
         )

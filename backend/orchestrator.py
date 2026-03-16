@@ -7,7 +7,8 @@ from enum import Enum
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import (learn_selector, lookup_selector, record_failure,
-                                vision_fallback, vision_validate_completion)
+                                vision_fallback, vision_validate_completion,
+                                vision_validate_response_quality)
 
 logger = logging.getLogger("testrobin")
 
@@ -375,31 +376,49 @@ async def _execute_step(
 
             if status == "done":
                 # AI validation gate for wait/verify steps
-                if action_type in ("wait", "verify"):
+                if action_type == "wait":
+                    # Wait steps: before/after change detection
+                    # "Did new content appear?"
+                    baseline = _get_baseline_screenshot(run)
                     ai_ok = _ai_validate_completion(
-                        step, step_index, response)
+                        step, step_index, response,
+                        baseline_screenshot=baseline)
                     if ai_ok is None:
-                        # Judges disagree — ask user via HITL
                         step_num = step.get("step_number", step_index)
                         decision = await _request_confirmation(
                             step_num,
                             f"AI judges disagree on whether this step is "
                             f"complete. Does the page look ready?",
                             ws_send, ws_receive_queue)
-                        if decision == "skip":
-                            # User says not ready — escalate
-                            ai_ok = False
-                        else:
-                            ai_ok = True
+                        ai_ok = (decision != "skip")
                     if ai_ok is False:
-                        # Escalating wait: AI says not done yet
                         escalation = await _escalating_wait(
                             step, step_index, ws_send,
-                            ws_receive_queue, result, run)
+                            ws_receive_queue, result, run,
+                            baseline_screenshot=baseline)
                         if escalation is not None:
                             return escalation
-                        # escalation returned None = AI eventually said OK,
-                        # fall through to pass
+
+                elif action_type == "verify":
+                    # Verify steps: response quality check
+                    # "Is the response meaningful given the user's prompt?"
+                    ai_ok = _ai_validate_response_quality(
+                        step, step_index, response, run)
+                    if ai_ok is None:
+                        step_num = step.get("step_number", step_index)
+                        decision = await _request_confirmation(
+                            step_num,
+                            f"AI is unsure about response quality. "
+                            f"Does the response look meaningful?",
+                            ws_send, ws_receive_queue)
+                        ai_ok = (decision != "skip")
+                    if ai_ok is False:
+                        # For verify, no escalating wait — just fail
+                        result.status = StepStatus.FAILED
+                        result.error = ("AI validation: response not "
+                                        "meaningful for the given prompt")
+                        result.finished_at = time.time()
+                        return result
 
                 expected = step.get("expected_result", "")
                 if expected and not _verify_result(expected, response):
@@ -634,9 +653,59 @@ def _try_vision_fallback(app_url: str, target: str, response: dict,
         result.result_data["vision_suggestion"] = vision_result
 
 
+def _get_baseline_screenshot(run) -> str | None:
+    """Get a pre-action screenshot as baseline for before/after comparison.
+
+    Walks backwards through completed results, skipping wait/verify steps
+    (whose screenshots show already-loaded content), to find the last
+    action step (click, type, navigate) whose after_screenshot represents
+    the page state BEFORE new content appeared.
+    """
+    if not run or not run.results:
+        return None
+    skip_types = {"wait", "verify"}
+    for i in range(len(run.results) - 1, -1, -1):
+        step_def = run.steps[i] if i < len(run.steps) else None
+        if step_def and step_def.get("action_type") in skip_types:
+            continue
+        result = run.results[i]
+        if not result.result_data:
+            continue
+        evidence = result.result_data.get("evidence", {})
+        shot = evidence.get("after_screenshot") or evidence.get("before_screenshot")
+        if shot:
+            return shot
+    return None
+
+
+def _get_user_prompt(run) -> str | None:
+    """Find the most recent 'type' action's value — the question/input the user submitted.
+
+    Used by verify steps to evaluate response quality against the original prompt.
+    """
+    if not run or not run.steps:
+        return None
+    completed = min(len(run.results), len(run.steps))
+    for i in range(completed - 1, -1, -1):
+        step = run.steps[i]
+        if step.get("action_type") == "type":
+            value = step.get("value") or ""
+            if value:
+                logger.info("Verify prompt from step %d: %s",
+                            i + 1, _sanitize_log(value))
+            return value if value else None
+    return None
+
+
 def _ai_validate_completion(step: dict, step_index: int,
-                             response: dict):
+                             response: dict,
+                             baseline_screenshot: str = None):
     """Use AI vision to check if the page is truly done loading.
+
+    Args:
+        baseline_screenshot: data URL of the page state before the action
+            (from the previous step's after_screenshot). Enables before/after
+            comparison which is much more reliable than single-screenshot.
 
     Returns:
         True — judges agree: page is complete
@@ -655,13 +724,67 @@ def _ai_validate_completion(step: dict, step_index: int,
         step_desc = step.get("intent", step.get("description", ""))
         expected = step.get("expected_result", "")
 
-        result = vision_validate_completion(b64_data, step_desc, expected)
-        logger.info("Step %d: AI validation: complete=%s reason=%s",
-                    step_index, result.get("complete"), result.get("reason"))
+        # Extract baseline b64 from data URL if available
+        baseline_b64 = None
+        if baseline_screenshot and "," in baseline_screenshot:
+            baseline_b64 = baseline_screenshot.split(",", 1)[1]
+
+        result = vision_validate_completion(
+            b64_data, step_desc, expected, baseline_b64=baseline_b64)
+        mode = "compare" if baseline_b64 else "single"
+        logger.info("Step %d: AI validation (%s): complete=%s reason=%s",
+                    step_index, mode, result.get("complete"), result.get("reason"))
         return result.get("complete", True)
 
     except Exception as e:
         logger.error("Step %d: AI validation error: %s — assuming PASS (validation is optional)",
+                     step_index, e)
+        return True
+
+
+def _ai_validate_response_quality(step: dict, step_index: int,
+                                   response: dict, run=None):
+    """Use AI to check if the visible response is meaningful for the user's prompt.
+
+    Used for verify steps. We already know content appeared (from the wait step).
+    Now we check: is it a meaningful, relevant response?
+
+    Returns:
+        True — response is meaningful
+        False — response is not meaningful
+        None — AI is unsure, caller should ask user
+    """
+    try:
+        evidence = response.get("evidence", {})
+        screenshot = evidence.get("after_screenshot", "")
+        if not screenshot or "," not in screenshot:
+            logger.info("Step %d: no screenshot for quality validation, assuming pass",
+                        step_index)
+            return True
+
+        b64_data = screenshot.split(",", 1)[1]
+        step_desc = step.get("intent", step.get("description", ""))
+        expected = step.get("expected_result", "")
+
+        # Get the user's original question from a previous type step
+        user_prompt = _get_user_prompt(run) or ""
+        if not user_prompt:
+            logger.info("Step %d: no user prompt found for quality check, "
+                        "falling back to completion check", step_index)
+            # Fall back to single-screenshot completion check
+            result = vision_validate_completion(b64_data, step_desc, expected)
+        else:
+            logger.info("Step %d: quality check — user asked: %s",
+                        step_index, _sanitize_log(user_prompt))
+            result = vision_validate_response_quality(
+                b64_data, user_prompt, step_desc, expected)
+
+        logger.info("Step %d: AI quality validation: complete=%s reason=%s",
+                    step_index, result.get("complete"), result.get("reason"))
+        return result.get("complete", True)
+
+    except Exception as e:
+        logger.error("Step %d: AI quality validation error: %s — assuming PASS",
                      step_index, e)
         return True
 
@@ -674,14 +797,15 @@ MAX_WAIT_TOTAL = 300  # 5 minutes absolute max
 async def _escalating_wait(step: dict, step_index: int,
                            ws_send, ws_receive_queue,
                            result: StepResult,
-                           run: ExecutionRun = None):
+                           run: ExecutionRun = None,
+                           baseline_screenshot: str = None):
     """Escalating AI-driven wait loop for wait/verify steps.
 
     When initial AI validation says "not complete", this function:
-    1. Sends overlay status update ("Still loading, checking in Ns...")
+    1. Sends dashboard status update ("Still loading, checking in Ns...")
     2. Waits the escalation interval
     3. Re-sends the wait action to get fresh screenshot
-    4. AI validates again
+    4. AI validates again (with before/after comparison if baseline available)
     5. Repeats with escalating intervals until AI says done or max timeout
 
     Returns None if AI eventually says complete (caller should pass the step).
@@ -731,8 +855,10 @@ async def _escalating_wait(step: dict, step_index: int,
 
         result.result_data = response
 
-        # AI validates the fresh screenshot
-        ai_ok = _ai_validate_completion(step, step_index, response)
+        # AI validates the fresh screenshot (with before/after if available)
+        ai_ok = _ai_validate_completion(
+            step, step_index, response,
+            baseline_screenshot=baseline_screenshot)
         if ai_ok is None:
             # Judges disagree during escalation — ask user
             decision = await _request_confirmation(
