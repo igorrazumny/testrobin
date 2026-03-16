@@ -327,6 +327,7 @@ def test_validate_completion_low_confidence_returns_none():
 
     with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
          patch("backend.grounding.requests.post", return_value=mock_response):
+        # No baseline_b64 — tests single-screenshot fallback path
         result = vision_validate_completion(
             "screenshot_b64", "Wait for AI response",
             "AI generates a complete response",
