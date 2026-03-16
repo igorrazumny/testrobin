@@ -16,7 +16,7 @@ IMAGE_NAME="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/testrobin:latest
 
 # Cloud Run mounts these from GCP Secret Manager (names, not values)
 SM_FLAG=secrets
-SM_REFS="COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,XAI_API_KEY=XAI_API_KEY:latest"
+SM_REFS="OPENAI_API_KEY=OPENAI_API_KEY:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,XAI_API_KEY=XAI_API_KEY:latest"
 
 # -----------------------------------------------------------------------------
 # Path Resolution

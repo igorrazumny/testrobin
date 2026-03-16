@@ -11,6 +11,11 @@ import requests
 
 logger = logging.getLogger("testrobin")
 
+# OpenAI direct API (default provider for AI validation)
+OPENAI_API_URL = "https://api.openai.com/v1"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.getenv("TESTROBIN_OPENAI_MODEL", "gpt-5.2")
+
 COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai")
 COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
 
@@ -182,7 +187,7 @@ No markdown — JSON only.
 
 def vision_fallback(screenshot_b64: str, target: str) -> dict:
     """Use vision AI to describe an element when DOM strategies fail."""
-    if not COLDVAULT_API_KEY:
+    if not OPENAI_API_KEY:
         return {"found": False, "error": "No API key configured"}
 
     try:
@@ -194,46 +199,57 @@ def vision_fallback(screenshot_b64: str, target: str) -> dict:
 
 def _call_chat(prompt: str, screenshot_b64: str = None,
                images_b64: list[str] = None,
-               model: str = "GPT-5.4", provider: str = "coldvault") -> str:
-    """Call an AI model. Routes to ColdVault or xAI based on provider.
+               model: str = None, provider: str = "openai") -> str:
+    """Call an AI model via OpenAI-compatible API.
 
-    provider="coldvault" → ColdVault /api/chat (custom format: message + models + images)
-    provider="xai" → xAI direct API (OpenAI-compatible /chat/completions)
+    provider="openai" → OpenAI direct API (default)
+    provider="xai" → xAI direct API
+    provider="coldvault" → ColdVault /api/chat (legacy, for future 9R Platform)
 
     images_b64 takes precedence over screenshot_b64 when both are provided.
     """
     # Build image list: images_b64 (multi) > screenshot_b64 (single)
     all_images = images_b64 or ([screenshot_b64] if screenshot_b64 else [])
 
-    if provider == "xai":
-        # xAI: OpenAI-compatible format
+    if provider in ("openai", "xai"):
+        # OpenAI-compatible format (works for OpenAI + xAI)
+        if provider == "openai":
+            api_url = OPENAI_API_URL
+            api_key = OPENAI_API_KEY
+            effective_model = model or OPENAI_MODEL
+        else:
+            api_url = XAI_API_URL
+            api_key = XAI_API_KEY
+            effective_model = model or "grok-3"
+
         content = [{"type": "text", "text": prompt}]
         for img in all_images:
             content.append({"type": "image_url", "image_url": {
                 "url": f"data:image/png;base64,{img}"
             }})
         resp = requests.post(
-            f"{XAI_API_URL}/chat/completions",
+            f"{api_url}/chat/completions",
             headers={
-                "Authorization": f"Bearer {XAI_API_KEY}",
+                "Authorization": f"Bearer {api_key}",
                 "Content-Type": "application/json",
             },
             json={
                 "messages": [{"role": "user", "content": content}],
-                "model": model,
+                "model": effective_model,
             },
-            timeout=30,
+            timeout=60,
         )
         resp.raise_for_status()
         data = resp.json()
         return data.get("choices", [{}])[0].get("message", {}).get("content") or ""
     else:
-        # ColdVault: custom API format
+        # ColdVault: custom API format (legacy)
+        effective_model = model or "GPT-5.4"
         payload = {
             "message": prompt,
             "mode": "standard",
-            "models": [model],
-            "vault_mode": False,  # Partner mode for frontier models
+            "models": [effective_model],
+            "vault_mode": False,
         }
         if all_images:
             payload["images"] = [f"data:image/png;base64,{img}" for img in all_images]
@@ -244,7 +260,7 @@ def _call_chat(prompt: str, screenshot_b64: str = None,
                 "Content-Type": "application/json",
             },
             json=payload,
-            timeout=30,
+            timeout=60,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -374,7 +390,7 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
     Used for verify steps AFTER a wait step has confirmed content appeared.
     This is a quality check, not a change-detection check.
     """
-    if not COLDVAULT_API_KEY:
+    if not OPENAI_API_KEY:
         logger.info("No API key — skipping response quality validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
@@ -387,7 +403,7 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
             expected_result=expected_result or "N/A",
         )
         raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
-                         model="GPT-5.4")
+                         model=None)
         logger.info("AI quality validation raw: %s", _trunc(raw, 300))
 
         parsed = _extract_json(raw)
@@ -431,10 +447,10 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
     When baseline_b64 is provided, uses before/after comparison (much more
     reliable). Falls back to single-screenshot assessment otherwise.
 
-    Single-model approach: GPT-5.4 returns PASS/FAIL with confidence.
+    Single-model approach: returns PASS/FAIL with confidence.
     Low confidence (<0.8) triggers HITL for human decision.
     """
-    if not COLDVAULT_API_KEY:
+    if not OPENAI_API_KEY:
         logger.info("No API key — skipping AI completion validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
@@ -446,7 +462,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
                 expected_result=expected_result or "N/A",
             )
             raw = _call_chat(prompt, images_b64=[baseline_b64, screenshot_b64],
-                             model="GPT-5.4")
+                             model=None)
             logger.info("AI validation (compare mode) raw: %s", _trunc(raw, 300))
         else:
             # Single screenshot fallback
@@ -455,7 +471,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
                 expected_result=expected_result or "N/A",
             )
             raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
-                             model="GPT-5.4")
+                             model=None)
             logger.info("AI validation (single mode) raw: %s", _trunc(raw, 300))
 
         parsed = _extract_json(raw)
@@ -494,29 +510,9 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
 
 
 def _call_vision_api(screenshot_b64: str, target: str) -> dict:
-    """Call ColdVault vision API for element description."""
+    """Call OpenAI vision API for element description."""
     prompt = VISION_PROMPT.format(target=target)
-
-    resp = requests.post(
-        f"{COLDVAULT_URL}/api/chat",
-        headers={
-            "Authorization": f"Bearer {COLDVAULT_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "message": prompt,
-            "mode": "standard",
-            "models": ["GPT-5.4"],
-            "images": [f"data:image/png;base64,{screenshot_b64}"],
-            "vault_mode": False,
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-
-    data = resp.json()
-    content = data.get("response", "")
-
+    content = _call_chat(prompt, screenshot_b64=screenshot_b64)
     result = _extract_json(content)
     result["source"] = "vision"
     return result

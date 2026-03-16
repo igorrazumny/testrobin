@@ -789,8 +789,8 @@ def _ai_validate_response_quality(step: dict, step_index: int,
         return True
 
 
-# Escalating wait intervals (seconds): 15s, 30s, 60s, 60s, 60s
-WAIT_ESCALATION = [15, 30, 60, 60, 60]
+# Constant 3s check interval — snappy UX, ~$0.005/check is negligible
+WAIT_ESCALATION = [3] * 100  # MAX_WAIT_TOTAL guards the upper bound
 MAX_WAIT_TOTAL = 300  # 5 minutes absolute max
 
 
