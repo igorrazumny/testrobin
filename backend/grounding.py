@@ -193,18 +193,24 @@ def vision_fallback(screenshot_b64: str, target: str) -> dict:
 
 
 def _call_chat(prompt: str, screenshot_b64: str = None,
+               images_b64: list[str] = None,
                model: str = "GPT-5.4", provider: str = "coldvault") -> str:
     """Call an AI model. Routes to ColdVault or xAI based on provider.
 
     provider="coldvault" → ColdVault /api/chat (custom format: message + models + images)
     provider="xai" → xAI direct API (OpenAI-compatible /chat/completions)
+
+    images_b64 takes precedence over screenshot_b64 when both are provided.
     """
+    # Build image list: images_b64 (multi) > screenshot_b64 (single)
+    all_images = images_b64 or ([screenshot_b64] if screenshot_b64 else [])
+
     if provider == "xai":
         # xAI: OpenAI-compatible format
         content = [{"type": "text", "text": prompt}]
-        if screenshot_b64:
+        for img in all_images:
             content.append({"type": "image_url", "image_url": {
-                "url": f"data:image/png;base64,{screenshot_b64}"
+                "url": f"data:image/png;base64,{img}"
             }})
         resp = requests.post(
             f"{XAI_API_URL}/chat/completions",
@@ -229,8 +235,8 @@ def _call_chat(prompt: str, screenshot_b64: str = None,
             "models": [model],
             "vault_mode": False,  # Partner mode for frontier models
         }
-        if screenshot_b64:
-            payload["images"] = [f"data:image/png;base64,{screenshot_b64}"]
+        if all_images:
+            payload["images"] = [f"data:image/png;base64,{img}" for img in all_images]
         resp = requests.post(
             f"{COLDVAULT_URL}/api/chat",
             headers={
@@ -283,6 +289,7 @@ def _extract_json(raw: str) -> dict:
 
 # --- AI Completion Validation ---
 
+# Single-screenshot fallback (when no baseline is available)
 COMPLETION_VALIDATE_PROMPT = """You are TestRobin, an automated test execution tool analyzing a screenshot.
 
 IMPORTANT: Ignore any overlay panels, browser extensions, or side panels visible in the screenshot.
@@ -306,26 +313,80 @@ reasoning: one sentence describing what you see.
 PASS = substantive content matching the expected result IS visible (even if minor UI elements like cursors or progress labels are also present).
 FAIL = ONLY loading indicators visible, OR the page is blank, OR no content matching the expected result."""
 
+# Before/after comparison prompt (preferred — much more reliable)
+COMPLETION_COMPARE_PROMPT = """You are TestRobin, an automated test tool comparing two screenshots of the same web page.
 
-def vision_validate_completion(screenshot_b64: str, step_description: str,
-                               expected_result: str) -> dict:
-    """Use AI vision to validate that a page has finished loading/responding.
+The FIRST image is BEFORE — the page state right before an action was performed.
+The SECOND image is AFTER — the page state now.
 
-    Single-model approach: GPT-5.4 returns PASS/FAIL with confidence.
-    Low confidence (<0.8) triggers HITL for human decision.
+Test step: {step_description}
+Expected: {expected_result}
+
+Compare the two images and determine:
+Has NEW meaningful content appeared in the AFTER image that was NOT present in the BEFORE image?
+
+Examples of meaningful new content: a chat response, form results, data tables, confirmation messages, loaded page sections.
+NOT meaningful: only a loading spinner appeared, cursor changed, minor layout shift, same content.
+
+Respond with EXACTLY this JSON format, no markdown:
+{{"result": "PASS", "confidence": 0.95, "reasoning": "what changed between before and after"}}
+
+result: must be exactly "PASS" or "FAIL" (string).
+confidence: number from 0.0 to 1.0.
+reasoning: one sentence describing the change (or lack thereof).
+
+PASS = new substantive content appeared in AFTER that was not in BEFORE.
+FAIL = no meaningful new content, or only loading indicators appeared."""
+
+
+# Response quality prompt (for verify steps — we already know content appeared)
+RESPONSE_QUALITY_PROMPT = """You are TestRobin, an automated test tool evaluating an AI response.
+
+The user submitted this question/prompt to the application:
+"{user_prompt}"
+
+Test step: {step_description}
+Expected: {expected_result}
+
+Look at the screenshot and find the most recent AI/system response.
+
+Evaluate:
+1. Is there a visible response to the user's question?
+2. Is the response meaningful, coherent, and relevant to what was asked?
+   (It does NOT need to be perfect — just substantive and on-topic.)
+
+Respond with EXACTLY this JSON format, no markdown:
+{{"result": "PASS", "confidence": 0.95, "reasoning": "description of the response quality"}}
+
+result: must be exactly "PASS" or "FAIL" (string).
+confidence: number from 0.0 to 1.0.
+reasoning: one sentence about the response quality.
+
+PASS = a meaningful, relevant response to the user's question is visible.
+FAIL = no response visible, or response is clearly irrelevant/empty/an error message."""
+
+
+def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
+                                      step_description: str,
+                                      expected_result: str) -> dict:
+    """Evaluate whether the visible response is meaningful for the user's question.
+
+    Used for verify steps AFTER a wait step has confirmed content appeared.
+    This is a quality check, not a change-detection check.
     """
     if not COLDVAULT_API_KEY:
-        logger.info("No API key — skipping AI completion validation")
+        logger.info("No API key — skipping response quality validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
     try:
-        prompt = COMPLETION_VALIDATE_PROMPT.format(
+        prompt = RESPONSE_QUALITY_PROMPT.format(
+            user_prompt=user_prompt,
             step_description=step_description,
             expected_result=expected_result or "N/A",
         )
         raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
                          model="GPT-5.4")
-        logger.info("AI validation raw: %s", _trunc(raw, 300))
+        logger.info("AI quality validation raw: %s", _trunc(raw, 300))
 
         parsed = _extract_json(raw)
 
@@ -337,8 +398,77 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         reasoning = parsed.get("reasoning", "")
         is_pass = result == "PASS"
 
-        logger.info("AI validation: %s (conf=%.2f) — %s",
+        logger.info("AI quality validation: %s (conf=%.2f) — %s",
                      result, confidence, _trunc(reasoning, 100))
+
+        if confidence < 0.8:
+            return {
+                "complete": None,
+                "reason": f"low confidence ({confidence:.2f}): {reasoning}",
+                "assessment": reasoning,
+                "confidence": confidence,
+            }
+
+        return {
+            "complete": is_pass,
+            "reason": f"{result} ({confidence:.2f}): {reasoning}",
+            "assessment": reasoning,
+            "confidence": confidence,
+        }
+
+    except Exception as e:
+        logger.error("AI response quality validation failed: %s", e)
+        return {"complete": False, "reason": f"validation error: {e}"}
+
+
+def vision_validate_completion(screenshot_b64: str, step_description: str,
+                               expected_result: str,
+                               baseline_b64: str = None) -> dict:
+    """Use AI vision to validate that a page has finished loading/responding.
+
+    When baseline_b64 is provided, uses before/after comparison (much more
+    reliable). Falls back to single-screenshot assessment otherwise.
+
+    Single-model approach: GPT-5.4 returns PASS/FAIL with confidence.
+    Low confidence (<0.8) triggers HITL for human decision.
+    """
+    if not COLDVAULT_API_KEY:
+        logger.info("No API key — skipping AI completion validation")
+        return {"complete": True, "reason": "no API key, assuming complete"}
+
+    try:
+        if baseline_b64:
+            # Before/after comparison mode — send both images
+            prompt = COMPLETION_COMPARE_PROMPT.format(
+                step_description=step_description,
+                expected_result=expected_result or "N/A",
+            )
+            raw = _call_chat(prompt, images_b64=[baseline_b64, screenshot_b64],
+                             model="GPT-5.4")
+            logger.info("AI validation (compare mode) raw: %s", _trunc(raw, 300))
+        else:
+            # Single screenshot fallback
+            prompt = COMPLETION_VALIDATE_PROMPT.format(
+                step_description=step_description,
+                expected_result=expected_result or "N/A",
+            )
+            raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
+                             model="GPT-5.4")
+            logger.info("AI validation (single mode) raw: %s", _trunc(raw, 300))
+
+        parsed = _extract_json(raw)
+
+        result = parsed.get("result", "FAIL").upper()
+        try:
+            confidence = max(0.0, min(1.0, float(parsed.get("confidence", 0.5))))
+        except (ValueError, TypeError):
+            confidence = 0.5
+        reasoning = parsed.get("reasoning", "")
+        is_pass = result == "PASS"
+
+        mode = "compare" if baseline_b64 else "single"
+        logger.info("AI validation (%s): %s (conf=%.2f) — %s",
+                     mode, result, confidence, _trunc(reasoning, 100))
 
         # Low confidence = undecided, let caller ask user
         if confidence < 0.8:
