@@ -15,6 +15,7 @@ from backend.grounding import (
     record_failure,
     score_match,
     vision_fallback,
+    vision_validate_completion,
 )
 
 
@@ -262,6 +263,85 @@ def test_vision_fallback_api_error():
         result = vision_fallback("base64data", "Save")
         assert result["found"] is False
         assert "timeout" in result.get("error", "")
+
+
+# --- AI Completion Validation (streaming detection) ---
+
+
+def test_validate_completion_streaming_returns_fail():
+    """AI should return FAIL when response is still being streamed."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "result": "FAIL",
+            "confidence": 0.92,
+            "reasoning": "Text is still being generated — visible typing cursor and incomplete sentence",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_validate_completion(
+            "screenshot_b64", "Wait for AI response",
+            "AI generates a complete response",
+            baseline_b64="before_b64",
+        )
+        assert result["complete"] is False
+        assert "streaming" in result["reason"].lower() or "FAIL" in result["reason"]
+
+
+def test_validate_completion_complete_returns_pass():
+    """AI should return PASS when response is fully rendered."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "result": "PASS",
+            "confidence": 0.95,
+            "reasoning": "Complete response visible with full paragraphs and conclusion",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_validate_completion(
+            "screenshot_b64", "Wait for AI response",
+            "AI generates a complete response",
+            baseline_b64="before_b64",
+        )
+        assert result["complete"] is True
+
+
+def test_validate_completion_low_confidence_returns_none():
+    """Low confidence should return complete=None for HITL escalation."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "result": "PASS",
+            "confidence": 0.6,
+            "reasoning": "Unclear if response is complete or still generating",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_validate_completion(
+            "screenshot_b64", "Wait for AI response",
+            "AI generates a complete response",
+        )
+        assert result["complete"] is None
+        assert "low confidence" in result["reason"]
+
+
+def test_validate_completion_no_api_key():
+    """Without API key, assume complete (pass-through)."""
+    with patch("backend.grounding.OPENAI_API_KEY", ""):
+        result = vision_validate_completion(
+            "screenshot_b64", "Wait for response", "Response appears",
+        )
+        assert result["complete"] is True
 
 
 # --- API endpoints ---
