@@ -72,6 +72,7 @@ class ExecutionRun:
         self.started_at: float | None = None
         self.finished_at: float | None = None
         self.status_message: str | None = None
+        self.next_check_at: float | None = None  # epoch timestamp for countdown
 
     def to_dict(self) -> dict:
         return {
@@ -83,6 +84,7 @@ class ExecutionRun:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "status_message": self.status_message,
+            "next_check_at": self.next_check_at,
             "results": [r.to_dict() for r in self.results],
             "summary": self._summary(),
         }
@@ -280,6 +282,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     finally:
         run.finished_at = time.time()
         run.status_message = None
+        run.next_check_at = None
         logger.info("Run %s finished: %s", run.run_id, run.status.value)
         # Notify extension overlay of completion
         summary = run._summary()
@@ -693,12 +696,12 @@ async def _escalating_wait(step: dict, step_index: int,
         if elapsed >= MAX_WAIT_TOTAL:
             break
 
-        # Tell user what's happening
-        wait_msg = (f"Still loading — checking again in {wait_secs}s "
-                    f"(check {check_num}/{len(WAIT_ESCALATION)}, "
+        # Tell user what's happening — set countdown target for dashboard
+        wait_msg = (f"Checking screen (check {check_num}/{len(WAIT_ESCALATION)}, "
                     f"{int(elapsed)}s elapsed)")
         if run:
             run.status_message = wait_msg
+            run.next_check_at = time.time() + wait_secs
         await ws_send({
             "type": "step_status",
             "step": step_num,
@@ -743,6 +746,7 @@ async def _escalating_wait(step: dict, step_index: int,
                         f"{int(time.time() - start_time)}s")
             if run:
                 run.status_message = done_msg
+                run.next_check_at = None
             await ws_send({
                 "type": "step_status",
                 "step": step_num,
@@ -759,6 +763,7 @@ async def _escalating_wait(step: dict, step_index: int,
     fail_msg = f"FAILED — content not complete after {total}s"
     if run:
         run.status_message = fail_msg
+        run.next_check_at = None
     await ws_send({
         "type": "step_status",
         "step": step_num,

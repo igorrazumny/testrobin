@@ -317,13 +317,26 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
 }
 
 function ExecutionPanel({ runStatus }) {
-  const { status, current_step, total_steps, results, summary, run_id, status_message } = runStatus;
+  const { status, current_step, total_steps, results, summary, run_id, status_message, next_check_at } = runStatus;
   const [evidence, setEvidence] = useState(null);
   const [expandedStep, setExpandedStep] = useState(null);
   const [downloading, setDownloading] = useState(false);
+  const [countdown, setCountdown] = useState(null);
   const pct = total_steps > 0 ? ((results?.length || 0) / total_steps) * 100 : 0;
   const isDone = status === "completed" || status === "aborted";
   const statusClass = isDone ? (summary?.failed > 0 ? "failed" : "passed") : "running";
+
+  // Countdown timer for next AI check
+  useEffect(() => {
+    if (!next_check_at) { setCountdown(null); return; }
+    const tick = () => {
+      const secs = Math.max(0, Math.round(next_check_at - Date.now() / 1000));
+      setCountdown(secs);
+    };
+    tick();
+    const iv = setInterval(tick, 1000);
+    return () => clearInterval(iv);
+  }, [next_check_at]);
 
   useEffect(() => {
     if (!run_id || !isDone) return;
@@ -368,6 +381,16 @@ function ExecutionPanel({ runStatus }) {
       {status_message && !isDone && (
         <div style={{ fontSize: "12px", color: "#adb5bd", padding: "4px 0 8px", fontStyle: "italic" }}>
           {status_message}
+          {countdown != null && countdown > 0 && (
+            <span style={{ color: "#4cc9f0", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
+              — next check in {countdown}s
+            </span>
+          )}
+          {countdown === 0 && (
+            <span style={{ color: "#ffc107", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
+              — checking now...
+            </span>
+          )}
         </div>
       )}
       <div style={{ height: "4px", background: "#333", borderRadius: "2px", marginBottom: "12px" }}>
