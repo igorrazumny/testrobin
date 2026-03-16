@@ -71,6 +71,7 @@ class ExecutionRun:
         self.current_step = 0
         self.started_at: float | None = None
         self.finished_at: float | None = None
+        self.status_message: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -81,6 +82,7 @@ class ExecutionRun:
             "current_step": self.current_step,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "status_message": self.status_message,
             "results": [r.to_dict() for r in self.results],
             "summary": self._summary(),
         }
@@ -180,6 +182,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
+            step_intent = step.get("intent", step.get("description", f"Step {i + 1}"))
+            run.status_message = f"Executing: {step_intent}"
 
             # TR-804: Confirmation gate for destructive actions
             hitl_decision = None
@@ -275,6 +279,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
     finally:
         run.finished_at = time.time()
+        run.status_message = None
         logger.info("Run %s finished: %s", run.run_id, run.status.value)
         # Notify extension overlay of completion
         summary = run._summary()
@@ -387,7 +392,7 @@ async def _execute_step(
                         # Escalating wait: AI says not done yet
                         escalation = await _escalating_wait(
                             step, step_index, ws_send,
-                            ws_receive_queue, result)
+                            ws_receive_queue, result, run)
                         if escalation is not None:
                             return escalation
                         # escalation returned None = AI eventually said OK,
@@ -665,7 +670,8 @@ MAX_WAIT_TOTAL = 300  # 5 minutes absolute max
 
 async def _escalating_wait(step: dict, step_index: int,
                            ws_send, ws_receive_queue,
-                           result: StepResult):
+                           result: StepResult,
+                           run: ExecutionRun = None):
     """Escalating AI-driven wait loop for wait/verify steps.
 
     When initial AI validation says "not complete", this function:
@@ -687,13 +693,16 @@ async def _escalating_wait(step: dict, step_index: int,
         if elapsed >= MAX_WAIT_TOTAL:
             break
 
-        # Tell user what's happening via overlay
+        # Tell user what's happening
+        wait_msg = (f"Still loading — checking again in {wait_secs}s "
+                    f"(check {check_num}/{len(WAIT_ESCALATION)}, "
+                    f"{int(elapsed)}s elapsed)")
+        if run:
+            run.status_message = wait_msg
         await ws_send({
             "type": "step_status",
             "step": step_num,
-            "message": f"Still loading — checking again in {wait_secs}s "
-                       f"(check {check_num}/{len(WAIT_ESCALATION)}, "
-                       f"{int(elapsed)}s elapsed)",
+            "message": wait_msg,
         })
         logger.info("Step %d: AI says not complete, waiting %ds (check %d)",
                     step_index, wait_secs, check_num)
@@ -730,11 +739,14 @@ async def _escalating_wait(step: dict, step_index: int,
                 ws_send, ws_receive_queue)
             ai_ok = (decision != "skip")
         if ai_ok:
+            done_msg = (f"Content confirmed complete after "
+                        f"{int(time.time() - start_time)}s")
+            if run:
+                run.status_message = done_msg
             await ws_send({
                 "type": "step_status",
                 "step": step_num,
-                "message": f"Content confirmed complete after "
-                           f"{int(time.time() - start_time)}s",
+                "message": done_msg,
             })
             return None  # caller should pass the step
 
@@ -744,10 +756,13 @@ async def _escalating_wait(step: dict, step_index: int,
     result.error = (f"AI validation: page still not complete after "
                     f"{total}s of escalating waits for: {step_desc}")
     result.finished_at = time.time()
+    fail_msg = f"FAILED — content not complete after {total}s"
+    if run:
+        run.status_message = fail_msg
     await ws_send({
         "type": "step_status",
         "step": step_num,
-        "message": f"FAILED — content not complete after {total}s",
+        "message": fail_msg,
     })
     return result
 

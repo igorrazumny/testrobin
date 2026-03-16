@@ -317,7 +317,7 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
 }
 
 function ExecutionPanel({ runStatus }) {
-  const { status, current_step, total_steps, results, summary, run_id } = runStatus;
+  const { status, current_step, total_steps, results, summary, run_id, status_message } = runStatus;
   const [evidence, setEvidence] = useState(null);
   const [expandedStep, setExpandedStep] = useState(null);
   const [downloading, setDownloading] = useState(false);
@@ -365,6 +365,11 @@ function ExecutionPanel({ runStatus }) {
           <span>{summary.passed} passed, {summary.failed} failed, {summary.errors} errors</span>
         )}
       </div>
+      {status_message && !isDone && (
+        <div style={{ fontSize: "12px", color: "#adb5bd", padding: "4px 0 8px", fontStyle: "italic" }}>
+          {status_message}
+        </div>
+      )}
       <div style={{ height: "4px", background: "#333", borderRadius: "2px", marginBottom: "12px" }}>
         <div style={{ height: "100%", width: `${pct}%`, background: "#4cc9f0", transition: "width 0.3s" }} />
       </div>
