@@ -14,7 +14,7 @@ logger = logging.getLogger("testrobin")
 # OpenAI direct API (default provider for AI validation)
 OPENAI_API_URL = "https://api.openai.com/v1"
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-OPENAI_MODEL = os.getenv("TESTROBIN_OPENAI_MODEL", "gpt-5.2")
+OPENAI_MODEL = os.getenv("TESTROBIN_OPENAI_MODEL", "gpt-5.4")
 
 COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai")
 COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
