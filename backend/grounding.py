@@ -306,7 +306,7 @@ def _extract_json(raw: str) -> dict:
 # --- AI Completion Validation ---
 
 # Single-screenshot fallback (when no baseline is available)
-COMPLETION_VALIDATE_PROMPT = """You are TestRobin, an automated test execution tool analyzing a screenshot.
+COMPLETION_VALIDATE_PROMPT = """{context}You are TestRobin, an automated test execution tool analyzing a screenshot.
 
 IMPORTANT: Ignore any overlay panels, browser extensions, or side panels visible in the screenshot.
 Focus ONLY on the main web application content area.
@@ -314,17 +314,17 @@ Focus ONLY on the main web application content area.
 Test step: {step_description}
 Expected: {expected_result}
 
-Look at the MAIN content area of the screenshot and answer:
-1. Is there substantive text content visible that matches the expected result?
-   (A paragraph or more of meaningful text counts as substantive.)
-2. Are there ONLY loading indicators with no actual content? (spinners, "Loading...", skeleton screens)
-3. Is the response STILL BEING GENERATED? Look for these streaming indicators:
-   - Text that ends mid-sentence or mid-word (incomplete thought)
-   - A blinking cursor or typing indicator at the end of text
-   - Text that appears to be growing/streaming (partial paragraphs, no conclusion)
-   - "Generating...", "Thinking...", "Writing...", progress dots, or similar
-   - Response that has content but clearly hasn't finished (no closing statement, abrupt cutoff)
-   - A visible streaming animation or token-by-token text appearance
+Look at the screenshot and answer ONE question:
+Has the system delivered its FINAL, COMPLETE answer — or is it still working?
+
+Think about it like a human would: if you were sitting in front of this screen, would you say
+"the answer is here, I can read it" — or would you say "hold on, it's still thinking/loading/generating"?
+
+Signs the system is STILL WORKING (not done yet):
+- Progress indicators: "Responding...", "Models responding... (3/5)", spinning icons, progress bars
+- Partial output: text that cuts off mid-sentence, responses still appearing one by one
+- Loading states: spinners, skeleton screens, "Thinking...", "Generating..."
+- The page is blank or shows only the user's input with no answer yet
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "description of what you see"}}
@@ -333,11 +333,11 @@ result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
 reasoning: one sentence describing what you see.
 
-PASS = a COMPLETE, FINISHED response matching the expected result is visible. The response has ended — no streaming in progress.
-FAIL = page is blank, only loading indicators, no matching content, OR the response is STILL BEING GENERATED (streaming/incomplete). A partial response that is still appearing is a FAIL."""
+PASS = the final, complete answer is visible on screen. The system is done — nothing is still loading or generating.
+FAIL = no answer yet, OR the system is still working on the answer (loading, generating, streaming, partially complete)."""
 
 # Before/after comparison prompt (preferred — much more reliable)
-COMPLETION_COMPARE_PROMPT = """You are TestRobin, an automated test tool comparing two screenshots of the same web page.
+COMPLETION_COMPARE_PROMPT = """{context}You are TestRobin, an automated test tool comparing two screenshots of the same web page.
 
 The FIRST image is BEFORE — the page state right before an action was performed.
 The SECOND image is AFTER — the page state now.
@@ -345,34 +345,35 @@ The SECOND image is AFTER — the page state now.
 Test step: {step_description}
 Expected: {expected_result}
 
-Compare the two images and determine:
-Has NEW meaningful content appeared in the AFTER image that was NOT present in the BEFORE image?
-AND — critically — is that new content COMPLETE (fully generated, not still streaming)?
+Answer ONE question: Is the system's FINAL, COMPLETE answer now visible in the AFTER image?
 
-Examples of meaningful COMPLETE new content: a finished chat response, form results, data tables, confirmation messages, loaded page sections.
+Think about it like a human would: looking at the AFTER screenshot, would you say
+"the answer is here, I can read it" — or "it's still working on it"?
 
-NOT a pass — these are all FAIL:
-- Only a loading spinner appeared, cursor changed, minor layout shift, same content
-- New text appeared but is STILL BEING GENERATED (streaming). Signs of streaming:
-  * Text ends mid-sentence or mid-word
-  * A blinking cursor or typing indicator at the end of the new text
-  * Text appears partial — no conclusion, no complete thought
-  * "Generating...", "Thinking...", progress dots visible
-  * The response is clearly growing/in-progress (compare text length — if it looks like only a fraction of a full response, it's probably still streaming)
+PASS only when ALL of these are true:
+- The system has delivered its final answer (not still generating/loading/streaming)
+- The answer is relevant to what was expected
+- There are no progress indicators, spinning icons, or "Responding..." states visible
+
+FAIL when ANY of these are true:
+- The AFTER image looks the same as BEFORE (nothing happened yet)
+- The system is still working: progress bars, "Models responding... (3/5)", spinners, streaming text
+- Only partial output appeared — more is clearly expected
+- The page is loading or blank
 
 Respond with EXACTLY this JSON format, no markdown:
-{{"result": "PASS", "confidence": 0.95, "reasoning": "what changed between before and after"}}
+{{"result": "PASS", "confidence": 0.95, "reasoning": "what you see in the AFTER image"}}
 
 result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
-reasoning: one sentence describing the change (or lack thereof).
+reasoning: one sentence about whether the final answer is visible.
 
-PASS = new substantive content appeared in AFTER that was not in BEFORE, AND that content is COMPLETE (fully rendered, not still streaming).
-FAIL = no meaningful new content, only loading indicators, OR new content is still being generated/streamed (incomplete response)."""
+PASS = the final, complete answer is visible. The system is done.
+FAIL = no answer yet, or the system is still working on it."""
 
 
 # Response quality prompt (for verify steps — we already know content appeared)
-RESPONSE_QUALITY_PROMPT = """You are TestRobin, an automated test tool evaluating an AI response.
+RESPONSE_QUALITY_PROMPT = """{context}You are TestRobin, an automated test tool evaluating an AI response.
 
 The user submitted this question/prompt to the application:
 "{user_prompt}"
@@ -380,33 +381,34 @@ The user submitted this question/prompt to the application:
 Test step: {step_description}
 Expected: {expected_result}
 
-Look at the screenshot and find the most recent AI/system response.
+Look at the screenshot and answer: Has the system delivered a final, complete, meaningful answer
+to the user's question?
 
-Evaluate:
-1. Is there a visible response to the user's question?
-2. Is the response meaningful, coherent, and relevant to what was asked?
-   (It does NOT need to be perfect — just substantive and on-topic.)
-3. Is the response COMPLETE? A response that is still being generated/streamed is NOT complete.
-   Signs of an incomplete/streaming response:
-   - Text ends mid-sentence or mid-word
-   - Blinking cursor or typing indicator at the end
-   - "Generating...", "Thinking...", progress indicators
-   - The response looks truncated — starts an idea but doesn't finish it
+The answer does NOT need to be perfect — just substantive, on-topic, and FINISHED.
+
+PASS when:
+- A complete answer to the user's question is visible
+- The system is done — no spinners, no "generating", no progress indicators
+- The answer is relevant (even if brief or imperfect)
+
+FAIL when:
+- No answer is visible yet
+- The system is still generating/loading/streaming
+- The visible text is an error message, not an answer
+- The answer is completely irrelevant to what was asked
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "description of the response quality"}}
 
 result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
-reasoning: one sentence about the response quality.
-
-PASS = a meaningful, relevant, COMPLETE response to the user's question is visible. The response has finished generating.
-FAIL = no response visible, response is irrelevant/empty/error, OR the response is still being generated (streaming in progress, incomplete text)."""
+reasoning: one sentence about whether a complete answer is visible."""
 
 
 def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
                                       step_description: str,
-                                      expected_result: str) -> dict:
+                                      expected_result: str,
+                                      context: str = "") -> dict:
     """Evaluate whether the visible response is meaningful for the user's question.
 
     Used for verify steps AFTER a wait step has confirmed content appeared.
@@ -419,7 +421,9 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
     try:
         # Escape braces in user text to prevent str.format() errors
         safe_prompt = user_prompt.replace("{", "{{").replace("}", "}}")
+        safe_context = (context or "").replace("{", "{{").replace("}", "}}")
         prompt = RESPONSE_QUALITY_PROMPT.format(
+            context=safe_context + "\n" if safe_context else "",
             user_prompt=safe_prompt,
             step_description=step_description,
             expected_result=expected_result or "N/A",
@@ -463,7 +467,8 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
 
 def vision_validate_completion(screenshot_b64: str, step_description: str,
                                expected_result: str,
-                               baseline_b64: str = None) -> dict:
+                               baseline_b64: str = None,
+                               context: str = "") -> dict:
     """Use AI vision to validate that a page has finished loading/responding.
 
     When baseline_b64 is provided, uses before/after comparison (much more
@@ -476,10 +481,13 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         logger.info("No API key — skipping AI completion validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
+    ctx = (context + "\n") if context else ""
+
     try:
         if baseline_b64:
             # Before/after comparison mode — send both images
             prompt = COMPLETION_COMPARE_PROMPT.format(
+                context=ctx,
                 step_description=step_description,
                 expected_result=expected_result or "N/A",
             )
@@ -489,6 +497,7 @@ def vision_validate_completion(screenshot_b64: str, step_description: str,
         else:
             # Single screenshot fallback
             prompt = COMPLETION_VALIDATE_PROMPT.format(
+                context=ctx,
                 step_description=step_description,
                 expected_result=expected_result or "N/A",
             )

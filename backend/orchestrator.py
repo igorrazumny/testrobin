@@ -382,7 +382,7 @@ async def _execute_step(
                     baseline = _get_baseline_screenshot(run)
                     ai_ok = _ai_validate_completion(
                         step, step_index, response,
-                        baseline_screenshot=baseline)
+                        baseline_screenshot=baseline, run=run)
                     if ai_ok is None:
                         step_num = step.get("step_number", step_index)
                         decision = await _request_confirmation(
@@ -697,15 +697,65 @@ def _get_user_prompt(run) -> str | None:
     return None
 
 
+def _build_test_context(run, step_index: int) -> str:
+    """Build rich context about the test execution for AI validation.
+
+    Giving the AI full context (what system is being tested, what the test does,
+    which steps passed/failed, what comes next) dramatically improves its ability
+    to understand screenshots and make correct PASS/FAIL decisions.
+    """
+    if not run:
+        return ""
+
+    lines = []
+    lines.append("CONTEXT: You are part of TestRobin, an automated UI test execution system.")
+    lines.append("TestRobin navigates web applications, performs actions, and validates results.")
+
+    if run.app_url:
+        lines.append(f"System under test: {run.app_url}")
+
+    lines.append(f"\nThis test has {len(run.steps)} steps. You are evaluating step {step_index + 1}.")
+    lines.append("Here is the full test plan:\n")
+
+    for i, s in enumerate(run.steps):
+        step_num = i + 1
+        action = s.get("action_type", "?")
+        intent = s.get("intent", s.get("description", ""))
+        target = s.get("target", "")
+        value = s.get("value", "")
+
+        # Status from results
+        if i < len(run.results):
+            r = run.results[i]
+            status = r.status.value.upper()
+        elif i == step_index:
+            status = "CURRENT (evaluating now)"
+        else:
+            status = "pending"
+
+        step_line = f"  Step {step_num} [{action}] — {intent}"
+        if target:
+            step_line += f" (target: {target})"
+        if value and action == "type":
+            step_line += f" (typing: {value[:80]})"
+        step_line += f"  [{status}]"
+        lines.append(step_line)
+
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _ai_validate_completion(step: dict, step_index: int,
                              response: dict,
-                             baseline_screenshot: str = None):
+                             baseline_screenshot: str = None,
+                             run=None):
     """Use AI vision to check if the page is truly done loading.
 
     Args:
         baseline_screenshot: data URL of the page state before the action
             (from the previous step's after_screenshot). Enables before/after
             comparison which is much more reliable than single-screenshot.
+        run: ExecutionRun for building rich context.
 
     Returns:
         True — judges agree: page is complete
@@ -723,6 +773,7 @@ def _ai_validate_completion(step: dict, step_index: int,
         b64_data = screenshot.split(",", 1)[1]
         step_desc = step.get("intent", step.get("description", ""))
         expected = step.get("expected_result", "")
+        context = _build_test_context(run, step_index)
 
         # Extract baseline b64 from data URL if available
         baseline_b64 = None
@@ -730,7 +781,8 @@ def _ai_validate_completion(step: dict, step_index: int,
             baseline_b64 = baseline_screenshot.split(",", 1)[1]
 
         result = vision_validate_completion(
-            b64_data, step_desc, expected, baseline_b64=baseline_b64)
+            b64_data, step_desc, expected, baseline_b64=baseline_b64,
+            context=context)
         mode = "compare" if baseline_b64 else "single"
         logger.info("Step %d: AI validation (%s): complete=%s reason=%s",
                     step_index, mode, result.get("complete"), result.get("reason"))
@@ -766,18 +818,22 @@ def _ai_validate_response_quality(step: dict, step_index: int,
         step_desc = step.get("intent", step.get("description", ""))
         expected = step.get("expected_result", "")
 
+        context = _build_test_context(run, step_index)
+
         # Get the user's original question from a previous type step
         user_prompt = _get_user_prompt(run) or ""
         if not user_prompt:
             logger.info("Step %d: no user prompt found for quality check, "
                         "falling back to completion check", step_index)
             # Fall back to single-screenshot completion check
-            result = vision_validate_completion(b64_data, step_desc, expected)
+            result = vision_validate_completion(b64_data, step_desc, expected,
+                                                context=context)
         else:
             logger.info("Step %d: quality check — user asked: %s",
                         step_index, _sanitize_log(user_prompt))
             result = vision_validate_response_quality(
-                b64_data, user_prompt, step_desc, expected)
+                b64_data, user_prompt, step_desc, expected,
+                context=context)
 
         logger.info("Step %d: AI quality validation: complete=%s reason=%s",
                     step_index, result.get("complete"), result.get("reason"))
@@ -858,7 +914,7 @@ async def _escalating_wait(step: dict, step_index: int,
         # AI validates the fresh screenshot (with before/after if available)
         ai_ok = _ai_validate_completion(
             step, step_index, response,
-            baseline_screenshot=baseline_screenshot)
+            baseline_screenshot=baseline_screenshot, run=run)
         if ai_ok is None:
             # Judges disagree during escalation — ask user
             decision = await _request_confirmation(
