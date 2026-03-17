@@ -235,39 +235,14 @@ async function doWait() {
 }
 
 function doVerify(target, expectedResult) {
-  const bodyText = document.body.innerText || "";
-  const bodyLower = bodyText.toLowerCase();
-
-  // Check for error indicators
-  const hasError = bodyLower.includes("error") && !bodyLower.includes("no error");
-  const hasFailed = bodyLower.includes("failed") && !bodyLower.includes("not failed");
-
-  // Check expected result if provided
-  if (expectedResult) {
-    const expLower = expectedResult.toLowerCase();
-    // "does not contain error" style expectations
-    if (expLower.includes("does not contain") || expLower.includes("no error")) {
-      if (hasError || hasFailed) {
-        return { status: "failed", action_type: "verify", note: "error content found on page" };
-      }
-      return { status: "done", action_type: "verify", note: "no error content found" };
-    }
-    // "coherent and addresses" style expectations — check page has substantial content
-    if (expLower.includes("coherent") || expLower.includes("meaningful") || expLower.includes("relevant")) {
-      const contentLength = bodyText.trim().length;
-      if (contentLength > 200) {
-        return { status: "done", action_type: "verify", note: "substantial content present (" + contentLength + " chars)" };
-      }
-      return { status: "failed", action_type: "verify", note: "insufficient content on page" };
-    }
-  }
-
-  // Default: page has content and no obvious errors
-  if (bodyText.trim().length > 50 && !hasError) {
-    return { status: "done", action_type: "verify", note: "page has content, no errors" };
-  }
-
-  return { status: "failed", action_type: "verify", note: "verification could not confirm expected state" };
+  // Thin client: always return "done" and let backend AI do the real verification.
+  // The old keyword-matching approach was fragile — e.g., "All models failed to respond."
+  // on the page triggered hasFailed even when the actual response was fine.
+  // Backend has rich context (test plan, user prompt, full screenshots) and does a much
+  // better job evaluating response quality via vision_validate_response_quality().
+  const contentLength = (document.body.innerText || "").trim().length;
+  return { status: "done", action_type: "verify",
+           note: "screenshot captured for backend AI validation (" + contentLength + " chars on page)" };
 }
 
 // --- Element Finding (grounding) ---
