@@ -420,23 +420,17 @@ async def _execute_step(
                         result.finished_at = time.time()
                         return result
 
-                expected = step.get("expected_result", "")
-                if expected and not _verify_result(expected, response):
-                    if attempt < MAX_RETRIES:
-                        logger.info("Step %d: verification failed, retrying (%d/%d)",
-                                    step_index, attempt + 1, MAX_RETRIES)
-                        continue
-                    result.status = StepStatus.FAILED
-                    result.error = f"Expected result not met: {expected}"
-                else:
-                    result.status = StepStatus.PASSED
-                    # Grounding: learn the selector that worked
-                    if app_url and target:
-                        learn_selector(
-                            app_url=app_url, target=target,
-                            selector=effective_target,
-                            strategy="dom" if not grounded_selector else "cached",
-                        )
+                # AI is the sole judge — no scripting-based verification.
+                # AI validation (above) already evaluated wait/verify steps.
+                # For action steps (click/type/scroll), extension "done" = pass.
+                result.status = StepStatus.PASSED
+                # Grounding: learn the selector that worked
+                if app_url and target:
+                    learn_selector(
+                        app_url=app_url, target=target,
+                        selector=effective_target,
+                        strategy="dom" if not grounded_selector else "cached",
+                    )
                 result.finished_at = time.time()
                 return result
 
@@ -987,13 +981,5 @@ async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_
             queue.put_nowait(m)
 
 
-def _verify_result(expected: str, response: dict) -> bool:
-    """Basic verification. Vision AI verification in Phase 2 (TR-401)."""
-    if not expected:
-        return True
-
-    # If extension reported success, trust it for now
-    if response.get("status") == "done":
-        return True
-
-    return False
+    # _verify_result removed — AI is the sole judge for all verification.
+    # No scripting-based heuristics. See REQ-100, REQ-102.
