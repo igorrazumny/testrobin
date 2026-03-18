@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TestRobin — Sign In</title>
+  <link rel="icon" type="image/png" href="assets/icon-32.png">
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#0f0f1a; color:#e0e0e0; display:flex; align-items:center; justify-content:center; min-height:100vh; }
+    .login-card { background:#1a1a2e; border-radius:12px; padding:40px; width:100%; max-width:400px; }
+    .logo { display:block; margin:0 auto 32px; height:40px; }
+    .field { margin-bottom:16px; }
+    .field label { display:block; font-size:13px; color:#aaa; margin-bottom:6px; }
+    .field input { width:100%; padding:10px 12px; border:1px solid #333; border-radius:6px; background:#16213e; color:#e0e0e0; font-size:14px; font-family:inherit; }
+    .field input:focus { border-color:#4cc9f0; outline:none; }
+    .btn-login { width:100%; padding:12px; border:none; border-radius:6px; background:#4cc9f0; color:#0f0f1a; font-size:15px; font-weight:600; cursor:pointer; transition:opacity 0.15s; }
+    .btn-login:hover { opacity:0.85; }
+    .btn-login:disabled { opacity:0.5; cursor:not-allowed; }
+    .error { color:#ea868f; font-size:13px; margin-top:12px; text-align:center; }
+  </style>
+</head>
+<body>
+  <div class="login-card">
+    <img src="assets/logo.png" alt="TestRobin" class="logo">
+    <form id="loginForm">
+      <div class="field">
+        <label for="email">Email</label>
+        <input type="email" id="email" autocomplete="email" required>
+      </div>
+      <div class="field">
+        <label for="pwd">Password</label>
+        <input required id="pwd" type="password">
+      </div>
+      <button type="submit" class="btn-login" id="loginBtn">Sign In</button>
+      <div class="error" id="error"></div>
+    </form>
+  </div>
+  <script>
+    const form = document.getElementById("loginForm");
+    const btn = document.getElementById("loginBtn");
+    const errEl = document.getElementById("error");
+
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      errEl.textContent = "";
+      btn.disabled = true;
+      btn.textContent = "Signing in...";
+
+      try {
+        const resp = await fetch("/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: document.getElementById("email").value,
+            password: document.getElementById("pwd").value,
+          }),
+        });
+        const data = await resp.json();
+
+        if (!resp.ok) {
+          errEl.textContent = data.error || "Login failed";
+          return;
+        }
+
+        localStorage.setItem("runrobin_token", data.token);
+        localStorage.setItem("runrobin_user", JSON.stringify(data.user));
+        window.location.href = "/";
+      } catch (err) {
+        errEl.textContent = "Connection error";
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign In";
+      }
+    });
+
+    // If already logged in, redirect to dashboard
+    if (localStorage.getItem("runrobin_token")) {
+      window.location.href = "/";
+    }
+  </script>
+</body>
+</html>

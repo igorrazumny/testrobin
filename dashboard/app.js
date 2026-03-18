@@ -2,6 +2,21 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
+// Auth helper — adds JWT token to fetch requests
+function authFetch(url, opts = {}) {
+  const token = localStorage.getItem("runrobin_token");
+  if (token) {
+    opts.headers = { ...opts.headers, "Authorization": `Bearer ${token}` };
+  }
+  return fetch(url, opts);
+}
+
+function handleSignOut() {
+  localStorage.removeItem("runrobin_token");
+  localStorage.removeItem("runrobin_user");
+  window.location.href = "/login.html";
+}
+
 function App() {
   const [steps, setSteps] = useState(null);
   const [title, setTitle] = useState("");
@@ -15,13 +30,21 @@ function App() {
   const [runStatus, setRunStatus] = useState(null);
   const [activeTab, setActiveTab] = useState("upload");
   const [appVersion, setAppVersion] = useState("...");
+  const [dbMode, setDbMode] = useState(false);
   const fileRef = useRef(null);
 
-  // Fetch version on mount
+  // Fetch version on mount + check auth
   useEffect(() => {
     fetch(`${API_BASE}/health`)
       .then(r => r.json())
-      .then(d => setAppVersion(d.version || "unknown"))
+      .then(d => {
+        setAppVersion(d.version || "unknown");
+        setDbMode(!!d.db_mode);
+        // If DB mode + no token, redirect to login
+        if (d.db_mode && !localStorage.getItem("runrobin_token")) {
+          window.location.href = "/login.html";
+        }
+      })
       .catch(() => setAppVersion("offline"));
   }, []);
 
@@ -145,9 +168,12 @@ function App() {
 
   return (
     <div className="app">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: "24px" }}>
-        <h1 style={{ marginBottom: 0 }}>TestRobin</h1>
-        <span style={{ color: "#444", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
+        <img src="assets/logo.png" alt="TestRobin" style={{ height: "36px" }} />
+        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          <span style={{ color: "#444", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
+          {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
+        </div>
       </div>
 
       {error && (
