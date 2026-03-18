@@ -56,12 +56,12 @@
             password: document.getElementById("pwd").value,
           }),
         });
-        const data = await resp.json();
-
         if (!resp.ok) {
+          const data = await resp.json().catch(() => ({}));
           errEl.textContent = data.error || "Login failed";
           return;
         }
+        const data = await resp.json();
 
         localStorage.setItem("runrobin_token", data.token);
         localStorage.setItem("runrobin_user", JSON.stringify(data.user));

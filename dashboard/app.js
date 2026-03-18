@@ -2,13 +2,16 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
-// Auth helper — adds JWT token to fetch requests
+// Auth helper — adds JWT token to fetch requests, redirects on 401
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
   if (token) {
     opts.headers = { ...opts.headers, "Authorization": `Bearer ${token}` };
   }
-  return fetch(url, opts);
+  return fetch(url, opts).then(resp => {
+    if (resp.status === 401) { handleSignOut(); }
+    return resp;
+  });
 }
 
 function handleSignOut() {
@@ -55,7 +58,7 @@ function App() {
     try {
       const form = new FormData();
       form.append("file", file);
-      const resp = await fetch(`${API_BASE}/test-cases/upload`, { method: "POST", body: form });
+      const resp = await authFetch(`${API_BASE}/test-cases/upload`, { method: "POST", body: form });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
       setTitle(data.title || file.name);
@@ -77,7 +80,7 @@ function App() {
     const body = JSON.stringify({ steps });
     console.log("[TestRobin] POST", url, "body size:", body.length);
     try {
-      const resp = await fetch(url, {
+      const resp = await authFetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body,
@@ -136,7 +139,7 @@ function App() {
     if (!steps || !sessionId) return;
     setError(null);
     try {
-      const resp = await fetch(`${API_BASE}/runs/start`, {
+      const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, steps }),
@@ -154,7 +157,7 @@ function App() {
     if (!runId) return;
     const poll = setInterval(async () => {
       try {
-        const resp = await fetch(`${API_BASE}/runs/${runId}`);
+        const resp = await authFetch(`${API_BASE}/runs/${runId}`);
         const data = await resp.json();
         if (data.error) return;
         setRunStatus(data);
@@ -261,7 +264,7 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
   // Auto-fetch first connected session
   useEffect(() => {
     if (sessionId) return; // don't overwrite manual input
-    fetch("/sessions").then(r => r.json()).then(data => {
+    authFetch("/sessions").then(r => r.json()).then(data => {
       const sessions = data.sessions || [];
       if (sessions.length > 0) {
         setSessionId(sessions[0].session_id);
@@ -366,7 +369,7 @@ function ExecutionPanel({ runStatus }) {
 
   useEffect(() => {
     if (!run_id || !isDone) return;
-    fetch(`${API_BASE}/evidence/${run_id}`)
+    authFetch(`${API_BASE}/evidence/${run_id}`)
       .then((r) => r.json())
       .then((data) => { if (!data.error) setEvidence(data); })
       .catch(() => {});
@@ -377,7 +380,7 @@ function ExecutionPanel({ runStatus }) {
   const handleDownload = async () => {
     setDownloading(true);
     try {
-      const resp = await fetch(`${API_BASE}/reports/${run_id}`);
+      const resp = await authFetch(`${API_BASE}/reports/${run_id}`);
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         alert(err.error || `Report failed (${resp.status})`);
@@ -484,7 +487,7 @@ function GeneratePanel({ onAccept }) {
     setError(null);
     setResult(null);
     try {
-      const resp = await fetch(`${API_BASE}/test-cases/generate`, {
+      const resp = await authFetch(`${API_BASE}/test-cases/generate`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ requirements }),
@@ -590,7 +593,7 @@ function GapAnalysisPanel() {
       const testCases = testCaseText.split("\n")
         .filter((l) => l.trim())
         .map((l) => ({ title: l.trim(), steps: [], category: "happy_path" }));
-      const resp = await fetch(`${API_BASE}/test-cases/gaps`, {
+      const resp = await authFetch(`${API_BASE}/test-cases/gaps`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ requirements, test_cases: testCases }),
@@ -706,7 +709,7 @@ function RunHistoryPanel() {
 
   useEffect(() => {
     setLoading(true);
-    fetch(`${API_BASE}/runs`)
+    authFetch(`${API_BASE}/runs`)
       .then((r) => r.json())
       .then((data) => { setRuns(data.runs || []); setLoading(false); })
       .catch((e) => { setError(`Failed to load runs: ${e.message}`); setLoading(false); });
@@ -728,7 +731,7 @@ function RunHistoryPanel() {
   const handleDownload = async (runId) => {
     setDownloadingId(runId);
     try {
-      const resp = await fetch(`${API_BASE}/reports/${runId}`);
+      const resp = await authFetch(`${API_BASE}/reports/${runId}`);
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         alert(err.error || `Report failed (${resp.status})`);
