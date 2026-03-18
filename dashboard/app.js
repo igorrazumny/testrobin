@@ -2,14 +2,13 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
-// Auth helper — adds JWT token to fetch requests, redirects on 401
+// Auth helper — adds JWT token, throws on 401 so callers land in catch
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
-  if (token) {
-    opts.headers = { ...opts.headers, "Authorization": `Bearer ${token}` };
-  }
-  return fetch(url, opts).then(resp => {
-    if (resp.status === 401) { handleSignOut(); }
+  const headers = { ...opts.headers };
+  if (token) { headers["Authorization"] = `Bearer ${token}`; }
+  return fetch(url, { ...opts, headers }).then(resp => {
+    if (resp.status === 401) { handleSignOut(); throw new Error("Unauthorized"); }
     return resp;
   });
 }
