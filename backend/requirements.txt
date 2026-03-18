@@ -7,3 +7,8 @@ pdfplumber==0.11.4
 python-multipart==0.0.20
 pyyaml==6.0.2
 requests==2.32.3
+sqlalchemy==2.0.36
+alembic==1.14.1
+psycopg2-binary==2.9.10
+bcrypt==4.2.1
+PyJWT==2.10.1
