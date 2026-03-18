@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -41,7 +41,7 @@ logger = logging.getLogger("testrobin")
 _version_file = Path(__file__).resolve().parent.parent / "VERSION"
 APP_VERSION = _version_file.read_text().strip() if _version_file.exists() else "dev"
 
-app = FastAPI(title="TestRobin", version=APP_VERSION)
+app = FastAPI(title="RunRobin", version=APP_VERSION)
 
 # CORS — allow dashboard and extension origins
 ALLOWED_ORIGINS = os.getenv(
@@ -59,6 +59,21 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# --- DB initialization on startup ---
+from backend.db import use_db as _use_db
+
+if _use_db():
+    from backend.db import init_db
+    from backend.db.seed import seed_defaults
+    from backend.db import get_db as _get_db_startup
+    init_db()
+    _startup_db = next(_get_db_startup())
+    try:
+        seed_defaults(_startup_db)
+    finally:
+        _startup_db.close()
+    logger.info("Database initialized with seed data")
 
 
 # --- Active connections (extension + local agent) ---
@@ -78,14 +93,163 @@ _executor = ThreadPoolExecutor(max_workers=4)
 
 @app.get("/health")
 def health():
+    from backend.db import use_db
     return {
         "status": "ok",
-        "service": "testrobin",
+        "service": "runrobin",
         "version": APP_VERSION,
         "connections": len(active_connections),
         "agents": sum(1 for t in session_types.values() if t == "local"),
         "extensions": sum(1 for t in session_types.values() if t == "extension"),
+        "db_mode": use_db(),
     }
+
+
+# --- Authentication ---
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
+
+@app.post("/auth/login")
+def login(req: LoginRequest):
+    """Authenticate with email/password, return JWT token."""
+    from backend.db import use_db, get_db, init_db
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    from backend.db.models import User
+    from backend.auth_local import verify_password, create_access_token
+
+    db = next(get_db())
+    try:
+        user = db.query(User).filter_by(email=req.email, is_active=True).first()
+        if not user or not user.password_hash:
+            return JSONResponse(status_code=401, content={"error": "Invalid credentials"})
+        if not verify_password(req.password, user.password_hash):
+            return JSONResponse(status_code=401, content={"error": "Invalid credentials"})
+
+        token = create_access_token(user.id, user.org_id, user.email, user.role)
+        return {
+            "token": token,
+            "user": user.to_dict(),
+        }
+    finally:
+        db.close()
+
+
+# --- Application CRUD (requires DB mode) ---
+
+
+class CreateAppRequest(BaseModel):
+    name: str
+    url: str = ""
+    description: str = ""
+
+
+@app.post("/applications")
+def create_app(req: CreateAppRequest, authorization: str = Header(None)):
+    """Create a new application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import create_application
+    db = next(get_db())
+    try:
+        app_obj = create_application(db, user.org_id, req.name, req.url, req.description)
+        return app_obj.to_dict()
+    finally:
+        db.close()
+
+
+@app.get("/applications")
+def list_apps(authorization: str = Header(None)):
+    """List all applications for the current user's organization."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import list_applications
+    db = next(get_db())
+    try:
+        apps = list_applications(db, user.org_id)
+        return {"applications": [a.to_dict() for a in apps]}
+    finally:
+        db.close()
+
+
+@app.get("/applications/{app_id}")
+def get_app(app_id: str, authorization: str = Header(None)):
+    """Get a single application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import get_application
+    db = next(get_db())
+    try:
+        app_obj = get_application(db, user.org_id, app_id)
+        if not app_obj:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        return app_obj.to_dict()
+    finally:
+        db.close()
+
+
+class UpdateAppRequest(BaseModel):
+    name: str = None
+    url: str = None
+    description: str = None
+
+
+@app.put("/applications/{app_id}")
+def update_app(app_id: str, req: UpdateAppRequest, authorization: str = Header(None)):
+    """Update an application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import update_application
+    db = next(get_db())
+    try:
+        kwargs = {k: v for k, v in req.model_dump().items() if v is not None}
+        app_obj = update_application(db, user.org_id, app_id, **kwargs)
+        if not app_obj:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        return app_obj.to_dict()
+    finally:
+        db.close()
+
+
+@app.delete("/applications/{app_id}")
+def delete_app(app_id: str, authorization: str = Header(None)):
+    """Soft-delete an application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import delete_application
+    db = next(get_db())
+    try:
+        deleted = delete_application(db, user.org_id, app_id)
+        if not deleted:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        return {"deleted": True}
+    finally:
+        db.close()
 
 
 @app.get("/sessions")

@@ -12,7 +12,7 @@ def test_health_endpoint():
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "ok"
-    assert body["service"] == "testrobin"
+    assert body["service"] == "runrobin"
     assert "connections" in body
 
 
