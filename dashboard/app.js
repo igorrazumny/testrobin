@@ -33,6 +33,7 @@ function App() {
   const [activeTab, setActiveTab] = useState("upload");
   const [appVersion, setAppVersion] = useState("...");
   const [dbMode, setDbMode] = useState(false);
+  const [selectedApp, setSelectedApp] = useState(null);
   const fileRef = useRef(null);
 
   // Fetch version on mount + check auth
@@ -173,6 +174,8 @@ function App() {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
         <img src="assets/logo.png" alt="TestRobin" style={{ height: "36px" }} />
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          {selectedApp && <span style={{ color: "#4cc9f0", fontSize: "13px", fontWeight: 600 }}>{selectedApp.name}</span>}
+          {selectedApp && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={() => { setSelectedApp(null); handleReset(); }}>All Apps</button>}
           <span style={{ color: "#444", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
           {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
@@ -184,7 +187,9 @@ function App() {
         </div>
       )}
 
-      {!steps ? (
+      {dbMode && !selectedApp ? (
+        <ApplicationList onSelect={setSelectedApp} />
+      ) : !steps ? (
         <>
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
@@ -785,6 +790,117 @@ function RunHistoryPanel() {
         </div>
       ))}
     </>
+  );
+}
+
+function ApplicationList({ onSelect }) {
+  const [apps, setApps] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [showCreate, setShowCreate] = useState(false);
+
+  const loadApps = () => {
+    setLoading(true);
+    authFetch("/applications")
+      .then((r) => r.json())
+      .then((data) => { setApps(data.applications || []); setLoading(false); })
+      .catch((e) => { setError(`Failed to load: ${e.message}`); setLoading(false); });
+  };
+
+  useEffect(() => { loadApps(); }, []);
+
+  const handleCreated = (app) => {
+    setShowCreate(false);
+    loadApps();
+  };
+
+  if (loading) return <div className="card"><p>Loading applications...</p></div>;
+  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#ea868f" }}>{error}</p></div>;
+
+  return (
+    <>
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h2>Applications</h2>
+          <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
+            {showCreate ? "Cancel" : "New Application"}
+          </button>
+        </div>
+      </div>
+
+      {showCreate && <CreateApplicationForm onCreated={handleCreated} onCancel={() => setShowCreate(false)} />}
+
+      {apps.length === 0 && !showCreate && (
+        <div className="card"><p style={{ color: "#aaa" }}>No applications yet. Create one to start testing.</p></div>
+      )}
+
+      {apps.map((app) => (
+        <div key={app.id} className="app-card" onClick={() => onSelect(app)}>
+          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+            <div style={{ flex: 1 }}>
+              <div style={{ fontSize: "16px", fontWeight: 600, color: "#e0e0e0" }}>{app.name}</div>
+              {app.url && <div style={{ fontSize: "12px", color: "#4cc9f0", marginTop: "2px" }}>{app.url}</div>}
+              {app.description && <div style={{ fontSize: "13px", color: "#aaa", marginTop: "4px" }}>{app.description}</div>}
+            </div>
+            <span style={{ color: "#aaa", fontSize: "18px" }}>{"\u25B8"}</span>
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+function CreateApplicationForm({ onCreated, onCancel }) {
+  const [name, setName] = useState("");
+  const [url, setUrl] = useState("");
+  const [description, setDescription] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const resp = await authFetch("/applications", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), url: url.trim() || null, description: description.trim() || null }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onCreated(data);
+    } catch (e) {
+      setError(`Failed: ${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <h2>New Application</h2>
+      <form onSubmit={handleSubmit}>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>Name *</label>
+          <input className="step-edit" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. PKM System" required />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>URL</label>
+          <input className="step-edit" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://pkm.example.com" />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>Description</label>
+          <textarea className="step-edit" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What does this application do?" rows={3} style={{ resize: "vertical" }} />
+        </div>
+        {error && <p style={{ color: "#ea868f", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
+        <div className="actions">
+          <button type="submit" className="btn btn-success" disabled={saving || !name.trim()}>{saving ? "Creating..." : "Create"}</button>
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+        </div>
+      </form>
+    </div>
   );
 }
 
