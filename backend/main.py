@@ -713,6 +713,32 @@ async def start_run(req: StartRunRequest):
         if result.result_data and result.result_data.get("hitl_intervention"):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
+        # Persist RunStep to DB for ALCOA+ audit trail
+        if db_run_id:
+            try:
+                from backend.db import use_db, get_db
+                if use_db():
+                    from backend.db.models import RunStep
+                    sdb = next(get_db())
+                    try:
+                        hitl = result.result_data.get("hitl_intervention") if result.result_data else None
+                        rs = RunStep(
+                            run_id=db_run_id,
+                            step_order=step.get("step_number", 0),
+                            action_type=step.get("action_type", "unknown"),
+                            action_detail=step,
+                            status=raw_status,
+                            result=result_data,
+                            hitl_requested=bool(hitl),
+                            hitl_response=hitl,
+                        )
+                        sdb.add(rs)
+                        sdb.commit()
+                    finally:
+                        sdb.close()
+            except Exception as e:
+                logger.warning("RunStep persist failed: %s", e)
+
     # Safe sender: uses current connection (survives reconnects), absorbs errors
     async def _safe_send(message):
         current_ws = active_connections.get(req.session_id)
@@ -839,6 +865,25 @@ def get_run(run_id: str):
     if not run:
         return {"error": f"Run not found: {run_id}"}
     return run.to_dict()
+
+
+@app.get("/runs/{run_id}/steps")
+def get_run_steps(run_id: str, authorization: str = Header(None)):
+    """Get persisted step-level detail for a run (ALCOA+ audit trail)."""
+    from backend.db import use_db, get_db
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    from backend.auth_local import get_current_user
+    from backend.db.models import RunStep
+    user = get_current_user(authorization)
+    db = next(get_db())
+    try:
+        steps = db.query(RunStep).filter_by(run_id=run_id).order_by(
+            RunStep.step_order).all()
+        return {"steps": [s.to_dict() for s in steps]}
+    finally:
+        db.close()
 
 
 @app.get("/reports/{run_id}")

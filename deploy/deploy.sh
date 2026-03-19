@@ -157,7 +157,7 @@ gcloud compute ssh "$VM_NAME" --zone="$ZONE" --project="$PROJECT_ID" --command="
         --restart unless-stopped \
         --log-driver=gcplogs \
         --env-file /app/testrobin/.env \
-        -p 8100:80 \
+        -p 8100:8080 \
         -v /app/testrobin/data:/app/data \
         ${IMAGE_NAME}
     docker image prune -f 2>/dev/null || true
