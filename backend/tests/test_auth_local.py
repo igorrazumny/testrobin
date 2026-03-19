@@ -79,21 +79,23 @@ def db_client():
 
 def test_login_success(db_client):
     """Login with correct credentials returns token."""
+    from backend.db.seed import DEFAULT_EMAIL, DEFAULT_PASSWORD
     resp = db_client.post("/auth/login", json={
-        "email": "admin@example.com",
-        "password": "Welcome123!",
+        "email": DEFAULT_EMAIL,
+        "password": DEFAULT_PASSWORD,
     })
     assert resp.status_code == 200
     data = resp.json()
     assert "token" in data
-    assert data["user"]["email"] == "admin@example.com"
+    assert data["user"]["email"] == DEFAULT_EMAIL
     assert data["user"]["role"] == "admin"
 
 
 def test_login_wrong_password(db_client):
     """Login with wrong password returns 401."""
+    from backend.db.seed import DEFAULT_EMAIL
     resp = db_client.post("/auth/login", json={
-        "email": "admin@example.com",
+        "email": DEFAULT_EMAIL,
         "password": "WrongPassword!",
     })
     assert resp.status_code == 401
