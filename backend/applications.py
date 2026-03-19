@@ -1,10 +1,12 @@
 """RunRobin Application CRUD — create, list, update, delete applications."""
 
+import hashlib
 import logging
+import os
 
 from sqlalchemy.orm import Session
 
-from backend.db.models import Application
+from backend.db.models import Application, ApplicationDocument
 
 logger = logging.getLogger("runrobin")
 
@@ -61,5 +63,64 @@ def delete_application(db: Session, org_id: str, app_id: str) -> bool:
     if not app:
         return False
     app.is_active = False
+    db.commit()
+    return True
+
+
+# --- Document management ---
+
+UPLOAD_ROOT = os.environ.get("RUNROBIN_UPLOAD_DIR", "data/uploads")
+
+
+def upload_document(db: Session, org_id: str, app_id: str, doc_type: str,
+                    filename: str, content: bytes) -> ApplicationDocument:
+    """Save uploaded document to local storage and record in DB."""
+    app = get_application(db, org_id, app_id)
+    if not app:
+        return None
+
+    content_hash = hashlib.sha256(content).hexdigest()
+    doc_dir = os.path.join(UPLOAD_ROOT, org_id, app_id, "docs")
+    os.makedirs(doc_dir, exist_ok=True)
+    file_path = os.path.join(doc_dir, filename)
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    doc = ApplicationDocument(
+        app_id=app_id, doc_type=doc_type, filename=filename,
+        gcs_uri=file_path, file_size_bytes=len(content),
+        content_hash=content_hash,
+    )
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    logger.info("Document uploaded: %s for app %s", filename, app_id)
+    return doc
+
+
+def list_documents(db: Session, org_id: str, app_id: str) -> list:
+    """List documents for an application."""
+    app = get_application(db, org_id, app_id)
+    if not app:
+        return []
+    return (
+        db.query(ApplicationDocument)
+        .filter_by(app_id=app_id)
+        .order_by(ApplicationDocument.created_at.desc())
+        .all()
+    )
+
+
+def delete_document(db: Session, org_id: str, app_id: str, doc_id: str) -> bool:
+    """Delete a document."""
+    app = get_application(db, org_id, app_id)
+    if not app:
+        return False
+    doc = db.query(ApplicationDocument).filter_by(id=doc_id, app_id=app_id).first()
+    if not doc:
+        return False
+    if doc.gcs_uri and os.path.exists(doc.gcs_uri):
+        os.remove(doc.gcs_uri)
+    db.delete(doc)
     db.commit()
     return True

@@ -191,6 +191,7 @@ function App() {
         <ApplicationList onSelect={setSelectedApp} />
       ) : !steps ? (
         <>
+          {selectedApp && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
@@ -790,6 +791,64 @@ function RunHistoryPanel() {
         </div>
       ))}
     </>
+  );
+}
+
+function AppDocuments({ appId }) {
+  const [docs, setDocs] = useState([]);
+  const [uploading, setUploading] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const fileRef = useRef(null);
+
+  const loadDocs = () => {
+    authFetch(`/applications/${appId}/documents`)
+      .then((r) => r.json())
+      .then((data) => setDocs(data.documents || []))
+      .catch(() => {});
+  };
+
+  useEffect(() => { loadDocs(); }, [appId]);
+
+  const handleUpload = async (file) => {
+    if (!file) return;
+    setUploading(true);
+    const form = new FormData();
+    form.append("file", file);
+    try {
+      await authFetch(`/applications/${appId}/documents?doc_type=additional`, { method: "POST", body: form });
+      loadDocs();
+    } catch (e) { /* ignore */ }
+    finally { setUploading(false); }
+  };
+
+  const handleDelete = async (docId) => {
+    await authFetch(`/applications/${appId}/documents/${docId}`, { method: "DELETE" }).catch(() => {});
+    loadDocs();
+  };
+
+  return (
+    <div className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setExpanded(!expanded)}>
+        <h2 style={{ margin: 0 }}>Documents ({docs.length})</h2>
+        <span style={{ color: "#aaa" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
+      </div>
+      {expanded && (
+        <div style={{ marginTop: "12px" }}>
+          {docs.map((doc) => (
+            <div key={doc.id} className="step-item" style={{ marginBottom: "4px" }}>
+              <div className="step-desc">{doc.filename} <span style={{ color: "#aaa", fontSize: "12px" }}>({doc.doc_type})</span></div>
+              <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id)}>Remove</button>
+            </div>
+          ))}
+          <div className="actions" style={{ marginTop: "8px" }}>
+            <button className="btn btn-primary" onClick={() => fileRef.current?.click()} disabled={uploading}>
+              {uploading ? "Uploading..." : "Upload Document"}
+            </button>
+            <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.csv,.json" onChange={(e) => { if (e.target.files[0]) handleUpload(e.target.files[0]); }} style={{ display: "none" }} />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 

@@ -252,6 +252,73 @@ def delete_app(app_id: str, authorization: str = Header(None)):
         db.close()
 
 
+# --- Application Documents (requires DB mode) ---
+
+
+@app.post("/applications/{app_id}/documents")
+def upload_doc(app_id: str, file: UploadFile, doc_type: str = "additional",
+               authorization: str = Header(None)):
+    """Upload a document to an application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    raw = file.file.read(5 * 1024 * 1024 + 1)
+    if len(raw) > 5 * 1024 * 1024:
+        return JSONResponse(status_code=413, content={"error": "File too large (max 5 MB)"})
+
+    from backend.applications import upload_document
+    db = next(get_db())
+    try:
+        doc = upload_document(db, user.org_id, app_id, doc_type,
+                              file.filename or "upload", raw)
+        if not doc:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        return doc.to_dict()
+    finally:
+        db.close()
+
+
+@app.get("/applications/{app_id}/documents")
+def list_docs(app_id: str, authorization: str = Header(None)):
+    """List documents for an application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import list_documents
+    db = next(get_db())
+    try:
+        docs = list_documents(db, user.org_id, app_id)
+        return {"documents": [d.to_dict() for d in docs]}
+    finally:
+        db.close()
+
+
+@app.delete("/applications/{app_id}/documents/{doc_id}")
+def remove_doc(app_id: str, doc_id: str, authorization: str = Header(None)):
+    """Delete a document."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import delete_document
+    db = next(get_db())
+    try:
+        deleted = delete_document(db, user.org_id, app_id, doc_id)
+        if not deleted:
+            return JSONResponse(status_code=404, content={"error": "Document not found"})
+        return {"deleted": True}
+    finally:
+        db.close()
+
+
 @app.get("/sessions")
 def list_sessions():
     """List active sessions with their type (extension/local)."""
