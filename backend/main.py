@@ -576,6 +576,8 @@ class StartRunRequest(BaseModel):
     title: str = ""
     source_file: str = ""
     app_url: str = ""
+    app_id: str = ""
+    test_case_id: str = ""
 
 
 @app.post("/runs/start")
@@ -639,6 +641,8 @@ async def start_run(req: StartRunRequest):
             logger.warning("WebSocket send failed (run %s): %s", run_id, e)
 
     # Launch orchestrator in background task, save trace on completion
+    _db_run_id = db_run_id  # capture for closure
+
     async def _run_and_trace():
         try:
             await execute_run(run, _safe_send, queue,
@@ -646,8 +650,48 @@ async def start_run(req: StartRunRequest):
         finally:
             record.finalize()
         save_trace(run.to_dict())
+        # Update DB run status on completion
+        if _db_run_id:
+            from backend.db import use_db, get_db
+            if use_db():
+                from backend.db.models import Run as RunModel
+                db = next(get_db())
+                try:
+                    db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
+                    if db_run:
+                        db_run.status = run.status.value
+                        db_run.result_summary = run._summary()
+                        db.commit()
+                finally:
+                    db.close()
 
     asyncio.get_event_loop().create_task(_run_and_trace())
+
+    # Persist run to DB if DB mode active
+    db_run_id = None
+    if req.app_id:
+        from backend.db import use_db, get_db
+        if use_db():
+            from backend.auth_local import get_current_user
+            try:
+                user = get_current_user()
+            except Exception:
+                user = None
+            if user:
+                from backend.db.models import Run
+                db = next(get_db())
+                try:
+                    db_run = Run(
+                        id=run_id, org_id=user.org_id, app_id=req.app_id,
+                        test_case_id=req.test_case_id or None,
+                        triggered_by=user.id, trigger_type="manual",
+                        status="running",
+                    )
+                    db.add(db_run)
+                    db.commit()
+                    db_run_id = run_id
+                finally:
+                    db.close()
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))
@@ -656,21 +700,44 @@ async def start_run(req: StartRunRequest):
 
 
 @app.get("/runs")
-def list_runs():
+def list_runs(authorization: str = Header(None)):
     """List all execution runs with status summary."""
-    runs = sorted(active_runs.values(),
-                  key=lambda r: r.started_at or 0, reverse=True)
-    return {
-        "runs": [{
-            "run_id": r.run_id,
-            "session_id": r.session_id,
-            "status": r.status.value,
-            "total_steps": len(r.steps),
-            "started_at": r.started_at,
-            "finished_at": r.finished_at,
-            "summary": r._summary(),
-        } for r in runs],
-    }
+    # In-memory runs (always available)
+    in_mem = [{
+        "run_id": r.run_id, "session_id": r.session_id,
+        "status": r.status.value, "total_steps": len(r.steps),
+        "started_at": r.started_at, "finished_at": r.finished_at,
+        "summary": r._summary(),
+    } for r in active_runs.values()]
+
+    # Merge DB runs (completed runs that left memory)
+    from backend.db import use_db, get_db
+    if use_db() and authorization:
+        from backend.auth_local import get_current_user
+        from backend.db.models import Run as RunModel
+        try:
+            user = get_current_user(authorization)
+            db = next(get_db())
+            try:
+                mem_ids = {r["run_id"] for r in in_mem}
+                db_runs = db.query(RunModel).filter_by(org_id=user.org_id).order_by(RunModel.created_at.desc()).limit(100).all()
+                for r in db_runs:
+                    if r.id not in mem_ids:
+                        in_mem.append({
+                            "run_id": r.id, "session_id": "",
+                            "status": r.status or "unknown",
+                            "total_steps": 0,
+                            "started_at": r.created_at.timestamp() if r.created_at else None,
+                            "finished_at": r.updated_at.timestamp() if r.updated_at else None,
+                            "summary": r.result_summary,
+                        })
+            finally:
+                db.close()
+        except Exception:
+            pass  # Fall back to in-memory only
+
+    in_mem.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
+    return {"runs": in_mem}
 
 
 @app.get("/runs/{run_id}")

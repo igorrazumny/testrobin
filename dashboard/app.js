@@ -142,7 +142,7 @@ function App() {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, steps }),
+        body: JSON.stringify({ session_id: sessionId, steps, app_id: selectedApp?.id || "", title }),
       });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
