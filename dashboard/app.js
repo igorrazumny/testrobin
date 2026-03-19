@@ -77,7 +77,7 @@ function App() {
     setCompiling(true);
     setError(null);
     const url = `${API_BASE}/test-cases/compile-steps`;
-    const body = JSON.stringify({ steps });
+    const body = JSON.stringify({ steps, app_id: selectedApp?.id || "", title });
     console.log("[TestRobin] POST", url, "body size:", body.length);
     try {
       const resp = await authFetch(url, {
@@ -96,7 +96,7 @@ function App() {
     } finally {
       setCompiling(false);
     }
-  }, [steps]);
+  }, [steps, selectedApp, title]);
 
   const handleDrop = useCallback((e) => {
     e.preventDefault();

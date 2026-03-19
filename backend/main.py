@@ -379,13 +379,40 @@ def compile_test_case(file: UploadFile):
 
 class CompileStepsRequest(BaseModel):
     steps: list[dict]
+    app_id: str = ""
+    title: str = ""
 
 
 @app.post("/test-cases/compile-steps")
-def compile_steps_json(req: CompileStepsRequest):
+def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(None)):
     """Compile pre-parsed steps into executable format (for generated test cases)."""
     compiled = compile_steps(req.steps)
-    return {"steps": compiled}
+    result = {"steps": compiled}
+
+    # Persist to DB if app_id provided and DB mode active
+    if req.app_id:
+        from backend.db import use_db, get_db
+        if use_db():
+            from backend.auth_local import get_current_user
+            from backend.db.models import TestCase
+            user = get_current_user(authorization)
+            db = next(get_db())
+            try:
+                tc = TestCase(
+                    app_id=req.app_id, org_id=user.org_id,
+                    title=req.title or "Untitled",
+                    steps=[s for s in req.steps],
+                    compiled_actions=compiled,
+                    source="upload", status="compiled",
+                )
+                db.add(tc)
+                db.commit()
+                db.refresh(tc)
+                result["test_case_id"] = tc.id
+            finally:
+                db.close()
+
+    return result
 
 
 class GenerateRequest(BaseModel):
