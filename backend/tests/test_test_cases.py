@@ -1,0 +1,102 @@
+"""Tests for test case CRUD endpoints."""
+
+import os
+import tempfile
+
+import pytest
+from fastapi.testclient import TestClient
+
+
+@pytest.fixture
+def db_client():
+    """TestClient with DB mode active."""
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+        db_path = f.name
+    os.environ["DATABASE_URL"] = f"sqlite:///{db_path}"
+    os.environ["RUNROBIN_USE_DB"] = "true"
+    os.environ["RUNROBIN_DEV_MODE"] = "false"
+    os.environ["RUNROBIN_JWT_SECRET"] = "test-secret"
+
+    from backend.db import reset_engine, init_db, get_db
+    from backend.db.seed import seed_defaults
+    reset_engine()
+    init_db()
+
+    gen = get_db()
+    session = next(gen)
+    seed_defaults(session)
+    try:
+        next(gen)
+    except StopIteration:
+        pass
+
+    from backend.main import app
+    client = TestClient(app)
+
+    # Login to get token
+    from backend.db.seed import DEFAULT_EMAIL, DEFAULT_PASSWORD
+    resp = client.post("/auth/login", json={
+        "email": DEFAULT_EMAIL,
+        "password": DEFAULT_PASSWORD,
+    })
+    token = resp.json()["token"]
+    client.headers["Authorization"] = f"Bearer {token}"
+
+    yield client
+
+    os.environ.pop("DATABASE_URL", None)
+    os.environ.pop("RUNROBIN_USE_DB", None)
+    os.environ.pop("RUNROBIN_DEV_MODE", None)
+    os.environ.pop("RUNROBIN_JWT_SECRET", None)
+    # Reset JWT_SECRET module-level cache
+    import backend.auth_local
+    backend.auth_local.JWT_SECRET = "dev-secret-change-in-prod"
+    reset_engine()
+    os.unlink(db_path)
+
+
+def test_test_case_crud(db_client):
+    """Create app, compile test case, list, get, delete."""
+    # Create app
+    resp = db_client.post("/applications", json={
+        "name": "TC Test App", "url": "https://example.com",
+    })
+    assert resp.status_code == 200
+    app_id = resp.json()["id"]
+
+    # Compile steps with app_id to persist test case
+    resp = db_client.post("/test-cases/compile-steps", json={
+        "steps": [{"step_number": 1, "description": "Click login", "expected_result": "Login page shown"}],
+        "app_id": app_id,
+        "title": "Login Test",
+    })
+    assert resp.status_code == 200
+    tc_id = resp.json()["test_case_id"]
+    assert tc_id
+
+    # List test cases for app
+    resp = db_client.get(f"/applications/{app_id}/test-cases")
+    assert resp.status_code == 200
+    cases = resp.json()["test_cases"]
+    assert len(cases) == 1
+    assert cases[0]["title"] == "Login Test"
+
+    # Get single test case
+    resp = db_client.get(f"/test-cases/{tc_id}")
+    assert resp.status_code == 200
+    assert resp.json()["id"] == tc_id
+
+    # Delete test case
+    resp = db_client.delete(f"/test-cases/{tc_id}")
+    assert resp.status_code == 200
+    assert resp.json()["deleted"] is True
+
+    # Verify deleted
+    resp = db_client.get(f"/test-cases/{tc_id}")
+    assert resp.status_code == 404
+
+
+def test_test_case_not_found(db_client):
+    """Get non-existent test case returns 404."""
+    resp = db_client.get("/test-cases/nonexistent-id")
+    assert resp.status_code == 404

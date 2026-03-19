@@ -231,6 +231,8 @@ def update_app(app_id: str, req: UpdateAppRequest, authorization: str = Header(N
         app_obj = update_application(db, user.org_id, app_id, **kwargs)
         if not app_obj:
             return JSONResponse(status_code=404, content={"error": "Application not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "update_application", "application", app_id)
         return app_obj.to_dict()
     finally:
         db.close()
@@ -251,6 +253,8 @@ def delete_app(app_id: str, authorization: str = Header(None)):
         deleted = delete_application(db, user.org_id, app_id)
         if not deleted:
             return JSONResponse(status_code=404, content={"error": "Application not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "delete_application", "application", app_id)
         return {"deleted": True}
     finally:
         db.close()
@@ -280,6 +284,9 @@ def upload_doc(app_id: str, file: UploadFile, doc_type: str = "additional",
                               file.filename or "upload", raw)
         if not doc:
             return JSONResponse(status_code=404, content={"error": "Application not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "upload_document", "document", doc.id,
+                   detail={"app_id": app_id, "filename": file.filename})
         return doc.to_dict()
     finally:
         db.close()
@@ -318,6 +325,9 @@ def remove_doc(app_id: str, doc_id: str, authorization: str = Header(None)):
         deleted = delete_document(db, user.org_id, app_id, doc_id)
         if not deleted:
             return JSONResponse(status_code=404, content={"error": "Document not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "delete_document", "document", doc_id,
+                   detail={"app_id": app_id})
         return {"deleted": True}
     finally:
         db.close()
@@ -413,10 +423,81 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
                 db.commit()
                 db.refresh(tc)
                 result["test_case_id"] = tc.id
+                from backend.audit import log_action
+                log_action(db, user.org_id, user.id, "create_test_case",
+                           "test_case", tc.id, detail={"app_id": req.app_id})
             finally:
                 db.close()
 
     return result
+
+
+@app.get("/applications/{app_id}/test-cases")
+def list_test_cases(app_id: str, authorization: str = Header(None)):
+    """List test cases for an application."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        cases = db.query(TestCase).filter_by(
+            app_id=app_id, org_id=user.org_id,
+        ).order_by(TestCase.created_at.desc()).all()
+        return {"test_cases": [tc.to_dict() for tc in cases]}
+    finally:
+        db.close()
+
+
+@app.get("/test-cases/{test_case_id}")
+def get_test_case(test_case_id: str, authorization: str = Header(None)):
+    """Get a single test case by ID."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        tc = db.query(TestCase).filter_by(
+            id=test_case_id, org_id=user.org_id,
+        ).first()
+        if not tc:
+            return JSONResponse(status_code=404, content={"error": "Test case not found"})
+        return tc.to_dict()
+    finally:
+        db.close()
+
+
+@app.delete("/test-cases/{test_case_id}")
+def delete_test_case(test_case_id: str, authorization: str = Header(None)):
+    """Delete a test case."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        tc = db.query(TestCase).filter_by(
+            id=test_case_id, org_id=user.org_id,
+        ).first()
+        if not tc:
+            return JSONResponse(status_code=404, content={"error": "Test case not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "delete_test_case", "test_case", tc.id)
+        db.delete(tc)
+        db.commit()
+        return {"deleted": True}
+    finally:
+        db.close()
 
 
 class GenerateRequest(BaseModel):
@@ -644,34 +725,7 @@ async def start_run(req: StartRunRequest):
         except Exception as e:
             logger.warning("WebSocket send failed (run %s): %s", run_id, e)
 
-    # Launch orchestrator in background task, save trace on completion
-    _db_run_id = db_run_id  # capture for closure
-
-    async def _run_and_trace():
-        try:
-            await execute_run(run, _safe_send, queue,
-                              on_step_complete=_on_step_complete)
-        finally:
-            record.finalize()
-        save_trace(run.to_dict())
-        # Update DB run status on completion
-        if _db_run_id:
-            from backend.db import use_db, get_db
-            if use_db():
-                from backend.db.models import Run as RunModel
-                db = next(get_db())
-                try:
-                    db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
-                    if db_run:
-                        db_run.status = run.status.value
-                        db_run.result_summary = run._summary()
-                        db.commit()
-                finally:
-                    db.close()
-
-    asyncio.get_event_loop().create_task(_run_and_trace())
-
-    # Persist run to DB if DB mode active
+    # Persist run to DB if DB mode active (must happen before async task)
     db_run_id = None
     if req.app_id:
         from backend.db import use_db, get_db
@@ -694,8 +748,42 @@ async def start_run(req: StartRunRequest):
                     db.add(db_run)
                     db.commit()
                     db_run_id = run_id
+                    from backend.audit import log_action
+                    log_action(db, user.org_id, user.id, "start_run", "run", run_id,
+                               detail={"app_id": req.app_id, "steps": len(req.steps)})
                 finally:
                     db.close()
+
+    # Launch orchestrator in background task, save trace on completion
+    _db_run_id = db_run_id  # capture for closure
+
+    async def _run_and_trace():
+        try:
+            await execute_run(run, _safe_send, queue,
+                              on_step_complete=_on_step_complete)
+        finally:
+            record.finalize()
+        save_trace(run.to_dict())
+        # Update DB run status on completion
+        if _db_run_id:
+            from backend.db import use_db, get_db
+            if use_db():
+                from backend.db.models import Run as RunModel
+                db = next(get_db())
+                try:
+                    db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
+                    if db_run:
+                        db_run.status = run.status.value
+                        db_run.result_summary = run._summary()
+                        db.commit()
+                    from backend.audit import log_action
+                    log_action(db, db_run.org_id if db_run else None, None,
+                               "complete_run", "run", _db_run_id,
+                               detail={"status": run.status.value})
+                finally:
+                    db.close()
+
+    asyncio.get_event_loop().create_task(_run_and_trace())
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))

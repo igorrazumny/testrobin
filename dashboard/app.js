@@ -197,6 +197,7 @@ function App() {
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
             <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
             <button className={`tab-btn ${activeTab === "history" ? "active" : ""}`} onClick={() => setActiveTab("history")}>Run History</button>
+            {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
           </div>
           {activeTab === "upload" ? (
             <UploadCard
@@ -212,6 +213,8 @@ function App() {
             <GeneratePanel onAccept={handleAcceptGenerated} />
           ) : activeTab === "gaps" ? (
             <GapAnalysisPanel />
+          ) : activeTab === "cases" && selectedApp ? (
+            <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setSteps(tc.compiled_actions); setTitle(tc.title); setSourceFile("db"); }} />
           ) : (
             <RunHistoryPanel />
           )}
@@ -847,6 +850,54 @@ function AppDocuments({ appId }) {
             <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.csv,.json" onChange={(e) => { if (e.target.files[0]) handleUpload(e.target.files[0]); }} style={{ display: "none" }} />
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+function TestCasePanel({ appId, onLoadCase }) {
+  const [cases, setCases] = useState([]);
+  const [loading, setLoading] = useState(true);
+
+  const loadCases = () => {
+    setLoading(true);
+    authFetch(`/applications/${appId}/test-cases`)
+      .then((r) => r.json())
+      .then((data) => { setCases(data.test_cases || []); setLoading(false); })
+      .catch(() => setLoading(false));
+  };
+
+  useEffect(() => { loadCases(); }, [appId]);
+
+  const handleDelete = async (tcId) => {
+    await authFetch(`/test-cases/${tcId}`, { method: "DELETE" }).catch(() => {});
+    loadCases();
+  };
+
+  if (loading) return <div className="card"><p style={{ color: "#aaa" }}>Loading test cases...</p></div>;
+
+  return (
+    <div className="card">
+      <h2>Test Cases ({cases.length})</h2>
+      {cases.length === 0 ? (
+        <p style={{ color: "#888" }}>No test cases yet. Upload or generate one to get started.</p>
+      ) : (
+        cases.map((tc) => (
+          <div key={tc.id} className="app-card" style={{ cursor: "default" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div>
+                <strong>{tc.title}</strong>
+                <span style={{ marginLeft: "12px", color: "#aaa", fontSize: "12px" }}>{tc.source} | {tc.status} | {(tc.steps || []).length} steps</span>
+              </div>
+              <div>
+                {tc.compiled_actions && (
+                  <button className="btn btn-primary" style={{ padding: "2px 10px", fontSize: "11px", marginRight: "6px" }} onClick={() => onLoadCase && onLoadCase(tc)}>Load</button>
+                )}
+                <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(tc.id)}>Delete</button>
+              </div>
+            </div>
+          </div>
+        ))
       )}
     </div>
   );
