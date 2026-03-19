@@ -132,6 +132,8 @@ def login(req: LoginRequest):
             return JSONResponse(status_code=401, content={"error": "Invalid credentials"})
 
         token = create_access_token(user.id, user.org_id, user.email, user.role)
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "login", "user", user.id)
         return {
             "token": token,
             "user": user.to_dict(),
@@ -162,6 +164,8 @@ def create_app(req: CreateAppRequest, authorization: str = Header(None)):
     db = next(get_db())
     try:
         app_obj = create_application(db, user.org_id, req.name, req.url, req.description)
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "create_application", "application", app_obj.id)
         return app_obj.to_dict()
     finally:
         db.close()
