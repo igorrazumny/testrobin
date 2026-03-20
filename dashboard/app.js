@@ -172,7 +172,7 @@ function App() {
   return (
     <div className="app">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <img src="assets/logo.png" alt="TestRobin" style={{ height: "36px" }} />
+        <img src="assets/logo.png" alt="TestRobin" style={{ height: "108px" }} />
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
           {selectedApp && <span style={{ color: "#4cc9f0", fontSize: "13px", fontWeight: 600 }}>{selectedApp.name}</span>}
           {selectedApp && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={() => { setSelectedApp(null); handleReset(); }}>All Apps</button>}
