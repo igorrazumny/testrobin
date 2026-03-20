@@ -172,18 +172,18 @@ function App() {
   return (
     <div className="app">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <img src="assets/logo.png" alt="TestRobin" style={{ height: "108px" }} />
+        <img src="assets/logo.png" alt="TestRobin" style={{ height: "54px" }} />
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          {selectedApp && <span style={{ color: "#4cc9f0", fontSize: "13px", fontWeight: 600 }}>{selectedApp.name}</span>}
+          {selectedApp && <span style={{ color: "#0056b3", fontSize: "13px", fontWeight: 600 }}>{selectedApp.name}</span>}
           {selectedApp && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={() => { setSelectedApp(null); handleReset(); }}>All Apps</button>}
-          <span style={{ color: "#444", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
+          <span style={{ color: "#999", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
           {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
       </div>
 
       {error && (
         <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
-          <p style={{ color: "#ea868f" }}>{error}</p>
+          <p style={{ color: "#dc3545" }}>{error}</p>
         </div>
       )}
 
@@ -341,7 +341,7 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
               </button>
             </div>
             {!sessionId && (
-              <div style={{ fontSize: "12px", color: "#aaa", marginTop: "4px", width: "100%" }}>
+              <div style={{ fontSize: "12px", color: "#999", marginTop: "4px", width: "100%" }}>
                 To execute: install the TestRobin Chrome Extension, open the target page, and enter the session ID shown in the extension popup.
               </div>
             )}
@@ -416,21 +416,21 @@ function ExecutionPanel({ runStatus }) {
         )}
       </div>
       {status_message && !isDone && (
-        <div style={{ fontSize: "12px", color: "#adb5bd", padding: "4px 0 8px", fontStyle: "italic" }}>
+        <div style={{ fontSize: "12px", color: "#666", padding: "4px 0 8px", fontStyle: "italic" }}>
           {status_message}
           {countdown != null && countdown > 0 && (
-            <span style={{ color: "#4cc9f0", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
+            <span style={{ color: "#0056b3", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
               — next check in {countdown}s
             </span>
           )}
           {countdown === 0 && (
-            <span style={{ color: "#ffc107", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
+            <span style={{ color: "#b8860b", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
               — checking now...
             </span>
           )}
         </div>
       )}
-      <div style={{ height: "4px", background: "#333", borderRadius: "2px", marginBottom: "12px" }}>
+      <div style={{ height: "4px", background: "#ddd", borderRadius: "2px", marginBottom: "12px" }}>
         <div style={{ height: "100%", width: `${pct}%`, background: "#4cc9f0", transition: "width 0.3s" }} />
       </div>
       {results && results.map((r, i) => {
@@ -445,7 +445,7 @@ function ExecutionPanel({ runStatus }) {
                 {r.status}
                 {hasShots && <span className="ev-icon" title="Screenshots available">[img]</span>}
               </div>
-              {r.error && <span style={{ color: "#ea868f", fontSize: "12px" }}>{r.error}</span>}
+              {r.error && <span style={{ color: "#dc3545", fontSize: "12px" }}>{r.error}</span>}
             </div>
             {expandedStep === i && ev && (
               <div className="ev-detail">
@@ -540,7 +540,7 @@ function GeneratePanel({ onAccept }) {
 
       {error && (
         <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
-          <p style={{ color: "#ea868f" }}>{error}</p>
+          <p style={{ color: "#dc3545" }}>{error}</p>
         </div>
       )}
 
@@ -553,7 +553,7 @@ function GeneratePanel({ onAccept }) {
               <div className="tc-header" onClick={() => setExpanded(expanded === i ? null : i)}>
                 <span className={`cat-badge ${tc.category}`}>{tc.category.replace("_", " ")}</span>
                 <span className="tc-title">{tc.title}</span>
-                <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+                <span style={{ color: "#999" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
               </div>
               {expanded === i && (
                 <div className="tc-body">
@@ -650,7 +650,7 @@ function GapAnalysisPanel() {
 
       {error && (
         <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
-          <p style={{ color: "#ea868f" }}>{error}</p>
+          <p style={{ color: "#dc3545" }}>{error}</p>
         </div>
       )}
 
@@ -662,9 +662,9 @@ function GapAnalysisPanel() {
           </div>
           <div className="cov-summary">
             <div className="cov-stat"><div className="num">{s.total_requirements}</div><div className="label">Total</div></div>
-            <div className="cov-stat"><div className="num" style={{ color: "#75b798" }}>{s.fully_covered}</div><div className="label">Fully Covered</div></div>
+            <div className="cov-stat"><div className="num" style={{ color: "#198754" }}>{s.fully_covered}</div><div className="label">Fully Covered</div></div>
             <div className="cov-stat"><div className="num" style={{ color: "#ffda6a" }}>{s.partially_covered}</div><div className="label">Partial</div></div>
-            <div className="cov-stat"><div className="num" style={{ color: "#ea868f" }}>{s.not_covered}</div><div className="label">Not Covered</div></div>
+            <div className="cov-stat"><div className="num" style={{ color: "#dc3545" }}>{s.not_covered}</div><div className="label">Not Covered</div></div>
           </div>
           <p className="file-info">Source: {result.source}</p>
         </div>
@@ -675,24 +675,24 @@ function GapAnalysisPanel() {
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span className={`cov-badge ${item.status}`}>{item.status.replace("_", " ")}</span>
             <span className="cov-req">{item.requirement}</span>
-            <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+            <span style={{ color: "#999" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
           </div>
           {expanded === i && (
-            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #333" }}>
+            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #ddd" }}>
               {item.covered_by.length > 0 && (
                 <p className="file-info">Covered by: {item.covered_by.join(", ")}</p>
               )}
               {item.missing_scenarios.length > 0 && (
                 <div style={{ marginTop: "4px" }}>
-                  <p style={{ fontSize: "12px", color: "#ea868f" }}>Missing:</p>
-                  <ul style={{ paddingLeft: "16px", fontSize: "12px", color: "#ea868f" }}>
+                  <p style={{ fontSize: "12px", color: "#dc3545" }}>Missing:</p>
+                  <ul style={{ paddingLeft: "16px", fontSize: "12px", color: "#dc3545" }}>
                     {item.missing_scenarios.map((m, j) => <li key={j}>{m}</li>)}
                   </ul>
                 </div>
               )}
               {item.suggested_tests.length > 0 && (
                 <div style={{ marginTop: "4px" }}>
-                  <p style={{ fontSize: "12px", color: "#4cc9f0" }}>Suggested tests:</p>
+                  <p style={{ fontSize: "12px", color: "#0056b3" }}>Suggested tests:</p>
                   <ul style={{ paddingLeft: "16px", fontSize: "12px" }}>
                     {item.suggested_tests.map((t, j) => (
                       <li key={j}><span className={`cat-badge ${t.category}`}>{t.category.replace("_", " ")}</span> {t.title} — {t.reason}</li>
@@ -757,8 +757,8 @@ function RunHistoryPanel() {
   };
 
   if (loading) return <div className="card"><p>Loading runs...</p></div>;
-  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#ea868f" }}>{error}</p></div>;
-  if (!runs || runs.length === 0) return <div className="card"><p style={{ color: "#aaa" }}>No runs yet. Execute a test case to see history here.</p></div>;
+  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#dc3545" }}>{error}</p></div>;
+  if (!runs || runs.length === 0) return <div className="card"><p style={{ color: "#999" }}>No runs yet. Execute a test case to see history here.</p></div>;
 
   return (
     <>
@@ -768,14 +768,14 @@ function RunHistoryPanel() {
       {runs.map((run, i) => (
         <div key={run.run_id} className="hist-item" onClick={() => setExpanded(expanded === i ? null : i)}>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-            <span className="status-badge" style={{ background: "rgba(0,0,0,0.2)", color: statusColor(run.status) }}>{run.status}</span>
+            <span className="status-badge" style={{ background: "rgba(0,0,0,0.06)", color: statusColor(run.status) }}>{run.status}</span>
             <span style={{ flex: 1, fontSize: "14px" }}>{run.run_id.slice(0, 8)}</span>
-            <span style={{ fontSize: "12px", color: "#aaa" }}>{run.total_steps} steps</span>
-            <span style={{ fontSize: "12px", color: "#aaa" }}>{fmtTime(run.started_at)}</span>
-            <span style={{ color: "#aaa" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
+            <span style={{ fontSize: "12px", color: "#999" }}>{run.total_steps} steps</span>
+            <span style={{ fontSize: "12px", color: "#999" }}>{fmtTime(run.started_at)}</span>
+            <span style={{ color: "#999" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
           </div>
           {expanded === i && (
-            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #333" }}>
+            <div style={{ marginTop: "8px", paddingLeft: "8px", borderLeft: "2px solid #ddd" }}>
               <p className="file-info">Session: {run.session_id}</p>
               <p className="file-info">Started: {fmtTime(run.started_at)}</p>
               <p className="file-info">Finished: {fmtTime(run.finished_at)}</p>
@@ -833,13 +833,13 @@ function AppDocuments({ appId }) {
     <div className="card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setExpanded(!expanded)}>
         <h2 style={{ margin: 0 }}>Documents ({docs.length})</h2>
-        <span style={{ color: "#aaa" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
+        <span style={{ color: "#999" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
       </div>
       {expanded && (
         <div style={{ marginTop: "12px" }}>
           {docs.map((doc) => (
             <div key={doc.id} className="step-item" style={{ marginBottom: "4px" }}>
-              <div className="step-desc">{doc.filename} <span style={{ color: "#aaa", fontSize: "12px" }}>({doc.doc_type})</span></div>
+              <div className="step-desc">{doc.filename} <span style={{ color: "#999", fontSize: "12px" }}>({doc.doc_type})</span></div>
               <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id)}>Remove</button>
             </div>
           ))}
@@ -874,20 +874,20 @@ function TestCasePanel({ appId, onLoadCase }) {
     loadCases();
   };
 
-  if (loading) return <div className="card"><p style={{ color: "#aaa" }}>Loading test cases...</p></div>;
+  if (loading) return <div className="card"><p style={{ color: "#999" }}>Loading test cases...</p></div>;
 
   return (
     <div className="card">
       <h2>Test Cases ({cases.length})</h2>
       {cases.length === 0 ? (
-        <p style={{ color: "#888" }}>No test cases yet. Upload or generate one to get started.</p>
+        <p style={{ color: "#999" }}>No test cases yet. Upload or generate one to get started.</p>
       ) : (
         cases.map((tc) => (
           <div key={tc.id} className="app-card" style={{ cursor: "default" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div>
                 <strong>{tc.title}</strong>
-                <span style={{ marginLeft: "12px", color: "#aaa", fontSize: "12px" }}>{tc.source} | {tc.status} | {(tc.steps || []).length} steps</span>
+                <span style={{ marginLeft: "12px", color: "#999", fontSize: "12px" }}>{tc.source} | {tc.status} | {(tc.steps || []).length} steps</span>
               </div>
               <div>
                 {tc.compiled_actions && (
@@ -925,7 +925,7 @@ function ApplicationList({ onSelect }) {
   };
 
   if (loading) return <div className="card"><p>Loading applications...</p></div>;
-  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#ea868f" }}>{error}</p></div>;
+  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#dc3545" }}>{error}</p></div>;
 
   return (
     <>
@@ -941,18 +941,18 @@ function ApplicationList({ onSelect }) {
       {showCreate && <CreateApplicationForm onCreated={handleCreated} onCancel={() => setShowCreate(false)} />}
 
       {apps.length === 0 && !showCreate && (
-        <div className="card"><p style={{ color: "#aaa" }}>No applications yet. Create one to start testing.</p></div>
+        <div className="card"><p style={{ color: "#999" }}>No applications yet. Create one to start testing.</p></div>
       )}
 
       {apps.map((app) => (
         <div key={app.id} className="app-card" onClick={() => onSelect(app)}>
           <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: "16px", fontWeight: 600, color: "#e0e0e0" }}>{app.name}</div>
-              {app.url && <div style={{ fontSize: "12px", color: "#4cc9f0", marginTop: "2px" }}>{app.url}</div>}
-              {app.description && <div style={{ fontSize: "13px", color: "#aaa", marginTop: "4px" }}>{app.description}</div>}
+              <div style={{ fontSize: "16px", fontWeight: 600, color: "#333" }}>{app.name}</div>
+              {app.url && <div style={{ fontSize: "12px", color: "#0056b3", marginTop: "2px" }}>{app.url}</div>}
+              {app.description && <div style={{ fontSize: "13px", color: "#999", marginTop: "4px" }}>{app.description}</div>}
             </div>
-            <span style={{ color: "#aaa", fontSize: "18px" }}>{"\u25B8"}</span>
+            <span style={{ color: "#999", fontSize: "18px" }}>{"\u25B8"}</span>
           </div>
         </div>
       ))}
@@ -993,18 +993,18 @@ function CreateApplicationForm({ onCreated, onCancel }) {
       <h2>New Application</h2>
       <form onSubmit={handleSubmit}>
         <div style={{ marginBottom: "12px" }}>
-          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>Name *</label>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
           <input className="step-edit" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. PKM System" required />
         </div>
         <div style={{ marginBottom: "12px" }}>
-          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>URL</label>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>URL</label>
           <input className="step-edit" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://pkm.example.com" />
         </div>
         <div style={{ marginBottom: "12px" }}>
-          <label style={{ display: "block", fontSize: "13px", color: "#aaa", marginBottom: "4px" }}>Description</label>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Description</label>
           <textarea className="step-edit" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What does this application do?" rows={3} style={{ resize: "vertical" }} />
         </div>
-        {error && <p style={{ color: "#ea868f", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
+        {error && <p style={{ color: "#dc3545", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
         <div className="actions">
           <button type="submit" className="btn btn-success" disabled={saving || !name.trim()}>{saving ? "Creating..." : "Create"}</button>
           <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
