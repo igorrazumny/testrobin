@@ -431,7 +431,7 @@ function ExecutionPanel({ runStatus }) {
         </div>
       )}
       <div style={{ height: "4px", background: "#ddd", borderRadius: "2px", marginBottom: "12px" }}>
-        <div style={{ height: "100%", width: `${pct}%`, background: "#4cc9f0", transition: "width 0.3s" }} />
+        <div style={{ height: "100%", width: `${pct}%`, background: "#0056b3", transition: "width 0.3s" }} />
       </div>
       {results && results.map((r, i) => {
         const ev = getStepEv(r.step_number);
@@ -730,9 +730,9 @@ function RunHistoryPanel() {
   };
 
   const statusColor = (s) => {
-    if (s === "completed") return "#75b798";
-    if (s === "aborted") return "#ea868f";
-    if (s === "running") return "#4cc9f0";
+    if (s === "completed") return "#198754";
+    if (s === "aborted") return "#dc3545";
+    if (s === "running") return "#0056b3";
     return "#aaa";
   };
 
