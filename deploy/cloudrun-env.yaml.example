@@ -1,0 +1,14 @@
+# RunRobin Cloud Run environment variables — TEMPLATE
+# Copy to cloudrun-env.yaml and fill in secret values.
+#
+# Secret refs (OPENAI_API_KEY, COLDVAULT_API_KEY, XAI_API_KEY) are managed
+# separately via --set-secrets and are NOT affected by --env-vars-file.
+
+TESTROBIN_ENV: "production"
+TESTROBIN_LOG_LEVEL: "info"
+RUNROBIN_USE_DB: "true"
+DATABASE_URL: "sqlite:////app/data/runrobin.db"
+RUNROBIN_DEV_MODE: "false"
+ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"
+RUNROBIN_JWT_SECRET: "<generate-with-openssl-rand-hex-32>"
+RUNROBIN_SEED_PASSWORD: "<set-seed-user-password>"

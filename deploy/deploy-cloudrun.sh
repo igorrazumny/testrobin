@@ -1,0 +1,152 @@
+#!/bin/bash
+# RunRobin Cloud Run deploy — build, push, deploy with env vars preserved
+# Target: testrobin service in the configured Google Cloud project (testrobin.9robots.ai)
+
+set -e
+
+# -----------------------------------------------------------------------------
+# Configuration
+# -----------------------------------------------------------------------------
+PROJECT_ID="${RUNROBIN_PROJECT_ID:?set RUNROBIN_PROJECT_ID to the Google Cloud project id}"
+REGION="${RUNROBIN_REGION:-us-central1}"
+SERVICE_NAME="${RUNROBIN_SERVICE:-testrobin}"
+REPO_NAME="${RUNROBIN_REPO_NAME:-coldvault-repo}"
+IMAGE_NAME="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/${SERVICE_NAME}:latest"
+ENV_FILE="$(dirname "$0")/cloudrun-env.yaml"
+
+# -----------------------------------------------------------------------------
+# Path Resolution
+# -----------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$PROJECT_ROOT"
+
+TOTAL_START=$(date +%s)
+
+echo "Deploying RunRobin to Cloud Run"
+echo "  Project:   $PROJECT_ID"
+echo "  Service:   $SERVICE_NAME"
+echo "  Region:    $REGION"
+echo "  Image:     $IMAGE_NAME"
+echo ""
+
+# -----------------------------------------------------------------------------
+# 1. Increment Version
+# -----------------------------------------------------------------------------
+VERSION_FILE="$PROJECT_ROOT/VERSION"
+if [ -f "$VERSION_FILE" ]; then
+    OLD_VERSION=$(cat "$VERSION_FILE")
+    TODAY=$(date +%Y.%m.%d)
+    OLD_DATE=$(echo "$OLD_VERSION" | cut -d'.' -f1-3)
+    OLD_N=$(echo "$OLD_VERSION" | cut -d'.' -f4)
+    if [ "$TODAY" = "$OLD_DATE" ]; then
+        NEW_N=$((OLD_N + 1))
+    else
+        NEW_N=1
+    fi
+    NEW_VERSION="${TODAY}.${NEW_N}"
+    echo "$NEW_VERSION" > "$VERSION_FILE"
+    echo "[1/3] Version: $OLD_VERSION -> $NEW_VERSION"
+else
+    NEW_VERSION=$(date +%Y.%m.%d).1
+    echo "$NEW_VERSION" > "$VERSION_FILE"
+    echo "[1/3] Version: $NEW_VERSION (created)"
+fi
+
+# -----------------------------------------------------------------------------
+# 2. Build and Push Docker Image
+# -----------------------------------------------------------------------------
+echo ""
+BUILD_START=$(date +%s)
+
+gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet 2>/dev/null
+
+docker buildx build \
+    --platform linux/amd64 \
+    -t $IMAGE_NAME \
+    --push \
+    "$PROJECT_ROOT"
+
+BUILD_END=$(date +%s)
+BUILD_TIME=$((BUILD_END - BUILD_START))
+echo "[2/3] Build completed in ${BUILD_TIME}s"
+
+# -----------------------------------------------------------------------------
+# 3. Deploy to Cloud Run (preserving env vars via --env-vars-file)
+# -----------------------------------------------------------------------------
+echo ""
+echo "[3/3] Deploying to Cloud Run..."
+DEPLOY_START=$(date +%s)
+
+DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
+    --project=$PROJECT_ID \
+    --region=$REGION \
+    --image=$IMAGE_NAME \
+    --port=8080 \
+    --min-instances=1 \
+    --max-instances=2 \
+    --memory=512Mi \
+    --cpu=1 \
+    --timeout=3600 \
+    --session-affinity \
+    --no-cpu-throttling"
+
+# CRITICAL: Always use --env-vars-file to preserve required env vars.
+# Without this, gcloud run deploy strips all env vars not in the command.
+if [ -f "$ENV_FILE" ]; then
+    echo "  Using env vars from: $ENV_FILE"
+    DEPLOY_CMD="$DEPLOY_CMD --env-vars-file=$ENV_FILE"
+else
+    echo "  WARNING: No $ENV_FILE found — env vars may be lost!"
+    echo "  Create deploy/cloudrun-env.yaml with required vars."
+    echo "  Proceeding with --no-traffic to prevent breaking production."
+    DEPLOY_CMD="$DEPLOY_CMD --no-traffic"
+fi
+
+eval $DEPLOY_CMD
+
+DEPLOY_END=$(date +%s)
+DEPLOY_TIME=$((DEPLOY_END - DEPLOY_START))
+echo "  Deployed in ${DEPLOY_TIME}s"
+
+# -----------------------------------------------------------------------------
+# 4. Health Check
+# -----------------------------------------------------------------------------
+echo ""
+echo "Health check..."
+HEALTH_URL="https://testrobin.9robots.ai/health"
+
+for i in $(seq 1 6); do
+    HEALTH=$(curl -s --connect-timeout 5 "$HEALTH_URL" 2>/dev/null || true)
+    if echo "$HEALTH" | grep -q '"status":"ok"'; then
+        echo "  OK: $HEALTH"
+        # Verify db_mode is enabled
+        if ! echo "$HEALTH" | grep -q '"db_mode":true'; then
+            echo "  CRITICAL: db_mode is false! Check env vars."
+            exit 1
+        fi
+        break
+    fi
+    if [ "$i" -eq 6 ]; then
+        echo "  WARNING: Health check not responding after 30s"
+        exit 1
+    fi
+    echo "  Waiting... (attempt $i/6)"
+    sleep 5
+done
+
+# -----------------------------------------------------------------------------
+# Summary
+# -----------------------------------------------------------------------------
+TOTAL_END=$(date +%s)
+TOTAL_TIME=$((TOTAL_END - TOTAL_START))
+echo ""
+echo "============================================"
+echo "RUNROBIN CLOUD RUN DEPLOY COMPLETE"
+echo "============================================"
+echo "  Version:    $NEW_VERSION"
+echo "  Build:      ${BUILD_TIME}s"
+echo "  Deploy:     ${DEPLOY_TIME}s"
+echo "  Total:      ${TOTAL_TIME}s"
+echo "  URL:        https://testrobin.9robots.ai"
+echo ""
