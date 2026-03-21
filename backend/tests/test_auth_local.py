@@ -118,3 +118,59 @@ def test_health_includes_db_mode(db_client):
     assert "db_mode" in data
     assert data["db_mode"] is True
     assert data["service"] == "runrobin"
+
+
+def _login(client):
+    """Helper: login and return auth header dict."""
+    from backend.db.seed import DEFAULT_EMAIL, DEFAULT_PASSWORD
+    resp = client.post("/auth/login", json={
+        "email": DEFAULT_EMAIL, "password": DEFAULT_PASSWORD,
+    })
+    token = resp.json()["token"]
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_change_password_success(db_client):
+    """Change password with correct current password succeeds."""
+    from backend.db.seed import DEFAULT_PASSWORD
+    headers = _login(db_client)
+    resp = db_client.put("/users/me/password", json={
+        "current_password": DEFAULT_PASSWORD,
+        "new_password": "NewSecure99!",
+    }, headers=headers)
+    assert resp.status_code == 200
+    assert resp.json()["changed"] is True
+
+    # Old password no longer works
+    from backend.db.seed import DEFAULT_EMAIL
+    resp2 = db_client.post("/auth/login", json={
+        "email": DEFAULT_EMAIL, "password": DEFAULT_PASSWORD,
+    })
+    assert resp2.status_code == 401
+
+    # New password works
+    resp3 = db_client.post("/auth/login", json={
+        "email": DEFAULT_EMAIL, "password": "NewSecure99!",
+    })
+    assert resp3.status_code == 200
+
+
+def test_change_password_wrong_current(db_client):
+    """Change password with wrong current password returns 401."""
+    headers = _login(db_client)
+    resp = db_client.put("/users/me/password", json={
+        "current_password": "WrongOldPassword!",
+        "new_password": "NewSecure99!",
+    }, headers=headers)
+    assert resp.status_code == 401
+
+
+def test_change_password_too_short(db_client):
+    """Change password with new password under 8 chars returns 400."""
+    from backend.db.seed import DEFAULT_PASSWORD
+    headers = _login(db_client)
+    resp = db_client.put("/users/me/password", json={
+        "current_password": DEFAULT_PASSWORD,
+        "new_password": "short",
+    }, headers=headers)
+    assert resp.status_code == 400

@@ -114,6 +114,11 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
 @app.post("/auth/login")
 def login(req: LoginRequest):
     """Authenticate with email/password, return JWT token."""
@@ -139,6 +144,37 @@ def login(req: LoginRequest):
             "token": token,
             "user": user.to_dict(),
         }
+    finally:
+        db.close()
+
+
+@app.put("/users/me/password")
+def change_password(req: ChangePasswordRequest, authorization: str = Header(None)):
+    """Change the current user's password."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user, verify_password, hash_password
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    if not user.password_hash:
+        return JSONResponse(status_code=400, content={"error": "No password set"})
+
+    if not verify_password(req.current_password, user.password_hash):
+        return JSONResponse(status_code=401, content={"error": "Current password incorrect"})
+
+    if len(req.new_password) < 8:
+        return JSONResponse(status_code=400, content={"error": "Password must be at least 8 characters"})
+
+    db = next(get_db())
+    try:
+        from backend.db.models import User
+        db_user = db.query(User).filter_by(id=user.id).first()
+        db_user.password_hash = hash_password(req.new_password)
+        db.commit()
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "change_password", "user", user.id)
+        return {"changed": True}
     finally:
         db.close()
 
