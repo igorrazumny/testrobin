@@ -2,6 +2,34 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
+// Randomized placeholder examples — keeps the UI fresh
+const REQUIREMENT_EXAMPLES = [
+  "1. User can order a mass-produced lightsaber online\n2. Cart must reject Sith-red crystals for Jedi accounts",
+  "1. Coffee machine must refuse to brew before 6am\n2. Emergency espresso override requires manager PIN",
+  "1. Cat photo upload must reject dogs\n2. AI cuteness score displayed with confidence percentage",
+  "1. Pizza builder must enforce max 12 toppings\n2. Pineapple selection triggers confirmation dialog",
+  "1. Playlist shuffle must never play Nickelback twice in a row\n2. Volume cannot exceed 11 (Spinal Tap mode)",
+  "1. Login must work with password managers\n2. 'Forgot password' flow completes in under 3 clicks",
+  "1. Search autocomplete responds within 200ms\n2. Typo tolerance handles up to 2 character swaps",
+  "1. Dark mode toggle persists across sessions\n2. System theme detection on first visit",
+];
+const TEST_CASE_EXAMPLES = [
+  "Happy path: order lightsaber with valid crystal\nNegative: Sith crystal rejected for Jedi",
+  "Happy path: brew coffee at 7am\nEdge case: 5:59am blocked, 6:00am allowed",
+  "Happy path: upload cat photo scores 95%\nNegative: dog photo rejected with helpful message",
+  "Happy path: build pizza with 5 toppings\nBoundary: 12 toppings accepted, 13 rejected",
+  "Happy path: shuffle plays varied genres\nNegative: Nickelback back-to-back blocked",
+  "Happy path: login with 1Password autofill\nHappy path: reset password in 2 clicks",
+  "Happy path: search 'reciepe' finds 'recipe'\nPerformance: autocomplete under 200ms",
+  "Happy path: dark mode saved in localStorage\nEdge case: system switches light-to-dark mid-session",
+];
+function randomPlaceholder(type) {
+  const i = Math.floor(Math.random() * REQUIREMENT_EXAMPLES.length);
+  if (type === "requirements") return "Enter requirements (one per line)\n\nExample:\n" + REQUIREMENT_EXAMPLES[i];
+  if (type === "testcases") return "Existing test case titles (one per line)\n\n" + TEST_CASE_EXAMPLES[i];
+  return "";
+}
+
 // Auth helper — adds JWT token, throws on 401 so callers land in catch
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
@@ -525,7 +553,7 @@ function GeneratePanel({ onAccept }) {
         <h2>Generate from Requirements</h2>
         <textarea
           className="step-edit"
-          placeholder="Enter requirements (one per line)&#10;&#10;Example:&#10;1. The form should validate material IDs&#10;2. User must be able to search by batch number"
+          placeholder={randomPlaceholder("requirements")}
           value={requirements}
           onChange={(e) => setRequirements(e.target.value)}
           rows={6}
@@ -627,7 +655,7 @@ function GapAnalysisPanel() {
         <p className="file-info" style={{ marginBottom: "8px" }}>Compare requirements against existing test cases to find coverage gaps.</p>
         <textarea
           className="step-edit"
-          placeholder="Requirements (one per line)&#10;&#10;1. The form should validate material IDs&#10;2. User must be able to search by batch number"
+          placeholder={randomPlaceholder("requirements")}
           value={requirements}
           onChange={(e) => setRequirements(e.target.value)}
           rows={5}
@@ -635,7 +663,7 @@ function GapAnalysisPanel() {
         />
         <textarea
           className="step-edit"
-          placeholder="Existing test case titles (one per line)&#10;&#10;Happy path: validate material ID&#10;Negative: reject invalid material ID"
+          placeholder={randomPlaceholder("testcases")}
           value={testCaseText}
           onChange={(e) => setTestCaseText(e.target.value)}
           rows={4}
