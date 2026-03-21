@@ -12,13 +12,13 @@ REGION="${RUNROBIN_REGION:-us-central1}"
 SERVICE_NAME="${RUNROBIN_SERVICE:-testrobin}"
 REPO_NAME="${RUNROBIN_REPO_NAME:-coldvault-repo}"
 IMAGE_NAME="${REGION}-docker.pkg.dev/${PROJECT_ID}/${REPO_NAME}/${SERVICE_NAME}:latest"
-ENV_FILE="$(dirname "$0")/cloudrun-env.yaml"
 
 # -----------------------------------------------------------------------------
 # Path Resolution
 # -----------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ENV_FILE="$SCRIPT_DIR/cloudrun-env.yaml"
 cd "$PROJECT_ROOT"
 
 TOTAL_START=$(date +%s)
@@ -63,7 +63,7 @@ gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet 2>/dev/null
 
 docker buildx build \
     --platform linux/amd64 \
-    -t $IMAGE_NAME \
+    -t "$IMAGE_NAME" \
     --push \
     "$PROJECT_ROOT"
 
@@ -78,32 +78,40 @@ echo ""
 echo "[3/3] Deploying to Cloud Run..."
 DEPLOY_START=$(date +%s)
 
-DEPLOY_CMD="gcloud run deploy $SERVICE_NAME \
-    --project=$PROJECT_ID \
-    --region=$REGION \
-    --image=$IMAGE_NAME \
-    --port=8080 \
-    --min-instances=1 \
-    --max-instances=2 \
-    --memory=512Mi \
-    --cpu=1 \
-    --timeout=3600 \
-    --session-affinity \
-    --no-cpu-throttling"
+DEPLOY_ARGS=(
+    gcloud run deploy "$SERVICE_NAME"
+    --project="$PROJECT_ID"
+    --region="$REGION"
+    --image="$IMAGE_NAME"
+    --port=8080
+    --min-instances=1
+    --max-instances=2
+    --memory=512Mi
+    --cpu=1
+    --timeout=3600
+    --session-affinity
+    --no-cpu-throttling
+)
 
 # CRITICAL: Always use --env-vars-file to preserve required env vars.
 # Without this, gcloud run deploy strips all env vars not in the command.
 if [ -f "$ENV_FILE" ]; then
+    # Reject template placeholders
+    if grep -q '<' "$ENV_FILE"; then
+        echo "  ERROR: $ENV_FILE contains placeholder values (<...>)."
+        echo "  Fill in all values before deploying."
+        exit 1
+    fi
     echo "  Using env vars from: $ENV_FILE"
-    DEPLOY_CMD="$DEPLOY_CMD --env-vars-file=$ENV_FILE"
+    DEPLOY_ARGS+=(--env-vars-file="$ENV_FILE")
 else
     echo "  WARNING: No $ENV_FILE found — env vars may be lost!"
     echo "  Create deploy/cloudrun-env.yaml with required vars."
     echo "  Proceeding with --no-traffic to prevent breaking production."
-    DEPLOY_CMD="$DEPLOY_CMD --no-traffic"
+    DEPLOY_ARGS+=(--no-traffic)
 fi
 
-eval $DEPLOY_CMD
+"${DEPLOY_ARGS[@]}"
 
 DEPLOY_END=$(date +%s)
 DEPLOY_TIME=$((DEPLOY_END - DEPLOY_START))
