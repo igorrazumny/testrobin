@@ -14,6 +14,7 @@ from fastapi import FastAPI, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from typing import Optional
 from pydantic import BaseModel, Field
 
 from backend.brainstorm import ask_brainstorm
@@ -147,8 +148,8 @@ def login(req: LoginRequest):
 
 class CreateAppRequest(BaseModel):
     name: str
-    url: str = ""
-    description: str = ""
+    url: Optional[str] = ""
+    description: Optional[str] = ""
 
 
 @app.post("/applications")
@@ -163,7 +164,7 @@ def create_app(req: CreateAppRequest, authorization: str = Header(None)):
     from backend.applications import create_application
     db = next(get_db())
     try:
-        app_obj = create_application(db, user.org_id, req.name, req.url, req.description)
+        app_obj = create_application(db, user.org_id, req.name, req.url or "", req.description or "")
         from backend.audit import log_action
         log_action(db, user.org_id, user.id, "create_application", "application", app_obj.id)
         return app_obj.to_dict()
