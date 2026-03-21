@@ -934,6 +934,8 @@ function TestCasePanel({ appId, onLoadCase }) {
   const [cases, setCases] = useState([]);
   const [loading, setLoading] = useState(true);
   const [editingId, setEditingId] = useState(null);
+  const [selected, setSelected] = useState(new Set());
+  const [batchStatus, setBatchStatus] = useState(null);
 
   const loadCases = () => {
     setLoading(true);
@@ -943,28 +945,63 @@ function TestCasePanel({ appId, onLoadCase }) {
       .catch(() => setLoading(false));
   };
 
-  useEffect(() => { loadCases(); }, [appId]);
+  useEffect(() => { loadCases(); setSelected(new Set()); }, [appId]);
 
   const handleDelete = async (tcId) => {
     await authFetch(`/test-cases/${tcId}`, { method: "DELETE" }).catch(() => {});
     setEditingId(null);
+    selected.delete(tcId);
+    setSelected(new Set(selected));
     loadCases();
+  };
+
+  const toggleSelect = (tcId) => {
+    const next = new Set(selected);
+    if (next.has(tcId)) next.delete(tcId); else next.add(tcId);
+    setSelected(next);
+  };
+
+  const handleBatchRun = async () => {
+    if (selected.size === 0) return;
+    setBatchStatus("Starting batch...");
+    try {
+      const sessResp = await authFetch("/sessions");
+      const sessions = (await sessResp.json()).sessions || [];
+      if (sessions.length === 0) { setBatchStatus("No connected session"); return; }
+      const resp = await authFetch("/runs/start-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessions[0].session_id, test_case_ids: [...selected], app_id: appId }),
+      });
+      const data = await resp.json();
+      if (resp.ok) { setBatchStatus(`Batch started: ${data.test_case_count} test cases`); setSelected(new Set()); }
+      else { setBatchStatus(data.error || "Batch failed"); }
+    } catch (e) { setBatchStatus(e.message); }
   };
 
   if (loading) return <div className="card"><p style={{ color: "#999" }}>Loading test cases...</p></div>;
 
   return (
     <div className="card">
-      <h2>Test Cases ({cases.length})</h2>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <h2>Test Cases ({cases.length})</h2>
+        {selected.size > 0 && (
+          <button className="btn btn-primary" style={{ padding: "4px 14px", fontSize: "12px" }} onClick={handleBatchRun}>Run Selected ({selected.size})</button>
+        )}
+      </div>
+      {batchStatus && <p style={{ color: "#0056b3", fontSize: "12px", marginBottom: "8px" }}>{batchStatus}</p>}
       {cases.length === 0 ? (
         <p style={{ color: "#999" }}>No test cases yet. Upload or generate one to get started.</p>
       ) : (
         cases.map((tc) => (
           <div key={tc.id} className="app-card" style={{ cursor: "default" }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <div>
-                <strong>{tc.title}</strong>
-                <span style={{ marginLeft: "12px", color: "#999", fontSize: "12px" }}>{tc.source} | {tc.status} | v{tc.version || 1} | {(tc.steps || []).length} steps</span>
+              <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                <input type="checkbox" checked={selected.has(tc.id)} onChange={() => toggleSelect(tc.id)} />
+                <div>
+                  <strong>{tc.title}</strong>
+                  <span style={{ marginLeft: "12px", color: "#999", fontSize: "12px" }}>{tc.source} | {tc.status} | v{tc.version || 1} | {(tc.steps || []).length} steps</span>
+                </div>
               </div>
               <div>
                 <button className="btn" style={{ padding: "2px 8px", fontSize: "11px", marginRight: "6px", background: "#e9ecef", color: "#333" }} onClick={() => setEditingId(editingId === tc.id ? null : tc.id)}>{editingId === tc.id ? "Close" : "Edit"}</button>

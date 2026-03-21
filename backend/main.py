@@ -898,6 +898,87 @@ async def start_run(req: StartRunRequest):
     return {"run_id": run_id, "status": "started", "total_steps": len(req.steps)}
 
 
+class BatchRunRequest(BaseModel):
+    session_id: str
+    test_case_ids: list[str]
+    app_url: str = ""
+    app_id: str = ""
+
+
+@app.post("/runs/start-batch")
+async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None)):
+    """Run multiple test cases sequentially on one session. Continues on failure."""
+    if req.session_id not in active_connections:
+        return {"error": f"No session connected: {req.session_id}"}
+    if not req.test_case_ids:
+        return {"error": "No test cases specified"}
+
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        cases = db.query(TestCase).filter(
+            TestCase.id.in_(req.test_case_ids),
+            TestCase.org_id == user.org_id,
+        ).all()
+        if not cases:
+            return JSONResponse(status_code=404, content={"error": "No test cases found"})
+        # Preserve requested order
+        case_map = {tc.id: tc for tc in cases}
+        ordered = [case_map[tid] for tid in req.test_case_ids if tid in case_map]
+        case_data = [{"id": tc.id, "title": tc.title, "steps": tc.compiled_actions or tc.steps or []} for tc in ordered]
+    finally:
+        db.close()
+
+    batch_id = str(uuid.uuid4())
+    child_run_ids = []
+
+    async def _safe_send(message):
+        current_ws = active_connections.get(req.session_id)
+        if current_ws:
+            try:
+                await current_ws.send_json(message)
+            except Exception:
+                pass
+
+    async def _run_batch():
+        queue = session_queues.get(req.session_id)
+        if not queue:
+            queue = asyncio.Queue()
+            session_queues[req.session_id] = queue
+
+        for idx, tc in enumerate(case_data):
+            await _safe_send({"type": "batch_progress", "batch_id": batch_id,
+                              "current": idx + 1, "total": len(case_data),
+                              "test_case_title": tc["title"]})
+            child_id = str(uuid.uuid4())
+            child_run_ids.append(child_id)
+            run = ExecutionRun(run_id=child_id, session_id=req.session_id,
+                               steps=tc["steps"], app_url=req.app_url)
+            record = EvidenceRecord(run_id=child_id, title=tc["title"], source_file="batch")
+            active_evidence[child_id] = record
+            try:
+                await execute_run(run, _safe_send, queue)
+            except Exception as e:
+                logger.warning("Batch child %s failed: %s", child_id, e)
+            finally:
+                record.finalize()
+            save_trace(run.to_dict())
+
+        await _safe_send({"type": "batch_complete", "batch_id": batch_id,
+                          "child_run_ids": child_run_ids})
+
+    asyncio.get_event_loop().create_task(_run_batch())
+    logger.info("Batch %s started: %d test cases on session %s",
+                batch_id, len(case_data), req.session_id)
+    return {"batch_id": batch_id, "status": "started", "test_case_count": len(case_data)}
+
+
 @app.get("/runs")
 def list_runs(authorization: str = Header(None)):
     """List all execution runs with status summary."""

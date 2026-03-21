@@ -144,3 +144,41 @@ def test_update_test_case_not_found(db_client):
     """Update non-existent test case returns 404."""
     resp = db_client.put("/test-cases/fake-id", json={"title": "Nope"})
     assert resp.status_code == 404
+
+
+def test_batch_run_no_session(db_client):
+    """Batch run with disconnected session returns error."""
+    _, tc_id = _create_test_case(db_client)
+    resp = db_client.post("/runs/start-batch", json={
+        "session_id": "nonexistent", "test_case_ids": [tc_id],
+    })
+    assert resp.status_code == 200
+    assert "error" in resp.json()
+
+
+def test_batch_run_empty_ids(db_client):
+    """Batch run with empty test_case_ids returns error."""
+    from backend.main import active_connections
+    active_connections["test-empty"] = True
+    try:
+        resp = db_client.post("/runs/start-batch", json={
+            "session_id": "test-empty", "test_case_ids": [],
+        })
+        assert resp.status_code == 200
+        assert resp.json()["error"] == "No test cases specified"
+    finally:
+        active_connections.pop("test-empty", None)
+
+
+def test_batch_run_unknown_test_cases(db_client):
+    """Batch run with nonexistent test case IDs returns 404."""
+    from backend.main import active_connections
+    # Temporarily add a fake session
+    active_connections["test-session"] = True
+    try:
+        resp = db_client.post("/runs/start-batch", json={
+            "session_id": "test-session", "test_case_ids": ["fake-id-1"],
+        })
+        assert resp.status_code == 404
+    finally:
+        active_connections.pop("test-session", None)
