@@ -70,6 +70,27 @@ def test_upload_list_delete_document(db):
         os.environ.pop("RUNROBIN_UPLOAD_DIR", None)
 
 
+def test_upload_path_traversal_blocked(db):
+    """Filenames with path traversal are sanitized to basename only."""
+    from backend.applications import create_application, upload_document
+    from backend.db.models import Organization
+    org = db.query(Organization).first()
+    app = create_application(db, org.id, "TraversalTest", "https://test.com")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        os.environ["RUNROBIN_UPLOAD_DIR"] = tmpdir
+        doc = upload_document(
+            db, org.id, app.id, "requirements",
+            "../../etc/cron.d/evil.txt", b"malicious",
+        )
+        assert doc is not None
+        assert doc.filename == "evil.txt"  # basename only, no traversal
+        # Path must not contain traversal components
+        assert ".." not in doc.gcs_uri
+        assert "etc/cron" not in doc.gcs_uri
+        os.environ.pop("RUNROBIN_UPLOAD_DIR", None)
+
+
 def test_upload_to_nonexistent_app(db):
     """Upload to a nonexistent app returns None."""
     from backend.applications import upload_document

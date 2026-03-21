@@ -80,14 +80,15 @@ def upload_document(db: Session, org_id: str, app_id: str, doc_type: str,
         return None
 
     content_hash = hashlib.sha256(content).hexdigest()
+    safe_filename = os.path.basename(filename)
     doc_dir = os.path.join(UPLOAD_ROOT, org_id, app_id, "docs")
     os.makedirs(doc_dir, exist_ok=True)
-    file_path = os.path.join(doc_dir, filename)
+    file_path = os.path.join(doc_dir, safe_filename)
     with open(file_path, "wb") as f:
         f.write(content)
 
     doc = ApplicationDocument(
-        app_id=app_id, doc_type=doc_type, filename=filename,
+        app_id=app_id, doc_type=doc_type, filename=safe_filename,
         gcs_uri=file_path, file_size_bytes=len(content),
         content_hash=content_hash,
     )
