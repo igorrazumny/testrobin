@@ -100,3 +100,47 @@ def test_test_case_not_found(db_client):
     """Get non-existent test case returns 404."""
     resp = db_client.get("/test-cases/nonexistent-id")
     assert resp.status_code == 404
+
+
+def _create_test_case(db_client):
+    """Helper: create app + test case, return (app_id, tc_id)."""
+    resp = db_client.post("/applications", json={
+        "name": "Edit Test App", "url": "https://example.com",
+    })
+    app_id = resp.json()["id"]
+    resp = db_client.post("/test-cases/compile-steps", json={
+        "steps": [{"step_number": 1, "description": "Click login", "expected_result": "Page shown"}],
+        "app_id": app_id, "title": "Original Title",
+    })
+    return app_id, resp.json()["test_case_id"]
+
+
+def test_update_test_case_title(db_client):
+    """Update test case title bumps version."""
+    _, tc_id = _create_test_case(db_client)
+    resp = db_client.put(f"/test-cases/{tc_id}", json={"title": "Updated Title"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["title"] == "Updated Title"
+    assert data["version"] == 2
+
+
+def test_update_test_case_steps_recompile(db_client):
+    """Update steps with recompile=true recompiles and sets status."""
+    _, tc_id = _create_test_case(db_client)
+    new_steps = [{"step_number": 1, "description": "Navigate to dashboard", "expected_result": "Dashboard visible"}]
+    resp = db_client.put(f"/test-cases/{tc_id}", json={
+        "steps": new_steps, "recompile": True,
+    })
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["steps"] == new_steps
+    assert data["status"] == "compiled"
+    assert data["compiled_actions"] is not None
+    assert data["version"] == 2
+
+
+def test_update_test_case_not_found(db_client):
+    """Update non-existent test case returns 404."""
+    resp = db_client.put("/test-cases/fake-id", json={"title": "Nope"})
+    assert resp.status_code == 404

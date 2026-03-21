@@ -511,6 +511,50 @@ def get_test_case(test_case_id: str, authorization: str = Header(None)):
         db.close()
 
 
+class UpdateTestCaseRequest(BaseModel):
+    title: str = None
+    steps: list[dict] = None
+    recompile: bool = False
+
+
+@app.put("/test-cases/{test_case_id}")
+def update_test_case(test_case_id: str, req: UpdateTestCaseRequest,
+                     authorization: str = Header(None)):
+    """Update a test case's title and/or steps, optionally recompile."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        tc = db.query(TestCase).filter_by(
+            id=test_case_id, org_id=user.org_id,
+        ).first()
+        if not tc:
+            return JSONResponse(status_code=404, content={"error": "Test case not found"})
+
+        if req.title is not None:
+            tc.title = req.title
+        if req.steps is not None:
+            tc.steps = req.steps
+            if req.recompile:
+                compiled = compile_steps(req.steps)
+                tc.compiled_actions = compiled
+                tc.status = "compiled"
+        tc.version = (tc.version or 1) + 1
+        db.commit()
+        db.refresh(tc)
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "update_test_case", "test_case", tc.id,
+                   detail={"version": tc.version})
+        return tc.to_dict()
+    finally:
+        db.close()
+
+
 @app.delete("/test-cases/{test_case_id}")
 def delete_test_case(test_case_id: str, authorization: str = Header(None)):
     """Delete a test case."""

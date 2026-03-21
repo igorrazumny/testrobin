@@ -883,9 +883,57 @@ function AppDocuments({ appId }) {
   );
 }
 
+function TestCaseEditor({ tc, onSaved, onCancel }) {
+  const [title, setTitle] = useState(tc.title);
+  const [stepsText, setStepsText] = useState(JSON.stringify(tc.steps || [], null, 2));
+  const [recompile, setRecompile] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const handleSave = async () => {
+    setSaving(true);
+    setError(null);
+    let parsedSteps;
+    try { parsedSteps = JSON.parse(stepsText); } catch (e) { setError("Invalid JSON in steps"); setSaving(false); return; }
+    try {
+      const resp = await authFetch(`/test-cases/${tc.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title, steps: parsedSteps, recompile }),
+      });
+      const data = await resp.json();
+      if (resp.ok) { onSaved(data); } else { setError(data.error || "Save failed"); }
+    } catch (e) { setError(e.message); }
+    setSaving(false);
+  };
+
+  return (
+    <div style={{ padding: "8px 0" }}>
+      <div style={{ marginBottom: "6px" }}>
+        <label style={{ fontSize: "12px", color: "#666" }}>Title</label>
+        <input type="text" value={title} onChange={(e) => setTitle(e.target.value)} style={{ width: "100%", padding: "4px 8px", border: "1px solid #ccc", borderRadius: "4px", fontSize: "13px" }} />
+      </div>
+      <div style={{ marginBottom: "6px" }}>
+        <label style={{ fontSize: "12px", color: "#666" }}>Steps (JSON)</label>
+        <textarea value={stepsText} onChange={(e) => setStepsText(e.target.value)} rows={8} style={{ width: "100%", padding: "4px 8px", border: "1px solid #ccc", borderRadius: "4px", fontSize: "12px", fontFamily: "monospace" }} />
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+        <label style={{ fontSize: "12px", color: "#666" }}>
+          <input type="checkbox" checked={recompile} onChange={(e) => setRecompile(e.target.checked)} style={{ marginRight: "4px" }} />
+          Re-compile after save
+        </label>
+        <button className="btn btn-primary" style={{ padding: "3px 12px", fontSize: "12px" }} onClick={handleSave} disabled={saving}>{saving ? "Saving..." : "Save"}</button>
+        <button className="btn" style={{ padding: "3px 12px", fontSize: "12px", background: "#ddd", color: "#333" }} onClick={onCancel}>Cancel</button>
+      </div>
+      {error && <p style={{ color: "#dc3545", fontSize: "12px", marginTop: "4px" }}>{error}</p>}
+    </div>
+  );
+}
+
 function TestCasePanel({ appId, onLoadCase }) {
   const [cases, setCases] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [editingId, setEditingId] = useState(null);
 
   const loadCases = () => {
     setLoading(true);
@@ -899,6 +947,7 @@ function TestCasePanel({ appId, onLoadCase }) {
 
   const handleDelete = async (tcId) => {
     await authFetch(`/test-cases/${tcId}`, { method: "DELETE" }).catch(() => {});
+    setEditingId(null);
     loadCases();
   };
 
@@ -915,15 +964,19 @@ function TestCasePanel({ appId, onLoadCase }) {
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <div>
                 <strong>{tc.title}</strong>
-                <span style={{ marginLeft: "12px", color: "#999", fontSize: "12px" }}>{tc.source} | {tc.status} | {(tc.steps || []).length} steps</span>
+                <span style={{ marginLeft: "12px", color: "#999", fontSize: "12px" }}>{tc.source} | {tc.status} | v{tc.version || 1} | {(tc.steps || []).length} steps</span>
               </div>
               <div>
+                <button className="btn" style={{ padding: "2px 8px", fontSize: "11px", marginRight: "6px", background: "#e9ecef", color: "#333" }} onClick={() => setEditingId(editingId === tc.id ? null : tc.id)}>{editingId === tc.id ? "Close" : "Edit"}</button>
                 {tc.compiled_actions && (
                   <button className="btn btn-primary" style={{ padding: "2px 10px", fontSize: "11px", marginRight: "6px" }} onClick={() => onLoadCase && onLoadCase(tc)}>Load</button>
                 )}
                 <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(tc.id)}>Delete</button>
               </div>
             </div>
+            {editingId === tc.id && (
+              <TestCaseEditor tc={tc} onSaved={(updated) => { setEditingId(null); loadCases(); }} onCancel={() => setEditingId(null)} />
+            )}
           </div>
         ))
       )}
