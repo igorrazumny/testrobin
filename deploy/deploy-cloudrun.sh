@@ -109,6 +109,7 @@ else
     echo "  Create deploy/cloudrun-env.yaml with required vars."
     echo "  Proceeding with --no-traffic to prevent breaking production."
     DEPLOY_ARGS+=(--no-traffic)
+    NO_TRAFFIC=true
 fi
 
 "${DEPLOY_ARGS[@]}"
@@ -118,30 +119,37 @@ DEPLOY_TIME=$((DEPLOY_END - DEPLOY_START))
 echo "  Deployed in ${DEPLOY_TIME}s"
 
 # -----------------------------------------------------------------------------
-# 4. Health Check
+# 4. Health Check (skip for --no-traffic deploys)
 # -----------------------------------------------------------------------------
-echo ""
-echo "Health check..."
-HEALTH_URL="https://testrobin.9robots.ai/health"
+SERVICE_URL=$(gcloud run services describe "$SERVICE_NAME" \
+    --project="$PROJECT_ID" --region="$REGION" \
+    --format='value(status.url)' 2>/dev/null || true)
+HEALTH_URL="${SERVICE_URL}/health"
 
-for i in $(seq 1 6); do
-    HEALTH=$(curl -s --connect-timeout 5 "$HEALTH_URL" 2>/dev/null || true)
-    if echo "$HEALTH" | grep -q '"status":"ok"'; then
-        echo "  OK: $HEALTH"
-        # Verify db_mode is enabled
-        if ! echo "$HEALTH" | grep -q '"db_mode":true'; then
-            echo "  CRITICAL: db_mode is false! Check env vars."
+if [ "${NO_TRAFFIC:-false}" = true ]; then
+    echo ""
+    echo "Skipping health check (--no-traffic deploy)"
+else
+    echo ""
+    echo "Health check: $HEALTH_URL"
+    for i in $(seq 1 6); do
+        HEALTH=$(curl -s --connect-timeout 5 "$HEALTH_URL" 2>/dev/null || true)
+        if echo "$HEALTH" | grep -q '"status":"ok"'; then
+            echo "  OK: $HEALTH"
+            if ! echo "$HEALTH" | grep -q '"db_mode":true'; then
+                echo "  CRITICAL: db_mode is false! Check env vars."
+                exit 1
+            fi
+            break
+        fi
+        if [ "$i" -eq 6 ]; then
+            echo "  WARNING: Health check not responding after 30s"
             exit 1
         fi
-        break
-    fi
-    if [ "$i" -eq 6 ]; then
-        echo "  WARNING: Health check not responding after 30s"
-        exit 1
-    fi
-    echo "  Waiting... (attempt $i/6)"
-    sleep 5
-done
+        echo "  Waiting... (attempt $i/6)"
+        sleep 5
+    done
+fi
 
 # -----------------------------------------------------------------------------
 # Summary
@@ -156,5 +164,5 @@ echo "  Version:    $NEW_VERSION"
 echo "  Build:      ${BUILD_TIME}s"
 echo "  Deploy:     ${DEPLOY_TIME}s"
 echo "  Total:      ${TOTAL_TIME}s"
-echo "  URL:        https://testrobin.9robots.ai"
+echo "  URL:        ${SERVICE_URL:-https://testrobin.9robots.ai}"
 echo ""
