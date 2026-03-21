@@ -76,6 +76,12 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     data = resp.json()
     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
+    # Log consumption
+    usage = data.get("usage", {})
+    from backend.audit import log_consumption
+    log_consumption("compile", data.get("model", "gemini-2.5-flash"),
+                    usage.get("total_tokens", 0))
+
     # Extract JSON from response (strip markdown fences if present)
     content = content.strip()
     if content.startswith("```"):

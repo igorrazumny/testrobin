@@ -114,6 +114,12 @@ def _brainstorm_via_api(
     data = resp.json()
     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
+    # Log consumption
+    usage = data.get("usage", {})
+    from backend.audit import log_consumption
+    log_consumption("brainstorm", data.get("model", "gemini-2.5-flash"),
+                    usage.get("total_tokens", 0))
+
     content = content.strip()
     if content.startswith("```"):
         content = content.split("\n", 1)[1]

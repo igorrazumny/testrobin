@@ -179,6 +179,43 @@ def change_password(req: ChangePasswordRequest, authorization: str = Header(None
         db.close()
 
 
+@app.get("/consumption")
+def get_consumption(days: int = 30, authorization: str = Header(None)):
+    """Get per-org consumption summary for the last N days."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import ConsumptionLog
+    from datetime import datetime, timezone, timedelta
+    db = next(get_db())
+    try:
+        since = datetime.now(timezone.utc) - timedelta(days=days)
+        entries = db.query(ConsumptionLog).filter(
+            ConsumptionLog.org_id == user.org_id,
+            ConsumptionLog.created_at >= since,
+        ).all()
+        total_tokens = sum(e.tokens_used or 0 for e in entries)
+        total_cost = sum(e.cost_usd or 0.0 for e in entries)
+        by_type = {}
+        for e in entries:
+            t = e.event_type or "unknown"
+            if t not in by_type:
+                by_type[t] = {"count": 0, "tokens": 0, "cost_usd": 0.0}
+            by_type[t]["count"] += 1
+            by_type[t]["tokens"] += e.tokens_used or 0
+            by_type[t]["cost_usd"] += e.cost_usd or 0.0
+        return {
+            "org_id": user.org_id, "days": days,
+            "total_tokens": total_tokens, "total_cost_usd": round(total_cost, 4),
+            "total_calls": len(entries), "by_type": by_type,
+        }
+    finally:
+        db.close()
+
+
 # --- Application CRUD (requires DB mode) ---
 
 

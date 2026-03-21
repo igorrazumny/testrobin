@@ -96,6 +96,12 @@ def _generate_via_llm(requirements: str) -> list[dict]:
     data = resp.json()
     content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
+    # Log consumption
+    usage = data.get("usage", {})
+    from backend.audit import log_consumption
+    log_consumption("generate", data.get("model", "gemini-2.5-flash"),
+                    usage.get("total_tokens", 0))
+
     # Strip markdown fences if present
     content = content.strip()
     if content.startswith("```"):

@@ -1,4 +1,4 @@
-"""RunRobin audit logging — append-only action recording."""
+"""RunRobin audit logging — append-only action recording + consumption tracking."""
 
 import logging
 
@@ -23,3 +23,27 @@ def log_action(db, org_id, user_id, action, resource_type=None,
             db.rollback()
         except Exception:
             pass
+
+
+def log_consumption(event_type, model, tokens_used, cost_usd=None,
+                    org_id=None, user_id=None, run_id=None):
+    """Record LLM token consumption. Fire-and-forget — never raises."""
+    try:
+        from backend.db import use_db, get_db
+        if not use_db():
+            return
+        from backend.db.models import ConsumptionLog
+        db = next(get_db())
+        try:
+            entry = ConsumptionLog(
+                org_id=org_id or "system", user_id=user_id,
+                event_type=event_type, model=model or "unknown",
+                tokens_used=tokens_used or 0, cost_usd=cost_usd,
+                run_id=run_id,
+            )
+            db.add(entry)
+            db.commit()
+        finally:
+            db.close()
+    except Exception as e:
+        logger.warning("Consumption log failed: %s", e)
