@@ -86,7 +86,7 @@ function App() {
     try {
       const form = new FormData();
       form.append("file", file);
-      const resp = await authFetch(`${API_BASE}/test-cases/upload`, { method: "POST", body: form });
+      const resp = await authFetch(`${API_BASE}/test-cases/compile`, { method: "POST", body: form });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
       setTitle(data.title || file.name);
@@ -248,22 +248,16 @@ function App() {
           )}
         </>
       ) : (
-        <>
-          <StepReview
-            title={title}
-            sourceFile={sourceFile}
-            steps={steps}
-            editingStep={editingStep}
-            compiling={compiling}
-            onEdit={setEditingStep}
-            onUpdate={updateStep}
-            onCompile={handleCompile}
-            onReset={handleReset}
-            onExecute={handleExecute}
-            hasCompiled={steps.length > 0 && !!steps[0].action_type}
-          />
-          {runStatus && <ExecutionPanel runStatus={runStatus} />}
-        </>
+        <UnifiedStepView
+          title={title}
+          sourceFile={sourceFile}
+          steps={steps}
+          runId={runId}
+          runStatus={runStatus}
+          uploading={uploading}
+          onExecute={handleExecute}
+          onReset={handleReset}
+        />
       )}
     </div>
   );
@@ -291,6 +285,149 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
         style={{ display: "none" }}
       />
     </div>
+  );
+}
+
+function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading, onExecute, onReset }) {
+  const [sessionId, setSessionId] = useState("");
+  const [evidence, setEvidence] = useState(null);
+  const [expandedStep, setExpandedStep] = useState(null);
+  const [downloading, setDownloading] = useState(false);
+
+  const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
+  const isRunning = runId && !isDone;
+  const results = runStatus?.results || [];
+  const summary = runStatus?.summary;
+  const pct = runStatus?.total_steps > 0 ? (results.length / runStatus.total_steps) * 100 : 0;
+
+  // Auto-fetch first connected session
+  useEffect(() => {
+    if (sessionId) return;
+    authFetch("/sessions").then(r => r.json()).then(data => {
+      const sessions = data.sessions || [];
+      if (sessions.length > 0) setSessionId(sessions[0].session_id);
+    }).catch(() => {});
+  }, []);
+
+  // Fetch evidence when done
+  useEffect(() => {
+    if (!runId || !isDone) return;
+    authFetch(`${API_BASE}/evidence/${runId}`)
+      .then(r => r.json())
+      .then(data => { if (!data.error) setEvidence(data); })
+      .catch(() => {});
+  }, [runId, isDone]);
+
+  const getStepResult = (i) => results.find(r => r.step_number === i + 1);
+  const getStepEv = (stepNum) => evidence?.steps?.find(s => s.step_number === stepNum);
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      const resp = await authFetch(`${API_BASE}/reports/${runId}`);
+      if (!resp.ok) { alert("Report failed"); return; }
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `testrobin_evidence_${runId.slice(0, 8)}.pdf`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) { alert("Report download failed: " + e.message); }
+    finally { setDownloading(false); }
+  };
+
+  return (
+    <>
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <h2 style={{ marginBottom: "4px" }}>{title}</h2>
+            <p className="file-info">Source: {sourceFile} | {steps.length} steps</p>
+          </div>
+          {isDone && summary && (
+            <span className={`status-badge ${summary.failed > 0 ? "failed" : "passed"}`}>
+              {summary.failed > 0 ? `${summary.failed} FAILED` : "ALL PASSED"}
+            </span>
+          )}
+          {isRunning && <span className="status-badge running">Running step {runStatus.current_step} of {runStatus.total_steps}</span>}
+        </div>
+        {isRunning && (
+          <div style={{ height: "4px", background: "#ddd", borderRadius: "2px", marginTop: "8px" }}>
+            <div style={{ height: "100%", width: `${pct}%`, background: "#0056b3", transition: "width 0.3s" }} />
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <ul className="step-list">
+          {steps.map((step, i) => {
+            const result = getStepResult(i);
+            const ev = result ? getStepEv(result.step_number) : null;
+            const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
+            const stepStatus = result ? (result.status === "done" ? "passed" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
+            const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
+
+            return (
+              <li key={i} className="step-item" style={{ borderLeft: `3px solid ${statusColor}`, paddingLeft: "12px", marginBottom: "8px", cursor: hasShots ? "pointer" : "default" }}
+                  onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}>
+                <div className="step-num" style={{ background: statusColor, color: "#fff" }}>{i + 1}</div>
+                <div className="step-desc" style={{ flex: 1 }}>
+                  <span>{step.description || step.intent || "(empty)"}</span>
+                  {step.expected_result && <div className="file-info">Expected: {step.expected_result}</div>}
+                  {result?.error && <div style={{ color: "#dc3545", fontSize: "12px" }}>{result.error}</div>}
+                </div>
+                {stepStatus === "passed" && <span style={{ color: "#28a745", fontWeight: 600, fontSize: "13px" }}>PASS</span>}
+                {stepStatus === "failed" && <span style={{ color: "#dc3545", fontWeight: 600, fontSize: "13px" }}>FAIL</span>}
+                {stepStatus === "running" && <span style={{ color: "#0056b3", fontSize: "12px" }}>running...</span>}
+                {hasShots && <span className="ev-icon" title="Click to view screenshots">[img]</span>}
+                {expandedStep === i && ev && (
+                  <div className="ev-detail" onClick={e => e.stopPropagation()}>
+                    <div className="ev-shots">
+                      {ev.has_before_screenshot && (
+                        <div className="ev-shot"><div className="ev-label">Before</div>
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before" /></div>
+                      )}
+                      {ev.has_after_screenshot && (
+                        <div className="ev-shot"><div className="ev-label">After</div>
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After" /></div>
+                      )}
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+
+      <div className="actions">
+        {!runId && (
+          <>
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: 1 }}>
+              <input className="step-edit" placeholder="Session ID (from extension)" value={sessionId}
+                onChange={e => setSessionId(e.target.value)} style={{ width: "220px" }} />
+              <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId}>
+                Execute
+              </button>
+            </div>
+            {!sessionId && (
+              <div style={{ fontSize: "12px", color: "#999", marginTop: "4px", width: "100%" }}>
+                Connect the TestRobin Chrome Extension to auto-fill the session ID.
+              </div>
+            )}
+          </>
+        )}
+        {isDone && (
+          <button className="btn btn-primary" onClick={handleDownload} disabled={downloading}>
+            {downloading ? "Preparing report..." : "Download Report"}
+          </button>
+        )}
+        <button className="btn btn-secondary" onClick={onReset}>
+          {isDone ? "New Test" : "Upload New"}
+        </button>
+      </div>
+    </>
   );
 }
 
