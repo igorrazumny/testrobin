@@ -303,7 +303,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading
   // Auto-fetch first connected session
   useEffect(() => {
     if (sessionId) return;
-    authFetch("/sessions").then(r => r.json()).then(data => {
+    authFetch(`${API_BASE}/sessions`).then(r => r.json()).then(data => {
       const sessions = data.sessions || [];
       if (sessions.length > 0) setSessionId(sessions[0].session_id);
     }).catch(() => {});
@@ -365,7 +365,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading
             const result = getStepResult(i);
             const ev = result ? getStepEv(result.step_number) : null;
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
-            const stepStatus = result ? (result.status === "done" ? "passed" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
+            const stepStatus = result ? (result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
             const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
 
             return (
@@ -437,7 +437,7 @@ function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, 
   // Auto-fetch first connected session
   useEffect(() => {
     if (sessionId) return; // don't overwrite manual input
-    authFetch("/sessions").then(r => r.json()).then(data => {
+    authFetch(`${API_BASE}/sessions`).then(r => r.json()).then(data => {
       const sessions = data.sessions || [];
       if (sessions.length > 0) {
         setSessionId(sessions[0].session_id);
