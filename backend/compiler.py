@@ -8,8 +8,8 @@ import requests
 
 logger = logging.getLogger("testrobin")
 
-COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai")
-COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-4.1-mini")
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 
@@ -34,16 +34,16 @@ Test case steps:
 def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     """Compile parsed test steps into executable action-intent objects.
 
-    Uses ColdVault LLM API to interpret human-written steps and produce
+    Uses OpenAI API to interpret human-written steps and produce
     structured action objects that the orchestrator can execute.
     """
-    if not COLDVAULT_API_KEY:
-        raise RuntimeError("COLDVAULT_API_KEY not configured — compilation requires AI")
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not configured — compilation requires AI")
     return _compile_via_llm(parsed_steps)
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
-    """Use ColdVault API to compile steps."""
+    """Use OpenAI API to compile steps."""
     steps_text = "\n".join(
         f"{s['step_number']}. {s['description']}"
         + (f" (expected: {s['expected_result']})" if s.get("expected_result") else "")
@@ -54,31 +54,30 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     prompt = COMPILE_PROMPT.format(steps=steps_text)
 
     resp = requests.post(
-        f"{COLDVAULT_URL}/api/chat",
+        "https://api.openai.com/v1/chat/completions",
         headers={
-            "Authorization": f"Bearer {COLDVAULT_API_KEY}",
+            "Authorization": f"Bearer {OPENAI_API_KEY}",
             "Content-Type": "application/json",
         },
         json={
-            "message": prompt,
-            "mode": "standard",
-            "models": ["gemini-2.5-flash"],
-            "vault_mode": False,
+            "messages": [{"role": "user", "content": prompt}],
+            "model": COMPILE_MODEL,
         },
         timeout=30,
     )
     resp.raise_for_status()
 
     data = resp.json()
-    content = data.get("response", "")
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
     # Log consumption
+    usage = data.get("usage", {})
     from backend.audit import log_consumption
-    log_consumption("compile", data.get("model_used", "gemini-2.5-flash"),
-                    data.get("tokens_used", 0))
+    log_consumption("compile", data.get("model", COMPILE_MODEL),
+                    usage.get("total_tokens", 0))
 
     # Extract JSON from response (strip markdown fences if present)
-    content = content.strip()
+    content = (content or "").strip()
     if content.startswith("```"):
         content = content.split("\n", 1)[1]
         content = content.rsplit("```", 1)[0]

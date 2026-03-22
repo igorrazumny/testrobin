@@ -11,19 +11,19 @@ def _step(desc, expected="", data=None, num=1):
 
 
 def _mock_llm_response(steps):
-    """Build a mock requests.Response matching ColdVault native API shape."""
+    """Build a mock requests.Response matching OpenAI API shape."""
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "response": json.dumps(steps),
-        "model_used": "gemini-2.5-flash",
-        "tokens_used": 100,
+        "choices": [{"message": {"content": json.dumps(steps)}}],
+        "model": "gpt-4.1-mini",
+        "usage": {"total_tokens": 100},
     }
     return mock_resp
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_single_step(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -37,7 +37,7 @@ def test_compile_single_step(mock_post):
     mock_post.assert_called_once()
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_multiple_steps(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -60,7 +60,7 @@ def test_compile_multiple_steps(mock_post):
     assert result[2]["action_type"] == "click"
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_strips_markdown_fences(mock_post):
     """LLM sometimes wraps JSON in ```json ... ``` fences."""
@@ -71,9 +71,9 @@ def test_compile_strips_markdown_fences(mock_post):
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "response": f"```json\n{steps_json}\n```",
-        "model_used": "gemini-2.5-flash",
-        "tokens_used": 50,
+        "choices": [{"message": {"content": f"```json\n{steps_json}\n```"}}],
+        "model": "gpt-4.1-mini",
+        "usage": {"total_tokens": 50},
     }
     mock_post.return_value = mock_resp
     result = compile_steps([_step("Click OK")])
@@ -82,10 +82,10 @@ def test_compile_strips_markdown_fences(mock_post):
 
 
 def test_no_api_key_raises():
-    """Without COLDVAULT_API_KEY, compile_steps raises RuntimeError."""
+    """Without OPENAI_API_KEY, compile_steps raises RuntimeError."""
     import pytest
-    with patch("backend.compiler.COLDVAULT_API_KEY", ""):
-        with pytest.raises(RuntimeError, match="COLDVAULT_API_KEY not configured"):
+    with patch("backend.compiler.OPENAI_API_KEY", ""):
+        with pytest.raises(RuntimeError, match="OPENAI_API_KEY not configured"):
             compile_steps([_step("Click")])
 
 
@@ -105,7 +105,7 @@ def test_validate_compiled_step_preserves_valid():
     assert result["value"] == "Test"
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_endpoint(mock_post):
     from fastapi.testclient import TestClient
@@ -125,7 +125,7 @@ def test_compile_endpoint(mock_post):
     assert len(data["steps"]) == 2
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_steps_json_endpoint(mock_post):
     from fastapi.testclient import TestClient

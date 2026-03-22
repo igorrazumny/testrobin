@@ -13,14 +13,14 @@ def _mock_llm_response(steps):
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "response": json.dumps(steps),
-        "model_used": "gemini-2.5-flash",
-        "tokens_used": 100,
+        "choices": [{"message": {"content": json.dumps(steps)}}],
+        "model": "gpt-4.1-mini",
+        "usage": {"total_tokens": 100},
     }
     return mock_resp
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_text_basic(mock_post):
     """Multi-line text is parsed and compiled into executable steps."""
@@ -42,7 +42,7 @@ def test_compile_text_basic(mock_post):
     assert len(data["steps"]) == 4
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_text_strips_numbering(mock_post):
     """Leading '1.' or '2)' prefixes are stripped before compilation."""
