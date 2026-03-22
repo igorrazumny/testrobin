@@ -8,7 +8,7 @@ import requests
 
 logger = logging.getLogger("testrobin")
 
-COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai/api/v1")
+COLDVAULT_URL = os.getenv("COLDVAULT_URL", "https://coldvault.ai")
 COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
