@@ -798,7 +798,8 @@ async def start_run(req: StartRunRequest):
 
     run_id = str(uuid.uuid4())
     run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps,
-                       app_url=req.app_url)
+                       app_url=req.app_url, app_id=req.app_id,
+                       title=req.title or f"Run {run_id[:8]}")
 
     ws = active_connections[req.session_id]
     queue = session_queues.get(req.session_id)
@@ -1017,14 +1018,16 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
 
 
 @app.get("/runs")
-def list_runs(authorization: str = Header(None)):
-    """List all execution runs with status summary."""
+def list_runs(app_id: str = None, authorization: str = Header(None)):
+    """List execution runs, optionally filtered by app_id."""
     # In-memory runs (always available)
     in_mem = [{
         "run_id": r.run_id, "session_id": r.session_id,
         "status": r.status.value, "total_steps": len(r.steps),
         "started_at": r.started_at, "finished_at": r.finished_at,
         "summary": r._summary(),
+        "app_id": r.app_id,
+        "title": r.title,
     } for r in active_runs.values()]
 
     # Merge DB runs (completed runs that left memory)
@@ -1037,7 +1040,10 @@ def list_runs(authorization: str = Header(None)):
             db = next(get_db())
             try:
                 mem_ids = {r["run_id"] for r in in_mem}
-                db_runs = db.query(RunModel).filter_by(org_id=user.org_id).order_by(RunModel.created_at.desc()).limit(100).all()
+                query = db.query(RunModel).filter_by(org_id=user.org_id)
+                if app_id:
+                    query = query.filter_by(app_id=app_id)
+                db_runs = query.order_by(RunModel.created_at.desc()).limit(100).all()
                 for r in db_runs:
                     if r.id not in mem_ids:
                         in_mem.append({
@@ -1047,11 +1053,17 @@ def list_runs(authorization: str = Header(None)):
                             "started_at": r.created_at.timestamp() if r.created_at else None,
                             "finished_at": r.updated_at.timestamp() if r.updated_at else None,
                             "summary": r.result_summary,
+                            "app_id": r.app_id or "",
+                            "title": r.test_case_id or "",
                         })
             finally:
                 db.close()
         except Exception:
             pass  # Fall back to in-memory only
+
+    # Filter in-memory runs by app_id if specified
+    if app_id:
+        in_mem = [r for r in in_mem if r.get("app_id") == app_id]
 
     in_mem.sort(key=lambda r: r.get("started_at") or 0, reverse=True)
     return {"runs": in_mem}

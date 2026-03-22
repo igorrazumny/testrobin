@@ -200,11 +200,18 @@ function App() {
   return (
     <div className="app">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <img src="assets/logo.png" alt="TestRobin" style={{ height: "54px" }} />
         <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          {selectedApp && <span style={{ color: "#0056b3", fontSize: "13px", fontWeight: 600 }}>{selectedApp.name}</span>}
-          {selectedApp && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={() => { setSelectedApp(null); handleReset(); }}>All Apps</button>}
-          <span style={{ color: "#999", fontSize: "11px", fontWeight: 400 }}>v{appVersion}</span>
+          <img src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }} />
+          {selectedApp && (
+            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "14px" }}>
+              <span style={{ color: "#999", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }}>Apps</span>
+              <span style={{ color: "#999" }}>/</span>
+              <span style={{ color: "#0056b3", fontWeight: 600 }}>{selectedApp.name}</span>
+            </div>
+          )}
+        </div>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
           {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
       </div>
@@ -244,7 +251,7 @@ function App() {
           ) : activeTab === "cases" && selectedApp ? (
             <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setSteps(tc.compiled_actions); setTitle(tc.title); setSourceFile("db"); }} />
           ) : (
-            <RunHistoryPanel />
+            <RunHistoryPanel appId={selectedApp?.id} />
           )}
         </>
       ) : (
@@ -887,7 +894,7 @@ function GapAnalysisPanel() {
   );
 }
 
-function RunHistoryPanel() {
+function RunHistoryPanel({ appId }) {
   const [runs, setRuns] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -896,11 +903,12 @@ function RunHistoryPanel() {
 
   useEffect(() => {
     setLoading(true);
-    authFetch(`${API_BASE}/runs`)
+    const url = appId ? `${API_BASE}/runs?app_id=${appId}` : `${API_BASE}/runs`;
+    authFetch(url)
       .then((r) => r.json())
       .then((data) => { setRuns(data.runs || []); setLoading(false); })
       .catch((e) => { setError(`Failed to load runs: ${e.message}`); setLoading(false); });
-  }, []);
+  }, [appId]);
 
   const fmtTime = (ts) => {
     if (!ts) return "—";
@@ -942,13 +950,13 @@ function RunHistoryPanel() {
   return (
     <>
       <div className="card">
-        <h2>Run History ({runs.length})</h2>
+        <h2>Run History ({runs.length}){appId ? "" : " — All Apps"}</h2>
       </div>
       {runs.map((run, i) => (
         <div key={run.run_id} className="hist-item" onClick={() => setExpanded(expanded === i ? null : i)}>
           <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
             <span className="status-badge" style={{ background: "rgba(0,0,0,0.06)", color: statusColor(run.status) }}>{run.status}</span>
-            <span style={{ flex: 1, fontSize: "14px" }}>{run.run_id.slice(0, 8)}</span>
+            <span style={{ flex: 1, fontSize: "14px" }}>{run.title || run.run_id.slice(0, 8)}</span>
             <span style={{ fontSize: "12px", color: "#999" }}>{run.total_steps} steps</span>
             <span style={{ fontSize: "12px", color: "#999" }}>{fmtTime(run.started_at)}</span>
             <span style={{ color: "#999" }}>{expanded === i ? "\u25BE" : "\u25B8"}</span>
@@ -979,8 +987,15 @@ function RunHistoryPanel() {
 function AppDocuments({ appId }) {
   const [docs, setDocs] = useState([]);
   const [uploading, setUploading] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded, setExpanded] = useState(true);
   const fileRef = useRef(null);
+
+  const fmtSize = (bytes) => {
+    if (!bytes) return "";
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  };
 
   const loadDocs = () => {
     authFetch(`/applications/${appId}/documents`)
@@ -1003,7 +1018,8 @@ function AppDocuments({ appId }) {
     finally { setUploading(false); }
   };
 
-  const handleDelete = async (docId) => {
+  const handleDelete = async (docId, filename) => {
+    if (!confirm(`Remove "${filename}"?`)) return;
     await authFetch(`/applications/${appId}/documents/${docId}`, { method: "DELETE" }).catch(() => {});
     loadDocs();
   };
@@ -1012,22 +1028,28 @@ function AppDocuments({ appId }) {
     <div className="card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setExpanded(!expanded)}>
         <h2 style={{ margin: 0 }}>Documents ({docs.length})</h2>
-        <span style={{ color: "#999" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <button className="btn btn-primary" style={{ padding: "3px 10px", fontSize: "12px" }} onClick={(e) => { e.stopPropagation(); fileRef.current?.click(); }} disabled={uploading}>
+            {uploading ? "Uploading..." : "Upload"}
+          </button>
+          <span style={{ color: "#999" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
+        </div>
       </div>
+      <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.csv,.json" onChange={(e) => { if (e.target.files[0]) handleUpload(e.target.files[0]); e.target.value = ""; }} style={{ display: "none" }} />
       {expanded && (
         <div style={{ marginTop: "12px" }}>
-          {docs.map((doc) => (
+          {docs.length === 0 ? (
+            <p style={{ color: "#999", fontSize: "13px" }}>No documents yet. Upload architecture docs, requirements, or specs to give AI context about this application.</p>
+          ) : docs.map((doc) => (
             <div key={doc.id} className="step-item" style={{ marginBottom: "4px" }}>
-              <div className="step-desc">{doc.filename} <span style={{ color: "#999", fontSize: "12px" }}>({doc.doc_type})</span></div>
-              <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id)}>Remove</button>
+              <div className="step-desc">
+                {doc.filename}
+                <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>{doc.doc_type}</span>
+                {doc.file_size_bytes && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>{fmtSize(doc.file_size_bytes)}</span>}
+              </div>
+              <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id, doc.filename)}>Remove</button>
             </div>
           ))}
-          <div className="actions" style={{ marginTop: "8px" }}>
-            <button className="btn btn-primary" onClick={() => fileRef.current?.click()} disabled={uploading}>
-              {uploading ? "Uploading..." : "Upload Document"}
-            </button>
-            <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.csv,.json" onChange={(e) => { if (e.target.files[0]) handleUpload(e.target.files[0]); }} style={{ display: "none" }} />
-          </div>
         </div>
       )}
     </div>
@@ -1177,6 +1199,7 @@ function ApplicationList({ onSelect }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [editingApp, setEditingApp] = useState(null);
 
   const loadApps = () => {
     setLoading(true);
@@ -1188,9 +1211,23 @@ function ApplicationList({ onSelect }) {
 
   useEffect(() => { loadApps(); }, []);
 
-  const handleCreated = (app) => {
+  const handleCreated = () => {
     setShowCreate(false);
     loadApps();
+  };
+
+  const handleDelete = async (e, appId, appName) => {
+    e.stopPropagation();
+    if (!confirm(`Delete "${appName}"? This will remove all test cases, runs, and documents.`)) return;
+    try {
+      const resp = await authFetch(`/applications/${appId}`, { method: "DELETE" });
+      if (resp.ok) loadApps();
+    } catch (err) { /* ignore */ }
+  };
+
+  const handleEditClick = (e, app) => {
+    e.stopPropagation();
+    setEditingApp(editingApp?.id === app.id ? null : app);
   };
 
   if (loading) return <div className="card"><p>Loading applications...</p></div>;
@@ -1214,18 +1251,81 @@ function ApplicationList({ onSelect }) {
       )}
 
       {apps.map((app) => (
-        <div key={app.id} className="app-card" onClick={() => onSelect(app)}>
-          <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-            <div style={{ flex: 1 }}>
-              <div style={{ fontSize: "16px", fontWeight: 600, color: "#333" }}>{app.name}</div>
-              {app.url && <div style={{ fontSize: "12px", color: "#0056b3", marginTop: "2px" }}>{app.url}</div>}
-              {app.description && <div style={{ fontSize: "13px", color: "#999", marginTop: "4px" }}>{app.description}</div>}
+        <div key={app.id}>
+          <div className="app-card" onClick={() => onSelect(app)}>
+            <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: "16px", fontWeight: 600, color: "#333" }}>{app.name}</div>
+                {app.url && <div style={{ fontSize: "12px", color: "#0056b3", marginTop: "2px" }}>{app.url}</div>}
+                {app.description && <div style={{ fontSize: "13px", color: "#999", marginTop: "4px" }}>{app.description}</div>}
+              </div>
+              <div style={{ display: "flex", gap: "4px" }} onClick={(e) => e.stopPropagation()}>
+                <button className="btn btn-secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleEditClick(e, app)}>Edit</button>
+                <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleDelete(e, app.id, app.name)}>Delete</button>
+              </div>
+              <span style={{ color: "#999", fontSize: "18px" }}>{"\u25B8"}</span>
             </div>
-            <span style={{ color: "#999", fontSize: "18px" }}>{"\u25B8"}</span>
           </div>
+          {editingApp?.id === app.id && (
+            <EditApplicationForm app={app} onSaved={() => { setEditingApp(null); loadApps(); }} onCancel={() => setEditingApp(null)} />
+          )}
         </div>
       ))}
     </>
+  );
+}
+
+function EditApplicationForm({ app, onSaved, onCancel }) {
+  const [name, setName] = useState(app.name);
+  const [url, setUrl] = useState(app.url || "");
+  const [description, setDescription] = useState(app.description || "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(null);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const resp = await authFetch(`/applications/${app.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), url: url.trim() || null, description: description.trim() || null }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onSaved(data);
+    } catch (e) {
+      setError(`Failed: ${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ borderLeft: "3px solid #0056b3" }}>
+      <h2>Edit Application</h2>
+      <form onSubmit={handleSubmit}>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
+          <input className="step-edit" value={name} onChange={(e) => setName(e.target.value)} required />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>URL</label>
+          <input className="step-edit" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://..." />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Description</label>
+          <textarea className="step-edit" value={description} onChange={(e) => setDescription(e.target.value)} rows={3} style={{ resize: "vertical" }} />
+        </div>
+        {error && <p style={{ color: "#dc3545", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
+        <div className="actions">
+          <button type="submit" className="btn btn-success" disabled={saving || !name.trim()}>{saving ? "Saving..." : "Save"}</button>
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+        </div>
+      </form>
+    </div>
   );
 }
 

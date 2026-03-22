@@ -7,7 +7,7 @@ import time
 from docx import Document
 
 from backend.evidence import EvidenceRecord
-from backend.report import generate_report, _format_ts, _format_duration
+from backend.report import generate_report, _fmt_ts as _format_ts, _fmt_dur as _format_duration
 
 
 def _make_data_url(content=b"fake-png-data"):
