@@ -25,22 +25,30 @@ def _get_engine():
     global _engine
     if _engine is None:
         url = _get_db_url()
-        connect_args = {}
-        if url.startswith("sqlite"):
-            connect_args["check_same_thread"] = False
-        _engine = create_engine(
-            url,
-            pool_pre_ping=True,
-            connect_args=connect_args,
-        )
-        # SQLite: enable WAL mode and foreign keys
-        if url.startswith("sqlite"):
+        if url.startswith("postgresql"):
+            _engine = create_engine(
+                url,
+                pool_pre_ping=True,
+                pool_size=5,
+                max_overflow=10,
+                pool_timeout=30,
+                pool_recycle=1800,
+            )
+            logger.info("PostgreSQL engine created (pool_size=5, max_overflow=10)")
+        else:
+            _engine = create_engine(
+                url,
+                pool_pre_ping=True,
+                connect_args={"check_same_thread": False},
+            )
+            # SQLite: enable WAL mode and foreign keys
             @event.listens_for(_engine, "connect")
             def _set_sqlite_pragma(dbapi_conn, _connection_record):
                 cursor = dbapi_conn.cursor()
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.close()
+            logger.info("SQLite engine created (WAL mode)")
     return _engine
 
 

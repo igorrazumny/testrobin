@@ -78,20 +78,27 @@ echo ""
 echo "[3/3] Deploying to Cloud Run..."
 DEPLOY_START=$(date +%s)
 
+CLOUD_SQL_INSTANCE="${PROJECT_ID}:${REGION}:runrobin-db"
+
 DEPLOY_ARGS=(
     gcloud run deploy "$SERVICE_NAME"
     --project="$PROJECT_ID"
     --region="$REGION"
     --image="$IMAGE_NAME"
     --port=8080
-    --min-instances=1
-    --max-instances=1
+    --min-instances=2
+    --max-instances=3
     --memory=512Mi
     --cpu=1
     --timeout=3600
     --session-affinity
     --no-cpu-throttling
+    --add-cloudsql-instances="$CLOUD_SQL_INSTANCE"
 )
+
+# Inject DATABASE_URL from GCP Secret Manager (not hardcoded — read at deploy time)
+SM_FLAG="--set-secrets"
+DEPLOY_ARGS+=("${SM_FLAG}=DATABASE_URL=RUNROBIN_DATABASE_URL:latest")
 
 # CRITICAL: Always use --env-vars-file to preserve required env vars.
 # Without this, gcloud run deploy strips all env vars not in the command.
