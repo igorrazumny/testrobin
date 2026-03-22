@@ -36,7 +36,7 @@ function authFetch(url, opts = {}) {
   const headers = { ...opts.headers };
   if (token) { headers["Authorization"] = `Bearer ${token}`; }
   return fetch(url, { ...opts, headers }).then(resp => {
-    if (resp.status === 401) { handleSignOut(); throw new Error("Unauthorized"); }
+    if (resp.status === 401) { handleSignOut(); return new Promise(() => {}); }
     return resp;
   });
 }
@@ -55,7 +55,6 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [compiling, setCompiling] = useState(false);
   const [error, setError] = useState(null);
-  const [dragOver, setDragOver] = useState(false);
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
   const [activeTab, setActiveTab] = useState("script");
@@ -65,7 +64,6 @@ function App() {
   const [sessionCount, setSessionCount] = useState(0);
   const [scriptText, setScriptText] = useState("");
   const [scriptTitle, setScriptTitle] = useState("");
-  const fileRef = useRef(null);
 
   // Fetch version on mount + check auth
   useEffect(() => {
@@ -92,26 +90,6 @@ function App() {
     check();
     const iv = setInterval(check, 5000);
     return () => clearInterval(iv);
-  }, []);
-
-  const handleUpload = useCallback(async (file) => {
-    if (!file) return;
-    setUploading(true);
-    setError(null);
-    try {
-      const form = new FormData();
-      form.append("file", file);
-      const resp = await authFetch(`${API_BASE}/test-cases/compile`, { method: "POST", body: form });
-      const data = await resp.json();
-      if (data.error) { setError(data.error); return; }
-      setTitle(data.title || file.name);
-      setSourceFile(data.source_file || file.name);
-      setSteps(data.steps || []);
-    } catch (e) {
-      setError(`Upload failed: ${e.message}`);
-    } finally {
-      setUploading(false);
-    }
   }, []);
 
   const handleCompile = useCallback(async () => {
@@ -141,18 +119,6 @@ function App() {
     }
   }, [steps, selectedApp, title]);
 
-  const handleDrop = useCallback((e) => {
-    e.preventDefault();
-    setDragOver(false);
-    const file = e.dataTransfer.files[0];
-    if (file) handleUpload(file);
-  }, [handleUpload]);
-
-  const handleFileChange = useCallback((e) => {
-    const file = e.target.files[0];
-    if (file) handleUpload(file);
-  }, [handleUpload]);
-
   const updateStep = useCallback((index, field, value) => {
     setSteps((prev) => {
       const updated = [...prev];
@@ -169,7 +135,8 @@ function App() {
     setEditingStep(null);
     setRunId(null);
     setRunStatus(null);
-    if (fileRef.current) fileRef.current.value = "";
+    setScriptText("");
+    setScriptTitle("");
   }, []);
 
   const handleAcceptGenerated = useCallback((tcTitle, tcSteps) => {
@@ -256,7 +223,6 @@ function App() {
           {selectedApp && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`} onClick={() => setActiveTab("script")}>Script Editor</button>
-            <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
             <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
             <button className={`tab-btn ${activeTab === "history" ? "active" : ""}`} onClick={() => setActiveTab("history")}>Run History</button>
@@ -265,16 +231,6 @@ function App() {
           {activeTab === "script" ? (
             <ScriptEditorPanel onAccept={handleAcceptGenerated} appId={selectedApp?.id}
               text={scriptText} onTextChange={setScriptText} title={scriptTitle} onTitleChange={setScriptTitle} />
-          ) : activeTab === "upload" ? (
-            <UploadCard
-              fileRef={fileRef}
-              uploading={uploading}
-              dragOver={dragOver}
-              onDrop={handleDrop}
-              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-              onDragLeave={() => setDragOver(false)}
-              onFileChange={handleFileChange}
-            />
           ) : activeTab === "generate" ? (
             <GeneratePanel onAccept={handleAcceptGenerated} />
           ) : activeTab === "gaps" ? (
@@ -298,31 +254,6 @@ function App() {
           onBackToEditor={handleBackToEditor}
         />
       )}
-    </div>
-  );
-}
-
-function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLeave, onFileChange }) {
-  return (
-    <div className="card">
-      <h2>Upload Test Case</h2>
-      <div
-        className={`upload-zone ${dragOver ? "dragover" : ""}`}
-        onDrop={onDrop}
-        onDragOver={onDragOver}
-        onDragLeave={onDragLeave}
-        onClick={() => fileRef.current?.click()}
-      >
-        <p>{uploading ? "Uploading..." : "Drop a CSV, JSON, TXT, or PDF file here"}</p>
-        <p className="file-info">or click to browse</p>
-      </div>
-      <input
-        ref={fileRef}
-        type="file"
-        accept=".csv,.json,.txt,.pdf"
-        onChange={onFileChange}
-        style={{ display: "none" }}
-      />
     </div>
   );
 }
