@@ -477,7 +477,8 @@ def parse_to_text(file: UploadFile):
     if "error" in parsed:
         return parsed
     text = "\n".join(
-        f"{s['step_number']}. {s['description']}" for s in parsed["steps"]
+        f"{s.get('step_number', i)}. {s.get('description', s.get('intent', ''))}"
+        for i, s in enumerate(parsed["steps"], 1)
     )
     return {"title": parsed["title"], "text": text, "step_count": len(parsed["steps"])}
 
