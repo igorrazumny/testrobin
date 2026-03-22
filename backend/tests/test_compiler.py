@@ -1,118 +1,142 @@
-"""Tests for step compiler (rule-based fallback)."""
+"""Tests for step compiler (LLM-based via ColdVault API)."""
 
-from backend.compiler import compile_steps
+import json
+from unittest.mock import patch, MagicMock
+
+from backend.compiler import compile_steps, _validate_compiled_step
 
 
 def _step(desc, expected="", data=None, num=1):
     return {"step_number": num, "description": desc, "expected_result": expected, "test_data": data}
 
 
-def test_click_detection():
-    steps = [_step("Click the Save button")]
-    result = compile_steps(steps)
+def _mock_llm_response(steps):
+    """Build a mock requests.Response matching ColdVault API shape."""
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": json.dumps(steps)}}],
+        "model": "gemini-2.5-flash",
+        "usage": {"total_tokens": 100},
+    }
+    return mock_resp
+
+
+@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_compile_single_step(mock_post):
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Click the Save button", "action_type": "click",
+         "target": "Save", "value": None, "expected_result": "", "test_data": None}
+    ])
+    result = compile_steps([_step("Click the Save button")])
+    assert len(result) == 1
     assert result[0]["action_type"] == "click"
-    assert "save" in result[0]["target"].lower()
+    assert result[0]["target"] == "Save"
+    mock_post.assert_called_once()
 
 
-def test_type_detection():
-    steps = [_step('Enter "MAT-12345" into Material ID field')]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "type"
-    assert result[0]["value"] == "MAT-12345"
-
-
-def test_type_with_test_data():
-    steps = [_step("Enter material ID", data="MAT-99999")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "type"
-    assert result[0]["value"] == "MAT-99999"
-
-
-def test_select_detection():
-    steps = [_step('Select "Active" from Status dropdown')]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "select"
-    assert result[0]["value"] == "Active"
-
-
-def test_navigate_detection():
-    steps = [_step("Navigate to the recipe management page")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "navigate"
-
-
-def test_verify_detection():
-    steps = [_step("Verify the record is saved successfully")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "verify"
-
-
-def test_wait_detection():
-    steps = [_step("Wait for page to load")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "wait"
-
-
-def test_clear_detection():
-    steps = [_step("Clear the search field")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "clear"
-
-
-def test_scroll_detection():
-    steps = [_step("Scroll to the bottom of the form")]
-    result = compile_steps(steps)
-    assert result[0]["action_type"] == "scroll"
-
-
-def test_multiple_steps():
-    steps = [
-        _step("Navigate to recipe page", num=1),
-        _step('Enter "Test Recipe" in Name field', num=2),
-        _step("Click Save button", num=3),
-        _step("Verify record saved", num=4),
-    ]
-    result = compile_steps(steps)
-    assert len(result) == 4
+@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_compile_multiple_steps(mock_post):
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Navigate to page", "action_type": "navigate",
+         "target": "https://example.com", "value": None, "expected_result": ""},
+        {"step_number": 2, "intent": "Enter name", "action_type": "type",
+         "target": "Name field", "value": "Test", "expected_result": ""},
+        {"step_number": 3, "intent": "Click Save", "action_type": "click",
+         "target": "Save", "value": None, "expected_result": ""},
+    ])
+    result = compile_steps([
+        _step("Navigate to page", num=1),
+        _step("Enter name", num=2),
+        _step("Click Save", num=3),
+    ])
+    assert len(result) == 3
     assert result[0]["action_type"] == "navigate"
     assert result[1]["action_type"] == "type"
-    assert result[1]["value"] == "Test Recipe"
+    assert result[1]["value"] == "Test"
     assert result[2]["action_type"] == "click"
-    assert result[3]["action_type"] == "verify"
 
 
-def test_preserves_step_numbers():
-    steps = [
-        _step("Click A", num=1),
-        _step("Click B", num=5),
-    ]
-    result = compile_steps(steps)
-    assert result[0]["step_number"] == 1
-    assert result[1]["step_number"] == 5
+@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_compile_strips_markdown_fences(mock_post):
+    """LLM sometimes wraps JSON in ```json ... ``` fences."""
+    steps_json = json.dumps([
+        {"step_number": 1, "intent": "Click", "action_type": "click",
+         "target": "OK", "value": None, "expected_result": ""}
+    ])
+    mock_resp = MagicMock()
+    mock_resp.raise_for_status = MagicMock()
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": f"```json\n{steps_json}\n```"}}],
+        "model": "gemini-2.5-flash",
+        "usage": {"total_tokens": 50},
+    }
+    mock_post.return_value = mock_resp
+    result = compile_steps([_step("Click OK")])
+    assert len(result) == 1
+    assert result[0]["action_type"] == "click"
 
 
-def test_compile_endpoint():
+def test_no_api_key_raises():
+    """Without COLDVAULT_API_KEY, compile_steps raises RuntimeError."""
+    import pytest
+    with patch("backend.compiler.COLDVAULT_API_KEY", ""):
+        with pytest.raises(RuntimeError, match="COLDVAULT_API_KEY not configured"):
+            compile_steps([_step("Click")])
+
+
+def test_validate_compiled_step_normalizes():
+    """_validate_compiled_step normalizes invalid action types."""
+    result = _validate_compiled_step(1, {"action_type": "invalid_action", "intent": "test"})
+    assert result["action_type"] == "click"  # default fallback
+    assert result["step_number"] == 1
+
+
+def test_validate_compiled_step_preserves_valid():
+    result = _validate_compiled_step(1, {
+        "action_type": "type", "intent": "Enter name",
+        "target": "Name field", "value": "Test",
+    })
+    assert result["action_type"] == "type"
+    assert result["value"] == "Test"
+
+
+@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_compile_endpoint(mock_post):
     from fastapi.testclient import TestClient
     from backend.main import app
 
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Click Login", "action_type": "click",
+         "target": "Login", "value": None, "expected_result": "Page loads"},
+        {"step_number": 2, "intent": "Enter admin", "action_type": "type",
+         "target": "username", "value": "admin", "expected_result": "Field filled"},
+    ])
     client = TestClient(app)
     csv_content = 'description,expected_result\nClick Login,Page loads\nEnter "admin" in username,Field filled'
-    r = client.post(
-        "/test-cases/compile",
-        files={"file": ("test.csv", csv_content, "text/csv")},
-    )
+    r = client.post("/test-cases/compile", files={"file": ("test.csv", csv_content, "text/csv")})
     assert r.status_code == 200
     data = r.json()
     assert len(data["steps"]) == 2
-    assert data["steps"][0]["action_type"] == "click"
-    assert data["steps"][1]["action_type"] == "type"
 
 
-def test_compile_steps_json_endpoint():
-    """POST /test-cases/compile-steps compiles JSON steps directly."""
+@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_compile_steps_json_endpoint(mock_post):
     from fastapi.testclient import TestClient
     from backend.main import app
 
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Click Login", "action_type": "click",
+         "target": "Login", "value": None, "expected_result": ""},
+        {"step_number": 2, "intent": "Enter admin", "action_type": "type",
+         "target": "username", "value": "admin", "expected_result": ""},
+    ])
     client = TestClient(app)
     steps = [
         {"step_number": 1, "description": "Click Login button", "expected_result": "Page loads"},
@@ -122,5 +146,3 @@ def test_compile_steps_json_endpoint():
     assert r.status_code == 200
     data = r.json()
     assert len(data["steps"]) == 2
-    assert data["steps"][0]["action_type"] == "click"
-    assert data["steps"][1]["action_type"] == "type"
