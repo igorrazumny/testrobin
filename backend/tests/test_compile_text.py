@@ -13,9 +13,9 @@ def _mock_llm_response(steps):
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(steps)}}],
-        "model": "gemini-2.5-flash",
-        "usage": {"total_tokens": 100},
+        "response": json.dumps(steps),
+        "model_used": "gemini-2.5-flash",
+        "tokens_used": 100,
     }
     return mock_resp
 

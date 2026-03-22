@@ -54,27 +54,28 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     prompt = COMPILE_PROMPT.format(steps=steps_text)
 
     resp = requests.post(
-        f"{COLDVAULT_URL}/chat",
+        f"{COLDVAULT_URL}/api/chat",
         headers={
             "Authorization": f"Bearer {COLDVAULT_API_KEY}",
             "Content-Type": "application/json",
         },
         json={
-            "messages": [{"role": "user", "content": prompt}],
-            "model": "gemini-2.5-flash",
+            "message": prompt,
+            "mode": "standard",
+            "models": ["gemini-2.5-flash"],
+            "vault_mode": False,
         },
         timeout=30,
     )
     resp.raise_for_status()
 
     data = resp.json()
-    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+    content = data.get("response", "")
 
     # Log consumption
-    usage = data.get("usage", {})
     from backend.audit import log_consumption
-    log_consumption("compile", data.get("model", "gemini-2.5-flash"),
-                    usage.get("total_tokens", 0))
+    log_consumption("compile", data.get("model_used", "gemini-2.5-flash"),
+                    data.get("tokens_used", 0))
 
     # Extract JSON from response (strip markdown fences if present)
     content = content.strip()

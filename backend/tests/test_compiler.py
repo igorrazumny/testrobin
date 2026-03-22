@@ -11,14 +11,14 @@ def _step(desc, expected="", data=None, num=1):
 
 
 def _mock_llm_response(steps):
-    """Build a mock requests.Response matching ColdVault API shape."""
+    """Build a mock requests.Response matching ColdVault native API shape."""
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "choices": [{"message": {"content": json.dumps(steps)}}],
-        "model": "gemini-2.5-flash",
-        "usage": {"total_tokens": 100},
+        "response": json.dumps(steps),
+        "model_used": "gemini-2.5-flash",
+        "tokens_used": 100,
     }
     return mock_resp
 
@@ -71,9 +71,9 @@ def test_compile_strips_markdown_fences(mock_post):
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
     mock_resp.json.return_value = {
-        "choices": [{"message": {"content": f"```json\n{steps_json}\n```"}}],
-        "model": "gemini-2.5-flash",
-        "usage": {"total_tokens": 50},
+        "response": f"```json\n{steps_json}\n```",
+        "model_used": "gemini-2.5-flash",
+        "tokens_used": 50,
     }
     mock_post.return_value = mock_resp
     result = compile_steps([_step("Click OK")])
