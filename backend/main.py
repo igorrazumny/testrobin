@@ -470,6 +470,18 @@ def upload_test_case(file: UploadFile):
     return parsed
 
 
+@app.post("/test-cases/parse-to-text")
+def parse_to_text(file: UploadFile):
+    """Parse a test case file and return step descriptions as editor-ready text."""
+    parsed = _read_and_parse(file)
+    if "error" in parsed:
+        return parsed
+    text = "\n".join(
+        f"{s['step_number']}. {s['description']}" for s in parsed["steps"]
+    )
+    return {"title": parsed["title"], "text": text, "step_count": len(parsed["steps"])}
+
+
 @app.post("/test-cases/compile")
 def compile_test_case(file: UploadFile):
     """Upload, parse, and compile a test case into executable steps."""

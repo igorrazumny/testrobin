@@ -63,6 +63,8 @@ function App() {
   const [dbMode, setDbMode] = useState(false);
   const [selectedApp, setSelectedApp] = useState(null);
   const [sessionCount, setSessionCount] = useState(0);
+  const [scriptText, setScriptText] = useState("");
+  const [scriptTitle, setScriptTitle] = useState("");
   const fileRef = useRef(null);
 
   // Fetch version on mount + check auth
@@ -172,8 +174,15 @@ function App() {
 
   const handleAcceptGenerated = useCallback((tcTitle, tcSteps) => {
     setTitle(tcTitle);
-    setSourceFile("generated");
+    setSourceFile("script");
     setSteps(tcSteps);
+  }, []);
+
+  const handleBackToEditor = useCallback(() => {
+    setSteps(null);
+    setRunId(null);
+    setRunStatus(null);
+    setActiveTab("script");
   }, []);
 
   const handleExecute = useCallback(async (sessionId) => {
@@ -254,7 +263,8 @@ function App() {
             {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
           </div>
           {activeTab === "script" ? (
-            <ScriptEditorPanel onAccept={handleAcceptGenerated} appId={selectedApp?.id} />
+            <ScriptEditorPanel onAccept={handleAcceptGenerated} appId={selectedApp?.id}
+              text={scriptText} onTextChange={setScriptText} title={scriptTitle} onTitleChange={setScriptTitle} />
           ) : activeTab === "upload" ? (
             <UploadCard
               fileRef={fileRef}
@@ -285,6 +295,7 @@ function App() {
           uploading={uploading}
           onExecute={handleExecute}
           onReset={handleReset}
+          onBackToEditor={handleBackToEditor}
         />
       )}
     </div>
@@ -316,7 +327,7 @@ function UploadCard({ fileRef, uploading, dragOver, onDrop, onDragOver, onDragLe
   );
 }
 
-function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading, onExecute, onReset }) {
+function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading, onExecute, onReset, onBackToEditor }) {
   const [sessionId, setSessionId] = useState("");
   const [sessionConnected, setSessionConnected] = useState(false);
   const [evidence, setEvidence] = useState(null);
@@ -465,227 +476,16 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading
             {downloading ? "Preparing report..." : "Download Report"}
           </button>
         )}
+        {onBackToEditor && !runId && (
+          <button className="btn" style={{ background: "#e9ecef", color: "#333" }} onClick={onBackToEditor}>
+            Back to Editor
+          </button>
+        )}
         <button className="btn btn-secondary" onClick={onReset}>
-          {isDone ? "New Test" : "Upload New"}
+          {isDone ? "New Test" : "Start Over"}
         </button>
       </div>
     </>
-  );
-}
-
-function StepReview({ title, sourceFile, steps, editingStep, compiling, onEdit, onUpdate, onCompile, onReset, onExecute, hasCompiled }) {
-  const [sessionId, setSessionId] = useState("");
-
-  // Auto-fetch first connected session
-  useEffect(() => {
-    if (sessionId) return; // don't overwrite manual input
-    authFetch(`${API_BASE}/sessions`).then(r => r.json()).then(data => {
-      const sessions = data.sessions || [];
-      if (sessions.length > 0) {
-        setSessionId(sessions[0].session_id);
-      }
-    }).catch(() => {});
-  }, [hasCompiled]);
-
-  return (
-    <>
-      <div className="card">
-        <h2>{title}</h2>
-        <p className="file-info">Source: {sourceFile} | {steps.length} steps</p>
-      </div>
-
-      <div className="card">
-        <h2>Steps {hasCompiled ? "(Compiled)" : "(Parsed)"}</h2>
-        <ul className="step-list">
-          {steps.map((step, i) => (
-            <li key={i} className="step-item">
-              <div className="step-num">{step.step_number || i + 1}</div>
-              <div className="step-desc">
-                {editingStep === i ? (
-                  <input
-                    className="step-edit"
-                    value={step.description || step.intent || ""}
-                    onChange={(e) => onUpdate(i, step.description !== undefined ? "description" : "intent", e.target.value)}
-                    onBlur={() => onEdit(null)}
-                    onKeyDown={(e) => e.key === "Enter" && onEdit(null)}
-                    autoFocus
-                  />
-                ) : (
-                  <span onClick={() => onEdit(i)} style={{ cursor: "pointer" }}>
-                    {step.description || step.intent || "(empty)"}
-                  </span>
-                )}
-                {step.expected_result && (
-                  <div className="file-info">Expected: {step.expected_result}</div>
-                )}
-              </div>
-              {step.action_type && (
-                <span className="step-action">{step.action_type}</span>
-              )}
-            </li>
-          ))}
-        </ul>
-      </div>
-
-      <div className="actions">
-        {!hasCompiled && (
-          <button className="btn btn-primary" onClick={onCompile} disabled={compiling}>
-            {compiling ? "Compiling..." : "Compile Steps"}
-          </button>
-        )}
-        {hasCompiled && (
-          <>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: 1 }}>
-              <input
-                className="step-edit"
-                placeholder="Session ID (from extension)"
-                value={sessionId}
-                onChange={(e) => setSessionId(e.target.value)}
-                style={{ width: "220px" }}
-              />
-              <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId}>
-                Execute
-              </button>
-            </div>
-            {!sessionId && (
-              <div style={{ fontSize: "12px", color: "#999", marginTop: "4px", width: "100%" }}>
-                To execute: install the TestRobin Chrome Extension, open the target page, and enter the session ID shown in the extension popup.
-              </div>
-            )}
-          </>
-        )}
-        <button className="btn btn-secondary" onClick={onReset}>Upload New</button>
-      </div>
-    </>
-  );
-}
-
-function ExecutionPanel({ runStatus }) {
-  const { status, current_step, total_steps, results, summary, run_id, status_message, next_check_at } = runStatus;
-  const [evidence, setEvidence] = useState(null);
-  const [expandedStep, setExpandedStep] = useState(null);
-  const [downloading, setDownloading] = useState(false);
-  const [countdown, setCountdown] = useState(null);
-  const pct = total_steps > 0 ? ((results?.length || 0) / total_steps) * 100 : 0;
-  const isDone = status === "completed" || status === "aborted";
-  const statusClass = isDone ? (summary?.failed > 0 ? "failed" : "passed") : "running";
-
-  // Countdown timer for next AI check
-  useEffect(() => {
-    if (!next_check_at) { setCountdown(null); return; }
-    const tick = () => {
-      const secs = Math.max(0, Math.round(next_check_at - Date.now() / 1000));
-      setCountdown(secs);
-    };
-    tick();
-    const iv = setInterval(tick, 1000);
-    return () => clearInterval(iv);
-  }, [next_check_at]);
-
-  useEffect(() => {
-    if (!run_id || !isDone) return;
-    authFetch(`${API_BASE}/evidence/${run_id}`)
-      .then((r) => r.json())
-      .then((data) => { if (!data.error) setEvidence(data); })
-      .catch(() => {});
-  }, [run_id, isDone]);
-
-  const getStepEv = (stepNum) => evidence?.steps?.find((s) => s.step_number === stepNum);
-
-  const handleDownload = async () => {
-    setDownloading(true);
-    try {
-      const resp = await authFetch(`${API_BASE}/reports/${run_id}`);
-      if (!resp.ok) {
-        const err = await resp.json().catch(() => ({}));
-        alert(err.error || `Report failed (${resp.status})`);
-        return;
-      }
-      const blob = await resp.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `testrobin_evidence_${run_id.slice(0, 8)}.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
-    } catch (e) { alert("Report download failed: " + e.message); }
-    finally { setDownloading(false); }
-  };
-
-  return (
-    <div className="card">
-      <h2>Execution</h2>
-      <div className="status-bar">
-        <span className={`status-badge ${statusClass}`}>{status}</span>
-        {!isDone && <span>Step {current_step} of {total_steps}</span>}
-        {isDone && summary && (
-          <span>{summary.passed} passed, {summary.failed} failed, {summary.errors} errors</span>
-        )}
-      </div>
-      {status_message && !isDone && (
-        <div style={{ fontSize: "12px", color: "#666", padding: "4px 0 8px", fontStyle: "italic" }}>
-          {status_message}
-          {countdown != null && countdown > 0 && (
-            <span style={{ color: "#0056b3", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
-              — next check in {countdown}s
-            </span>
-          )}
-          {countdown === 0 && (
-            <span style={{ color: "#b8860b", fontWeight: 600, fontStyle: "normal", marginLeft: "6px" }}>
-              — checking now...
-            </span>
-          )}
-        </div>
-      )}
-      <div style={{ height: "4px", background: "#ddd", borderRadius: "2px", marginBottom: "12px" }}>
-        <div style={{ height: "100%", width: `${pct}%`, background: "#0056b3", transition: "width 0.3s" }} />
-      </div>
-      {results && results.map((r, i) => {
-        const ev = getStepEv(r.step_number);
-        const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
-        return (
-          <div key={i}>
-            <div className="step-item" onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}
-                 style={{ cursor: hasShots ? "pointer" : "default" }}>
-              <div className="step-num">{r.step_number}</div>
-              <div className="step-desc">
-                {r.status}
-                {hasShots && <span className="ev-icon" title="Screenshots available">[img]</span>}
-              </div>
-              {r.error && <span style={{ color: "#dc3545", fontSize: "12px" }}>{r.error}</span>}
-            </div>
-            {expandedStep === i && ev && (
-              <div className="ev-detail">
-                <div className="ev-shots">
-                  {ev.has_before_screenshot && (
-                    <div className="ev-shot">
-                      <div className="ev-label">Before</div>
-                      <img src={`${API_BASE}/evidence/${run_id}/screenshots/${r.step_number}/before`} alt="Before" />
-                    </div>
-                  )}
-                  {ev.has_after_screenshot && (
-                    <div className="ev-shot">
-                      <div className="ev-label">After</div>
-                      <img src={`${API_BASE}/evidence/${run_id}/screenshots/${r.step_number}/after`} alt="After" />
-                    </div>
-                  )}
-                </div>
-                {ev.hitl_intervention && (
-                  <p className="file-info">HITL: {ev.hitl_intervention.decision}</p>
-                )}
-              </div>
-            )}
-          </div>
-        );
-      })}
-      {isDone && (
-        <div className="actions" style={{ marginTop: "12px" }}>
-          <button className="btn btn-primary" onClick={handleDownload} disabled={downloading}>
-            {downloading ? "Preparing report..." : "Download Report"}
-          </button>
-        </div>
-      )}
-    </div>
   );
 }
 
@@ -1215,13 +1015,13 @@ function TestCasePanel({ appId, onLoadCase }) {
   );
 }
 
-function ScriptEditorPanel({ onAccept, appId }) {
-  const [text, setText] = useState("");
-  const [title, setTitle] = useState("");
+function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitleChange }) {
   const [compiling, setCompiling] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
   const textareaRef = useRef(null);
   const lineNumRef = useRef(null);
+  const fileRef = useRef(null);
 
   const lineCount = Math.max((text.match(/\n/g) || []).length + 1, 12);
   const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
@@ -1246,6 +1046,25 @@ function ScriptEditorPanel({ onAccept, appId }) {
     }
   };
 
+  const handleFileUpload = async (file) => {
+    if (!file) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const resp = await authFetch(`${API_BASE}/test-cases/parse-to-text`, { method: "POST", body: form });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onTextChange(data.text || "");
+      onTitleChange(data.title || file.name);
+    } catch (e) {
+      setError(`Upload failed: ${e.message}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
   const handleScroll = () => {
     if (lineNumRef.current && textareaRef.current) {
       lineNumRef.current.scrollTop = textareaRef.current.scrollTop;
@@ -1254,13 +1073,24 @@ function ScriptEditorPanel({ onAccept, appId }) {
 
   return (
     <div className="card">
-      <h2>Script Editor</h2>
-      <p className="file-info" style={{ marginBottom: "8px" }}>Write process steps in plain text. One step per line. AI compiles them into executable actions.</p>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+        <h2 style={{ margin: 0 }}>Script Editor</h2>
+        <div>
+          <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
+            onClick={() => fileRef.current?.click()} disabled={uploading}>
+            {uploading ? "Loading..." : "Import File"}
+          </button>
+          <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
+            onChange={(e) => { if (e.target.files[0]) handleFileUpload(e.target.files[0]); e.target.value = ""; }}
+            style={{ display: "none" }} />
+        </div>
+      </div>
+      <p className="file-info" style={{ marginBottom: "8px" }}>Write process steps in plain text, or import a file. AI compiles them into executable actions.</p>
       <input
         className="step-edit"
         placeholder="Script title (e.g., 'Monthly Report Generation')"
         value={title}
-        onChange={(e) => setTitle(e.target.value)}
+        onChange={(e) => onTitleChange(e.target.value)}
         style={{ marginBottom: "8px" }}
       />
       <div style={{ display: "flex", border: "1px solid #ccc", borderRadius: "4px", overflow: "hidden", fontFamily: "'SF Mono','Fira Code','Consolas',monospace", fontSize: "13px" }}>
@@ -1273,7 +1103,7 @@ function ScriptEditorPanel({ onAccept, appId }) {
         <textarea
           ref={textareaRef}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => onTextChange(e.target.value)}
           onScroll={handleScroll}
           placeholder={"1. Open browser to https://chatgpt.com\n2. Click the message input field\n3. Type 'Summarize the latest AI news'\n4. Click the Send button\n5. Wait for response to complete\n6. Copy the response text"}
           rows={12}
