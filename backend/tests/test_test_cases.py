@@ -2,9 +2,26 @@
 
 import os
 import tempfile
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+
+
+def _mock_compile(steps):
+    """Mock compile_steps to return LLM-like output without API."""
+    return [
+        {"step_number": s.get("step_number", i + 1), "intent": s.get("description", ""),
+         "action_type": "click", "target": "element", "value": None,
+         "expected_result": s.get("expected_result", ""), "test_data": None}
+        for i, s in enumerate(steps)
+    ]
+
+
+@pytest.fixture(autouse=True)
+def mock_compiler():
+    with patch("backend.main.compile_steps", side_effect=_mock_compile):
+        yield
 
 
 @pytest.fixture
