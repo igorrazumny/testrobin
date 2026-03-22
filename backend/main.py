@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import os
+import re
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -497,9 +498,8 @@ class CompileTextRequest(BaseModel):
 
 
 @app.post("/test-cases/compile-text")
-def compile_text(req: CompileTextRequest):
+def compile_text(req: CompileTextRequest, authorization: str = Header(None)):
     """Parse plain-text script into executable steps via AI compilation."""
-    import re
     lines = [l.strip() for l in req.text.strip().splitlines() if l.strip()]
     if not lines:
         return JSONResponse(status_code=400, content={"error": "No steps found in text"})
@@ -509,8 +509,35 @@ def compile_text(req: CompileTextRequest):
         steps.append({"step_number": i, "description": cleaned})
     compiled = compile_steps(steps)
     title = req.title or f"Script ({len(compiled)} steps)"
+    result = {"title": title, "steps": compiled}
+
+    # Persist to DB if app_id provided and DB mode active
+    if req.app_id:
+        from backend.db import use_db, get_db
+        if use_db():
+            from backend.auth_local import get_current_user
+            from backend.db.models import TestCase
+            user = get_current_user(authorization)
+            db = next(get_db())
+            try:
+                tc = TestCase(
+                    app_id=req.app_id, org_id=user.org_id,
+                    title=title, steps=steps,
+                    compiled_actions=compiled,
+                    source="script", status="compiled",
+                )
+                db.add(tc)
+                db.commit()
+                db.refresh(tc)
+                result["test_case_id"] = tc.id
+                from backend.audit import log_action
+                log_action(db, user.org_id, user.id, "create_test_case",
+                           "test_case", tc.id, detail={"app_id": req.app_id})
+            finally:
+                db.close()
+
     logger.info("Compiled %d steps from text input", len(compiled))
-    return {"title": title, "steps": compiled}
+    return result
 
 
 @app.post("/test-cases/compile-steps")

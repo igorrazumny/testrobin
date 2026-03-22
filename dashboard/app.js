@@ -254,7 +254,7 @@ function App() {
             {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
           </div>
           {activeTab === "script" ? (
-            <ScriptEditorPanel onAccept={handleAcceptGenerated} />
+            <ScriptEditorPanel onAccept={handleAcceptGenerated} appId={selectedApp?.id} />
           ) : activeTab === "upload" ? (
             <UploadCard
               fileRef={fileRef}
@@ -1215,7 +1215,7 @@ function TestCasePanel({ appId, onLoadCase }) {
   );
 }
 
-function ScriptEditorPanel({ onAccept }) {
+function ScriptEditorPanel({ onAccept, appId }) {
   const [text, setText] = useState("");
   const [title, setTitle] = useState("");
   const [compiling, setCompiling] = useState(false);
@@ -1234,7 +1234,7 @@ function ScriptEditorPanel({ onAccept }) {
       const resp = await authFetch(`${API_BASE}/test-cases/compile-text`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, title }),
+        body: JSON.stringify({ text, title, app_id: appId || "" }),
       });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
