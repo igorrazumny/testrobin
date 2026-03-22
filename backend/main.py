@@ -255,10 +255,29 @@ def list_apps(authorization: str = Header(None)):
 
     user = get_current_user(authorization)
     from backend.applications import list_applications
+    from backend.db.models import TestCase, ApplicationDocument
+    from sqlalchemy import func
     db = next(get_db())
     try:
         apps = list_applications(db, user.org_id)
-        return {"applications": [a.to_dict() for a in apps]}
+        app_ids = [a.id for a in apps]
+        # Batch count queries (2 queries total, not 2N)
+        tc_counts = {}
+        doc_counts = {}
+        if app_ids:
+            for app_id, cnt in db.query(TestCase.app_id, func.count()).filter(
+                    TestCase.app_id.in_(app_ids)).group_by(TestCase.app_id).all():
+                tc_counts[app_id] = cnt
+            for app_id, cnt in db.query(ApplicationDocument.app_id, func.count()).filter(
+                    ApplicationDocument.app_id.in_(app_ids)).group_by(ApplicationDocument.app_id).all():
+                doc_counts[app_id] = cnt
+        result = []
+        for a in apps:
+            d = a.to_dict()
+            d["test_case_count"] = tc_counts.get(a.id, 0)
+            d["document_count"] = doc_counts.get(a.id, 0)
+            result.append(d)
+        return {"applications": result}
     finally:
         db.close()
 

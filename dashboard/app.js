@@ -62,6 +62,7 @@ function App() {
   const [appVersion, setAppVersion] = useState("...");
   const [dbMode, setDbMode] = useState(false);
   const [selectedApp, setSelectedApp] = useState(null);
+  const [sessionCount, setSessionCount] = useState(0);
   const fileRef = useRef(null);
 
   // Fetch version on mount + check auth
@@ -77,6 +78,18 @@ function App() {
         }
       })
       .catch(() => setAppVersion("offline"));
+  }, []);
+
+  // Poll session count for header indicator
+  useEffect(() => {
+    const check = () => {
+      authFetch(`${API_BASE}/sessions`).then(r => r.json())
+        .then(d => setSessionCount((d.sessions || []).length))
+        .catch(() => setSessionCount(0));
+    };
+    check();
+    const iv = setInterval(check, 5000);
+    return () => clearInterval(iv);
   }, []);
 
   const handleUpload = useCallback(async (file) => {
@@ -210,7 +223,12 @@ function App() {
             </div>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: sessionCount > 0 ? "#198754" : "#999" }}>
+            <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: sessionCount > 0 ? "#198754" : "#ccc", display: "inline-block" }} />
+            {sessionCount > 0 ? `${sessionCount} session${sessionCount > 1 ? "s" : ""}` : "no session"}
+          </span>
+          <span style={{ color: "#ddd" }}>|</span>
           <span style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
           {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
@@ -1258,6 +1276,10 @@ function ApplicationList({ onSelect }) {
                 <div style={{ fontSize: "16px", fontWeight: 600, color: "#333" }}>{app.name}</div>
                 {app.url && <div style={{ fontSize: "12px", color: "#0056b3", marginTop: "2px" }}>{app.url}</div>}
                 {app.description && <div style={{ fontSize: "13px", color: "#999", marginTop: "4px" }}>{app.description}</div>}
+                <div style={{ fontSize: "11px", color: "#aaa", marginTop: "4px", display: "flex", gap: "12px" }}>
+                  {app.test_case_count != null && <span>{app.test_case_count} test case{app.test_case_count !== 1 ? "s" : ""}</span>}
+                  {app.document_count != null && <span>{app.document_count} doc{app.document_count !== 1 ? "s" : ""}</span>}
+                </div>
               </div>
               <div style={{ display: "flex", gap: "4px" }} onClick={(e) => e.stopPropagation()}>
                 <button className="btn btn-secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleEditClick(e, app)}>Edit</button>

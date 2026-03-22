@@ -75,6 +75,19 @@ def test_api_get_and_update(api_client):
     assert resp.json()["name"] == "Updated"
 
 
+def test_api_list_includes_stats(api_client):
+    """API: list apps includes test_case_count and document_count."""
+    resp = api_client.post("/applications", json={"name": "StatsApp"})
+    assert resp.status_code == 200
+    resp = api_client.get("/applications")
+    apps = resp.json()["applications"]
+    stats_app = next(a for a in apps if a["name"] == "StatsApp")
+    assert "test_case_count" in stats_app
+    assert "document_count" in stats_app
+    assert stats_app["test_case_count"] == 0
+    assert stats_app["document_count"] == 0
+
+
 def test_api_delete(api_client):
     """API: delete returns success, app disappears from list."""
     resp = api_client.post("/applications", json={"name": "DeleteMe"})
