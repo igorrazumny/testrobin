@@ -30,18 +30,20 @@ function randomPlaceholder(type) {
   return "";
 }
 
-// Auth helper — adds JWT token, throws on 401 so callers land in catch
+// Auth helper — adds JWT token, throws on 401 (callers check _signingOut to suppress error UI)
+let _signingOut = false;
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
   const headers = { ...opts.headers };
   if (token) { headers["Authorization"] = `Bearer ${token}`; }
   return fetch(url, { ...opts, headers }).then(resp => {
-    if (resp.status === 401) { handleSignOut(); return new Promise(() => {}); }
+    if (resp.status === 401) { handleSignOut(); throw new Error("Session expired"); }
     return resp;
   });
 }
 
 function handleSignOut() {
+  _signingOut = true;
   localStorage.removeItem("runrobin_token");
   localStorage.removeItem("runrobin_user");
   window.location.href = "/login.html";
@@ -52,7 +54,6 @@ function App() {
   const [title, setTitle] = useState("");
   const [sourceFile, setSourceFile] = useState("");
   const [editingStep, setEditingStep] = useState(null);
-  const [uploading, setUploading] = useState(false);
   const [compiling, setCompiling] = useState(false);
   const [error, setError] = useState(null);
   const [runId, setRunId] = useState(null);
@@ -112,8 +113,7 @@ function App() {
       if (data.error) { setError(data.error); return; }
       setSteps(data.steps || []);
     } catch (e) {
-      console.error("[TestRobin] Compile error:", e);
-      setError(`Compile failed: ${e.message}`);
+      if (!_signingOut) { console.error("[TestRobin] Compile error:", e); setError(`Compile failed: ${e.message}`); }
     } finally {
       setCompiling(false);
     }
@@ -165,7 +165,7 @@ function App() {
       if (data.error) { setError(data.error); return; }
       setRunId(data.run_id);
     } catch (e) {
-      setError(`Execute failed: ${e.message}`);
+      if (!_signingOut) setError(`Execute failed: ${e.message}`);
     }
   }, [steps]);
 
@@ -248,7 +248,6 @@ function App() {
           steps={steps}
           runId={runId}
           runStatus={runStatus}
-          uploading={uploading}
           onExecute={handleExecute}
           onReset={handleReset}
           onBackToEditor={handleBackToEditor}
@@ -258,7 +257,7 @@ function App() {
   );
 }
 
-function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, uploading, onExecute, onReset, onBackToEditor }) {
+function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute, onReset, onBackToEditor }) {
   const [sessionId, setSessionId] = useState("");
   const [sessionConnected, setSessionConnected] = useState(false);
   const [evidence, setEvidence] = useState(null);
@@ -442,7 +441,7 @@ function GeneratePanel({ onAccept }) {
       if (data.error) { setError(data.error); return; }
       setResult(data);
     } catch (e) {
-      setError(`Generation failed: ${e.message}`);
+      if (!_signingOut) setError(`Generation failed: ${e.message}`);
     } finally {
       setGenerating(false);
     }
@@ -548,7 +547,7 @@ function GapAnalysisPanel() {
       if (data.error) { setError(data.error); return; }
       setResult(data);
     } catch (e) {
-      setError(`Analysis failed: ${e.message}`);
+      if (!_signingOut) setError(`Analysis failed: ${e.message}`);
     } finally {
       setAnalyzing(false);
     }
@@ -659,7 +658,7 @@ function RunHistoryPanel({ appId }) {
     authFetch(url)
       .then((r) => r.json())
       .then((data) => { setRuns(data.runs || []); setLoading(false); })
-      .catch((e) => { setError(`Failed to load runs: ${e.message}`); setLoading(false); });
+      .catch((e) => { if (!_signingOut) setError(`Failed to load runs: ${e.message}`); setLoading(false); });
   }, [appId]);
 
   const fmtTime = (ts) => {
@@ -828,7 +827,7 @@ function TestCaseEditor({ tc, onSaved, onCancel }) {
       });
       const data = await resp.json();
       if (resp.ok) { onSaved(data); } else { setError(data.error || "Save failed"); }
-    } catch (e) { setError(e.message); }
+    } catch (e) { if (!_signingOut) setError(e.message); }
     setSaving(false);
   };
 
@@ -901,7 +900,7 @@ function TestCasePanel({ appId, onLoadCase }) {
       const data = await resp.json();
       if (resp.ok) { setBatchStatus(`Batch started: ${data.test_case_count} test cases`); setSelected(new Set()); }
       else { setBatchStatus(data.error || "Batch failed"); }
-    } catch (e) { setBatchStatus(e.message); }
+    } catch (e) { if (!_signingOut) setBatchStatus(e.message); }
   };
 
   if (loading) return <div className="card"><p style={{ color: "#999" }}>Loading test cases...</p></div>;
@@ -971,7 +970,7 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
       if (data.error) { setError(data.error); return; }
       onAccept(data.title, data.steps);
     } catch (e) {
-      setError(`Compile failed: ${e.message}`);
+      if (!_signingOut) setError(`Compile failed: ${e.message}`);
     } finally {
       setCompiling(false);
     }
@@ -990,7 +989,7 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
       onTextChange(data.text || "");
       onTitleChange(data.title || file.name);
     } catch (e) {
-      setError(`Upload failed: ${e.message}`);
+      if (!_signingOut) setError(`Upload failed: ${e.message}`);
     } finally {
       setUploading(false);
     }
@@ -1064,7 +1063,7 @@ function ApplicationList({ onSelect }) {
     authFetch("/applications")
       .then((r) => r.json())
       .then((data) => { setApps(data.applications || []); setLoading(false); })
-      .catch((e) => { setError(`Failed to load: ${e.message}`); setLoading(false); });
+      .catch((e) => { if (!_signingOut) setError(`Failed to load: ${e.message}`); setLoading(false); });
   };
 
   useEffect(() => { loadApps(); }, []);
@@ -1159,7 +1158,7 @@ function EditApplicationForm({ app, onSaved, onCancel }) {
       if (data.error) { setError(data.error); return; }
       onSaved(data);
     } catch (e) {
-      setError(`Failed: ${e.message}`);
+      if (!_signingOut) setError(`Failed: ${e.message}`);
     } finally {
       setSaving(false);
     }
@@ -1213,7 +1212,7 @@ function CreateApplicationForm({ onCreated, onCancel }) {
       if (data.error) { setError(data.error); return; }
       onCreated(data);
     } catch (e) {
-      setError(`Failed: ${e.message}`);
+      if (!_signingOut) setError(`Failed: ${e.message}`);
     } finally {
       setSaving(false);
     }
