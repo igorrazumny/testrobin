@@ -58,7 +58,7 @@ function App() {
   const [dragOver, setDragOver] = useState(false);
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
-  const [activeTab, setActiveTab] = useState("upload");
+  const [activeTab, setActiveTab] = useState("script");
   const [appVersion, setAppVersion] = useState("...");
   const [dbMode, setDbMode] = useState(false);
   const [selectedApp, setSelectedApp] = useState(null);
@@ -246,13 +246,16 @@ function App() {
         <>
           {selectedApp && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
+            <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`} onClick={() => setActiveTab("script")}>Script Editor</button>
             <button className={`tab-btn ${activeTab === "upload" ? "active" : ""}`} onClick={() => setActiveTab("upload")}>Upload Test Case</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
             <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
             <button className={`tab-btn ${activeTab === "history" ? "active" : ""}`} onClick={() => setActiveTab("history")}>Run History</button>
             {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
           </div>
-          {activeTab === "upload" ? (
+          {activeTab === "script" ? (
+            <ScriptEditorPanel onAccept={handleAcceptGenerated} />
+          ) : activeTab === "upload" ? (
             <UploadCard
               fileRef={fileRef}
               uploading={uploading}
@@ -1208,6 +1211,82 @@ function TestCasePanel({ appId, onLoadCase }) {
           </div>
         ))
       )}
+    </div>
+  );
+}
+
+function ScriptEditorPanel({ onAccept }) {
+  const [text, setText] = useState("");
+  const [title, setTitle] = useState("");
+  const [compiling, setCompiling] = useState(false);
+  const [error, setError] = useState(null);
+  const textareaRef = useRef(null);
+  const lineNumRef = useRef(null);
+
+  const lineCount = Math.max((text.match(/\n/g) || []).length + 1, 12);
+  const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
+
+  const handleCompile = async () => {
+    if (!text.trim()) return;
+    setCompiling(true);
+    setError(null);
+    try {
+      const resp = await authFetch(`${API_BASE}/test-cases/compile-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, title }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onAccept(data.title, data.steps);
+    } catch (e) {
+      setError(`Compile failed: ${e.message}`);
+    } finally {
+      setCompiling(false);
+    }
+  };
+
+  const handleScroll = () => {
+    if (lineNumRef.current && textareaRef.current) {
+      lineNumRef.current.scrollTop = textareaRef.current.scrollTop;
+    }
+  };
+
+  return (
+    <div className="card">
+      <h2>Script Editor</h2>
+      <p className="file-info" style={{ marginBottom: "8px" }}>Write process steps in plain text. One step per line. AI compiles them into executable actions.</p>
+      <input
+        className="step-edit"
+        placeholder="Script title (e.g., 'Monthly Report Generation')"
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        style={{ marginBottom: "8px" }}
+      />
+      <div style={{ display: "flex", border: "1px solid #ccc", borderRadius: "4px", overflow: "hidden", fontFamily: "'SF Mono','Fira Code','Consolas',monospace", fontSize: "13px" }}>
+        <div
+          ref={lineNumRef}
+          style={{ background: "#f5f5f5", color: "#999", padding: "8px 8px 8px 4px", textAlign: "right",
+            lineHeight: "1.5", userSelect: "none", minWidth: "36px", overflow: "hidden", whiteSpace: "pre",
+            borderRight: "1px solid #ddd" }}
+        >{lineNums}</div>
+        <textarea
+          ref={textareaRef}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          onScroll={handleScroll}
+          placeholder={"1. Open browser to https://chatgpt.com\n2. Click the message input field\n3. Type 'Summarize the latest AI news'\n4. Click the Send button\n5. Wait for response to complete\n6. Copy the response text"}
+          rows={12}
+          style={{ flex: 1, border: "none", outline: "none", resize: "vertical", padding: "8px",
+            lineHeight: "1.5", fontFamily: "inherit", fontSize: "inherit" }}
+        />
+      </div>
+      {error && <p style={{ color: "#dc3545", fontSize: "12px", marginTop: "8px" }}>{error}</p>}
+      <div className="actions">
+        <button className="btn btn-primary" onClick={handleCompile} disabled={compiling || !text.trim()}>
+          {compiling ? "Compiling..." : "Compile to Steps"}
+        </button>
+      </div>
     </div>
   );
 }

@@ -490,6 +490,29 @@ class CompileStepsRequest(BaseModel):
     title: str = ""
 
 
+class CompileTextRequest(BaseModel):
+    text: str
+    title: str = ""
+    app_id: str = ""
+
+
+@app.post("/test-cases/compile-text")
+def compile_text(req: CompileTextRequest):
+    """Parse plain-text script into executable steps via AI compilation."""
+    import re
+    lines = [l.strip() for l in req.text.strip().splitlines() if l.strip()]
+    if not lines:
+        return JSONResponse(status_code=400, content={"error": "No steps found in text"})
+    steps = []
+    for i, line in enumerate(lines, 1):
+        cleaned = re.sub(r'^\d+[\.\)]\s*', '', line)
+        steps.append({"step_number": i, "description": cleaned})
+    compiled = compile_steps(steps)
+    title = req.title or f"Script ({len(compiled)} steps)"
+    logger.info("Compiled %d steps from text input", len(compiled))
+    return {"title": title, "steps": compiled}
+
+
 @app.post("/test-cases/compile-steps")
 def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(None)):
     """Compile pre-parsed steps into executable format (for generated test cases)."""
