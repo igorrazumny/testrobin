@@ -27,7 +27,7 @@ def run_migrations_offline():
 def run_migrations_online():
     engine_args = {}
     if db_url.startswith("postgresql"):
-        engine_args = dict(pool_pre_ping=True, pool_size=2, max_overflow=0)
+        engine_args = dict(pool_pre_ping=True, pool_size=2, max_overflow=0, pool_recycle=1800)
     connectable = create_engine(db_url, **engine_args)
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata)
