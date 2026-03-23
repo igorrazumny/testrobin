@@ -288,7 +288,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   const [downloading, setDownloading] = useState(false);
 
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
-  const isRunning = runId && !isDone;
+  const isRunning = runId && runStatus && !isDone;
   const results = runStatus?.results || [];
   const summary = runStatus?.summary;
   const pct = runStatus?.total_steps > 0 ? (results.length / runStatus.total_steps) * 100 : 0;
