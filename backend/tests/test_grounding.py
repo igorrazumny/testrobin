@@ -49,6 +49,31 @@ def test_vision_locate_not_found():
         assert result["hint"] == "below"
 
 
+def test_vision_locate_dpr_scaling():
+    """Prompt uses physical pixel dimensions (CSS * DPR) for Retina displays."""
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "found": True, "x": 900, "y": 640,
+            "confidence": 0.90, "description": "Button found",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response) as mock_post:
+        result = vision_locate("base64data", "Login button",
+                               viewport={"width": 1440, "height": 900,
+                                          "devicePixelRatio": 2})
+        assert result["found"] is True
+        assert result["x"] == 900
+        assert result["y"] == 640
+        # Verify prompt contains physical pixel dimensions
+        call_body = mock_post.call_args[1]["json"]
+        prompt_text = call_body["messages"][0]["content"][0]["text"]
+        assert "2880x1800" in prompt_text
+
+
 def test_vision_locate_no_api_key():
     with patch("backend.grounding.OPENAI_API_KEY", ""):
         result = vision_locate("base64data", "Some button")

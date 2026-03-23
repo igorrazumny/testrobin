@@ -16,6 +16,8 @@ from backend.orchestrator import (
     TRANSIENT_ERRORS,
     VALID_ACTIONS,
     VISION_ACTIONS,
+    _build_test_context,
+    _format_dom_context,
     execute_run,
 )
 
@@ -478,3 +480,125 @@ def test_vision_actions_config():
     assert "type" in VISION_ACTIONS
     assert "navigate" not in VISION_ACTIONS
     assert "wait" not in VISION_ACTIONS
+
+
+# ====================================================================
+# DOM context tests (REQ-001)
+# ====================================================================
+
+_FAKE_DOM = {
+    "url": "https://example.com/login",
+    "title": "Login — Example App",
+    "timestamp": "2026-03-24T00:00:00Z",
+    "elementCount": 3,
+    "elements": [
+        {"tag": "input", "type": "email", "id": "email", "name": "email",
+         "role": None, "ariaLabel": "Email address", "label": None,
+         "placeholder": "user@example.com", "value": "", "text": "",
+         "disabled": False, "rect": {"x": 100, "y": 200, "width": 300, "height": 40}},
+        {"tag": "input", "type": "password", "id": "password", "name": "password",
+         "role": None, "ariaLabel": None, "label": "Password",
+         "placeholder": "Enter password", "value": "", "text": "",
+         "disabled": False, "rect": {"x": 100, "y": 260, "width": 300, "height": 40}},
+        {"tag": "button", "type": "submit", "id": "login-btn", "name": None,
+         "role": None, "ariaLabel": None, "label": None,
+         "placeholder": None, "value": "", "text": "Sign In",
+         "disabled": True, "rect": {"x": 100, "y": 320, "width": 300, "height": 40}},
+    ],
+}
+
+
+def test_format_dom_context_basic():
+    """DOM state is formatted into readable text with element details."""
+    result = _format_dom_context(_FAKE_DOM)
+    assert "3 interactive elements" in result
+    assert "Login — Example App" in result
+    assert "https://example.com/login" in result
+    assert '"Email address"' in result
+    assert '"Password"' in result
+    assert "DISABLED" in result
+    assert 'text="Sign In"' in result
+
+
+def test_format_dom_context_empty():
+    """Empty DOM returns empty string."""
+    assert _format_dom_context({}) == ""
+    assert _format_dom_context({"elements": []}) == ""
+
+
+def test_dom_context_in_build_test_context():
+    """Cached DOM context is included in _build_test_context output."""
+    run = ExecutionRun("r1", "s1", [_make_step(1)])
+    run.dom_context = "PAGE DOM (5 interactive elements)\n  - input email"
+    ctx = _build_test_context(run, 0)
+    assert "PAGE DOM" in ctx
+    assert "input email" in ctx
+
+
+def test_app_context_in_build_test_context():
+    """Static app context from uploaded docs is included in AI prompts."""
+    run = ExecutionRun("r1", "s1", [_make_step(1)],
+                       app_url="https://pkm.example.com",
+                       app_context="APPLICATION OVERVIEW\nPKM manages process knowledge.")
+    ctx = _build_test_context(run, 0)
+    assert "APPLICATION OVERVIEW" in ctx
+    assert "PKM manages process knowledge" in ctx
+    assert "pkm.example.com" in ctx
+
+
+def test_app_context_empty_not_included():
+    """Empty app_context doesn't add blank lines to context."""
+    run = ExecutionRun("r1", "s1", [_make_step(1)], app_context="")
+    ctx = _build_test_context(run, 0)
+    assert "APPLICATION OVERVIEW" not in ctx
+
+
+@pytest.mark.asyncio
+async def test_vision_step_captures_dom():
+    """Vision step sends read_dom and includes DOM context in vision call."""
+    steps = [_make_step(1, action="click", target="Login button")]
+    run = ExecutionRun("rd1", "s1", steps)
+    sender = FakeSender()
+    # Queue: dom_state → screenshot → vision finds → action done
+    queue = _q([
+        {"type": "dom_state", "step": 0, "data": _FAKE_DOM},
+        _ss(1),
+        _ar(1),
+    ])
+
+    with patch("backend.orchestrator.vision_locate", return_value=_vision_found()):
+        result = await execute_run(run, sender, queue)
+
+    assert result.status == RunStatus.COMPLETED
+    # Verify read_dom was requested
+    types = [m["type"] for m in sender.sent]
+    assert "read_dom" in types
+    # DOM context is cached on the run
+    assert "3 interactive elements" in run.dom_context
+
+
+@pytest.mark.asyncio
+async def test_navigate_invalidates_dom_cache():
+    """After navigate, DOM cache is cleared for fresh capture on next step."""
+    steps = [
+        _make_step(1, action="navigate", target="https://example.com"),
+        _make_step(2, action="click", target="Button"),
+    ]
+    run = ExecutionRun("rd2", "s1", steps)
+    run.dom_context = "old stale DOM"
+    run._dom_url = "https://old-page.com"
+    sender = FakeSender()
+    # Queue: navigate done → dom_state for step 2 → screenshot → action done
+    queue = _q([
+        _ar(1),
+        {"type": "dom_state", "step": 0, "data": _FAKE_DOM},
+        _ss(2),
+        _ar(2),
+    ])
+
+    with patch("backend.orchestrator.vision_locate", return_value=_vision_found()):
+        result = await execute_run(run, sender, queue)
+
+    assert result.status == RunStatus.COMPLETED
+    # DOM was refreshed (not the old stale value)
+    assert "3 interactive elements" in run.dom_context

@@ -421,6 +421,29 @@ def remove_doc(app_id: str, doc_id: str, authorization: str = Header(None)):
         db.close()
 
 
+@app.post("/applications/{app_id}/compile-context")
+def compile_app_context(app_id: str, authorization: str = Header(None)):
+    """Compile uploaded documents into a static application context for AI calls."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.applications import compile_context
+    db = next(get_db())
+    try:
+        result = compile_context(db, user.org_id, app_id)
+        if result is None:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        from backend.audit import log_action
+        log_action(db, user.org_id, user.id, "compile_context", "application", app_id,
+                   detail={"context_length": len(result)})
+        return {"compiled_context": result, "length": len(result)}
+    finally:
+        db.close()
+
+
 @app.get("/sessions")
 def list_sessions():
     """List active sessions with their type (extension/local)."""
@@ -876,10 +899,25 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
         return {"error": "No steps to execute"}
 
     run_id = str(uuid.uuid4())
+
+    # Load compiled application context from DB if available
+    app_context = ""
+    if req.app_id:
+        from backend.db import use_db, get_db
+        if use_db():
+            from backend.applications import get_application
+            _db = next(get_db())
+            try:
+                _app = get_application(_db, user.org_id, req.app_id)
+                if _app and _app.compiled_context:
+                    app_context = _app.compiled_context
+            finally:
+                _db.close()
+
     run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps,
                        app_url=req.app_url, app_id=req.app_id,
                        title=req.title or f"Run {run_id[:8]}",
-                       org_id=user.org_id)
+                       org_id=user.org_id, app_context=app_context)
 
     ws = active_connections[req.session_id]
     queue = session_queues.get(req.session_id)

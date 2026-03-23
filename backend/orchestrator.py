@@ -62,7 +62,7 @@ class ExecutionRun:
 
     def __init__(self, run_id: str, session_id: str, steps: list[dict],
                  app_url: str = "", app_id: str = "", title: str = "",
-                 org_id: str = ""):
+                 org_id: str = "", app_context: str = ""):
         self.run_id = run_id
         self.session_id = session_id
         self.steps = steps
@@ -70,6 +70,7 @@ class ExecutionRun:
         self.app_id = app_id
         self.title = title
         self.org_id = org_id
+        self.app_context = app_context  # static context from uploaded docs
         self.status = RunStatus.PENDING
         self.results: list[StepResult] = []
         self.current_step = 0
@@ -77,6 +78,8 @@ class ExecutionRun:
         self.finished_at: float | None = None
         self.status_message: str | None = None
         self.next_check_at: float | None = None  # epoch timestamp for countdown
+        self.dom_context: str = ""  # cached DOM summary for AI context
+        self._dom_url: str = ""  # URL when DOM was captured (invalidate on navigate)
 
     def to_dict(self) -> dict:
         return {
@@ -158,6 +161,90 @@ def _sanitize_log(value: str, max_len: int = 100) -> str:
     return safe[:max_len] if len(safe) > max_len else safe
 
 
+def _format_dom_context(dom_state: dict) -> str:
+    """Format DOM state from extension into readable text for AI context.
+
+    Converts interactive elements into a compact summary that helps the AI
+    understand page structure (including off-screen elements, dropdown values,
+    disabled states) beyond what's visible in the screenshot.
+    """
+    elements = dom_state.get("elements", [])
+    if not elements:
+        return ""
+
+    url = dom_state.get("url", "")
+    title = dom_state.get("title", "")
+    lines = [f"PAGE DOM ({len(elements)} interactive elements)"]
+    if title:
+        lines[0] += f" — {title}"
+    if url:
+        lines.append(f"URL: {url}")
+    lines.append("")
+
+    for el in elements:
+        tag = el.get("tag", "?")
+        parts = [tag]
+
+        # Element type/role
+        if el.get("type") and el["type"] != tag:
+            parts.append(f'type="{el["type"]}"')
+        if el.get("role"):
+            parts.append(f'role="{el["role"]}"')
+
+        # Identity (best label wins)
+        label = (el.get("ariaLabel") or el.get("label")
+                 or el.get("placeholder") or el.get("name") or el.get("id"))
+        if label:
+            parts.append(f'"{label[:80]}"')
+
+        # State
+        if el.get("value"):
+            parts.append(f'value="{el["value"][:50]}"')
+        if el.get("disabled"):
+            parts.append("DISABLED")
+
+        # Visible text (for buttons/links)
+        text = el.get("text", "")
+        if text and text != label and tag in ("button", "a"):
+            parts.append(f'text="{text[:60]}"')
+
+        lines.append(f"  - {' '.join(parts)}")
+
+    return "\n".join(lines)
+
+
+async def _capture_dom(run, ws_send, ws_receive_queue) -> str:
+    """Capture DOM from extension and cache formatted context on the run.
+
+    Returns cached DOM if available (same page, no navigate since last capture).
+    Only sends read_dom when cache is empty (first call or after navigate).
+    """
+    if not run:
+        return ""
+
+    # Return cached DOM if available (invalidated on navigate)
+    if run.dom_context:
+        return run.dom_context
+
+    try:
+        await ws_send({"type": "read_dom", "step": 0})
+        dom_data = await _wait_for_message(
+            "dom_state", 0, ws_receive_queue, timeout=5)
+        if dom_data is None:
+            logger.warning("DOM capture timeout — proceeding without DOM context")
+            return ""
+
+        run.dom_context = _format_dom_context(dom_data)
+        run._dom_url = dom_data.get("url", "")
+        logger.info("DOM captured: %d elements from %s",
+                    dom_data.get("elementCount", 0),
+                    _sanitize_log(run._dom_url))
+        return run.dom_context
+    except Exception as e:
+        logger.warning("DOM capture failed: %s — proceeding without", e)
+        return run.dom_context
+
+
 def _is_destructive(step: dict) -> bool:
     """Check if a step requires human confirmation before execution."""
     if step.get("destructive"):
@@ -208,6 +295,10 @@ async def _vision_execute_step(
     target = step.get("target", "")
     step_num = step.get("step_number", step_index)
     intent = step.get("intent", step.get("description", f"Step {step_index}"))
+
+    # Capture DOM for AI context (cached per URL, refreshed on navigate)
+    # DOM is included via _build_test_context → run.dom_context
+    await _capture_dom(run, ws_send, ws_receive_queue)
     context = _build_test_context(run, step_index - 1) if run else ""
 
     for attempt in range(MAX_RETRIES + 1):
@@ -644,6 +735,11 @@ async def _direct_execute_step(
             status = response.get("status", "unknown")
 
             if status == "done":
+                # Invalidate DOM cache after navigation (new page)
+                if action_type == "navigate" and run:
+                    run.dom_context = ""
+                    run._dom_url = ""
+
                 # AI validation gate for wait/verify steps
                 if action_type == "wait":
                     baseline = _get_baseline_screenshot(run)
@@ -926,6 +1022,12 @@ def _build_test_context(run, step_index: int) -> str:
     if run.app_url:
         lines.append(f"System under test: {run.app_url}")
 
+    # Include static application context from uploaded documentation
+    if run.app_context:
+        lines.append("")
+        lines.append(run.app_context)
+        lines.append("")
+
     lines.append(f"\nThis test has {len(run.steps)} steps. You are evaluating step {step_index + 1}.")
     lines.append("Here is the full test plan:\n")
 
@@ -954,6 +1056,12 @@ def _build_test_context(run, step_index: int) -> str:
         lines.append(step_line)
 
     lines.append("")
+
+    # Include cached DOM context if available
+    if run.dom_context:
+        lines.append(run.dom_context)
+        lines.append("")
+
     return "\n".join(lines)
 
 

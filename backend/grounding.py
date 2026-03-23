@@ -66,13 +66,18 @@ def vision_locate(screenshot_b64: str, target: str,
         return {"found": False, "error": "No API key configured"}
 
     vp = viewport or {}
-    width = vp.get("width", 1920)
-    height = vp.get("height", 1080)
+    css_width = vp.get("width", 1920)
+    css_height = vp.get("height", 1080)
+    dpr = vp.get("devicePixelRatio", 1) or 1
+    # Use physical pixel dimensions in prompt to match actual screenshot resolution
+    # (captureVisibleTab captures at DPR resolution)
+    img_width = int(css_width * dpr)
+    img_height = int(css_height * dpr)
     ctx = f"{context}\n\n" if context else ""
 
     prompt = _safe_format(VISION_LOCATE_PROMPT,
                           context=ctx, target=target, action_type=action_type,
-                          intent=intent, width=width, height=height)
+                          intent=intent, width=img_width, height=img_height)
 
     try:
         raw = _call_chat(prompt, screenshot_b64=screenshot_b64)
@@ -80,9 +85,9 @@ def vision_locate(screenshot_b64: str, target: str,
         result.setdefault("found", False)
         if result.get("found"):
             result.setdefault("confidence", 0.5)
-            # Clamp coordinates to viewport bounds
-            result["x"] = max(0, min(int(result.get("x", 0)), width))
-            result["y"] = max(0, min(int(result.get("y", 0)), height))
+            # Clamp coordinates to image bounds (physical pixels)
+            result["x"] = max(0, min(int(result.get("x", 0)), img_width))
+            result["y"] = max(0, min(int(result.get("y", 0)), img_height))
         return result
     except Exception as e:
         logger.warning("vision_locate failed: %s", e)
