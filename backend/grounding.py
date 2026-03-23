@@ -162,7 +162,68 @@ def get_cache_stats() -> dict:
     }
 
 
-# --- Vision AI Fallback (Level 5) ---
+# --- Vision-Based Element Location ---
+
+
+VISION_LOCATE_PROMPT = """You are TestRobin's element location assistant. Given a screenshot of a web \
+application, find the UI element described below and return its center pixel coordinates.
+
+{context}\
+Target element: {target}
+Action to perform: {action_type}
+Step intent: {intent}
+
+The screenshot is {width}x{height} pixels.
+
+If the element IS visible, return:
+{{"found": true, "x": <center_x>, "y": <center_y>,
+  "confidence": 0.0-1.0, "description": "what you found"}}
+
+If NOT visible in the current viewport, return:
+{{"found": false, "hint": "below"|"above"|"left"|"right",
+  "confidence": 0.0-1.0, "description": "why you think it is off-screen"}}
+
+Rules:
+- Coordinates must be within screenshot bounds (0 to {width} for x, 0 to {height} for y)
+- For input fields: return center of the input box, not the label
+- For buttons: return center of the clickable area
+- If multiple matches: prefer the one most relevant to the step intent
+- If partially visible at an edge: found=false with a direction hint
+JSON only — no markdown."""
+
+
+def vision_locate(screenshot_b64: str, target: str,
+                  action_type: str = "click", intent: str = "",
+                  viewport: dict | None = None,
+                  context: str = "") -> dict:
+    """Use AI vision to locate an element on screen and return pixel coordinates."""
+    if not OPENAI_API_KEY:
+        return {"found": False, "error": "No API key configured"}
+
+    vp = viewport or {}
+    width = vp.get("width", 1920)
+    height = vp.get("height", 1080)
+    ctx = f"{context}\n\n" if context else ""
+
+    prompt = VISION_LOCATE_PROMPT.format(
+        context=ctx, target=target, action_type=action_type,
+        intent=intent, width=width, height=height)
+
+    try:
+        raw = _call_chat(prompt, screenshot_b64=screenshot_b64)
+        result = _extract_json(raw)
+        result.setdefault("found", False)
+        if result.get("found"):
+            result.setdefault("confidence", 0.5)
+            result["x"] = int(result.get("x", 0))
+            result["y"] = int(result.get("y", 0))
+        return result
+    except Exception as e:
+        logger.warning("vision_locate failed: %s", e)
+        return {"found": False, "error": str(e)}
+
+
+# --- Vision AI Fallback (Level 5) --- (legacy, to be removed in V5)
 
 
 VISION_PROMPT = """You are TestRobin's element grounding assistant.

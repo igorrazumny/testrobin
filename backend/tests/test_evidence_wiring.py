@@ -68,14 +68,13 @@ async def test_callback_called_for_each_step():
 
 
 @pytest.mark.asyncio
-async def test_callback_called_for_failed_steps():
-    """Callback fires for failed steps too."""
+async def test_callback_called_for_failed_and_skipped_steps():
+    """Callback fires for failed step and skipped remaining steps."""
     steps = [_make_step(1), _make_step(2)]
     run = ExecutionRun("r-cb2", "s1", steps)
     sender = FakeSender()
     queue = _q([
         {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
-        {"type": "action_result", "step": 2, "data": {"status": "done"}},
     ])
 
     callback_calls = []
@@ -87,7 +86,7 @@ async def test_callback_called_for_failed_steps():
 
     assert len(callback_calls) == 2
     assert callback_calls[0] == (1, StepStatus.FAILED)
-    assert callback_calls[1] == (2, StepStatus.PASSED)
+    assert callback_calls[1] == (2, StepStatus.SKIPPED)
 
 
 @pytest.mark.asyncio

@@ -79,7 +79,8 @@ async def test_multi_step_all_pass():
 
 
 @pytest.mark.asyncio
-async def test_step_failure_continues():
+async def test_step_failure_aborts_remaining():
+    """When a step fails, remaining steps are skipped and run is aborted."""
     steps = [_make_step(1), _make_step(2)]
     run = ExecutionRun("r3", "s1", steps)
     sender = FakeSender()
@@ -87,16 +88,15 @@ async def test_step_failure_continues():
         {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
         {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
         {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
-        {"type": "action_result", "step": 2, "data": {"status": "done"}},
     ])
 
     result = await execute_run(run, sender, queue)
 
-    assert result.status == RunStatus.COMPLETED
+    assert result.status == RunStatus.ABORTED
     assert result.results[0].status == StepStatus.FAILED
-    assert result.results[1].status == StepStatus.PASSED
+    assert result.results[1].status == StepStatus.SKIPPED
     assert result.to_dict()["summary"]["failed"] == 1
-    assert result.to_dict()["summary"]["passed"] == 1
+    assert result.to_dict()["summary"]["skipped"] == 1
 
 
 @pytest.mark.asyncio
@@ -135,6 +135,7 @@ async def test_element_not_found_permanent():
 
 @pytest.mark.asyncio
 async def test_run_summary():
+    """Step 2 fails → step 3 skipped (stop-on-failure)."""
     steps = [_make_step(1), _make_step(2), _make_step(3)]
     run = ExecutionRun("r6", "s1", steps)
     sender = FakeSender()
@@ -143,15 +144,16 @@ async def test_run_summary():
         {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
         {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
         {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
-        {"type": "action_result", "step": 3, "data": {"status": "done"}},
     ])
 
     result = await execute_run(run, sender, queue)
     summary = result.to_dict()["summary"]
 
-    assert summary["passed"] == 2
+    assert summary["passed"] == 1
     assert summary["failed"] == 1
+    assert summary["skipped"] == 1
     assert summary["total"] == 3
+    assert result.status == RunStatus.ABORTED
 
 
 @pytest.mark.asyncio
@@ -262,18 +264,17 @@ async def test_transient_error_retries():
 
 
 @pytest.mark.asyncio
-async def test_graceful_degradation():
-    """Errors don't abort remaining steps — all steps execute."""
+async def test_stop_on_failure_element_not_found():
+    """element_not_found aborts run — remaining steps skipped."""
     steps = [_make_step(1), _make_step(2)]
     run = ExecutionRun("r-graceful", "s1", steps)
     sender = FakeSender()
     queue = _q([
         {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
-        {"type": "action_result", "step": 2, "data": {"status": "done"}},
     ])
 
     result = await execute_run(run, sender, queue)
-    assert result.status == RunStatus.COMPLETED
+    assert result.status == RunStatus.ABORTED
     assert result.results[0].status == StepStatus.FAILED
-    assert result.results[1].status == StepStatus.PASSED
-    assert len(result.results) == 2  # both steps executed
+    assert result.results[1].status == StepStatus.SKIPPED
+    assert len(result.results) == 2

@@ -183,9 +183,6 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                    for i, s in enumerate(run.steps)],
     })
 
-    consecutive_errors = 0
-    max_consecutive_errors = 2  # abort after 2 consecutive hard errors
-
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
@@ -247,27 +244,19 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             if on_step_complete:
                 on_step_complete(step, result)
 
-            if result.status == StepStatus.FAILED:
-                logger.warning("Step %d failed: %s", i + 1, result.error)
-                consecutive_errors = 0  # failures are expected, reset counter
-
-            elif result.status == StepStatus.ERROR:
-                consecutive_errors += 1
-                logger.error("Step %d error (%d consecutive): %s",
-                             i + 1, consecutive_errors, result.error)
-                if consecutive_errors >= max_consecutive_errors:
-                    logger.error("Aborting run: %d consecutive errors", consecutive_errors)
-                    for j in range(i + 1, len(run.steps)):
-                        skip = StepResult(run.steps[j].get("step_number", j + 1))
-                        skip.status = StepStatus.SKIPPED
-                        skip.error = "Skipped: consecutive errors indicate systemic failure"
-                        run.results.append(skip)
-                        if on_step_complete:
-                            on_step_complete(run.steps[j], skip)
-                    run.status = RunStatus.ABORTED
-                    break
-            else:
-                consecutive_errors = 0
+            # Stop on failure: subsequent steps depend on previous ones
+            if result.status in (StepStatus.FAILED, StepStatus.ERROR):
+                logger.warning("Step %d %s — aborting remaining steps: %s",
+                               i + 1, result.status.value, result.error)
+                for j in range(i + 1, len(run.steps)):
+                    skip = StepResult(run.steps[j].get("step_number", j + 1))
+                    skip.status = StepStatus.SKIPPED
+                    skip.error = f"Skipped: step {i + 1} {result.status.value}"
+                    run.results.append(skip)
+                    if on_step_complete:
+                        on_step_complete(run.steps[j], skip)
+                run.status = RunStatus.ABORTED
+                break
 
         if run.status != RunStatus.ABORTED:
             run.status = RunStatus.COMPLETED

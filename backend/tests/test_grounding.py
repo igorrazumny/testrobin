@@ -15,6 +15,7 @@ from backend.grounding import (
     record_failure,
     score_match,
     vision_fallback,
+    vision_locate,
     vision_validate_completion,
 )
 
@@ -263,6 +264,61 @@ def test_vision_fallback_api_error():
         result = vision_fallback("base64data", "Save")
         assert result["found"] is False
         assert "timeout" in result.get("error", "")
+
+
+# --- Vision locate (coordinate-based) ---
+
+
+def test_vision_locate_found():
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "found": True, "x": 450, "y": 320,
+            "confidence": 0.92, "description": "Text input with placeholder",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_locate("base64data", "Ask me anything input",
+                               viewport={"width": 1440, "height": 900})
+        assert result["found"] is True
+        assert result["x"] == 450
+        assert result["y"] == 320
+        assert result["confidence"] == 0.92
+
+
+def test_vision_locate_not_found():
+    mock_response = MagicMock()
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": json.dumps({
+            "found": False, "hint": "below",
+            "confidence": 0.8, "description": "Element likely below fold",
+        })}}],
+    }
+    mock_response.raise_for_status = MagicMock()
+
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", return_value=mock_response):
+        result = vision_locate("base64data", "Submit button")
+        assert result["found"] is False
+        assert result["hint"] == "below"
+
+
+def test_vision_locate_no_api_key():
+    with patch("backend.grounding.OPENAI_API_KEY", ""):
+        result = vision_locate("base64data", "Some button")
+        assert result["found"] is False
+        assert "No API key" in result.get("error", "")
+
+
+def test_vision_locate_api_error():
+    with patch("backend.grounding.OPENAI_API_KEY", "test-key"), \
+         patch("backend.grounding.requests.post", side_effect=Exception("connection reset")):
+        result = vision_locate("base64data", "Save")
+        assert result["found"] is False
+        assert "connection reset" in result.get("error", "")
 
 
 # --- AI Completion Validation (streaming detection) ---
