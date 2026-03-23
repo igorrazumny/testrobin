@@ -264,6 +264,22 @@ function findElement(target) {
     return null;
   }
 
+  // Extract quoted substrings from natural language targets and try those first.
+  // Compiler generates targets like: "text input area with placeholder 'Ask me anything...'"
+  // The actual matchable text is inside the quotes.
+  const quotedParts = [];
+  const quoteRegex = /['"]([^'"]{3,})['"]/g;
+  let qm;
+  while ((qm = quoteRegex.exec(target)) !== null) quotedParts.push(qm[1]);
+  for (const part of quotedParts) {
+    const el = _findElementCore(part);
+    if (el) return el;
+  }
+
+  return _findElementCore(target);
+}
+
+function _findElementCore(target) {
   const targetLower = target.toLowerCase();
   const safe = escapeCSS(target);
 

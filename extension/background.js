@@ -25,7 +25,7 @@ async function getWsUrl() {
 // --- WebSocket Connection ---
 
 async function connect() {
-  if (ws && ws.readyState === WebSocket.OPEN) return;
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   intentionalDisconnect = false;
 
   const url = await getWsUrl();
