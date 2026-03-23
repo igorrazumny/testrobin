@@ -61,13 +61,15 @@ class ExecutionRun:
     """Tracks the full execution of a test case."""
 
     def __init__(self, run_id: str, session_id: str, steps: list[dict],
-                 app_url: str = "", app_id: str = "", title: str = ""):
+                 app_url: str = "", app_id: str = "", title: str = "",
+                 org_id: str = ""):
         self.run_id = run_id
         self.session_id = session_id
         self.steps = steps
         self.app_url = app_url
         self.app_id = app_id
         self.title = title
+        self.org_id = org_id
         self.status = RunStatus.PENDING
         self.results: list[StepResult] = []
         self.current_step = 0

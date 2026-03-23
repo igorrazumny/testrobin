@@ -513,6 +513,8 @@ class CompileTextRequest(BaseModel):
 @app.post("/test-cases/compile-text")
 def compile_text(req: CompileTextRequest, authorization: str = Header(None)):
     """Parse plain-text script into executable steps via AI compilation."""
+    from backend.auth_local import get_current_user
+    user = get_current_user(authorization)
     lines = [l.strip() for l in req.text.strip().splitlines() if l.strip()]
     if not lines:
         return JSONResponse(status_code=400, content={"error": "No steps found in text"})
@@ -528,9 +530,7 @@ def compile_text(req: CompileTextRequest, authorization: str = Header(None)):
     if req.app_id:
         from backend.db import use_db, get_db
         if use_db():
-            from backend.auth_local import get_current_user
             from backend.db.models import TestCase
-            user = get_current_user(authorization)
             db = next(get_db())
             try:
                 tc = TestCase(
@@ -556,6 +556,8 @@ def compile_text(req: CompileTextRequest, authorization: str = Header(None)):
 @app.post("/test-cases/compile-steps")
 def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(None)):
     """Compile pre-parsed steps into executable format (for generated test cases)."""
+    from backend.auth_local import get_current_user
+    user = get_current_user(authorization)
     compiled = compile_steps(req.steps)
     result = {"steps": compiled}
 
@@ -563,9 +565,7 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
     if req.app_id:
         from backend.db import use_db, get_db
         if use_db():
-            from backend.auth_local import get_current_user
             from backend.db.models import TestCase
-            user = get_current_user(authorization)
             db = next(get_db())
             try:
                 tc = TestCase(
@@ -1102,7 +1102,10 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
 @app.get("/runs")
 def list_runs(app_id: str = None, authorization: str = Header(None)):
     """List execution runs, optionally filtered by app_id."""
-    # In-memory runs (always available)
+    from backend.auth_local import get_current_user
+    user = get_current_user(authorization)
+
+    # In-memory runs — filtered by org_id
     in_mem = [{
         "run_id": r.run_id, "session_id": r.session_id,
         "status": r.status.value, "total_steps": len(r.steps),
@@ -1110,15 +1113,13 @@ def list_runs(app_id: str = None, authorization: str = Header(None)):
         "summary": r._summary(),
         "app_id": r.app_id,
         "title": r.title,
-    } for r in active_runs.values()]
+    } for r in active_runs.values() if not r.org_id or r.org_id == user.org_id]
 
     # Merge DB runs (completed runs that left memory)
     from backend.db import use_db, get_db
-    if use_db() and authorization:
-        from backend.auth_local import get_current_user
+    if use_db():
         from backend.db.models import Run as RunModel
         try:
-            user = get_current_user(authorization)
             db = next(get_db())
             try:
                 mem_ids = {r["run_id"] for r in in_mem}

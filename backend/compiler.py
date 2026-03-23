@@ -36,10 +36,16 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
 
     Uses OpenAI API to interpret human-written steps and produce
     structured action objects that the orchestrator can execute.
+    Falls back to rule-based compilation if API is unavailable.
     """
     if not OPENAI_API_KEY:
-        raise RuntimeError("OPENAI_API_KEY not configured — compilation requires AI")
-    return _compile_via_llm(parsed_steps)
+        logger.warning("OPENAI_API_KEY not set — using rule-based fallback")
+        return _compile_via_rules(parsed_steps)
+    try:
+        return _compile_via_llm(parsed_steps)
+    except Exception as exc:
+        logger.error("LLM compilation failed (%s) — falling back to rules", exc)
+        return _compile_via_rules(parsed_steps)
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
@@ -82,13 +88,50 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
         content = content.split("\n", 1)[1]
         content = content.rsplit("```", 1)[0]
 
-    compiled = json.loads(content)
+    try:
+        compiled = json.loads(content)
+    except (json.JSONDecodeError, ValueError) as exc:
+        logger.error("LLM returned invalid JSON (%s) — falling back to rules", exc)
+        return _compile_via_rules(parsed_steps)
 
     # Validate structure
     if not isinstance(compiled, list):
-        raise ValueError("LLM returned non-list response")
+        logger.error("LLM returned non-list response — falling back to rules")
+        return _compile_via_rules(parsed_steps)
 
     return [_validate_compiled_step(i + 1, s) for i, s in enumerate(compiled)]
+
+
+def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
+    """Lightweight rule-based fallback when LLM is unavailable."""
+    ACTION_KEYWORDS = {
+        "click": ["click", "press", "tap", "select", "choose", "check", "uncheck", "toggle"],
+        "type": ["type", "enter", "input", "fill", "write"],
+        "navigate": ["navigate", "go to", "open", "visit", "browse", "url"],
+        "scroll": ["scroll"],
+        "wait": ["wait", "pause", "delay"],
+        "verify": ["verify", "check", "confirm", "assert", "ensure", "validate", "expect", "see", "should"],
+        "clear": ["clear", "erase", "remove", "delete"],
+        "select": ["select from", "dropdown", "pick from", "choose from"],
+    }
+    compiled = []
+    for step in parsed_steps:
+        desc = step.get("description", "").lower()
+        action_type = "click"  # default
+        for action, keywords in ACTION_KEYWORDS.items():
+            if any(kw in desc for kw in keywords):
+                action_type = action
+                break
+        compiled.append({
+            "step_number": step.get("step_number", len(compiled) + 1),
+            "intent": step.get("description", ""),
+            "action_type": action_type,
+            "target": step.get("description", ""),
+            "value": step.get("test_data"),
+            "expected_result": step.get("expected_result", ""),
+            "test_data": step.get("test_data"),
+        })
+    return compiled
 
 
 def _validate_compiled_step(step_number: int, step: dict) -> dict:
