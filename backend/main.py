@@ -1107,7 +1107,7 @@ def list_runs(app_id: str = None, authorization: str = Header(None)):
         "summary": r._summary(),
         "app_id": r.app_id,
         "title": r.title,
-    } for r in active_runs.values() if not r.org_id or r.org_id == user.org_id]
+    } for r in active_runs.values() if r.org_id == user.org_id]
 
     # Merge DB runs (completed runs that left memory)
     from backend.db import use_db, get_db

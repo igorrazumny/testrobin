@@ -107,13 +107,13 @@ def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
     # Ordered most-specific first to avoid shadowing
     ACTION_KEYWORDS = [
         ("select", ["select from", "dropdown", "pick from", "choose from"]),
-        ("verify", ["verify", "confirm", "assert", "ensure", "validate", "expect", "should see", "should be"]),
+        ("verify", ["verify", "confirm", "assert", "ensure", "validate", "expect", "should see", "should be", "check that", "check if", "check whether"]),
         ("navigate", ["navigate", "go to", "open", "visit", "browse", "url"]),
         ("type", ["type", "enter", "input", "fill", "write"]),
         ("scroll", ["scroll"]),
         ("wait", ["wait", "pause", "delay"]),
         ("clear", ["clear", "erase"]),
-        ("click", ["click", "press", "tap", "check", "uncheck", "toggle"]),
+        ("click", ["click", "press", "tap", "check the checkbox", "check the box", "uncheck", "toggle"]),
     ]
     compiled = []
     for step in parsed_steps:

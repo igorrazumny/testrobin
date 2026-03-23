@@ -110,6 +110,21 @@ def test_rule_fallback_detects_action_types():
     assert result[5]["action_type"] == "click"
 
 
+def test_check_keyword_disambiguation():
+    """'Check that...' = verify, 'Check the checkbox' = click."""
+    with patch("backend.compiler.OPENAI_API_KEY", ""):
+        result = compile_steps([
+            _step("Check that the login form is visible", num=1),
+            _step("Check the Terms checkbox", num=2),
+            _step("Check if the status shows active", num=3),
+            _step("Check the box for newsletter", num=4),
+        ])
+    assert result[0]["action_type"] == "verify"   # "check that" → verify
+    assert result[1]["action_type"] == "click"     # "check the checkbox" → click
+    assert result[2]["action_type"] == "verify"    # "check if" → verify
+    assert result[3]["action_type"] == "click"     # "check the box" → click
+
+
 def test_llm_failure_falls_back_to_rules():
     """When LLM call fails, compile_steps falls back to rules."""
     with patch("backend.compiler.OPENAI_API_KEY", "test-key"):
