@@ -4,8 +4,8 @@
 FROM node:20-slim AS jsx-build
 WORKDIR /build
 RUN npm install @babel/cli @babel/core @babel/preset-react @babel/plugin-transform-optional-chaining
-COPY dashboard/app.js .
-RUN npx babel app.js --presets=@babel/preset-react --plugins=@babel/plugin-transform-optional-chaining -o app.compiled.js
+COPY dashboard/app.jsx .
+RUN npx babel app.jsx --presets=@babel/preset-react --plugins=@babel/plugin-transform-optional-chaining -o app.compiled.js
 
 # Stage 2: Python app
 FROM python:3.11-slim

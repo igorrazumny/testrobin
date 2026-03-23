@@ -1268,5 +1268,11 @@ function CreateApplicationForm({ onCreated, onCancel }) {
   );
 }
 
-const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(<ErrorBoundary><App /></ErrorBoundary>);
+// Browser rendering (guarded for test environment)
+const _rootEl = typeof document !== 'undefined' && document.getElementById("root");
+if (_rootEl) ReactDOM.createRoot(_rootEl).render(<ErrorBoundary><App /></ErrorBoundary>);
+
+// Expose components for testing (in browser, top-level functions are already on window)
+if (typeof globalThis !== 'undefined') {
+  Object.assign(globalThis, { App, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
+}

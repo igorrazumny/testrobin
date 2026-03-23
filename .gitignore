@@ -10,4 +10,5 @@ dist/
 deploy/cloudrun-env.yaml
 package.json
 package-lock.json
+!dashboard/package.json
 dashboard/app.compiled.js
