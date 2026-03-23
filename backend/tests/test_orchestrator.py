@@ -1,19 +1,26 @@
 """Tests for AI orchestrator — agentic loop."""
 
 import asyncio
+from unittest.mock import patch
 
 import pytest
 
 from backend.orchestrator import (
+    ACTION_TIMEOUTS,
     ExecutionRun,
+    PERMANENT_ERRORS,
     RunStatus,
     StepResult,
     StepStatus,
+    TRANSIENT_ERRORS,
+    VALID_ACTIONS,
+    VISION_ACTIONS,
     execute_run,
 )
 
 
-def _make_step(num, action="click", target="button", value=None, expected=""):
+def _make_step(num, action="navigate", target="https://example.com",
+               value=None, expected=""):
     return {
         "step_number": num,
         "intent": f"Step {num}",
@@ -39,14 +46,51 @@ def _q(responses):
     return q
 
 
+# --- Screenshot + vision helpers for vision-path tests ---
+
+_FAKE_VIEWPORT = {
+    "width": 1920, "height": 1080,
+    "scrollX": 0, "scrollY": 0,
+    "pageWidth": 1920, "pageHeight": 3000,
+    "devicePixelRatio": 2,
+}
+
+
+def _ss(step):
+    """Screenshot result message for a step."""
+    return {
+        "type": "screenshot_result", "step": step,
+        "data": {"screenshot": "data:image/png;base64,AAAA", "viewport": _FAKE_VIEWPORT},
+    }
+
+
+def _ar(step, status="done", **extra):
+    """Action result message for a step."""
+    return {"type": "action_result", "step": step, "data": {"status": status, **extra}}
+
+
+def _vision_found(x=500, y=300, conf=0.95):
+    """Mock return for vision_locate — element found."""
+    return {"found": True, "x": x, "y": y, "confidence": conf,
+            "description": "Found the element"}
+
+
+def _vision_not_found(hint="below"):
+    """Mock return for vision_locate — element not visible."""
+    return {"found": False, "hint": hint, "confidence": 0.0,
+            "description": "Element not visible"}
+
+
+# ====================================================================
+# Run-level behavior tests (use navigate — direct path, no vision mock)
+# ====================================================================
+
 @pytest.mark.asyncio
 async def test_single_step_pass():
     steps = [_make_step(1)]
     run = ExecutionRun("r1", "s1", steps)
     sender = FakeSender()
-    queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
-    ])
+    queue = _q([_ar(1)])
 
     result = await execute_run(run, sender, queue)
 
@@ -61,14 +105,10 @@ async def test_single_step_pass():
 
 @pytest.mark.asyncio
 async def test_multi_step_all_pass():
-    steps = [_make_step(1), _make_step(2, action="type", value="hello"), _make_step(3)]
+    steps = [_make_step(1), _make_step(2), _make_step(3)]
     run = ExecutionRun("r2", "s1", steps)
     sender = FakeSender()
-    queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
-        {"type": "action_result", "step": 2, "data": {"status": "done"}},
-        {"type": "action_result", "step": 3, "data": {"status": "done"}},
-    ])
+    queue = _q([_ar(1), _ar(2), _ar(3)])
 
     result = await execute_run(run, sender, queue)
 
@@ -85,9 +125,9 @@ async def test_step_failure_aborts_remaining():
     run = ExecutionRun("r3", "s1", steps)
     sender = FakeSender()
     queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
-        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
-        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "not found"}},
+        _ar(1, "error", error="not found"),
+        _ar(1, "error", error="not found"),
+        _ar(1, "error", error="not found"),
     ])
 
     result = await execute_run(run, sender, queue)
@@ -105,8 +145,8 @@ async def test_step_retry_then_pass():
     run = ExecutionRun("r4", "s1", steps)
     sender = FakeSender()
     queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "flaky"}},
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
+        _ar(1, "error", error="flaky"),
+        _ar(1),
     ])
 
     result = await execute_run(run, sender, queue)
@@ -122,15 +162,13 @@ async def test_element_not_found_permanent():
     steps = [_make_step(1)]
     run = ExecutionRun("r5", "s1", steps)
     sender = FakeSender()
-    queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
-    ])
+    queue = _q([_ar(1, "element_not_found")])
 
     result = await execute_run(run, sender, queue)
 
     assert result.results[0].status == StepStatus.FAILED
     assert "element_not_found" in result.results[0].error
-    assert result.results[0].retries == 0  # no retry for permanent errors
+    assert result.results[0].retries == 0
 
 
 @pytest.mark.asyncio
@@ -140,10 +178,10 @@ async def test_run_summary():
     run = ExecutionRun("r6", "s1", steps)
     sender = FakeSender()
     queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
-        {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
-        {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
-        {"type": "action_result", "step": 2, "data": {"status": "error", "error": "x"}},
+        _ar(1),
+        _ar(2, "error", error="x"),
+        _ar(2, "error", error="x"),
+        _ar(2, "error", error="x"),
     ])
 
     result = await execute_run(run, sender, queue)
@@ -157,23 +195,156 @@ async def test_run_summary():
 
 
 @pytest.mark.asyncio
-async def test_command_format():
-    steps = [_make_step(1, action="type", target="username field", value="admin")]
-    run = ExecutionRun("r7", "s1", steps)
+async def test_transient_error_retries():
+    """Transient errors (network) should be retried with backoff."""
+    steps = [_make_step(1)]
+    run = ExecutionRun("r-trans", "s1", steps)
     sender = FakeSender()
     queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
+        _ar(1, "error", error="network issue"),
+        _ar(1),
     ])
 
-    await execute_run(run, sender, queue)
+    result = await execute_run(run, sender, queue)
+    assert result.results[0].status == StepStatus.PASSED
+    assert result.results[0].retries == 1
 
-    # Find the execute_action message (start_run is sent first)
-    cmd = next(m for m in sender.sent if m["type"] == "execute_action")
-    assert cmd["step"] == 1
-    assert cmd["action"]["action_type"] == "type"
-    assert cmd["action"]["target"] == "username field"
-    assert cmd["action"]["value"] == "admin"
 
+@pytest.mark.asyncio
+async def test_stop_on_failure_element_not_found():
+    """element_not_found aborts run — remaining steps skipped."""
+    steps = [_make_step(1), _make_step(2)]
+    run = ExecutionRun("r-graceful", "s1", steps)
+    sender = FakeSender()
+    queue = _q([_ar(1, "element_not_found")])
+
+    result = await execute_run(run, sender, queue)
+    assert result.status == RunStatus.ABORTED
+    assert result.results[0].status == StepStatus.FAILED
+    assert result.results[1].status == StepStatus.SKIPPED
+    assert len(result.results) == 2
+
+
+# ====================================================================
+# Vision path tests (click/type/select/clear use screenshot + AI locate)
+# ====================================================================
+
+@pytest.mark.asyncio
+async def test_vision_step_pass():
+    """Vision path: screenshot → locate → click_at → done."""
+    with patch("backend.orchestrator.vision_locate",
+               return_value=_vision_found(x=500, y=300)) as mock_locate, \
+         patch("backend.orchestrator.BACKOFF_BASE", 0.0):
+        steps = [_make_step(1, action="click", target="Login button")]
+        run = ExecutionRun("rv1", "s1", steps)
+        sender = FakeSender()
+        queue = _q([_ss(1), _ar(1)])
+
+        result = await execute_run(run, sender, queue)
+
+        assert result.status == RunStatus.COMPLETED
+        assert result.results[0].status == StepStatus.PASSED
+        mock_locate.assert_called_once()
+        types = [m["type"] for m in sender.sent]
+        assert "take_screenshot" in types
+        assert "click_at" in types
+
+
+@pytest.mark.asyncio
+async def test_vision_type_sends_value():
+    """Vision path: type_at includes the value to type."""
+    with patch("backend.orchestrator.vision_locate",
+               return_value=_vision_found(x=400, y=200)), \
+         patch("backend.orchestrator.BACKOFF_BASE", 0.0):
+        steps = [_make_step(1, action="type", target="username field", value="admin")]
+        run = ExecutionRun("rv2", "s1", steps)
+        sender = FakeSender()
+        queue = _q([_ss(1), _ar(1)])
+
+        result = await execute_run(run, sender, queue)
+
+        assert result.status == RunStatus.COMPLETED
+        type_msg = next(m for m in sender.sent if m["type"] == "type_at")
+        assert type_msg["value"] == "admin"
+        # DPR=2 → CSS coords = screenshot coords / 2
+        assert type_msg["x"] == 200.0  # 400 / 2
+        assert type_msg["y"] == 100.0  # 200 / 2
+
+
+@pytest.mark.asyncio
+async def test_vision_scroll_and_find():
+    """When vision says 'down', scroll down and find element."""
+    with patch("backend.orchestrator.vision_locate",
+               side_effect=[
+                   _vision_not_found(hint="down"),
+                   _vision_found(x=600, y=400),
+               ]) as mock_locate, \
+         patch("backend.orchestrator.BACKOFF_BASE", 0.0):
+        steps = [_make_step(1, action="click", target="Footer link")]
+        run = ExecutionRun("rv3", "s1", steps)
+        sender = FakeSender()
+        queue = _q([
+            _ss(1),                                          # initial screenshot
+            {"type": "scroll_result", "step": 1,             # scroll response
+             "data": {"changed": True, "scrollX": 0, "scrollY": 1080}},
+            _ss(1),                                          # post-scroll screenshot
+            _ar(1),                                          # click result
+        ])
+
+        result = await execute_run(run, sender, queue)
+
+        assert result.status == RunStatus.COMPLETED
+        assert result.results[0].status == StepStatus.PASSED
+        assert mock_locate.call_count == 2
+        types = [m["type"] for m in sender.sent]
+        assert "scroll_viewport" in types
+
+
+@pytest.mark.asyncio
+async def test_vision_not_found_fails():
+    """When vision can't find element after all retries, step fails."""
+    with patch("backend.orchestrator.vision_locate",
+               return_value=_vision_not_found(hint="down")), \
+         patch("backend.orchestrator.BACKOFF_BASE", 0.0):
+        steps = [_make_step(1, action="click", target="Search button")]
+        run = ExecutionRun("rv4", "s1", steps)
+        sender = FakeSender()
+        # Need screenshots for each retry + scroll attempts (all hit page boundary)
+        msgs = []
+        for _ in range(3):  # 3 attempts (1 + MAX_RETRIES)
+            msgs.append(_ss(1))  # initial screenshot
+            # Scroll attempts — all report no change (boundary hit per direction)
+            for _ in range(4):  # down, right, up, left
+                msgs.append({"type": "scroll_result", "step": 1,
+                             "data": {"changed": False, "scrollX": 0, "scrollY": 0}})
+        queue = _q(msgs)
+
+        result = await execute_run(run, sender, queue)
+
+        assert result.status == RunStatus.ABORTED
+        assert result.results[0].status == StepStatus.FAILED
+        assert "element_not_found" in result.results[0].error
+
+
+@pytest.mark.asyncio
+async def test_navigate_bypasses_vision():
+    """Navigate action uses direct path, not vision."""
+    steps = [_make_step(1, action="navigate", target="https://example.com")]
+    run = ExecutionRun("rv5", "s1", steps)
+    sender = FakeSender()
+    queue = _q([_ar(1)])
+
+    result = await execute_run(run, sender, queue)
+
+    assert result.status == RunStatus.COMPLETED
+    types = [m["type"] for m in sender.sent]
+    assert "execute_action" in types
+    assert "take_screenshot" not in types
+
+
+# ====================================================================
+# Data model + config tests (unchanged)
+# ====================================================================
 
 @pytest.mark.asyncio
 async def test_step_result_to_dict():
@@ -230,51 +401,22 @@ def test_get_run_not_found():
 
 def test_action_timeouts_config():
     """Verify per-action timeout configuration."""
-    from backend.orchestrator import ACTION_TIMEOUTS, VALID_ACTIONS
-    # Every valid action has a timeout
     assert VALID_ACTIONS == set(ACTION_TIMEOUTS.keys())
-    # Fast actions have shorter timeouts
     assert ACTION_TIMEOUTS["click"] < ACTION_TIMEOUTS["navigate"]
     assert ACTION_TIMEOUTS["clear"] < ACTION_TIMEOUTS["verify"]
 
 
 def test_error_classification():
     """Verify error classification sets."""
-    from backend.orchestrator import TRANSIENT_ERRORS, PERMANENT_ERRORS
-    # No overlap between transient and permanent
     assert not TRANSIENT_ERRORS & PERMANENT_ERRORS
     assert "element_not_found" in PERMANENT_ERRORS
     assert "timeout" in TRANSIENT_ERRORS
 
 
-@pytest.mark.asyncio
-async def test_transient_error_retries():
-    """Transient errors (network) should be retried with backoff."""
-    steps = [_make_step(1)]
-    run = ExecutionRun("r-trans", "s1", steps)
-    sender = FakeSender()
-    queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "error", "error": "network issue"}},
-        {"type": "action_result", "step": 1, "data": {"status": "done"}},
-    ])
-
-    result = await execute_run(run, sender, queue)
-    assert result.results[0].status == StepStatus.PASSED
-    assert result.results[0].retries == 1
-
-
-@pytest.mark.asyncio
-async def test_stop_on_failure_element_not_found():
-    """element_not_found aborts run — remaining steps skipped."""
-    steps = [_make_step(1), _make_step(2)]
-    run = ExecutionRun("r-graceful", "s1", steps)
-    sender = FakeSender()
-    queue = _q([
-        {"type": "action_result", "step": 1, "data": {"status": "element_not_found"}},
-    ])
-
-    result = await execute_run(run, sender, queue)
-    assert result.status == RunStatus.ABORTED
-    assert result.results[0].status == StepStatus.FAILED
-    assert result.results[1].status == StepStatus.SKIPPED
-    assert len(result.results) == 2
+def test_vision_actions_config():
+    """Vision actions are a subset of valid actions."""
+    assert VISION_ACTIONS <= VALID_ACTIONS
+    assert "click" in VISION_ACTIONS
+    assert "type" in VISION_ACTIONS
+    assert "navigate" not in VISION_ACTIONS
+    assert "wait" not in VISION_ACTIONS
