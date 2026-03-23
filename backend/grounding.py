@@ -192,6 +192,12 @@ Rules:
 JSON only — no markdown."""
 
 
+def _safe_format(template: str, **kwargs) -> str:
+    """Format a template with user-supplied values, escaping braces in values."""
+    safe = {k: str(v).replace("{", "{{").replace("}", "}}") for k, v in kwargs.items()}
+    return template.format(**safe)
+
+
 def vision_locate(screenshot_b64: str, target: str,
                   action_type: str = "click", intent: str = "",
                   viewport: dict | None = None,
@@ -205,9 +211,9 @@ def vision_locate(screenshot_b64: str, target: str,
     height = vp.get("height", 1080)
     ctx = f"{context}\n\n" if context else ""
 
-    prompt = VISION_LOCATE_PROMPT.format(
-        context=ctx, target=target, action_type=action_type,
-        intent=intent, width=width, height=height)
+    prompt = _safe_format(VISION_LOCATE_PROMPT,
+                          context=ctx, target=target, action_type=action_type,
+                          intent=intent, width=width, height=height)
 
     try:
         raw = _call_chat(prompt, screenshot_b64=screenshot_b64)
@@ -215,8 +221,9 @@ def vision_locate(screenshot_b64: str, target: str,
         result.setdefault("found", False)
         if result.get("found"):
             result.setdefault("confidence", 0.5)
-            result["x"] = int(result.get("x", 0))
-            result["y"] = int(result.get("y", 0))
+            # Clamp coordinates to viewport bounds
+            result["x"] = max(0, min(int(result.get("x", 0)), width))
+            result["y"] = max(0, min(int(result.get("y", 0)), height))
         return result
     except Exception as e:
         logger.warning("vision_locate failed: %s", e)

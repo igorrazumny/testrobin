@@ -55,6 +55,61 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
+  // --- Vision-based coordinate actions (V2) ---
+
+  if (msg.type === "take_screenshot") {
+    requestScreenshot().then((screenshot) => {
+      const viewport = {
+        width: window.innerWidth,
+        height: window.innerHeight,
+        scrollX: Math.round(window.scrollX),
+        scrollY: Math.round(window.scrollY),
+        pageWidth: document.documentElement.scrollWidth,
+        pageHeight: document.documentElement.scrollHeight,
+        devicePixelRatio: window.devicePixelRatio || 1,
+      };
+      chrome.runtime.sendMessage({
+        source: "content", type: "screenshot_result",
+        step: msg.step || 0, data: { screenshot, viewport },
+      });
+    });
+    sendResponse({ source: "content", type: "screenshot_ack" });
+    return true;
+  }
+
+  if (msg.type === "click_at" || msg.type === "type_at" ||
+      msg.type === "select_at" || msg.type === "clear_at") {
+    const stepNum = msg.step || 0;
+    captureAndExecuteAt(msg).then((result) => {
+      chrome.runtime.sendMessage(
+        { source: "content", type: "action_result", step: stepNum, data: result }
+      );
+    });
+    sendResponse({ source: "content", type: "action_ack" });
+    return true;
+  }
+
+  if (msg.type === "scroll_viewport") {
+    const dir = msg.direction || "down";
+    const beforeX = window.scrollX, beforeY = window.scrollY;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    if (dir === "down") window.scrollBy(0, vh);
+    else if (dir === "up") window.scrollBy(0, -vh);
+    else if (dir === "right") window.scrollBy(vw, 0);
+    else if (dir === "left") window.scrollBy(-vw, 0);
+    // Wait for scroll to settle
+    setTimeout(() => {
+      const changed = (window.scrollX !== beforeX || window.scrollY !== beforeY);
+      chrome.runtime.sendMessage({
+        source: "content", type: "scroll_result",
+        step: msg.step || 0,
+        data: { changed, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
+      });
+    }, 300);
+    sendResponse({ source: "content", type: "scroll_ack" });
+    return true;
+  }
+
   if (msg.type === "hitl_confirm") {
     // INTENTIONAL: Auto-confirm until dashboard HITL UI is implemented.
     // Without this, the orchestrator hangs indefinitely waiting for a
@@ -707,6 +762,47 @@ function requestScreenshot() {
       resolve(resp?.screenshot || null);
     });
   });
+}
+
+// --- Coordinate-Based Actions (Vision V2) ---
+
+async function captureAndExecuteAt(msg) {
+  const x = msg.x, y = msg.y;
+  const el = document.elementFromPoint(x, y);
+  if (!el) {
+    return { status: "element_not_found", note: `No element at (${x}, ${y})` };
+  }
+
+  const speed = getSpeedSettings();
+  if (speed.highlight > 0) await highlightElement(el);
+  const beforeShot = await requestScreenshot();
+  const beforeDom = readPageState();
+
+  let result;
+  if (msg.type === "click_at") {
+    result = doClick(el);
+    if (speed.highlight > 0) await animateClick(el);
+  } else if (msg.type === "type_at") {
+    doClick(el);  // focus first
+    result = doType(el, msg.value);
+  } else if (msg.type === "select_at") {
+    result = doSelect(el, msg.value);
+  } else if (msg.type === "clear_at") {
+    result = doClear(el);
+  }
+
+  removeHighlight(el);
+  await new Promise(r => setTimeout(r, speed.afterAction));
+  const afterShot = await requestScreenshot();
+  const afterDom = readPageState();
+  result.evidence = {
+    before_screenshot: beforeShot,
+    after_screenshot: afterShot,
+    before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
+    after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
+    timestamp: new Date().toISOString(),
+  };
+  return result;
 }
 
 console.log("[TestRobin] Content script loaded on", window.location.href);
