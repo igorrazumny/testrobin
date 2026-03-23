@@ -824,7 +824,8 @@ async def websocket_endpoint(ws: WebSocket):
                 logger.info("%s registered: %s", agent_type.title(), session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
-            elif msg_type in ("action_result", "dom_state", "hitl_response"):
+            elif msg_type in ("action_result", "dom_state", "hitl_response",
+                               "screenshot_result", "scroll_result"):
                 # Route to orchestrator queue
                 queue = session_queues.get(session_id)
                 if queue:
@@ -832,7 +833,13 @@ async def websocket_endpoint(ws: WebSocket):
                 if msg_type == "action_result":
                     logger.info("Action result for step %s: %s",
                                 msg.get("step"), msg.get("data", {}).get("status"))
-                else:
+                elif msg_type == "screenshot_result":
+                    logger.info("Screenshot received for step %s",
+                                msg.get("step"))
+                elif msg_type == "scroll_result":
+                    logger.info("Scroll result for step %s: changed=%s",
+                                msg.get("step"), msg.get("data", {}).get("changed"))
+                elif msg_type == "dom_state":
                     logger.info("DOM state received: %d elements",
                                 msg.get("data", {}).get("elementCount", 0))
 
