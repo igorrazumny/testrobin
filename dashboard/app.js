@@ -2,6 +2,27 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
+// Error boundary — prevents white screen crashes
+class ErrorBoundary extends React.Component {
+  constructor(props) { super(props); this.state = { error: null }; }
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error, info) { console.error("[TestRobin] Render crash:", error, info.componentStack); }
+  render() {
+    if (this.state.error) {
+      return React.createElement("div", { className: "app" },
+        React.createElement("div", { className: "card", style: { borderLeft: "3px solid #dc3545" } },
+          React.createElement("h2", { style: { color: "#dc3545" } }, "Something went wrong"),
+          React.createElement("p", { style: { fontSize: "13px", marginBottom: "12px" } }, String(this.state.error)),
+          React.createElement("button", { className: "btn btn-primary", onClick: () => this.setState({ error: null }) }, "Try Again"),
+          React.createElement("button", { className: "btn btn-secondary", style: { marginLeft: "8px" },
+            onClick: () => window.location.reload() }, "Reload Page")
+        )
+      );
+    }
+    return this.props.children;
+  }
+}
+
 // Randomized placeholder examples — keeps the UI fresh
 const REQUIREMENT_EXAMPLES = [
   "1. User can order a mass-produced lightsaber online\n2. Cart must reject Sith-red crystals for Jedi accounts",
@@ -149,6 +170,8 @@ function App() {
     setSteps(null);
     setRunId(null);
     setRunStatus(null);
+    setError(null);
+    setCompiling(false);
     setActiveTab("script");
   }, []);
 
@@ -967,7 +990,8 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
         body: JSON.stringify({ text, title, app_id: appId || "" }),
       });
       const data = await resp.json();
-      if (data.error) { setError(data.error); return; }
+      if (!resp.ok || data.error) { setError(data.error || data.detail || `Server error (${resp.status})`); return; }
+      if (!Array.isArray(data.steps) || data.steps.length === 0) { setError("Compilation returned no steps"); return; }
       onAccept(data.title, data.steps);
     } catch (e) {
       if (!_signingOut) setError(`Compile failed: ${e.message}`);
@@ -1245,4 +1269,4 @@ function CreateApplicationForm({ onCreated, onCancel }) {
 }
 
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(<App />);
+root.render(<ErrorBoundary><App /></ErrorBoundary>);
