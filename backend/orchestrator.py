@@ -6,9 +6,7 @@ import time
 from enum import Enum
 
 from backend.brainstorm import ask_brainstorm
-from backend.grounding import (learn_selector, lookup_selector, record_failure,
-                                vision_fallback, vision_locate,
-                                vision_validate_completion,
+from backend.grounding import (vision_locate, vision_validate_completion,
                                 vision_validate_response_quality)
 
 logger = logging.getLogger("testrobin")
@@ -136,6 +134,8 @@ PERMANENT_ERRORS = {"element_not_found", "invalid_selector", "action_not_support
 
 # Vision-based element finding: actions that target a UI element
 VISION_ACTIONS = {"click", "type", "select", "clear"}
+# Non-vision actions keep the existing direct path
+# (navigate, wait, verify, scroll)
 
 # Scroll limits for vision locate (viewport scrolls per direction)
 SCROLL_LIMITS = {"down": 15, "right": 5, "left": 1, "up": 1}
@@ -546,38 +546,46 @@ async def _execute_step(
     step: dict, step_index: int, ws_send, ws_receive_queue,
     app_url: str = "", run: "ExecutionRun | None" = None
 ) -> StepResult:
-    """Execute a single step: send command, wait for result, retry on failure."""
-    result = StepResult(step.get("step_number", step_index))
-    result.action_sent = step
-    result.started_at = time.time()
-    result.status = StepStatus.RUNNING
-
+    """Execute a single step — delegates to vision for element-targeting actions."""
     action_type = step.get("action_type", "click")
+
+    # Validate action type
     if action_type not in VALID_ACTIONS:
+        result = StepResult(step.get("step_number", step_index))
+        result.action_sent = step
+        result.started_at = time.time()
         result.status = StepStatus.ERROR
         result.error = f"Invalid action_type: {_sanitize_log(str(action_type))}"
         result.finished_at = time.time()
         return result
 
+    # Vision path: element-targeting actions (click, type, select, clear)
+    if action_type in VISION_ACTIONS:
+        return await _vision_execute_step(
+            step, step_index, ws_send, ws_receive_queue, run=run)
+
+    # Direct path: navigate, wait, verify, scroll — no element finding needed
+    return await _direct_execute_step(
+        step, step_index, ws_send, ws_receive_queue, run=run)
+
+
+async def _direct_execute_step(
+    step: dict, step_index: int, ws_send, ws_receive_queue,
+    run: "ExecutionRun | None" = None,
+) -> StepResult:
+    """Execute a non-vision step (navigate, wait, verify, scroll) via direct command."""
+    result = StepResult(step.get("step_number", step_index))
+    result.action_sent = step
+    result.started_at = time.time()
+    result.status = StepStatus.RUNNING
+
+    action_type = step.get("action_type", "wait")
     target = step.get("target", "")
-
-    # Grounding: look up a previously learned selector
-    grounded_selector = None
-    if app_url and target:
-        cached = lookup_selector(app_url, target)
-        if cached:
-            grounded_selector = cached["selector"]
-            logger.info("Step %d: grounding hit for '%s' -> '%s' (conf=%.2f)",
-                        step_index, _sanitize_log(target),
-                        _sanitize_log(grounded_selector),
-                        cached["confidence"])
-
     step_timeout = ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT)
 
     for attempt in range(MAX_RETRIES + 1):
         result.retries = attempt
 
-        # Exponential backoff on retries
         if attempt > 0:
             delay = BACKOFF_BASE * (2 ** (attempt - 1))
             logger.info("Step %d: backoff %.1fs before retry %d/%d",
@@ -585,14 +593,12 @@ async def _execute_step(
             await asyncio.sleep(delay)
 
         try:
-            # Use grounded selector if available, fall back to original target
-            effective_target = grounded_selector or target
             command = {
                 "type": "execute_action",
                 "step": step.get("step_number", step_index),
                 "action": {
                     "action_type": action_type,
-                    "target": effective_target,
+                    "target": target,
                     "value": step.get("value"),
                 },
             }
@@ -624,8 +630,6 @@ async def _execute_step(
             if status == "done":
                 # AI validation gate for wait/verify steps
                 if action_type == "wait":
-                    # Wait steps: before/after change detection
-                    # "Did new content appear?"
                     baseline = _get_baseline_screenshot(run)
                     ai_ok = _ai_validate_completion(
                         step, step_index, response,
@@ -647,8 +651,6 @@ async def _execute_step(
                             return escalation
 
                 elif action_type == "verify":
-                    # Verify steps: response quality check
-                    # "Is the response meaningful given the user's prompt?"
                     ai_ok = _ai_validate_response_quality(
                         step, step_index, response, run)
                     if ai_ok is None:
@@ -660,42 +662,25 @@ async def _execute_step(
                             ws_send, ws_receive_queue)
                         ai_ok = (decision != "skip")
                     if ai_ok is False:
-                        # For verify, no escalating wait — just fail
                         result.status = StepStatus.FAILED
                         result.error = ("AI validation: response not "
                                         "meaningful for the given prompt")
                         result.finished_at = time.time()
                         return result
 
-                # AI is the sole judge — no scripting-based verification.
-                # AI validation (above) already evaluated wait/verify steps.
-                # For action steps (click/type/scroll), extension "done" = pass.
                 result.status = StepStatus.PASSED
-                # Grounding: learn the selector that worked
-                if app_url and target:
-                    learn_selector(
-                        app_url=app_url, target=target,
-                        selector=effective_target,
-                        strategy="dom" if not grounded_selector else "cached",
-                    )
                 result.finished_at = time.time()
                 return result
 
             elif status in PERMANENT_ERRORS:
-                # Permanent errors: no retry, fail immediately
                 error_msg = (response.get("error")
                              or f"{status}: {step.get('target', '?')}")
                 result.status = StepStatus.FAILED
                 result.error = error_msg
-                # Grounding: record failure + try vision fallback
-                if app_url and target:
-                    record_failure(app_url, target)
-                    _try_vision_fallback(app_url, target, response, result)
                 result.finished_at = time.time()
                 return result
 
             elif status == "failed":
-                # Content script explicitly reported failure (e.g., doVerify)
                 error_msg = response.get("note", response.get("error",
                              f"Action failed: {step.get('target', '?')}"))
                 if attempt < MAX_RETRIES:
@@ -704,8 +689,6 @@ async def _execute_step(
                     continue
                 result.status = StepStatus.FAILED
                 result.error = error_msg
-                if app_url and target:
-                    record_failure(app_url, target)
                 result.finished_at = time.time()
                 return result
 
@@ -717,9 +700,6 @@ async def _execute_step(
                     continue
                 result.status = StepStatus.FAILED
                 result.error = error_msg
-                # Grounding: record failure after all retries exhausted
-                if app_url and target:
-                    record_failure(app_url, target)
                 result.finished_at = time.time()
                 return result
 
@@ -867,31 +847,6 @@ async def _wait_for_hitl_response(
         for m in stashed:
             queue.put_nowait(m)
 
-
-def _try_vision_fallback(app_url: str, target: str, response: dict,
-                         result: StepResult) -> None:
-    """Attempt vision fallback when DOM-based grounding fails.
-
-    If the extension provided a screenshot in the response, use vision AI
-    to find the element. Stores the suggestion in result_data for the
-    next retry or manual review.
-    """
-    evidence = response.get("evidence", {})
-    screenshot = evidence.get("after_screenshot") or evidence.get("before_screenshot")
-    if not screenshot or "," not in screenshot:
-        return
-
-    # Extract base64 data (strip data URL prefix)
-    b64_data = screenshot.split(",", 1)[1]
-    vision_result = vision_fallback(b64_data, target)
-    if vision_result.get("found"):
-        logger.info("Vision fallback found '%s': %s",
-                    _sanitize_log(target),
-                    _sanitize_log(vision_result.get("suggested_selector", "")))
-        # Store vision suggestion in result_data for downstream use
-        if result.result_data is None:
-            result.result_data = {}
-        result.result_data["vision_suggestion"] = vision_result
 
 
 def _get_baseline_screenshot(run) -> str | None:

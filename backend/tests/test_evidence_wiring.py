@@ -13,7 +13,7 @@ from backend.orchestrator import (
 )
 
 
-def _make_step(num, action="click", target="button", value=None, expected=""):
+def _make_step(num, action="navigate", target="https://example.com", value=None, expected=""):
     return {
         "step_number": num,
         "intent": f"Step {num}",

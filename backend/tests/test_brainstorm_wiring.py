@@ -13,10 +13,10 @@ from backend.orchestrator import (
 )
 
 
-def _make_step(num, action="click", target="Next button", value=None):
+def _make_step(num, action="navigate", target="https://example.com", value=None):
     return {
         "step_number": num,
-        "intent": f"Click {target}",
+        "intent": f"Navigate to {target}",
         "action_type": action,
         "target": target,
         "value": value,
@@ -41,11 +41,10 @@ def _q(responses):
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_called_on_failure(mock_lookup, mock_bs):
+async def test_brainstorm_called_on_failure(mock_bs):
     """ask_brainstorm is called when a step fails and app_url is set."""
     mock_bs.return_value = {"suggestions": []}  # no suggestions
-    steps = [_make_step(1, target="Missing btn")]
+    steps = [_make_step(1, target="https://missing.example.com")]
     run = ExecutionRun("r-bs1", "s1", steps, app_url="https://app.example.com")
     sender = FakeSender()
     queue = _q([
@@ -56,14 +55,13 @@ async def test_brainstorm_called_on_failure(mock_lookup, mock_bs):
 
     mock_bs.assert_called_once()
     call_kwargs = mock_bs.call_args
-    assert call_kwargs[1]["target"] == "Missing btn"
+    assert call_kwargs[1]["target"] == "https://missing.example.com"
     assert call_kwargs[1]["app_context"] == "https://app.example.com"
 
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_not_called_without_app_url(mock_lookup, mock_bs):
+async def test_brainstorm_not_called_without_app_url(mock_bs):
     """Brainstorm is NOT called when app_url is empty."""
     steps = [_make_step(1)]
     run = ExecutionRun("r-bs2", "s1", steps)  # no app_url
@@ -78,22 +76,20 @@ async def test_brainstorm_not_called_without_app_url(mock_lookup, mock_bs):
 
 
 @pytest.mark.asyncio
-@patch("backend.orchestrator.learn_selector")
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_suggestion_retried_and_succeeds(mock_lookup, mock_bs, mock_learn):
+async def test_brainstorm_suggestion_retried_and_succeeds(mock_bs):
     """When brainstorm suggests an alternative that works, step passes."""
     mock_bs.return_value = {
         "suggestions": [{
-            "approach": "Try parent container",
-            "action_type": "click",
-            "target": "#submit-form button",
+            "approach": "Try different URL",
+            "action_type": "navigate",
+            "target": "https://app.example.com/alt",
             "confidence": 0.7,
-            "reasoning": "More specific selector",
+            "reasoning": "Alternative path",
         }],
-        "analysis": "Original target too vague",
+        "analysis": "Original target unreachable",
     }
-    steps = [_make_step(1, target="Next")]
+    steps = [_make_step(1, target="https://app.example.com/old")]
     run = ExecutionRun("r-bs3", "s1", steps, app_url="https://app.example.com")
     sender = FakeSender()
     queue = _q([
@@ -109,13 +105,12 @@ async def test_brainstorm_suggestion_retried_and_succeeds(mock_lookup, mock_bs, 
     assert result.results[0].status == StepStatus.PASSED
     # Verify the retry used the brainstorm's suggested target
     actions = [m for m in sender.sent if m.get("type") == "execute_action"]
-    assert actions[-1]["action"]["target"] == "#submit-form button"
+    assert actions[-1]["action"]["target"] == "https://app.example.com/alt"
 
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_suggestion_fails_keeps_original(mock_lookup, mock_bs):
+async def test_brainstorm_suggestion_fails_keeps_original(mock_bs):
     """When brainstorm suggestion also fails, original failure is kept."""
     mock_bs.return_value = {
         "suggestions": [{
@@ -126,7 +121,7 @@ async def test_brainstorm_suggestion_fails_keeps_original(mock_lookup, mock_bs):
             "reasoning": "Maybe not loaded",
         }],
     }
-    steps = [_make_step(1, target="Gone button")]
+    steps = [_make_step(1, target="https://gone.example.com")]
     run = ExecutionRun("r-bs4", "s1", steps, app_url="https://app.example.com")
     sender = FakeSender()
     queue = _q([
@@ -145,8 +140,7 @@ async def test_brainstorm_suggestion_fails_keeps_original(mock_lookup, mock_bs):
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_picks_highest_confidence(mock_lookup, mock_bs):
+async def test_brainstorm_picks_highest_confidence(mock_bs):
     """Brainstorm retry uses the suggestion with highest confidence."""
     mock_bs.return_value = {
         "suggestions": [
@@ -158,8 +152,8 @@ async def test_brainstorm_picks_highest_confidence(mock_lookup, mock_bs):
             },
             {
                 "approach": "High confidence",
-                "action_type": "click",
-                "target": "#best-selector",
+                "action_type": "navigate",
+                "target": "https://app.example.com/best",
                 "confidence": 0.9,
             },
             {
@@ -183,14 +177,13 @@ async def test_brainstorm_picks_highest_confidence(mock_lookup, mock_bs):
     # Should have used the highest confidence target
     actions = [m for m in sender.sent if m.get("type") == "execute_action"]
     retry_cmd = actions[-1]
-    assert retry_cmd["action"]["target"] == "#best-selector"
-    assert retry_cmd["action"]["action_type"] == "click"
+    assert retry_cmd["action"]["target"] == "https://app.example.com/best"
+    assert retry_cmd["action"]["action_type"] == "navigate"
 
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_not_called_on_passed_steps(mock_lookup, mock_bs):
+async def test_brainstorm_not_called_on_passed_steps(mock_bs):
     """Brainstorm is NOT triggered for passing steps."""
     steps = [_make_step(1)]
     run = ExecutionRun("r-bs6", "s1", steps, app_url="https://app.example.com")
@@ -206,8 +199,7 @@ async def test_brainstorm_not_called_on_passed_steps(mock_lookup, mock_bs):
 
 @pytest.mark.asyncio
 @patch("backend.orchestrator.ask_brainstorm")
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_brainstorm_error_history_passed(mock_lookup, mock_bs):
+async def test_brainstorm_error_history_passed(mock_bs):
     """Error message from failed step is passed to brainstorm."""
     mock_bs.return_value = {"suggestions": []}
     steps = [_make_step(1)]

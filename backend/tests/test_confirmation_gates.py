@@ -14,7 +14,7 @@ from backend.orchestrator import (
 )
 
 
-def _make_step(num, action="click", target="button", value=None,
+def _make_step(num, action="navigate", target="https://example.com", value=None,
                intent="", destructive=False):
     step = {
         "step_number": num,
@@ -55,10 +55,9 @@ def test_is_destructive_detection():
 
 
 @pytest.mark.asyncio
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_hitl_confirm_allows_execution(mock_lookup):
+async def test_hitl_confirm_allows_execution():
     """User confirms destructive step -> step executes, decision recorded."""
-    steps = [_make_step(1, target="Delete record")]
+    steps = [_make_step(1, action="navigate", target="Delete record")]
     run = ExecutionRun("r-hg1", "s1", steps)
     sender = FakeSender()
     queue = _q([
@@ -110,10 +109,9 @@ async def test_hitl_take_over_skips_step():
 
 
 @pytest.mark.asyncio
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_non_destructive_no_hitl(mock_lookup):
+async def test_non_destructive_no_hitl():
     """Non-destructive step executes without HITL prompt."""
-    steps = [_make_step(1, target="Login button")]
+    steps = [_make_step(1, target="https://example.com/login")]
     run = ExecutionRun("r-hg4", "s1", steps)
     sender = FakeSender()
     queue = _q([
@@ -142,12 +140,11 @@ async def test_explicit_destructive_flag():
 
 
 @pytest.mark.asyncio
-@patch("backend.orchestrator.lookup_selector", return_value=None)
-async def test_mixed_steps_only_destructive_gated(mock_lookup):
+async def test_mixed_steps_only_destructive_gated():
     """Only destructive steps get HITL prompt, others execute directly."""
     steps = [
-        _make_step(1, target="Login button"),
-        _make_step(2, target="Delete record"),
+        _make_step(1, target="https://example.com/login"),
+        _make_step(2, action="navigate", target="Delete record"),
     ]
     run = ExecutionRun("r-hg6", "s1", steps)
     sender = FakeSender()
