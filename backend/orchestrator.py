@@ -215,10 +215,15 @@ def _format_dom_context(dom_state: dict) -> str:
 async def _capture_dom(run, ws_send, ws_receive_queue) -> str:
     """Capture DOM from extension and cache formatted context on the run.
 
-    Returns cached DOM if URL hasn't changed (same page, no navigate).
+    Returns cached DOM if available (same page, no navigate since last capture).
+    Only sends read_dom when cache is empty (first call or after navigate).
     """
     if not run:
         return ""
+
+    # Return cached DOM if available (invalidated on navigate)
+    if run.dom_context:
+        return run.dom_context
 
     try:
         await ws_send({"type": "read_dom", "step": 0})
@@ -226,16 +231,13 @@ async def _capture_dom(run, ws_send, ws_receive_queue) -> str:
             "dom_state", 0, ws_receive_queue, timeout=5)
         if dom_data is None:
             logger.warning("DOM capture timeout — proceeding without DOM context")
-            return run.dom_context  # return stale cache if available
+            return ""
 
-        current_url = dom_data.get("url", "")
-        # Cache invalidation: new URL = new DOM
-        if current_url != run._dom_url or not run.dom_context:
-            run.dom_context = _format_dom_context(dom_data)
-            run._dom_url = current_url
-            logger.info("DOM captured: %d elements from %s",
-                        dom_data.get("elementCount", 0),
-                        _sanitize_log(current_url))
+        run.dom_context = _format_dom_context(dom_data)
+        run._dom_url = dom_data.get("url", "")
+        logger.info("DOM captured: %d elements from %s",
+                    dom_data.get("elementCount", 0),
+                    _sanitize_log(run._dom_url))
         return run.dom_context
     except Exception as e:
         logger.warning("DOM capture failed: %s — proceeding without", e)
@@ -292,12 +294,11 @@ async def _vision_execute_step(
     target = step.get("target", "")
     step_num = step.get("step_number", step_index)
     intent = step.get("intent", step.get("description", f"Step {step_index}"))
-    context = _build_test_context(run, step_index - 1) if run else ""
 
     # Capture DOM for AI context (cached per URL, refreshed on navigate)
-    dom_ctx = await _capture_dom(run, ws_send, ws_receive_queue)
-    if dom_ctx:
-        context = context + "\n\n" + dom_ctx if context else dom_ctx
+    # DOM is included via _build_test_context → run.dom_context
+    await _capture_dom(run, ws_send, ws_receive_queue)
+    context = _build_test_context(run, step_index - 1) if run else ""
 
     for attempt in range(MAX_RETRIES + 1):
         result.retries = attempt
