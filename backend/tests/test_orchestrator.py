@@ -8,6 +8,7 @@ import pytest
 from backend.orchestrator import (
     ACTION_TIMEOUTS,
     ExecutionRun,
+    MAX_CONSECUTIVE_FAILURES,
     PERMANENT_ERRORS,
     RunStatus,
     StepResult,
@@ -119,8 +120,8 @@ async def test_multi_step_all_pass():
 
 
 @pytest.mark.asyncio
-async def test_step_failure_aborts_remaining():
-    """When a step fails, remaining steps are skipped and run is aborted."""
+async def test_single_failure_continues():
+    """A single step failure does NOT abort — error tolerance continues."""
     steps = [_make_step(1), _make_step(2)]
     run = ExecutionRun("r3", "s1", steps)
     sender = FakeSender()
@@ -128,14 +129,40 @@ async def test_step_failure_aborts_remaining():
         _ar(1, "error", error="not found"),
         _ar(1, "error", error="not found"),
         _ar(1, "error", error="not found"),
+        _ar(2),  # step 2 executes and passes
+    ])
+
+    result = await execute_run(run, sender, queue)
+
+    assert result.status == RunStatus.COMPLETED
+    assert result.results[0].status == StepStatus.FAILED
+    assert result.results[1].status == StepStatus.PASSED
+    assert result.to_dict()["summary"]["failed"] == 1
+    assert result.to_dict()["summary"]["passed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_consecutive_failures_abort():
+    """Two consecutive failures abort remaining steps."""
+    steps = [_make_step(1), _make_step(2), _make_step(3)]
+    run = ExecutionRun("r3b", "s1", steps)
+    sender = FakeSender()
+    queue = _q([
+        _ar(1, "error", error="not found"),
+        _ar(1, "error", error="not found"),
+        _ar(1, "error", error="not found"),
+        _ar(2, "error", error="also broken"),
+        _ar(2, "error", error="also broken"),
+        _ar(2, "error", error="also broken"),
     ])
 
     result = await execute_run(run, sender, queue)
 
     assert result.status == RunStatus.ABORTED
     assert result.results[0].status == StepStatus.FAILED
-    assert result.results[1].status == StepStatus.SKIPPED
-    assert result.to_dict()["summary"]["failed"] == 1
+    assert result.results[1].status == StepStatus.FAILED
+    assert result.results[2].status == StepStatus.SKIPPED
+    assert result.to_dict()["summary"]["failed"] == 2
     assert result.to_dict()["summary"]["skipped"] == 1
 
 
@@ -173,7 +200,7 @@ async def test_element_not_found_permanent():
 
 @pytest.mark.asyncio
 async def test_run_summary():
-    """Step 2 fails → step 3 skipped (stop-on-failure)."""
+    """Step 2 fails, step 3 still executes (error tolerance)."""
     steps = [_make_step(1), _make_step(2), _make_step(3)]
     run = ExecutionRun("r6", "s1", steps)
     sender = FakeSender()
@@ -182,16 +209,17 @@ async def test_run_summary():
         _ar(2, "error", error="x"),
         _ar(2, "error", error="x"),
         _ar(2, "error", error="x"),
+        _ar(3),  # step 3 executes despite step 2 failure
     ])
 
     result = await execute_run(run, sender, queue)
     summary = result.to_dict()["summary"]
 
-    assert summary["passed"] == 1
+    assert summary["passed"] == 2
     assert summary["failed"] == 1
-    assert summary["skipped"] == 1
+    assert summary["skipped"] == 0
     assert summary["total"] == 3
-    assert result.status == RunStatus.ABORTED
+    assert result.status == RunStatus.COMPLETED
 
 
 @pytest.mark.asyncio
@@ -211,18 +239,47 @@ async def test_transient_error_retries():
 
 
 @pytest.mark.asyncio
-async def test_stop_on_failure_element_not_found():
-    """element_not_found aborts run — remaining steps skipped."""
+async def test_single_element_not_found_continues():
+    """element_not_found is one failure — error tolerance continues."""
     steps = [_make_step(1), _make_step(2)]
     run = ExecutionRun("r-graceful", "s1", steps)
     sender = FakeSender()
-    queue = _q([_ar(1, "element_not_found")])
+    queue = _q([_ar(1, "element_not_found"), _ar(2)])
 
     result = await execute_run(run, sender, queue)
-    assert result.status == RunStatus.ABORTED
+    assert result.status == RunStatus.COMPLETED
     assert result.results[0].status == StepStatus.FAILED
-    assert result.results[1].status == StepStatus.SKIPPED
+    assert result.results[1].status == StepStatus.PASSED
     assert len(result.results) == 2
+
+
+@pytest.mark.asyncio
+async def test_failure_then_pass_resets_counter():
+    """A pass after a failure resets the consecutive counter."""
+    steps = [_make_step(1), _make_step(2), _make_step(3), _make_step(4)]
+    run = ExecutionRun("r-reset", "s1", steps)
+    sender = FakeSender()
+    queue = _q([
+        _ar(1, "element_not_found"),  # step 1 fails (consecutive=1)
+        _ar(2),                        # step 2 passes (consecutive=0)
+        _ar(3, "element_not_found"),  # step 3 fails (consecutive=1)
+        _ar(4),                        # step 4 passes (consecutive=0)
+    ])
+
+    result = await execute_run(run, sender, queue)
+
+    assert result.status == RunStatus.COMPLETED
+    assert result.results[0].status == StepStatus.FAILED
+    assert result.results[1].status == StepStatus.PASSED
+    assert result.results[2].status == StepStatus.FAILED
+    assert result.results[3].status == StepStatus.PASSED
+    assert result.to_dict()["summary"]["passed"] == 2
+    assert result.to_dict()["summary"]["failed"] == 2
+
+
+def test_consecutive_failures_config():
+    """Verify consecutive failures threshold is configured."""
+    assert MAX_CONSECUTIVE_FAILURES >= 2
 
 
 # ====================================================================
@@ -302,7 +359,7 @@ async def test_vision_scroll_and_find():
 
 @pytest.mark.asyncio
 async def test_vision_not_found_fails():
-    """When vision can't find element after all retries, step fails."""
+    """When vision can't find element after all retries, step fails (run continues)."""
     with patch("backend.orchestrator.vision_locate",
                return_value=_vision_not_found(hint="down")), \
          patch("backend.orchestrator.BACKOFF_BASE", 0.0):
@@ -321,7 +378,8 @@ async def test_vision_not_found_fails():
 
         result = await execute_run(run, sender, queue)
 
-        assert result.status == RunStatus.ABORTED
+        # Single failure: error tolerance lets run complete (no more steps to skip)
+        assert result.status == RunStatus.COMPLETED
         assert result.results[0].status == StepStatus.FAILED
         assert "element_not_found" in result.results[0].error
 

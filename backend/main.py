@@ -955,11 +955,6 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     if req.app_id:
         from backend.db import use_db, get_db
         if use_db():
-            from backend.auth_local import get_current_user
-            try:
-                user = get_current_user()
-            except Exception:
-                user = None
             if user:
                 from backend.db.models import Run
                 db = next(get_db())

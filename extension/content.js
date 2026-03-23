@@ -512,41 +512,54 @@ function requestScreenshot() {
 
 async function captureAndExecuteAt(msg) {
   const x = msg.x, y = msg.y;
-  const el = document.elementFromPoint(x, y);
-  if (!el) {
-    return { status: "element_not_found", note: `No element at (${x}, ${y})` };
+
+  // Validate coordinates are within viewport
+  if (typeof x !== "number" || typeof y !== "number" ||
+      x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
+    return { status: "error", note: `Coordinates out of bounds: (${x}, ${y})` };
   }
 
-  const speed = getSpeedSettings();
-  if (speed.highlight > 0) await highlightElement(el);
-  const beforeShot = await requestScreenshot();
-  const beforeDom = readPageState();
+  try {
+    const el = document.elementFromPoint(x, y);
+    if (!el) {
+      return { status: "element_not_found", note: `No element at (${x}, ${y})` };
+    }
 
-  let result;
-  if (msg.type === "click_at") {
-    result = doClick(el);
-    if (speed.highlight > 0) await animateClick(el);
-  } else if (msg.type === "type_at") {
-    doClick(el);  // focus first
-    result = doType(el, msg.value);
-  } else if (msg.type === "select_at") {
-    result = doSelect(el, msg.value);
-  } else if (msg.type === "clear_at") {
-    result = doClear(el);
+    const speed = getSpeedSettings();
+    if (speed.highlight > 0) await highlightElement(el);
+    const beforeShot = await requestScreenshot();
+    const beforeDom = readPageState();
+
+    let result;
+    if (msg.type === "click_at") {
+      result = doClick(el);
+      if (speed.highlight > 0) await animateClick(el);
+    } else if (msg.type === "type_at") {
+      doClick(el);  // focus first
+      result = doType(el, msg.value);
+    } else if (msg.type === "select_at") {
+      result = doSelect(el, msg.value);
+    } else if (msg.type === "clear_at") {
+      result = doClear(el);
+    } else {
+      return { status: "error", note: `Unknown coordinate action: ${msg.type}` };
+    }
+
+    removeHighlight(el);
+    await new Promise(r => setTimeout(r, speed.afterAction));
+    const afterShot = await requestScreenshot();
+    const afterDom = readPageState();
+    result.evidence = {
+      before_screenshot: beforeShot,
+      after_screenshot: afterShot,
+      before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
+      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
+      timestamp: new Date().toISOString(),
+    };
+    return result;
+  } catch (err) {
+    return { status: "error", note: `captureAndExecuteAt failed: ${err.message}` };
   }
-
-  removeHighlight(el);
-  await new Promise(r => setTimeout(r, speed.afterAction));
-  const afterShot = await requestScreenshot();
-  const afterDom = readPageState();
-  result.evidence = {
-    before_screenshot: beforeShot,
-    after_screenshot: afterShot,
-    before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
-    after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-    timestamp: new Date().toISOString(),
-  };
-  return result;
 }
 
 console.log("[TestRobin] Content script loaded on", window.location.href);
