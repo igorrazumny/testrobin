@@ -268,9 +268,10 @@ function findElement(target) {
   // Compiler generates targets like: "text input area with placeholder 'Ask me anything...'"
   // The actual matchable text is inside the quotes.
   const quotedParts = [];
-  const quoteRegex = /['"]([^'"]{3,})['"]/g;
+  // Match same-quote pairs so contractions like "Don't save" work correctly
+  const quoteRegex = /"([^"]{3,})"|'([^']{3,})'/g;
   let qm;
-  while ((qm = quoteRegex.exec(target)) !== null) quotedParts.push(qm[1]);
+  while ((qm = quoteRegex.exec(target)) !== null) quotedParts.push(qm[1] || qm[2]);
   for (const part of quotedParts) {
     const el = _findElementCore(part);
     if (el) return el;
