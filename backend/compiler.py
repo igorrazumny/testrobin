@@ -104,21 +104,22 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
 
 def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
     """Lightweight rule-based fallback when LLM is unavailable."""
-    ACTION_KEYWORDS = {
-        "click": ["click", "press", "tap", "select", "choose", "check", "uncheck", "toggle"],
-        "type": ["type", "enter", "input", "fill", "write"],
-        "navigate": ["navigate", "go to", "open", "visit", "browse", "url"],
-        "scroll": ["scroll"],
-        "wait": ["wait", "pause", "delay"],
-        "verify": ["verify", "check", "confirm", "assert", "ensure", "validate", "expect", "see", "should"],
-        "clear": ["clear", "erase", "remove", "delete"],
-        "select": ["select from", "dropdown", "pick from", "choose from"],
-    }
+    # Ordered most-specific first to avoid shadowing
+    ACTION_KEYWORDS = [
+        ("select", ["select from", "dropdown", "pick from", "choose from"]),
+        ("verify", ["verify", "confirm", "assert", "ensure", "validate", "expect", "should see", "should be"]),
+        ("navigate", ["navigate", "go to", "open", "visit", "browse", "url"]),
+        ("type", ["type", "enter", "input", "fill", "write"]),
+        ("scroll", ["scroll"]),
+        ("wait", ["wait", "pause", "delay"]),
+        ("clear", ["clear", "erase"]),
+        ("click", ["click", "press", "tap", "check", "uncheck", "toggle"]),
+    ]
     compiled = []
     for step in parsed_steps:
         desc = step.get("description", "").lower()
         action_type = "click"  # default
-        for action, keywords in ACTION_KEYWORDS.items():
+        for action, keywords in ACTION_KEYWORDS:
             if any(kw in desc for kw in keywords):
                 action_type = action
                 break

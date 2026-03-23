@@ -98,12 +98,16 @@ def test_rule_fallback_detects_action_types():
             _step("Type admin in the username field", num=2),
             _step("Verify the dashboard loads", num=3),
             _step("Scroll down to the footer", num=4),
+            _step("Select from the dropdown menu", num=5),
+            _step("Check the Terms checkbox", num=6),
         ])
-    assert len(result) == 4
+    assert len(result) == 6
     assert result[0]["action_type"] == "navigate"
     assert result[1]["action_type"] == "type"
     assert result[2]["action_type"] == "verify"
     assert result[3]["action_type"] == "scroll"
+    assert result[4]["action_type"] == "select"
+    assert result[5]["action_type"] == "click"
 
 
 def test_llm_failure_falls_back_to_rules():

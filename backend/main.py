@@ -866,12 +866,15 @@ class StartRunRequest(BaseModel):
 
 
 @app.post("/runs/start")
-async def start_run(req: StartRunRequest):
+async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     """Start executing compiled steps on a connected extension or agent.
 
     Requires an active WebSocket connection for the given session_id.
     Returns the run_id immediately; execution happens in background.
     """
+    from backend.auth_local import get_current_user
+    user = get_current_user(authorization)
+
     if req.session_id not in active_connections:
         return {"error": f"No session connected: {req.session_id}"}
 
@@ -881,7 +884,8 @@ async def start_run(req: StartRunRequest):
     run_id = str(uuid.uuid4())
     run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps,
                        app_url=req.app_url, app_id=req.app_id,
-                       title=req.title or f"Run {run_id[:8]}")
+                       title=req.title or f"Run {run_id[:8]}",
+                       org_id=user.org_id)
 
     ws = active_connections[req.session_id]
     queue = session_queues.get(req.session_id)
@@ -1079,7 +1083,8 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
             child_id = str(uuid.uuid4())
             child_run_ids.append(child_id)
             run = ExecutionRun(run_id=child_id, session_id=req.session_id,
-                               steps=tc["steps"], app_url=req.app_url)
+                               steps=tc["steps"], app_url=req.app_url,
+                               org_id=user.org_id)
             record = EvidenceRecord(run_id=child_id, title=tc["title"], source_file="batch")
             active_evidence[child_id] = record
             try:
