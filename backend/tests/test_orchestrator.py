@@ -535,6 +535,24 @@ def test_dom_context_in_build_test_context():
     assert "input email" in ctx
 
 
+def test_app_context_in_build_test_context():
+    """Static app context from uploaded docs is included in AI prompts."""
+    run = ExecutionRun("r1", "s1", [_make_step(1)],
+                       app_url="https://pkm.example.com",
+                       app_context="APPLICATION OVERVIEW\nPKM manages process knowledge.")
+    ctx = _build_test_context(run, 0)
+    assert "APPLICATION OVERVIEW" in ctx
+    assert "PKM manages process knowledge" in ctx
+    assert "pkm.example.com" in ctx
+
+
+def test_app_context_empty_not_included():
+    """Empty app_context doesn't add blank lines to context."""
+    run = ExecutionRun("r1", "s1", [_make_step(1)], app_context="")
+    ctx = _build_test_context(run, 0)
+    assert "APPLICATION OVERVIEW" not in ctx
+
+
 @pytest.mark.asyncio
 async def test_vision_step_captures_dom():
     """Vision step sends read_dom and includes DOM context in vision call."""

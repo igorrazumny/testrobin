@@ -62,7 +62,7 @@ class ExecutionRun:
 
     def __init__(self, run_id: str, session_id: str, steps: list[dict],
                  app_url: str = "", app_id: str = "", title: str = "",
-                 org_id: str = ""):
+                 org_id: str = "", app_context: str = ""):
         self.run_id = run_id
         self.session_id = session_id
         self.steps = steps
@@ -70,6 +70,7 @@ class ExecutionRun:
         self.app_id = app_id
         self.title = title
         self.org_id = org_id
+        self.app_context = app_context  # static context from uploaded docs
         self.status = RunStatus.PENDING
         self.results: list[StepResult] = []
         self.current_step = 0
@@ -1020,6 +1021,12 @@ def _build_test_context(run, step_index: int) -> str:
 
     if run.app_url:
         lines.append(f"System under test: {run.app_url}")
+
+    # Include static application context from uploaded documentation
+    if run.app_context:
+        lines.append("")
+        lines.append(run.app_context)
+        lines.append("")
 
     lines.append(f"\nThis test has {len(run.steps)} steps. You are evaluating step {step_index + 1}.")
     lines.append("Here is the full test plan:\n")

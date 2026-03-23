@@ -1,6 +1,7 @@
 """RunRobin Application CRUD — create, list, update, delete applications."""
 
 import hashlib
+import io
 import logging
 import os
 
@@ -9,6 +10,28 @@ from sqlalchemy.orm import Session
 from backend.db.models import Application, ApplicationDocument
 
 logger = logging.getLogger("runrobin")
+
+# --- Context compilation prompt ---
+
+COMPILE_CONTEXT_PROMPT = """You are TestRobin's application context compiler. Given documentation
+about a software application, produce a concise context block that helps an AI tester
+understand and navigate the application.
+
+DOCUMENTS:
+{documents}
+
+Produce a context block with these sections (skip any section if no info available):
+1. APPLICATION OVERVIEW — what the application does, who uses it, key workflows
+2. UI STRUCTURE — main pages/screens, navigation patterns, key UI elements
+3. DATA & TERMINOLOGY — domain-specific terms, data types, field names
+4. TESTING NOTES — known quirks, wait times, auth flows, common failure points
+
+Rules:
+- Be concise — this context is prepended to every AI call during test execution
+- Focus on information that helps locate UI elements and validate outcomes
+- Use specific names (button labels, field names, menu items) when mentioned in docs
+- Maximum 1500 words
+- Plain text only, no markdown headers"""
 
 
 def create_application(db: Session, org_id: str, name: str, url: str = None,
@@ -125,3 +148,103 @@ def delete_document(db: Session, org_id: str, app_id: str, doc_id: str) -> bool:
     db.delete(doc)
     db.commit()
     return True
+
+
+# --- Context compilation ---
+
+def _extract_text(file_path: str, filename: str) -> str:
+    """Extract text content from a document file (PDF, DOCX, or text)."""
+    lower = filename.lower()
+    try:
+        with open(file_path, "rb") as f:
+            raw = f.read()
+    except (FileNotFoundError, OSError) as e:
+        logger.warning("Cannot read doc %s: %s", file_path, e)
+        return ""
+
+    if lower.endswith(".pdf"):
+        import pdfplumber
+        pages = []
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            for page in pdf.pages:
+                text = page.extract_text()
+                if text:
+                    pages.append(text)
+        return "\n\n".join(pages)
+
+    if lower.endswith(".docx"):
+        from docx import Document as DocxDocument
+        doc = DocxDocument(io.BytesIO(raw))
+        return "\n".join(p.text for p in doc.paragraphs if p.text.strip())
+
+    # Plain text / CSV / JSON / anything else — read as UTF-8
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
+
+
+def compile_context(db: Session, org_id: str, app_id: str) -> str | None:
+    """Compile uploaded documents into a static application context.
+
+    Reads all docs for the app, extracts text, calls LLM to produce
+    a concise context block, and saves it to Application.compiled_context.
+    Returns the compiled context string, or None if app not found.
+    """
+    app = get_application(db, org_id, app_id)
+    if not app:
+        return None
+
+    docs = list_documents(db, org_id, app_id)
+    if not docs:
+        # No docs — clear compiled context and return empty
+        app.compiled_context = ""
+        db.commit()
+        return ""
+
+    # Extract text from each document
+    doc_texts = []
+    for doc in docs:
+        path = doc.gcs_uri
+        if not path or not os.path.exists(path):
+            continue
+        text = _extract_text(path, doc.filename)
+        if text.strip():
+            header = f"--- {doc.filename} ({doc.doc_type}) ---"
+            doc_texts.append(f"{header}\n{text[:8000]}")  # cap per doc
+
+    if not doc_texts:
+        app.compiled_context = ""
+        db.commit()
+        return ""
+
+    combined = "\n\n".join(doc_texts)
+    prompt = COMPILE_CONTEXT_PROMPT.format(documents=combined[:30000])
+
+    # Call LLM to compile
+    from backend.grounding import _call_chat
+    try:
+        context = _call_chat(prompt)
+        context = context.strip()
+    except Exception as e:
+        logger.warning("Context compilation LLM call failed: %s", e)
+        # Fallback: use raw doc text truncated
+        context = f"APPLICATION DOCUMENTS:\n{combined[:3000]}"
+
+    # Prepend app metadata
+    header_parts = []
+    if app.name:
+        header_parts.append(f"Application: {app.name}")
+    if app.url:
+        header_parts.append(f"URL: {app.url}")
+    if app.description:
+        header_parts.append(f"Description: {app.description}")
+    if header_parts:
+        context = "\n".join(header_parts) + "\n\n" + context
+
+    app.compiled_context = context
+    db.commit()
+    db.refresh(app)
+    logger.info("Compiled context for app %s: %d chars from %d docs",
+                app_id, len(context), len(doc_texts))
+    return context

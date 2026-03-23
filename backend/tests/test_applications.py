@@ -97,3 +97,77 @@ def test_delete_is_soft(db):
     row = db.query(Application).filter_by(id=app.id).first()
     assert row is not None
     assert row.is_active is False
+
+
+# --- REQ-002: Context compilation tests ---
+
+
+def test_extract_text_plain(tmp_path):
+    """Extract text from a plain text file."""
+    from backend.applications import _extract_text
+    f = tmp_path / "readme.txt"
+    f.write_text("This is a test application.\nIt has two lines.")
+    result = _extract_text(str(f), "readme.txt")
+    assert "test application" in result
+    assert "two lines" in result
+
+
+def test_extract_text_missing_file():
+    """Extract text returns empty for missing files."""
+    from backend.applications import _extract_text
+    result = _extract_text("/nonexistent/file.txt", "file.txt")
+    assert result == ""
+
+
+def test_compile_context_no_docs(db):
+    """Compile context with no documents returns empty string."""
+    from backend.applications import create_application, compile_context
+    from backend.db.models import Organization
+    org = db.query(Organization).first()
+    app = create_application(db, org.id, "EmptyApp", "https://empty.app")
+    result = compile_context(db, org.id, app.id)
+    assert result == ""
+    # Verify saved to DB
+    db.refresh(app)
+    assert app.compiled_context == ""
+
+
+def test_compile_context_with_docs(db, tmp_path):
+    """Compile context reads docs and calls LLM."""
+    from unittest.mock import patch
+    from backend.applications import (
+        create_application, upload_document, compile_context, UPLOAD_ROOT)
+    from backend.db.models import Organization
+    org = db.query(Organization).first()
+    app = create_application(db, org.id, "PKM", "https://pkm.example.com",
+                             "Process Knowledge Manager")
+
+    # Override upload dir to temp
+    with patch("backend.applications.UPLOAD_ROOT", str(tmp_path)):
+        upload_document(db, org.id, app.id, "requirements",
+                        "reqs.txt", b"System has login page with email and password fields.")
+
+    llm_response = "APPLICATION OVERVIEW\nPKM is a process knowledge manager with login."
+    with patch("backend.grounding._call_chat", return_value=llm_response) as mock_chat:
+        result = compile_context(db, org.id, app.id)
+
+    assert "PKM" in result
+    assert "pkm.example.com" in result
+    assert "process knowledge manager with login" in result
+    assert mock_chat.called
+    # Prompt should contain the doc text
+    prompt_arg = mock_chat.call_args[0][0]
+    assert "login page" in prompt_arg
+
+    # Verify saved to DB
+    db.refresh(app)
+    assert app.compiled_context == result
+
+
+def test_compile_context_wrong_app(db):
+    """Compile context returns None for nonexistent app."""
+    from backend.applications import compile_context
+    from backend.db.models import Organization
+    org = db.query(Organization).first()
+    result = compile_context(db, org.id, "nonexistent-id")
+    assert result is None
