@@ -16,7 +16,7 @@ copySessionBtn.addEventListener("click", () => {
   if (id) {
     navigator.clipboard.writeText(id);
     copyFeedback.style.display = "inline";
-    setTimeout(() => { copyFeedback.style.display = "none"; }, 1500);
+    setTimeout(() => { window.close(); }, 400);
   }
 });
 
@@ -53,6 +53,12 @@ connectBtn.addEventListener("click", () => {
         }
         chrome.runtime.sendMessage({ type: "connect" });
         setConnected(true);
+        // Re-check actual status after WebSocket has time to open
+        setTimeout(() => {
+          chrome.runtime.sendMessage({ type: "get_status" }, (s) => {
+            if (s) setConnected(s.connected);
+          });
+        }, 2000);
       });
     }
   });

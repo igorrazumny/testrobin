@@ -364,7 +364,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
             const result = getStepResult(i);
             const ev = result ? getStepEv(result.step_number) : null;
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
-            const stepStatus = result ? (result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
+            const stepStatus = result ? (result.status === "passed" || result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
             const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
 
             return (

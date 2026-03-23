@@ -82,11 +82,11 @@ describe('UnifiedStepView', () => {
     expect(screen.getByText(/Running step 1 of 2/)).toBeDefined();
   });
 
-  test('shows ALL PASSED on success', () => {
+  test('shows ALL PASSED on success (status=passed from backend)', () => {
     render(<UnifiedStepView {...baseProps} runId="abc-123"
       runStatus={{
         status: 'completed', current_step: 2, total_steps: 2,
-        results: [{ step_number: 1, status: 'done' }, { step_number: 2, status: 'done' }],
+        results: [{ step_number: 1, status: 'passed' }, { step_number: 2, status: 'passed' }],
         summary: { passed: 2, failed: 0, total: 2 },
       }} />);
     expect(screen.getByText('ALL PASSED')).toBeDefined();

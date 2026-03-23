@@ -139,8 +139,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "get_status") {
+    const isOpen = ws && ws.readyState === WebSocket.OPEN;
+    // Auto-reconnect if connection was lost (MV3 service worker restart, deploy, etc.)
+    if (!isOpen && !intentionalDisconnect) {
+      connect();
+    }
     sendResponse({
-      connected: ws && ws.readyState === WebSocket.OPEN,
+      connected: isOpen,
       activeTabId: activeTabId,
       sessionId: sessionId,
     });
