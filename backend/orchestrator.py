@@ -7,7 +7,8 @@ from enum import Enum
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import (learn_selector, lookup_selector, record_failure,
-                                vision_fallback, vision_validate_completion,
+                                vision_fallback, vision_locate,
+                                vision_validate_completion,
                                 vision_validate_response_quality)
 
 logger = logging.getLogger("testrobin")
@@ -133,6 +134,13 @@ VALID_ACTIONS = set(ACTION_TIMEOUTS.keys())
 TRANSIENT_ERRORS = {"timeout", "network_error", "connection_lost"}
 PERMANENT_ERRORS = {"element_not_found", "invalid_selector", "action_not_supported"}
 
+# Vision-based element finding: actions that target a UI element
+VISION_ACTIONS = {"click", "type", "select", "clear"}
+
+# Scroll limits for vision locate (viewport scrolls per direction)
+SCROLL_LIMITS = {"down": 15, "right": 5, "left": 1, "up": 1}
+VISION_CONFIDENCE_THRESHOLD = 0.7
+
 # Destructive action keywords that trigger HITL confirmation gates (TR-804)
 DESTRUCTIVE_KEYWORDS = {
     "submit", "delete", "remove", "approve", "reject",
@@ -154,6 +162,252 @@ def _is_destructive(step: dict) -> bool:
     text = (step.get("intent", "") + " " + step.get("target", "")).lower()
     words = set(text.replace("-", " ").replace("_", " ").split())
     return bool(words & DESTRUCTIVE_KEYWORDS)
+
+
+async def _wait_for_message(msg_type: str, step_number: int, queue,
+                            timeout: int = DEFAULT_TIMEOUT) -> dict | None:
+    """Wait for a message of given type matching step_number. Returns None on timeout."""
+    deadline = time.time() + timeout
+    stashed = []
+    try:
+        while time.time() < deadline:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                break
+            try:
+                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            if msg.get("type") == msg_type and msg.get("step") == step_number:
+                return msg.get("data", {})
+            stashed.append(msg)
+        return None
+    finally:
+        for m in stashed:
+            queue.put_nowait(m)
+
+
+async def _vision_execute_step(
+    step: dict, step_index: int, ws_send, ws_receive_queue,
+    run: "ExecutionRun | None" = None,
+) -> StepResult:
+    """Execute an element-targeting step using AI vision.
+
+    Flow: take_screenshot → vision_locate → click_at/type_at/etc → action_result
+    If element not visible, scroll and retry.
+    """
+    result = StepResult(step.get("step_number", step_index))
+    result.action_sent = step
+    result.started_at = time.time()
+    result.status = StepStatus.RUNNING
+
+    action_type = step.get("action_type", "click")
+    target = step.get("target", "")
+    step_num = step.get("step_number", step_index)
+    intent = step.get("intent", step.get("description", f"Step {step_index}"))
+    context = _build_test_context(run, step_index - 1) if run else ""
+
+    for attempt in range(MAX_RETRIES + 1):
+        result.retries = attempt
+        if attempt > 0:
+            delay = BACKOFF_BASE * (2 ** (attempt - 1))
+            logger.info("Step %d: vision retry backoff %.1fs (%d/%d)",
+                        step_index, delay, attempt, MAX_RETRIES)
+            await asyncio.sleep(delay)
+
+        try:
+            # 1. Take screenshot
+            await ws_send({"type": "take_screenshot", "step": step_num})
+            ss_data = await _wait_for_message(
+                "screenshot_result", step_num, ws_receive_queue, timeout=10)
+            if ss_data is None:
+                if attempt < MAX_RETRIES:
+                    continue
+                result.status = StepStatus.ERROR
+                result.error = "Timeout waiting for screenshot"
+                result.finished_at = time.time()
+                return result
+
+            screenshot_b64 = ss_data.get("screenshot", "")
+            viewport = ss_data.get("viewport", {})
+            # Strip data URL prefix if present
+            if "," in screenshot_b64:
+                screenshot_b64 = screenshot_b64.split(",", 1)[1]
+
+            # 2. Vision locate
+            locate_result = vision_locate(
+                screenshot_b64, target, action_type=action_type,
+                intent=intent, viewport=viewport, context=context)
+
+            # 3. If not found, try scrolling
+            if not locate_result.get("found"):
+                locate_result = await _scroll_and_locate(
+                    step_num, target, action_type, intent, context,
+                    locate_result.get("hint", "down"),
+                    ws_send, ws_receive_queue)
+
+            if not locate_result.get("found"):
+                desc = locate_result.get("description", "Element not visible")
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: vision locate failed: %s, retrying",
+                                step_index, _sanitize_log(desc))
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = f"element_not_found: {_sanitize_log(desc)}"
+                result.finished_at = time.time()
+                return result
+
+            confidence = locate_result.get("confidence", 0)
+            if confidence < VISION_CONFIDENCE_THRESHOLD:
+                desc = locate_result.get("description", "")
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: low confidence %.2f: %s, retrying",
+                                step_index, confidence, _sanitize_log(desc))
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = (f"Low confidence ({confidence:.2f}): "
+                                f"{_sanitize_log(desc)}")
+                result.finished_at = time.time()
+                return result
+
+            # 4. Scale coordinates by 1/devicePixelRatio (CSS pixels)
+            dpr = viewport.get("devicePixelRatio", 1) or 1
+            css_x = locate_result["x"] / dpr
+            css_y = locate_result["y"] / dpr
+            logger.info("Step %d: vision found at (%d,%d) screenshot → (%.1f,%.1f) CSS "
+                        "(dpr=%.1f, conf=%.2f): %s",
+                        step_index, locate_result["x"], locate_result["y"],
+                        css_x, css_y, dpr, confidence,
+                        _sanitize_log(locate_result.get("description", "")))
+
+            # 5. Send coordinate-based action
+            coord_msg = {
+                "type": f"{action_type}_at",
+                "step": step_num,
+                "x": css_x,
+                "y": css_y,
+            }
+            if action_type in ("type", "select") and step.get("value"):
+                coord_msg["value"] = step["value"]
+            await ws_send(coord_msg)
+
+            # 6. Wait for action result
+            response = await _wait_for_message(
+                "action_result", step_num, ws_receive_queue,
+                timeout=ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT))
+
+            if response is None:
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: timeout on coordinate action, retrying",
+                                step_index)
+                    continue
+                result.status = StepStatus.ERROR
+                result.error = f"Timeout on {action_type}_at"
+                result.finished_at = time.time()
+                return result
+
+            result.result_data = response
+            status = response.get("status", "unknown")
+
+            if status == "done":
+                result.status = StepStatus.PASSED
+                result.finished_at = time.time()
+                return result
+            elif status in PERMANENT_ERRORS:
+                error_msg = response.get("error") or response.get("note") or status
+                if attempt < MAX_RETRIES:
+                    logger.info("Step %d: %s at coords, retrying", step_index, error_msg)
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = error_msg
+                result.finished_at = time.time()
+                return result
+            else:
+                error_msg = response.get("error") or f"Action status: {status}"
+                if attempt < MAX_RETRIES:
+                    continue
+                result.status = StepStatus.FAILED
+                result.error = error_msg
+                result.finished_at = time.time()
+                return result
+
+        except Exception as e:
+            if attempt < MAX_RETRIES:
+                logger.info("Step %d: vision exception '%s', retrying", step_index, e)
+                continue
+            result.status = StepStatus.ERROR
+            result.error = str(e)
+            result.finished_at = time.time()
+            return result
+
+    result.status = StepStatus.ERROR
+    result.error = "Exhausted retries (vision)"
+    result.finished_at = time.time()
+    return result
+
+
+async def _scroll_and_locate(
+    step_num: int, target: str, action_type: str, intent: str,
+    context: str, hint: str, ws_send, ws_receive_queue,
+) -> dict:
+    """Scroll viewport to find an off-screen element.
+
+    Tries hint direction first, then falls back to other directions.
+    Returns vision_locate result (found=True/False).
+    """
+    # Direction priority: AI hint first, then fallbacks
+    directions = [hint] if hint in SCROLL_LIMITS else ["down"]
+    for d in ("down", "right", "up", "left"):
+        if d not in directions:
+            directions.append(d)
+
+    for direction in directions:
+        max_scrolls = SCROLL_LIMITS.get(direction, 1)
+
+        for scroll_num in range(max_scrolls):
+            # Send scroll command
+            await ws_send({
+                "type": "scroll_viewport",
+                "step": step_num,
+                "direction": direction,
+            })
+            scroll_data = await _wait_for_message(
+                "scroll_result", step_num, ws_receive_queue, timeout=5)
+
+            if scroll_data is None or not scroll_data.get("changed", False):
+                # Hit page boundary, try next direction
+                break
+
+            # Take new screenshot
+            await ws_send({"type": "take_screenshot", "step": step_num})
+            ss_data = await _wait_for_message(
+                "screenshot_result", step_num, ws_receive_queue, timeout=10)
+            if ss_data is None:
+                continue
+
+            screenshot_b64 = ss_data.get("screenshot", "")
+            viewport = ss_data.get("viewport", {})
+            if "," in screenshot_b64:
+                screenshot_b64 = screenshot_b64.split(",", 1)[1]
+
+            locate_result = vision_locate(
+                screenshot_b64, target, action_type=action_type,
+                intent=intent, viewport=viewport, context=context)
+
+            if locate_result.get("found") and \
+               locate_result.get("confidence", 0) >= VISION_CONFIDENCE_THRESHOLD:
+                logger.info("Scroll-and-locate: found after %d %s scroll(s)",
+                            scroll_num + 1, direction)
+                return locate_result
+
+            # If AI gives a different hint, switch direction
+            new_hint = locate_result.get("hint", "")
+            if new_hint and new_hint != direction and new_hint in SCROLL_LIMITS:
+                logger.info("Scroll-and-locate: AI suggests %s instead of %s",
+                            new_hint, direction)
+                break  # outer loop will try other directions
+
+    return {"found": False, "description": "Element not found after scrolling all directions"}
 
 
 async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
