@@ -19,13 +19,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 from backend.brainstorm import ask_brainstorm
-from backend.grounding import (
-    get_cache_stats,
-    learn_selector,
-    lookup_selector,
-    record_failure,
-    vision_fallback,
-)
+from backend.grounding import vision_locate
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
@@ -1300,74 +1294,6 @@ def validate_training_dataset(req: ValidateRequest):
     safe_name = Path(req.dataset_name).name  # strip any path components
     dataset_path = str(DATASET_DIR / safe_name)
     return validate_dataset(dataset_path)
-
-
-# --- Grounding endpoints (TR-203) ---
-
-
-class GroundingLookupRequest(BaseModel):
-    app_url: str
-    target: str
-
-
-@app.post("/grounding/lookup")
-def grounding_lookup(req: GroundingLookupRequest):
-    """Look up a cached selector for a target element."""
-    entry = lookup_selector(req.app_url, req.target)
-    if entry:
-        return {"found": True, **entry}
-    return {"found": False}
-
-
-class GroundingLearnRequest(BaseModel):
-    app_url: str
-    target: str
-    selector: str
-    strategy: str
-    confidence: float = 1.0
-
-
-@app.post("/grounding/learn")
-def grounding_learn(req: GroundingLearnRequest):
-    """Store a successful selector for future use."""
-    entry = learn_selector(
-        app_url=req.app_url,
-        target=req.target,
-        selector=req.selector,
-        strategy=req.strategy,
-        confidence=req.confidence,
-    )
-    return {"stored": True, **entry}
-
-
-class GroundingFailureRequest(BaseModel):
-    app_url: str
-    target: str
-
-
-@app.post("/grounding/failure")
-def grounding_failure(req: GroundingFailureRequest):
-    """Record a selector failure to reduce confidence."""
-    record_failure(req.app_url, req.target)
-    return {"recorded": True}
-
-
-class VisionFallbackRequest(BaseModel):
-    screenshot_b64: str = Field(max_length=10 * 1024 * 1024)  # ~10 MB base64
-    target: str
-
-
-@app.post("/grounding/vision")
-def grounding_vision(req: VisionFallbackRequest):
-    """Use vision AI to describe an element when DOM strategies fail."""
-    result = vision_fallback(req.screenshot_b64, req.target)
-    return result
-
-
-@app.get("/grounding/stats")
-def grounding_stats():
-    """Get grounding cache statistics."""
-    return get_cache_stats()
 
 
 # --- Agent version endpoint (for auto-update checks) ---
