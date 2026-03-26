@@ -1,0 +1,9 @@
+Test Case: ColdVault Basic Chat
+System: https://coldvault.ai
+
+1. Navigate to https://coldvault.ai
+2. Click on the chat input field with placeholder "Ask me anything..."
+3. Type "What is the capital of Switzerland?"
+4. Click the Send button
+5. Wait for the AI response to appear
+6. Verify the response mentions "Bern"
