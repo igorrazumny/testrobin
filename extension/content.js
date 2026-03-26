@@ -410,24 +410,60 @@ function doType(el, value) {
   if (!value && value !== "") {
     return { status: "failed", action_type: "type", note: "no value provided to type" };
   }
-  el.focus();
 
-  // Use execCommand('insertText') — the most reliable way to type into
-  // React 18 controlled inputs. It fires the native events that React's
-  // event delegation actually listens for, updating internal fiber state.
-  // Works for input, textarea, and contenteditable elements.
-  if (el.select) el.select(); // select all to replace existing text
-  const ok = document.execCommand("insertText", false, value);
-
-  if (!ok) {
-    // Fallback for edge cases where execCommand is not supported
-    setNativeValue(el, value);
-    el.dispatchEvent(new InputEvent('input', {
-      bubbles: true, cancelable: true, inputType: 'insertText', data: value
-    }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
+  // Find the actual typeable element — vision coordinates may hit a wrapper div
+  let target = el;
+  const tag = el.tagName.toLowerCase();
+  if (tag !== "input" && tag !== "textarea" && !el.isContentEditable) {
+    // Look for input/textarea inside or nearby
+    const inner = el.querySelector("input, textarea, [contenteditable='true']");
+    if (inner) {
+      target = inner;
+    } else {
+      // Check if clicking activated a different element (e.g., React portals)
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== el) {
+        target = active;
+      }
+    }
   }
-  return { status: "done", action_type: "type", value: value };
+
+  target.focus();
+  // Small delay for React to register focus
+  return new Promise((resolve) => {
+    setTimeout(() => {
+      // Use execCommand('insertText') — fires native events that React's
+      // event delegation listens for, updating internal fiber state.
+      if (target.select) target.select(); // select all to replace existing text
+      const ok = document.execCommand("insertText", false, value);
+
+      if (!ok) {
+        // Fallback for edge cases where execCommand is not supported
+        setNativeValue(target, value);
+        target.dispatchEvent(new InputEvent('input', {
+          bubbles: true, cancelable: true, inputType: 'insertText', data: value
+        }));
+        target.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+
+      // Final fallback: if value still didn't appear, try keyboard events
+      const currentVal = target.value || target.textContent || "";
+      if (!currentVal.includes(value)) {
+        // Simulate keypress events character by character
+        for (const char of value) {
+          target.dispatchEvent(new KeyboardEvent('keydown', { key: char, bubbles: true }));
+          target.dispatchEvent(new KeyboardEvent('keypress', { key: char, bubbles: true }));
+          target.dispatchEvent(new InputEvent('input', {
+            bubbles: true, inputType: 'insertText', data: char
+          }));
+          target.dispatchEvent(new KeyboardEvent('keyup', { key: char, bubbles: true }));
+        }
+      }
+
+      resolve({ status: "done", action_type: "type", value: value,
+                targetTag: target.tagName, targetId: target.id || "" });
+    }, 100);
+  });
 }
 
 function doScroll() {

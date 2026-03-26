@@ -19,10 +19,12 @@ Each step must become a JSON object with these fields:
 - step_number: integer
 - intent: what the step aims to achieve (human-readable)
 - action_type: one of "click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"
-- target: description of the UI element to interact with (label, button text, field name)
+- target: for "navigate" steps this MUST be the full URL (e.g. "https://coldvault.ai"). For other action types, this is the UI element description (label, button text, field name, placeholder text).
 - value: the value to type/select (null if not applicable)
 - expected_result: what should happen after the action
 - test_data: any test data referenced (null if none)
+
+IMPORTANT: For "navigate" action_type, always extract the exact URL from the step text. Never use "URL bar" or "address bar" as target — use the actual URL.
 
 Return ONLY a JSON array of step objects. No explanation, no markdown.
 
@@ -99,7 +101,8 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
         logger.error("LLM returned non-list response — falling back to rules")
         return _compile_via_rules(parsed_steps)
 
-    return [_validate_compiled_step(i + 1, s) for i, s in enumerate(compiled)]
+    return [_validate_compiled_step(i + 1, s, parsed_steps[i] if i < len(parsed_steps) else None)
+            for i, s in enumerate(compiled)]
 
 
 def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
@@ -135,19 +138,33 @@ def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
     return compiled
 
 
-def _validate_compiled_step(step_number: int, step: dict) -> dict:
+def _validate_compiled_step(step_number: int, step: dict, original_step: dict | None = None) -> dict:
     """Validate and normalize a compiled step from LLM output."""
+    import re
     valid_actions = {"click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"}
 
     action_type = step.get("action_type", "click")
     if action_type not in valid_actions:
         action_type = "click"
 
+    target = step.get("target", "")
+
+    # For navigate steps, ensure target is a URL — search everywhere for it
+    if action_type == "navigate":
+        url_match = re.search(r'https?://[^\s"\']+', target)
+        if not url_match:
+            url_match = re.search(r'https?://[^\s"\']+', step.get("intent", ""))
+        if not url_match and original_step:
+            # Last resort: extract from original user-written step description
+            url_match = re.search(r'https?://[^\s"\']+', original_step.get("description", ""))
+        if url_match:
+            target = url_match.group(0)
+
     return {
         "step_number": step.get("step_number", step_number),
         "intent": step.get("intent", ""),
         "action_type": action_type,
-        "target": step.get("target", ""),
+        "target": target,
         "value": step.get("value"),
         "expected_result": step.get("expected_result", ""),
         "test_data": step.get("test_data"),

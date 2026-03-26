@@ -98,7 +98,7 @@ DEPLOY_ARGS=(
 
 # Inject DATABASE_URL from GCP Secret Manager (not hardcoded — read at deploy time)
 SM_FLAG="--set-secrets"
-DEPLOY_ARGS+=("${SM_FLAG}=DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest")
+DEPLOY_ARGS+=("${SM_FLAG}=DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest")
 
 # CRITICAL: Always use --env-vars-file to preserve required env vars.
 # Without this, gcloud run deploy strips all env vars not in the command.

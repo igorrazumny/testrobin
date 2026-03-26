@@ -34,7 +34,7 @@ async function connect() {
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
     sendToBackend({ type: "register", session_id: sessionId });
-    updateBadge("ON", "#4CAF50");
+    updateStatusDot("#4CAF50");
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
     globalThis._keepAlive = setInterval(() => {
@@ -63,6 +63,59 @@ async function connect() {
         runLocked = false;
         console.log("[TestRobin] Run finished — activeTabId unlocked");
       }
+
+      // Handle navigate directly in background — no content script needed
+      if (msg.type === "execute_action" && msg.action && msg.action.action_type === "navigate") {
+        const target = msg.action.target || "";
+        const urlMatch = target.match(/https?:\/\/[^\s"']+/);
+        const url = urlMatch ? urlMatch[0] : target;
+        console.log("[TestRobin] Navigate (background):", url);
+        openAndActivateTab(url).then((tabId) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: msg.step || 0,
+            data: { status: "done", action_type: "navigate", url, note: "opened via background" }
+          });
+        }).catch((err) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: msg.step || 0,
+            data: { status: "failed", action_type: "navigate", error: err.message }
+          });
+        });
+        return;
+      }
+
+      // Handle take_screenshot in background if content script not ready
+      if (msg.type === "take_screenshot") {
+        const stepNum = msg.step || 0;
+        // Try content script first, fall back to background capture
+        if (activeTabId) {
+          chrome.tabs.sendMessage(activeTabId, msg).then((resp) => {
+            // Content script handled it — response sent via content's own sendMessage
+          }).catch(async () => {
+            // Content script not available — capture from background
+            console.log("[TestRobin] Content script not ready, capturing from background");
+            try {
+              const dataUrl = await captureScreenshot();
+              const tab = await chrome.tabs.get(activeTabId);
+              sendToBackend({
+                source: "content", type: "screenshot_result",
+                step: stepNum,
+                data: {
+                  screenshot: dataUrl,
+                  viewport: { width: tab.width || 1024, height: tab.height || 768,
+                              scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
+                }
+              });
+            } catch (err) {
+              console.error("[TestRobin] Background screenshot failed:", err);
+            }
+          });
+          return;
+        }
+      }
+
       routeToContentScript(msg);
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);
@@ -72,7 +125,7 @@ async function connect() {
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
     runLocked = false;  // Clear lock on disconnect
-    updateBadge("OFF", "#F44336");
+    updateStatusDot("#F44336");
     if (typeof _keepAlive !== "undefined") clearInterval(globalThis._keepAlive);
     if (!intentionalDisconnect) {
       setTimeout(connect, 3000);
@@ -140,10 +193,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "get_status") {
     const isOpen = ws && ws.readyState === WebSocket.OPEN;
-    // Auto-reconnect if connection was lost (MV3 service worker restart, deploy, etc.)
-    if (!isOpen && !intentionalDisconnect) {
-      connect();
-    }
     sendResponse({
       connected: isOpen,
       activeTabId: activeTabId,
@@ -295,12 +344,34 @@ async function _doCaptureScreenshot() {
   }
 }
 
-// --- Badge ---
+// --- Status dot (small circle on icon corner) ---
 
-function updateBadge(text, color) {
-  chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color });
+function updateStatusDot(color) {
+  const size = 32;
+  const dotRadius = 6;
+  const canvas = new OffscreenCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+
+  // Load base icon, draw dot on top
+  fetch(chrome.runtime.getURL("icons/icon32.png"))
+    .then(r => r.blob())
+    .then(blob => createImageBitmap(blob))
+    .then(img => {
+      ctx.drawImage(img, 0, 0, size, size);
+      // Small dot in bottom-right corner
+      ctx.beginPath();
+      ctx.arc(size - dotRadius - 1, size - dotRadius - 1, dotRadius, 0, 2 * Math.PI);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      const imageData = ctx.getImageData(0, 0, size, size);
+      chrome.action.setIcon({ imageData: { 32: imageData } });
+    });
+  // Clear any badge text
+  chrome.action.setBadgeText({ text: "" });
 }
 
 // Start disconnected
-updateBadge("OFF", "#F44336");
+updateStatusDot("#F44336");
