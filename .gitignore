@@ -7,7 +7,7 @@ node_modules/
 dist/
 .DS_Store
 *.egg-info/
-deploy/cloudrun-env.yaml
+# deploy/cloudrun-env.yaml — no longer gitignored, secrets moved to Secret Manager
 package.json
 package-lock.json
 !dashboard/package.json

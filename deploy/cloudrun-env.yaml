@@ -1,0 +1,5 @@
+TESTROBIN_ENV: production
+TESTROBIN_LOG_LEVEL: info
+RUNROBIN_USE_DB: "true"
+RUNROBIN_DEV_MODE: "false"
+ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"

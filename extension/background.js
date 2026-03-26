@@ -34,7 +34,7 @@ async function connect() {
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
     sendToBackend({ type: "register", session_id: sessionId });
-    updateBadge("ON", "#4CAF50");
+    updateStatusDot("#4CAF50");
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
     globalThis._keepAlive = setInterval(() => {
@@ -72,7 +72,7 @@ async function connect() {
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
     runLocked = false;  // Clear lock on disconnect
-    updateBadge("OFF", "#F44336");
+    updateStatusDot("#F44336");
     if (typeof _keepAlive !== "undefined") clearInterval(globalThis._keepAlive);
     if (!intentionalDisconnect) {
       setTimeout(connect, 3000);
@@ -140,10 +140,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "get_status") {
     const isOpen = ws && ws.readyState === WebSocket.OPEN;
-    // Auto-reconnect if connection was lost (MV3 service worker restart, deploy, etc.)
-    if (!isOpen && !intentionalDisconnect) {
-      connect();
-    }
     sendResponse({
       connected: isOpen,
       activeTabId: activeTabId,
@@ -295,12 +291,34 @@ async function _doCaptureScreenshot() {
   }
 }
 
-// --- Badge ---
+// --- Status dot (small circle on icon corner) ---
 
-function updateBadge(text, color) {
-  chrome.action.setBadgeText({ text });
-  chrome.action.setBadgeBackgroundColor({ color });
+function updateStatusDot(color) {
+  const size = 32;
+  const dotRadius = 6;
+  const canvas = new OffscreenCanvas(size, size);
+  const ctx = canvas.getContext("2d");
+
+  // Load base icon, draw dot on top
+  fetch(chrome.runtime.getURL("icons/icon32.png"))
+    .then(r => r.blob())
+    .then(blob => createImageBitmap(blob))
+    .then(img => {
+      ctx.drawImage(img, 0, 0, size, size);
+      // Small dot in bottom-right corner
+      ctx.beginPath();
+      ctx.arc(size - dotRadius - 1, size - dotRadius - 1, dotRadius, 0, 2 * Math.PI);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      const imageData = ctx.getImageData(0, 0, size, size);
+      chrome.action.setIcon({ imageData: { 32: imageData } });
+    });
+  // Clear any badge text
+  chrome.action.setBadgeText({ text: "" });
 }
 
 // Start disconnected
-updateBadge("OFF", "#F44336");
+updateStatusDot("#F44336");
