@@ -1,0 +1,21 @@
+Test Case: Multi-AI Chat Test (ColdVault + ChatGPT)
+System: https://coldvault.ai
+
+1. Navigate to https://coldvault.ai
+2. Click on the chat input field with placeholder "Ask me anything..."
+3. Type "What is the largest planet in our solar system?"
+4. Click the Send button
+5. Wait for the AI response to appear
+6. Verify the response mentions "Jupiter"
+7. Click on the "New Chat" button to start a fresh conversation
+8. Click on the chat input field with placeholder "Ask me anything..."
+9. Type "Who wrote Romeo and Juliet?"
+10. Click the Send button
+11. Wait for the AI response to appear
+12. Verify the response mentions "Shakespeare"
+13. Navigate to https://chatgpt.com
+14. Click on the chat input field
+15. Type "What is the speed of light in km/s?"
+16. Click the Send button
+17. Wait for the AI response to appear
+18. Verify the response mentions "299"
