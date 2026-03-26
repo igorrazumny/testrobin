@@ -63,6 +63,59 @@ async function connect() {
         runLocked = false;
         console.log("[TestRobin] Run finished — activeTabId unlocked");
       }
+
+      // Handle navigate directly in background — no content script needed
+      if (msg.type === "execute_action" && msg.action && msg.action.action_type === "navigate") {
+        const target = msg.action.target || "";
+        const urlMatch = target.match(/https?:\/\/[^\s"']+/);
+        const url = urlMatch ? urlMatch[0] : target;
+        console.log("[TestRobin] Navigate (background):", url);
+        openAndActivateTab(url).then((tabId) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: msg.step || 0,
+            data: { status: "done", action_type: "navigate", url, note: "opened via background" }
+          });
+        }).catch((err) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: msg.step || 0,
+            data: { status: "failed", action_type: "navigate", error: err.message }
+          });
+        });
+        return;
+      }
+
+      // Handle take_screenshot in background if content script not ready
+      if (msg.type === "take_screenshot") {
+        const stepNum = msg.step || 0;
+        // Try content script first, fall back to background capture
+        if (activeTabId) {
+          chrome.tabs.sendMessage(activeTabId, msg).then((resp) => {
+            // Content script handled it — response sent via content's own sendMessage
+          }).catch(async () => {
+            // Content script not available — capture from background
+            console.log("[TestRobin] Content script not ready, capturing from background");
+            try {
+              const dataUrl = await captureScreenshot();
+              const tab = await chrome.tabs.get(activeTabId);
+              sendToBackend({
+                source: "content", type: "screenshot_result",
+                step: stepNum,
+                data: {
+                  screenshot: dataUrl,
+                  viewport: { width: tab.width || 1024, height: tab.height || 768,
+                              scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
+                }
+              });
+            } catch (err) {
+              console.error("[TestRobin] Background screenshot failed:", err);
+            }
+          });
+          return;
+        }
+      }
+
       routeToContentScript(msg);
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);

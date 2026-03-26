@@ -53,12 +53,8 @@ connectBtn.addEventListener("click", () => {
         }
         chrome.runtime.sendMessage({ type: "connect" });
         setConnected(true);
-        // Re-check actual status after WebSocket has time to open
-        setTimeout(() => {
-          chrome.runtime.sendMessage({ type: "get_status" }, (s) => {
-            if (s) setConnected(s.connected);
-          });
-        }, 2000);
+        // Close popup after connecting — green dot on icon shows status
+        setTimeout(() => window.close(), 500);
       });
     }
   });
