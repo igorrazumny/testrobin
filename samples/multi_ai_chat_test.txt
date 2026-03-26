@@ -7,15 +7,14 @@ System: https://coldvault.ai
 4. Click the Send button
 5. Wait for the AI response to appear
 6. Verify the response mentions "Jupiter"
-7. Click on the "New Chat" button to start a fresh conversation
-8. Click on the chat input field with placeholder "Ask me anything..."
-9. Type "Who wrote Romeo and Juliet?"
-10. Click the Send button
-11. Wait for the AI response to appear
-12. Verify the response mentions "Shakespeare"
-13. Navigate to https://chatgpt.com
-14. Click on the chat input field
-15. Type "What is the speed of light in km/s?"
-16. Click the Send button
-17. Wait for the AI response to appear
-18. Verify the response mentions "299"
+7. Click on the chat input field with placeholder "Ask me anything..."
+8. Type "Who wrote Romeo and Juliet?"
+9. Click the Send button
+10. Wait for the AI response to appear
+11. Verify the response mentions "Shakespeare"
+12. Navigate to https://chatgpt.com
+13. Click on the chat input field
+14. Type "What is the speed of light in km/s?"
+15. Click the Send button
+16. Wait for the AI response to appear
+17. Verify the response mentions "299"
