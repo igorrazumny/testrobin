@@ -602,6 +602,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED)]
         for k in done[:len(done) // 2 + 1]:
             del active_runs[k]
+    run.abort_requested = False  # reset in case reusing run object
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))
 
