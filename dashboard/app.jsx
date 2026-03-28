@@ -415,42 +415,25 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
       </div>
 
       <div className="actions">
-        {!runId && (
-          <>
-            <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: 1 }}>
-              <span style={{ width: "10px", height: "10px", borderRadius: "50%", background: sessionConnected ? "#28a745" : "#dc3545", flexShrink: 0 }}
-                title={sessionConnected ? "Extension connected" : "Extension disconnected"} />
-              <input className="step-edit" placeholder="Session ID (from extension)" value={sessionId}
-                onChange={e => setSessionId(e.target.value)} style={{ width: "220px" }} />
-              <button className="btn btn-success" onClick={() => onExecute(sessionId)} disabled={!sessionId || !sessionConnected}>
-                Execute
-              </button>
-            </div>
-            {!sessionId && (
-              <div style={{ fontSize: "12px", color: "#999", marginTop: "4px", width: "100%" }}>
-                Connect the TestRobin Chrome Extension to auto-fill the session ID.
-              </div>
-            )}
-            {sessionId && !sessionConnected && (
-              <div style={{ fontSize: "12px", color: "#dc3545", marginTop: "4px", width: "100%" }}>
-                Extension disconnected. Reconnect on the target page to enable execution.
-              </div>
-            )}
-          </>
+        {isRunning && (
+          <button className="btn" style={{ background: "#dc3545", color: "#fff" }}
+            onClick={() => { authFetch(`${API_BASE}/runs/${runId}/stop`, { method: "POST" }).catch(() => {}); }}>
+            Stop Run
+          </button>
         )}
         {isDone && (
-          <button className="btn btn-primary" onClick={handleDownload} disabled={downloading}>
-            {downloading ? "Preparing report..." : "Download Report"}
-          </button>
+          <>
+            <button className="btn btn-primary" onClick={handleDownload} disabled={downloading}>
+              {downloading ? "Preparing report..." : "Download Report"}
+            </button>
+            <button className="btn" style={{ background: "#e9ecef", color: "#333" }} onClick={onBackToEditor}>
+              Back to Editor
+            </button>
+            <button className="btn btn-secondary" onClick={onReset}>
+              New Test
+            </button>
+          </>
         )}
-        {onBackToEditor && !runId && (
-          <button className="btn" style={{ background: "#e9ecef", color: "#333" }} onClick={onBackToEditor}>
-            Back to Editor
-          </button>
-        )}
-        <button className="btn btn-secondary" onClick={onReset}>
-          {isDone ? "New Test" : "Start Over"}
-        </button>
       </div>
     </>
   );

@@ -1138,6 +1138,21 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
     return {"batch_id": batch_id, "status": "started", "test_case_count": len(case_data)}
 
 
+@app.post("/runs/{run_id}/stop")
+def stop_run(run_id: str, authorization: str = Header(None)):
+    """Stop a running test execution."""
+    from backend.auth_local import get_current_user
+    get_current_user(authorization)
+    run = active_runs.get(run_id)
+    if not run:
+        return JSONResponse(status_code=404, content={"error": "Run not found"})
+    if run.status != RunStatus.RUNNING:
+        return {"run_id": run_id, "status": run.status.value, "note": "Run is not active"}
+    run.abort_requested = True
+    logger.info("Run %s: stop requested by user", run_id)
+    return {"run_id": run_id, "status": "stopping"}
+
+
 @app.get("/runs")
 def list_runs(app_id: str = None, authorization: str = Header(None)):
     """List execution runs, optionally filtered by app_id."""

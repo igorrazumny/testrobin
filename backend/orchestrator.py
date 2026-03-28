@@ -80,6 +80,7 @@ class ExecutionRun:
         self.next_check_at: float | None = None  # epoch timestamp for countdown
         self.dom_context: str = ""  # cached DOM summary for AI context
         self._dom_url: str = ""  # URL when DOM was captured (invalidate on navigate)
+        self.abort_requested: bool = False  # set by stop endpoint
 
     def to_dict(self) -> dict:
         return {
@@ -534,6 +535,19 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     try:
         for i, step in enumerate(run.steps):
             run.current_step = i + 1
+            # Check for user-requested abort
+            if run.abort_requested:
+                logger.info("Run %s: abort requested by user", run.run_id)
+                for j in range(i, len(run.steps)):
+                    skip = StepResult(run.steps[j].get("step_number", j + 1))
+                    skip.status = StepStatus.SKIPPED
+                    skip.error = "Stopped by user"
+                    run.results.append(skip)
+                    if on_step_complete:
+                        on_step_complete(run.steps[j], skip)
+                run.status = RunStatus.ABORTED
+                break
+
             step_intent = step.get("intent", step.get("description", f"Step {i + 1}"))
             run.status_message = f"Executing: {step_intent}"
 
@@ -656,10 +670,12 @@ async def _execute_step(
 
     # Vision path: element-targeting actions (click, type, select, clear)
     if action_type in VISION_ACTIONS:
+        logger.info("Step %d: dispatching %s via VISION pipeline", step_index, action_type)
         return await _vision_execute_step(
             step, step_index, ws_send, ws_receive_queue, run=run)
 
     # Direct path: navigate, wait, verify, scroll — no element finding needed
+    logger.info("Step %d: dispatching %s via DIRECT path", step_index, action_type)
     return await _direct_execute_step(
         step, step_index, ws_send, ws_receive_queue, run=run)
 

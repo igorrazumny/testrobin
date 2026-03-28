@@ -149,6 +149,16 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
 
     target = step.get("target", "")
 
+    # Override action_type based on original step keywords when LLM gets it wrong
+    if original_step:
+        desc_lower = original_step.get("description", "").lower()
+        if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure")):
+            action_type = "verify"
+        elif any(kw in desc_lower for kw in ("navigate to", "go to", "open")) and re.search(r'https?://', original_step.get("description", "")):
+            action_type = "navigate"
+        elif any(kw in desc_lower for kw in ("wait for", "wait until")):
+            action_type = "wait"
+
     # For navigate steps, ensure target is a URL — search everywhere for it
     if action_type == "navigate":
         url_match = re.search(r'https?://[^\s"\']+', target)
