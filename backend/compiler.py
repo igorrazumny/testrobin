@@ -149,15 +149,21 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
 
     target = step.get("target", "")
 
-    # Override action_type based on original step keywords when LLM gets it wrong
-    # Order: most specific first to avoid false matches
+    # Override action_type based on keywords — check both original step AND LLM's intent
+    # This catches LLM misclassification regardless of index alignment
+    desc_lower = ""
     if original_step:
         desc_lower = original_step.get("description", "").lower()
+    if not desc_lower:
+        # Fallback: use LLM's intent field
+        desc_lower = step.get("intent", "").lower()
+
+    if desc_lower:
         if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure that", "assert")):
             action_type = "verify"
         elif any(kw in desc_lower for kw in ("wait for", "wait until", "wait for the")):
             action_type = "wait"
-        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http")) and re.search(r'https?://', original_step.get("description", "")):
+        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http")) and re.search(r'https?://', desc_lower):
             action_type = "navigate"
         elif any(kw in desc_lower for kw in ("type ", "enter ", "input ", "write ", "fill in")):
             action_type = "type"
@@ -183,6 +189,11 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
             # No URL found — LLM wrongly classified as navigate. Fall back to click.
             logger.warning("Step %d: action_type=navigate but no URL found, falling back to click", step_number)
             action_type = "click"
+
+    llm_action = step.get("action_type", "?")
+    if action_type != llm_action:
+        logger.info("Step %d: action_type override %s → %s (from: %s)",
+                    step_number, llm_action, action_type, desc_lower[:60])
 
     return {
         "step_number": step.get("step_number", step_number),
