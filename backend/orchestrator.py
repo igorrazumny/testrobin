@@ -548,7 +548,21 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 run.status = RunStatus.ABORTED
                 break
 
+            # Drain stale messages from queue before starting next step
+            drained = 0
+            while not ws_receive_queue.empty():
+                try:
+                    ws_receive_queue.get_nowait()
+                    drained += 1
+                except asyncio.QueueEmpty:
+                    break
+            if drained:
+                logger.info("Drained %d stale messages from queue before step %d", drained, i + 1)
+
             step_intent = step.get("intent", step.get("description", f"Step {i + 1}"))
+            action_type = step.get("action_type", "?")
+            logger.info("=== STEP %d/%d START: %s — %s ===",
+                        i + 1, len(run.steps), action_type, step_intent[:60])
             run.status_message = f"Executing: {step_intent}"
 
             # TR-804: Confirmation gate for destructive actions
@@ -572,6 +586,10 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             result = await _execute_step(step, i + 1, ws_send, ws_receive_queue,
                                          app_url=run.app_url, run=run)
+
+            logger.info("=== STEP %d/%d DONE: %s — %s ===",
+                        i + 1, len(run.steps), result.status.value,
+                        result.error or "OK")
 
             # After navigate: re-send start_run so new tab's overlay knows the run
             if step.get("action_type") == "navigate" and result.status == StepStatus.PASSED:
