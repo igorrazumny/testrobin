@@ -981,7 +981,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
   const [executing, setExecuting] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
-  const [importedFilename, setImportedFilename] = useState("");
+  const [fileHandle, setFileHandle] = useState(null); // File System Access API handle
   const textareaRef = useRef(null);
   const lineNumRef = useRef(null);
   const fileRef = useRef(null);
@@ -1021,7 +1021,45 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     }
   };
 
-  const handleFileUpload = async (file) => {
+  const handleImport = async () => {
+    setUploading(true);
+    setError(null);
+    try {
+      // Use File System Access API to get a persistent file handle
+      if (window.showOpenFilePicker) {
+        const [handle] = await window.showOpenFilePicker({
+          types: [{ description: "Test scripts", accept: { "text/*": [".txt", ".csv", ".json"] } }],
+          multiple: false,
+        });
+        setFileHandle(handle);
+        const file = await handle.getFile();
+        // For plain text files, load directly into editor
+        if (file.name.endsWith(".txt") || file.name.endsWith(".csv") || file.name.endsWith(".json")) {
+          const content = await file.text();
+          onTextChange(content);
+          onTitleChange(file.name.replace(/\.[^.]+$/, ""));
+        } else {
+          // For PDF/DOCX, use server-side parsing
+          const form = new FormData();
+          form.append("file", file);
+          const resp = await authFetch(`${API_BASE}/test-cases/parse-to-text`, { method: "POST", body: form });
+          const data = await resp.json();
+          if (data.error) { setError(data.error); return; }
+          onTextChange(data.text || "");
+          onTitleChange(data.title || file.name);
+        }
+      } else {
+        // Fallback for browsers without File System Access API
+        fileRef.current?.click();
+      }
+    } catch (e) {
+      if (e.name !== "AbortError") setError(`Import failed: ${e.message}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleFileUploadFallback = async (file) => {
     if (!file) return;
     setUploading(true);
     setError(null);
@@ -1033,7 +1071,6 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
       if (data.error) { setError(data.error); return; }
       onTextChange(data.text || "");
       onTitleChange(data.title || file.name);
-      setImportedFilename(file.name);
     } catch (e) {
       if (!_signingOut) setError(`Import failed: ${e.message}`);
     } finally {
@@ -1041,15 +1078,37 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     }
   };
 
-  const handleSave = () => {
-    const filename = importedFilename || (title ? title.replace(/[^a-zA-Z0-9_\- ]/g, "") + ".txt" : "test_script.txt");
-    const blob = new Blob([text], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleSave = async () => {
+    if (!text.trim()) return;
+    try {
+      if (fileHandle) {
+        // Save back to the same file
+        const writable = await fileHandle.createWritable();
+        await writable.write(text);
+        await writable.close();
+      } else if (window.showSaveFilePicker) {
+        // No file handle yet — ask user where to save (Save As)
+        const handle = await window.showSaveFilePicker({
+          suggestedName: (title || "test_script") + ".txt",
+          types: [{ description: "Text file", accept: { "text/plain": [".txt"] } }],
+        });
+        setFileHandle(handle);
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+      } else {
+        // Fallback: browser download
+        const blob = new Blob([text], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = (title || "test_script") + ".txt";
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+    } catch (e) {
+      if (e.name !== "AbortError") setError(`Save failed: ${e.message}`);
+    }
   };
 
   const handleScroll = () => {
@@ -1064,15 +1123,15 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         <h2 style={{ margin: 0 }}>Script Editor</h2>
         <div style={{ display: "flex", gap: "6px" }}>
           <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
-            onClick={() => fileRef.current?.click()} disabled={uploading}>
+            onClick={handleImport} disabled={uploading}>
             {uploading ? "Loading..." : "Import"}
           </button>
           <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
             onClick={handleSave} disabled={!text.trim()}>
-            Save
+            {fileHandle ? "Save" : "Save As"}
           </button>
           <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
-            onChange={(e) => { if (e.target.files[0]) handleFileUpload(e.target.files[0]); e.target.value = ""; }}
+            onChange={(e) => { if (e.target.files[0]) handleFileUploadFallback(e.target.files[0]); e.target.value = ""; }}
             style={{ display: "none" }} />
         </div>
       </div>
