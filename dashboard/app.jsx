@@ -166,6 +166,25 @@ function App() {
     setSteps(tcSteps);
   }, []);
 
+  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId) => {
+    setTitle(tcTitle);
+    setSourceFile("script");
+    setSteps(tcSteps);
+    setError(null);
+    try {
+      const resp = await authFetch(`${API_BASE}/runs/start`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      setRunId(data.run_id);
+    } catch (e) {
+      if (!_signingOut) setError(`Execute failed: ${e.message}`);
+    }
+  }, [selectedApp]);
+
   const handleBackToEditor = useCallback(() => {
     setSteps(null);
     setRunId(null);
@@ -247,22 +266,17 @@ function App() {
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`} onClick={() => setActiveTab("script")}>Script Editor</button>
             <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
-            <button className={`tab-btn ${activeTab === "gaps" ? "active" : ""}`} onClick={() => setActiveTab("gaps")}>Gap Analysis</button>
-            <button className={`tab-btn ${activeTab === "history" ? "active" : ""}`} onClick={() => setActiveTab("history")}>Run History</button>
             {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
           </div>
           {activeTab === "script" ? (
-            <ScriptEditorPanel onAccept={handleAcceptGenerated} appId={selectedApp?.id}
-              text={scriptText} onTextChange={setScriptText} title={scriptTitle} onTitleChange={setScriptTitle} />
+            <ScriptEditorPanel onExecute={handleScriptExecute} appId={selectedApp?.id}
+              text={scriptText} onTextChange={setScriptText} title={scriptTitle} onTitleChange={setScriptTitle}
+              sessionCount={sessionCount} />
           ) : activeTab === "generate" ? (
             <GeneratePanel onAccept={handleAcceptGenerated} />
-          ) : activeTab === "gaps" ? (
-            <GapAnalysisPanel />
           ) : activeTab === "cases" && selectedApp ? (
-            <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setSteps(tc.compiled_actions); setTitle(tc.title); setSourceFile("db"); }} />
-          ) : (
-            <RunHistoryPanel appId={selectedApp?.id} />
-          )}
+            <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setScriptText(tc.source_text || ""); setScriptTitle(tc.title); setActiveTab("script"); }} />
+          ) : null}
         </>
       ) : (
         <UnifiedStepView
@@ -968,10 +982,11 @@ function TestCasePanel({ appId, onLoadCase }) {
   );
 }
 
-function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitleChange }) {
-  const [compiling, setCompiling] = useState(false);
+function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitleChange, sessionCount }) {
+  const [executing, setExecuting] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
+  const [importedFilename, setImportedFilename] = useState("");
   const textareaRef = useRef(null);
   const lineNumRef = useRef(null);
   const fileRef = useRef(null);
@@ -979,24 +994,35 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
   const lineCount = Math.max((text.match(/\n/g) || []).length + 1, 12);
   const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
 
-  const handleCompile = async () => {
+  const handleExecute = async () => {
     if (!text.trim()) return;
-    setCompiling(true);
+    if (sessionCount < 1) { setError("No browser connected. Open the TestRobin extension and click Connect."); return; }
+    setExecuting(true);
     setError(null);
     try {
-      const resp = await authFetch(`${API_BASE}/test-cases/compile-text`, {
+      // Step 1: Compile script to steps
+      const compileResp = await authFetch(`${API_BASE}/test-cases/compile-text`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text, title, app_id: appId || "" }),
       });
-      const data = await resp.json();
-      if (!resp.ok || data.error) { setError(data.error || data.detail || `Server error (${resp.status})`); return; }
-      if (!Array.isArray(data.steps) || data.steps.length === 0) { setError("Compilation returned no steps"); return; }
-      onAccept(data.title, data.steps);
+      const compileData = await compileResp.json();
+      if (!compileResp.ok || compileData.error) { setError(compileData.error || compileData.detail || `Compile error (${compileResp.status})`); return; }
+      if (!Array.isArray(compileData.steps) || compileData.steps.length === 0) { setError("No executable steps found in script"); return; }
+
+      // Step 2: Get session ID (auto-pick first connected session)
+      const sessResp = await authFetch(`${API_BASE}/sessions`);
+      const sessData = await sessResp.json();
+      const sessions = sessData.sessions || [];
+      if (sessions.length === 0) { setError("No browser session connected. Open the extension and click Connect."); return; }
+      const sessionId = sessions[0].session_id;
+
+      // Step 3: Start execution
+      onExecute(compileData.title, compileData.steps, sessionId);
     } catch (e) {
-      if (!_signingOut) setError(`Compile failed: ${e.message}`);
+      if (!_signingOut) setError(`Execute failed: ${e.message}`);
     } finally {
-      setCompiling(false);
+      setExecuting(false);
     }
   };
 
@@ -1012,11 +1038,23 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
       if (data.error) { setError(data.error); return; }
       onTextChange(data.text || "");
       onTitleChange(data.title || file.name);
+      setImportedFilename(file.name);
     } catch (e) {
-      if (!_signingOut) setError(`Upload failed: ${e.message}`);
+      if (!_signingOut) setError(`Import failed: ${e.message}`);
     } finally {
       setUploading(false);
     }
+  };
+
+  const handleSave = () => {
+    const filename = importedFilename || (title ? title.replace(/[^a-zA-Z0-9_\- ]/g, "") + ".txt" : "test_script.txt");
+    const blob = new Blob([text], { type: "text/plain" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const handleScroll = () => {
@@ -1029,17 +1067,21 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
     <div className="card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
         <h2 style={{ margin: 0 }}>Script Editor</h2>
-        <div>
+        <div style={{ display: "flex", gap: "6px" }}>
           <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
             onClick={() => fileRef.current?.click()} disabled={uploading}>
-            {uploading ? "Loading..." : "Import File"}
+            {uploading ? "Loading..." : "Import"}
+          </button>
+          <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
+            onClick={handleSave} disabled={!text.trim()}>
+            Save
           </button>
           <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
             onChange={(e) => { if (e.target.files[0]) handleFileUpload(e.target.files[0]); e.target.value = ""; }}
             style={{ display: "none" }} />
         </div>
       </div>
-      <p className="file-info" style={{ marginBottom: "8px" }}>Write process steps in plain text, or import a file. AI compiles them into executable actions.</p>
+      <p className="file-info" style={{ marginBottom: "8px" }}>Write test steps in plain text, or import a file. Click Execute to run.</p>
       <input
         className="step-edit"
         placeholder="Script title (e.g., 'Monthly Report Generation')"
@@ -1059,7 +1101,7 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
           value={text}
           onChange={(e) => onTextChange(e.target.value)}
           onScroll={handleScroll}
-          placeholder={"1. Open browser to https://chatgpt.com\n2. Click the message input field\n3. Type 'Summarize the latest AI news'\n4. Click the Send button\n5. Wait for response to complete\n6. Copy the response text"}
+          placeholder={"1. Navigate to https://example.com\n2. Click on the login button\n3. Type username in the email field\n4. Type password in the password field\n5. Click Sign In\n6. Verify the dashboard loads"}
           rows={12}
           style={{ flex: 1, border: "none", outline: "none", resize: "vertical", padding: "8px",
             lineHeight: "1.5", fontFamily: "inherit", fontSize: "inherit" }}
@@ -1067,9 +1109,12 @@ function ScriptEditorPanel({ onAccept, appId, text, onTextChange, title, onTitle
       </div>
       {error && <p style={{ color: "#dc3545", fontSize: "12px", marginTop: "8px" }}>{error}</p>}
       <div className="actions">
-        <button className="btn btn-primary" onClick={handleCompile} disabled={compiling || !text.trim()}>
-          {compiling ? "Compiling..." : "Compile to Steps"}
+        <button className="btn btn-primary" onClick={handleExecute}
+          disabled={executing || !text.trim() || sessionCount < 1}
+          title={sessionCount < 1 ? "Connect browser extension first" : ""}>
+          {executing ? "Starting..." : "Execute"}
         </button>
+        {sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
       </div>
     </div>
   );
