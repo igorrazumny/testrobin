@@ -304,6 +304,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   const [evidence, setEvidence] = useState(null);
   const [expandedStep, setExpandedStep] = useState(null);
   const [downloading, setDownloading] = useState(false);
+  const [lightboxSrc, setLightboxSrc] = useState(null);
 
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
   const isRunning = runId && runStatus && !isDone;
@@ -411,11 +412,15 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
                     <div className="ev-shots">
                       {ev.has_before_screenshot && (
                         <div className="ev-shot"><div className="ev-label">Before</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before" /></div>
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
+                            style={{ cursor: "pointer" }}
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
                       )}
                       {ev.has_after_screenshot && (
                         <div className="ev-shot"><div className="ev-label">After</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After" /></div>
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"
+                            style={{ cursor: "pointer" }}
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`)} /></div>
                       )}
                     </div>
                   </div>
@@ -447,6 +452,21 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
           </>
         )}
       </div>
+
+      {lightboxSrc && (
+        <div onClick={() => setLightboxSrc(null)}
+          style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0,
+            background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center",
+            justifyContent: "center", zIndex: 9999, cursor: "pointer", padding: "20px" }}>
+          <img src={lightboxSrc} alt="Screenshot"
+            style={{ maxWidth: "95vw", maxHeight: "95vh", objectFit: "contain",
+              borderRadius: "4px", boxShadow: "0 4px 24px rgba(0,0,0,0.5)" }}
+            onClick={e => e.stopPropagation()} />
+          <div style={{ position: "absolute", top: "16px", right: "24px",
+            color: "#fff", fontSize: "28px", cursor: "pointer", lineHeight: 1 }}
+            onClick={() => setLightboxSrc(null)}>x</div>
+        </div>
+      )}
     </>
   );
 }
