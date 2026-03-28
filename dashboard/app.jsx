@@ -307,6 +307,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   const [evidence, setEvidence] = useState(null);
   const [expandedStep, setExpandedStep] = useState(null);
   const [downloading, setDownloading] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState(null);
 
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
@@ -436,9 +437,10 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
 
       <div className="actions">
         {isRunning && (
-          <button className="btn" style={{ background: "#dc3545", color: "#fff" }}
-            onClick={() => { authFetch(`${API_BASE}/runs/${runId}/stop`, { method: "POST" }).catch(() => {}); }}>
-            Stop Run
+          <button className="btn" style={{ background: stopping ? "#999" : "#dc3545", color: "#fff" }}
+            disabled={stopping}
+            onClick={() => { setStopping(true); authFetch(`${API_BASE}/runs/${runId}/stop`, { method: "POST" }).catch(() => {}); }}>
+            {stopping ? "Stopping..." : "Stop Run"}
           </button>
         )}
         {isDone && (

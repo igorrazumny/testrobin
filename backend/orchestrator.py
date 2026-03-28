@@ -281,19 +281,24 @@ def _is_destructive(step: dict) -> bool:
 
 
 async def _wait_for_message(msg_type: str, step_number: int, queue,
-                            timeout: int = DEFAULT_TIMEOUT) -> dict | None:
-    """Wait for a message of given type matching step_number. Returns None on timeout."""
+                            timeout: int = DEFAULT_TIMEOUT,
+                            run: "ExecutionRun | None" = None) -> dict | None:
+    """Wait for a message of given type matching step_number. Returns None on timeout or abort."""
     deadline = time.time() + timeout
     stashed = []
     try:
         while time.time() < deadline:
+            if run and run.abort_requested:
+                logger.info("Abort requested during wait for %s step %d", msg_type, step_number)
+                return None
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
             try:
-                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+                # Use short inner timeout so abort_requested is checked frequently
+                msg = await asyncio.wait_for(queue.get(), timeout=min(remaining, 2.0))
             except asyncio.TimeoutError:
-                break
+                continue  # loop back to check abort_requested and remaining time
             if msg.get("type") == msg_type and msg.get("step") == step_number:
                 return msg.get("data", {})
             stashed.append(msg)
@@ -339,7 +344,7 @@ async def _vision_execute_step(
             # 1. Take screenshot
             await ws_send({"type": "take_screenshot", "step": step_num})
             ss_data = await _wait_for_message(
-                "screenshot_result", step_num, ws_receive_queue, timeout=10)
+                "screenshot_result", step_num, ws_receive_queue, timeout=10, run=run)
             if ss_data is None:
                 if attempt < MAX_RETRIES:
                     continue
@@ -414,7 +419,7 @@ async def _vision_execute_step(
             # 6. Wait for action result
             response = await _wait_for_message(
                 "action_result", step_num, ws_receive_queue,
-                timeout=ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT))
+                timeout=ACTION_TIMEOUTS.get(action_type, DEFAULT_TIMEOUT), run=run)
 
             if response is None:
                 if attempt < MAX_RETRIES:
@@ -452,7 +457,7 @@ async def _vision_execute_step(
                     await asyncio.sleep(0.5)  # brief pause for UI to update
                     await ws_send({"type": "take_screenshot", "step": step_num})
                     after_ss = await _wait_for_message(
-                        "screenshot_result", step_num, ws_receive_queue, timeout=10)
+                        "screenshot_result", step_num, ws_receive_queue, timeout=10, run=run)
                     if after_ss:
                         after_b64 = after_ss.get("screenshot", "")
                         if "," in after_b64:
@@ -543,7 +548,7 @@ async def _scroll_and_locate(
                 "direction": direction,
             })
             scroll_data = await _wait_for_message(
-                "scroll_result", step_num, ws_receive_queue, timeout=5)
+                "scroll_result", step_num, ws_receive_queue, timeout=5, run=run)
 
             if scroll_data is None or not scroll_data.get("changed", False):
                 # Hit page boundary, try next direction
@@ -552,7 +557,7 @@ async def _scroll_and_locate(
             # Take new screenshot
             await ws_send({"type": "take_screenshot", "step": step_num})
             ss_data = await _wait_for_message(
-                "screenshot_result", step_num, ws_receive_queue, timeout=10)
+                "screenshot_result", step_num, ws_receive_queue, timeout=10, run=run)
             if ss_data is None:
                 continue
 
@@ -817,6 +822,7 @@ async def _direct_execute_step(
                 step.get("step_number", step_index),
                 ws_receive_queue,
                 timeout=step_timeout,
+                run=run,
             )
 
             if response is None:
@@ -1372,21 +1378,27 @@ async def _escalating_wait(step: dict, step_index: int,
     return result
 
 
-async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_TIMEOUT) -> dict | None:
-    """Wait for action_result matching step_number. Returns None on timeout."""
+async def _wait_for_step_result(step_number: int, queue, timeout: int = DEFAULT_TIMEOUT,
+                                run: "ExecutionRun | None" = None) -> dict | None:
+    """Wait for action_result matching step_number. Returns None on timeout or abort."""
     deadline = time.time() + timeout
     stashed = []
 
     try:
         while time.time() < deadline:
+            # Check for user-requested abort
+            if run and run.abort_requested:
+                logger.info("Step %d: abort requested during wait", step_number)
+                return None
+
             remaining = deadline - time.time()
             if remaining <= 0:
                 break
 
             try:
-                msg = await asyncio.wait_for(queue.get(), timeout=remaining)
+                msg = await asyncio.wait_for(queue.get(), timeout=min(remaining, 2.0))
             except asyncio.TimeoutError:
-                break
+                continue  # loop back to check abort_requested
 
             msg_type = msg.get("type", "")
             msg_step = msg.get("step")
