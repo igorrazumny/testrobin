@@ -150,14 +150,25 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
     target = step.get("target", "")
 
     # Override action_type based on original step keywords when LLM gets it wrong
+    # Order: most specific first to avoid false matches
     if original_step:
         desc_lower = original_step.get("description", "").lower()
-        if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure")):
+        if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure that", "assert")):
             action_type = "verify"
-        elif any(kw in desc_lower for kw in ("navigate to", "go to", "open")) and re.search(r'https?://', original_step.get("description", "")):
-            action_type = "navigate"
-        elif any(kw in desc_lower for kw in ("wait for", "wait until")):
+        elif any(kw in desc_lower for kw in ("wait for", "wait until", "wait for the")):
             action_type = "wait"
+        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http")) and re.search(r'https?://', original_step.get("description", "")):
+            action_type = "navigate"
+        elif any(kw in desc_lower for kw in ("type ", "enter ", "input ", "write ", "fill in")):
+            action_type = "type"
+        elif any(kw in desc_lower for kw in ("click ", "press ", "tap ", "submit ", "send ")):
+            action_type = "click"
+        elif any(kw in desc_lower for kw in ("scroll ",)):
+            action_type = "scroll"
+        elif any(kw in desc_lower for kw in ("select ", "choose ", "pick ")):
+            action_type = "select"
+        elif any(kw in desc_lower for kw in ("clear ", "erase ", "delete ")):
+            action_type = "clear"
 
     # For navigate steps, ensure target is a URL — search everywhere for it
     if action_type == "navigate":
@@ -165,10 +176,13 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
         if not url_match:
             url_match = re.search(r'https?://[^\s"\']+', step.get("intent", ""))
         if not url_match and original_step:
-            # Last resort: extract from original user-written step description
             url_match = re.search(r'https?://[^\s"\']+', original_step.get("description", ""))
         if url_match:
             target = url_match.group(0)
+        else:
+            # No URL found — LLM wrongly classified as navigate. Fall back to click.
+            logger.warning("Step %d: action_type=navigate but no URL found, falling back to click", step_number)
+            action_type = "click"
 
     return {
         "step_number": step.get("step_number", step_number),
