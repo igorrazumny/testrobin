@@ -433,6 +433,21 @@ async def _vision_execute_step(
                 # ZERO TRUST: verify the action actually had effect
                 # Take post-action screenshot and ask AI if expected result occurred
                 expected = step.get("expected_result", "")
+
+                # Optimistic for focus/click-on-input steps — visual change is ambiguous
+                # (cursor blink, subtle highlight). Trust the click, verify on the NEXT step
+                # (typing) where the effect IS visible.
+                focus_keywords = ("focus", "active", "ready for input", "ready for typing",
+                                  "enable typing", "selected", "cursor")
+                is_focus_step = (action_type == "click" and expected and
+                                 any(kw in expected.lower() for kw in focus_keywords))
+                if is_focus_step:
+                    logger.info("Step %d: focus/click step — proceeding optimistically "
+                                "(visual verification ambiguous)", step_index)
+                    result.status = StepStatus.PASSED
+                    result.finished_at = time.time()
+                    return result
+
                 if expected:
                     await asyncio.sleep(0.5)  # brief pause for UI to update
                     await ws_send({"type": "take_screenshot", "step": step_num})

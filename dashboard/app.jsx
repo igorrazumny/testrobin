@@ -171,6 +171,8 @@ function App() {
     setSourceFile("script");
     setSteps(tcSteps);
     setError(null);
+    setRunId(null);
+    setRunStatus(null);
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
@@ -197,6 +199,7 @@ function App() {
   const handleExecute = useCallback(async (sessionId) => {
     if (!steps || !sessionId) return;
     setError(null);
+    setRunStatus(null);
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
