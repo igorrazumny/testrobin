@@ -1145,11 +1145,11 @@ def stop_run(run_id: str, authorization: str = Header(None)):
     get_current_user(authorization)
     run = active_runs.get(run_id)
     if not run:
+        logger.warning("Stop requested for unknown run %s (active_runs has %d entries: %s)",
+                       run_id, len(active_runs), list(active_runs.keys())[:5])
         return JSONResponse(status_code=404, content={"error": "Run not found"})
-    if run.status != RunStatus.RUNNING:
-        return {"run_id": run_id, "status": run.status.value, "note": "Run is not active"}
     run.abort_requested = True
-    logger.info("Run %s: stop requested by user", run_id)
+    logger.info("Run %s: stop requested by user (status was %s)", run_id, run.status.value)
     return {"run_id": run_id, "status": "stopping"}
 
 
