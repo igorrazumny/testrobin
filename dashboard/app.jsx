@@ -260,15 +260,30 @@ function App() {
 
       {dbMode && !selectedApp ? (
         <ApplicationList onSelect={setSelectedApp} />
-      ) : !steps ? (
+      ) : (
         <>
-          {selectedApp && <AppDocuments appId={selectedApp.id} />}
+          {selectedApp && !steps && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
-            <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`} onClick={() => setActiveTab("script")}>Script Editor</button>
-            <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`} onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
-            {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`} onClick={() => setActiveTab("cases")}>Test Cases</button>}
+            <button className={`tab-btn ${activeTab === "script" && !steps ? "active" : ""}`}
+              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("script"); }}>Script Editor</button>
+            <button className={`tab-btn ${activeTab === "generate" && !steps ? "active" : ""}`}
+              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("generate"); }}>Generate from Requirements</button>
+            {selectedApp && <button className={`tab-btn ${activeTab === "cases" && !steps ? "active" : ""}`}
+              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("cases"); }}>Test Cases</button>}
+            {steps && <button className="tab-btn active">Execution</button>}
           </div>
-          {activeTab === "script" ? (
+          {steps ? (
+            <UnifiedStepView
+              title={title}
+              sourceFile={sourceFile}
+              steps={steps}
+              runId={runId}
+              runStatus={runStatus}
+              onExecute={handleExecute}
+              onReset={handleReset}
+              onBackToEditor={handleBackToEditor}
+            />
+          ) : activeTab === "script" ? (
             <ScriptEditorPanel onExecute={handleScriptExecute} appId={selectedApp?.id}
               text={scriptText} onTextChange={setScriptText} title={scriptTitle} onTitleChange={setScriptTitle}
               sessionCount={sessionCount} />
@@ -278,17 +293,6 @@ function App() {
             <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setScriptText(tc.source_text || ""); setScriptTitle(tc.title); setActiveTab("script"); }} />
           ) : null}
         </>
-      ) : (
-        <UnifiedStepView
-          title={title}
-          sourceFile={sourceFile}
-          steps={steps}
-          runId={runId}
-          runStatus={runStatus}
-          onExecute={handleExecute}
-          onReset={handleReset}
-          onBackToEditor={handleBackToEditor}
-        />
       )}
     </div>
   );
@@ -322,17 +326,25 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
     return () => clearInterval(iv);
   }, [sessionId, isRunning, isDone]);
 
-  // Fetch evidence when done
+  // Fetch evidence as steps complete (not only when done)
   useEffect(() => {
-    if (!runId || !isDone) return;
-    authFetch(`${API_BASE}/evidence/${runId}`)
-      .then(r => r.json())
-      .then(data => { if (!data.error) setEvidence(data); })
-      .catch(() => {});
-  }, [runId, isDone]);
+    if (!runId) return;
+    const fetchEvidence = () => {
+      authFetch(`${API_BASE}/evidence/${runId}`)
+        .then(r => r.json())
+        .then(data => { if (!data.error) setEvidence(data); })
+        .catch(() => {});
+    };
+    fetchEvidence();
+    if (!isDone) {
+      const iv = setInterval(fetchEvidence, 3000);
+      return () => clearInterval(iv);
+    }
+  }, [runId, isDone, results.length]);
 
-  const getStepResult = (i) => results.find(r => r.step_number === i + 1);
-  const getStepEv = (stepNum) => evidence?.steps?.find(s => s.step_number === stepNum);
+  // Match by index (results come in order) OR by step_number for backward compat
+  const getStepResult = (i) => results[i] || results.find(r => r.step_number === i + 1);
+  const getStepEv = (i, stepNum) => evidence?.steps?.[i] || evidence?.steps?.find(s => s.step_number === stepNum);
 
   const handleDownload = async () => {
     setDownloading(true);
@@ -376,7 +388,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
         <ul className="step-list">
           {steps.map((step, i) => {
             const result = getStepResult(i);
-            const ev = result ? getStepEv(result.step_number) : null;
+            const ev = result ? getStepEv(i, result.step_number) : null;
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
             const stepStatus = result ? (result.status === "passed" || result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
             const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
