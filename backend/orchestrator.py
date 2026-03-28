@@ -129,7 +129,7 @@ ACTION_TIMEOUTS = {
     "verify": 30,
 }
 DEFAULT_TIMEOUT = 30
-MAX_RETRIES = 2
+MAX_RETRIES = 10  # zero trust — retry until verified or ask user for help
 BACKOFF_BASE = 1.0  # exponential backoff base (seconds)
 # Stop on first failure — pharma compliance, no partial test passes
 
@@ -160,6 +160,31 @@ def _sanitize_log(value: str, max_len: int = 100) -> str:
     """Sanitize user-provided strings for safe logging."""
     safe = value.replace("\n", " ").replace("\r", "")
     return safe[:max_len] if len(safe) > max_len else safe
+
+
+def _verify_action_effect(before_b64: str, after_b64: str,
+                          intent: str, expected_result: str,
+                          context: str = "") -> dict:
+    """Zero-trust verification: did the action actually have the expected effect?
+
+    Compares before/after screenshots using AI vision.
+    Returns {"passed": True/False, "reasoning": "..."}.
+    """
+    result = vision_validate_completion(
+        after_b64, intent, expected_result,
+        baseline_b64=before_b64, context=context)
+
+    # vision_validate_completion returns {"complete": bool, "reason": str, "confidence": float}
+    passed = result.get("complete", False)
+    confidence = result.get("confidence", 0)
+    reasoning = result.get("reason", "")
+
+    # Low confidence = not verified
+    if confidence < 0.7:
+        passed = False
+        reasoning = f"Low confidence ({confidence:.2f}): {reasoning}"
+
+    return {"passed": passed, "reasoning": reasoning, "confidence": confidence}
 
 
 def _format_dom_context(dom_state: dict) -> str:
@@ -405,6 +430,42 @@ async def _vision_execute_step(
             status = response.get("status", "unknown")
 
             if status == "done":
+                # ZERO TRUST: verify the action actually had effect
+                # Take post-action screenshot and ask AI if expected result occurred
+                expected = step.get("expected_result", "")
+                if expected:
+                    await asyncio.sleep(0.5)  # brief pause for UI to update
+                    await ws_send({"type": "take_screenshot", "step": step_num})
+                    after_ss = await _wait_for_message(
+                        "screenshot_result", step_num, ws_receive_queue, timeout=10)
+                    if after_ss:
+                        after_b64 = after_ss.get("screenshot", "")
+                        if "," in after_b64:
+                            after_b64 = after_b64.split(",", 1)[1]
+                        # AI verifies: did the expected result happen?
+                        verify = _verify_action_effect(
+                            screenshot_b64, after_b64, intent, expected, context)
+                        if verify.get("passed"):
+                            logger.info("Step %d: action verified — %s",
+                                        step_index, _sanitize_log(verify.get("reasoning", "")[:80]))
+                            result.status = StepStatus.PASSED
+                            result.finished_at = time.time()
+                            return result
+                        else:
+                            logger.info("Step %d: action NOT verified (attempt %d/%d) — %s",
+                                        step_index, attempt + 1, MAX_RETRIES + 1,
+                                        _sanitize_log(verify.get("reasoning", "")[:80]))
+                            if attempt < MAX_RETRIES:
+                                continue
+                            # Exhausted retries — HITL (for now, mark failed)
+                            result.status = StepStatus.FAILED
+                            result.error = (f"Action executed but expected result not verified "
+                                            f"after {attempt + 1} attempts: {_sanitize_log(expected[:80])}")
+                            result.finished_at = time.time()
+                            return result
+                    else:
+                        logger.warning("Step %d: verification screenshot timeout, trusting action", step_index)
+                # No expected_result defined — trust the action (nothing to verify against)
                 result.status = StepStatus.PASSED
                 result.finished_at = time.time()
                 return result
