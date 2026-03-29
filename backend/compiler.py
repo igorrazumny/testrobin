@@ -10,7 +10,7 @@ import requests
 logger = logging.getLogger("testrobin")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-4.1-mini")
+COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-5.4")
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 
