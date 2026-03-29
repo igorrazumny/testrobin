@@ -1107,11 +1107,18 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     if (!text.trim()) return;
     try {
       if (fileHandle) {
-        // Save back to the same file
-        const writable = await fileHandle.createWritable();
-        await writable.write(text);
-        await writable.close();
-      } else if (window.showSaveFilePicker) {
+        try {
+          // Save back to the same file (handle may be stale after reload)
+          const writable = await fileHandle.createWritable();
+          await writable.write(text);
+          await writable.close();
+          return;
+        } catch {
+          // Handle went stale — fall through to Save As
+          setFileHandle(null);
+        }
+      }
+      if (window.showSaveFilePicker) {
         // No file handle yet — ask user where to save (Save As)
         const handle = await window.showSaveFilePicker({
           suggestedName: (title || "test_script") + ".txt",
