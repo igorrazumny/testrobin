@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 
 import requests
 
@@ -19,12 +20,19 @@ Each step must become a JSON object with these fields:
 - step_number: integer
 - intent: what the step aims to achieve (human-readable)
 - action_type: one of "click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"
+- confidence: "high" or "low" — how confident you are in the action_type classification
+- suggestion: null if confidence is "high". If confidence is "low", provide a suggested rephrasing that would make the step unambiguous. Example: "Try: Type \\"hello\\" into the search field"
+- ambiguity: null if confidence is "high". If confidence is "low", briefly explain what is unclear. Example: "Could mean click the input field or type text into it"
 - target: for "navigate" steps this MUST be the full URL (e.g. "https://coldvault.ai"). For other action types, this is the UI element description (label, button text, field name, placeholder text).
 - value: the value to type/select (null if not applicable)
 - expected_result: what should happen after the action
 - test_data: any test data referenced (null if none)
 
-IMPORTANT: For "navigate" action_type, always extract the exact URL from the step text. Never use "URL bar" or "address bar" as target — use the actual URL.
+IMPORTANT RULES:
+1. For "navigate" action_type, always extract the exact URL from the step text. Never use "URL bar" or "address bar" as target — use the actual URL.
+2. Each step should be ONE action. If a step describes multiple actions, mark confidence as "low" and suggest splitting.
+3. If the step is vague about WHAT action to perform (e.g. "interact with the form"), mark confidence as "low".
+4. If the step clearly describes one action (e.g. "click Submit", "type hello in the search box", "go to https://example.com"), mark confidence as "high".
 
 Return ONLY a JSON array of step objects. No explanation, no markdown.
 
@@ -39,6 +47,9 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     Uses OpenAI API to interpret human-written steps and produce
     structured action objects that the orchestrator can execute.
     Raises RuntimeError if LLM is unavailable — entire pipeline requires LLM.
+
+    Returns list of compiled steps. Steps with confidence="low" have
+    suggestion and ambiguity fields for the user to resolve before execution.
     """
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
@@ -98,70 +109,44 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     if not isinstance(compiled, list):
         raise RuntimeError("LLM returned non-list response")
 
-    return [_validate_compiled_step(i + 1, s, parsed_steps[i] if i < len(parsed_steps) else None)
-            for i, s in enumerate(compiled)]
+    return [_validate_compiled_step(i + 1, s) for i, s in enumerate(compiled)]
 
 
+def _validate_compiled_step(step_number: int, step: dict) -> dict:
+    """Validate and normalize a compiled step from LLM output.
 
-def _validate_compiled_step(step_number: int, step: dict, original_step: dict | None = None) -> dict:
-    """Validate and normalize a compiled step from LLM output."""
-    import re
+    Only structural checks — no keyword overrides. LLM decides action_type.
+    """
     valid_actions = {"click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"}
 
     action_type = step.get("action_type", "click")
     if action_type not in valid_actions:
+        logger.warning("Step %d: invalid action_type '%s', defaulting to click", step_number, action_type)
         action_type = "click"
 
     target = step.get("target", "")
+    confidence = step.get("confidence", "high")
 
-    # Override action_type based on keywords from LLM's intent (primary)
-    # original_step is NOT reliable — index mismatch when LLM reorders steps
-    # causes parsed_steps[i] to point to wrong step, making overrides destructive
-    desc_lower = step.get("intent", "").lower()
-    if not desc_lower and original_step:
-        desc_lower = original_step.get("description", "").lower()
-
-    if desc_lower:
-        if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure that", "assert")):
-            action_type = "verify"
-        elif any(kw in desc_lower for kw in ("wait for", "wait until", "wait for the")):
-            action_type = "wait"
-        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http", "visit http", "browse to")) and re.search(r'https?://', desc_lower):
-            action_type = "navigate"
-        elif any(kw in desc_lower for kw in ("click ", "press ", "tap ", "submit ", "send ")):
-            action_type = "click"
-        elif any(kw in desc_lower for kw in ("type ", "enter ", "input ", "write ", "fill in")):
-            action_type = "type"
-        elif any(kw in desc_lower for kw in ("scroll ",)):
-            action_type = "scroll"
-        elif any(kw in desc_lower for kw in ("select ", "choose ", "pick ")):
-            action_type = "select"
-        elif any(kw in desc_lower for kw in ("clear ", "erase ", "delete ")):
-            action_type = "clear"
-
-    # For navigate steps, ensure target is a URL — search everywhere for it
+    # For navigate steps, ensure target is a URL
     if action_type == "navigate":
         url_match = re.search(r'https?://[^\s"\']+', target)
         if not url_match:
             url_match = re.search(r'https?://[^\s"\']+', step.get("intent", ""))
-        if not url_match and original_step:
-            url_match = re.search(r'https?://[^\s"\']+', original_step.get("description", ""))
         if url_match:
             target = url_match.group(0)
         else:
-            # No URL found — LLM wrongly classified as navigate. Fall back to click.
-            logger.warning("Step %d: action_type=navigate but no URL found, falling back to click", step_number)
-            action_type = "click"
-
-    llm_action = step.get("action_type", "?")
-    if action_type != llm_action:
-        logger.info("Step %d: action_type override %s → %s (from: %s)",
-                    step_number, llm_action, action_type, desc_lower[:60])
+            logger.warning("Step %d: navigate without URL, marking as ambiguous", step_number)
+            confidence = "low"
+            step["ambiguity"] = step.get("ambiguity") or "Navigate action but no URL found in the step"
+            step["suggestion"] = step.get("suggestion") or "Include the full URL, e.g.: Navigate to https://example.com"
 
     return {
         "step_number": step.get("step_number", step_number),
         "intent": step.get("intent", ""),
         "action_type": action_type,
+        "confidence": confidence,
+        "suggestion": step.get("suggestion"),
+        "ambiguity": step.get("ambiguity"),
         "target": target,
         "value": step.get("value"),
         "expected_result": step.get("expected_result", ""),

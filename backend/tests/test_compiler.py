@@ -1,4 +1,4 @@
-"""Tests for step compiler (LLM-based via ColdVault API)."""
+"""Tests for step compiler (LLM-based, no rule fallback)."""
 
 import json
 from unittest.mock import patch, MagicMock
@@ -30,12 +30,13 @@ def _mock_llm_response(steps):
 def test_compile_single_step(mock_post):
     mock_post.return_value = _mock_llm_response([
         {"step_number": 1, "intent": "Click the Save button", "action_type": "click",
-         "target": "Save", "value": None, "expected_result": "", "test_data": None}
+         "confidence": "high", "target": "Save", "value": None, "expected_result": ""}
     ])
     result = compile_steps([_step("Click the Save button")])
     assert len(result) == 1
     assert result[0]["action_type"] == "click"
     assert result[0]["target"] == "Save"
+    assert result[0]["confidence"] == "high"
     mock_post.assert_called_once()
 
 
@@ -44,11 +45,11 @@ def test_compile_single_step(mock_post):
 def test_compile_multiple_steps(mock_post):
     mock_post.return_value = _mock_llm_response([
         {"step_number": 1, "intent": "Navigate to page", "action_type": "navigate",
-         "target": "https://example.com", "value": None, "expected_result": ""},
+         "confidence": "high", "target": "https://example.com", "value": None, "expected_result": ""},
         {"step_number": 2, "intent": "Enter name", "action_type": "type",
-         "target": "Name field", "value": "Test", "expected_result": ""},
+         "confidence": "high", "target": "Name field", "value": "Test", "expected_result": ""},
         {"step_number": 3, "intent": "Click Save", "action_type": "click",
-         "target": "Save", "value": None, "expected_result": ""},
+         "confidence": "high", "target": "Save", "value": None, "expected_result": ""},
     ])
     result = compile_steps([
         _step("Navigate to page", num=1),
@@ -68,7 +69,7 @@ def test_compile_strips_markdown_fences(mock_post):
     """LLM sometimes wraps JSON in ```json ... ``` fences."""
     steps_json = json.dumps([
         {"step_number": 1, "intent": "Click", "action_type": "click",
-         "target": "OK", "value": None, "expected_result": ""}
+         "confidence": "high", "target": "OK", "value": None, "expected_result": ""}
     ])
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
@@ -98,54 +99,58 @@ def test_llm_failure_raises_runtime_error():
                 compile_steps([_step("Click Save")])
 
 
-def test_validate_compiled_step_normalizes():
-    """_validate_compiled_step normalizes invalid action types."""
+def test_validate_invalid_action_type_defaults_to_click():
+    """Invalid action_type from LLM defaults to click."""
     result = _validate_compiled_step(1, {"action_type": "invalid_action", "intent": "test"})
-    assert result["action_type"] == "click"  # default fallback
+    assert result["action_type"] == "click"
     assert result["step_number"] == 1
 
 
-def test_validate_compiled_step_preserves_valid():
+def test_validate_preserves_llm_action_type():
+    """LLM's action_type is trusted — no keyword override."""
     result = _validate_compiled_step(1, {
         "action_type": "type", "intent": "Enter name",
-        "target": "Name field", "value": "Test",
+        "target": "Name field", "value": "Test", "confidence": "high",
     })
     assert result["action_type"] == "type"
     assert result["value"] == "Test"
+    assert result["confidence"] == "high"
 
 
-def test_intent_primary_over_misaligned_original_step():
-    """When LLM reorders steps, intent (not original_step) drives override."""
-    # LLM says type but original_step[0] is "navigate to https://..."
-    # Without intent-primary fix, override would change type→navigate (wrong)
-    result = _validate_compiled_step(
-        1,
-        {"action_type": "type", "intent": "input the question about the largest planet",
-         "target": "chat input", "value": "What is the largest planet?"},
-        original_step={"description": "Navigate to https://coldvault.ai"},
-    )
-    assert result["action_type"] == "type"
+def test_validate_no_keyword_override():
+    """LLM action_type is NOT overridden by keywords in intent."""
+    # LLM says navigate for "input the question" — we trust LLM now
+    # (previously keyword override would change this to type)
+    result = _validate_compiled_step(1, {
+        "action_type": "navigate", "intent": "input the question about planets",
+        "target": "https://coldvault.ai", "confidence": "high",
+    })
+    assert result["action_type"] == "navigate"  # LLM trusted
 
 
-def test_click_before_type_prevents_input_field_collision():
-    """'Click on the input field' should be click, not type."""
-    # "input " substring would match type keywords, but click is checked first
-    result = _validate_compiled_step(
-        1,
-        {"action_type": "click", "intent": "click on the chat input field",
-         "target": "chat input"},
-    )
-    assert result["action_type"] == "click"
+def test_validate_low_confidence_preserved():
+    """Low confidence steps pass through with suggestion and ambiguity."""
+    result = _validate_compiled_step(1, {
+        "action_type": "click", "intent": "interact with the form",
+        "target": "form", "confidence": "low",
+        "suggestion": "Try: Click the Submit button",
+        "ambiguity": "Unclear which form element to interact with",
+    })
+    assert result["confidence"] == "low"
+    assert result["suggestion"] == "Try: Click the Submit button"
+    assert result["ambiguity"] == "Unclear which form element to interact with"
 
 
-def test_type_still_works_with_intent():
-    """Type steps with clear intent are correctly classified."""
-    result = _validate_compiled_step(
-        1,
-        {"action_type": "navigate", "intent": "type the question about Romeo and Juliet",
-         "target": "chat input", "value": "Who wrote Romeo and Juliet?"},
-    )
-    assert result["action_type"] == "type"
+def test_validate_navigate_without_url_marked_ambiguous():
+    """Navigate step without URL is marked as low confidence, not silently changed."""
+    result = _validate_compiled_step(1, {
+        "action_type": "navigate", "intent": "go to the settings page",
+        "target": "settings page", "confidence": "high",
+    })
+    assert result["confidence"] == "low"
+    assert result["ambiguity"] is not None
+    assert result["suggestion"] is not None
+    assert result["action_type"] == "navigate"  # not silently changed to click
 
 
 @patch("backend.compiler.OPENAI_API_KEY", "test-key")
@@ -156,9 +161,9 @@ def test_compile_endpoint(mock_post):
 
     mock_post.return_value = _mock_llm_response([
         {"step_number": 1, "intent": "Click Login", "action_type": "click",
-         "target": "Login", "value": None, "expected_result": "Page loads"},
+         "confidence": "high", "target": "Login", "value": None, "expected_result": "Page loads"},
         {"step_number": 2, "intent": "Enter admin", "action_type": "type",
-         "target": "username", "value": "admin", "expected_result": "Field filled"},
+         "confidence": "high", "target": "username", "value": "admin", "expected_result": "Field filled"},
     ])
     client = TestClient(app)
     csv_content = 'description,expected_result\nClick Login,Page loads\nEnter "admin" in username,Field filled'
@@ -176,9 +181,9 @@ def test_compile_steps_json_endpoint(mock_post):
 
     mock_post.return_value = _mock_llm_response([
         {"step_number": 1, "intent": "Click Login", "action_type": "click",
-         "target": "Login", "value": None, "expected_result": ""},
+         "confidence": "high", "target": "Login", "value": None, "expected_result": ""},
         {"step_number": 2, "intent": "Enter admin", "action_type": "type",
-         "target": "username", "value": "admin", "expected_result": ""},
+         "confidence": "high", "target": "username", "value": "admin", "expected_result": ""},
     ])
     client = TestClient(app)
     steps = [
