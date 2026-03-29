@@ -126,7 +126,7 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
             action_type = "verify"
         elif any(kw in desc_lower for kw in ("wait for", "wait until", "wait for the")):
             action_type = "wait"
-        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http")) and re.search(r'https?://', desc_lower):
+        elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http", "visit http", "browse to")) and re.search(r'https?://', desc_lower):
             action_type = "navigate"
         elif any(kw in desc_lower for kw in ("click ", "press ", "tap ", "submit ", "send ")):
             action_type = "click"
