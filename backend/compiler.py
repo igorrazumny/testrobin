@@ -70,8 +70,8 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
         for s in parsed_steps
     )
 
-    prompt = COMPILE_PROMPT.format(steps=steps_text)
-
+    # System/user message separation prevents prompt injection
+    system_prompt = COMPILE_PROMPT.replace("\n\nTest case steps:\n{steps}\n", "")
     resp = requests.post(
         "https://api.openai.com/v1/chat/completions",
         headers={
@@ -79,7 +79,10 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
             "Content-Type": "application/json",
         },
         json={
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Test case steps:\n{steps_text}"},
+            ],
             "model": COMPILE_MODEL,
         },
         timeout=30,
@@ -97,9 +100,9 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
 
     # Extract JSON from response (strip markdown fences if present)
     content = (content or "").strip()
-    if content.startswith("```"):
-        content = content.split("\n", 1)[1]
-        content = content.rsplit("```", 1)[0]
+    content = re.sub(r'^```\w*\n?', '', content)
+    content = re.sub(r'\n?```\s*$', '', content)
+    content = content.strip()
 
     try:
         compiled = json.loads(content)
@@ -119,30 +122,39 @@ def _validate_compiled_step(step_number: int, step: dict) -> dict:
     """
     valid_actions = {"click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"}
 
-    action_type = step.get("action_type", "click")
-    if action_type not in valid_actions:
-        logger.warning("Step %d: invalid action_type '%s', defaulting to click", step_number, action_type)
-        action_type = "click"
+    action_type = step.get("action_type")
+    if not action_type or action_type not in valid_actions:
+        raise RuntimeError(f"Step {step_number}: LLM returned invalid action_type '{action_type}'")
 
-    target = step.get("target", "")
-    confidence = step.get("confidence", "high")
+    target = step.get("target") or ""
+    intent = step.get("intent") or ""
+    confidence = step.get("confidence")
+    if confidence not in ("high", "low"):
+        confidence = "low"
+        step.setdefault("ambiguity", "LLM did not return a confidence classification")
 
     # For navigate steps, ensure target is a URL
     if action_type == "navigate":
         url_match = re.search(r'https?://[^\s"\']+', target)
         if not url_match:
-            url_match = re.search(r'https?://[^\s"\']+', step.get("intent", ""))
+            url_match = re.search(r'https?://[^\s"\']+', intent)
         if url_match:
             target = url_match.group(0)
         else:
-            logger.warning("Step %d: navigate without URL, marking as ambiguous", step_number)
             confidence = "low"
-            step["ambiguity"] = step.get("ambiguity") or "Navigate action but no URL found in the step"
-            step["suggestion"] = step.get("suggestion") or "Include the full URL, e.g.: Navigate to https://example.com"
+            step.setdefault("ambiguity", "Navigate action but no URL found in the step")
+            step.setdefault("suggestion", "Include the full URL, e.g.: Navigate to https://example.com")
+
+    # Enforce: low confidence must have suggestion + ambiguity
+    if confidence == "low":
+        if not step.get("suggestion"):
+            step["suggestion"] = f"Rephrase step {step_number} to be more specific about the intended action"
+        if not step.get("ambiguity"):
+            step["ambiguity"] = "LLM was not confident about how to interpret this step"
 
     return {
         "step_number": step.get("step_number", step_number),
-        "intent": step.get("intent", ""),
+        "intent": intent,
         "action_type": action_type,
         "confidence": confidence,
         "suggestion": step.get("suggestion"),
