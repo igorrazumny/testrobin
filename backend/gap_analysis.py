@@ -1,7 +1,7 @@
 """TestRobin Gap Analysis — identifies missing test coverage (TR-602).
 
 Compares user requirements against existing test cases to find gaps.
-Uses OpenAI API (LLM required).
+Uses ColdVault LLM API with rule-based fallback.
 """
 
 import json

@@ -3,6 +3,8 @@
 import json
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from backend.compiler import compile_steps, _validate_compiled_step
 
 
@@ -83,18 +85,17 @@ def test_compile_strips_markdown_fences(mock_post):
 
 def test_no_api_key_raises_error():
     """Without OPENAI_API_KEY, compile_steps raises RuntimeError."""
-    import pytest
     with patch("backend.compiler.OPENAI_API_KEY", ""):
         with pytest.raises(RuntimeError, match="OPENAI_API_KEY not set"):
             compile_steps([_step("Click the Save button")])
 
 
-def test_llm_failure_raises_error():
-    """When LLM call fails, compile_steps raises the exception."""
+def test_llm_failure_raises_runtime_error():
+    """When LLM call fails, compile_steps wraps in RuntimeError."""
+    import pytest
     with patch("backend.compiler.OPENAI_API_KEY", "test-key"):
         with patch("backend.compiler.requests.post", side_effect=Exception("API down")):
-            import pytest
-            with pytest.raises(Exception, match="API down"):
+            with pytest.raises(RuntimeError, match="LLM compilation failed"):
                 compile_steps([_step("Click Save")])
 
 

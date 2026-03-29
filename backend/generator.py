@@ -2,7 +2,7 @@
 
 Takes natural language requirements (e.g., "The recipe form should validate material IDs")
 and generates structured test cases with steps, expected results, and test data.
-Uses OpenAI API (LLM required).
+Uses ColdVault LLM API with rule-based fallback.
 """
 
 import json

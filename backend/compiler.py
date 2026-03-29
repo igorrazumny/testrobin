@@ -42,7 +42,12 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     """
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
-    return _compile_via_llm(parsed_steps)
+    try:
+        return _compile_via_llm(parsed_steps)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"LLM compilation failed: {exc}") from exc
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
