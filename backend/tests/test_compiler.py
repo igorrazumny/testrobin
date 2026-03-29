@@ -92,7 +92,6 @@ def test_no_api_key_raises_error():
 
 def test_llm_failure_raises_runtime_error():
     """When LLM call fails, compile_steps wraps in RuntimeError."""
-    import pytest
     with patch("backend.compiler.OPENAI_API_KEY", "test-key"):
         with patch("backend.compiler.requests.post", side_effect=Exception("API down")):
             with pytest.raises(RuntimeError, match="LLM compilation failed"):
