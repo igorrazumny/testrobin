@@ -3,6 +3,8 @@
 import json
 from unittest.mock import patch, MagicMock
 
+import pytest
+
 from backend.compiler import compile_steps, _validate_compiled_step
 
 
@@ -81,57 +83,19 @@ def test_compile_strips_markdown_fences(mock_post):
     assert result[0]["action_type"] == "click"
 
 
-def test_no_api_key_falls_back_to_rules():
-    """Without OPENAI_API_KEY, compile_steps uses rule-based fallback."""
+def test_no_api_key_raises_error():
+    """Without OPENAI_API_KEY, compile_steps raises RuntimeError."""
     with patch("backend.compiler.OPENAI_API_KEY", ""):
-        result = compile_steps([_step("Click the Save button")])
-    assert len(result) == 1
-    assert result[0]["action_type"] == "click"
-    assert result[0]["intent"] == "Click the Save button"
+        with pytest.raises(RuntimeError, match="OPENAI_API_KEY not set"):
+            compile_steps([_step("Click the Save button")])
 
 
-def test_rule_fallback_detects_action_types():
-    """Rule-based fallback infers action types from keywords."""
-    with patch("backend.compiler.OPENAI_API_KEY", ""):
-        result = compile_steps([
-            _step("Navigate to the login page", num=1),
-            _step("Type admin in the username field", num=2),
-            _step("Verify the dashboard loads", num=3),
-            _step("Scroll down to the footer", num=4),
-            _step("Select from the dropdown menu", num=5),
-            _step("Check the Terms checkbox", num=6),
-        ])
-    assert len(result) == 6
-    assert result[0]["action_type"] == "navigate"
-    assert result[1]["action_type"] == "type"
-    assert result[2]["action_type"] == "verify"
-    assert result[3]["action_type"] == "scroll"
-    assert result[4]["action_type"] == "select"
-    assert result[5]["action_type"] == "click"
-
-
-def test_check_keyword_disambiguation():
-    """'Check that...' = verify, 'Check the checkbox' = click."""
-    with patch("backend.compiler.OPENAI_API_KEY", ""):
-        result = compile_steps([
-            _step("Check that the login form is visible", num=1),
-            _step("Check the Terms checkbox", num=2),
-            _step("Check if the status shows active", num=3),
-            _step("Check the box for newsletter", num=4),
-        ])
-    assert result[0]["action_type"] == "verify"   # "check that" → verify
-    assert result[1]["action_type"] == "click"     # "check the checkbox" → click
-    assert result[2]["action_type"] == "verify"    # "check if" → verify
-    assert result[3]["action_type"] == "click"     # "check the box" → click
-
-
-def test_llm_failure_falls_back_to_rules():
-    """When LLM call fails, compile_steps falls back to rules."""
+def test_llm_failure_raises_runtime_error():
+    """When LLM call fails, compile_steps wraps in RuntimeError."""
     with patch("backend.compiler.OPENAI_API_KEY", "test-key"):
         with patch("backend.compiler.requests.post", side_effect=Exception("API down")):
-            result = compile_steps([_step("Click Save")])
-    assert len(result) == 1
-    assert result[0]["action_type"] == "click"
+            with pytest.raises(RuntimeError, match="LLM compilation failed"):
+                compile_steps([_step("Click Save")])
 
 
 def test_validate_compiled_step_normalizes():
