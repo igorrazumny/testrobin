@@ -1007,9 +1007,13 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
   const [fileHandle, setFileHandle] = useState(null); // File System Access API handle
+  const [saveStatus, setSaveStatus] = useState(null); // "saved" briefly after successful save
+  const saveTimerRef = useRef(null);
   const textareaRef = useRef(null);
   const lineNumRef = useRef(null);
   const fileRef = useRef(null);
+
+  useEffect(() => () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); }, []);
 
   const lineCount = Math.max((text.match(/\n/g) || []).length + 1, 12);
   const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
@@ -1105,14 +1109,18 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
 
   const handleSave = async () => {
     if (!text.trim()) return;
+    setError(null);
+    setSaveStatus(null);
     try {
       if (fileHandle) {
-        // Save back to the same file
-        const writable = await fileHandle.createWritable();
+        // Save back to the imported file — timeout prevents hanging on stale handles
+        const writable = await Promise.race([
+          fileHandle.createWritable(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Save timed out — file may have been moved or permissions revoked. Try Import again.")), 3000)),
+        ]);
         await writable.write(text);
         await writable.close();
       } else if (window.showSaveFilePicker) {
-        // No file handle yet — ask user where to save (Save As)
         const handle = await window.showSaveFilePicker({
           suggestedName: (title || "test_script") + ".txt",
           types: [{ description: "Text file", accept: { "text/plain": [".txt"] } }],
@@ -1122,7 +1130,6 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         await writable.write(text);
         await writable.close();
       } else {
-        // Fallback: browser download
         const blob = new Blob([text], { type: "text/plain" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
@@ -1131,8 +1138,14 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         a.click();
         URL.revokeObjectURL(url);
       }
+      // Visual confirmation
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      setSaveStatus("saved");
+      saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000);
     } catch (e) {
-      if (e.name !== "AbortError") setError(`Save failed: ${e.message}`);
+      if (e.name === "AbortError") return; // user cancelled picker
+      setFileHandle(null); // reset stale handle
+      setError(`Save failed: ${e.message}`);
     }
   };
 
@@ -1155,6 +1168,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
             onClick={handleSave} disabled={!text.trim()}>
             {fileHandle ? "Save" : "Save As"}
           </button>
+          {saveStatus === "saved" && <span style={{ fontSize: "11px", color: "#28a745", alignSelf: "center" }}>Saved</span>}
           <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
             onChange={(e) => { if (e.target.files[0]) handleFileUploadFallback(e.target.files[0]); e.target.value = ""; }}
             style={{ display: "none" }} />
