@@ -1105,6 +1105,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
 
   const handleSave = async () => {
     if (!text.trim()) return;
+    setError(null);
     try {
       if (fileHandle) {
         try {
@@ -1114,8 +1115,11 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
           return;
         } catch (e) {
           if (e.name === "NotAllowedError" || e.name === "InvalidStateError" || e.name === "NotFoundError") {
-            // Handle went stale (page reload, permission revoked, file deleted)
+            // Handle went stale — clear it so next click opens Save As picker
+            // Can't open picker here: browser gesture was consumed by the failed createWritable
             setFileHandle(null);
+            setError("File handle expired. Click Save As to choose a new location.");
+            return;
           } else {
             throw e; // disk full, quota, etc. — let outer catch show error
           }
