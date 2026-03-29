@@ -170,6 +170,7 @@ function App() {
     setTitle(tcTitle);
     setSourceFile("script");
     setSteps(tcSteps);
+    setActiveTab("execution");
     setError(null);
     setRunId(null);
     setRunStatus(null);
@@ -267,15 +268,16 @@ function App() {
         <>
           {selectedApp && !steps && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
-            <button className={`tab-btn ${activeTab === "script" && !steps ? "active" : ""}`}
-              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("script"); }}>Script Editor</button>
-            <button className={`tab-btn ${activeTab === "generate" && !steps ? "active" : ""}`}
-              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("generate"); }}>Generate from Requirements</button>
-            {selectedApp && <button className={`tab-btn ${activeTab === "cases" && !steps ? "active" : ""}`}
-              onClick={() => { if (steps) handleBackToEditor(); setActiveTab("cases"); }}>Test Cases</button>}
-            {steps && <button className="tab-btn active">Execution</button>}
+            <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`}
+              onClick={() => setActiveTab("script")}>Script Editor</button>
+            <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`}
+              onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
+            {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`}
+              onClick={() => setActiveTab("cases")}>Test Cases</button>}
+            {steps && <button className={`tab-btn ${activeTab === "execution" ? "active" : ""}`}
+              onClick={() => setActiveTab("execution")}>Execution</button>}
           </div>
-          {steps ? (
+          {steps && activeTab === "execution" ? (
             <UnifiedStepView
               title={title}
               sourceFile={sourceFile}
@@ -1113,13 +1115,15 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     setSaveStatus(null);
     try {
       if (fileHandle) {
-        // Save back to the imported file — timeout prevents hanging on stale handles
+        const fileName = fileHandle.name || "(unknown)";
+        console.log(`[TestRobin] Save: writing ${text.length} chars to "${fileName}"`);
         const writable = await Promise.race([
           fileHandle.createWritable(),
           new Promise((_, reject) => setTimeout(() => reject(new Error("Save timed out — file may have been moved or permissions revoked. Try Import again.")), 3000)),
         ]);
         await writable.write(text);
         await writable.close();
+        console.log(`[TestRobin] Save: successfully wrote to "${fileName}"`);
       } else if (window.showSaveFilePicker) {
         const handle = await window.showSaveFilePicker({
           suggestedName: (title || "test_script") + ".txt",
