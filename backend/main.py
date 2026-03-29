@@ -843,6 +843,16 @@ async def websocket_endpoint(ws: WebSocket):
                     logger.info("DOM state received: %d elements",
                                 msg.get("data", {}).get("elementCount", 0))
 
+            elif msg_type == "extension_log":
+                ext_level = msg.get("level", "info")
+                ext_msg = msg.get("message", "")
+                if ext_level == "error":
+                    logger.error("[EXT] %s", ext_msg)
+                elif ext_level == "warn":
+                    logger.warning("[EXT] %s", ext_msg)
+                else:
+                    logger.info("[EXT] %s", ext_msg)
+
             elif msg_type in ("pong", "ping"):
                 pass  # keepalive, no action needed
 

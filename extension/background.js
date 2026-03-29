@@ -33,6 +33,8 @@ async function connect() {
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
+    // remoteLog starts working after ws is open
+    setTimeout(() => remoteLog("info", "Extension connected, activeTabId:", activeTabId), 500);
     sendToBackend({ type: "register", session_id: sessionId });
     updateStatusDot("#4CAF50");
     // Keep MV3 service worker alive with periodic pings
@@ -47,7 +49,7 @@ async function connect() {
   ws.onmessage = (event) => {
     try {
       const msg = JSON.parse(event.data);
-      console.log("[TestRobin] Received:", msg.type);
+      remoteLog("info", "Received from backend:", msg.type, msg.step != null ? `step=${msg.step}` : "");
       // Lock activeTabId during a run to prevent hijacking.
       // Always lock unconditionally — even if activeTabId is null now,
       // navigate (openAndActivateTab) will set it, and the lock must
@@ -91,7 +93,7 @@ async function connect() {
           msg.type === "select_at" || msg.type === "clear_at") {
         const stepNum = msg.step || 0;
         const x = msg.x, y = msg.y;
-        console.log(`[TestRobin] ${msg.type} at (${x}, ${y}) via DevTools Protocol`);
+        remoteLog("info", `${msg.type} at (${x}, ${y}) via DevTools Protocol`);
         handleInputAction(msg).then((result) => {
           sendToBackend({
             source: "content", type: "action_result",
@@ -116,7 +118,7 @@ async function connect() {
             // Content script handled it — response sent via content's own sendMessage
           }).catch(async () => {
             // Content script not available — capture from background
-            console.log("[TestRobin] Content script not ready, capturing from background");
+            remoteLog("info", "Content script not ready, capturing from background");
             try {
               const dataUrl = await captureScreenshot();
               const tab = await chrome.tabs.get(activeTabId);
@@ -130,7 +132,7 @@ async function connect() {
                 }
               });
             } catch (err) {
-              console.error("[TestRobin] Background screenshot failed:", err);
+              remoteLog("error", "Background screenshot failed:", err.message);
             }
           });
           return;
@@ -165,6 +167,13 @@ function sendToBackend(msg) {
   } else {
     console.warn("[TestRobin] Not connected, message dropped:", msg.type);
   }
+}
+
+// Forward extension logs to backend via WebSocket
+function remoteLog(level, ...args) {
+  const message = args.map(a => typeof a === "object" ? JSON.stringify(a) : String(a)).join(" ");
+  console[level](message); // still log locally
+  sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
 }
 
 // --- Content Script Communication ---
@@ -379,7 +388,7 @@ async function ensureDebugger(tabId) {
   }
   await chrome.debugger.attach({ tabId }, "1.3");
   debuggerAttached = tabId;
-  console.log("[TestRobin] Debugger attached to tab", tabId);
+  remoteLog("info", "Debugger attached to tab", tabId);
 }
 
 async function cdpSend(method, params) {
