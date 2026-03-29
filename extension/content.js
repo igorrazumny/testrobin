@@ -411,19 +411,27 @@ function doType(el, value) {
     return { status: "failed", action_type: "type", note: "no value provided to type" };
   }
 
-  // Find the actual typeable element — vision coordinates may hit a wrapper div
+  // Find the actual typeable element — vision coordinates may hit a wrapper or child
   let target = el;
   const tag = el.tagName.toLowerCase();
   if (tag !== "input" && tag !== "textarea" && !el.isContentEditable) {
-    // Look for input/textarea inside or nearby
-    const inner = el.querySelector("input, textarea, [contenteditable='true']");
+    // Look for input/textarea/contenteditable inside
+    const inner = el.querySelector("input, textarea, [contenteditable]");
     if (inner) {
       target = inner;
     } else {
-      // Check if clicking activated a different element (e.g., React portals)
-      const active = document.activeElement;
-      if (active && active !== document.body && active !== el) {
-        target = active;
+      // Walk UP to find contenteditable parent (e.g., clicked <p> inside contenteditable div)
+      let parent = el.parentElement;
+      while (parent && parent !== document.body) {
+        if (parent.isContentEditable) { target = parent; break; }
+        parent = parent.parentElement;
+      }
+      // Last resort: use whatever element has focus after the click
+      if (target === el) {
+        const active = document.activeElement;
+        if (active && active !== document.body && active !== el) {
+          target = active;
+        }
       }
     }
   }

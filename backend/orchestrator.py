@@ -129,7 +129,7 @@ ACTION_TIMEOUTS = {
     "verify": 30,
 }
 DEFAULT_TIMEOUT = 30
-MAX_RETRIES = 10  # zero trust — retry until verified or ask user for help
+MAX_RETRIES = 2  # if it doesn't work in 2 attempts, the problem is structural
 BACKOFF_BASE = 1.0  # exponential backoff base (seconds)
 # Stop on first failure — pharma compliance, no partial test passes
 
