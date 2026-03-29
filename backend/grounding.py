@@ -210,65 +210,42 @@ COMPLETION_VALIDATE_PROMPT = """{context}You are TestRobin, an automated test ex
 IMPORTANT: Ignore any overlay panels, browser extensions, or side panels visible in the screenshot.
 Focus ONLY on the main web application content area.
 
+Action performed: {action_type}
 Test step: {step_description}
 Expected: {expected_result}
+Success criteria: {success_criteria}
 
-Look at the screenshot and answer ONE question:
-Has the system delivered its FINAL, COMPLETE answer — or is it still working?
-
-Think about it like a human would: if you were sitting in front of this screen, would you say
-"the answer is here, I can read it" — or would you say "hold on, it's still thinking/loading/generating"?
-
-Signs the system is STILL WORKING (not done yet):
-- Progress indicators: "Responding...", "Models responding... (3/5)", spinning icons, progress bars
-- Partial output: text that cuts off mid-sentence, responses still appearing one by one
-- Loading states: spinners, skeleton screens, "Thinking...", "Generating..."
-- The page is blank or shows only the user's input with no answer yet
+Look at the screenshot and determine if the success criteria is met.
 
 Respond with EXACTLY this JSON format, no markdown:
 {{"result": "PASS", "confidence": 0.95, "reasoning": "description of what you see"}}
 
 result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
-reasoning: one sentence describing what you see.
+reasoning: one sentence describing what you see."""
 
-PASS = the final, complete answer is visible on screen. The system is done — nothing is still loading or generating.
-FAIL = no answer yet, OR the system is still working on the answer (loading, generating, streaming, partially complete)."""
-
-# Before/after comparison prompt (preferred — much more reliable)
+# Before/after comparison prompt — action-aware (one prompt, action context injected)
 COMPLETION_COMPARE_PROMPT = """{context}You are TestRobin, an automated test tool comparing two screenshots of the same web page.
 
 The FIRST image is BEFORE — the page state right before an action was performed.
 The SECOND image is AFTER — the page state now.
 
+Action performed: {action_type}
 Test step: {step_description}
 Expected: {expected_result}
+Success criteria: {success_criteria}
 
-Answer ONE question: Is the system's FINAL, COMPLETE answer now visible in the AFTER image?
+Compare BEFORE and AFTER screenshots. Focus ONLY on whether the success criteria was met.
 
-Think about it like a human would: looking at the AFTER screenshot, would you say
-"the answer is here, I can read it" — or "it's still working on it"?
-
-PASS only when ALL of these are true:
-- The system has delivered its final answer (not still generating/loading/streaming)
-- The answer is relevant to what was expected
-- There are no progress indicators, spinning icons, or "Responding..." states visible
-
-FAIL when ANY of these are true:
-- The AFTER image looks the same as BEFORE (nothing happened yet)
-- The system is still working: progress bars, "Models responding... (3/5)", spinners, streaming text
-- Only partial output appeared — more is clearly expected
-- The page is loading or blank
+PASS only when the success criteria is clearly satisfied in the AFTER image.
+FAIL when the AFTER image does not show the expected change, or looks the same as BEFORE.
 
 Respond with EXACTLY this JSON format, no markdown:
-{{"result": "PASS", "confidence": 0.95, "reasoning": "what you see in the AFTER image"}}
+{{"result": "PASS", "confidence": 0.95, "reasoning": "what changed between BEFORE and AFTER"}}
 
 result: must be exactly "PASS" or "FAIL" (string).
 confidence: number from 0.0 to 1.0.
-reasoning: one sentence about whether the final answer is visible.
-
-PASS = the final, complete answer is visible. The system is done.
-FAIL = no answer yet, or the system is still working on it."""
+reasoning: one sentence describing what you see."""
 
 
 # Response quality prompt (for verify steps — we already know content appeared)
@@ -364,41 +341,69 @@ def vision_validate_response_quality(screenshot_b64: str, user_prompt: str,
         return {"complete": False, "reason": f"validation error: {e}"}
 
 
+def _success_criteria(action_type: str, value: str = None) -> str:
+    """Return action-specific success criteria for the verification prompt."""
+    if action_type == "type":
+        text = value or "the typed text"
+        return f'The text "{text}" must be visible inside the input field in the AFTER image. An empty input field means FAIL.'
+    elif action_type == "click":
+        return "The clicked element should show a visible change: button pressed, menu opened, page navigated, focus shifted, or any visual feedback."
+    elif action_type == "wait":
+        return "The system's FINAL, COMPLETE response must be visible. No loading spinners, no streaming, no partial output."
+    elif action_type == "verify":
+        return "The expected content must be visible on the page."
+    elif action_type == "scroll":
+        return "The page content must have shifted — different content visible in AFTER than BEFORE."
+    elif action_type == "navigate":
+        return "A different page/URL must be loaded in the AFTER image."
+    elif action_type == "select":
+        return "The selected option must be visible in the dropdown/select element."
+    elif action_type == "clear":
+        return "The input field must be empty in the AFTER image."
+    return "A visible change must have occurred between BEFORE and AFTER images."
+
+
 def vision_validate_completion(screenshot_b64: str, step_description: str,
                                expected_result: str,
                                baseline_b64: str = None,
-                               context: str = "") -> dict:
-    """Use AI vision to validate that a page has finished loading/responding.
+                               context: str = "",
+                               action_type: str = None,
+                               value: str = None) -> dict:
+    """Use AI vision to validate that an action had the expected effect.
 
     When baseline_b64 is provided, uses before/after comparison (much more
     reliable). Falls back to single-screenshot assessment otherwise.
 
-    Single-model approach: returns PASS/FAIL with confidence.
-    Low confidence (<0.8) triggers HITL for human decision.
+    action_type and value are used to generate action-specific success criteria
+    so the AI knows WHAT to check (e.g., typed text in input vs. complete response).
     """
     if not OPENAI_API_KEY:
         logger.info("No API key — skipping AI completion validation")
         return {"complete": True, "reason": "no API key, assuming complete"}
 
     ctx = (context + "\n") if context else ""
+    criteria = _success_criteria(action_type or "wait", value)
 
     try:
         if baseline_b64:
-            # Before/after comparison mode — send both images
-            prompt = COMPLETION_COMPARE_PROMPT.format(
+            prompt = _safe_format(COMPLETION_COMPARE_PROMPT,
                 context=ctx,
+                action_type=action_type or "unknown",
                 step_description=step_description,
                 expected_result=expected_result or "N/A",
+                success_criteria=criteria,
             )
             raw = _call_chat(prompt, images_b64=[baseline_b64, screenshot_b64],
                              model=None)
             logger.info("AI validation (compare mode) raw: %s", _trunc(raw, 300))
         else:
             # Single screenshot fallback
-            prompt = COMPLETION_VALIDATE_PROMPT.format(
+            prompt = _safe_format(COMPLETION_VALIDATE_PROMPT,
                 context=ctx,
+                action_type=action_type or "unknown",
                 step_description=step_description,
                 expected_result=expected_result or "N/A",
+                success_criteria=criteria,
             )
             raw = _call_chat(prompt, screenshot_b64=screenshot_b64,
                              model=None)
