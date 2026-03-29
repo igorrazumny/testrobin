@@ -108,15 +108,17 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
 def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
     """Lightweight rule-based fallback when LLM is unavailable."""
     # Ordered most-specific first to avoid shadowing
+    # Priority: verify > wait > navigate > click > type > scroll > select > clear
+    # Click before type prevents "input field" matching "input" → type
     ACTION_KEYWORDS = [
-        ("select", ["select from", "dropdown", "pick from", "choose from"]),
         ("verify", ["verify", "confirm", "assert", "ensure", "validate", "expect", "should see", "should be", "check that", "check if", "check whether"]),
+        ("wait", ["wait", "pause", "delay"]),
         ("navigate", ["navigate", "go to", "open", "visit", "browse", "url"]),
+        ("click", ["click", "press", "tap", "check the checkbox", "check the box", "uncheck", "toggle"]),
         ("type", ["type", "enter", "input", "fill", "write"]),
         ("scroll", ["scroll"]),
-        ("wait", ["wait", "pause", "delay"]),
+        ("select", ["select from", "dropdown", "pick from", "choose from"]),
         ("clear", ["clear", "erase"]),
-        ("click", ["click", "press", "tap", "check the checkbox", "check the box", "uncheck", "toggle"]),
     ]
     compiled = []
     for step in parsed_steps:
