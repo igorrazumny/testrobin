@@ -5,6 +5,7 @@
   "description": "AI-powered test execution for pharma manufacturing systems",
   "permissions": [
     "activeTab",
+    "debugger",
     "scripting",
     "storage",
     "tabs"
