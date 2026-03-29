@@ -164,15 +164,19 @@ def _sanitize_log(value: str, max_len: int = 100) -> str:
 
 def _verify_action_effect(before_b64: str, after_b64: str,
                           intent: str, expected_result: str,
-                          context: str = "") -> dict:
+                          context: str = "",
+                          action_type: str = None,
+                          value: str = None) -> dict:
     """Zero-trust verification: did the action actually have the expected effect?
 
-    Compares before/after screenshots using AI vision.
+    Compares before/after screenshots using AI vision with action-specific
+    success criteria (e.g., type checks for text in input, click checks for feedback).
     Returns {"passed": True/False, "reasoning": "..."}.
     """
     result = vision_validate_completion(
         after_b64, intent, expected_result,
-        baseline_b64=before_b64, context=context)
+        baseline_b64=before_b64, context=context,
+        action_type=action_type, value=value)
 
     # vision_validate_completion returns {"complete": bool, "reason": str, "confidence": float}
     passed = result.get("complete", False)
@@ -462,9 +466,10 @@ async def _vision_execute_step(
                         after_b64 = after_ss.get("screenshot", "")
                         if "," in after_b64:
                             after_b64 = after_b64.split(",", 1)[1]
-                        # AI verifies: did the expected result happen?
+                        # AI verifies with action-specific criteria
                         verify = _verify_action_effect(
-                            screenshot_b64, after_b64, intent, expected, context)
+                            screenshot_b64, after_b64, intent, expected, context,
+                            action_type=action_type, value=step.get("value"))
                         if verify.get("passed"):
                             logger.info("Step %d: action verified — %s",
                                         step_index, _sanitize_log(verify.get("reasoning", "")[:80]))
