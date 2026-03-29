@@ -99,7 +99,19 @@ async function connect() {
             source: "content", type: "action_result",
             step: stepNum, data: result,
           });
-        }).catch((err) => {
+        }).catch(async (err) => {
+          // Debugger detached — re-attach and retry once
+          if (err.message && err.message.includes("not attached")) {
+            remoteLog("warn", "Debugger detached, re-attaching and retrying");
+            debuggerAttached = null;
+            try {
+              const result = await handleInputAction(msg);
+              sendToBackend({ source: "content", type: "action_result", step: stepNum, data: result });
+              return;
+            } catch (retryErr) {
+              remoteLog("error", "Retry failed:", retryErr.message);
+            }
+          }
           sendToBackend({
             source: "content", type: "action_result",
             step: stepNum,
@@ -382,8 +394,17 @@ async function _doCaptureScreenshot() {
 let debuggerAttached = null; // tabId of currently attached debugger
 
 async function ensureDebugger(tabId) {
-  if (debuggerAttached === tabId) return;
-  if (debuggerAttached) {
+  // Always try to attach — Chrome may have detached silently
+  if (debuggerAttached === tabId) {
+    // Verify it's still attached by trying a harmless command
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression: "1" });
+      return; // still attached
+    } catch {
+      debuggerAttached = null; // was detached, re-attach
+    }
+  }
+  if (debuggerAttached && debuggerAttached !== tabId) {
     try { await chrome.debugger.detach({ tabId: debuggerAttached }); } catch {}
   }
   await chrome.debugger.attach({ tabId }, "1.3");
