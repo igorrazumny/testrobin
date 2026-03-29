@@ -86,6 +86,27 @@ async function connect() {
         return;
       }
 
+      // Handle click_at and type_at via Chrome DevTools Protocol — NO DOM
+      if (msg.type === "click_at" || msg.type === "type_at" ||
+          msg.type === "select_at" || msg.type === "clear_at") {
+        const stepNum = msg.step || 0;
+        const x = msg.x, y = msg.y;
+        console.log(`[TestRobin] ${msg.type} at (${x}, ${y}) via DevTools Protocol`);
+        handleInputAction(msg).then((result) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: stepNum, data: result,
+          });
+        }).catch((err) => {
+          sendToBackend({
+            source: "content", type: "action_result",
+            step: stepNum,
+            data: { status: "failed", action_type: msg.type, error: err.message },
+          });
+        });
+        return;
+      }
+
       // Handle take_screenshot in background if content script not ready
       if (msg.type === "take_screenshot") {
         const stepNum = msg.step || 0;
@@ -345,6 +366,82 @@ async function _doCaptureScreenshot() {
 }
 
 // --- Status dot (small circle on icon corner) ---
+
+// --- Vision-Only Input via Chrome DevTools Protocol ---
+// NO DOM manipulation. Real browser input events at pixel coordinates.
+
+let debuggerAttached = null; // tabId of currently attached debugger
+
+async function ensureDebugger(tabId) {
+  if (debuggerAttached === tabId) return;
+  if (debuggerAttached) {
+    try { await chrome.debugger.detach({ tabId: debuggerAttached }); } catch {}
+  }
+  await chrome.debugger.attach({ tabId }, "1.3");
+  debuggerAttached = tabId;
+  console.log("[TestRobin] Debugger attached to tab", tabId);
+}
+
+async function cdpSend(method, params) {
+  return chrome.debugger.sendCommand({ tabId: debuggerAttached }, method, params);
+}
+
+async function handleInputAction(msg) {
+  if (!activeTabId) throw new Error("No active tab");
+  await ensureDebugger(activeTabId);
+
+  const x = msg.x, y = msg.y;
+
+  if (msg.type === "click_at") {
+    // Real mouse click at coordinates
+    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    return { status: "done", action_type: "click", x, y, note: "CDP mouse click" };
+  }
+
+  if (msg.type === "type_at") {
+    // Click to focus first
+    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 200)); // let focus settle
+
+    // Type each character via real keyboard events
+    const text = msg.value || "";
+    for (const char of text) {
+      await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", text: char, key: char, code: `Key${char.toUpperCase()}` });
+      await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: char, code: `Key${char.toUpperCase()}` });
+    }
+    return { status: "done", action_type: "type", value: text, note: "CDP keyboard input" };
+  }
+
+  if (msg.type === "clear_at") {
+    // Click to focus, select all, delete
+    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await new Promise(r => setTimeout(r, 100));
+    // Ctrl+A to select all
+    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2 }); // 2 = Ctrl
+    await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2 });
+    // Backspace to delete
+    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace" });
+    await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace" });
+    return { status: "done", action_type: "clear", note: "CDP select-all + delete" };
+  }
+
+  if (msg.type === "select_at") {
+    // Click to open dropdown, then type the value
+    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    return { status: "done", action_type: "select", note: "CDP click (select needs vision for option location)" };
+  }
+}
+
+// Clean up debugger when tab closes or run finishes
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (debuggerAttached === tabId) {
+    debuggerAttached = null;
+  }
+});
 
 function updateStatusDot(color) {
   const size = 32;
