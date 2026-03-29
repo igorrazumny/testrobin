@@ -1108,14 +1108,17 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     try {
       if (fileHandle) {
         try {
-          // Save back to the same file (handle may be stale after reload)
           const writable = await fileHandle.createWritable();
           await writable.write(text);
           await writable.close();
           return;
-        } catch {
-          // Handle went stale — fall through to Save As
-          setFileHandle(null);
+        } catch (e) {
+          if (e.name === "NotAllowedError" || e.name === "InvalidStateError" || e.name === "NotFoundError") {
+            // Handle went stale (page reload, permission revoked, file deleted)
+            setFileHandle(null);
+          } else {
+            throw e; // disk full, quota, etc. — let outer catch show error
+          }
         }
       }
       if (window.showSaveFilePicker) {
