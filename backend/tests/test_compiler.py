@@ -150,6 +150,40 @@ def test_validate_compiled_step_preserves_valid():
     assert result["value"] == "Test"
 
 
+def test_intent_primary_over_misaligned_original_step():
+    """When LLM reorders steps, intent (not original_step) drives override."""
+    # LLM says type but original_step[0] is "navigate to https://..."
+    # Without intent-primary fix, override would change type→navigate (wrong)
+    result = _validate_compiled_step(
+        1,
+        {"action_type": "type", "intent": "input the question about the largest planet",
+         "target": "chat input", "value": "What is the largest planet?"},
+        original_step={"description": "Navigate to https://coldvault.ai"},
+    )
+    assert result["action_type"] == "type"
+
+
+def test_click_before_type_prevents_input_field_collision():
+    """'Click on the input field' should be click, not type."""
+    # "input " substring would match type keywords, but click is checked first
+    result = _validate_compiled_step(
+        1,
+        {"action_type": "click", "intent": "click on the chat input field",
+         "target": "chat input"},
+    )
+    assert result["action_type"] == "click"
+
+
+def test_type_still_works_with_intent():
+    """Type steps with clear intent are correctly classified."""
+    result = _validate_compiled_step(
+        1,
+        {"action_type": "navigate", "intent": "type the question about Romeo and Juliet",
+         "target": "chat input", "value": "Who wrote Romeo and Juliet?"},
+    )
+    assert result["action_type"] == "type"
+
+
 @patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_endpoint(mock_post):

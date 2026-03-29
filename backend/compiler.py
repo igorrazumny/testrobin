@@ -108,15 +108,17 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
 def _compile_via_rules(parsed_steps: list[dict]) -> list[dict]:
     """Lightweight rule-based fallback when LLM is unavailable."""
     # Ordered most-specific first to avoid shadowing
+    # Priority: verify > wait > navigate > click > type > scroll > select > clear
+    # Click before type prevents "input field" matching "input" → type
     ACTION_KEYWORDS = [
-        ("select", ["select from", "dropdown", "pick from", "choose from"]),
         ("verify", ["verify", "confirm", "assert", "ensure", "validate", "expect", "should see", "should be", "check that", "check if", "check whether"]),
+        ("wait", ["wait", "pause", "delay"]),
         ("navigate", ["navigate", "go to", "open", "visit", "browse", "url"]),
+        ("click", ["click", "press", "tap", "check the checkbox", "check the box", "uncheck", "toggle"]),
         ("type", ["type", "enter", "input", "fill", "write"]),
         ("scroll", ["scroll"]),
-        ("wait", ["wait", "pause", "delay"]),
+        ("select", ["select from", "dropdown", "pick from", "choose from"]),
         ("clear", ["clear", "erase"]),
-        ("click", ["click", "press", "tap", "check the checkbox", "check the box", "uncheck", "toggle"]),
     ]
     compiled = []
     for step in parsed_steps:
@@ -149,14 +151,12 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
 
     target = step.get("target", "")
 
-    # Override action_type based on keywords — check both original step AND LLM's intent
-    # This catches LLM misclassification regardless of index alignment
-    desc_lower = ""
-    if original_step:
+    # Override action_type based on keywords from LLM's intent (primary)
+    # original_step is NOT reliable — index mismatch when LLM reorders steps
+    # causes parsed_steps[i] to point to wrong step, making overrides destructive
+    desc_lower = step.get("intent", "").lower()
+    if not desc_lower and original_step:
         desc_lower = original_step.get("description", "").lower()
-    if not desc_lower:
-        # Fallback: use LLM's intent field
-        desc_lower = step.get("intent", "").lower()
 
     if desc_lower:
         if any(kw in desc_lower for kw in ("verify", "confirm that", "check that", "ensure that", "assert")):
@@ -165,10 +165,10 @@ def _validate_compiled_step(step_number: int, step: dict, original_step: dict | 
             action_type = "wait"
         elif any(kw in desc_lower for kw in ("navigate to", "go to http", "open http")) and re.search(r'https?://', desc_lower):
             action_type = "navigate"
-        elif any(kw in desc_lower for kw in ("type ", "enter ", "input ", "write ", "fill in")):
-            action_type = "type"
         elif any(kw in desc_lower for kw in ("click ", "press ", "tap ", "submit ", "send ")):
             action_type = "click"
+        elif any(kw in desc_lower for kw in ("type ", "enter ", "input ", "write ", "fill in")):
+            action_type = "type"
         elif any(kw in desc_lower for kw in ("scroll ",)):
             action_type = "scroll"
         elif any(kw in desc_lower for kw in ("select ", "choose ", "pick ")):
