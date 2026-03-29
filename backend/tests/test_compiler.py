@@ -99,11 +99,16 @@ def test_llm_failure_raises_runtime_error():
                 compile_steps([_step("Click Save")])
 
 
-def test_validate_invalid_action_type_defaults_to_click():
-    """Invalid action_type from LLM defaults to click."""
-    result = _validate_compiled_step(1, {"action_type": "invalid_action", "intent": "test"})
-    assert result["action_type"] == "click"
-    assert result["step_number"] == 1
+def test_validate_invalid_action_type_raises():
+    """Invalid action_type from LLM raises RuntimeError."""
+    with pytest.raises(RuntimeError, match="invalid action_type"):
+        _validate_compiled_step(1, {"action_type": "invalid_action", "intent": "test"})
+
+
+def test_validate_missing_action_type_raises():
+    """Missing action_type from LLM raises RuntimeError."""
+    with pytest.raises(RuntimeError, match="invalid action_type"):
+        _validate_compiled_step(1, {"intent": "test"})
 
 
 def test_validate_preserves_llm_action_type():
@@ -126,6 +131,27 @@ def test_validate_no_keyword_override():
         "target": "https://coldvault.ai", "confidence": "high",
     })
     assert result["action_type"] == "navigate"  # LLM trusted
+
+
+def test_validate_missing_confidence_defaults_to_low():
+    """Missing confidence from LLM defaults to low, not high."""
+    result = _validate_compiled_step(1, {
+        "action_type": "click", "intent": "Click something",
+        "target": "button",
+    })
+    assert result["confidence"] == "low"
+    assert result["ambiguity"] is not None
+    assert result["suggestion"] is not None
+
+
+def test_validate_low_confidence_enforces_suggestion_ambiguity():
+    """Low confidence steps get suggestion + ambiguity even if LLM omits them."""
+    result = _validate_compiled_step(1, {
+        "action_type": "click", "intent": "do something",
+        "target": "element", "confidence": "low",
+    })
+    assert result["suggestion"] is not None
+    assert result["ambiguity"] is not None
 
 
 def test_validate_low_confidence_preserved():
