@@ -220,19 +220,21 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             try:
                 import requests as req_lib
                 def _call_ai():
+                    payload = {
+                        "model": AGENT_MODEL,
+                        "messages": messages,
+                        "tools": TOOLS,
+                        "max_tokens": 500,
+                    }
                     r = req_lib.post(
                         "https://api.openai.com/v1/chat/completions",
                         headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
                                  "Content-Type": "application/json"},
-                        json={
-                            "model": AGENT_MODEL,
-                            "messages": messages,
-                            "tools": TOOLS,
-                            "tool_choice": "required",
-                            "max_tokens": 500,
-                        },
-                        timeout=30,
+                        json=payload,
+                        timeout=60,
                     )
+                    if r.status_code != 200:
+                        logger.error("OpenAI API error %d: %s", r.status_code, r.text[:500])
                     r.raise_for_status()
                     return r.json()
                 data = await asyncio.to_thread(_call_ai)
