@@ -1,0 +1,404 @@
+"""TestRobin Agent Orchestrator — AI agent with tools replaces rigid step executor.
+
+The agent sees a screenshot + test case goal, decides what to do next using tools
+(click, type, navigate, scroll, wait, done, stuck). No pre-compiled steps — the test
+case text IS the goal. The AI adapts to screen state.
+
+REQ-025: Agent-based test execution.
+"""
+
+import asyncio
+import json
+import logging
+import os
+import time
+
+from backend.orchestrator import (
+    ExecutionRun, RunStatus, StepResult, StepStatus,
+    active_runs, _wait_for_message,
+)
+
+logger = logging.getLogger("testrobin")
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
+MAX_ITERATIONS = 50
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "click",
+            "description": "Click at coordinates on the page. Use for buttons, links, inputs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x": {"type": "integer", "description": "X coordinate (CSS pixels)"},
+                    "y": {"type": "integer", "description": "Y coordinate (CSS pixels)"},
+                    "description": {"type": "string", "description": "What you're clicking"},
+                },
+                "required": ["x", "y", "description"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "type_text",
+            "description": "Type text using keyboard. Click the target input first.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to type"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "navigate",
+            "description": "Navigate the browser to a URL.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Full URL"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "scroll",
+            "description": "Scroll the page to find elements not currently visible.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+                },
+                "required": ["direction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "wait",
+            "description": "Wait for the page to update (after submitting, when content is loading).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seconds": {"type": "integer", "description": "Seconds to wait (1-10)"},
+                },
+                "required": ["seconds"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "done",
+            "description": "Test is complete. Call when all test steps are verified.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "result": {"type": "string", "enum": ["pass", "fail"]},
+                    "summary": {"type": "string", "description": "What happened"},
+                },
+                "required": ["result", "summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "stuck",
+            "description": "Cannot proceed. Call when you've tried and the page won't cooperate.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reason": {"type": "string", "description": "Why you're stuck"},
+                },
+                "required": ["reason"],
+            },
+        },
+    },
+]
+
+SYSTEM_PROMPT = """You are a test execution agent. You see a screenshot of a web page and your goal is to complete a test case by interacting with the page.
+
+TEST GOAL:
+{goal}
+
+RULES:
+- Look at the screenshot carefully. Decide what to do next to complete the test.
+- If text is already typed in an input, don't type it again — move to the next action.
+- If a page is still loading, use wait().
+- If you can't find an element, try scrolling.
+- Click input fields BEFORE typing into them.
+- After typing, look at the next screenshot to verify the text appeared.
+- Call done(result="pass", summary="...") when ALL test steps are verified.
+- Call done(result="fail", summary="...") if a verification step fails.
+- Call stuck(reason="...") if you've tried multiple approaches and can't proceed.
+- The screenshot is {width}x{height} CSS pixels. All coordinates must be within this range.
+- Be precise with click coordinates — aim for the center of the target element.
+"""
+
+
+async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
+                            on_step_complete=None):
+    """Main agent loop — observe, reason, act, repeat."""
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not set — agent cannot run")
+
+    run.status = RunStatus.RUNNING
+    run.started_at = time.time()
+    run.abort_requested = False
+    active_runs[run.run_id] = run
+
+    history = []
+    goal_text = "\n".join(
+        f"{s['step_number']}. {s.get('intent', s.get('description', ''))}"
+        for s in run.steps
+    ) if run.steps else run.title
+
+    logger.info("Agent run %s started: goal=%s, model=%s",
+                run.run_id, goal_text[:80], AGENT_MODEL)
+
+    await ws_send({"type": "start_run", "run_id": run.run_id})
+
+    try:
+        for iteration in range(MAX_ITERATIONS):
+            if run.abort_requested:
+                run.status = RunStatus.ABORTED
+                run.status_message = "Stopped by user"
+                break
+
+            # 1. Take screenshot
+            await ws_send({"type": "take_screenshot", "step": iteration})
+            ss_data = await _wait_for_message(
+                "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
+
+            if ss_data is None:
+                logger.warning("Agent iteration %d: screenshot timeout", iteration)
+                _record_step(run, iteration, "screenshot_timeout", {},
+                             StepStatus.FAILED, on_step_complete)
+                run.status = RunStatus.ABORTED
+                run.status_message = "Screenshot timeout — extension not responding"
+                break
+
+            screenshot_b64 = ss_data.get("screenshot", "")
+            viewport = ss_data.get("viewport", {})
+            width = viewport.get("width", 1024)
+            height = viewport.get("height", 768)
+
+            if "," in screenshot_b64:
+                screenshot_b64 = screenshot_b64.split(",", 1)[1]
+
+            # 2. Call AI with screenshot + goal + history + tools (async)
+            system = SYSTEM_PROMPT.format(goal=goal_text, width=width, height=height)
+            history_text = ""
+            if history:
+                recent = history[-10:]
+                history_text = "ACTIONS SO FAR:\n" + "\n".join(
+                    f"- {h['action']}({json.dumps(h.get('args', {}))})"
+                    + (f" → {h.get('result', '')}" if h.get('result') else "")
+                    for h in recent
+                )
+
+            messages = [
+                {"role": "system", "content": system},
+                {"role": "user", "content": [
+                    {"type": "text", "text": history_text or "Look at the screenshot and decide what to do first."},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
+                ]},
+            ]
+
+            try:
+                import requests as req_lib
+                def _call_ai():
+                    r = req_lib.post(
+                        "https://api.openai.com/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                                 "Content-Type": "application/json"},
+                        json={
+                            "model": AGENT_MODEL,
+                            "messages": messages,
+                            "tools": TOOLS,
+                            "tool_choice": "required",
+                            "max_tokens": 500,
+                        },
+                        timeout=30,
+                    )
+                    r.raise_for_status()
+                    return r.json()
+                data = await asyncio.to_thread(_call_ai)
+            except Exception as exc:
+                logger.error("Agent AI call failed: %s", exc)
+                run.status = RunStatus.ABORTED
+                run.status_message = f"AI call failed: {exc}"
+                break
+
+            # Log consumption
+            usage = data.get("usage", {})
+            from backend.audit import log_consumption
+            log_consumption("agent_step", data.get("model", AGENT_MODEL),
+                            usage.get("total_tokens", 0))
+
+            # 3. Parse tool call
+            choice = data.get("choices", [{}])[0].get("message", {})
+            tool_calls = choice.get("tool_calls", [])
+            reasoning = choice.get("content", "")
+
+            if not tool_calls:
+                logger.info("Agent iteration %d: no tool call, thinking: %s",
+                            iteration, (reasoning or "")[:100])
+                history.append({"action": "thinking", "text": reasoning})
+                continue
+
+            tool = tool_calls[0]
+            tool_name = tool["function"]["name"]
+            try:
+                tool_args = json.loads(tool["function"]["arguments"])
+            except json.JSONDecodeError:
+                logger.warning("Agent iteration %d: invalid tool args", iteration)
+                continue
+
+            logger.info("Agent iteration %d: %s(%s)",
+                        iteration, tool_name, json.dumps(tool_args)[:80])
+
+            # 4. Execute tool (catch any unexpected errors)
+            try:
+                tool_result = await _execute_tool(
+                    tool_name, tool_args, ws_send, ws_receive_queue, run, iteration)
+            except Exception as exc:
+                logger.error("Agent tool %s failed: %s", tool_name, exc)
+                tool_result = "failed"
+
+            history.append({"action": tool_name, "args": tool_args,
+                            "result": tool_result})
+
+            # Update run status for dashboard
+            run.current_step = iteration + 1
+            run.status_message = f"{tool_name}: {json.dumps(tool_args)[:60]}"
+
+            # 5. Handle terminal tools
+            if tool_name == "done":
+                result = tool_args.get("result", "pass")
+                summary = tool_args.get("summary", "")
+                status = StepStatus.PASSED if result == "pass" else StepStatus.FAILED
+                _record_step(run, iteration, tool_name, tool_args, status,
+                             on_step_complete, screenshot_b64, reasoning)
+                run.status = RunStatus.COMPLETED if result == "pass" else RunStatus.ABORTED
+                run.status_message = summary
+                logger.info("Agent done: %s — %s", result, summary)
+                break
+
+            if tool_name == "stuck":
+                reason = tool_args.get("reason", "")
+                _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
+                             on_step_complete, screenshot_b64, reasoning)
+                run.status = RunStatus.ABORTED
+                run.status_message = f"Stuck: {reason}"
+                logger.info("Agent stuck: %s", reason)
+                break
+
+            # 6. Check tool execution result — fail on transport errors
+            if tool_result in ("timeout", "failed"):
+                _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
+                             on_step_complete, screenshot_b64, reasoning)
+                run.status = RunStatus.ABORTED
+                run.status_message = f"{tool_name} failed: {tool_result}"
+                break
+
+            # Non-terminal action succeeded
+            _record_step(run, iteration, tool_name, tool_args, StepStatus.PASSED,
+                         on_step_complete, screenshot_b64, reasoning)
+
+        else:
+            run.status = RunStatus.ABORTED
+            run.status_message = f"Max iterations ({MAX_ITERATIONS}) reached"
+
+    finally:
+        run.finished_at = time.time()
+        await ws_send({"type": "finish_run",
+                       "summary": run.status_message or run.status.value})
+        logger.info("Agent run %s finished: %s (%d iterations)",
+                     run.run_id, run.status.value, len(run.results))
+
+
+def _record_step(run, iteration, tool_name, tool_args, status,
+                 on_step_complete, screenshot_b64=None, reasoning=None):
+    """Record a step result with full evidence."""
+    step_dict = {
+        "step_number": iteration + 1,
+        "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
+        "action_type": tool_name,
+    }
+    step_result = StepResult(
+        step_number=iteration + 1,
+        intent=f"{tool_name}({json.dumps(tool_args)[:60]})",
+        action_type=tool_name,
+    )
+    step_result.started_at = time.time()
+    step_result.finished_at = time.time()
+    step_result.status = status
+    if screenshot_b64:
+        step_result.before_screenshot = screenshot_b64
+    if reasoning:
+        step_result.result_data = step_result.result_data or {}
+        step_result.result_data["reasoning"] = reasoning
+    run.results.append(step_result)
+    if on_step_complete:
+        on_step_complete(step_dict, step_result)
+
+
+async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration):
+    """Execute a tool via the extension's CDP layer."""
+
+    if name == "click":
+        x, y = args.get("x", 0), args.get("y", 0)
+        await ws_send({"type": "click_at", "step": iteration, "x": x, "y": y})
+        result = await _wait_for_message(
+            "action_result", iteration, ws_receive_queue, timeout=10, run=run)
+        await asyncio.sleep(0.5)
+        status = result.get("data", {}).get("status", "unknown") if result else "timeout"
+        return status
+
+    if name == "type_text":
+        text = args.get("text", "")
+        await ws_send({"type": "type_at", "step": iteration,
+                       "x": 0, "y": 0, "value": text})
+        result = await _wait_for_message(
+            "action_result", iteration, ws_receive_queue, timeout=10, run=run)
+        return result.get("data", {}).get("status", "unknown") if result else "timeout"
+
+    if name == "navigate":
+        url = args.get("url", "")
+        await ws_send({"type": "execute_action", "step": iteration,
+                       "action": {"action_type": "navigate", "target": url}})
+        result = await _wait_for_message(
+            "action_result", iteration, ws_receive_queue, timeout=30, run=run)
+        await asyncio.sleep(2)
+        return result.get("data", {}).get("status", "unknown") if result else "timeout"
+
+    if name == "scroll":
+        direction = args.get("direction", "down")
+        await ws_send({"type": "scroll_viewport", "step": iteration,
+                       "direction": direction})
+        result = await _wait_for_message(
+            "scroll_result", iteration, ws_receive_queue, timeout=5, run=run)
+        return "scrolled" if result else "timeout"
+
+    if name == "wait":
+        seconds = min(args.get("seconds", 3), 10)
+        await asyncio.sleep(seconds)
+        return f"waited {seconds}s"
+
+    if name in ("done", "stuck"):
+        return name
+
+    return f"unknown tool: {name}"

@@ -430,10 +430,12 @@ async function handleInputAction(msg) {
   }
 
   if (msg.type === "type_at") {
-    // Click to focus first
-    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-    await new Promise(r => setTimeout(r, 200)); // let focus settle
+    // Click to focus first (skip if coords are 0,0 — means "type at current focus")
+    if (x > 0 || y > 0) {
+      await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
+      await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      await new Promise(r => setTimeout(r, 200));
+    }
 
     // Type each character via real keyboard events
     const text = msg.value || "";
