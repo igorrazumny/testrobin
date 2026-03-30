@@ -224,7 +224,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         "model": AGENT_MODEL,
                         "messages": messages,
                         "tools": TOOLS,
-                        "max_tokens": 500,
+                        "max_completion_tokens": 500,
                     }
                     r = req_lib.post(
                         "https://api.openai.com/v1/chat/completions",
