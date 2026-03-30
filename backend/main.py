@@ -26,6 +26,7 @@ from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
 from backend.orchestrator import ExecutionRun, active_runs, execute_run
+from backend.agent_orchestrator import agent_execute_run
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
@@ -1034,8 +1035,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     async def _run_and_trace():
         try:
-            await execute_run(run, _safe_send, queue,
-                              on_step_complete=_on_step_complete)
+            await agent_execute_run(run, _safe_send, queue,
+                                    on_step_complete=_on_step_complete)
         finally:
             record.finalize()
         save_trace(run.to_dict())
