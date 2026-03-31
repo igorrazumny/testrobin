@@ -18,7 +18,7 @@ Convert the following test case steps into executable action-intent objects.
 
 Each step must become a JSON object with these fields:
 - step_number: integer
-- intent: what the step aims to achieve (human-readable)
+- intent: the FULL step description preserving ALL details — exact text to type, exact URLs, exact keywords to verify. Example: "Type 'What is the largest planet in our solar system?' into the chat input field" NOT "Enter the question into the chat input"
 - action_type: one of "click", "type", "scroll", "select", "clear", "navigate", "wait", "verify"
 - confidence: "high" or "low" — how confident you are in the action_type classification
 - suggestion: null if confidence is "high". If confidence is "low", provide a suggested rephrasing that would make the step unambiguous. Example: "Try: Type \\"hello\\" into the search field"
