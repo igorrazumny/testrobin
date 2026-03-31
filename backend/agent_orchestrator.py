@@ -134,6 +134,7 @@ TEST GOAL:
 {goal}
 
 RULES:
+- Follow the test steps EXACTLY as written. Type the EXACT text specified. Do NOT substitute with different questions or content.
 - Look at the screenshot carefully. Decide what to do next to complete the test.
 - If text is already typed in an input, don't type it again — move to the next action.
 - If a page is still loading, use wait().
@@ -145,6 +146,7 @@ RULES:
 - Call stuck(reason="...") if you've tried multiple approaches and can't proceed.
 - The screenshot is {width}x{height} CSS pixels. All coordinates must be within this range.
 - Be precise with click coordinates — aim for the center of the target element.
+- IMPORTANT: When the test says Type "X", you must type EXACTLY "X". Do not change the text.
 """
 
 
@@ -160,8 +162,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     active_runs[run.run_id] = run
 
     history = []
+    # Use original step descriptions (user's exact text), not compiled intents
     goal_text = "\n".join(
-        f"{s['step_number']}. {s.get('intent', s.get('description', ''))}"
+        f"{s['step_number']}. {s.get('description', s.get('intent', ''))}"
         for s in run.steps
     ) if run.steps else run.title
 
