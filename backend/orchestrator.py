@@ -62,7 +62,8 @@ class ExecutionRun:
 
     def __init__(self, run_id: str, session_id: str, steps: list[dict],
                  app_url: str = "", app_id: str = "", title: str = "",
-                 org_id: str = "", app_context: str = ""):
+                 org_id: str = "", app_context: str = "",
+                 script_text: str = ""):
         self.run_id = run_id
         self.session_id = session_id
         self.steps = steps
@@ -71,6 +72,7 @@ class ExecutionRun:
         self.title = title
         self.org_id = org_id
         self.app_context = app_context  # static context from uploaded docs
+        self.script_text = script_text  # raw test script for agent goal
         self.status = RunStatus.PENDING
         self.results: list[StepResult] = []
         self.current_step = 0

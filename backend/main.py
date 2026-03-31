@@ -898,6 +898,7 @@ class StartRunRequest(BaseModel):
     app_url: str = ""
     app_id: str = ""
     test_case_id: str = ""
+    script_text: str = ""  # raw test script for agent goal
 
 
 @app.post("/runs/start")
@@ -935,7 +936,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     run = ExecutionRun(run_id=run_id, session_id=req.session_id, steps=req.steps,
                        app_url=req.app_url, app_id=req.app_id,
                        title=req.title or f"Run {run_id[:8]}",
-                       org_id=user.org_id, app_context=app_context)
+                       org_id=user.org_id, app_context=app_context,
+                       script_text=req.script_text)
 
     ws = active_connections[req.session_id]
     queue = session_queues.get(req.session_id)

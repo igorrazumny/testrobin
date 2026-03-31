@@ -166,7 +166,7 @@ function App() {
     setSteps(tcSteps);
   }, []);
 
-  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId) => {
+  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId, rawScript) => {
     setTitle(tcTitle);
     setSourceFile("script");
     setSteps(tcSteps);
@@ -178,7 +178,7 @@ function App() {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle }),
+        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "" }),
       });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
@@ -1044,7 +1044,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
       const sessionId = sessions[0].session_id;
 
       // Step 3: Start execution
-      onExecute(compileData.title, compileData.steps, sessionId);
+      onExecute(compileData.title, compileData.steps, sessionId, text);
     } catch (e) {
       if (!_signingOut) setError(`Execute failed: ${e.message}`);
     } finally {
