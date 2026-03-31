@@ -162,11 +162,16 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     active_runs[run.run_id] = run
 
     history = []
-    # Use original step descriptions (user's exact text), not compiled intents
-    goal_text = "\n".join(
-        f"{s['step_number']}. {s.get('description', s.get('intent', ''))}"
-        for s in run.steps
-    ) if run.steps else run.title
+    # Use raw script text (user's exact words) as the goal
+    if run.script_text:
+        goal_text = run.script_text
+    elif run.steps:
+        goal_text = "\n".join(
+            f"{s['step_number']}. {s.get('description', s.get('intent', ''))}"
+            for s in run.steps
+        )
+    else:
+        goal_text = run.title
 
     logger.info("Agent run %s started: goal=%s, model=%s",
                 run.run_id, goal_text[:80], AGENT_MODEL)
@@ -202,7 +207,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 screenshot_b64 = screenshot_b64.split(",", 1)[1]
 
             # 2. Call AI with screenshot + goal + history + tools (async)
-            system = SYSTEM_PROMPT.format(goal=goal_text, width=width, height=height)
+            # Escape braces in user text to prevent str.format() crashes
+            safe_goal = goal_text.replace("{", "{{").replace("}", "}}")
+            system = SYSTEM_PROMPT.format(goal=safe_goal, width=width, height=height)
             history_text = ""
             if history:
                 recent = history[-10:]
