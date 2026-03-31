@@ -340,18 +340,18 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
         "action_type": tool_name,
     }
-    step_result = StepResult(
-        step_number=iteration + 1,
-        intent=f"{tool_name}({json.dumps(tool_args)[:60]})",
-        action_type=tool_name,
-    )
+    step_result = StepResult(step_number=iteration + 1)
     step_result.started_at = time.time()
     step_result.finished_at = time.time()
     step_result.status = status
+    step_result.action_sent = step_dict
+    step_result.result_data = {
+        "tool": tool_name,
+        "args": tool_args,
+    }
     if screenshot_b64:
-        step_result.before_screenshot = screenshot_b64
+        step_result.result_data["screenshot"] = screenshot_b64
     if reasoning:
-        step_result.result_data = step_result.result_data or {}
         step_result.result_data["reasoning"] = reasoning
     run.results.append(step_result)
     if on_step_complete:
