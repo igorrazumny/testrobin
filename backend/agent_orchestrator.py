@@ -250,6 +250,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 data = await asyncio.to_thread(_call_ai)
             except Exception as exc:
                 logger.error("Agent AI call failed: %s", exc)
+                _record_step(run, iteration, "ai_error", {"error": str(exc)},
+                             StepStatus.FAILED, on_step_complete, screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"AI call failed: {exc}"
                 break
@@ -268,16 +270,25 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             if not tool_calls:
                 logger.info("Agent iteration %d: no tool call, thinking: %s",
                             iteration, (reasoning or "")[:100])
+                _record_step(run, iteration, "thinking", {"text": (reasoning or "")[:200]},
+                             StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning)
                 history.append({"action": "thinking", "text": reasoning})
                 continue
 
             tool = tool_calls[0]
-            tool_name = tool["function"]["name"]
+            func = tool.get("function", {})
+            tool_name = func.get("name", "unknown")
+            raw_args = func.get("arguments", "")
             try:
-                tool_args = json.loads(tool["function"]["arguments"])
-            except json.JSONDecodeError:
-                logger.warning("Agent iteration %d: invalid tool args", iteration)
-                continue
+                tool_args = json.loads(raw_args) if raw_args else {}
+            except (json.JSONDecodeError, TypeError):
+                logger.warning("Agent iteration %d: invalid tool args: %s",
+                               iteration, str(raw_args)[:100])
+                _record_step(run, iteration, tool_name, {"raw_args": str(raw_args)[:100]},
+                             StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                run.status = RunStatus.ABORTED
+                run.status_message = f"AI returned invalid tool arguments"
+                break
 
             logger.info("Agent iteration %d: %s(%s)",
                         iteration, tool_name, json.dumps(tool_args)[:80])
