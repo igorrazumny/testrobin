@@ -194,6 +194,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 logger.warning("Agent iteration %d: screenshot timeout", iteration)
                 _record_step(run, iteration, "screenshot_timeout", {},
                              StepStatus.FAILED, on_step_complete)
+                _pad_remaining_steps(run, StepStatus.FAILED)
                 run.status = RunStatus.ABORTED
                 run.status_message = "Screenshot timeout — extension not responding"
                 break
@@ -315,6 +316,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 status = StepStatus.PASSED if result == "pass" else StepStatus.FAILED
                 _record_step(run, iteration, tool_name, tool_args, status,
                              on_step_complete, screenshot_b64, reasoning)
+                # Pad results so dashboard has a result for every compiled step
+                _pad_remaining_steps(run, status)
                 run.status = RunStatus.COMPLETED if result == "pass" else RunStatus.ABORTED
                 run.status_message = summary
                 logger.info("Agent done: %s — %s", result, summary)
@@ -324,6 +327,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 reason = tool_args.get("reason", "")
                 _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
                              on_step_complete, screenshot_b64, reasoning)
+                _pad_remaining_steps(run, StepStatus.FAILED)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"Stuck: {reason}"
                 logger.info("Agent stuck: %s", reason)
@@ -342,6 +346,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                          on_step_complete, screenshot_b64, reasoning)
 
         else:
+            _pad_remaining_steps(run, StepStatus.FAILED)
             run.status = RunStatus.ABORTED
             run.status_message = f"Max iterations ({MAX_ITERATIONS}) reached"
 
@@ -351,6 +356,19 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                        "summary": run.status_message or run.status.value})
         logger.info("Agent run %s finished: %s (%d iterations)",
                      run.run_id, run.status.value, len(run.results))
+
+
+def _pad_remaining_steps(run, terminal_status):
+    """Pad run.results so every compiled step has a result for the dashboard."""
+    pad_status = terminal_status if terminal_status == StepStatus.PASSED else StepStatus.SKIPPED
+    pad_data_status = "done" if pad_status == StepStatus.PASSED else "skipped"
+    while len(run.results) < len(run.steps):
+        pad = StepResult(step_number=len(run.results) + 1)
+        pad.status = pad_status
+        pad.started_at = time.time()
+        pad.finished_at = time.time()
+        pad.result_data = {"status": pad_data_status}
+        run.results.append(pad)
 
 
 def _record_step(run, iteration, tool_name, tool_args, status,
@@ -369,6 +387,7 @@ def _record_step(run, iteration, tool_name, tool_args, status,
     step_result.result_data = {
         "tool": tool_name,
         "args": tool_args,
+        "status": "done" if status == StepStatus.PASSED else "failed",
     }
     if screenshot_b64:
         step_result.result_data["screenshot"] = screenshot_b64

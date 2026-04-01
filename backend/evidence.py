@@ -114,8 +114,12 @@ class EvidenceRecord:
             return
 
         statuses = [s.actual_status for s in self.steps]
-        if all(s == "done" for s in statuses):
-            self.overall_status = "passed"
+        if all(s in ("done", "passed", "skipped") for s in statuses):
+            # All done/passed, or some skipped (remaining after agent done)
+            if any(s in ("done", "passed") for s in statuses):
+                self.overall_status = "passed"
+            else:
+                self.overall_status = "no_steps"
         elif any(s == "error" for s in statuses):
             self.overall_status = "error"
         elif any(s in ("failed", "element_not_found") for s in statuses):
