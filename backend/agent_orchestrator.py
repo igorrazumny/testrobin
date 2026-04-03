@@ -389,8 +389,11 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         "args": tool_args,
         "status": "done" if status == StepStatus.PASSED else "failed",
     }
+    # Store screenshot in evidence format so evidence.py can find it
     if screenshot_b64:
-        step_result.result_data["screenshot"] = screenshot_b64
+        step_result.result_data["evidence"] = {
+            "before_screenshot": f"data:image/png;base64,{screenshot_b64}",
+        }
     if reasoning:
         step_result.result_data["reasoning"] = reasoning
     run.results.append(step_result)
