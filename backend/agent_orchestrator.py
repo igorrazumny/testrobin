@@ -176,6 +176,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     logger.info("Agent run %s started: goal=%s, model=%s",
                 run.run_id, goal_text[:80], AGENT_MODEL)
 
+    last_screenshot_b64 = None  # track last captured screenshot for padding
+
     await ws_send({"type": "start_run", "run_id": run.run_id})
 
     try:
@@ -194,7 +196,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 logger.warning("Agent iteration %d: screenshot timeout", iteration)
                 _record_step(run, iteration, "screenshot_timeout", {},
                              StepStatus.FAILED, on_step_complete)
-                _pad_remaining_steps(run, StepStatus.FAILED)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = "Screenshot timeout — extension not responding"
                 break
@@ -206,6 +208,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             if "," in screenshot_b64:
                 screenshot_b64 = screenshot_b64.split(",", 1)[1]
+            last_screenshot_b64 = screenshot_b64
 
             # 2. Call AI with screenshot + goal + history + tools (async)
             # Escape braces in user text to prevent str.format() crashes
@@ -253,6 +256,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 logger.error("Agent AI call failed: %s", exc)
                 _record_step(run, iteration, "ai_error", {"error": str(exc)},
                              StepStatus.FAILED, on_step_complete, screenshot_b64)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"AI call failed: {exc}"
                 break
@@ -287,6 +291,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                iteration, str(raw_args)[:100])
                 _record_step(run, iteration, tool_name, {"raw_args": str(raw_args)[:100]},
                              StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"AI returned invalid tool arguments"
                 break
@@ -317,7 +322,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 _record_step(run, iteration, tool_name, tool_args, status,
                              on_step_complete, screenshot_b64, reasoning)
                 # Pad results so dashboard has a result for every compiled step
-                _pad_remaining_steps(run, status)
+                _pad_remaining_steps(run, status, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.COMPLETED if result == "pass" else RunStatus.ABORTED
                 run.status_message = summary
                 logger.info("Agent done: %s — %s", result, summary)
@@ -327,7 +332,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 reason = tool_args.get("reason", "")
                 _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
                              on_step_complete, screenshot_b64, reasoning)
-                _pad_remaining_steps(run, StepStatus.FAILED)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"Stuck: {reason}"
                 logger.info("Agent stuck: %s", reason)
@@ -337,6 +342,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             if tool_result in ("timeout", "failed"):
                 _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
                              on_step_complete, screenshot_b64, reasoning)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"{tool_name} failed: {tool_result}"
                 break
@@ -346,7 +352,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                          on_step_complete, screenshot_b64, reasoning)
 
         else:
-            _pad_remaining_steps(run, StepStatus.FAILED)
+            _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
             run.status = RunStatus.ABORTED
             run.status_message = f"Max iterations ({MAX_ITERATIONS}) reached"
 
@@ -358,17 +364,25 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                      run.run_id, run.status.value, len(run.results))
 
 
-def _pad_remaining_steps(run, terminal_status):
-    """Pad run.results so every compiled step has a result for the dashboard."""
+def _pad_remaining_steps(run, terminal_status, on_step_complete=None, last_screenshot_b64=None):
+    """Pad run.results so every compiled step has a result for the dashboard and evidence."""
     pad_status = terminal_status if terminal_status == StepStatus.PASSED else StepStatus.SKIPPED
     pad_data_status = "done" if pad_status == StepStatus.PASSED else "skipped"
     while len(run.results) < len(run.steps):
-        pad = StepResult(step_number=len(run.results) + 1)
+        idx = len(run.results)
+        step_dict = run.steps[idx] if idx < len(run.steps) else {"step_number": idx + 1}
+        pad = StepResult(step_number=idx + 1)
         pad.status = pad_status
         pad.started_at = time.time()
         pad.finished_at = time.time()
         pad.result_data = {"status": pad_data_status}
+        if last_screenshot_b64:
+            pad.result_data["evidence"] = {
+                "before_screenshot": f"data:image/png;base64,{last_screenshot_b64}",
+            }
         run.results.append(pad)
+        if on_step_complete:
+            on_step_complete(step_dict, pad)
 
 
 def _record_step(run, iteration, tool_name, tool_args, status,
