@@ -128,34 +128,33 @@ TOOLS = [
     },
 ]
 
-SYSTEM_PROMPT = """You are an intelligent test execution agent. Your goal is to EXECUTE each test step and OBSERVE its effect — not to achieve the end result.
+STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
 
-You are testing that the system RESPONDS correctly to your actions. You are NOT checking whether the answer already exists on the page.
+DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW.
 
-DIRTY ENVIRONMENT: The page may contain content from previous test sessions (old questions, old answers, old chat history). This content is IRRELEVANT. Ignore it completely. You must perform YOUR OWN actions and verify YOUR OWN results.
+CURRENT STEP:
+{step_text}
 
-TEST STEPS TO EXECUTE:
-{goal}
+WHAT YOU ALREADY DID (for context):
+{history}
 
-EXECUTION RULES:
-1. Execute steps IN ORDER, one by one. Never skip ahead.
-2. Type the EXACT text specified. Do NOT substitute with different content.
-3. For TYPE steps: Click the input field first to focus it. If the field already has text, click it, then type the new text (the browser will handle focus). Type the EXACT specified text.
-4. For SUBMIT/CLICK steps: Always perform the action. Never assume a previous submit is sufficient.
-5. For VERIFY steps: Only verify content that appeared AFTER your own submit action in THIS test run. Old content from previous sessions does not count. Look at the LATEST response only.
-6. For WAIT steps: If the page is still loading or the AI is still generating, use wait(). Wait for the response to fully appear before proceeding.
-7. If you can't find an element on screen, try scrolling to find it.
-8. If a step's observed effect does NOT match what was expected — call done(result="fail", summary="describe what went wrong") immediately.
-9. Call done(result="pass", summary="all steps verified") ONLY after you have executed and verified ALL steps.
-10. Call stuck(reason="...") if you cannot proceed after trying.
+RULES:
+- Execute THIS STEP only. You don't know what comes next.
+- Type the EXACT text specified. Do NOT substitute.
+- Click input fields BEFORE typing.
+- If the page is loading, use wait().
+- If you can't find an element, try scrolling.
+- When done with this step, call done(result="pass", summary="what happened").
+- If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
+- Call stuck(reason="...") if you tried and can't proceed.
 
-COORDINATES: The screenshot is {width}x{height} CSS pixels. Click coordinates must be within this range. Aim for the center of target elements.
+COORDINATES: The screenshot is {width}x{height} CSS pixels. Aim for center of target elements.
 """
 
 
 async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             on_step_complete=None):
-    """Main agent loop — observe, reason, act, repeat."""
+    """Single-step injection: orchestrator feeds agent ONE step at a time."""
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY not set — agent cannot run")
 
@@ -164,200 +163,209 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     run.abort_requested = False
     active_runs[run.run_id] = run
 
-    history = []
-    # Use raw script text (user's exact words) as the goal
+    # Build step list from raw script or compiled steps
+    step_texts = []
     if run.script_text:
-        goal_text = run.script_text
-    elif run.steps:
-        goal_text = "\n".join(
+        for line in run.script_text.strip().split("\n"):
+            line = line.strip()
+            if line:  # include all non-empty lines
+                step_texts.append(line)
+    if not step_texts and run.steps:
+        step_texts = [
             f"{s['step_number']}. {s.get('description', s.get('intent', ''))}"
             for s in run.steps
-        )
-    else:
-        goal_text = run.title
+        ]
 
-    logger.info("Agent run %s started: goal=%s, model=%s",
-                run.run_id, goal_text[:80], AGENT_MODEL)
+    logger.info("Agent run %s started: %d steps, model=%s",
+                run.run_id, len(step_texts), AGENT_MODEL)
 
-    last_screenshot_b64 = None  # track last captured screenshot for padding
+    completed_history = []  # what was done so far (text summaries)
+    last_screenshot_b64 = None
+    iteration = 0  # global iteration counter for CDP step numbers
 
     await ws_send({"type": "start_run", "run_id": run.run_id})
 
     try:
-        for iteration in range(MAX_ITERATIONS):
+        # Single-step injection: feed agent ONE step at a time
+        for step_idx, step_text in enumerate(step_texts):
             if run.abort_requested:
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                 run.status = RunStatus.ABORTED
                 run.status_message = "Stopped by user"
                 break
 
-            # 1. Take screenshot
-            await ws_send({"type": "take_screenshot", "step": iteration})
-            ss_data = await _wait_for_message(
-                "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
+            run.current_step = step_idx + 1
+            run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
+            logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
 
-            if ss_data is None:
-                logger.warning("Agent iteration %d: screenshot timeout", iteration)
-                _record_step(run, iteration, "screenshot_timeout", {},
-                             StepStatus.FAILED, on_step_complete)
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.ABORTED
-                run.status_message = "Screenshot timeout — extension not responding"
+            # Agent gets max 5 iterations per step (tool calls to complete one step)
+            step_done = False
+            for attempt in range(5):
+                if run.abort_requested:
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = "Stopped by user"
+                    step_done = True
+                    break
+
+                iteration += 1
+
+                # 1. Take screenshot
+                await ws_send({"type": "take_screenshot", "step": iteration})
+                ss_data = await _wait_for_message(
+                    "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
+
+                if ss_data is None:
+                    logger.warning("Step %d: screenshot timeout", step_idx + 1)
+                    _record_step(run, step_idx, "screenshot_timeout", {},
+                                 StepStatus.FAILED, on_step_complete)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = "Screenshot timeout"
+                    step_done = True
+                    break
+
+                screenshot_b64 = ss_data.get("screenshot", "")
+                viewport = ss_data.get("viewport", {})
+                width = viewport.get("width", 1024)
+                height = viewport.get("height", 768)
+                if "," in screenshot_b64:
+                    screenshot_b64 = screenshot_b64.split(",", 1)[1]
+                last_screenshot_b64 = screenshot_b64
+
+                # 2. Build prompt for THIS step only
+                safe_step = step_text.replace("{", "{{").replace("}", "}}")
+                history_text = "\n".join(completed_history[-5:]) if completed_history else "Nothing yet — this is the first step."
+                system = STEP_PROMPT.format(
+                    step_text=safe_step, history=history_text,
+                    width=width, height=height)
+
+                messages = [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": [
+                        {"type": "text", "text": f"Execute this step now: {safe_step}"},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
+                    ]},
+                ]
+
+                # 3. Call AI
+                try:
+                    import requests as req_lib
+                    def _call_ai():
+                        r = req_lib.post(
+                            "https://api.openai.com/v1/chat/completions",
+                            headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                                     "Content-Type": "application/json"},
+                            json={"model": AGENT_MODEL, "messages": messages,
+                                  "tools": TOOLS, "max_completion_tokens": 500},
+                            timeout=60,
+                        )
+                        if r.status_code != 200:
+                            logger.error("OpenAI API error %d: %s", r.status_code, r.text[:500])
+                        r.raise_for_status()
+                        return r.json()
+                    data = await asyncio.to_thread(_call_ai)
+                except Exception as exc:
+                    logger.error("Step %d AI call failed: %s", step_idx + 1, exc)
+                    _record_step(run, step_idx, "ai_error", {"error": str(exc)},
+                                 StepStatus.FAILED, on_step_complete, screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"AI call failed: {exc}"
+                    step_done = True
+                    break
+
+                # Log consumption
+                usage = data.get("usage", {})
+                from backend.audit import log_consumption
+                log_consumption("agent_step", data.get("model", AGENT_MODEL),
+                                usage.get("total_tokens", 0))
+
+                # 4. Parse tool call
+                choice = data.get("choices", [{}])[0].get("message", {})
+                tool_calls = choice.get("tool_calls", [])
+                reasoning = choice.get("content", "")
+
+                if not tool_calls:
+                    logger.info("Step %d attempt %d: thinking — %s",
+                                step_idx + 1, attempt + 1, (reasoning or "")[:60])
+                    continue
+
+                tool = tool_calls[0]
+                func = tool.get("function", {})
+                tool_name = func.get("name", "unknown")
+                raw_args = func.get("arguments", "")
+                try:
+                    tool_args = json.loads(raw_args) if raw_args else {}
+                except (json.JSONDecodeError, TypeError):
+                    continue  # bad args, retry
+
+                logger.info("Step %d attempt %d: %s(%s)",
+                            step_idx + 1, attempt + 1, tool_name, json.dumps(tool_args)[:60])
+
+                # 5. Handle done/stuck from agent
+                if tool_name == "done":
+                    result = tool_args.get("result", "pass")
+                    summary = tool_args.get("summary", "")
+                    if result == "pass":
+                        # Step completed successfully
+                        _record_step(run, step_idx, step_text[:40], tool_args,
+                                     StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning)
+                        completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
+                        step_done = True
+                        break
+                    else:
+                        # Step failed
+                        _record_step(run, step_idx, step_text[:40], tool_args,
+                                     StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                        _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                        run.status = RunStatus.ABORTED
+                        run.status_message = f"Step {step_idx + 1} failed: {summary}"
+                        step_done = True
+                        break
+
+                if tool_name == "stuck":
+                    _record_step(run, step_idx, step_text[:40], tool_args,
+                                 StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"Stuck at step {step_idx + 1}: {tool_args.get('reason', '')}"
+                    step_done = True
+                    break
+
+                # 6. Execute action tool
+                try:
+                    tool_result = await _execute_tool(
+                        tool_name, tool_args, ws_send, ws_receive_queue, run, iteration)
+                except Exception as exc:
+                    logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
+                    tool_result = "failed"
+
+                if tool_result in ("timeout", "failed"):
+                    logger.warning("Step %d attempt %d: %s transport error: %s",
+                                   step_idx + 1, attempt + 1, tool_name, tool_result)
+                    continue
+
+                # Action executed — agent will see result in next screenshot
+                # Don't mark step done yet — agent needs to call done(pass)
+
+            else:
+                # Max attempts for this step — fail it
+                if not step_done:
+                    _record_step(run, step_idx, step_text[:40], {},
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"Step {step_idx + 1} exceeded max attempts"
+                    break
+
+            if run.status == RunStatus.ABORTED:
                 break
-
-            screenshot_b64 = ss_data.get("screenshot", "")
-            viewport = ss_data.get("viewport", {})
-            width = viewport.get("width", 1024)
-            height = viewport.get("height", 768)
-
-            if "," in screenshot_b64:
-                screenshot_b64 = screenshot_b64.split(",", 1)[1]
-            last_screenshot_b64 = screenshot_b64
-
-            # 2. Call AI with screenshot + goal + history + tools (async)
-            # Escape braces in user text to prevent str.format() crashes
-            safe_goal = goal_text.replace("{", "{{").replace("}", "}}")
-            system = SYSTEM_PROMPT.format(goal=safe_goal, width=width, height=height)
-            history_text = ""
-            if history:
-                recent = history[-10:]
-                history_text = "ACTIONS SO FAR:\n" + "\n".join(
-                    f"- {h['action']}({json.dumps(h.get('args', {}))})"
-                    + (f" → {h.get('result', '')}" if h.get('result') else "")
-                    for h in recent
-                )
-
-            messages = [
-                {"role": "system", "content": system},
-                {"role": "user", "content": [
-                    {"type": "text", "text": history_text or "Look at the screenshot and decide what to do first."},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
-                ]},
-            ]
-
-            try:
-                import requests as req_lib
-                def _call_ai():
-                    payload = {
-                        "model": AGENT_MODEL,
-                        "messages": messages,
-                        "tools": TOOLS,
-                        "max_completion_tokens": 500,
-                    }
-                    r = req_lib.post(
-                        "https://api.openai.com/v1/chat/completions",
-                        headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
-                                 "Content-Type": "application/json"},
-                        json=payload,
-                        timeout=60,
-                    )
-                    if r.status_code != 200:
-                        logger.error("OpenAI API error %d: %s", r.status_code, r.text[:500])
-                    r.raise_for_status()
-                    return r.json()
-                data = await asyncio.to_thread(_call_ai)
-            except Exception as exc:
-                logger.error("Agent AI call failed: %s", exc)
-                _record_step(run, iteration, "ai_error", {"error": str(exc)},
-                             StepStatus.FAILED, on_step_complete, screenshot_b64)
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.ABORTED
-                run.status_message = f"AI call failed: {exc}"
-                break
-
-            # Log consumption
-            usage = data.get("usage", {})
-            from backend.audit import log_consumption
-            log_consumption("agent_step", data.get("model", AGENT_MODEL),
-                            usage.get("total_tokens", 0))
-
-            # 3. Parse tool call
-            choice = data.get("choices", [{}])[0].get("message", {})
-            tool_calls = choice.get("tool_calls", [])
-            reasoning = choice.get("content", "")
-
-            if not tool_calls:
-                logger.info("Agent iteration %d: no tool call, thinking: %s",
-                            iteration, (reasoning or "")[:100])
-                _record_step(run, iteration, "thinking", {"text": (reasoning or "")[:200]},
-                             StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning)
-                history.append({"action": "thinking", "text": reasoning})
-                continue
-
-            tool = tool_calls[0]
-            func = tool.get("function", {})
-            tool_name = func.get("name", "unknown")
-            raw_args = func.get("arguments", "")
-            try:
-                tool_args = json.loads(raw_args) if raw_args else {}
-            except (json.JSONDecodeError, TypeError):
-                logger.warning("Agent iteration %d: invalid tool args: %s",
-                               iteration, str(raw_args)[:100])
-                _record_step(run, iteration, tool_name, {"raw_args": str(raw_args)[:100]},
-                             StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.ABORTED
-                run.status_message = f"AI returned invalid tool arguments"
-                break
-
-            logger.info("Agent iteration %d: %s(%s)",
-                        iteration, tool_name, json.dumps(tool_args)[:80])
-
-            # 4. Execute tool (catch any unexpected errors)
-            try:
-                tool_result = await _execute_tool(
-                    tool_name, tool_args, ws_send, ws_receive_queue, run, iteration)
-            except Exception as exc:
-                logger.error("Agent tool %s failed: %s", tool_name, exc)
-                tool_result = "failed"
-
-            history.append({"action": tool_name, "args": tool_args,
-                            "result": tool_result})
-
-            # Update run status for dashboard
-            run.current_step = iteration + 1
-            run.status_message = f"{tool_name}: {json.dumps(tool_args)[:60]}"
-
-            # 5. Handle terminal tools
-            if tool_name == "done":
-                result = tool_args.get("result", "pass")
-                summary = tool_args.get("summary", "")
-                status = StepStatus.PASSED if result == "pass" else StepStatus.FAILED
-                _record_step(run, iteration, tool_name, tool_args, status,
-                             on_step_complete, screenshot_b64, reasoning)
-                # Pad results so dashboard has a result for every compiled step
-                _pad_remaining_steps(run, status, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.COMPLETED if result == "pass" else RunStatus.ABORTED
-                run.status_message = summary
-                logger.info("Agent done: %s — %s", result, summary)
-                break
-
-            if tool_name == "stuck":
-                reason = tool_args.get("reason", "")
-                _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
-                             on_step_complete, screenshot_b64, reasoning)
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.ABORTED
-                run.status_message = f"Stuck: {reason}"
-                logger.info("Agent stuck: %s", reason)
-                break
-
-            # 6. Check tool execution result — fail on transport errors
-            if tool_result in ("timeout", "failed"):
-                _record_step(run, iteration, tool_name, tool_args, StepStatus.FAILED,
-                             on_step_complete, screenshot_b64, reasoning)
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                run.status = RunStatus.ABORTED
-                run.status_message = f"{tool_name} failed: {tool_result}"
-                break
-
-            # Non-terminal action succeeded
-            _record_step(run, iteration, tool_name, tool_args, StepStatus.PASSED,
-                         on_step_complete, screenshot_b64, reasoning)
 
         else:
-            _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-            run.status = RunStatus.ABORTED
-            run.status_message = f"Max iterations ({MAX_ITERATIONS}) reached"
+            # All steps completed successfully
+            run.status = RunStatus.COMPLETED
+            run.status_message = f"All {len(step_texts)} steps passed"
 
     finally:
         run.finished_at = time.time()
