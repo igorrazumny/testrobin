@@ -156,18 +156,33 @@ COORDINATES: The screenshot is {width}x{height} CSS pixels. Aim for center of ta
 """
 
 
+_MAX_ARG_VALUE_LEN = 200  # cap per-arg-value length in prompt to bound bloat
+
+
+def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
+    """Truncate a repr'd value to limit chars, appending an ellipsis marker."""
+    s = repr(value)
+    if len(s) <= limit:
+        return s
+    return s[:limit] + "…(truncated)"
+
+
 def _format_step_actions(actions):
     """Format per-step action log for the agent prompt (REQ-032).
 
     actions: list of (tool_name, tool_args_dict, result_str) tuples.
-    Returns a bulleted string, one line per attempted action.
+    Returns a bulleted string, one line per attempted action. Long arg values
+    are truncated to keep prompt bloat bounded. Defensive against malformed
+    tool_args (non-dict values are coerced to {}).
     """
     if not actions:
         return "Nothing yet — this is your first attempt at this step."
     lines = []
     for tool_name, tool_args, result in actions:
+        if not isinstance(tool_args, dict):
+            tool_args = {}
         args_str = ", ".join(
-            f"{k}={v!r}" for k, v in tool_args.items() if k != "description"
+            f"{k}={_truncate(v)}" for k, v in tool_args.items() if k != "description"
         )
         lines.append(f"- {tool_name}({args_str}) → {result}")
     return "\n".join(lines)

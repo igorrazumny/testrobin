@@ -44,6 +44,44 @@ def test_format_step_actions_includes_failed_results():
     assert "→ timeout" in out
 
 
+def test_format_step_actions_truncates_long_arg_values():
+    """Long URLs / typed text must not bloat the prompt unboundedly."""
+    long_text = "x" * 500
+    actions = [("type_text", {"text": long_text}, "done")]
+    out = _format_step_actions(actions)
+    assert len(out) < 400  # well under the 500-char raw input
+    assert "(truncated)" in out
+
+
+def test_format_step_actions_handles_non_dict_args():
+    """Defensive: malformed tool_args (e.g., LLM returns a string) must not crash."""
+    actions = [("click", "not a dict", "done")]
+    out = _format_step_actions(actions)
+    assert out == "- click() → done"  # coerced to empty args
+
+
+def test_step_actions_resets_between_steps_simulated():
+    """Simulates the per-step accumulator behavior the orchestrator implements:
+    each new step starts with an empty list; format reflects that."""
+    # Step 1
+    step1_actions = []
+    step1_actions.append(("navigate", {"url": "https://grok.com"}, "done"))
+    out1 = _format_step_actions(step1_actions)
+    assert "navigate" in out1
+
+    # Step 2 starts fresh
+    step2_actions = []
+    out2 = _format_step_actions(step2_actions)
+    assert "Nothing yet" in out2
+    assert "navigate" not in out2
+
+    # Adding to step 2 shouldn't reflect step 1's history
+    step2_actions.append(("click", {"x": 100, "y": 200, "description": "btn"}, "done"))
+    out2b = _format_step_actions(step2_actions)
+    assert "click" in out2b
+    assert "navigate" not in out2b  # step 1's action does not leak in
+
+
 def test_step_prompt_template_has_required_placeholders():
     """REQ-032: prompt template must include step_actions slot."""
     rendered = STEP_PROMPT.format(
