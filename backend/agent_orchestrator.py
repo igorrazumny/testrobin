@@ -45,11 +45,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "type_text",
-            "description": "Type text using keyboard. Click the target input first.",
+            "description": "Type text into a UI element. Pass x,y to click+type in one atomic action (preferred when target is an input field — avoids needing a separate click). Omit x,y to type at current focus.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "Text to type"},
+                    "x": {"type": "integer", "description": "Optional X coord of the input to focus before typing"},
+                    "y": {"type": "integer", "description": "Optional Y coord of the input to focus before typing"},
                 },
                 "required": ["text"],
             },
@@ -144,10 +146,10 @@ WHAT YOU DID IN PREVIOUS STEPS (for context):
 RULES:
 - Execute THIS STEP only. You don't know what comes next.
 - Type the EXACT text specified. Do NOT substitute.
-- Click input fields BEFORE typing.
+- To type into an input field, call type_text(x, y, text) ONCE — this clicks at (x,y) to focus then types in one atomic action. Do NOT call click() first; that creates a sequence the system can't reliably verify (focus state is invisible in screenshots).
 - If the page is loading, use wait().
 - If you can't find an element, try scrolling.
-- Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action.
+- Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action with slightly different coordinates.
 - When done with this step, call done(result="pass", summary="what happened").
 - If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
 - Call stuck(reason="...") if you tried and can't proceed.
@@ -484,8 +486,12 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration):
 
     if name == "type_text":
         text = args.get("text", "")
+        # REQ-033: x,y are optional — when provided, extension clicks then types
+        # in one atomic action; when omitted (or 0), types at current focus.
+        x = args.get("x", 0) or 0
+        y = args.get("y", 0) or 0
         await ws_send({"type": "type_at", "step": iteration,
-                       "x": 0, "y": 0, "value": text})
+                       "x": x, "y": y, "value": text})
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
         return result.get("data", {}).get("status", "unknown") if result else "timeout"
