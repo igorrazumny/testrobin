@@ -1,6 +1,6 @@
-"""Tests for agent_orchestrator — REQ-032 per-step action history."""
+"""Tests for agent_orchestrator — REQ-032 per-step action history, REQ-033 type_text combines click+type."""
 
-from backend.agent_orchestrator import STEP_PROMPT, _format_step_actions
+from backend.agent_orchestrator import STEP_PROMPT, TOOLS, _format_step_actions
 
 
 def test_format_step_actions_empty():
@@ -105,3 +105,45 @@ def test_step_prompt_explicit_about_action_effects_not_being_dirty():
     assert "EXCEPTION" in rendered or "your own actions" in rendered.lower()
     # And it must be told to call done(pass) when the page reflects the requested state
     assert "done" in rendered.lower()
+
+
+def _get_tool(name):
+    for t in TOOLS:
+        if t["function"]["name"] == name:
+            return t["function"]
+    raise AssertionError(f"tool {name!r} not found")
+
+
+def test_req033_type_text_accepts_optional_xy():
+    """REQ-033: type_text tool MUST accept optional x and y for click+type atomic call."""
+    tool = _get_tool("type_text")
+    props = tool["parameters"]["properties"]
+    assert "x" in props, "type_text must accept optional x coord (REQ-033)"
+    assert "y" in props, "type_text must accept optional y coord (REQ-033)"
+    assert "text" in props
+    # x, y must NOT be required (backward compatible — type at current focus)
+    assert "x" not in tool["parameters"]["required"]
+    assert "y" not in tool["parameters"]["required"]
+    assert "text" in tool["parameters"]["required"]
+
+
+def test_req033_type_text_description_does_not_misdirect():
+    """REQ-033: type_text description must NOT instruct the agent to click first
+    as a separate step. The whole point is that click+type happens in one call."""
+    tool = _get_tool("type_text")
+    desc = tool["description"]
+    # The misleading old phrasing must be gone
+    assert "click the target input first" not in desc.lower()
+    # The new phrasing should mention the atomic behavior
+    assert "x" in desc.lower() and "y" in desc.lower()
+
+
+def test_req033_prompt_does_not_recommend_separate_click_before_type():
+    """REQ-033: prompt rules must NOT tell the agent to click before typing."""
+    rendered = STEP_PROMPT.format(
+        step_text="Type 'hello'", step_actions="Nothing yet.",
+        history="x", width=1024, height=768,
+    )
+    assert "click input fields before typing" not in rendered.lower()
+    # And it should mention type_text(x, y, text) as the right pattern
+    assert "type_text(x, y, text)" in rendered or "type_text(x,y,text)" in rendered
