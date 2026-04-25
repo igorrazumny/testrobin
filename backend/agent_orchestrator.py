@@ -130,12 +130,15 @@ TOOLS = [
 
 STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
 
-DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW.
+DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW. EXCEPTION: actions listed in "WHAT YOU TRIED THIS STEP" below are YOUR OWN actions this step — their effects on the page are NOT dirty environment, they are the result of what you just did.
 
 CURRENT STEP:
 {step_text}
 
-WHAT YOU ALREADY DID (for context):
+WHAT YOU TRIED THIS STEP (your own actions — page reflects these):
+{step_actions}
+
+WHAT YOU DID IN PREVIOUS STEPS (for context):
 {history}
 
 RULES:
@@ -144,12 +147,45 @@ RULES:
 - Click input fields BEFORE typing.
 - If the page is loading, use wait().
 - If you can't find an element, try scrolling.
+- Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action.
 - When done with this step, call done(result="pass", summary="what happened").
 - If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
 - Call stuck(reason="...") if you tried and can't proceed.
 
 COORDINATES: The screenshot is {width}x{height} CSS pixels. Aim for center of target elements.
 """
+
+
+_MAX_ARG_VALUE_LEN = 200  # cap per-arg-value length in prompt to bound bloat
+
+
+def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
+    """Truncate a repr'd value to limit chars, appending an ellipsis marker."""
+    s = repr(value)
+    if len(s) <= limit:
+        return s
+    return s[:limit] + "…(truncated)"
+
+
+def _format_step_actions(actions):
+    """Format per-step action log for the agent prompt (REQ-032).
+
+    actions: list of (tool_name, tool_args_dict, result_str) tuples.
+    Returns a bulleted string, one line per attempted action. Long arg values
+    are truncated to keep prompt bloat bounded. Defensive against malformed
+    tool_args (non-dict values are coerced to {}).
+    """
+    if not actions:
+        return "Nothing yet — this is your first attempt at this step."
+    lines = []
+    for tool_name, tool_args, result in actions:
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        args_str = ", ".join(
+            f"{k}={_truncate(v)}" for k, v in tool_args.items() if k != "description"
+        )
+        lines.append(f"- {tool_name}({args_str}) → {result}")
+    return "\n".join(lines)
 
 
 async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
@@ -198,6 +234,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
 
+            # REQ-032: per-step action log — resets at each step start.
+            step_actions = []
+
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
             for attempt in range(5):
@@ -236,8 +275,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # 2. Build prompt for THIS step only
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
                 history_text = "\n".join(completed_history[-5:]) if completed_history else "Nothing yet — this is the first step."
+                step_actions_text = _format_step_actions(step_actions)
                 system = STEP_PROMPT.format(
                     step_text=safe_step, history=history_text,
+                    step_actions=step_actions_text,
                     width=width, height=height)
 
                 messages = [
@@ -340,6 +381,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
+
+                # REQ-032: record this attempt so the next attempt sees it.
+                step_actions.append((tool_name, tool_args, tool_result))
 
                 if tool_result in ("timeout", "failed"):
                     logger.warning("Step %d attempt %d: %s transport error: %s",
