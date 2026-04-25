@@ -1,6 +1,10 @@
 """Tests for agent_orchestrator — REQ-032 per-step action history, REQ-033 type_text combines click+type."""
 
-from backend.agent_orchestrator import STEP_PROMPT, TOOLS, _format_step_actions
+import asyncio
+
+import pytest
+
+from backend.agent_orchestrator import STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions
 
 
 def test_format_step_actions_empty():
@@ -147,3 +151,75 @@ def test_req033_prompt_does_not_recommend_separate_click_before_type():
     assert "click input fields before typing" not in rendered.lower()
     # And it should mention type_text(x, y, text) as the right pattern
     assert "type_text(x, y, text)" in rendered or "type_text(x,y,text)" in rendered
+
+
+# --- Behavioral tests for _execute_tool ---------------------------------
+
+
+class _SendRecorder:
+    """Captures messages passed to the (async) ws_send callable."""
+    def __init__(self):
+        self.messages = []
+
+    async def __call__(self, msg):
+        self.messages.append(msg)
+
+
+@pytest.fixture
+def mock_wait(monkeypatch):
+    """Patch _wait_for_message so _execute_tool returns synchronously."""
+    async def fake(_msg_type, _step, _queue, timeout=10, run=None):  # noqa: ARG001
+        return {"data": {"status": "done"}}
+    monkeypatch.setattr("backend.agent_orchestrator._wait_for_message", fake)
+
+
+def test_req033_execute_type_text_with_xy_forwards_coords(mock_wait):
+    """REQ-033 behavioral: type_text(x=100,y=200,text='hi') sends type_at with x=100,y=200."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "type_text", {"text": "hi", "x": 100, "y": 200},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert len(sends.messages) == 1
+    msg = sends.messages[0]
+    assert msg["type"] == "type_at"
+    assert msg["x"] == 100
+    assert msg["y"] == 200
+    assert msg["value"] == "hi"
+
+
+def test_req033_execute_type_text_without_xy_uses_zero_sentinel(mock_wait):
+    """REQ-033 behavioral: type_text(text='hi') with no coords sends x=0,y=0
+    (sentinel meaning 'type at current focus, no click')."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "type_text", {"text": "hi"},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert sends.messages[0]["x"] == 0
+    assert sends.messages[0]["y"] == 0
+    assert sends.messages[0]["value"] == "hi"
+
+
+def test_req033_execute_type_text_with_none_coords_normalized_to_zero(mock_wait):
+    """REQ-033 behavioral: if LLM returns x=None or y=None (it sometimes does
+    when the field is optional), they are normalized to 0 — no TypeError."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "type_text", {"text": "hi", "x": None, "y": None},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert sends.messages[0]["x"] == 0
+    assert sends.messages[0]["y"] == 0
+
+
+def test_req033_execute_type_text_explicit_zero_coords_skips_click_at_extension_layer(mock_wait):
+    """REQ-033 behavioral: explicit (0,0) is the documented sentinel — extension
+    interprets that as 'no click, just type'. Backend forwards exactly what was given."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "type_text", {"text": "hi", "x": 0, "y": 0},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert sends.messages[0]["x"] == 0
+    assert sends.messages[0]["y"] == 0
