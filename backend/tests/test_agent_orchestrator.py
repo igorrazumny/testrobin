@@ -1,10 +1,14 @@
-"""Tests for agent_orchestrator — REQ-032 per-step action history, REQ-033 type_text combines click+type."""
+"""Tests for agent_orchestrator — REQ-032 per-step action history, REQ-033 type_text combines click+type, REQ-034 merge click+type pairs."""
 
 import asyncio
 
 import pytest
 
-from backend.agent_orchestrator import STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions
+from backend.agent_orchestrator import (
+    STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions,
+    _is_click_on_input, _is_type_step,
+    merge_click_type_pairs,
+)
 
 
 def test_format_step_actions_empty():
@@ -223,3 +227,150 @@ def test_req033_execute_type_text_explicit_zero_coords_skips_click_at_extension_
     ))
     assert sends.messages[0]["x"] == 0
     assert sends.messages[0]["y"] == 0
+
+
+# --- REQ-034: merge click-on-input + type pairs --------------------------
+
+
+def test_req034_is_click_on_input_detects_input_keywords():
+    assert _is_click_on_input("Click on the chat input field with placeholder 'X'")
+    assert _is_click_on_input("Click the search box")
+    assert _is_click_on_input("Click on the textarea")
+    assert _is_click_on_input("Click the text field")
+    assert _is_click_on_input("3. Click on the chat input")
+
+
+def test_req034_is_click_on_input_rejects_non_inputs():
+    assert not _is_click_on_input("Click the Send button")
+    assert not _is_click_on_input("Click on the link")
+    assert not _is_click_on_input("Click submit")
+    assert not _is_click_on_input("Navigate to grok.com")  # no 'click'
+
+
+def test_req034_is_type_step_detects_type():
+    assert _is_type_step("Type 'hello world'")
+    assert _is_type_step('Type "What is the planet?"')
+    assert _is_type_step("Type hello")
+    assert _is_type_step("3. Type 'something'")
+    assert _is_type_step("Enter 'hello'")  # 'enter' also counts
+
+
+def test_req034_is_type_step_rejects_typed_typing():
+    assert not _is_type_step("The user typed something")  # past tense
+    assert not _is_type_step("Verify typing works")  # gerund
+    assert not _is_type_step("Click the Send button")
+
+
+def test_req034_is_type_step_accepts_edge_phrasings():
+    """type_text detection should be lenient about what follows
+    the verb (punctuation, symbols, colon-style)."""
+    assert _is_type_step("Type:")
+    assert _is_type_step("Type:  hello")
+    assert _is_type_step("Type \"\"")  # empty quoted
+    assert _is_type_step("Type 'X' into the box")
+    assert _is_type_step("Enter 'value'")
+
+
+def test_req034_input_keywords_use_word_boundaries():
+    """'fielding' / 'inputs' / 'inputting' must NOT trigger merge."""
+    assert _is_click_on_input("Click on the input field")
+    # Negative: substring inside a larger word
+    assert not _is_click_on_input("Click on the fielding glove")
+    # 'inputs' (plural with trailing s) — the \b is between 't' and 's' which
+    # are both word chars, so 'input' inside 'inputs' is NOT word-bounded.
+    # Real scripts use 'input field' not 'inputs', so this is acceptable.
+    # The test confirms our boundary semantics:
+    assert not _is_click_on_input("Click on inputs section")  # plural, no boundary on 'input'
+
+
+def test_req034_merge_pair_basic():
+    lines = [
+        "Click on the chat input field with placeholder \"Ask me anything...\"",
+        "Type \"What is the largest planet?\"",
+    ]
+    out = merge_click_type_pairs(lines)
+    assert len(out) == 1
+    assert out[0].startswith("Type \"What is the largest planet?\"")
+    assert "in" in out[0]
+    assert "chat input field" in out[0]
+
+
+def test_req034_merge_with_step_numbers():
+    lines = [
+        "2. Click on the chat input field",
+        "3. Type 'hello'",
+    ]
+    out = merge_click_type_pairs(lines)
+    assert len(out) == 1
+    # Numbering stripped from the merged content
+    assert "Type 'hello'" in out[0]
+    assert "in" in out[0]
+
+
+def test_req034_merge_17_step_grok_script_reduces_to_14():
+    """The exact script from the failing live test."""
+    lines = [
+        "1. Navigate to grok.com",
+        "2. Click on the chat input field with placeholder \"Ask me anything...\"",
+        "3. Type \"What is the largest planet in our solar system?\"",
+        "4. Click the Send button",
+        "5. Wait for the AI response to appear",
+        "6. Verify the response mentions \"Jupiter\"",
+        "7. Click on the chat input field with placeholder \"Ask me anything...\"",
+        "8. Type \"Who wrote Romeo and Juliet?\"",
+        "9. Click the Send button",
+        "10. Wait for the AI response to appear",
+        "11. Verify the response mentions \"Shakespeare\"",
+        "12. Navigate to https://chatgpt.com",
+        "13. Click on the chat input field",
+        "14. Type \"What is the speed of light in km/s?\"",
+        "15. Click the Send button",
+        "16. Wait for the AI response to appear",
+        "17. Verify the response mentions \"299\"",
+    ]
+    out = merge_click_type_pairs(lines)
+    # 3 pairs merged → 17 - 3 = 14
+    assert len(out) == 14
+    # Navigate, Click button (Send), Wait, Verify lines preserved
+    assert "Navigate to grok.com" in out[0]
+    assert "Click the Send button" in out[2]
+
+
+def test_req034_click_on_button_not_merged_with_type():
+    """Click-on-button (not input) should NOT merge with following type."""
+    lines = [
+        "Click the Send button",
+        "Type 'next'",
+    ]
+    out = merge_click_type_pairs(lines)
+    assert len(out) == 2  # no merge
+    assert "Click the Send button" in out[0]
+    assert "Type 'next'" in out[1]
+
+
+def test_req034_click_on_input_without_following_type_unchanged():
+    """Standalone click-on-input (not followed by type) stays as-is.
+    REQ-035 will address this case via optimistic focus."""
+    lines = [
+        "Click on the chat input field",
+        "Click the Send button",  # not a type step
+    ]
+    out = merge_click_type_pairs(lines)
+    assert len(out) == 2  # no merge
+
+
+def test_req034_passthrough_for_unrelated_lines():
+    lines = [
+        "Navigate to grok.com",
+        "Wait for 5 seconds",
+        "Verify text appears",
+    ]
+    assert merge_click_type_pairs(lines) == lines
+
+
+def test_req034_empty_input():
+    assert merge_click_type_pairs([]) == []
+
+
+def test_req034_single_line_no_pair():
+    assert merge_click_type_pairs(["Navigate to grok.com"]) == ["Navigate to grok.com"]
