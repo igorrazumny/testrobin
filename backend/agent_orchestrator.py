@@ -195,28 +195,39 @@ def _format_step_actions(actions):
 # executes them via type_text(x, y, text) atomic call (REQ-033) and avoids
 # the unverifiable focus state of a standalone click-on-input step.
 
-_INPUT_KEYWORDS = (
-    "input", " field", "textarea", "text area",
-    "search box", "search bar", "search field",
-    "chat box", "chat input", "chat field",
-    "text box",
+# Input-family keywords detected with word boundaries. Matches "field" but
+# not "fielding"; matches "input" but not "inputs of some kind". Multi-word
+# phrases ("text area", "search box") are matched as substrings since each
+# has a unique compound shape unlikely to false-positive.
+_INPUT_KEYWORD_RE = re.compile(
+    r"\b(?:input|field|textarea|text\s*box|text\s*area|"
+    r"search\s*(?:box|bar|field)|chat\s*(?:box|input|field))\b",
+    re.IGNORECASE,
 )
+
+_CLICK_VERB_RE = re.compile(r"\bclick\b", re.IGNORECASE)
+_TYPE_VERB_RE = re.compile(r"\b(?:type|enter)\b", re.IGNORECASE)
 
 
 def _is_click_on_input(line):
-    """True if the line is a 'Click on [an input]' instruction."""
-    lower = line.lower()
-    if "click" not in lower:
+    """True if the line is a 'Click on [an input]' instruction.
+
+    Uses word boundaries on both 'click' and the input keywords to avoid
+    matching substrings inside larger words ('clicked', 'fielding').
+    """
+    if not _CLICK_VERB_RE.search(line):
         return False
-    return any(kw in lower for kw in _INPUT_KEYWORDS)
+    return bool(_INPUT_KEYWORD_RE.search(line))
 
 
 def _is_type_step(line):
-    """True if the line is a 'Type X' or 'Enter X' instruction.
+    """True if the line is a 'Type ...' or 'Enter ...' instruction.
 
-    Uses word-boundary check so 'typed', 'typing', 'entered' don't match.
+    Word-boundary on both sides so 'typed' / 'typing' / 'entered' don't match.
+    Accepts whatever follows the verb (punctuation, symbols, blank), since
+    we don't want to reject pathological-but-valid scripts.
     """
-    return bool(re.search(r'\b(?:type|enter)\s+["\']?\w', line, re.IGNORECASE))
+    return bool(_TYPE_VERB_RE.search(line))
 
 
 def _strip_leading_number(line):

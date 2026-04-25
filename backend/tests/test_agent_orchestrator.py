@@ -261,6 +261,28 @@ def test_req034_is_type_step_rejects_typed_typing():
     assert not _is_type_step("Click the Send button")
 
 
+def test_req034_is_type_step_accepts_edge_phrasings():
+    """type_text detection should be lenient about what follows
+    the verb (punctuation, symbols, colon-style)."""
+    assert _is_type_step("Type:")
+    assert _is_type_step("Type:  hello")
+    assert _is_type_step("Type \"\"")  # empty quoted
+    assert _is_type_step("Type 'X' into the box")
+    assert _is_type_step("Enter 'value'")
+
+
+def test_req034_input_keywords_use_word_boundaries():
+    """'fielding' / 'inputs' / 'inputting' must NOT trigger merge."""
+    assert _is_click_on_input("Click on the input field")
+    # Negative: substring inside a larger word
+    assert not _is_click_on_input("Click on the fielding glove")
+    # 'inputs' (plural with trailing s) — the \b is between 't' and 's' which
+    # are both word chars, so 'input' inside 'inputs' is NOT word-bounded.
+    # Real scripts use 'input field' not 'inputs', so this is acceptable.
+    # The test confirms our boundary semantics:
+    assert not _is_click_on_input("Click on inputs section")  # plural, no boundary on 'input'
+
+
 def test_req034_merge_pair_basic():
     lines = [
         "Click on the chat input field with placeholder \"Ask me anything...\"",
