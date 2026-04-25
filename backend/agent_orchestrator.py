@@ -11,6 +11,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 
 from backend.orchestrator import (
@@ -190,6 +191,78 @@ def _format_step_actions(actions):
     return "\n".join(lines)
 
 
+# REQ-034: merge adjacent "Click [input]" + "Type X" lines so the agent
+# executes them via type_text(x, y, text) atomic call (REQ-033) and avoids
+# the unverifiable focus state of a standalone click-on-input step.
+
+_INPUT_KEYWORDS = (
+    "input", " field", "textarea", "text area",
+    "search box", "search bar", "search field",
+    "chat box", "chat input", "chat field",
+    "text box",
+)
+
+
+def _is_click_on_input(line):
+    """True if the line is a 'Click on [an input]' instruction."""
+    lower = line.lower()
+    if "click" not in lower:
+        return False
+    return any(kw in lower for kw in _INPUT_KEYWORDS)
+
+
+def _is_type_step(line):
+    """True if the line is a 'Type X' or 'Enter X' instruction.
+
+    Uses word-boundary check so 'typed', 'typing', 'entered' don't match.
+    """
+    return bool(re.search(r'\b(?:type|enter)\s+["\']?\w', line, re.IGNORECASE))
+
+
+def _strip_leading_number(line):
+    """Strip a leading 'N. ' or 'N) ' step number from a line."""
+    return re.sub(r'^\s*\d+[.)]\s*', '', line).strip()
+
+
+def _merge_click_and_type(click_line, type_line):
+    """Merge 'Click on [target]' + 'Type X' into 'Type X in [target]'."""
+    cur = _strip_leading_number(click_line)
+    nxt = _strip_leading_number(type_line)
+    # cur: "Click on the chat input field with placeholder 'Ask me anything...'"
+    # nxt: "Type 'What is the largest planet?'"
+    # Strip the click verb to get the target description.
+    target = re.sub(r'(?i)^click\s+(on\s+)?', '', cur).strip()
+    return f"{nxt} in {target}"
+
+
+def merge_click_type_pairs(lines):
+    """REQ-034: merge adjacent click-on-input + type lines into a single line.
+
+    Single-step injection (REQ-031) feeds the agent one step at a time. A
+    standalone "click on input" step has no visually verifiable post-condition
+    (focus state, cursor blink, isn't reliably captured), so the agent loops
+    with slightly different coordinates until it hits max attempts. Merging
+    with the immediately-following type step lets the agent execute via
+    type_text(x, y, text) (REQ-033) — atomic click+type whose post-condition
+    (typed text appears in input) IS verifiable.
+
+    lines: list of stripped, non-empty script lines.
+    Returns: list of lines with merge applied. Pass-through for non-matching pairs.
+    """
+    merged = []
+    i = 0
+    while i < len(lines):
+        cur = lines[i]
+        nxt = lines[i + 1] if i + 1 < len(lines) else None
+        if nxt and _is_click_on_input(cur) and _is_type_step(nxt):
+            merged.append(_merge_click_and_type(cur, nxt))
+            i += 2
+        else:
+            merged.append(cur)
+            i += 1
+    return merged
+
+
 async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             on_step_complete=None):
     """Single-step injection: orchestrator feeds agent ONE step at a time."""
@@ -204,10 +277,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     # Build step list from raw script or compiled steps
     step_texts = []
     if run.script_text:
-        for line in run.script_text.strip().split("\n"):
-            line = line.strip()
-            if line:  # include all non-empty lines
-                step_texts.append(line)
+        raw_lines = [
+            line.strip() for line in run.script_text.strip().split("\n")
+            if line.strip()
+        ]
+        # REQ-034: merge adjacent "Click [input]" + "Type X" pairs so the agent
+        # executes them via REQ-033's atomic type_text(x, y, text).
+        step_texts = merge_click_type_pairs(raw_lines)
+        if len(step_texts) != len(raw_lines):
+            logger.info(
+                "Merged %d click+type pair(s); %d lines -> %d steps",
+                len(raw_lines) - len(step_texts), len(raw_lines), len(step_texts),
+            )
     if not step_texts and run.steps:
         step_texts = [
             f"{s['step_number']}. {s.get('description', s.get('intent', ''))}"
