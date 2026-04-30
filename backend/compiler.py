@@ -7,6 +7,8 @@ import re
 
 import requests
 
+from backend.agent_orchestrator import _is_click_on_input, _is_type_step
+
 logger = logging.getLogger("testrobin")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -53,12 +55,63 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     """
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
+
+    # REQ-034: merge adjacent click-on-input + type step descriptions BEFORE
+    # the LLM compilation pass, so the dashboard's compiled-step display
+    # matches what the agent will actually execute (single atomic type_text).
+    parsed_steps = _merge_parsed_pairs(parsed_steps)
+
     try:
         return _compile_via_llm(parsed_steps)
     except RuntimeError:
         raise
     except Exception as exc:
         raise RuntimeError(f"LLM compilation failed: {exc}") from exc
+
+
+def _merge_parsed_pairs(parsed_steps: list[dict]) -> list[dict]:
+    """REQ-034: merge adjacent 'Click [input]' + 'Type X' parsed steps.
+
+    Reuses the same _is_click_on_input / _is_type_step detectors used by
+    agent_orchestrator's runtime merge. Output is renumbered sequentially.
+    Preserves expected_result and test_data from the type step (the dominant
+    intent of the merged step is "type X").
+    """
+    if not parsed_steps:
+        return parsed_steps
+
+    merged = []
+    i = 0
+    while i < len(parsed_steps):
+        cur = parsed_steps[i]
+        nxt = parsed_steps[i + 1] if i + 1 < len(parsed_steps) else None
+        cur_desc = (cur.get("description") or "").strip()
+        nxt_desc = (nxt.get("description") or "").strip() if nxt else ""
+        if nxt and _is_click_on_input(cur_desc) and _is_type_step(nxt_desc):
+            target = re.sub(r'(?i)^click\s+(on\s+)?', '', cur_desc).strip()
+            merged.append({
+                "step_number": cur["step_number"],  # renumbered below
+                "description": f"{nxt_desc} in {target}",
+                "expected_result": (
+                    nxt.get("expected_result") or cur.get("expected_result") or ""
+                ),
+                "test_data": nxt.get("test_data") or cur.get("test_data"),
+            })
+            i += 2
+        else:
+            merged.append(cur)
+            i += 1
+
+    # Renumber so dashboard sees a clean 1..N sequence.
+    for idx, step in enumerate(merged):
+        step["step_number"] = idx + 1
+
+    if len(merged) != len(parsed_steps):
+        logger.info(
+            "compile_steps: merged %d click+type pair(s); %d -> %d parsed steps",
+            len(parsed_steps) - len(merged), len(parsed_steps), len(merged),
+        )
+    return merged
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:

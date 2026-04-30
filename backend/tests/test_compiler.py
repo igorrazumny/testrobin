@@ -5,7 +5,7 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from backend.compiler import compile_steps, _validate_compiled_step
+from backend.compiler import compile_steps, _merge_parsed_pairs, _validate_compiled_step
 
 
 def _step(desc, expected="", data=None, num=1):
@@ -220,3 +220,88 @@ def test_compile_steps_json_endpoint(mock_post):
     assert r.status_code == 200
     data = r.json()
     assert len(data["steps"]) == 2
+
+
+# --- REQ-034: compiler-side merge of click+type pairs ----------------------
+
+
+def test_req034_merge_parsed_pairs_basic():
+    parsed = [
+        {"step_number": 1, "description": "Click on the chat input field with placeholder \"Ask me anything...\"",
+         "expected_result": "input focused", "test_data": None},
+        {"step_number": 2, "description": "Type \"What is the largest planet?\"",
+         "expected_result": "text appears", "test_data": "Jupiter"},
+    ]
+    out = _merge_parsed_pairs(parsed)
+    assert len(out) == 1
+    merged = out[0]
+    assert merged["step_number"] == 1
+    assert "Type \"What is the largest planet?\"" in merged["description"]
+    assert "in" in merged["description"]
+    assert "chat input field" in merged["description"]
+    # Type-step's expected_result and test_data are preserved (dominant intent)
+    assert merged["expected_result"] == "text appears"
+    assert merged["test_data"] == "Jupiter"
+
+
+def test_req034_merge_parsed_pairs_renumbers():
+    parsed = [
+        {"step_number": 1, "description": "Navigate to grok.com", "expected_result": "", "test_data": None},
+        {"step_number": 2, "description": "Click on the chat input", "expected_result": "", "test_data": None},
+        {"step_number": 3, "description": "Type 'hello'", "expected_result": "", "test_data": None},
+        {"step_number": 4, "description": "Click the Send button", "expected_result": "", "test_data": None},
+    ]
+    out = _merge_parsed_pairs(parsed)
+    assert len(out) == 3
+    # Renumbered 1, 2, 3 — no gap from the merge
+    assert [s["step_number"] for s in out] == [1, 2, 3]
+    assert out[0]["description"] == "Navigate to grok.com"
+    assert "Type 'hello'" in out[1]["description"]
+    assert out[2]["description"] == "Click the Send button"
+
+
+def test_req034_merge_parsed_pairs_17_step_grok_to_14():
+    """Same script REQ-034 already exercised in agent_orchestrator tests, here at parsed-step level."""
+    parsed = [
+        {"step_number": 1, "description": "Navigate to grok.com", "expected_result": "", "test_data": None},
+        {"step_number": 2, "description": "Click on the chat input field with placeholder \"Ask me anything...\"", "expected_result": "", "test_data": None},
+        {"step_number": 3, "description": "Type \"What is the largest planet in our solar system?\"", "expected_result": "", "test_data": None},
+        {"step_number": 4, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 5, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 6, "description": "Verify the response mentions \"Jupiter\"", "expected_result": "", "test_data": None},
+        {"step_number": 7, "description": "Click on the chat input field with placeholder \"Ask me anything...\"", "expected_result": "", "test_data": None},
+        {"step_number": 8, "description": "Type \"Who wrote Romeo and Juliet?\"", "expected_result": "", "test_data": None},
+        {"step_number": 9, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 10, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 11, "description": "Verify the response mentions \"Shakespeare\"", "expected_result": "", "test_data": None},
+        {"step_number": 12, "description": "Navigate to https://chatgpt.com", "expected_result": "", "test_data": None},
+        {"step_number": 13, "description": "Click on the chat input field", "expected_result": "", "test_data": None},
+        {"step_number": 14, "description": "Type \"What is the speed of light in km/s?\"", "expected_result": "", "test_data": None},
+        {"step_number": 15, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 16, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 17, "description": "Verify the response mentions \"299\"", "expected_result": "", "test_data": None},
+    ]
+    out = _merge_parsed_pairs(parsed)
+    # 3 pairs merged → 17 - 3 = 14
+    assert len(out) == 14
+    assert [s["step_number"] for s in out] == list(range(1, 15))
+
+
+def test_req034_merge_parsed_click_button_not_merged():
+    parsed = [
+        {"step_number": 1, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 2, "description": "Type 'next'", "expected_result": "", "test_data": None},
+    ]
+    out = _merge_parsed_pairs(parsed)
+    assert len(out) == 2  # not an input target — pass through
+
+
+def test_req034_merge_parsed_empty_list():
+    assert _merge_parsed_pairs([]) == []
+
+
+def test_req034_merge_parsed_single_step():
+    parsed = [{"step_number": 1, "description": "Navigate to x.com", "expected_result": "", "test_data": None}]
+    out = _merge_parsed_pairs(parsed)
+    assert len(out) == 1
+    assert out[0]["description"] == "Navigate to x.com"
