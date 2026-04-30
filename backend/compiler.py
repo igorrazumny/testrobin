@@ -7,6 +7,8 @@ import re
 
 import requests
 
+from backend.step_patterns import merge_parsed_pairs as _merge_parsed_pairs
+
 logger = logging.getLogger("testrobin")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -53,6 +55,20 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     """
     if not OPENAI_API_KEY:
         raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
+
+    # REQ-034: merge adjacent click-on-input + type step descriptions BEFORE
+    # the LLM compilation pass, so the dashboard's compiled-step display
+    # matches what the agent will actually execute (single atomic type_text).
+    # _merge_parsed_pairs (from step_patterns) returns a new list with
+    # shallow-copied dicts — does NOT mutate caller data.
+    merged = _merge_parsed_pairs(parsed_steps)
+    if len(merged) != len(parsed_steps):
+        logger.info(
+            "compile_steps: merged %d click+type pair(s); %d -> %d parsed steps",
+            len(parsed_steps) - len(merged), len(parsed_steps), len(merged),
+        )
+    parsed_steps = merged
+
     try:
         return _compile_via_llm(parsed_steps)
     except RuntimeError:
