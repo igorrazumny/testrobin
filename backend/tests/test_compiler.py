@@ -305,3 +305,75 @@ def test_req034_merge_parsed_single_step():
     out = _merge_parsed_pairs(parsed)
     assert len(out) == 1
     assert out[0]["description"] == "Navigate to x.com"
+
+
+def test_req034_merge_parsed_does_not_mutate_caller():
+    """REQ-034: _merge_parsed_pairs MUST NOT mutate caller dicts.
+
+    The renumber pass would otherwise rewrite step_number on the caller's
+    list. Confirms shallow-copy via dict(cur) before any field touches it.
+    """
+    original = [
+        {"step_number": 1, "description": "Navigate to x.com", "expected_result": "a", "test_data": None},
+        {"step_number": 2, "description": "Click on the chat input", "expected_result": "b", "test_data": None},
+        {"step_number": 3, "description": "Type 'hi'", "expected_result": "c", "test_data": "hi"},
+        {"step_number": 4, "description": "Click the Send button", "expected_result": "d", "test_data": None},
+    ]
+    snapshot = [dict(s) for s in original]
+    _merge_parsed_pairs(original)
+    # Caller's original list is unchanged after the merge call.
+    assert original == snapshot, "merge mutated caller data"
+
+
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
+def test_req034_compile_steps_integration_17_to_14(mock_post):
+    """REQ-034 integration: compile_steps fed the 17-step grok script must
+    invoke the LLM with a 14-step pre-merged input, AND return 14 compiled
+    steps numbered 1..14. This test covers the whole chain:
+    it exercises the full path: parse -> merge -> LLM -> validate -> return.
+    """
+    # The 17-step script as parsed_steps (what /test-cases/compile-text would feed in).
+    parsed = [
+        {"step_number": 1, "description": "Navigate to grok.com", "expected_result": "", "test_data": None},
+        {"step_number": 2, "description": "Click on the chat input field with placeholder \"Ask me anything...\"", "expected_result": "", "test_data": None},
+        {"step_number": 3, "description": "Type \"What is the largest planet in our solar system?\"", "expected_result": "", "test_data": None},
+        {"step_number": 4, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 5, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 6, "description": "Verify the response mentions \"Jupiter\"", "expected_result": "", "test_data": None},
+        {"step_number": 7, "description": "Click on the chat input field with placeholder \"Ask me anything...\"", "expected_result": "", "test_data": None},
+        {"step_number": 8, "description": "Type \"Who wrote Romeo and Juliet?\"", "expected_result": "", "test_data": None},
+        {"step_number": 9, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 10, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 11, "description": "Verify the response mentions \"Shakespeare\"", "expected_result": "", "test_data": None},
+        {"step_number": 12, "description": "Navigate to https://chatgpt.com", "expected_result": "", "test_data": None},
+        {"step_number": 13, "description": "Click on the chat input field", "expected_result": "", "test_data": None},
+        {"step_number": 14, "description": "Type \"What is the speed of light in km/s?\"", "expected_result": "", "test_data": None},
+        {"step_number": 15, "description": "Click the Send button", "expected_result": "", "test_data": None},
+        {"step_number": 16, "description": "Wait for the AI response to appear", "expected_result": "", "test_data": None},
+        {"step_number": 17, "description": "Verify the response mentions \"299\"", "expected_result": "", "test_data": None},
+    ]
+
+    # Mock LLM returning 14 compiled steps with valid action_types.
+    llm_steps = [
+        {"step_number": i + 1, "intent": f"step {i+1}", "action_type": "type" if i in (1, 5, 10) else "navigate" if i in (0, 9) else "click" if i in (2, 6, 11) else "wait" if i in (3, 7, 12) else "verify",
+         "confidence": "high", "target": "https://x.com" if i in (0, 9) else "x", "value": None,
+         "expected_result": "", "test_data": None}
+        for i in range(14)
+    ]
+    mock_post.return_value = _mock_llm_response(llm_steps)
+
+    result = compile_steps(parsed)
+
+    # The LLM was called once with 14-line pre-merged input (not 17).
+    assert mock_post.call_count == 1
+    posted_body = mock_post.call_args[1]["json"]
+    user_msg = posted_body["messages"][1]["content"]
+    # Count numbered lines: "1. ..." through "14. ..." should all appear; "15. ..." should not.
+    for n in range(1, 15):
+        assert f"\n{n}. " in user_msg, f"step {n} missing from LLM input"
+    assert "\n15. " not in user_msg, "step 15 should not be present (only 14 after merge)"
+
+    # The compiler returned 14 validated compiled steps numbered 1..14.
+    assert len(result) == 14
+    assert [s["step_number"] for s in result] == list(range(1, 15))
