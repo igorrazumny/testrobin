@@ -11,12 +11,16 @@ import asyncio
 import json
 import logging
 import os
-import re
 import time
 
 from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
     active_runs, _wait_for_message,
+)
+from backend.step_patterns import (
+    is_click_on_input as _is_click_on_input,
+    is_type_step as _is_type_step,
+    merge_click_type_pairs,
 )
 
 logger = logging.getLogger("testrobin")
@@ -191,87 +195,9 @@ def _format_step_actions(actions):
     return "\n".join(lines)
 
 
-# REQ-034: merge adjacent "Click [input]" + "Type X" lines so the agent
-# executes them via type_text(x, y, text) atomic call (REQ-033) and avoids
-# the unverifiable focus state of a standalone click-on-input step.
-
-# Input-family keywords detected with word boundaries. Matches "field" but
-# not "fielding"; matches "input" but not "inputs of some kind". Multi-word
-# phrases ("text area", "search box") are matched as substrings since each
-# has a unique compound shape unlikely to false-positive.
-_INPUT_KEYWORD_RE = re.compile(
-    r"\b(?:input|field|textarea|text\s*box|text\s*area|"
-    r"search\s*(?:box|bar|field)|chat\s*(?:box|input|field))\b",
-    re.IGNORECASE,
-)
-
-_CLICK_VERB_RE = re.compile(r"\bclick\b", re.IGNORECASE)
-_TYPE_VERB_RE = re.compile(r"\b(?:type|enter)\b", re.IGNORECASE)
-
-
-def _is_click_on_input(line):
-    """True if the line is a 'Click on [an input]' instruction.
-
-    Uses word boundaries on both 'click' and the input keywords to avoid
-    matching substrings inside larger words ('clicked', 'fielding').
-    """
-    if not _CLICK_VERB_RE.search(line):
-        return False
-    return bool(_INPUT_KEYWORD_RE.search(line))
-
-
-def _is_type_step(line):
-    """True if the line is a 'Type ...' or 'Enter ...' instruction.
-
-    Word-boundary on both sides so 'typed' / 'typing' / 'entered' don't match.
-    Accepts whatever follows the verb (punctuation, symbols, blank), since
-    we don't want to reject pathological-but-valid scripts.
-    """
-    return bool(_TYPE_VERB_RE.search(line))
-
-
-def _strip_leading_number(line):
-    """Strip a leading 'N. ' or 'N) ' step number from a line."""
-    return re.sub(r'^\s*\d+[.)]\s*', '', line).strip()
-
-
-def _merge_click_and_type(click_line, type_line):
-    """Merge 'Click on [target]' + 'Type X' into 'Type X in [target]'."""
-    cur = _strip_leading_number(click_line)
-    nxt = _strip_leading_number(type_line)
-    # cur: "Click on the chat input field with placeholder 'Ask me anything...'"
-    # nxt: "Type 'What is the largest planet?'"
-    # Strip the click verb to get the target description.
-    target = re.sub(r'(?i)^click\s+(on\s+)?', '', cur).strip()
-    return f"{nxt} in {target}"
-
-
-def merge_click_type_pairs(lines):
-    """REQ-034: merge adjacent click-on-input + type lines into a single line.
-
-    Single-step injection (REQ-031) feeds the agent one step at a time. A
-    standalone "click on input" step has no visually verifiable post-condition
-    (focus state, cursor blink, isn't reliably captured), so the agent loops
-    with slightly different coordinates until it hits max attempts. Merging
-    with the immediately-following type step lets the agent execute via
-    type_text(x, y, text) (REQ-033) — atomic click+type whose post-condition
-    (typed text appears in input) IS verifiable.
-
-    lines: list of stripped, non-empty script lines.
-    Returns: list of lines with merge applied. Pass-through for non-matching pairs.
-    """
-    merged = []
-    i = 0
-    while i < len(lines):
-        cur = lines[i]
-        nxt = lines[i + 1] if i + 1 < len(lines) else None
-        if nxt and _is_click_on_input(cur) and _is_type_step(nxt):
-            merged.append(_merge_click_and_type(cur, nxt))
-            i += 2
-        else:
-            merged.append(cur)
-            i += 1
-    return merged
+# REQ-034: merge_click_type_pairs / _is_click_on_input / _is_type_step are
+# imported from backend.step_patterns (single source of truth, shared with
+# compiler.py).
 
 
 async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
