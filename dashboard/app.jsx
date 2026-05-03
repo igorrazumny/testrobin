@@ -215,7 +215,7 @@ function App() {
     }
   }, [steps]);
 
-  // Poll run status
+  // Poll run status (REQ-039: tightened from 1000ms for tighter UX feedback)
   useEffect(() => {
     if (!runId) return;
     const poll = setInterval(async () => {
@@ -228,7 +228,7 @@ function App() {
           clearInterval(poll);
         }
       } catch (e) { /* ignore polling errors */ }
-    }, 1000);
+    }, 500);
     return () => clearInterval(poll);
   }, [runId]);
 
@@ -334,6 +334,8 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   }, [sessionId, isRunning, isDone]);
 
   // Fetch evidence as steps complete (not only when done)
+  // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
+  // backend recording them, instead of lagging 3s behind the agent's actions.
   useEffect(() => {
     if (!runId) return;
     const fetchEvidence = () => {
@@ -344,7 +346,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
     };
     fetchEvidence();
     if (!isDone) {
-      const iv = setInterval(fetchEvidence, 3000);
+      const iv = setInterval(fetchEvidence, 1000);
       return () => clearInterval(iv);
     }
   }, [runId, isDone, results.length]);
