@@ -13,7 +13,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Optional
 from pydantic import BaseModel, Field
@@ -996,6 +996,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             except Exception as e:
                 logger.warning("RunStep persist failed: %s", e)
 
+        # REQ-040: notify any SSE subscribers that the run state changed.
+        push_run_event(run_id)
+
     # Safe sender: uses current connection (survives reconnects), absorbs errors
     async def _safe_send(message):
         current_ws = active_connections.get(req.session_id)
@@ -1041,6 +1044,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                                     on_step_complete=_on_step_complete)
         finally:
             record.finalize()
+            # REQ-040: terminal state — notify SSE subscribers so the
+            # event_stream loop can break and close the connection.
+            push_run_event(run_id)
         save_trace(run.to_dict())
         # Update DB run status on completion
         if _db_run_id:
@@ -1226,6 +1232,81 @@ def get_run(run_id: str):
     if not run:
         return {"error": f"Run not found: {run_id}"}
     return run.to_dict()
+
+
+# REQ-040: per-run event queues for the SSE push channel. Created lazily when
+# the dashboard subscribes to /runs/{id}/stream. The producer (push_run_event,
+# called from _on_step_complete) only pushes if a queue exists.
+_run_event_queues: dict[str, asyncio.Queue] = {}
+
+
+def push_run_event(run_id: str):
+    """REQ-040: notify SSE subscribers that the run state changed.
+
+    Pushes a snapshot of run.to_dict() onto the per-run queue if one exists.
+    No-op if no client is subscribed (lazy queue allocation).
+    """
+    q = _run_event_queues.get(run_id)
+    if q is None:
+        return
+    run = active_runs.get(run_id)
+    if not run:
+        return
+    try:
+        q.put_nowait(run.to_dict())
+    except asyncio.QueueFull:
+        # Unbounded by default; this branch is defensive only.
+        pass
+
+
+@app.get("/runs/{run_id}/stream")
+async def stream_run(run_id: str):
+    """REQ-040: server-sent events stream for a run's state.
+
+    Yields a snapshot on connect, then a snapshot every time
+    _on_step_complete pushes one. Closes when status reaches a terminal
+    value (completed | aborted). Polling stays as fallback in the
+    dashboard, so a failed SSE connection is not user-visible.
+    """
+    async def event_stream():
+        run = active_runs.get(run_id)
+        if not run:
+            yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
+            return
+
+        # Initial snapshot — client gets full state without waiting for next event.
+        snapshot = run.to_dict()
+        yield f"data: {json.dumps(snapshot)}\n\n"
+        if snapshot.get("status") in ("completed", "aborted"):
+            return  # already terminal; don't subscribe
+
+        q = _run_event_queues.setdefault(run_id, asyncio.Queue())
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(q.get(), timeout=30.0)
+                except asyncio.TimeoutError:
+                    # Heartbeat keeps idle proxies (Cloud Run) from killing the connection.
+                    yield ": keepalive\n\n"
+                    continue
+                yield f"data: {json.dumps(event)}\n\n"
+                if event.get("status") in ("completed", "aborted"):
+                    break
+        finally:
+            # Best-effort: if no other consumers, drop the queue so the dict
+            # doesn't grow unbounded across runs.
+            existing = _run_event_queues.get(run_id)
+            if existing is q and q.empty():
+                _run_event_queues.pop(run_id, None)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",  # disable proxy buffering on Cloud Run
+        },
+    )
 
 
 @app.get("/runs/{run_id}/steps")
