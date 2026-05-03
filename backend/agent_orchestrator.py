@@ -29,6 +29,22 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
 MAX_ITERATIONS = 50
 
+# REQ-036: closed enumeration of verification_method values. Every step
+# result MUST carry one of these so ALCOA+ auditors can distinguish how a
+# given PASS / FAIL / SKIPPED was reached.
+VERIFICATION_METHODS = {
+    "agent_done_pass",       # agent called done(result="pass")
+    "agent_done_fail",       # agent called done(result="fail")
+    "agent_stuck",           # agent called stuck(reason=...)
+    "optimistic_focus",      # REQ-035 — click-on-input passed without visual verify
+    "screenshot_timeout",    # extension didn't return screenshot in 15s
+    "ai_error",              # OpenAI call failed
+    "max_attempts",          # step exhausted 5 iterations
+    "aborted_by_user",       # Stop Run pressed
+    "padded_skipped",        # _pad_remaining_steps with FAILED/ABORTED terminal
+    "padded_passed",         # _pad_remaining_steps with PASSED terminal
+}
+
 TOOLS = [
     {
         "type": "function",
@@ -245,7 +261,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
         # Single-step injection: feed agent ONE step at a time
         for step_idx, step_text in enumerate(step_texts):
             if run.abort_requested:
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                _pad_remaining_steps(
+                    run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                    verification_method="aborted_by_user",
+                )
                 run.status = RunStatus.ABORTED
                 run.status_message = "Stopped by user"
                 break
@@ -261,7 +280,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             step_done = False
             for attempt in range(5):
                 if run.abort_requested:
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(
+                        run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                        verification_method="aborted_by_user",
+                    )
                     run.status = RunStatus.ABORTED
                     run.status_message = "Stopped by user"
                     step_done = True
@@ -277,7 +299,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if ss_data is None:
                     logger.warning("Step %d: screenshot timeout", step_idx + 1)
                     _record_step(run, step_idx, "screenshot_timeout", {},
-                                 StepStatus.FAILED, on_step_complete)
+                                 StepStatus.FAILED, on_step_complete,
+                                 verification_method="screenshot_timeout")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = "Screenshot timeout"
@@ -329,7 +352,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 except Exception as exc:
                     logger.error("Step %d AI call failed: %s", step_idx + 1, exc)
                     _record_step(run, step_idx, "ai_error", {"error": str(exc)},
-                                 StepStatus.FAILED, on_step_complete, screenshot_b64)
+                                 StepStatus.FAILED, on_step_complete, screenshot_b64,
+                                 verification_method="ai_error")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"AI call failed: {exc}"
@@ -371,14 +395,16 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     if result == "pass":
                         # Step completed successfully
                         _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning)
+                                     StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning,
+                                     verification_method="agent_done_pass")
                         completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
                         step_done = True
                         break
                     else:
                         # Step failed
                         _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                                     StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                     verification_method="agent_done_fail")
                         _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                         run.status = RunStatus.ABORTED
                         run.status_message = f"Step {step_idx + 1} failed: {summary}"
@@ -387,7 +413,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning)
+                                 StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                 verification_method="agent_stuck")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Stuck at step {step_idx + 1}: {tool_args.get('reason', '')}"
@@ -416,16 +443,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     and tool_result == "done"
                     and _is_click_on_input(step_text)
                 ):
-                    extra = {
-                        "verification_method": "optimistic_focus",
-                        "click_x": tool_args.get("x"),
-                        "click_y": tool_args.get("y"),
-                    }
                     _record_step(
                         run, step_idx, step_text[:40], tool_args,
                         StepStatus.PASSED, on_step_complete, screenshot_b64,
                         reasoning="REQ-035: focus state not visually verifiable; passing after successful click",
-                        extra=extra,
+                        extra={"click_x": tool_args.get("x"), "click_y": tool_args.get("y")},
+                        verification_method="optimistic_focus",
                     )
                     completed_history.append(
                         f"Step {step_idx + 1}: {step_text} → PASS (optimistic_focus)"
@@ -449,7 +472,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # Max attempts for this step — fail it
                 if not step_done:
                     _record_step(run, step_idx, step_text[:40], {},
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                                 verification_method="max_attempts")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} exceeded max attempts"
@@ -471,10 +495,25 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                      run.run_id, run.status.value, len(run.results))
 
 
-def _pad_remaining_steps(run, terminal_status, on_step_complete=None, last_screenshot_b64=None):
-    """Pad run.results so every compiled step has a result for the dashboard and evidence."""
+def _pad_remaining_steps(run, terminal_status, on_step_complete=None,
+                         last_screenshot_b64=None, verification_method=None):
+    """Pad run.results so every compiled step has a result for the dashboard.
+
+    REQ-036: each padded step records a verification_method drawn from the
+    closed enumeration. Default chosen from terminal_status:
+    - PASSED → "padded_passed"
+    - everything else → "padded_skipped"
+    Caller may override (e.g., aborted_by_user) via verification_method.
+    """
     pad_status = terminal_status if terminal_status == StepStatus.PASSED else StepStatus.SKIPPED
     pad_data_status = "done" if pad_status == StepStatus.PASSED else "skipped"
+    if verification_method is None:
+        verification_method = "padded_passed" if pad_status == StepStatus.PASSED else "padded_skipped"
+    if verification_method not in VERIFICATION_METHODS:
+        raise ValueError(
+            f"Unknown verification_method {verification_method!r}; "
+            f"must be one of {sorted(VERIFICATION_METHODS)}"
+        )
     while len(run.results) < len(run.steps):
         idx = len(run.results)
         step_dict = run.steps[idx] if idx < len(run.steps) else {"step_number": idx + 1}
@@ -482,7 +521,7 @@ def _pad_remaining_steps(run, terminal_status, on_step_complete=None, last_scree
         pad.status = pad_status
         pad.started_at = time.time()
         pad.finished_at = time.time()
-        pad.result_data = {"status": pad_data_status}
+        pad.result_data = {"status": pad_data_status, "verification_method": verification_method}
         if last_screenshot_b64:
             pad.result_data["evidence"] = {
                 "before_screenshot": f"data:image/png;base64,{last_screenshot_b64}",
@@ -494,12 +533,20 @@ def _pad_remaining_steps(run, terminal_status, on_step_complete=None, last_scree
 
 def _record_step(run, iteration, tool_name, tool_args, status,
                  on_step_complete, screenshot_b64=None, reasoning=None,
-                 extra=None):
+                 extra=None, verification_method=None):
     """Record a step result with full evidence.
 
-    extra: optional dict merged into result_data — used by REQ-035 to add
-    verification_method=optimistic_focus and click coordinates for ALCOA+.
+    verification_method: one of VERIFICATION_METHODS (REQ-036). Recorded in
+    result_data so ALCOA+ auditors can see HOW each step was verified.
+    extra: optional dict merged into result_data (used for REQ-035's click
+    coordinates and other audit fields). If extra also has
+    verification_method, the explicit kwarg wins.
     """
+    if verification_method is not None and verification_method not in VERIFICATION_METHODS:
+        raise ValueError(
+            f"Unknown verification_method {verification_method!r}; "
+            f"must be one of {sorted(VERIFICATION_METHODS)}"
+        )
     step_dict = {
         "step_number": iteration + 1,
         "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
@@ -524,6 +571,10 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         step_result.result_data["reasoning"] = reasoning
     if extra:
         step_result.result_data.update(extra)
+    # REQ-036: explicit kwarg always wins over extra so callers can't
+    # accidentally drift from the closed enumeration.
+    if verification_method is not None:
+        step_result.result_data["verification_method"] = verification_method
     run.results.append(step_result)
     if on_step_complete:
         on_step_complete(step_dict, step_result)
