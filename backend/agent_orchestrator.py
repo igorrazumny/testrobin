@@ -149,6 +149,21 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_focused_element",
+            "description": (
+                "Query the page DOM for the currently-focused element. Returns "
+                "{tag, id, name, type, value, placeholder, visible}. Use this when "
+                "the step is about focus or input state — DOM is ground truth, "
+                "screenshots are not (cursor blink isn't captured). On cross-origin "
+                "or denied access, returns {denied: true, reason}; fall back to "
+                "screenshot inference in that case."
+            ),
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
@@ -168,6 +183,7 @@ RULES:
 - Execute THIS STEP only. You don't know what comes next.
 - Type the EXACT text specified. Do NOT substitute.
 - To type into an input field, call type_text(x, y, text) ONCE — this clicks at (x,y) to focus then types in one atomic action. Do NOT call click() first; that creates a sequence the system can't reliably verify (focus state is invisible in screenshots).
+- If a step asks specifically about focus/input state (which element is focused, what value is in a field), call get_focused_element() — DOM is ground truth, screenshots aren't reliable for these. Falls back to screenshot inference if access is denied.
 - If the page is loading, use wait().
 - If you can't find an element, try scrolling.
 - Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action with slightly different coordinates.
@@ -625,6 +641,19 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration):
         seconds = min(args.get("seconds", 3), 10)
         await asyncio.sleep(seconds)
         return f"waited {seconds}s"
+
+    if name == "get_focused_element":
+        # REQ-037: query DOM ground truth for the currently-focused element.
+        # Extension runs scripting.executeScript and returns a structured result.
+        await ws_send({"type": "query_focused_element", "step": iteration})
+        result = await _wait_for_message(
+            "query_focused_element_result", iteration, ws_receive_queue,
+            timeout=5, run=run,
+        )
+        if not result:
+            return {"denied": True, "reason": "timeout"}
+        # The extension wraps its payload in `data` (matching action_result style).
+        return result.get("data", {"denied": True, "reason": "no data"})
 
     if name in ("done", "stuck"):
         return name
