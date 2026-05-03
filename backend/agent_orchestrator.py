@@ -405,6 +405,38 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-032: record this attempt so the next attempt sees it.
                 step_actions.append((tool_name, tool_args, tool_result))
 
+                # REQ-035: optimistic focus pass for non-mergeable click-on-input
+                # steps. If REQ-034 didn't merge this step (no following type),
+                # the agent would otherwise loop trying to verify focus visually.
+                # After ONE successful click on a step whose text matches the
+                # click-on-input pattern, auto-mark PASSED with audit metadata.
+                if (
+                    attempt == 0
+                    and tool_name == "click"
+                    and tool_result == "done"
+                    and _is_click_on_input(step_text)
+                ):
+                    extra = {
+                        "verification_method": "optimistic_focus",
+                        "click_x": tool_args.get("x"),
+                        "click_y": tool_args.get("y"),
+                    }
+                    _record_step(
+                        run, step_idx, step_text[:40], tool_args,
+                        StepStatus.PASSED, on_step_complete, screenshot_b64,
+                        reasoning="REQ-035: focus state not visually verifiable; passing after successful click",
+                        extra=extra,
+                    )
+                    completed_history.append(
+                        f"Step {step_idx + 1}: {step_text} → PASS (optimistic_focus)"
+                    )
+                    logger.info(
+                        "Step %d optimistic focus pass at (%s, %s)",
+                        step_idx + 1, tool_args.get("x"), tool_args.get("y"),
+                    )
+                    step_done = True
+                    break
+
                 if tool_result in ("timeout", "failed"):
                     logger.warning("Step %d attempt %d: %s transport error: %s",
                                    step_idx + 1, attempt + 1, tool_name, tool_result)
@@ -461,8 +493,13 @@ def _pad_remaining_steps(run, terminal_status, on_step_complete=None, last_scree
 
 
 def _record_step(run, iteration, tool_name, tool_args, status,
-                 on_step_complete, screenshot_b64=None, reasoning=None):
-    """Record a step result with full evidence."""
+                 on_step_complete, screenshot_b64=None, reasoning=None,
+                 extra=None):
+    """Record a step result with full evidence.
+
+    extra: optional dict merged into result_data — used by REQ-035 to add
+    verification_method=optimistic_focus and click coordinates for ALCOA+.
+    """
     step_dict = {
         "step_number": iteration + 1,
         "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
@@ -485,6 +522,8 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         }
     if reasoning:
         step_result.result_data["reasoning"] = reasoning
+    if extra:
+        step_result.result_data.update(extra)
     run.results.append(step_result)
     if on_step_complete:
         on_step_complete(step_dict, step_result)
