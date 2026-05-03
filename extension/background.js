@@ -190,6 +190,61 @@ async function connect() {
         return;
       }
 
+      // REQ-037: query DOM ground truth for the currently-focused element.
+      // Runs scripting.executeScript in the active tab; on denial / no tab,
+      // returns {denied: true, reason}.
+      if (msg.type === "query_focused_element") {
+        const stepNum = msg.step || 0;
+        (async () => {
+          if (!activeTabId) await recoverActiveTabId();
+          if (!activeTabId) {
+            sendToBackend({
+              source: "content", type: "query_focused_element_result",
+              step: stepNum,
+              data: { denied: true, reason: "no_active_tab" },
+            });
+            return;
+          }
+          try {
+            const results = await chrome.scripting.executeScript({
+              target: { tabId: activeTabId },
+              func: () => {
+                const el = document.activeElement;
+                if (!el || el === document.body) {
+                  return { tag: "BODY", id: "", name: "", type: "",
+                           value: "", placeholder: "", visible: true };
+                }
+                const r = el.getBoundingClientRect();
+                return {
+                  tag: el.tagName || "",
+                  id: el.id || "",
+                  name: el.getAttribute("name") || "",
+                  type: el.getAttribute("type") || "",
+                  value: typeof el.value === "string"
+                    ? el.value.slice(0, 200) : "",
+                  placeholder: el.getAttribute("placeholder") || "",
+                  visible: r.width > 0 && r.height > 0,
+                };
+              },
+            });
+            const data = (results && results[0] && results[0].result) || {
+              denied: true, reason: "no_result",
+            };
+            sendToBackend({
+              source: "content", type: "query_focused_element_result",
+              step: stepNum, data,
+            });
+          } catch (err) {
+            sendToBackend({
+              source: "content", type: "query_focused_element_result",
+              step: stepNum,
+              data: { denied: true, reason: err.message || "scripting_failed" },
+            });
+          }
+        })();
+        return;
+      }
+
       routeToContentScript(msg);
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);
