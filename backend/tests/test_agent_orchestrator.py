@@ -418,3 +418,117 @@ def test_req035_does_not_fire_on_button_click():
     assert not is_click_on_input("Click the Send button")
     assert not is_click_on_input("Click submit")
     assert not is_click_on_input("Click on the link")
+
+
+# --- REQ-036: verification_method audit schema ---------------------------
+
+
+def test_req036_verification_methods_is_closed_set():
+    """REQ-036: VERIFICATION_METHODS must contain exactly the documented values."""
+    from backend.agent_orchestrator import VERIFICATION_METHODS
+    expected = {
+        "agent_done_pass",
+        "agent_done_fail",
+        "agent_stuck",
+        "optimistic_focus",
+        "screenshot_timeout",
+        "ai_error",
+        "max_attempts",
+        "aborted_by_user",
+        "padded_skipped",
+        "padded_passed",
+    }
+    assert VERIFICATION_METHODS == expected, (
+        "VERIFICATION_METHODS drifted from REQ-036 schema; update both the constant "
+        "and the REQ-036 description together."
+    )
+
+
+def test_req036_record_step_rejects_unknown_verification_method():
+    """REQ-036: _record_step raises ValueError on values outside the closed set."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1}])
+    with pytest.raises(ValueError, match="Unknown verification_method"):
+        _record_step(
+            run, 0, "click", {"x": 1, "y": 2},
+            StepStatus.PASSED, None,
+            verification_method="i-just-made-this-up",
+        )
+
+
+def test_req036_explicit_kwarg_wins_over_extra():
+    """REQ-036: explicit verification_method kwarg takes precedence over extra dict.
+
+    This prevents accidental drift — if a caller does extra={'verification_method': 'X'}
+    AND verification_method='Y', the explicit Y wins (since it goes through validation)."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1}])
+    _record_step(
+        run, 0, "click", {"x": 1, "y": 2},
+        StepStatus.PASSED, None,
+        extra={"verification_method": "optimistic_focus", "click_x": 1, "click_y": 2},
+        verification_method="agent_done_pass",
+    )
+    assert run.results[0].result_data["verification_method"] == "agent_done_pass"
+    assert run.results[0].result_data["click_x"] == 1
+
+
+def test_req036_pad_remaining_steps_skipped_method():
+    """REQ-036: _pad_remaining_steps assigns padded_skipped on FAILED terminal."""
+    from backend.agent_orchestrator import _pad_remaining_steps
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(
+        run_id="t", session_id="s",
+        steps=[{"step_number": 1}, {"step_number": 2}, {"step_number": 3}],
+    )
+    _pad_remaining_steps(run, StepStatus.FAILED)
+    assert len(run.results) == 3
+    for r in run.results:
+        assert r.result_data["verification_method"] == "padded_skipped"
+
+
+def test_req036_pad_remaining_steps_passed_method():
+    """REQ-036: _pad_remaining_steps assigns padded_passed on PASSED terminal."""
+    from backend.agent_orchestrator import _pad_remaining_steps
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(
+        run_id="t", session_id="s",
+        steps=[{"step_number": 1}, {"step_number": 2}],
+    )
+    _pad_remaining_steps(run, StepStatus.PASSED)
+    for r in run.results:
+        assert r.result_data["verification_method"] == "padded_passed"
+
+
+def test_req036_pad_remaining_steps_aborted_override():
+    """REQ-036: callers can override pad's verification_method (e.g., user abort)."""
+    from backend.agent_orchestrator import _pad_remaining_steps
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(
+        run_id="t", session_id="s",
+        steps=[{"step_number": 1}, {"step_number": 2}],
+    )
+    _pad_remaining_steps(
+        run, StepStatus.FAILED, verification_method="aborted_by_user",
+    )
+    for r in run.results:
+        assert r.result_data["verification_method"] == "aborted_by_user"
+
+
+def test_req036_pad_rejects_unknown_method():
+    """REQ-036: pad helper also enforces closed set."""
+    from backend.agent_orchestrator import _pad_remaining_steps
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1}])
+    with pytest.raises(ValueError, match="Unknown verification_method"):
+        _pad_remaining_steps(
+            run, StepStatus.FAILED, verification_method="something-bogus",
+        )
