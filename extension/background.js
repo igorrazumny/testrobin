@@ -37,6 +37,15 @@ async function connect() {
     setTimeout(() => remoteLog("info", "Extension connected, activeTabId:", activeTabId), 500);
     sendToBackend({ type: "register", session_id: sessionId });
     updateStatusDot("#4CAF50");
+    // REQ-038: after reconnect (e.g., post-deploy revision swap), the
+    // service worker may have been unloaded and content scripts haven't
+    // re-fired set_active_tab. Probe for an active tab so the next
+    // take_screenshot has a valid target without user-initiated reconnect.
+    if (!runLocked && !activeTabId) {
+      recoverActiveTabId().then((id) => {
+        if (id) remoteLog("info", "Reconnect recovered activeTabId:", id);
+      }).catch(() => {});
+    }
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
     globalThis._keepAlive = setInterval(() => {
@@ -124,31 +133,61 @@ async function connect() {
       // Handle take_screenshot in background if content script not ready
       if (msg.type === "take_screenshot") {
         const stepNum = msg.step || 0;
-        // Try content script first, fall back to background capture
-        if (activeTabId) {
-          chrome.tabs.sendMessage(activeTabId, msg).then((resp) => {
-            // Content script handled it — response sent via content's own sendMessage
-          }).catch(async () => {
-            // Content script not available — capture from background
-            remoteLog("info", "Content script not ready, capturing from background");
+
+        // REQ-038: validate activeTabId; recover if stale.
+        const validateAndCapture = async () => {
+          if (activeTabId) {
             try {
-              const dataUrl = await captureScreenshot();
-              const tab = await chrome.tabs.get(activeTabId);
-              sendToBackend({
-                source: "content", type: "screenshot_result",
-                step: stepNum,
-                data: {
-                  screenshot: dataUrl,
-                  viewport: { width: tab.width || 1024, height: tab.height || 768,
-                              scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
-                }
-              });
-            } catch (err) {
-              remoteLog("error", "Background screenshot failed:", err.message);
+              await chrome.tabs.get(activeTabId);  // throws if tab gone
+            } catch {
+              remoteLog("warn", "activeTabId", activeTabId, "is stale; recovering");
+              activeTabId = null;
             }
-          });
-          return;
-        }
+          }
+          if (!activeTabId) {
+            await recoverActiveTabId();
+          }
+          if (!activeTabId) {
+            // No recoverable tab — send a clean failure so the backend
+            // doesn't have to wait the full 15s screenshot timeout.
+            remoteLog("error", "take_screenshot: no active tab available");
+            sendToBackend({
+              source: "content", type: "screenshot_result",
+              step: stepNum,
+              data: { error: "no_active_tab", screenshot: null, viewport: {} },
+            });
+            return;
+          }
+          // Try content script first, fall back to background capture.
+          try {
+            await chrome.tabs.sendMessage(activeTabId, msg);
+            return;  // content script handled it
+          } catch {
+            remoteLog("info", "Content script not ready, capturing from background");
+          }
+          try {
+            const dataUrl = await captureScreenshot();
+            const tab = await chrome.tabs.get(activeTabId);
+            sendToBackend({
+              source: "content", type: "screenshot_result",
+              step: stepNum,
+              data: {
+                screenshot: dataUrl,
+                viewport: { width: tab.width || 1024, height: tab.height || 768,
+                            scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
+              }
+            });
+          } catch (err) {
+            remoteLog("error", "Background screenshot failed:", err.message);
+            sendToBackend({
+              source: "content", type: "screenshot_result",
+              step: stepNum,
+              data: { error: err.message, screenshot: null, viewport: {} },
+            });
+          }
+        };
+        validateAndCapture();
+        return;
       }
 
       routeToContentScript(msg);
@@ -468,12 +507,42 @@ async function handleInputAction(msg) {
   }
 }
 
-// Clean up debugger when tab closes or run finishes
+// Clean up debugger and active tab when tab closes (REQ-038).
+// Without clearing activeTabId, a stale id survives across Cloud Run
+// revision swaps and the next take_screenshot fails with
+// "No tab with id: NNNN".
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (debuggerAttached === tabId) {
     debuggerAttached = null;
   }
+  if (activeTabId === tabId && !runLocked) {
+    console.log("[TestRobin] activeTabId cleared — tab", tabId, "closed");
+    activeTabId = null;
+  }
 });
+
+// REQ-038: find an active tab to recover from a stale activeTabId.
+// Prefers the active tab in the focused window. Returns tabId or null.
+async function recoverActiveTabId() {
+  if (runLocked) return activeTabId;  // do not change locked tab mid-run
+  try {
+    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    if (tabs && tabs.length > 0 && tabs[0].id) {
+      activeTabId = tabs[0].id;
+      remoteLog("info", "activeTabId recovered ->", activeTabId);
+      return activeTabId;
+    }
+    const anyActive = await chrome.tabs.query({ active: true });
+    if (anyActive && anyActive.length > 0 && anyActive[0].id) {
+      activeTabId = anyActive[0].id;
+      remoteLog("info", "activeTabId recovered (any window) ->", activeTabId);
+      return activeTabId;
+    }
+  } catch (err) {
+    remoteLog("error", "recoverActiveTabId failed:", err.message);
+  }
+  return null;
+}
 
 function updateStatusDot(color) {
   const size = 32;
