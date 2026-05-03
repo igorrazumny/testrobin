@@ -356,6 +356,9 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   const [downloading, setDownloading] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState(null);
+  // REQ-027: two-stage zoom — first open at 80vw (readable), click toggles
+  // to native resolution, click again returns to 80vw. Backdrop closes.
+  const [lightboxZoomed, setLightboxZoomed] = useState(false);
 
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
   const isRunning = runId && runStatus && !isDone;
@@ -508,17 +511,30 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
       </div>
 
       {lightboxSrc && (
-        <div onClick={() => setLightboxSrc(null)}
+        <div onClick={() => { setLightboxSrc(null); setLightboxZoomed(false); }}
           style={{ position: "fixed", top: 0, left: 0, right: 0, bottom: 0,
             background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center",
-            justifyContent: "center", zIndex: 9999, cursor: "pointer", padding: "20px" }}>
+            justifyContent: "center", zIndex: 9999, cursor: "pointer", padding: "20px",
+            overflow: lightboxZoomed ? "auto" : "hidden" }}>
           <img src={lightboxSrc} alt="Screenshot"
-            style={{ maxWidth: "95vw", maxHeight: "95vh", objectFit: "contain",
-              borderRadius: "4px", boxShadow: "0 4px 24px rgba(0,0,0,0.5)" }}
-            onClick={e => e.stopPropagation()} />
+            title={lightboxZoomed ? "Click to fit" : "Click for native resolution"}
+            style={lightboxZoomed
+              ? { maxWidth: "none", maxHeight: "none", borderRadius: "4px",
+                  boxShadow: "0 4px 24px rgba(0,0,0,0.5)", cursor: "zoom-out" }
+              : { maxWidth: "80vw", maxHeight: "80vh", objectFit: "contain",
+                  borderRadius: "4px", boxShadow: "0 4px 24px rgba(0,0,0,0.5)",
+                  cursor: "zoom-in" }}
+            onClick={(e) => {
+              e.stopPropagation();
+              setLightboxZoomed(z => !z);
+            }} />
           <div style={{ position: "absolute", top: "16px", right: "24px",
             color: "#fff", fontSize: "28px", cursor: "pointer", lineHeight: 1 }}
-            onClick={() => setLightboxSrc(null)}>x</div>
+            onClick={(e) => {
+              e.stopPropagation();
+              setLightboxSrc(null);
+              setLightboxZoomed(false);
+            }}>x</div>
         </div>
       )}
     </>
