@@ -374,3 +374,47 @@ def test_req034_empty_input():
 
 def test_req034_single_line_no_pair():
     assert merge_click_type_pairs(["Navigate to grok.com"]) == ["Navigate to grok.com"]
+
+
+# --- REQ-035: optimistic focus for non-mergeable click-on-input ----------
+
+
+def test_req035_record_step_accepts_extra_metadata():
+    """REQ-035: _record_step honors the extra dict (used to record
+    verification_method=optimistic_focus + click coordinates)."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1}])
+    _record_step(
+        run, 0, "click", {"x": 100, "y": 200},
+        StepStatus.PASSED, None, screenshot_b64=None,
+        extra={"verification_method": "optimistic_focus", "click_x": 100, "click_y": 200},
+    )
+    assert len(run.results) == 1
+    rd = run.results[0].result_data
+    assert rd["verification_method"] == "optimistic_focus"
+    assert rd["click_x"] == 100
+    assert rd["click_y"] == 200
+    assert rd["tool"] == "click"
+    assert rd["status"] == "done"
+
+
+def test_req035_optimistic_focus_step_text_recognized():
+    """REQ-035 trigger relies on is_click_on_input — confirm variants match."""
+    from backend.step_patterns import is_click_on_input
+    assert is_click_on_input("Click on the chat input field")
+    assert is_click_on_input("Click on the chat input field with placeholder \"Ask me anything...\"")
+    assert is_click_on_input("Click the search box")
+    # Whether step text has a leading number doesn't matter — orchestrator
+    # passes the text through as-is.
+    assert is_click_on_input("13. Click on the chat input field")
+
+
+def test_req035_does_not_fire_on_button_click():
+    """Click on a button (non-input) must NOT trigger optimistic focus —
+    button clicks have a verifiable post-condition (page change, navigation)."""
+    from backend.step_patterns import is_click_on_input
+    assert not is_click_on_input("Click the Send button")
+    assert not is_click_on_input("Click submit")
+    assert not is_click_on_input("Click on the link")
