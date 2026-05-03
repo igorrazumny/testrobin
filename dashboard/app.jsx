@@ -215,21 +215,66 @@ function App() {
     }
   }, [steps]);
 
-  // Poll run status (REQ-039: tightened from 1000ms for tighter UX feedback)
+  // REQ-040: subscribe to run state via SSE; fall back to polling on failure.
+  // REQ-039 (the 500ms poll) remains as the fallback path so connectivity
+  // hiccups, blocked EventSource, or missing browser support degrade
+  // gracefully to the same UX the dashboard had yesterday.
   useEffect(() => {
     if (!runId) return;
-    const poll = setInterval(async () => {
+
+    let pollHandle = null;
+    let es = null;
+
+    const onSnapshot = (data) => {
+      if (!data || data.error) return;
+      setRunStatus(data);
+    };
+
+    const startPolling = () => {
+      if (pollHandle) return;
+      pollHandle = setInterval(async () => {
+        try {
+          const resp = await authFetch(`${API_BASE}/runs/${runId}`);
+          const data = await resp.json();
+          if (data.error) return;
+          onSnapshot(data);
+          if (data.status === "completed" || data.status === "aborted") {
+            clearInterval(pollHandle);
+            pollHandle = null;
+          }
+        } catch (e) { /* ignore polling errors */ }
+      }, 500);
+    };
+
+    if (typeof EventSource !== "undefined") {
       try {
-        const resp = await authFetch(`${API_BASE}/runs/${runId}`);
-        const data = await resp.json();
-        if (data.error) return;
-        setRunStatus(data);
-        if (data.status === "completed" || data.status === "aborted") {
-          clearInterval(poll);
-        }
-      } catch (e) { /* ignore polling errors */ }
-    }, 500);
-    return () => clearInterval(poll);
+        es = new EventSource(`${API_BASE}/runs/${runId}/stream`);
+        es.onmessage = (event) => {
+          try {
+            const data = JSON.parse(event.data);
+            onSnapshot(data);
+            if (data.status === "completed" || data.status === "aborted") {
+              es.close();
+              es = null;
+            }
+          } catch (e) { /* malformed payload, ignore */ }
+        };
+        es.onerror = () => {
+          // SSE failed (server 5xx, blocked, network drop) — fall back.
+          if (es) { es.close(); es = null; }
+          startPolling();
+        };
+      } catch (e) {
+        startPolling();
+      }
+    } else {
+      startPolling();
+    }
+
+    return () => {
+      if (es) es.close();
+      if (pollHandle) clearInterval(pollHandle);
+    };
   }, [runId]);
 
   return (
