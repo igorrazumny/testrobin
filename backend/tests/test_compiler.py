@@ -13,21 +13,19 @@ def _step(desc, expected="", data=None, num=1):
 
 
 def _mock_llm_response(steps):
-    """Build a mock requests.Response matching the ColdVault Platform
-    /api/v1/inference response shape (REQ-041).
-
-    Platform returns {response: "..."} — NOT OpenAI's
-    {choices: [{message: {content: ...}}]}. Resolved model id comes back
-    in the X-Resolved-Model-Id response header (REQ-067)."""
+    """Build a mock requests.Response matching OpenAI API shape."""
     mock_resp = MagicMock()
     mock_resp.status_code = 200
     mock_resp.raise_for_status = MagicMock()
-    mock_resp.json.return_value = {"response": json.dumps(steps)}
-    mock_resp.headers = {"X-Resolved-Model-Id": "claude-opus-4-7"}
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": json.dumps(steps)}}],
+        "model": "gpt-4.1-mini",
+        "usage": {"total_tokens": 100},
+    }
     return mock_resp
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_single_step(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -42,7 +40,7 @@ def test_compile_single_step(mock_post):
     mock_post.assert_called_once()
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_multiple_steps(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -65,7 +63,7 @@ def test_compile_multiple_steps(mock_post):
     assert result[2]["action_type"] == "click"
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_strips_markdown_fences(mock_post):
     """LLM sometimes wraps JSON in ```json ... ``` fences."""
@@ -75,9 +73,11 @@ def test_compile_strips_markdown_fences(mock_post):
     ])
     mock_resp = MagicMock()
     mock_resp.raise_for_status = MagicMock()
-    # Platform returns {response: "..."} not OpenAI's choices/message/content (REQ-041)
-    mock_resp.json.return_value = {"response": f"```json\n{steps_json}\n```"}
-    mock_resp.headers = {"X-Resolved-Model-Id": "openai-gpt"}
+    mock_resp.json.return_value = {
+        "choices": [{"message": {"content": f"```json\n{steps_json}\n```"}}],
+        "model": "gpt-4.1-mini",
+        "usage": {"total_tokens": 50},
+    }
     mock_post.return_value = mock_resp
     result = compile_steps([_step("Click OK")])
     assert len(result) == 1
@@ -85,15 +85,15 @@ def test_compile_strips_markdown_fences(mock_post):
 
 
 def test_no_api_key_raises_error():
-    """Without COLDVAULT_API_KEY, compile_steps raises RuntimeError."""
-    with patch("backend.compiler.COLDVAULT_API_KEY", ""):
-        with pytest.raises(RuntimeError, match="COLDVAULT_API_KEY not set"):
+    """Without OPENAI_API_KEY, compile_steps raises RuntimeError."""
+    with patch("backend.compiler.OPENAI_API_KEY", ""):
+        with pytest.raises(RuntimeError, match="OPENAI_API_KEY not set"):
             compile_steps([_step("Click the Save button")])
 
 
 def test_llm_failure_raises_runtime_error():
     """When LLM call fails, compile_steps wraps in RuntimeError."""
-    with patch("backend.compiler.COLDVAULT_API_KEY", "test-key"):
+    with patch("backend.compiler.OPENAI_API_KEY", "test-key"):
         with patch("backend.compiler.requests.post", side_effect=Exception("API down")):
             with pytest.raises(RuntimeError, match="LLM compilation failed"):
                 compile_steps([_step("Click Save")])
@@ -179,7 +179,7 @@ def test_validate_navigate_without_url_marked_ambiguous():
     assert result["action_type"] == "navigate"  # not silently changed to click
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_endpoint(mock_post):
     from fastapi.testclient import TestClient
@@ -199,7 +199,7 @@ def test_compile_endpoint(mock_post):
     assert len(data["steps"]) == 2
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_compile_steps_json_endpoint(mock_post):
     from fastapi.testclient import TestClient
@@ -325,7 +325,7 @@ def test_req034_merge_parsed_does_not_mutate_caller():
     assert original == snapshot, "merge mutated caller data"
 
 
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
 def test_req034_compile_steps_integration_17_to_14(mock_post):
     """REQ-034 integration: compile_steps fed the 17-step grok script must
@@ -377,79 +377,3 @@ def test_req034_compile_steps_integration_17_to_14(mock_post):
     # The compiler returned 14 validated compiled steps numbered 1..14.
     assert len(result) == 14
     assert [s["step_number"] for s in result] == list(range(1, 15))
-
-
-# --- REQ-041: ColdVault Platform routing assertions ---
-
-
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
-@patch("backend.compiler.requests.post")
-def test_req041_calls_platform_not_openai(mock_post):
-    """REQ-041: compile_steps MUST hit ColdVault Platform, not api.openai.com."""
-    mock_post.return_value = _mock_llm_response([
-        {"step_number": 1, "intent": "x", "action_type": "click", "confidence": "high",
-         "target": "x", "value": None, "expected_result": "", "test_data": None},
-    ])
-    compile_steps([_step("Click X")])
-    url = mock_post.call_args[0][0]
-    assert "api.coldvault.ai" in url, f"expected coldvault Platform, got {url}"
-    assert "/api/v1/inference" in url, f"expected /api/v1/inference, got {url}"
-    assert "openai.com" not in url
-
-
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key-zzz")
-@patch("backend.compiler.requests.post")
-def test_req041_authorization_uses_coldvault_key(mock_post):
-    """REQ-041: Authorization header MUST be Bearer COLDVAULT_API_KEY."""
-    mock_post.return_value = _mock_llm_response([
-        {"step_number": 1, "intent": "x", "action_type": "click", "confidence": "high",
-         "target": "x", "value": None, "expected_result": "", "test_data": None},
-    ])
-    compile_steps([_step("Click X")])
-    headers = mock_post.call_args[1]["headers"]
-    assert headers["Authorization"] == "Bearer test-key-zzz"
-
-
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
-@patch("backend.compiler.COMPILE_MODEL", "openai-gpt")
-@patch("backend.compiler.requests.post")
-def test_req041_default_model_is_canonical_name(mock_post):
-    """REQ-041: default model is the Platform canonical name 'openai-gpt'.
-
-    NOT the OpenAI versioned name 'gpt-5.4' — Platform handles versioning per REQ-022.
-    """
-    mock_post.return_value = _mock_llm_response([
-        {"step_number": 1, "intent": "x", "action_type": "click", "confidence": "high",
-         "target": "x", "value": None, "expected_result": "", "test_data": None},
-    ])
-    compile_steps([_step("Click X")])
-    body = mock_post.call_args[1]["json"]
-    assert body["model"] == "openai-gpt"
-
-
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
-@patch("backend.compiler.COMPILE_MODEL", "anthropic-opus")
-@patch("backend.compiler.requests.post")
-def test_req041_compile_model_env_var_honored(mock_post):
-    """REQ-041: COMPILE_MODEL env var picks any Platform canonical model."""
-    mock_post.return_value = _mock_llm_response([
-        {"step_number": 1, "intent": "x", "action_type": "click", "confidence": "high",
-         "target": "x", "value": None, "expected_result": "", "test_data": None},
-    ])
-    compile_steps([_step("Click X")])
-    body = mock_post.call_args[1]["json"]
-    assert body["model"] == "anthropic-opus"
-
-
-@patch("backend.compiler.COLDVAULT_API_URL", "https://api-val.coldvault.ai")
-@patch("backend.compiler.COLDVAULT_API_KEY", "test-key")
-@patch("backend.compiler.requests.post")
-def test_req041_url_is_configurable(mock_post):
-    """REQ-041: COLDVAULT_API_URL env var lets us point at val/staging."""
-    mock_post.return_value = _mock_llm_response([
-        {"step_number": 1, "intent": "x", "action_type": "click", "confidence": "high",
-         "target": "x", "value": None, "expected_result": "", "test_data": None},
-    ])
-    compile_steps([_step("Click X")])
-    url = mock_post.call_args[0][0]
-    assert url == "https://api-val.coldvault.ai/api/v1/inference"

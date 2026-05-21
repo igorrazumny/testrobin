@@ -1,4 +1,4 @@
-"""TestRobin Step Compiler — converts parsed test steps into executable actions via the ColdVault Platform."""
+"""TestRobin Step Compiler — converts parsed test steps into executable actions via LLM."""
 
 import json
 import logging
@@ -11,12 +11,8 @@ from backend.step_patterns import merge_parsed_pairs as _merge_parsed_pairs
 
 logger = logging.getLogger("testrobin")
 
-# REQ-041: route through ColdVault Platform instead of api.openai.com directly.
-# COMPILE_MODEL accepts Platform canonical names (openai-gpt, anthropic-opus,
-# google-gemini, etc.) — Platform handles version resolution.
-COLDVAULT_API_URL = os.getenv("COLDVAULT_API_URL", "https://api.coldvault.ai")
-COLDVAULT_API_KEY = os.getenv("COLDVAULT_API_KEY", "")
-COMPILE_MODEL = os.getenv("COMPILE_MODEL", "openai-gpt")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-5.4")
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 
@@ -57,11 +53,8 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     Returns list of compiled steps. Steps with confidence="low" have
     suggestion and ambiguity fields for the user to resolve before execution.
     """
-    if not COLDVAULT_API_KEY:
-        raise RuntimeError(
-            "COLDVAULT_API_KEY not set — cannot compile steps "
-            "(REQ-041: compiler now routes through ColdVault Platform)"
-        )
+    if not OPENAI_API_KEY:
+        raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
 
     # REQ-034: merge adjacent click-on-input + type step descriptions BEFORE
     # the LLM compilation pass, so the dashboard's compiled-step display
@@ -93,14 +86,12 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
         for s in parsed_steps
     )
 
-    # System/user message separation prevents prompt injection.
-    # REQ-041: Platform /api/v1/inference is OpenAI-compatible for the
-    # text-only single-turn shape this compiler uses.
+    # System/user message separation prevents prompt injection
     system_prompt = COMPILE_PROMPT.replace("\n\nTest case steps:\n{steps}\n", "")
     resp = requests.post(
-        f"{COLDVAULT_API_URL}/api/v1/inference",
+        "https://api.openai.com/v1/chat/completions",
         headers={
-            "Authorization": f"Bearer {COLDVAULT_API_KEY}",
+            "Authorization": f"Bearer {OPENAI_API_KEY}",
             "Content-Type": "application/json",
         },
         json={
@@ -115,21 +106,13 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     resp.raise_for_status()
 
     data = resp.json()
-    # REQ-041: Platform /api/v1/inference returns {response: "..."} — NOT
-    # OpenAI's {choices: [{message: {content: ...}}]} shape. Confirmed in
-    # benchmark/src/pipeline/run_benchmark.py:218 (`data.get('response', '')`).
-    content = data.get("response", "") or ""
+    content = data.get("choices", [{}])[0].get("message", {}).get("content", "")
 
-    # Log consumption. Resolved model id comes from the X-Resolved-Model-Id
-    # response header (REQ-067) when Platform serves a single-mode call;
-    # token usage isn't currently exposed on Platform responses, so log 0.
-    resolved_model = (
-        resp.headers.get("X-Resolved-Model-Id")
-        or resp.headers.get("x-resolved-model-id")
-        or COMPILE_MODEL
-    )
+    # Log consumption
+    usage = data.get("usage", {})
     from backend.audit import log_consumption
-    log_consumption("compile", resolved_model, 0)
+    log_consumption("compile", data.get("model", COMPILE_MODEL),
+                    usage.get("total_tokens", 0))
 
     # Extract JSON from response (strip markdown fences if present)
     content = (content or "").strip()
