@@ -27,6 +27,22 @@ def _mock_llm_response(steps):
 
 @patch("backend.compiler.OPENAI_API_KEY", "test-key")
 @patch("backend.compiler.requests.post")
+def test_compile_uses_300s_timeout(mock_post):
+    """REQ-043: timeout must be 300s so long test cases (~30 steps) don't fail."""
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Click Save", "action_type": "click",
+         "confidence": "high", "target": "Save", "value": None, "expected_result": ""}
+    ])
+    compile_steps([_step("Click Save")])
+    mock_post.assert_called_once()
+    _, kwargs = mock_post.call_args
+    assert kwargs.get("timeout") == 300, (
+        f"REQ-043 requires timeout=300, got {kwargs.get('timeout')}"
+    )
+
+
+@patch("backend.compiler.OPENAI_API_KEY", "test-key")
+@patch("backend.compiler.requests.post")
 def test_compile_single_step(mock_post):
     mock_post.return_value = _mock_llm_response([
         {"step_number": 1, "intent": "Click the Save button", "action_type": "click",
