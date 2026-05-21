@@ -101,7 +101,9 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
             ],
             "model": COMPILE_MODEL,
         },
-        timeout=30,
+        # REQ-043: 300s allows ~30-step test cases to compile; 30s
+        # previously timed out on the demo survey (30 steps).
+        timeout=300,
     )
     resp.raise_for_status()
 
