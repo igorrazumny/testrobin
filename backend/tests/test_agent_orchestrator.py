@@ -617,3 +617,26 @@ def test_req037_step_prompt_mentions_focus_query():
         step_text="x", step_actions="x", history="x", width=1, height=1,
     )
     assert "get_focused_element" in rendered
+
+
+def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
+    """REQ-044: STEP_PROMPT must instruct the agent to require visible state-change
+    on checkbox/radio/star clicks before declaring pass — the extension's 'done'
+    only confirms dispatch, not effect. Surfaced 2026-05-21 on the demo matrix
+    where 5 'Rarely' checkboxes all reported PASS while the form showed them empty.
+    """
+    rendered = STEP_PROMPT.format(
+        step_text="x", step_actions="x", history="x", width=1, height=1,
+    )
+    # The clause must explicitly cover all three control families.
+    assert "checkbox" in rendered.lower(), "STEP_PROMPT must mention 'checkbox'"
+    assert "radio" in rendered.lower(), "STEP_PROMPT must mention 'radio'"
+    assert "star" in rendered.lower(), "STEP_PROMPT must mention 'star' (rating widgets)"
+    # The clause must distinguish click-dispatched from click-landed.
+    assert "state-change" in rendered.lower() or "state change" in rendered.lower(), (
+        "STEP_PROMPT must mention the requirement for visible state-change"
+    )
+    # The clause must warn against blind passing.
+    assert "MISSED" in rendered or "missed" in rendered, (
+        "STEP_PROMPT must instruct the agent that identical pre/post screenshots mean the click missed"
+    )
