@@ -631,6 +631,7 @@ def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
     # The clause must explicitly cover all three control families.
     assert "checkbox" in rendered.lower(), "STEP_PROMPT must mention 'checkbox'"
     assert "radio" in rendered.lower(), "STEP_PROMPT must mention 'radio'"
+    assert "toggle" in rendered.lower(), "STEP_PROMPT must mention 'toggle'"
     assert "star" in rendered.lower(), "STEP_PROMPT must mention 'star' (rating widgets)"
     # The clause must distinguish click-dispatched from click-landed.
     assert "state-change" in rendered.lower() or "state change" in rendered.lower(), (
