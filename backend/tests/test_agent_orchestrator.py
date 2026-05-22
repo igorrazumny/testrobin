@@ -1085,3 +1085,93 @@ def test_req052_adjust_coords_clamped_to_image_bounds(monkeypatch):
     # x clamped to 2559 (image_width - 1); y clamped to 0.
     assert x == 2559
     assert y == 0
+
+
+def test_req052_extension_marker_ok_false_returns_false_without_openai(monkeypatch):
+    """REQ-052: when extension replies show_marker
+    failed (ok:false), bail out immediately without calling OpenAI and
+    without taking a screenshot. The marker still gets hide_marker via
+    try/finally cleanup."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    sent = []
+    async def fake_send(msg): sent.append(msg)
+
+    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "marker_result":
+            return {"data": {"ok": False, "error": "no_active_tab"}}
+        # Should NOT reach screenshot wait if marker failed.
+        raise AssertionError(f"unexpected wait for {msg_type}")
+
+    openai_called = [False]
+    def fake_post(*args, **kwargs):  # noqa: ARG001
+        openai_called[0] = True
+        return _build_mock_openai_response("confirm")
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr("requests.post", fake_post)
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=100, ai_y=100, target_desc="t", step_text="s",
+        image_width=1000, image_height=1000,
+        viewport_width=1000, viewport_height=1000,
+        ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is False
+    assert (x, y) == (100, 100)  # never adjusted
+    # OpenAI was NOT called (fail-fast on extension error).
+    assert openai_called[0] is False
+    # hide_marker still sent via try/finally cleanup.
+    assert sent[-1]["type"] == "hide_marker"
+
+
+def test_req052_cancel_still_hides_marker(monkeypatch):
+    """REQ-052: try/finally guarantees hide_marker
+    is sent even when the coroutine is cancelled mid-flow."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    sent = []
+    async def fake_send(msg): sent.append(msg)
+
+    async def fake_wait_blocks(*args, **kwargs):  # noqa: ARG001
+        # Simulate a hang — caller will cancel us.
+        await asyncio.sleep(10)
+        return None
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait_blocks)
+
+    async def runner():
+        task = asyncio.create_task(_confirm_click_position(
+            ai_x=100, ai_y=100, target_desc="t", step_text="s",
+            image_width=1000, image_height=1000,
+            viewport_width=1000, viewport_height=1000,
+            ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
+        ))
+        # Yield to let the task reach the wait, then cancel.
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    asyncio.run(runner())
+    # Even though we cancelled mid-flow, the try/finally hid the marker.
+    assert any(m["type"] == "hide_marker" for m in sent), (
+        "REQ-052 try/finally must send hide_marker even on cancellation"
+    )
+
+
+def test_req052_adjust_with_colon_format_parsed(monkeypatch):
+    """REQ-052 recommended: regex tolerates 'adjust: X, Y'
+    (colon and comma) as well as 'adjust X Y' (space-separated)."""
+    from backend.agent_orchestrator import _ADJUST_RE
+    # Space-separated: "adjust 1500 700"
+    m = _ADJUST_RE.match("adjust 1500 700")
+    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
+    # Colon + comma: "adjust: 1500, 700"
+    m = _ADJUST_RE.match("adjust: 1500, 700")
+    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
+    # Colon + space: "adjust: 1500 700"
+    m = _ADJUST_RE.match("adjust: 1500 700")
+    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
+    # No 'adjust' prefix: should NOT match
+    assert _ADJUST_RE.match("1500 700") is None
