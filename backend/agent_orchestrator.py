@@ -12,9 +12,12 @@ import base64
 import json
 import logging
 import os
+import re
 import struct
 import time
 from io import BytesIO
+
+import requests
 
 from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
@@ -541,9 +544,13 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if tool_name in ("click", "type_text"):
                     proposed_x = tool_args.get("x", 0) if isinstance(tool_args, dict) else 0
                     proposed_y = tool_args.get("y", 0) if isinstance(tool_args, dict) else 0
-                    # For type_text, x=0,y=0 is the "no coord, focus only"
-                    # sentinel (REQ-033) — skip confirmation in that case.
-                    needs_confirm = (proposed_x and proposed_y)
+                    # Skip confirmation ONLY for the (0,0) sentinel — REQ-033's
+                    # "no coord, focus only" mode on type_text. A literal click
+                    # at (0,0) on a real page is technically valid (top-left
+                    # corner) and SHOULD be confirmed; using truthiness here
+                    # (`proposed_x and proposed_y`) would wrongly skip those.
+                    # (sentinel logic.)
+                    needs_confirm = not (proposed_x == 0 and proposed_y == 0)
                     if needs_confirm:
                         target_desc = (tool_args.get("description")
                                        or tool_args.get("text")
@@ -774,7 +781,7 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     return css_x, css_y
 
 
-import re as _re_module  # for parsing the adjust X Y response
+_ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")
 
 
 async def _confirm_click_position(
@@ -796,109 +803,125 @@ async def _confirm_click_position(
     The caller dispatches the actual CDP click only if confirmed=True. On
     False, the orchestrator records the step as failed with
     verification_method=confirmation_unverified (no click happens).
+
+    Marker cleanup is guaranteed via try/finally — even on cancellation,
+    exception, or any early-return path, hide_marker is sent before
+    propagating up. (marker leak on timeout/cancel.)
     """
     current_x, current_y = ai_x, ai_y
-    for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
-        # 1. Translate image-pixel -> CSS-pixel for the marker position.
-        css_x, css_y = _to_css(current_x, current_y, image_width, image_height,
-                               viewport_width, viewport_height)
-        # 2. Show marker.
-        await ws_send({"type": "show_marker", "step": iteration,
-                       "x": css_x, "y": css_y})
-        marker_result = await _wait_for_message(
-            "marker_result", iteration, ws_receive_queue, timeout=3, run=run)
-        if marker_result is None:
-            logger.warning("REQ-052 round %d: show_marker timed out", round_idx)
+    confirmed = False
+    try:
+        for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
+            # 1. Translate image-pixel -> CSS-pixel for the marker position.
+            css_x, css_y = _to_css(current_x, current_y, image_width, image_height,
+                                   viewport_width, viewport_height)
+            # 2. Show marker. Extension replies {ok:bool, ...}.
+            await ws_send({"type": "show_marker", "step": iteration,
+                           "x": css_x, "y": css_y})
+            marker_result = await _wait_for_message(
+                "marker_result", iteration, ws_receive_queue, timeout=3, run=run)
+            if marker_result is None:
+                logger.warning("REQ-052 round %d: show_marker timed out", round_idx)
+                return False, current_x, current_y
+            # extension may reply ok:false. Treat as
+            # confirmation failure so we don't waste an LLM call on a
+            # marker-less screenshot.
+            mr_data = marker_result.get("data", {}) if isinstance(marker_result, dict) else {}
+            if mr_data.get("ok") is False:
+                logger.warning("REQ-052 round %d: extension show_marker failed: %s",
+                               round_idx, mr_data.get("error", "no_active_tab"))
+                return False, current_x, current_y
+            # 3. Brief pause for the page to actually render the marker before
+            # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
+            await asyncio.sleep(0.3)
+            # 4. Take a fresh screenshot showing the marker.
+            await ws_send({"type": "take_screenshot", "step": iteration})
+            ss_result = await _wait_for_message(
+                "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
+            if ss_result is None:
+                logger.warning("REQ-052 round %d: screenshot timeout", round_idx)
+                return False, current_x, current_y
+            ss_data = ss_result.get("data", {})
+            screenshot_b64 = ss_data.get("screenshot", "")
+            if "," in screenshot_b64:
+                screenshot_b64 = screenshot_b64.split(",", 1)[1]
+            # Re-read image dims from the fresh screenshot so the confirm
+            # prompt tells the AI the truth (window may have resized).
+            try:
+                img_bytes = base64.b64decode(screenshot_b64)
+                cur_img_w, cur_img_h = _png_dimensions(img_bytes)
+            except Exception:
+                cur_img_w, cur_img_h = image_width, image_height
+            # 5. Ask AI to confirm or adjust.
+            confirm_system = (
+                "You are TestRobin's pre-click confirmation reviewer. Reply terse.\n"
+                f"The screenshot shows a dashed red ring at the proposed click location.\n"
+                f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
+            )
+            confirm_user = (
+                f"For step: {step_text}\n\n"
+                f"You proposed clicking at the position now marked with a dashed red ring "
+                f"(target: {target_desc!r}).\n\n"
+                f"Look at the screenshot. Does the dashed red ring land on the {target_desc!r}?\n\n"
+                f"Reply with EXACTLY ONE of these formats (no other words):\n"
+                f"  confirm\n"
+                f"  adjust X Y    (X and Y are integers in SCREENSHOT pixel space; "
+                f"e.g. \"adjust 1180 540\" if the ring should move there)"
+            )
+            messages = [
+                {"role": "system", "content": confirm_system},
+                {"role": "user", "content": [
+                    {"type": "text", "text": confirm_user},
+                    {"type": "image_url", "image_url": {
+                        "url": f"data:image/png;base64,{screenshot_b64}",
+                        "detail": "high",
+                    }},
+                ]},
+            ]
+            loop = asyncio.get_event_loop()
+            try:
+                resp = await loop.run_in_executor(None, lambda: requests.post(
+                    "https://api.openai.com/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                             "Content-Type": "application/json"},
+                    json={"messages": messages, "model": AGENT_MODEL,
+                          "max_completion_tokens": 30},
+                    timeout=60,
+                ))
+            except Exception as exc:
+                logger.warning("REQ-052 round %d: confirm call failed: %s", round_idx, exc)
+                return False, current_x, current_y
+            if resp.status_code != 200:
+                logger.warning("REQ-052 round %d: confirm HTTP %d", round_idx, resp.status_code)
+                return False, current_x, current_y
+            reply = (resp.json().get("choices", [{}])[0]
+                     .get("message", {}).get("content", "") or "").strip().lower()
+            logger.info("REQ-052 round %d at (%d,%d): %r",
+                        round_idx, current_x, current_y, reply[:80])
+            if reply.startswith("confirm"):
+                confirmed = True
+                return True, current_x, current_y
+            m = _ADJUST_RE.match(reply)
+            if m:
+                new_x, new_y = int(m.group(1)), int(m.group(2))
+                # Clamp to current image bounds.
+                new_x = max(0, min(new_x, cur_img_w - 1))
+                new_y = max(0, min(new_y, cur_img_h - 1))
+                current_x, current_y = new_x, new_y
+                continue
+            # Unparseable — give up.
+            logger.warning("REQ-052 round %d: unparseable reply: %r", round_idx, reply[:60])
             return False, current_x, current_y
-        # 3. Brief pause for the page to actually render the marker before we
-        # snapshot it; without this, fast SPAs sometimes snapshot pre-paint.
-        await asyncio.sleep(0.3)
-        # 4. Take a fresh screenshot showing the marker.
-        await ws_send({"type": "take_screenshot", "step": iteration})
-        ss_result = await _wait_for_message(
-            "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
-        if ss_result is None:
-            logger.warning("REQ-052 round %d: screenshot timeout", round_idx)
-            await ws_send({"type": "hide_marker", "step": iteration})
-            return False, current_x, current_y
-        ss_data = ss_result.get("data", {})
-        screenshot_b64 = ss_data.get("screenshot", "")
-        if "," in screenshot_b64:
-            screenshot_b64 = screenshot_b64.split(",", 1)[1]
-        # Re-read image dims from the fresh screenshot so the confirm prompt
-        # tells the AI the truth (could differ if user resized window).
-        try:
-            img_bytes = base64.b64decode(screenshot_b64)
-            cur_img_w, cur_img_h = _png_dimensions(img_bytes)
-        except Exception:
-            cur_img_w, cur_img_h = image_width, image_height
-        # 5. Ask AI to confirm or adjust.
-        confirm_system = (
-            "You are TestRobin's pre-click confirmation reviewer. Reply terse.\n"
-            f"The screenshot shows a dashed red ring at the proposed click location.\n"
-            f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
-        )
-        confirm_user = (
-            f"For step: {step_text}\n\n"
-            f"You proposed clicking at the position now marked with a dashed red ring "
-            f"(target: {target_desc!r}).\n\n"
-            f"Look at the screenshot. Does the dashed red ring land on the {target_desc!r}?\n\n"
-            f"Reply with EXACTLY ONE of these formats (no other words):\n"
-            f"  confirm\n"
-            f"  adjust X Y    (X and Y are integers in SCREENSHOT pixel space; "
-            f"e.g. \"adjust 1180 540\" if the ring should move there)"
-        )
-        messages = [
-            {"role": "system", "content": confirm_system},
-            {"role": "user", "content": [
-                {"type": "text", "text": confirm_user},
-                {"type": "image_url", "image_url": {
-                    "url": f"data:image/png;base64,{screenshot_b64}",
-                    "detail": "high",
-                }},
-            ]},
-        ]
-        import requests as _req
-        loop = asyncio.get_event_loop()
-        try:
-            resp = await loop.run_in_executor(None, lambda: _req.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
-                         "Content-Type": "application/json"},
-                json={"messages": messages, "model": AGENT_MODEL,
-                      "max_completion_tokens": 30},
-                timeout=60,
-            ))
-        except Exception as exc:
-            logger.warning("REQ-052 round %d: confirm call failed: %s", round_idx, exc)
-            await ws_send({"type": "hide_marker", "step": iteration})
-            return False, current_x, current_y
-        if resp.status_code != 200:
-            logger.warning("REQ-052 round %d: confirm HTTP %d", round_idx, resp.status_code)
-            await ws_send({"type": "hide_marker", "step": iteration})
-            return False, current_x, current_y
-        reply = (resp.json().get("choices", [{}])[0]
-                 .get("message", {}).get("content", "") or "").strip().lower()
-        logger.info("REQ-052 round %d at (%d,%d): %r",
-                    round_idx, current_x, current_y, reply[:80])
-        if reply.startswith("confirm"):
-            await ws_send({"type": "hide_marker", "step": iteration})
-            return True, current_x, current_y
-        m = _re_module.match(r"adjust\s+(-?\d+)[,\s]+(-?\d+)", reply)
-        if m:
-            new_x, new_y = int(m.group(1)), int(m.group(2))
-            # Sanity: clamp to current image bounds.
-            new_x = max(0, min(new_x, cur_img_w - 1))
-            new_y = max(0, min(new_y, cur_img_h - 1))
-            current_x, current_y = new_x, new_y
-            continue
-        # Unparseable — give up.
-        logger.warning("REQ-052 round %d: unparseable reply: %r", round_idx, reply[:60])
-        await ws_send({"type": "hide_marker", "step": iteration})
+        # Loop fell through (all rounds said adjust but none confirmed).
         return False, current_x, current_y
-    # Loop fell through (all rounds said adjust but none confirmed).
-    await ws_send({"type": "hide_marker", "step": iteration})
-    return False, current_x, current_y
+    finally:
+        # Cleanup guarantee: marker MUST come down on every exit path —
+        # confirm, fail, exception, asyncio.CancelledError. Without this,
+        # the ring would linger on the page after a cancelled run.
+        try:
+            await ws_send({"type": "hide_marker", "step": iteration})
+        except Exception:
+            pass  # never let cleanup mask the real return value
 
 
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
