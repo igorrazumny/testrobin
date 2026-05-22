@@ -130,6 +130,31 @@ async function connect() {
         return;
       }
 
+      // REQ-052: forward show_marker / hide_marker to the active tab's
+      // content script. The marker is pure visualization (Shadow DOM,
+      // pointer-events:none, MutationObserver-protected); the backend
+      // uses it to ask the AI to confirm a proposed click position before
+      // dispatching the actual CDP click.
+      if (msg.type === "show_marker" || msg.type === "hide_marker") {
+        const stepNum = msg.step || 0;
+        const forwardToTab = async () => {
+          if (!activeTabId) { return { ok: false, error: "no_active_tab" }; }
+          try {
+            const resp = await chrome.tabs.sendMessage(activeTabId, msg);
+            return resp || { ok: true };
+          } catch (err) {
+            return { ok: false, error: String(err && err.message || err) };
+          }
+        };
+        forwardToTab().then((result) => {
+          sendToBackend({
+            source: "content", type: "marker_result",
+            step: stepNum, data: { kind: msg.type, ...result },
+          });
+        });
+        return;
+      }
+
       // Handle take_screenshot in background if content script not ready
       if (msg.type === "take_screenshot") {
         const stepNum = msg.step || 0;

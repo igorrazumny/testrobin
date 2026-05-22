@@ -606,4 +606,119 @@ async function captureAndExecuteAt(msg) {
   }
 }
 
+// ============================================================
+// REQ-052: Pre-click target marker (Shadow-DOM with MutationObserver)
+// ============================================================
+//
+// Renders a small dashed ring at the AI's proposed click coordinates,
+// visible BEFORE the click is dispatched. The agent gets a second-pass
+// screenshot of this marker and confirms before commit.
+//
+// Constraints:
+//   * pointer-events: none — never intercepts a real click
+//   * Shadow DOM root attached to document.documentElement so it
+//     survives React/Vue/SPA re-renders that would wipe body-level
+//     injections.
+//   * MutationObserver re-attaches the host if a page script removes it.
+//   * Pure visualization, no input simulation — compatible with the
+//     no-DOM-actions rule (REQ-037 sensor precedent).
+//
+const TR_MARKER_HOST_ID = "__testrobin_target_marker_host__";
+let _trMarkerHost = null;
+let _trMarkerShadow = null;
+let _trMarkerObserver = null;
+let _trMarkerCurrent = null;  // {x, y} in CSS px; null when hidden
+
+function _trEnsureMarkerHost() {
+  if (_trMarkerHost && _trMarkerHost.isConnected) return _trMarkerHost;
+
+  const host = document.createElement("div");
+  host.id = TR_MARKER_HOST_ID;
+  host.style.cssText = "all: initial; position: fixed; top: 0; left: 0; "
+    + "width: 0; height: 0; pointer-events: none; z-index: 2147483647;";
+  const root = (document.documentElement || document.body);
+  root.appendChild(host);
+  _trMarkerHost = host;
+  _trMarkerShadow = host.attachShadow({ mode: "closed" });
+  _trMarkerShadow.innerHTML = `
+    <style>
+      :host { all: initial; }
+      .ring {
+        position: fixed; width: 30px; height: 30px;
+        margin-left: -15px; margin-top: -15px;
+        border: 3px dashed #ff3030; border-radius: 50%;
+        box-shadow: 0 0 8px 2px rgba(255, 48, 48, 0.7);
+        pointer-events: none;
+        animation: tr-pulse 1.2s ease-in-out infinite;
+      }
+      .crosshair { position: fixed; width: 1px; height: 1px; pointer-events: none; }
+      .crosshair::before, .crosshair::after {
+        content: ""; position: absolute; background: #ff3030;
+      }
+      .crosshair::before {
+        width: 14px; height: 2px; left: -25px; top: -1px;
+        box-shadow: 22px 0 0 #ff3030;
+      }
+      .crosshair::after {
+        width: 2px; height: 14px; left: -1px; top: -25px;
+        box-shadow: 0 22px 0 #ff3030;
+      }
+      @keyframes tr-pulse {
+        0%, 100% { transform: scale(1); opacity: 1; }
+        50% { transform: scale(1.15); opacity: 0.7; }
+      }
+    </style>
+    <div class="ring" id="tr-ring"></div>
+    <div class="crosshair" id="tr-crosshair"></div>
+  `;
+
+  // MutationObserver: re-inject if the SPA wipes our host.
+  if (!_trMarkerObserver) {
+    _trMarkerObserver = new MutationObserver(() => {
+      if (_trMarkerCurrent && (!_trMarkerHost || !_trMarkerHost.isConnected)) {
+        _trMarkerHost = null;
+        _trMarkerShadow = null;
+        const { x, y } = _trMarkerCurrent;
+        _trShowMarker(x, y);
+      }
+    });
+    _trMarkerObserver.observe(document.documentElement, {
+      childList: true, subtree: false,
+    });
+  }
+  return host;
+}
+
+function _trShowMarker(cssX, cssY) {
+  _trEnsureMarkerHost();
+  if (!_trMarkerShadow) return;
+  const ring = _trMarkerShadow.getElementById("tr-ring");
+  const cross = _trMarkerShadow.getElementById("tr-crosshair");
+  if (ring) { ring.style.left = cssX + "px"; ring.style.top = cssY + "px"; }
+  if (cross) { cross.style.left = cssX + "px"; cross.style.top = cssY + "px"; }
+  _trMarkerCurrent = { x: cssX, y: cssY };
+}
+
+function _trHideMarker() {
+  _trMarkerCurrent = null;
+  if (_trMarkerHost && _trMarkerHost.isConnected) {
+    _trMarkerHost.remove();
+  }
+  _trMarkerHost = null;
+  _trMarkerShadow = null;
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === "show_marker") {
+    try { _trShowMarker(msg.x | 0, msg.y | 0); sendResponse({ ok: true }); }
+    catch (err) { sendResponse({ ok: false, error: String(err) }); }
+    return true;
+  }
+  if (msg && msg.type === "hide_marker") {
+    try { _trHideMarker(); sendResponse({ ok: true }); }
+    catch (err) { sendResponse({ ok: false, error: String(err) }); }
+    return true;
+  }
+});
+
 console.log("[TestRobin] Content script loaded on", window.location.href);
