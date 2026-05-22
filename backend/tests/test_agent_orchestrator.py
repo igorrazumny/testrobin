@@ -102,9 +102,10 @@ def test_step_prompt_template_has_required_placeholders():
     assert "WHAT YOU TRIED THIS STEP" in rendered
     assert "navigate(url='https://grok.com') → done" in rendered
     assert "Navigate to grok.com" in rendered
-    # REQ-048: prompt now says "1024×1024 pixels" with the × dimension separator,
-    # asserts the actual numbers are present.
-    assert "1024" in rendered and "768" in rendered
+    # REQ-048: prompt declares image dimensions explicitly. Exact-string check
+    # — tighter than substring (avoids matching "1024
+    # errors at 768 indent" or similar false positives in unrelated text).
+    assert "1024×768 pixels" in rendered or "1024×768 pixel" in rendered
 
 
 def test_step_prompt_explicit_about_action_effects_not_being_dirty():
@@ -794,3 +795,76 @@ def test_req049_overlay_handles_corrupt_input():
     garbage = b"not a png at all"
     out = _overlay_target_dot(garbage, 10, 10)
     assert out == garbage
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-048/049: add explicit assertions
+# ────────────────────────────────────────────────────────────────────────
+
+def test_req048_detail_high_set_in_source():
+    """REQ-048: image_url payload must use detail:'high' so OpenAI doesn't
+    silently downsample. The construction is inline in the agent loop, so we
+    verify by reading the module source (cheap, validates the change persists)."""
+    import inspect, backend.agent_orchestrator as ao
+    src = inspect.getsource(ao)
+    # The literal string 'detail' must appear adjacent to 'high' in the
+    # image_url construction (allow whitespace and quoting variation).
+    assert '"detail": "high"' in src or "'detail': 'high'" in src, (
+        "REQ-048: image_url payload must contain detail:'high'"
+    )
+
+
+def test_req049_record_step_attaches_ai_target_screenshot():
+    """REQ-049: _record_step adds ai_target_screenshot to evidence when the
+    tool is click/type_text with explicit x,y coords."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, RunStatus, StepStatus
+
+    run = ExecutionRun(run_id="t1", session_id="s1", document_id="d1",
+                       extension_id="e1", model="m1")
+    # Minimal valid PNG for the overlay to chew on (or skip cleanly).
+    png = _make_png_bytes(100, 100)
+    import base64 as b64
+    screenshot_b64 = b64.b64encode(png).decode("ascii")
+
+    captured = []
+    def cb(step_dict, step_result):  # noqa: ARG001
+        captured.append(step_result)
+
+    _record_step(
+        run, iteration=0, tool_name="click",
+        tool_args={"x": 50, "y": 50, "description": "x"},
+        status=StepStatus.PASSED, on_step_complete=cb,
+        screenshot_b64=screenshot_b64, reasoning=None,
+        verification_method="agent_done_pass",
+    )
+
+    assert len(captured) == 1
+    evidence = captured[0].result_data.get("evidence", {})
+    assert "before_screenshot" in evidence
+    # REQ-049: the annotated screenshot must be attached when coords present.
+    assert "ai_target_screenshot" in evidence
+    assert evidence["ai_target_screenshot"].startswith("data:image/png;base64,")
+
+
+def test_req049_record_step_no_overlay_for_non_click_steps():
+    """REQ-049: wait/navigate/done/stuck have no meaningful click point so
+    no overlay should be attached even when screenshot is present."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t2", session_id="s2", document_id="d2",
+                       extension_id="e2", model="m2")
+    import base64 as b64
+    screenshot_b64 = b64.b64encode(_make_png_bytes(100, 100)).decode("ascii")
+    captured = []
+    def cb(_d, sr): captured.append(sr)
+
+    _record_step(
+        run, iteration=0, tool_name="navigate",
+        tool_args={"url": "https://example.com"},
+        status=StepStatus.PASSED, on_step_complete=cb,
+        screenshot_b64=screenshot_b64,
+        verification_method="agent_done_pass",
+    )
+    assert "ai_target_screenshot" not in captured[0].result_data.get("evidence", {})

@@ -671,13 +671,17 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         }
         # REQ-049: overlay a red ring at the AI's raw click coords so
         # missed-click investigations become single-screenshot — "is the
-        # dot on the target or not?" Only for click/type_text steps with
-        # explicit non-zero coords; other tools (wait, navigate, scroll,
-        # done, stuck) have no meaningful click point to mark.
+        # dot on the target or not?" Only for click/type_text steps where
+        # both x and y are explicitly provided in tool_args (including 0,
+        # which is a valid pixel position even if rare in real UIs). Other
+        # tools (wait, navigate, scroll, done, stuck) have no meaningful
+        # click point to mark and won't satisfy this condition.
+        # NOTE: uses `is not None` rather than truthiness so a literal
+        # click at (0, 0) — top-left of the viewport — is still annotated.
         if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
-            ax = tool_args.get("x") or 0
-            ay = tool_args.get("y") or 0
-            if ax and ay:
+            ax = tool_args.get("x")
+            ay = tool_args.get("y")
+            if ax is not None and ay is not None:
                 try:
                     annotated = _overlay_target_dot(
                         base64.b64decode(screenshot_b64), ax, ay)
@@ -731,6 +735,10 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                      (image_width, image_height, viewport_width, viewport_height))
 
     if name == "click":
+        # NOTE: click ALWAYS has x,y in the schema (both required), so
+        # we don't need `is not None` here — JSON-schema validation
+        # guarantees they're present. We use `args.get(..., 0)` only
+        # as a defensive default if the model returns a malformed call.
         ai_x, ai_y = args.get("x", 0), args.get("y", 0)
         if _translate:
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
@@ -748,6 +756,10 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         text = args.get("text", "")
         # REQ-033: x,y are optional — when provided, extension clicks then types
         # in one atomic action; when omitted (or 0), types at current focus.
+        # Per the REQ-033 contract, 0 is the sentinel for "no coord, focus only"
+        # — so a `0` value here is NOT a literal coordinate. We intentionally
+        # use truthiness (not `is not None`) to preserve that contract; the
+        # the `is not None` concern does NOT apply here.
         ai_x = args.get("x", 0) or 0
         ai_y = args.get("y", 0) or 0
         if _translate and ai_x and ai_y:
