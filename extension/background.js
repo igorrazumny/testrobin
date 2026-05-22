@@ -173,8 +173,13 @@ async function connect() {
               step: stepNum,
               data: {
                 screenshot: dataUrl,
+                // REQ-048: tab.width/height are CSS pixels (Chrome reports them
+                // that way). Hardcoded devicePixelRatio:2 was removed — backend
+                // now reads the actual PNG dimensions from the captured bytes
+                // and translates coordinates accordingly, so any DPR (1x/2x/3x)
+                // works correctly without assumptions baked in here.
                 viewport: { width: tab.width || 1024, height: tab.height || 768,
-                            scrollX: 0, scrollY: 0, devicePixelRatio: 2 },
+                            scrollX: 0, scrollY: 0 },
               }
             });
           } catch (err) {
