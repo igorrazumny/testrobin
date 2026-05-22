@@ -950,7 +950,9 @@ async def _confirm_click_position(
                     }},
                 ]},
             ]
-            loop = asyncio.get_event_loop()
+            # asyncio.get_event_loop() is deprecated
+            # inside coroutines on 3.10+; get_running_loop() is the modern API.
+            loop = asyncio.get_running_loop()
             try:
                 resp = await loop.run_in_executor(None, lambda: requests.post(
                     "https://api.openai.com/v1/chat/completions",
@@ -985,8 +987,12 @@ async def _confirm_click_position(
             if m:
                 new_x, new_y = int(m.group(1)), int(m.group(2))
                 # Clamp to current image bounds.
-                new_x = max(0, min(new_x, cur_img_w - 1))
-                new_y = max(0, min(new_y, cur_img_h - 1))
+                # Guard against cur_img_w == 0 (would produce a -1 upper
+                # bound and silently push the click to (0,0)).
+                if cur_img_w > 0:
+                    new_x = max(0, min(new_x, cur_img_w - 1))
+                if cur_img_h > 0:
+                    new_y = max(0, min(new_y, cur_img_h - 1))
                 current_x, current_y = new_x, new_y
                 continue
             # Unparseable — give up.
