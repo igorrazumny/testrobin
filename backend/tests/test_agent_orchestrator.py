@@ -868,3 +868,220 @@ def test_req049_record_step_no_overlay_for_non_click_steps():
         verification_method="agent_done_pass",
     )
     assert "ai_target_screenshot" not in captured[0].result_data.get("evidence", {})
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-052: pre-click confirmation loop
+# ────────────────────────────────────────────────────────────────────────
+
+def test_req052_verification_method_enum_includes_confirmation_unverified():
+    """REQ-052: new verification_method value must be in the closed enum."""
+    from backend.agent_orchestrator import VERIFICATION_METHODS
+    assert "confirmation_unverified" in VERIFICATION_METHODS
+
+
+def test_req052_max_rounds_constant_is_two():
+    """REQ-052: N=2 (initial + 2 adjusts max)."""
+    from backend.agent_orchestrator import MAX_CONFIRMATION_ROUNDS
+    assert MAX_CONFIRMATION_ROUNDS == 2
+
+
+def _build_mock_openai_response(content_text):
+    """Build a mock requests.Response matching OpenAI's chat completions shape."""
+    from unittest.mock import MagicMock
+    m = MagicMock()
+    m.status_code = 200
+    m.json.return_value = {
+        "choices": [{"message": {"content": content_text}}],
+        "model": "gpt-5.4",
+    }
+    return m
+
+
+def _confirm_test_harness(openai_replies, marker_result=None, screenshot_data=None):
+    """Helper: set up the mocks needed to exercise _confirm_click_position
+    in isolation. openai_replies is a list of strings the mocked OpenAI
+    call returns in order (one per confirmation round). Returns a context
+    that runs the loop and returns (confirmed, x, y, ws_messages_sent)."""
+    import backend.agent_orchestrator as ao
+    from unittest.mock import MagicMock, patch
+
+    sent_messages = []
+
+    async def fake_send(msg):
+        sent_messages.append(msg)
+
+    # _wait_for_message returns marker_result and screenshot_result in
+    # alternating fashion (one of each per round).
+    reply_index = [0]
+    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "marker_result":
+            return marker_result if marker_result is not None else {"data": {"ok": True}}
+        if msg_type == "screenshot_result":
+            return {"data": {
+                "screenshot": screenshot_data or _make_b64_png(2560, 1600),
+                "viewport": {"width": 1280, "height": 800},
+            }}
+        return None
+
+    # OpenAI mock: returns the next reply each call.
+    def fake_post(*args, **kwargs):  # noqa: ARG001
+        idx = reply_index[0]
+        reply_index[0] += 1
+        if idx >= len(openai_replies):
+            # Out of replies — return an unparseable response
+            return _build_mock_openai_response("???")
+        return _build_mock_openai_response(openai_replies[idx])
+
+    return {
+        "sent": sent_messages,
+        "fake_send": fake_send,
+        "fake_wait": fake_wait,
+        "fake_post": fake_post,
+    }
+
+
+def _make_b64_png(w, h):
+    """Build a base64-encoded minimal PNG of given dims for use in test mocks."""
+    import base64 as b64
+    return b64.b64encode(_make_png_bytes(w, h)).decode("ascii")
+
+
+def test_req052_confirm_path_returns_true_and_sends_show_then_hide(monkeypatch):
+    """REQ-052: AI says 'confirm' → returns (True, x, y) and the WS stream
+    contains show_marker followed by hide_marker; no second adjustment.
+    """
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["confirm"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr("requests.post", h["fake_post"])
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=1336, ai_y=656, target_desc="Rarely DCA checkbox",
+        step_text="Click Rarely DCA",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is True
+    assert (x, y) == (1336, 656)
+    # The WS stream should contain at least one show_marker (with CSS
+    # translation 1336/2 = 668, 656/2 = 328) then a hide_marker.
+    msg_types = [m["type"] for m in h["sent"]]
+    assert "show_marker" in msg_types
+    assert msg_types[-1] == "hide_marker"
+    # Translated CSS coords match REQ-048 _to_css formula.
+    first_show = next(m for m in h["sent"] if m["type"] == "show_marker")
+    assert first_show["x"] == 668
+    assert first_show["y"] == 328
+
+
+def test_req052_adjust_then_confirm_returns_adjusted_coords(monkeypatch):
+    """REQ-052: AI says 'adjust 1500 700' then 'confirm' on next round.
+    Returns (True, 1500, 700) and dispatches TWO show_marker calls."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["adjust 1500 700", "confirm"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr("requests.post", h["fake_post"])
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=1336, ai_y=656, target_desc="Rarely DCA",
+        step_text="Click Rarely DCA",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is True
+    assert (x, y) == (1500, 700)
+    show_msgs = [m for m in h["sent"] if m["type"] == "show_marker"]
+    assert len(show_msgs) >= 2  # initial + adjusted
+    # Second show_marker should be at the adjusted CSS coords (1500/2=750, 700/2=350)
+    assert show_msgs[1]["x"] == 750
+    assert show_msgs[1]["y"] == 350
+
+
+def test_req052_n_rounds_exhausted_returns_false(monkeypatch):
+    """REQ-052: if all rounds say 'adjust' without ever confirming, returns
+    (False, last_x, last_y) and ends with hide_marker."""
+    from backend.agent_orchestrator import _confirm_click_position, MAX_CONFIRMATION_ROUNDS
+    import backend.agent_orchestrator as ao
+    # MAX_CONFIRMATION_ROUNDS+1 = 3 rounds, all adjust, none confirm.
+    replies = ["adjust 100 100", "adjust 200 200", "adjust 300 300"]
+    h = _confirm_test_harness(openai_replies=replies)
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr("requests.post", h["fake_post"])
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=1336, ai_y=656, target_desc="something",
+        step_text="x",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is False
+    # Last position should be the final adjust (300, 300).
+    assert (x, y) == (300, 300)
+    # Stream must end with hide_marker (the loop hides even on failure).
+    assert h["sent"][-1]["type"] == "hide_marker"
+
+
+def test_req052_unparseable_reply_returns_false(monkeypatch):
+    """REQ-052: if AI returns gibberish (not 'confirm' or 'adjust X Y'),
+    bail out immediately with confirmed=False and hide the marker."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["I'm not sure where that is"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr("requests.post", h["fake_post"])
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=500, ai_y=500, target_desc="t", step_text="s",
+        image_width=1000, image_height=1000,
+        viewport_width=1000, viewport_height=1000,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is False
+    assert h["sent"][-1]["type"] == "hide_marker"
+
+
+def test_req052_screenshot_timeout_returns_false(monkeypatch):
+    """REQ-052: if the marker shows but screenshot times out, bail out
+    with confirmed=False (no click dispatched)."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    sent = []
+    async def fake_send(msg): sent.append(msg)
+
+    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "marker_result":
+            return {"data": {"ok": True}}
+        return None  # screenshot times out
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=100, ai_y=100, target_desc="t", step_text="s",
+        image_width=1000, image_height=1000,
+        viewport_width=1000, viewport_height=1000,
+        ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is False
+    # hide_marker still gets sent for cleanup.
+    assert sent[-1]["type"] == "hide_marker"
+
+
+def test_req052_adjust_coords_clamped_to_image_bounds(monkeypatch):
+    """REQ-052: if AI replies 'adjust 9999 -50' (out of bounds), we clamp
+    to the image dimensions instead of dispatching to bogus coords."""
+    from backend.agent_orchestrator import _confirm_click_position
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["adjust 9999 -50", "confirm"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr("requests.post", h["fake_post"])
+    confirmed, x, y = asyncio.run(_confirm_click_position(
+        ai_x=100, ai_y=100, target_desc="t", step_text="s",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert confirmed is True
+    # x clamped to 2559 (image_width - 1); y clamped to 0.
+    assert x == 2559
+    assert y == 0
