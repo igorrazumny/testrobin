@@ -1291,3 +1291,102 @@ def test_req052_agent_loop_wraps_confirm_in_try_except():
     assert "try:" in region, (
         "agent loop must wrap _confirm_click_position in try/except"
     )
+
+
+def test_req052_dead_code_regression_via_ast():
+    """REQ-052: AST-based regression test for the
+    dead-code bug — the `if needs_confirm:` block must be a
+    SIBLING of the `if tool_name in ('click', 'type_text')` branch,
+    NOT a child of its `else` clause (which made the entire feature
+    unreachable).
+
+    Walks the AST of agent_execute_run looking for the inner step-loop,
+    finds the two `if` nodes by signature, and asserts they live at
+    the SAME body-level inside their containing block.
+    """
+    import ast
+    import backend.agent_orchestrator as ao
+
+    src = open(ao.__file__).read()
+    tree = ast.parse(src)
+
+    # Find the agent_execute_run function definition.
+    func = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) \
+                and node.name == "agent_execute_run":
+            func = node
+            break
+    assert func is not None, "agent_execute_run function must exist"
+
+    # Walk the function body and collect every container that has BOTH:
+    #   - an If whose test stringifies as `tool_name in ("click", "type_text") ...`
+    #   - an If whose test references the name 'needs_confirm'
+    # If they're in the same `.body`, they're siblings (correct).
+    # If `needs_confirm`-If only appears inside another If's `.orelse`,
+    # that's the dead-code regression.
+
+    def stmt_to_str(node):
+        try:
+            return ast.unparse(node)
+        except Exception:
+            return ""
+
+    def looks_like_click_branch(stmt):
+        return (isinstance(stmt, ast.If)
+                and "tool_name" in stmt_to_str(stmt.test)
+                and "click" in stmt_to_str(stmt.test)
+                and "type_text" in stmt_to_str(stmt.test))
+
+    def looks_like_needs_confirm(stmt):
+        return (isinstance(stmt, ast.If)
+                and stmt_to_str(stmt.test).strip() == "needs_confirm")
+
+    def search(body):
+        """Returns (sibling_found, dead_code_found)."""
+        sibling_found = False
+        dead_code_found = False
+        # Index siblings in this body.
+        click_branch_idx = None
+        for i, s in enumerate(body):
+            if looks_like_click_branch(s):
+                click_branch_idx = i
+            if click_branch_idx is not None and looks_like_needs_confirm(s):
+                sibling_found = True
+            # Recurse into nested control-flow.
+            for attr in ("body", "orelse", "finalbody"):
+                inner = getattr(s, attr, None)
+                if isinstance(inner, list):
+                    sub_sibling, sub_dead = search(inner)
+                    sibling_found = sibling_found or sub_sibling
+                    # If we found needs_confirm INSIDE this stmt's body/orelse
+                    # but the click-branch was at THIS body-level (i.e. not
+                    # inside the stmt), that's the dead-code case.
+                    if (sub_sibling and click_branch_idx is None and
+                            not looks_like_click_branch(s)):
+                        # The needs_confirm was found nested but the click
+                        # branch isn't a sibling at this level — could be
+                        # legitimate (different scope) or the bug. Defer.
+                        pass
+                    if sub_dead:
+                        dead_code_found = True
+            # Specifically check the dead-code shape: a `click/type_text` If
+            # whose `else` contains a `needs_confirm` If.
+            if looks_like_click_branch(s):
+                for else_stmt in s.orelse:
+                    if looks_like_needs_confirm(else_stmt):
+                        dead_code_found = True
+        return sibling_found, dead_code_found
+
+    sibling_found, dead_code_found = search(func.body)
+    assert sibling_found, (
+        "REQ-052 regression: `if needs_confirm:` must be a SIBLING "
+        "of the `if tool_name in ('click', 'type_text')` branch — not "
+        "nested inside its else clause (which would make the entire "
+        "confirmation feature unreachable)."
+    )
+    assert not dead_code_found, (
+        "REQ-052 regression: `if needs_confirm:` is INSIDE the "
+        "else clause of `if tool_name in (...)` — the entire feature is "
+        "unreachable. Dedent the block one level."
+    )

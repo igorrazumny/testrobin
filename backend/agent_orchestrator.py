@@ -582,8 +582,17 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             image_width, image_height, viewport_width, viewport_height,
                             ws_send, ws_receive_queue, run, iteration,
                         )
+                    except asyncio.CancelledError:
+                        # NEVER swallow task cancellation.
+                        # Re-raise so the orchestrator can propagate the stop
+                        # cleanly through the agent loop.
+                        raise
                     except Exception as exc:
-                        logger.warning(
+                        # use logger.exception so the
+                        # full traceback (TypeError, JSONDecodeError, etc.)
+                        # is captured in production logs instead of just the
+                        # str(exc) summary.
+                        logger.exception(
                             "REQ-052 step %d attempt %d: confirm helper raised: %s",
                             step_idx + 1, attempt + 1, exc)
                         cr = {"confirmed": False, "x": proposed_x, "y": proposed_y,
