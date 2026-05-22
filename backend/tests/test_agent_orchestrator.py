@@ -956,13 +956,14 @@ def test_req052_confirm_path_returns_true_and_sends_show_then_hide(monkeypatch):
     h = _confirm_test_harness(openai_replies=["confirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
     monkeypatch.setattr("requests.post", h["fake_post"])
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="Rarely DCA checkbox",
         step_text="Click Rarely DCA",
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is True
     assert (x, y) == (1336, 656)
     # The WS stream should contain at least one show_marker (with CSS
@@ -984,13 +985,14 @@ def test_req052_adjust_then_confirm_returns_adjusted_coords(monkeypatch):
     h = _confirm_test_harness(openai_replies=["adjust 1500 700", "confirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
     monkeypatch.setattr("requests.post", h["fake_post"])
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="Rarely DCA",
         step_text="Click Rarely DCA",
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is True
     assert (x, y) == (1500, 700)
     show_msgs = [m for m in h["sent"] if m["type"] == "show_marker"]
@@ -1010,13 +1012,14 @@ def test_req052_n_rounds_exhausted_returns_false(monkeypatch):
     h = _confirm_test_harness(openai_replies=replies)
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
     monkeypatch.setattr("requests.post", h["fake_post"])
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="something",
         step_text="x",
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is False
     # Last position should be the final adjust (300, 300).
     assert (x, y) == (300, 300)
@@ -1032,12 +1035,13 @@ def test_req052_unparseable_reply_returns_false(monkeypatch):
     h = _confirm_test_harness(openai_replies=["I'm not sure where that is"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
     monkeypatch.setattr("requests.post", h["fake_post"])
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=500, ai_y=500, target_desc="t", step_text="s",
         image_width=1000, image_height=1000,
         viewport_width=1000, viewport_height=1000,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is False
     assert h["sent"][-1]["type"] == "hide_marker"
 
@@ -1056,12 +1060,13 @@ def test_req052_screenshot_timeout_returns_false(monkeypatch):
         return None  # screenshot times out
 
     monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=100, ai_y=100, target_desc="t", step_text="s",
         image_width=1000, image_height=1000,
         viewport_width=1000, viewport_height=1000,
         ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is False
     # hide_marker still gets sent for cleanup.
     assert sent[-1]["type"] == "hide_marker"
@@ -1075,12 +1080,13 @@ def test_req052_adjust_coords_clamped_to_image_bounds(monkeypatch):
     h = _confirm_test_harness(openai_replies=["adjust 9999 -50", "confirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
     monkeypatch.setattr("requests.post", h["fake_post"])
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=100, ai_y=100, target_desc="t", step_text="s",
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is True
     # x clamped to 2559 (image_width - 1); y clamped to 0.
     assert x == 2559
@@ -1110,12 +1116,13 @@ def test_req052_extension_marker_ok_false_returns_false_without_openai(monkeypat
 
     monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
     monkeypatch.setattr("requests.post", fake_post)
-    confirmed, x, y = asyncio.run(_confirm_click_position(
+    _cr = asyncio.run(_confirm_click_position(
         ai_x=100, ai_y=100, target_desc="t", step_text="s",
         image_width=1000, image_height=1000,
         viewport_width=1000, viewport_height=1000,
         ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
     ))
+    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
     assert confirmed is False
     assert (x, y) == (100, 100)  # never adjusted
     # OpenAI was NOT called (fail-fast on extension error).
