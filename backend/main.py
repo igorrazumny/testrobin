@@ -826,8 +826,14 @@ async def websocket_endpoint(ws: WebSocket):
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
             elif msg_type in ("action_result", "dom_state", "hitl_response",
-                               "screenshot_result", "scroll_result"):
-                # Route to orchestrator queue
+                               "screenshot_result", "scroll_result",
+                               "marker_result"):
+                # Route to orchestrator queue. REQ-058 (post-REQ-052): added
+                # marker_result so the pre-click confirmation loop's
+                # _wait_for_message("marker_result", ...) call inside
+                # _confirm_click_position finds the reply instead of timing
+                # out (which would silently abort every click step with
+                # confirmation_unverified — observed 2026-05-22 20:42).
                 queue = session_queues.get(session_id)
                 if queue:
                     queue.put_nowait(msg)
@@ -843,6 +849,10 @@ async def websocket_endpoint(ws: WebSocket):
                 elif msg_type == "dom_state":
                     logger.info("DOM state received: %d elements",
                                 msg.get("data", {}).get("elementCount", 0))
+                elif msg_type == "marker_result":
+                    logger.info("Marker result for step %s: kind=%s ok=%s",
+                                msg.get("step"), msg.get("data", {}).get("kind"),
+                                msg.get("data", {}).get("ok"))
 
             elif msg_type == "extension_log":
                 ext_level = msg.get("level", "info")
