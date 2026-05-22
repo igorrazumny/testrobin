@@ -423,27 +423,64 @@ async function injectContentScripts(tabId) {
 // --- Tab Navigation ---
 
 async function openAndActivateTab(url) {
-  // Build a proper match pattern for chrome.tabs.query
-  // "https://coldvault.ai" → "https://coldvault.ai/*"
-  let matchPattern = url;
-  if (!matchPattern.endsWith("/")) matchPattern += "/";
-  matchPattern += "*";
-
-  // Check if a tab with this URL is already open
-  const existing = await chrome.tabs.query({ url: matchPattern });
+  // REQ-051: navigate opens a DEDICATED NEW WINDOW per test run, not a
+  // new tab in the current window. Reasons (confirmed 2026-05-22):
+  //
+  //   1. Visibility: user can keep the dashboard window open AND watch
+  //      the test window simultaneously. With same-window-new-tab, the
+  //      test tab obscured the dashboard tab; switching back broke
+  //      captureVisibleTab because Chrome captures the currently-active
+  //      tab in the window (chasing focus + tabs.update rate limit).
+  //   2. Capture reliability: the test window has the form tab as its
+  //      only tab, always active there. captureVisibleTab(windowId)
+  //      always returns the form — no tab-swapping needed.
+  //   3. Isolation: the test window doesn't pollute the user's normal
+  //      browsing tabs; closing it after a run leaves no debris.
+  //   4. No hijacking: previous behavior reused any existing tab with
+  //      the same URL (e.g., if user had the form open in their normal
+  //      browsing, the test would commandeer it). New-window behavior
+  //      never touches the user's other tabs.
+  //
+  // Subsequent navigate steps within the SAME run reuse the run-window
+  // by updating activeTabId's URL — no more new windows per step.
+  // Stale activeTabId (window closed mid-run) falls back to a new window.
   let tab;
 
-  if (existing.length > 0) {
-    // Reuse existing tab (prefer one that's fully loaded)
-    tab = existing.find(t => t.status === "complete") || existing[0];
-    await chrome.tabs.update(tab.id, { active: true });
-    // Also bring its window to front
-    await chrome.windows.update(tab.windowId, { focused: true });
-    console.log("[TestRobin] Reusing existing tab", tab.id, "for", url);
-  } else {
-    // Open new tab
-    tab = await chrome.tabs.create({ url: url, active: true });
-    console.log("[TestRobin] Opened new tab", tab.id, "for", url);
+  // If activeTabId is set from earlier in this run, navigate that tab.
+  if (activeTabId) {
+    try {
+      const existingTab = await chrome.tabs.get(activeTabId);
+      await chrome.tabs.update(activeTabId, { url, active: true });
+      await chrome.windows.update(existingTab.windowId, { focused: true });
+      tab = await chrome.tabs.get(activeTabId);
+      console.log("[TestRobin] REQ-051: navigated existing run-tab",
+                  activeTabId, "to", url);
+    } catch (err) {
+      // Tab/window closed mid-run — fall through and open a fresh window.
+      console.warn("[TestRobin] REQ-051: stale activeTabId", activeTabId,
+                   "(", err && err.message, ") — opening new window");
+      activeTabId = null;
+    }
+  }
+
+  if (!activeTabId) {
+    // No run-window yet (first navigate, or fallback). Open dedicated
+    // NEW WINDOW for this run, isolated from the user's normal browsing.
+    const win = await chrome.windows.create({
+      url, focused: true, type: "normal",
+    });
+    tab = (win.tabs && win.tabs[0]) || null;
+    if (!tab) {
+      // Defensive: chrome.windows.create usually returns win.tabs[0].
+      // If not, find the new window's tab by windowId.
+      const tabs = await chrome.tabs.query({ windowId: win.id });
+      tab = tabs[0];
+    }
+    if (!tab) {
+      throw new Error("REQ-051: failed to create or locate run-window tab");
+    }
+    console.log("[TestRobin] REQ-051: opened dedicated run-window", win.id,
+                "tab", tab.id, "for", url);
   }
 
   // Wait for the tab to finish loading
