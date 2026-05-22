@@ -24,7 +24,7 @@ if [ ! -f "$MANIFEST" ]; then
 fi
 
 if [ "${1:-}" = "--show" ]; then
-  python3 -c "import json; print(json.load(open('$MANIFEST'))['version'])"
+  python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['version'])" "$MANIFEST"
   exit 0
 fi
 
