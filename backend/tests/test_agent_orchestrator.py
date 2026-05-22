@@ -1227,22 +1227,35 @@ def test_req052_agent_loop_writes_back_confirmed_coords():
     )
 
 
-def test_req052_agent_loop_sentinel_skip_only_for_zero_zero():
+def test_req052_agent_loop_sentinel_skip_only_for_type_text_zero_zero():
     """REQ-052 — TC-REQ-052-11/12 (sentinel logic):
-    confirmation must skip ONLY for the literal (0, 0) sentinel, NOT for
-    any other coord pair. Asserted via the structural form of the check."""
+    confirmation must skip ONLY when tool_name == 'type_text' AND coords
+    are (0, 0). For click(0, 0) — a literal top-left viewport click —
+    confirmation MUST still fire. The previous check
+    `not (proposed_x == 0 and proposed_y == 0)` wrongly skipped click(0,0)
+    along with type_text(0,0); the fix gates on tool_name.
+    """
     import inspect, backend.agent_orchestrator as ao
     src = inspect.getsource(ao)
-    # The check must use `proposed_x == 0 and proposed_y == 0` form.
-    assert "proposed_x == 0 and proposed_y == 0" in src, (
-        "sentinel skip must be explicit (0,0)-only check, not truthiness"
+    # Find the agent-loop branch + the needs_confirm assignment.
+    branch_pos = src.find('if tool_name in ("click", "type_text")')
+    assert branch_pos >= 0, "agent loop must have the click/type_text branch"
+    # Look at the next 800 chars (the sentinel-decision block).
+    region = src[branch_pos:branch_pos + 800]
+    # The fix must reference type_text by name (NOT just check both zeros
+    # without tool-name gating, which was the earlier bug).
+    assert 'tool_name == "type_text"' in region, (
+        "sentinel skip must require tool_name == 'type_text' "
+        "(click(0,0) was being wrongly skipped)"
     )
-    # And it must NOT use the old truthiness form (which would skip 0,N or N,0).
-    # The old form was `if proposed_x and proposed_y:`. We allow that string
-    # in comments but not in active logic — easiest sanity check is to grep
-    # for the comment that documents the fix.
-    assert "sentinel" not in src.replace("sentinel", ""), (
-        "sentinel logic comment must reference the finding"
+    # And it must still gate on x == 0 and y == 0.
+    assert "proposed_x == 0" in region, "sentinel skip must check x == 0"
+    assert "proposed_y == 0" in region, "sentinel skip must check y == 0"
+    # The boolean should be derived from a named sentinel variable for
+    # clarity (e.g. `is_type_text_sentinel`).
+    assert "is_type_text_sentinel" in region, (
+        "needs_confirm should derive from an is_type_text_sentinel variable "
+        "(clear naming makes the gate auditable)"
     )
 
 

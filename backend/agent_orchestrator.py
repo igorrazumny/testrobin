@@ -541,15 +541,27 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # CDP click is dispatched. On exhausted-unconfirmed, record the
                 # step FAILED with verification_method=confirmation_unverified
                 # and skip _execute_tool entirely (we do NOT click unsure).
-                if tool_name in ("click", "type_text"):
-                    proposed_x = tool_args.get("x", 0) if isinstance(tool_args, dict) else 0
-                    proposed_y = tool_args.get("y", 0) if isinstance(tool_args, dict) else 0
-                    # Skip confirmation ONLY for the (0,0) sentinel — REQ-033's
-                    # "no coord, focus only" mode on type_text. A literal click
-                    # at (0,0) on a real page is technically valid (top-left
-                    # corner) and SHOULD be confirmed; using truthiness here
-                    # (`proposed_x and proposed_y`) would wrongly skip those.
-                    needs_confirm = not (proposed_x == 0 and proposed_y == 0)
+                if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+                    proposed_x = tool_args.get("x", 0)
+                    proposed_y = tool_args.get("y", 0)
+                    # Skip confirmation ONLY for the type_text(0,0) sentinel —
+                    # REQ-033's "no coord, focus only" mode where the (0,0)
+                    # value is explicitly a marker meaning "type at current
+                    # focus, no positional argument."
+                    #
+                    # A literal click at (0,0) on a real page IS a valid
+                    # coordinate (top-left of viewport) and MUST be confirmed.
+                    # the previous check
+                    # `not (proposed_x == 0 and proposed_y == 0)` wrongly
+                    # skipped click(0,0) too — fixed by gating on tool_name.
+                    is_type_text_sentinel = (
+                        tool_name == "type_text"
+                        and proposed_x == 0
+                        and proposed_y == 0
+                    )
+                    needs_confirm = not is_type_text_sentinel
+                else:
+                    needs_confirm = False
                     if needs_confirm:
                         target_desc = (tool_args.get("description")
                                        or tool_args.get("text")
