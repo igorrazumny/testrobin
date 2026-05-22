@@ -397,10 +397,32 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                screenshot_b64 = ss_data.get("screenshot", "")
-                viewport = ss_data.get("viewport", {})
+                # REQ-057: extension sends screenshot=None on no_active_tab
+                # (per extension/background.js REQ-038 path). dict.get default
+                # only triggers when key is MISSING, not when value is None,
+                # so guard with `or ""` to coerce None -> empty string.
+                # Without this, `"," in None` raised TypeError mid-run.
+                screenshot_b64 = ss_data.get("screenshot") or ""
+                viewport = ss_data.get("viewport", {}) or {}
                 viewport_width = viewport.get("width", 1024)
                 viewport_height = viewport.get("height", 768)
+                if not screenshot_b64:
+                    logger.warning(
+                        "Step %d: no screenshot returned by extension "
+                        "(no_active_tab or capture failure) — aborting step",
+                        step_idx + 1)
+                    _record_step(run, step_idx, "no_screenshot", {},
+                                 StepStatus.FAILED, on_step_complete,
+                                 None, None,
+                                 verification_method="screenshot_timeout")
+                    _pad_remaining_steps(run, StepStatus.FAILED,
+                                         on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = (
+                        f"Step {step_idx + 1}: extension did not return a screenshot "
+                        f"(active tab likely gone)")
+                    step_done = True
+                    break
                 if "," in screenshot_b64:
                     screenshot_b64 = screenshot_b64.split(",", 1)[1]
                 last_screenshot_b64 = screenshot_b64
@@ -918,8 +940,18 @@ async def _confirm_click_position(
                         "image_width": cur_img_w, "image_height": cur_img_h,
                         "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
                         "last_screenshot_b64": last_screenshot_b64}
-            ss_data = ss_result.get("data", {})
-            screenshot_b64 = ss_data.get("screenshot", "")
+            ss_data = ss_result.get("data", {}) or {}
+            # REQ-057: extension sends screenshot=None on no_active_tab —
+            # dict.get default doesn't catch that, so coerce with `or ""`.
+            screenshot_b64 = ss_data.get("screenshot") or ""
+            if not screenshot_b64:
+                logger.warning(
+                    "REQ-052 round %d: extension returned no screenshot "
+                    "(no_active_tab?) — bailing out", round_idx)
+                return {"confirmed": False, "x": current_x, "y": current_y,
+                        "image_width": cur_img_w, "image_height": cur_img_h,
+                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
+                        "last_screenshot_b64": last_screenshot_b64}
             if "," in screenshot_b64:
                 screenshot_b64 = screenshot_b64.split(",", 1)[1]
             last_screenshot_b64 = screenshot_b64
