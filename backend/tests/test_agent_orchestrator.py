@@ -1204,7 +1204,7 @@ def test_req052_agent_loop_calls_confirmation_before_execute_tool():
     src = inspect.getsource(ao)
     # Find the agent-loop region: starts at the click/type_text branch,
     # ends at the _execute_tool call.
-    branch_pos = src.find('if tool_name in ("click", "type_text"):')
+    branch_pos = src.find('if tool_name in ("click", "type_text")')
     exec_pos = src.find("_execute_tool(", branch_pos if branch_pos >= 0 else 0)
     confirm_pos = src.find("_confirm_click_position(", branch_pos if branch_pos >= 0 else 0)
     assert branch_pos >= 0, "agent loop must have the click/type_text branch"
@@ -1284,7 +1284,7 @@ def test_req052_agent_loop_wraps_confirm_in_try_except():
     import inspect, backend.agent_orchestrator as ao
     src = inspect.getsource(ao)
     # Find the loop region.
-    branch_pos = src.find('if tool_name in ("click", "type_text"):')
+    branch_pos = src.find('if tool_name in ("click", "type_text")')
     confirm_pos = src.find("_confirm_click_position(", branch_pos)
     # Look back from the call site for a 'try:' on a near line.
     region = src[branch_pos:confirm_pos]

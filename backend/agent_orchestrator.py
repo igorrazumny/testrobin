@@ -562,66 +562,71 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     needs_confirm = not is_type_text_sentinel
                 else:
                     needs_confirm = False
-                    if needs_confirm:
-                        target_desc = (tool_args.get("description")
-                                       or tool_args.get("text")
-                                       or step_text[:60])
-                        # wrap the helper call in
-                        # try/except so a WebSocket disconnect or OpenAI
-                        # crash inside the confirmation loop becomes a
-                        # graceful step-fail instead of a run-ending
-                        # unhandled exception.
-                        try:
-                            cr = await _confirm_click_position(
-                                proposed_x, proposed_y, target_desc, step_text,
-                                image_width, image_height, viewport_width, viewport_height,
-                                ws_send, ws_receive_queue, run, iteration,
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "REQ-052 step %d attempt %d: confirm helper raised: %s",
-                                step_idx + 1, attempt + 1, exc)
-                            cr = {"confirmed": False, "x": proposed_x, "y": proposed_y,
-                                  "image_width": image_width, "image_height": image_height,
-                                  "viewport_width": viewport_width,
-                                  "viewport_height": viewport_height,
-                                  "last_screenshot_b64": None}
-                        if not cr["confirmed"]:
-                            logger.info(
-                                "REQ-052 step %d attempt %d: confirmation_unverified (last (%d,%d))",
-                                step_idx + 1, attempt + 1, cr["x"], cr["y"])
-                            # record with the FRESH
-                            # marker-visible screenshot from the confirmation
-                            # loop so failure evidence shows WHY the AI
-                            # rejected the position. Fall back to pre-loop
-                            # screenshot if no fresh one was captured.
-                            evidence_b64 = cr["last_screenshot_b64"] or screenshot_b64
-                            _record_step(
-                                run, step_idx, step_text[:40], tool_args,
-                                StepStatus.FAILED, on_step_complete,
-                                evidence_b64, reasoning,
-                                extra={"x": cr["x"], "y": cr["y"]},
-                                verification_method="confirmation_unverified",
-                            )
-                            _pad_remaining_steps(run, StepStatus.FAILED,
-                                                 on_step_complete, last_screenshot_b64)
-                            run.status = RunStatus.ABORTED
-                            run.status_message = (
-                                f"Step {step_idx + 1}: REQ-052 confirmation exhausted; "
-                                f"agent could not verify click position lands on target")
-                            step_done = True
-                            break
-                        # Confirmation succeeded — write back the confirmed
-                        # coords AND propagate possibly-updated image/viewport
-                        # dims to _execute_tool so the final CDP translation
-                        # uses the latest values
-                        # (stale viewport math).
-                        tool_args["x"] = cr["x"]
-                        tool_args["y"] = cr["y"]
-                        image_width = cr["image_width"]
-                        image_height = cr["image_height"]
-                        viewport_width = cr["viewport_width"]
-                        viewport_height = cr["viewport_height"]
+                # Dead code: the `if needs_confirm:`
+                # block below must sit at the SAME indentation as the
+                # `if/else needs_confirm` above — NOT inside the `else:`
+                # branch where it would be unreachable. This is the
+                # confirmation entry point for click + type_text-with-coords.
+                if needs_confirm:
+                    target_desc = (tool_args.get("description")
+                                   or tool_args.get("text")
+                                   or step_text[:60])
+                    # wrap the helper call in
+                    # try/except so a WebSocket disconnect or OpenAI
+                    # crash inside the confirmation loop becomes a
+                    # graceful step-fail instead of a run-ending
+                    # unhandled exception.
+                    try:
+                        cr = await _confirm_click_position(
+                            proposed_x, proposed_y, target_desc, step_text,
+                            image_width, image_height, viewport_width, viewport_height,
+                            ws_send, ws_receive_queue, run, iteration,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "REQ-052 step %d attempt %d: confirm helper raised: %s",
+                            step_idx + 1, attempt + 1, exc)
+                        cr = {"confirmed": False, "x": proposed_x, "y": proposed_y,
+                              "image_width": image_width, "image_height": image_height,
+                              "viewport_width": viewport_width,
+                              "viewport_height": viewport_height,
+                              "last_screenshot_b64": None}
+                    if not cr["confirmed"]:
+                        logger.info(
+                            "REQ-052 step %d attempt %d: confirmation_unverified (last (%d,%d))",
+                            step_idx + 1, attempt + 1, cr["x"], cr["y"])
+                        # record with the FRESH
+                        # marker-visible screenshot from the confirmation
+                        # loop so failure evidence shows WHY the AI
+                        # rejected the position. Fall back to pre-loop
+                        # screenshot if no fresh one was captured.
+                        evidence_b64 = cr["last_screenshot_b64"] or screenshot_b64
+                        _record_step(
+                            run, step_idx, step_text[:40], tool_args,
+                            StepStatus.FAILED, on_step_complete,
+                            evidence_b64, reasoning,
+                            extra={"x": cr["x"], "y": cr["y"]},
+                            verification_method="confirmation_unverified",
+                        )
+                        _pad_remaining_steps(run, StepStatus.FAILED,
+                                             on_step_complete, last_screenshot_b64)
+                        run.status = RunStatus.ABORTED
+                        run.status_message = (
+                            f"Step {step_idx + 1}: REQ-052 confirmation exhausted; "
+                            f"agent could not verify click position lands on target")
+                        step_done = True
+                        break
+                    # Confirmation succeeded — write back the confirmed
+                    # coords AND propagate possibly-updated image/viewport
+                    # dims to _execute_tool so the final CDP translation
+                    # uses the latest values
+                    # (stale viewport math).
+                    tool_args["x"] = cr["x"]
+                    tool_args["y"] = cr["y"]
+                    image_width = cr["image_width"]
+                    image_height = cr["image_height"]
+                    viewport_width = cr["viewport_width"]
+                    viewport_height = cr["viewport_height"]
                 try:
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
@@ -850,7 +855,16 @@ async def _confirm_click_position(
     for WS message keying, so stale messages from one round can't pop on
     a later round's await (WS race condition).
     """
-    current_x, current_y = ai_x, ai_y
+    # defensive clamp of the AI's INITIAL proposal
+    # to the known image bounds, in case it hallucinated wildly out-of-frame
+    # coordinates. Subsequent rounds clamp adjusts the same way; this
+    # protects round 0 from rendering an off-screen marker that wastes
+    # an OpenAI call and confuses the visual confirmation.
+    if image_width > 0 and image_height > 0:
+        current_x = max(0, min(int(ai_x), image_width - 1))
+        current_y = max(0, min(int(ai_y), image_height - 1))
+    else:
+        current_x, current_y = int(ai_x), int(ai_y)
     cur_img_w, cur_img_h = image_width, image_height
     cur_vp_w, cur_vp_h = viewport_width, viewport_height
     last_screenshot_b64 = None
