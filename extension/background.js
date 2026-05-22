@@ -490,11 +490,30 @@ async function _doCaptureScreenshot() {
   try {
     // Get the target tab's window ID so we capture the correct window
     const tab = await chrome.tabs.get(activeTabId);
-    // Ensure the target tab is active in its window (but do NOT focus the
-    // window — that steals focus from the user's current workspace/app).
-    // captureVisibleTab works as long as the tab is active in its window.
-    await chrome.tabs.update(activeTabId, { active: true });
-    await new Promise(r => setTimeout(r, 200));
+    // REQ-059: only call chrome.tabs.update when the target tab is NOT
+    // already active in its window. Calling update() too rapidly (e.g. for
+    // two captures within a few hundred ms — which happens on every REQ-052
+    // confirmation loop) hits Chrome's "Tabs cannot be edited right now
+    // (user may be dragging a tab)" error even when no dragging is happening.
+    // Skipping the redundant update eliminates the most common path to that
+    // error. If we DO need to activate and it fails, retry once after a
+    // longer settle delay.
+    if (!tab.active) {
+      try {
+        await chrome.tabs.update(activeTabId, { active: true });
+        await new Promise(r => setTimeout(r, 200));
+      } catch (err) {
+        // "Tabs cannot be edited right now" — wait longer and retry once.
+        if (err && err.message && err.message.includes("Tabs cannot be edited")) {
+          remoteLog("warn", "tabs.update transient block, retrying after 500ms:", err.message);
+          await new Promise(r => setTimeout(r, 500));
+          await chrome.tabs.update(activeTabId, { active: true });
+          await new Promise(r => setTimeout(r, 200));
+        } else {
+          throw err;
+        }
+      }
+    }
     // Capture the specific window (not null which uses "current" window)
     const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
       format: "png",
@@ -503,6 +522,9 @@ async function _doCaptureScreenshot() {
     await new Promise(r => setTimeout(r, 1200));
     return dataUrl;
   } catch (err) {
+    // REQ-059: surface the actual error to backend via remoteLog (was
+    // only console.error before — extension-side, invisible in prod logs).
+    remoteLog("error", "Screenshot failed:", err && err.message || String(err));
     console.error("[TestRobin] Screenshot failed:", err);
     // Cooldown even on failure to avoid hammering
     await new Promise(r => setTimeout(r, 1200));
