@@ -94,17 +94,26 @@ MAX_ITERATIONS = 50
 # result MUST carry one of these so ALCOA+ auditors can distinguish how a
 # given PASS / FAIL / SKIPPED was reached.
 VERIFICATION_METHODS = {
-    "agent_done_pass",       # agent called done(result="pass")
-    "agent_done_fail",       # agent called done(result="fail")
-    "agent_stuck",           # agent called stuck(reason=...)
-    "optimistic_focus",      # REQ-035 — click-on-input passed without visual verify
-    "screenshot_timeout",    # extension didn't return screenshot in 15s
-    "ai_error",              # OpenAI call failed
-    "max_attempts",          # step exhausted 5 iterations
-    "aborted_by_user",       # Stop Run pressed
-    "padded_skipped",        # _pad_remaining_steps with FAILED/ABORTED terminal
-    "padded_passed",         # _pad_remaining_steps with PASSED terminal
+    "agent_done_pass",         # agent called done(result="pass")
+    "agent_done_fail",         # agent called done(result="fail")
+    "agent_stuck",             # agent called stuck(reason=...)
+    "optimistic_focus",        # REQ-035 — click-on-input passed without visual verify
+    "screenshot_timeout",      # extension didn't return screenshot in 15s
+    "ai_error",                # OpenAI call failed
+    "max_attempts",            # step exhausted 5 iterations
+    "aborted_by_user",         # Stop Run pressed
+    "padded_skipped",          # _pad_remaining_steps with FAILED/ABORTED terminal
+    "padded_passed",           # _pad_remaining_steps with PASSED terminal
+    "confirmation_unverified", # REQ-052 — pre-click confirmation loop exhausted
+                               # N rounds without the AI confirming the marker
+                               # lands on the intended target. We did NOT click.
 }
+
+# REQ-052: maximum pre-click confirmation rounds (initial + N adjusts).
+# N=2 (initial proposal + 2 corrections). Anything
+# beyond this indicates fundamental UI-recognition failure; more rounds
+# waste tokens without helping.
+MAX_CONFIRMATION_ROUNDS = 2
 
 TOOLS = [
     {
@@ -522,6 +531,52 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # _execute_tool so click_at/type_text scale to CSS-pixel space
                 # before CDP dispatch. This is the deterministic protocol adapter
                 # — vision happens in AI, arithmetic happens in code.
+                #
+                # REQ-052: for click/type_text with non-zero coords, run the
+                # pre-click confirmation loop first. Marker is shown on the
+                # page; the AI is asked to confirm or adjust before the actual
+                # CDP click is dispatched. On exhausted-unconfirmed, record the
+                # step FAILED with verification_method=confirmation_unverified
+                # and skip _execute_tool entirely (we do NOT click unsure).
+                if tool_name in ("click", "type_text"):
+                    proposed_x = tool_args.get("x", 0) if isinstance(tool_args, dict) else 0
+                    proposed_y = tool_args.get("y", 0) if isinstance(tool_args, dict) else 0
+                    # For type_text, x=0,y=0 is the "no coord, focus only"
+                    # sentinel (REQ-033) — skip confirmation in that case.
+                    needs_confirm = (proposed_x and proposed_y)
+                    if needs_confirm:
+                        target_desc = (tool_args.get("description")
+                                       or tool_args.get("text")
+                                       or step_text[:60])
+                        confirmed, cx, cy = await _confirm_click_position(
+                            proposed_x, proposed_y, target_desc, step_text,
+                            image_width, image_height, viewport_width, viewport_height,
+                            ws_send, ws_receive_queue, run, iteration,
+                        )
+                        if not confirmed:
+                            logger.info(
+                                "REQ-052 step %d attempt %d: confirmation_unverified (last (%d,%d))",
+                                step_idx + 1, attempt + 1, cx, cy)
+                            _record_step(
+                                run, step_idx, step_text[:40], tool_args,
+                                StepStatus.FAILED, on_step_complete,
+                                screenshot_b64, reasoning,
+                                extra={"x": cx, "y": cy},
+                                verification_method="confirmation_unverified",
+                            )
+                            _pad_remaining_steps(run, StepStatus.FAILED,
+                                                 on_step_complete, last_screenshot_b64)
+                            run.status = RunStatus.ABORTED
+                            run.status_message = (
+                                f"Step {step_idx + 1}: REQ-052 confirmation exhausted; "
+                                f"agent could not verify click position lands on target")
+                            step_done = True
+                            break
+                        # Confirmation succeeded — write back possibly-adjusted
+                        # coords into tool_args so _execute_tool dispatches the
+                        # CONFIRMED position (not the original proposal).
+                        tool_args["x"] = cx
+                        tool_args["y"] = cy
                 try:
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
@@ -717,6 +772,133 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     css_x = round(x * viewport_width / image_width)
     css_y = round(y * viewport_height / image_height)
     return css_x, css_y
+
+
+import re as _re_module  # for parsing the adjust X Y response
+
+
+async def _confirm_click_position(
+    ai_x, ai_y, target_desc, step_text,
+    image_width, image_height, viewport_width, viewport_height,
+    ws_send, ws_receive_queue, run, iteration,
+):
+    """REQ-052: pre-click confirmation loop.
+
+    For up to MAX_CONFIRMATION_ROUNDS rounds:
+      1. Translate (ai_x, ai_y) to CSS pixels (REQ-048 protocol adapter).
+      2. ws_send show_marker so the extension renders a ring at those coords.
+      3. Take a fresh screenshot with the marker visible.
+      4. Call OpenAI: "Does the marker land on {target_desc}? confirm | adjust X Y"
+      5. If confirm → hide marker → return (True, ai_x, ai_y).
+      6. If adjust → update coords → loop.
+      7. After exhaustion → hide marker → return (False, last_x, last_y).
+
+    The caller dispatches the actual CDP click only if confirmed=True. On
+    False, the orchestrator records the step as failed with
+    verification_method=confirmation_unverified (no click happens).
+    """
+    current_x, current_y = ai_x, ai_y
+    for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
+        # 1. Translate image-pixel -> CSS-pixel for the marker position.
+        css_x, css_y = _to_css(current_x, current_y, image_width, image_height,
+                               viewport_width, viewport_height)
+        # 2. Show marker.
+        await ws_send({"type": "show_marker", "step": iteration,
+                       "x": css_x, "y": css_y})
+        marker_result = await _wait_for_message(
+            "marker_result", iteration, ws_receive_queue, timeout=3, run=run)
+        if marker_result is None:
+            logger.warning("REQ-052 round %d: show_marker timed out", round_idx)
+            return False, current_x, current_y
+        # 3. Brief pause for the page to actually render the marker before we
+        # snapshot it; without this, fast SPAs sometimes snapshot pre-paint.
+        await asyncio.sleep(0.3)
+        # 4. Take a fresh screenshot showing the marker.
+        await ws_send({"type": "take_screenshot", "step": iteration})
+        ss_result = await _wait_for_message(
+            "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
+        if ss_result is None:
+            logger.warning("REQ-052 round %d: screenshot timeout", round_idx)
+            await ws_send({"type": "hide_marker", "step": iteration})
+            return False, current_x, current_y
+        ss_data = ss_result.get("data", {})
+        screenshot_b64 = ss_data.get("screenshot", "")
+        if "," in screenshot_b64:
+            screenshot_b64 = screenshot_b64.split(",", 1)[1]
+        # Re-read image dims from the fresh screenshot so the confirm prompt
+        # tells the AI the truth (could differ if user resized window).
+        try:
+            img_bytes = base64.b64decode(screenshot_b64)
+            cur_img_w, cur_img_h = _png_dimensions(img_bytes)
+        except Exception:
+            cur_img_w, cur_img_h = image_width, image_height
+        # 5. Ask AI to confirm or adjust.
+        confirm_system = (
+            "You are TestRobin's pre-click confirmation reviewer. Reply terse.\n"
+            f"The screenshot shows a dashed red ring at the proposed click location.\n"
+            f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
+        )
+        confirm_user = (
+            f"For step: {step_text}\n\n"
+            f"You proposed clicking at the position now marked with a dashed red ring "
+            f"(target: {target_desc!r}).\n\n"
+            f"Look at the screenshot. Does the dashed red ring land on the {target_desc!r}?\n\n"
+            f"Reply with EXACTLY ONE of these formats (no other words):\n"
+            f"  confirm\n"
+            f"  adjust X Y    (X and Y are integers in SCREENSHOT pixel space; "
+            f"e.g. \"adjust 1180 540\" if the ring should move there)"
+        )
+        messages = [
+            {"role": "system", "content": confirm_system},
+            {"role": "user", "content": [
+                {"type": "text", "text": confirm_user},
+                {"type": "image_url", "image_url": {
+                    "url": f"data:image/png;base64,{screenshot_b64}",
+                    "detail": "high",
+                }},
+            ]},
+        ]
+        import requests as _req
+        loop = asyncio.get_event_loop()
+        try:
+            resp = await loop.run_in_executor(None, lambda: _req.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
+                         "Content-Type": "application/json"},
+                json={"messages": messages, "model": AGENT_MODEL,
+                      "max_completion_tokens": 30},
+                timeout=60,
+            ))
+        except Exception as exc:
+            logger.warning("REQ-052 round %d: confirm call failed: %s", round_idx, exc)
+            await ws_send({"type": "hide_marker", "step": iteration})
+            return False, current_x, current_y
+        if resp.status_code != 200:
+            logger.warning("REQ-052 round %d: confirm HTTP %d", round_idx, resp.status_code)
+            await ws_send({"type": "hide_marker", "step": iteration})
+            return False, current_x, current_y
+        reply = (resp.json().get("choices", [{}])[0]
+                 .get("message", {}).get("content", "") or "").strip().lower()
+        logger.info("REQ-052 round %d at (%d,%d): %r",
+                    round_idx, current_x, current_y, reply[:80])
+        if reply.startswith("confirm"):
+            await ws_send({"type": "hide_marker", "step": iteration})
+            return True, current_x, current_y
+        m = _re_module.match(r"adjust\s+(-?\d+)[,\s]+(-?\d+)", reply)
+        if m:
+            new_x, new_y = int(m.group(1)), int(m.group(2))
+            # Sanity: clamp to current image bounds.
+            new_x = max(0, min(new_x, cur_img_w - 1))
+            new_y = max(0, min(new_y, cur_img_h - 1))
+            current_x, current_y = new_x, new_y
+            continue
+        # Unparseable — give up.
+        logger.warning("REQ-052 round %d: unparseable reply: %r", round_idx, reply[:60])
+        await ws_send({"type": "hide_marker", "step": iteration})
+        return False, current_x, current_y
+    # Loop fell through (all rounds said adjust but none confirmed).
+    await ws_send({"type": "hide_marker", "step": iteration})
+    return False, current_x, current_y
 
 
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
