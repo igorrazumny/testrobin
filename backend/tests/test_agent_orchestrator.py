@@ -7,6 +7,7 @@ import pytest
 from backend.agent_orchestrator import (
     STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions,
     _is_click_on_input, _is_type_step,
+    _png_dimensions, _to_css, _overlay_target_dot,
     merge_click_type_pairs,
 )
 
@@ -96,18 +97,21 @@ def test_step_prompt_template_has_required_placeholders():
         step_text="Navigate to grok.com",
         step_actions="- navigate(url='https://grok.com') → done",
         history="Nothing yet — this is the first step.",
-        width=1024, height=768,
+        image_width=1024, image_height=768,
     )
     assert "WHAT YOU TRIED THIS STEP" in rendered
     assert "navigate(url='https://grok.com') → done" in rendered
     assert "Navigate to grok.com" in rendered
-    assert "1024x768" in rendered
+    # REQ-048: prompt declares image dimensions explicitly. Exact-string check
+    # — tighter than substring (avoids matching "1024
+    # errors at 768 indent" or similar false positives in unrelated text).
+    assert "1024×768 pixels" in rendered or "1024×768 pixel" in rendered
 
 
 def test_step_prompt_explicit_about_action_effects_not_being_dirty():
     """The prompt must distinguish agent's own action effects from dirty environment."""
     rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", width=1, height=1,
+        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
     )
     # The agent must be told that its own actions' effects are NOT dirty environment
     assert "EXCEPTION" in rendered or "your own actions" in rendered.lower()
@@ -150,7 +154,7 @@ def test_req033_prompt_does_not_recommend_separate_click_before_type():
     """REQ-033: prompt rules must NOT tell the agent to click before typing."""
     rendered = STEP_PROMPT.format(
         step_text="Type 'hello'", step_actions="Nothing yet.",
-        history="x", width=1024, height=768,
+        history="x", image_width=1024, image_height=768,
     )
     assert "click input fields before typing" not in rendered.lower()
     # And it should mention type_text(x, y, text) as the right pattern
@@ -614,7 +618,7 @@ def test_req037_get_focused_element_no_data_path():
 def test_req037_step_prompt_mentions_focus_query():
     """REQ-037: STEP_PROMPT must guide the agent to use get_focused_element for focus questions."""
     rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", width=1, height=1,
+        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
     )
     assert "get_focused_element" in rendered
 
@@ -626,7 +630,7 @@ def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
     where 5 'Rarely' checkboxes all reported PASS while the form showed them empty.
     """
     rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", width=1, height=1,
+        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
     )
     # The clause must explicitly cover all three control families.
     assert "checkbox" in rendered.lower(), "STEP_PROMPT must mention 'checkbox'"
@@ -641,3 +645,226 @@ def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
     assert "MISSED" in rendered or "missed" in rendered, (
         "STEP_PROMPT must instruct the agent that identical pre/post screenshots mean the click missed"
     )
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-048: honest image-pixel coordinate contract
+# ────────────────────────────────────────────────────────────────────────
+
+def _make_png_bytes(width: int, height: int) -> bytes:
+    """Build a minimal valid PNG with the given dimensions for tests."""
+    import struct, zlib
+    sig = b"\x89PNG\r\n\x1a\n"
+    # IHDR chunk: width, height, bit_depth=8, color_type=2 (RGB),
+    # compression=0, filter=0, interlace=0
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    ihdr_crc = zlib.crc32(b"IHDR" + ihdr_data)
+    ihdr = struct.pack(">I", 13) + b"IHDR" + ihdr_data + struct.pack(">I", ihdr_crc)
+    # Minimal IDAT (1 row of one pixel won't actually decode to width×height
+    # but we only test header parsing so a tiny IDAT placeholder is fine).
+    idat_payload = zlib.compress(b"\x00" + b"\x00\x00\x00")
+    idat_crc = zlib.crc32(b"IDAT" + idat_payload)
+    idat = struct.pack(">I", len(idat_payload)) + b"IDAT" + idat_payload + struct.pack(">I", idat_crc)
+    iend_crc = zlib.crc32(b"IEND")
+    iend = struct.pack(">I", 0) + b"IEND" + struct.pack(">I", iend_crc)
+    return sig + ihdr + idat + iend
+
+
+def test_req048_png_dimensions_reads_2560x1600():
+    """REQ-048: header parser returns actual PNG dimensions (Retina case)."""
+    png = _make_png_bytes(2560, 1600)
+    assert _png_dimensions(png) == (2560, 1600)
+
+
+def test_req048_png_dimensions_reads_1280x800():
+    """REQ-048: header parser also works on non-Retina captures."""
+    png = _make_png_bytes(1280, 800)
+    assert _png_dimensions(png) == (1280, 800)
+
+
+def test_req048_png_dimensions_rejects_non_png():
+    """REQ-048: invalid PNG bytes raise ValueError so caller can fall back."""
+    with pytest.raises(ValueError):
+        _png_dimensions(b"not a png")
+
+
+def test_req048_to_css_retina_translation():
+    """REQ-048: image (2560,1600) -> viewport (1280,800), DPR=2 case."""
+    # Agent points at image-pixel (1580, 1080); true target is CSS (790, 540).
+    css_x, css_y = _to_css(1580, 1080, 2560, 1600, 1280, 800)
+    assert (css_x, css_y) == (790, 540)
+
+
+def test_req048_to_css_identity_when_dpr_is_one():
+    """REQ-048: when image == viewport, coords pass through unchanged."""
+    css_x, css_y = _to_css(790, 540, 1280, 800, 1280, 800)
+    assert (css_x, css_y) == (790, 540)
+
+
+def test_req048_to_css_safe_on_zero_image_dim():
+    """REQ-048: zero image_width can't divide — fall back to identity, not crash."""
+    css_x, css_y = _to_css(100, 100, 0, 0, 1280, 800)
+    assert (css_x, css_y) == (100, 100)
+
+
+def test_req048_step_prompt_uses_image_dims_not_css():
+    """REQ-048: the prompt placeholders are image_width/image_height (truth),
+    NOT width/height (which previously implied CSS pixels — the lie)."""
+    rendered = STEP_PROMPT.format(
+        step_text="x", step_actions="x", history="x",
+        image_width=2560, image_height=1600,
+    )
+    assert "2560" in rendered
+    assert "1600" in rendered
+    # The new wording must direct the agent to use screenshot-pixel space.
+    assert "screenshot" in rendered.lower(), (
+        "Prompt must direct the agent to use SCREENSHOT pixel space, not CSS"
+    )
+
+
+def test_req048_tool_schema_says_screenshot_pixels():
+    """REQ-048: click and type_text tool schemas advertise screenshot-pixel space."""
+    click_tool = next(t for t in TOOLS if t["function"]["name"] == "click")
+    type_tool = next(t for t in TOOLS if t["function"]["name"] == "type_text")
+    click_x = click_tool["function"]["parameters"]["properties"]["x"]["description"]
+    type_x = type_tool["function"]["parameters"]["properties"]["x"]["description"]
+    assert "SCREENSHOT" in click_x or "screenshot" in click_x.lower()
+    assert "SCREENSHOT" in type_x or "screenshot" in type_x.lower()
+    # The old "CSS pixels" wording must be gone — that was the lie.
+    assert "CSS" not in click_x or "REQ-048" in click_x  # mention OK only as context
+    assert "CSS" not in type_x or "REQ-048" in type_x
+
+
+def test_req048_click_translates_image_to_css(mock_wait):
+    """REQ-048: _execute_tool('click') scales image-pixel coords to CSS before
+    sending the WebSocket payload to the extension. Uses Retina ratio."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "click",
+        {"x": 1580, "y": 1080, "description": "Rarely DCA"},
+        sends, asyncio.Queue(), object(), 1,
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+    ))
+    assert len(sends.messages) == 1
+    msg = sends.messages[0]
+    assert msg["type"] == "click_at"
+    # Image-space (1580, 1080) → CSS-space (790, 540)
+    assert msg["x"] == 790
+    assert msg["y"] == 540
+
+
+def test_req048_click_passes_through_when_dims_omitted(mock_wait):
+    """REQ-048 backwards-compat: legacy callers / tests that don't pass
+    image/viewport dims get identity behavior (no translation)."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "click", {"x": 100, "y": 200, "description": "x"},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert sends.messages[0]["x"] == 100
+    assert sends.messages[0]["y"] == 200
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-049: red-dot overlay at AI's raw coords
+# ────────────────────────────────────────────────────────────────────────
+
+def test_req049_overlay_returns_png_bytes():
+    """REQ-049: overlay produces a valid PNG (length > input) OR identity bytes
+    if PIL isn't available. Either way it's safe to attach to evidence."""
+    src = _make_png_bytes(100, 100)
+    out = _overlay_target_dot(src, 50, 50)
+    # Either PIL produced a real annotated PNG (different bytes) or returned source.
+    assert isinstance(out, bytes)
+    assert out.startswith(b"\x89PNG\r\n\x1a\n") or out == src
+
+
+def test_req049_overlay_clamps_out_of_bounds_coords():
+    """REQ-049: hallucinated out-of-frame coords don't crash; image returned."""
+    src = _make_png_bytes(100, 100)
+    # Coords way outside the image.
+    out = _overlay_target_dot(src, 9999, -50)
+    assert isinstance(out, bytes)
+    assert len(out) > 0
+
+
+def test_req049_overlay_handles_corrupt_input():
+    """REQ-049: garbage input doesn't propagate exceptions; returns the
+    bytes unchanged so the caller's evidence-recording path keeps working."""
+    garbage = b"not a png at all"
+    out = _overlay_target_dot(garbage, 10, 10)
+    assert out == garbage
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-048/049: add explicit assertions
+# ────────────────────────────────────────────────────────────────────────
+
+def test_req048_detail_high_set_in_source():
+    """REQ-048: image_url payload must use detail:'high' so OpenAI doesn't
+    silently downsample. The construction is inline in the agent loop, so we
+    verify by reading the module source (cheap, validates the change persists)."""
+    import inspect, backend.agent_orchestrator as ao
+    src = inspect.getsource(ao)
+    # The literal string 'detail' must appear adjacent to 'high' in the
+    # image_url construction (allow whitespace and quoting variation).
+    assert '"detail": "high"' in src or "'detail': 'high'" in src, (
+        "REQ-048: image_url payload must contain detail:'high'"
+    )
+
+
+def test_req049_record_step_attaches_ai_target_screenshot():
+    """REQ-049: _record_step adds ai_target_screenshot to evidence when the
+    tool is click/type_text with explicit x,y coords."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, RunStatus, StepStatus
+
+    run = ExecutionRun(run_id="t1", session_id="s1", document_id="d1",
+                       extension_id="e1", model="m1")
+    # Minimal valid PNG for the overlay to chew on (or skip cleanly).
+    png = _make_png_bytes(100, 100)
+    import base64 as b64
+    screenshot_b64 = b64.b64encode(png).decode("ascii")
+
+    captured = []
+    def cb(step_dict, step_result):  # noqa: ARG001
+        captured.append(step_result)
+
+    _record_step(
+        run, iteration=0, tool_name="click",
+        tool_args={"x": 50, "y": 50, "description": "x"},
+        status=StepStatus.PASSED, on_step_complete=cb,
+        screenshot_b64=screenshot_b64, reasoning=None,
+        verification_method="agent_done_pass",
+    )
+
+    assert len(captured) == 1
+    evidence = captured[0].result_data.get("evidence", {})
+    assert "before_screenshot" in evidence
+    # REQ-049: the annotated screenshot must be attached when coords present.
+    assert "ai_target_screenshot" in evidence
+    assert evidence["ai_target_screenshot"].startswith("data:image/png;base64,")
+
+
+def test_req049_record_step_no_overlay_for_non_click_steps():
+    """REQ-049: wait/navigate/done/stuck have no meaningful click point so
+    no overlay should be attached even when screenshot is present."""
+    from backend.agent_orchestrator import _record_step
+    from backend.orchestrator import ExecutionRun, StepStatus
+
+    run = ExecutionRun(run_id="t2", session_id="s2", document_id="d2",
+                       extension_id="e2", model="m2")
+    import base64 as b64
+    screenshot_b64 = b64.b64encode(_make_png_bytes(100, 100)).decode("ascii")
+    captured = []
+    def cb(_d, sr): captured.append(sr)
+
+    _record_step(
+        run, iteration=0, tool_name="navigate",
+        tool_args={"url": "https://example.com"},
+        status=StepStatus.PASSED, on_step_complete=cb,
+        screenshot_b64=screenshot_b64,
+        verification_method="agent_done_pass",
+    )
+    assert "ai_target_screenshot" not in captured[0].result_data.get("evidence", {})

@@ -8,10 +8,13 @@ REQ-025: Agent-based test execution.
 """
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import struct
 import time
+from io import BytesIO
 
 from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
@@ -24,6 +27,64 @@ from backend.step_patterns import (
 )
 
 logger = logging.getLogger("testrobin")
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    """REQ-048: parse PNG header to extract actual image dimensions.
+
+    Zero-dep — PNG header layout is fixed:
+    - 8-byte signature
+    - 4-byte IHDR length
+    - 4-byte 'IHDR'
+    - 4-byte width (big-endian unsigned int)
+    - 4-byte height (big-endian unsigned int)
+
+    Returns (width, height) in pixels. Raises ValueError if the bytes
+    don't begin with a valid PNG signature.
+    """
+    if len(png_bytes) < 24 or png_bytes[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG (bad signature)")
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    return width, height
+
+
+def _overlay_target_dot(png_bytes: bytes, x: int, y: int) -> bytes:
+    """REQ-049: render a red ring at (x,y) on the screenshot for diagnostic
+    evidence — answers "where did the AI think it was clicking?" in one glance.
+
+    Uses Pillow if available (transitive dep via pdfplumber); returns the
+    source bytes unchanged if PIL can't be imported (graceful no-op).
+    Coordinates are in image-pixel space (same space the AI uses).
+    Out-of-bounds (x,y) are clamped to the image edge.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        logger.warning("PIL not available; skipping REQ-049 target overlay")
+        return png_bytes
+    try:
+        img = Image.open(BytesIO(png_bytes)).convert("RGBA")
+        w, h = img.size
+        # Clamp to image bounds — agent may hallucinate out-of-frame coords.
+        cx = max(0, min(int(x), w - 1))
+        cy = max(0, min(int(y), h - 1))
+        draw = ImageDraw.Draw(img)
+        # 20px diameter ring, 3px stroke, bright red.
+        r = 10
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r),
+                     outline=(255, 0, 0, 255), width=3)
+        # Crosshair through center for sub-pixel precision visibility.
+        draw.line((cx - r - 4, cy, cx - r, cy), fill=(255, 0, 0, 255), width=2)
+        draw.line((cx + r, cy, cx + r + 4, cy), fill=(255, 0, 0, 255), width=2)
+        draw.line((cx, cy - r - 4, cx, cy - r), fill=(255, 0, 0, 255), width=2)
+        draw.line((cx, cy + r, cx, cy + r + 4), fill=(255, 0, 0, 255), width=2)
+        out = BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
+    except Exception as exc:
+        logger.warning("REQ-049 target overlay failed: %s", exc)
+        return png_bytes
+
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
@@ -54,8 +115,8 @@ TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "x": {"type": "integer", "description": "X coordinate (CSS pixels)"},
-                    "y": {"type": "integer", "description": "Y coordinate (CSS pixels)"},
+                    "x": {"type": "integer", "description": "X coordinate in SCREENSHOT pixel space (REQ-048 — coordinates match the image you are looking at, not browser viewport)"},
+                    "y": {"type": "integer", "description": "Y coordinate in SCREENSHOT pixel space (REQ-048)"},
                     "description": {"type": "string", "description": "What you're clicking"},
                 },
                 "required": ["x", "y", "description"],
@@ -71,8 +132,8 @@ TOOLS = [
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "description": "Text to type"},
-                    "x": {"type": "integer", "description": "Optional X coord of the input to focus before typing"},
-                    "y": {"type": "integer", "description": "Optional Y coord of the input to focus before typing"},
+                    "x": {"type": "integer", "description": "Optional X coord (SCREENSHOT pixel space, REQ-048) of the input to focus before typing"},
+                    "y": {"type": "integer", "description": "Optional Y coord (SCREENSHOT pixel space, REQ-048) of the input to focus before typing"},
                 },
                 "required": ["text"],
             },
@@ -192,7 +253,7 @@ RULES:
 - If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
 - Call stuck(reason="...") if you tried and can't proceed.
 
-COORDINATES: The screenshot is {width}x{height} CSS pixels. Aim for center of target elements.
+COORDINATES (REQ-048): The screenshot you see is exactly {image_width}×{image_height} pixels. Return click coordinates IN THIS SCREENSHOT'S PIXEL SPACE — same coordinate system as the image you are looking at. Do not convert to CSS pixels or browser viewport pixels; the backend handles that conversion. Aim for the center of target elements.
 """
 
 
@@ -326,11 +387,22 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                 screenshot_b64 = ss_data.get("screenshot", "")
                 viewport = ss_data.get("viewport", {})
-                width = viewport.get("width", 1024)
-                height = viewport.get("height", 768)
+                viewport_width = viewport.get("width", 1024)
+                viewport_height = viewport.get("height", 768)
                 if "," in screenshot_b64:
                     screenshot_b64 = screenshot_b64.split(",", 1)[1]
                 last_screenshot_b64 = screenshot_b64
+
+                # REQ-048: read ACTUAL image dimensions from the PNG bytes so
+                # the prompt and the model agree on the coordinate space.
+                # Fall back to viewport dims if the PNG header parse fails
+                # (corrupt screenshot — rare, logged).
+                try:
+                    img_bytes = base64.b64decode(screenshot_b64)
+                    image_width, image_height = _png_dimensions(img_bytes)
+                except Exception as exc:
+                    logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
+                    image_width, image_height = viewport_width, viewport_height
 
                 # 2. Build prompt for THIS step only
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
@@ -339,13 +411,19 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 system = STEP_PROMPT.format(
                     step_text=safe_step, history=history_text,
                     step_actions=step_actions_text,
-                    width=width, height=height)
+                    image_width=image_width, image_height=image_height)
 
                 messages = [
                     {"role": "system", "content": system},
                     {"role": "user", "content": [
                         {"type": "text", "text": f"Execute this step now: {safe_step}"},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{screenshot_b64}"}},
+                        # REQ-048: detail:"high" prevents OpenAI's default
+                        # downsample-to-512x512 — the model gets the full
+                        # source resolution, preserving small-target precision.
+                        {"type": "image_url", "image_url": {
+                            "url": f"data:image/png;base64,{screenshot_b64}",
+                            "detail": "high",
+                        }},
                     ]},
                 ]
 
@@ -439,9 +517,16 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     break
 
                 # 6. Execute action tool
+                # REQ-048: the agent emits coordinates in SCREENSHOT-pixel space
+                # (what it sees in the image). Pass the image/viewport ratio to
+                # _execute_tool so click_at/type_text scale to CSS-pixel space
+                # before CDP dispatch. This is the deterministic protocol adapter
+                # — vision happens in AI, arithmetic happens in code.
                 try:
                     tool_result = await _execute_tool(
-                        tool_name, tool_args, ws_send, ws_receive_queue, run, iteration)
+                        tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
+                        image_width=image_width, image_height=image_height,
+                        viewport_width=viewport_width, viewport_height=viewport_height)
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
@@ -584,6 +669,28 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         step_result.result_data["evidence"] = {
             "before_screenshot": f"data:image/png;base64,{screenshot_b64}",
         }
+        # REQ-049: overlay a red ring at the AI's raw click coords so
+        # missed-click investigations become single-screenshot — "is the
+        # dot on the target or not?" Only for click/type_text steps where
+        # both x and y are explicitly provided in tool_args (including 0,
+        # which is a valid pixel position even if rare in real UIs). Other
+        # tools (wait, navigate, scroll, done, stuck) have no meaningful
+        # click point to mark and won't satisfy this condition.
+        # NOTE: uses `is not None` rather than truthiness so a literal
+        # click at (0, 0) — top-left of the viewport — is still annotated.
+        if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+            ax = tool_args.get("x")
+            ay = tool_args.get("y")
+            if ax is not None and ay is not None:
+                try:
+                    annotated = _overlay_target_dot(
+                        base64.b64decode(screenshot_b64), ax, ay)
+                    step_result.result_data["evidence"]["ai_target_screenshot"] = (
+                        "data:image/png;base64,"
+                        + base64.b64encode(annotated).decode("ascii")
+                    )
+                except Exception as exc:
+                    logger.warning("REQ-049 overlay skipped: %s", exc)
     if reasoning:
         step_result.result_data["reasoning"] = reasoning
     if extra:
@@ -597,11 +704,47 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         on_step_complete(step_dict, step_result)
 
 
-async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration):
-    """Execute a tool via the extension's CDP layer."""
+def _to_css(x: int, y: int, image_width: int, image_height: int,
+            viewport_width: int, viewport_height: int) -> tuple[int, int]:
+    """REQ-048: protocol adapter from screenshot-pixel space (what the AI sees
+    and emits) to CSS-pixel space (what CDP Input.dispatchMouseEvent accepts).
+
+    Deterministic unit conversion — same category as Celsius<->Fahrenheit.
+    Identity when image and viewport are already the same size (DPR=1).
+    """
+    if image_width <= 0 or image_height <= 0:
+        return x, y
+    css_x = round(x * viewport_width / image_width)
+    css_y = round(y * viewport_height / image_height)
+    return css_x, css_y
+
+
+async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
+                        image_width=None, image_height=None,
+                        viewport_width=None, viewport_height=None):
+    """Execute a tool via the extension's CDP layer.
+
+    REQ-048: when image_width/height differ from viewport_width/height (e.g.
+    Retina capture vs CSS viewport), click and type_text coordinates emitted
+    by the agent (image-pixel space) are translated to CSS-pixel space before
+    WebSocket dispatch. When dimension args are omitted (legacy callers,
+    tests), coords pass through unchanged for backwards-compat.
+    """
+    # Backwards-compat: if any dim is missing, skip translation.
+    _translate = all(d and d > 0 for d in
+                     (image_width, image_height, viewport_width, viewport_height))
 
     if name == "click":
-        x, y = args.get("x", 0), args.get("y", 0)
+        # NOTE: click ALWAYS has x,y in the schema (both required), so
+        # we don't need `is not None` here — JSON-schema validation
+        # guarantees they're present. We use `args.get(..., 0)` only
+        # as a defensive default if the model returns a malformed call.
+        ai_x, ai_y = args.get("x", 0), args.get("y", 0)
+        if _translate:
+            x, y = _to_css(ai_x, ai_y, image_width, image_height,
+                           viewport_width, viewport_height)
+        else:
+            x, y = ai_x, ai_y
         await ws_send({"type": "click_at", "step": iteration, "x": x, "y": y})
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
@@ -613,8 +756,17 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration):
         text = args.get("text", "")
         # REQ-033: x,y are optional — when provided, extension clicks then types
         # in one atomic action; when omitted (or 0), types at current focus.
-        x = args.get("x", 0) or 0
-        y = args.get("y", 0) or 0
+        # Per the REQ-033 contract, 0 is the sentinel for "no coord, focus only"
+        # — so a `0` value here is NOT a literal coordinate. We intentionally
+        # use truthiness (not `is not None`) to preserve that contract; the
+        # the `is not None` concern does NOT apply here.
+        ai_x = args.get("x", 0) or 0
+        ai_y = args.get("y", 0) or 0
+        if _translate and ai_x and ai_y:
+            x, y = _to_css(ai_x, ai_y, image_width, image_height,
+                           viewport_width, viewport_height)
+        else:
+            x, y = ai_x, ai_y
         await ws_send({"type": "type_at", "step": iteration,
                        "x": x, "y": y, "value": text})
         result = await _wait_for_message(
