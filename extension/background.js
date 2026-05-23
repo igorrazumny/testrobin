@@ -65,14 +65,25 @@ async function connect() {
       // already be active to prevent content scripts from overriding it.
       if (msg.type === "start_run") {
         runLocked = true;
-        if (activeTabId) {
-          console.log("[TestRobin] Run started — activeTabId locked to", activeTabId);
-        } else {
-          console.warn("[TestRobin] Run started, lock active — activeTabId will be set by navigate");
-        }
+        // REQ-051 HOTFIX 2026-05-23: reset activeTabId so the FIRST navigate
+        // of the run always takes the chrome.windows.create (new-window)
+        // branch in openAndActivateTab(). Without this reset, activeTabId
+        // is leftover from the popup Connect flow (it points at the
+        // dashboard tab itself, set via set_active_tab). The "reuse run-
+        // window tab" branch then hijacks the dashboard tab, navigating it
+        // to the test URL — exactly the symptom reported 2026-05-23:
+        // "the main testrobin window was replaced by the linked page."
+        // The reset is safe: there's no run-window yet at start_run, so
+        // there's nothing to lose. Subsequent navigates within this run
+        // reuse the run-window's tab id (set by openAndActivateTab itself).
+        activeTabId = null;
+        console.log("[TestRobin] Run started — activeTabId reset, lock active");
       } else if (msg.type === "finish_run") {
         runLocked = false;
-        console.log("[TestRobin] Run finished — activeTabId unlocked");
+        // Defensive cleanup so the next run starts fresh even if start_run
+        // reset is ever skipped (it shouldn't be, but cheap insurance).
+        activeTabId = null;
+        console.log("[TestRobin] Run finished — activeTabId cleared, lock released");
       }
 
       // Handle navigate directly in background — no content script needed
