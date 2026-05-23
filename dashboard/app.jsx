@@ -472,6 +472,15 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
                             style={{ cursor: "pointer" }}
                             onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
                       )}
+                      {/* REQ-420: "Marker" shows where the AI was targeting —
+                          live Shadow-DOM marker from REQ-052 confirmation, or
+                          REQ-049 synthetic red-dot overlay fallback. */}
+                      {ev.has_marker_screenshot && (
+                        <div className="ev-shot"><div className="ev-label">Marker</div>
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`} alt="Marker"
+                            style={{ cursor: "pointer" }}
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`)} /></div>
+                      )}
                       {ev.has_after_screenshot && (
                         <div className="ev-shot"><div className="ev-label">After</div>
                           <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"

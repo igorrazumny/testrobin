@@ -343,6 +343,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
     completed_history = []  # what was done so far (text summaries)
     last_screenshot_b64 = None
+    # REQ-420: track the live marker-visible screenshot from the most recent
+    # REQ-052 confirmation loop. _record_step uses it as evidence so the
+    # dashboard's "Marker" thumbnail shows where the AI was targeting on
+    # every coord-action step, not just on confirmation_unverified failure.
+    # Cleared at the start of each step so stale markers don't leak across.
+    last_marker_b64 = None
     iteration = 0  # global iteration counter for CDP step numbers
 
     await ws_send({"type": "start_run", "run_id": run.run_id})
@@ -362,6 +368,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.current_step = step_idx + 1
             run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
+
+            # REQ-420: clear stale marker from previous step.
+            last_marker_b64 = None
 
             # REQ-032: per-step action log — resets at each step start.
             step_actions = []
@@ -525,7 +534,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         # Step completed successfully
                         _record_step(run, step_idx, step_text[:40], tool_args,
                                      StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning,
-                                     verification_method="agent_done_pass")
+                                     verification_method="agent_done_pass",
+                                     marker_screenshot_b64=last_marker_b64)
                         completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
                         step_done = True
                         break
@@ -533,7 +543,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         # Step failed
                         _record_step(run, step_idx, step_text[:40], tool_args,
                                      StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
-                                     verification_method="agent_done_fail")
+                                     verification_method="agent_done_fail",
+                                     marker_screenshot_b64=last_marker_b64)
                         _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                         run.status = RunStatus.ABORTED
                         run.status_message = f"Step {step_idx + 1} failed: {summary}"
@@ -543,7 +554,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
-                                 verification_method="agent_stuck")
+                                 verification_method="agent_stuck",
+                                 marker_screenshot_b64=last_marker_b64)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Stuck at step {step_idx + 1}: {tool_args.get('reason', '')}"
@@ -629,15 +641,21 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         # record with the FRESH
                         # marker-visible screenshot from the confirmation
                         # loop so failure evidence shows WHY the AI
-                        # rejected the position. Fall back to pre-loop
-                        # screenshot if no fresh one was captured.
-                        evidence_b64 = cr["last_screenshot_b64"] or screenshot_b64
+                        # rejected the position. REQ-420: also pass the
+                        # marker-visible screenshot under its own field
+                        # so the dashboard's "Marker" thumbnail renders.
+                        marker_b64 = cr.get("last_screenshot_b64")
+                        # Pre-loop screenshot is the cleanest "before" state.
+                        # If no marker capture happened, fall back to using
+                        # the pre-loop screenshot for both.
+                        evidence_b64 = screenshot_b64
                         _record_step(
                             run, step_idx, step_text[:40], tool_args,
                             StepStatus.FAILED, on_step_complete,
                             evidence_b64, reasoning,
                             extra={"x": cr["x"], "y": cr["y"]},
                             verification_method="confirmation_unverified",
+                            marker_screenshot_b64=marker_b64,
                         )
                         _pad_remaining_steps(run, StepStatus.FAILED,
                                              on_step_complete, last_screenshot_b64)
@@ -654,6 +672,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # (stale viewport math).
                     tool_args["x"] = cr["x"]
                     tool_args["y"] = cr["y"]
+                    # REQ-420: capture the live marker-visible screenshot so
+                    # the upcoming done(pass)/done(fail) _record_step call
+                    # can persist it as evidence for the dashboard's Marker
+                    # thumbnail. The marker is currently HIDDEN on the page
+                    # (_confirm_click_position's try/finally), but the
+                    # captured screenshot from the last confirmation round
+                    # IS the one with the marker visible.
+                    last_marker_b64 = cr.get("last_screenshot_b64")
                     image_width = cr["image_width"]
                     image_height = cr["image_height"]
                     viewport_width = cr["viewport_width"]
@@ -711,7 +737,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if not step_done:
                     _record_step(run, step_idx, step_text[:40], {},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
-                                 verification_method="max_attempts")
+                                 verification_method="max_attempts",
+                                 marker_screenshot_b64=last_marker_b64)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} exceeded max attempts"
@@ -771,7 +798,8 @@ def _pad_remaining_steps(run, terminal_status, on_step_complete=None,
 
 def _record_step(run, iteration, tool_name, tool_args, status,
                  on_step_complete, screenshot_b64=None, reasoning=None,
-                 extra=None, verification_method=None):
+                 extra=None, verification_method=None,
+                 marker_screenshot_b64=None):
     """Record a step result with full evidence.
 
     verification_method: one of VERIFICATION_METHODS (REQ-036). Recorded in
@@ -779,6 +807,11 @@ def _record_step(run, iteration, tool_name, tool_args, status,
     extra: optional dict merged into result_data (used for REQ-035's click
     coordinates and other audit fields). If extra also has
     verification_method, the explicit kwarg wins.
+    marker_screenshot_b64: REQ-420 — the LIVE marker-visible screenshot
+    captured by the REQ-052 confirmation loop (cr["last_screenshot_b64"]).
+    When provided, takes priority over the REQ-049 synthetic red-dot
+    overlay built from screenshot_b64. Either way, the result ends up in
+    evidence["marker_screenshot"] for the dashboard's Marker thumbnail.
     """
     if verification_method is not None and verification_method not in VERIFICATION_METHODS:
         raise ValueError(
@@ -805,26 +838,38 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         step_result.result_data["evidence"] = {
             "before_screenshot": f"data:image/png;base64,{screenshot_b64}",
         }
-        # REQ-049: overlay a red ring at the AI's raw click coords so
-        # missed-click investigations become single-screenshot — "is the
-        # dot on the target or not?" Only for click/type_text steps where
-        # both x and y are explicitly provided in tool_args (including 0,
-        # which is a valid pixel position even if rare in real UIs). Other
-        # tools (wait, navigate, scroll, done, stuck) have no meaningful
-        # click point to mark and won't satisfy this condition.
-        # NOTE: uses `is not None` rather than truthiness so a literal
-        # click at (0, 0) — top-left of the viewport — is still annotated.
-        if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+        # REQ-420: prefer the LIVE marker-visible screenshot (from REQ-052
+        # confirmation loop) over the synthetic red-dot overlay. The live
+        # marker shows the actual rendered position on the actual page,
+        # capturing any layout shifts that happened between the AI's
+        # screenshot and the click. Fall back to REQ-049 synthetic overlay
+        # when no live marker is available.
+        if marker_screenshot_b64:
+            step_result.result_data["evidence"]["marker_screenshot"] = (
+                f"data:image/png;base64,{marker_screenshot_b64}"
+            )
+        elif tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+            # REQ-049: synthetic red-ring overlay at the AI's raw click
+            # coords. Only for click/type_text steps with explicit x/y
+            # (including 0, which is a valid pixel position even if rare
+            # in real UIs). Other tools (wait, navigate, scroll, done,
+            # stuck) have no meaningful click point to mark.
+            # NOTE: uses `is not None` rather than truthiness so a literal
+            # click at (0, 0) — top-left of the viewport — is still annotated.
             ax = tool_args.get("x")
             ay = tool_args.get("y")
             if ax is not None and ay is not None:
                 try:
                     annotated = _overlay_target_dot(
                         base64.b64decode(screenshot_b64), ax, ay)
-                    step_result.result_data["evidence"]["ai_target_screenshot"] = (
-                        "data:image/png;base64,"
-                        + base64.b64encode(annotated).decode("ascii")
-                    )
+                    annotated_b64 = base64.b64encode(annotated).decode("ascii")
+                    overlay_url = f"data:image/png;base64,{annotated_b64}"
+                    # REQ-420: unified under marker_screenshot so the
+                    # dashboard's single "Marker" cell renders for both
+                    # live-marker and synthetic-overlay sources.
+                    step_result.result_data["evidence"]["marker_screenshot"] = overlay_url
+                    # Keep legacy key for any consumer that still reads it.
+                    step_result.result_data["evidence"]["ai_target_screenshot"] = overlay_url
                 except Exception as exc:
                     logger.warning("REQ-049 overlay skipped: %s", exc)
     if reasoning:

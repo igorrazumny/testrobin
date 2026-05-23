@@ -13,7 +13,7 @@ class StepEvidence:
 
     __slots__ = ("step_number", "intent", "action_type", "target", "value",
                  "expected_result", "actual_status", "error",
-                 "before_screenshot", "after_screenshot",
+                 "before_screenshot", "after_screenshot", "marker_screenshot",
                  "before_dom_summary", "after_dom_summary",
                  "started_at", "finished_at",
                  "screenshot_hashes", "hitl_intervention")
@@ -29,6 +29,10 @@ class StepEvidence:
         self.error = None
         self.before_screenshot = None  # base64 PNG data URL
         self.after_screenshot = None
+        # REQ-420: "where the AI was targeting" — either REQ-052's live
+        # Shadow-DOM marker-visible screenshot, or REQ-049's synthetic
+        # red-dot overlay fallback. Single unified field for the dashboard.
+        self.marker_screenshot = None
         self.before_dom_summary = None
         self.after_dom_summary = None
         self.started_at = None
@@ -48,6 +52,7 @@ class StepEvidence:
             "error": self.error,
             "has_before_screenshot": self.before_screenshot is not None,
             "has_after_screenshot": self.after_screenshot is not None,
+            "has_marker_screenshot": self.marker_screenshot is not None,
             "before_dom_summary": self.before_dom_summary,
             "after_dom_summary": self.after_dom_summary,
             "started_at": self.started_at,
@@ -94,6 +99,14 @@ class EvidenceRecord:
         evidence = result_data.get("evidence", {})
         ev.before_screenshot = evidence.get("before_screenshot")
         ev.after_screenshot = evidence.get("after_screenshot")
+        # REQ-420: marker_screenshot — preferred source is REQ-052's live
+        # marker-visible screenshot (set by orchestrator from
+        # cr["last_screenshot_b64"]); falls back to REQ-049's synthetic
+        # red-dot overlay (ai_target_screenshot) when no live marker ran.
+        ev.marker_screenshot = (
+            evidence.get("marker_screenshot")
+            or evidence.get("ai_target_screenshot")
+        )
         ev.before_dom_summary = evidence.get("before_dom")
         ev.after_dom_summary = evidence.get("after_dom")
 
@@ -102,6 +115,8 @@ class EvidenceRecord:
             ev.screenshot_hashes["before"] = _hash_data_url(ev.before_screenshot)
         if ev.after_screenshot:
             ev.screenshot_hashes["after"] = _hash_data_url(ev.after_screenshot)
+        if ev.marker_screenshot:
+            ev.screenshot_hashes["marker"] = _hash_data_url(ev.marker_screenshot)
 
         self.steps.append(ev)
         return ev
