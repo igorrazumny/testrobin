@@ -85,14 +85,50 @@ async function connect() {
             } else {
               testTabId = tab.id;
             }
-            // Settle: chrome.windows.create returns before the window is
-            // fully ready to accept update/capture/scripting calls.
-            await new Promise(r => setTimeout(r, 200));
+            if (!testTabId) {
+              throw new Error("REQ-062: chrome.windows.create returned no tab");
+            }
+            // REQ-062: wait for the tab to be capture-ready by
+            // observing chrome.tabs.onUpdated status==="complete" rather than
+            // a hardcoded 200ms sleep. about:blank typically loads instantly,
+            // but this is the structurally correct way to know "ready."
+            // Safety timeout: 2s — if Chrome never fires "complete," proceed
+            // anyway so the run can attempt its first screenshot.
+            await new Promise((resolve) => {
+              let resolved = false;
+              const done = () => {
+                if (resolved) return;
+                resolved = true;
+                chrome.tabs.onUpdated.removeListener(listener);
+                resolve();
+              };
+              function listener(updTabId, info) {
+                if (updTabId === testTabId && info.status === "complete") {
+                  done();
+                }
+              }
+              // Check current status first — about:blank may already be complete
+              chrome.tabs.get(testTabId).then((t) => {
+                if (t.status === "complete") {
+                  done();
+                } else {
+                  chrome.tabs.onUpdated.addListener(listener);
+                }
+              }).catch(done);
+              setTimeout(done, 2000);
+            });
             console.log("[TestRobin] REQ-062: test window opened",
                         "windowId=" + testWindowId, "tabId=" + testTabId);
           } catch (err) {
+            // Don't leave runReady in a "rejected forever" state — handlers
+            // await it. Notify backend; clear IDs so downstream handlers
+            // get clean no_test_tab errors instead of hanging.
             remoteLog("error", "REQ-062 start_run window create failed:", err.message);
-            throw err;
+            testWindowId = null;
+            testTabId = null;
+            sendToBackend({ type: "run_aborted", reason: "window_create_failed", error: err.message });
+            // Re-resolve (not re-reject) so awaiters proceed and individually
+            // fail-fast on testTabId === null rather than awaiting forever.
           }
         })();
         return;
@@ -339,9 +375,12 @@ function routeToContentScript(msg) {
 // load; we just ignore it.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "set_active_tab") {
-    // REQ-062: no-op. Acknowledged so content.js doesn't error,
-    // but the dashboard tab id is not stored anywhere.
-    sendResponse({ ok: false, reason: "deprecated_req062" });
+    // REQ-062: no-op. content.js auto-fires this on every page load
+    // (legacy from REQ-038 recovery). We respond ok:true so content.js
+    // treats it as a normal acknowledgement rather than an error to log.
+    // The dashboard tab id is intentionally not stored — testTabId is
+    // set ONLY by start_run's chrome.windows.create.
+    sendResponse({ ok: true, note: "deprecated_req062" });
     return;
   }
 
