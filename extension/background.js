@@ -507,8 +507,22 @@ function captureScreenshot() {
 async function _doCaptureScreenshot() {
   if (!testTabId || !testWindowId) return null;
   try {
-    // REQ-062: testTabId is the only tab in testWindowId, so it's always
-    // active in its window. No chrome.tabs.update needed.
+    // REQ-062: chrome.tabs.captureVisibleTab refuses to
+    // capture the about:blank initial URL of the test window — it reports
+    // tab.url as "" and the <all_urls> permission doesn't match. This is
+    // a Chrome platform constraint, not a state-machine bug. Detect the
+    // unloadable URL pre-emptively and synthesize a blank PNG; the agent
+    // sees "blank" + the step's instruction (typically "Navigate to URL")
+    // and emits navigate, after which the tab has a real https URL and
+    // captureVisibleTab works normally.
+    const tab = await chrome.tabs.get(testTabId);
+    if (!tab.url || tab.url === "about:blank" || tab.url.startsWith("chrome://")) {
+      remoteLog("info", "captureVisibleTab not applicable to '" + (tab.url || "") +
+                "'; returning synthetic blank PNG");
+      const blank = await makeBlankPng(tab.width || 1024, tab.height || 768);
+      await new Promise(r => setTimeout(r, 1200));
+      return blank;
+    }
     // REQ-048: capture the test window explicitly (never null = "current focused").
     const dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
       format: "png",
@@ -522,6 +536,31 @@ async function _doCaptureScreenshot() {
     await new Promise(r => setTimeout(r, 1200));
     return null;
   }
+}
+
+// REQ-062: synthesize a blank white PNG for the agent's
+// step-1 screenshot when the test window is still on about:blank
+// (Chrome refuses to captureVisibleTab that URL). MV3 service workers
+// have OffscreenCanvas + Blob.arrayBuffer; FileReader is unavailable.
+async function makeBlankPng(width, height) {
+  const w = Math.max(1, Math.min(2048, Math.floor(width)));
+  const h = Math.max(1, Math.min(2048, Math.floor(height)));
+  const canvas = new OffscreenCanvas(w, h);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, w, h);
+  const blob = await canvas.convertToBlob({ type: "image/png" });
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  // btoa needs a binary string, not Uint8Array directly. Use chunking
+  // to avoid stack overflow on large arrays (defensive — 2048x2048
+  // would be ~4MB which is over the safe arg-spread threshold).
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return "data:image/png;base64," + btoa(binary);
 }
 
 // --- Vision-Only Input via Chrome DevTools Protocol ---
