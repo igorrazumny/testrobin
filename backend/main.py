@@ -1376,15 +1376,27 @@ def get_evidence_json(run_id: str):
 
 @app.get("/evidence/{run_id}/screenshots/{step_num}/{phase}")
 def get_screenshot(run_id: str, step_num: int, phase: str):
-    """Get a screenshot image for a specific step (before or after)."""
-    if phase not in ("before", "after"):
-        return {"error": "Phase must be 'before' or 'after'"}
+    """Get a screenshot image for a specific step.
+
+    Phases (REQ-420 added 'marker'):
+      - before: state right before the action
+      - after: state right after the action
+      - marker: where the AI was targeting (REQ-052 live marker-visible
+        screenshot, or REQ-049 synthetic red-dot overlay fallback)
+    """
+    if phase not in ("before", "after", "marker"):
+        return {"error": "Phase must be 'before', 'after', or 'marker'"}
     record = active_evidence.get(run_id)
     if not record:
         return {"error": "No evidence"}
     for s in record.steps:
         if s.step_number == step_num:
-            shot = s.before_screenshot if phase == "before" else s.after_screenshot
+            if phase == "before":
+                shot = s.before_screenshot
+            elif phase == "after":
+                shot = s.after_screenshot
+            else:
+                shot = s.marker_screenshot
             if shot and "," in shot:
                 b64_data = shot.split(",", 1)[1]
                 return Response(
