@@ -903,6 +903,46 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
 _ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")
 
 
+def _extract_label(reply: str, key_regex: str) -> str:
+    """REQ-421: extract the value following 'row:' or 'col(umn):' from the
+    AI's confirmation reply. Case-insensitive; tolerant of leading/trailing
+    whitespace and asterisks/dashes the AI sometimes adds for emphasis.
+
+    Returns the label stripped, or empty string if not found.
+    """
+    pattern = re.compile(
+        rf"^\s*[\*\-]*\s*{key_regex}\s*[:\-]\s*(.+?)\s*$",
+        re.IGNORECASE | re.MULTILINE,
+    )
+    m = pattern.search(reply)
+    if not m:
+        return ""
+    # Strip wrapping quotes/asterisks the AI may add ("Rarely" or **Rarely**)
+    val = m.group(1).strip()
+    return val.strip("'\"*` ").strip()
+
+
+def _extract_verdict(reply_lower: str) -> str:
+    """REQ-421: extract the verdict line from the AI's confirmation reply.
+
+    Looks for a standalone 'confirm' (not as part of e.g. 'confirmed' inside
+    another word) or 'adjust X Y'. Returns 'confirm', 'adjust', or '' if
+    neither pattern is clearly present.
+    """
+    # Look at each line; the verdict is typically the last non-empty line
+    # after row: and column: lines.
+    for line in reversed([ln.strip() for ln in reply_lower.split("\n")]):
+        if not line:
+            continue
+        # Strip leading bullet/dash punctuation
+        bare = line.lstrip("*-•").strip()
+        if bare.startswith("confirm"):
+            return "confirm"
+        if bare.startswith("adjust"):
+            return "adjust"
+    return ""
+
+
 async def _confirm_click_position(
     ai_x, ai_y, target_desc, step_text,
     image_width, image_height, viewport_width, viewport_height,
@@ -1012,19 +1052,37 @@ async def _confirm_click_position(
             cur_vp_h = vp.get("height", cur_vp_h)
             # 5. Ask AI to confirm or adjust.
             confirm_system = (
-                "You are TestRobin's pre-click confirmation reviewer. Reply terse.\n"
+                "You are TestRobin's pre-click confirmation reviewer.\n"
                 f"The screenshot shows a dashed red ring at the proposed click location.\n"
                 f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
             )
+            # REQ-421 phase 1: evidence-based confirmation. The previous prompt
+            # ("does the ring land on the target?") let the AI pattern-match
+            # "confirm" without actually reading the surrounding labels —
+            # verified by the 2026-05-23 matrix test where the ring was on
+            # the Monthly column when asked for Rarely and the AI confirmed
+            # anyway. The new prompt requires the AI to FIRST state the row
+            # label and column header (the falsifiable intermediate evidence)
+            # BEFORE issuing the verdict, then the backend substring-checks
+            # both against the target description. The AI cannot produce
+            # "confirm" without putting checkable claims on record first.
             confirm_user = (
                 f"For step: {step_text}\n\n"
-                f"You proposed clicking at the position now marked with a dashed red ring "
-                f"(target: {target_desc!r}).\n\n"
-                f"Look at the screenshot. Does the dashed red ring land on the {target_desc!r}?\n\n"
-                f"Reply with EXACTLY ONE of these formats (no other words):\n"
-                f"  confirm\n"
-                f"  adjust X Y    (X and Y are integers in SCREENSHOT pixel space; "
-                f"e.g. \"adjust 1180 540\" if the ring should move there)"
+                f"You proposed clicking at the position now marked with a dashed "
+                f"red ring (target: {target_desc!r}).\n\n"
+                f"Reply in EXACTLY this format (three lines, no other text):\n"
+                f"  row: <the row label nearest the red ring>\n"
+                f"  column: <the column header directly above the red ring, "
+                f"or 'n/a' if this UI has no columns>\n"
+                f"  <verdict>\n\n"
+                f"where <verdict> is EITHER:\n"
+                f"  confirm        — if and only if BOTH the row and column "
+                f"you just stated match what the step asks for\n"
+                f"  adjust X Y     — X and Y are integers in SCREENSHOT pixel "
+                f"space; e.g. \"adjust 1180 540\" moves the ring there\n\n"
+                f"DO NOT issue \"confirm\" unless the row AND column you wrote "
+                f"above exactly match what the step requires. If they don't "
+                f"match, write \"adjust X Y\" pointing to the correct cell."
             )
             messages = [
                 {"role": "system", "content": confirm_system},
@@ -1045,7 +1103,7 @@ async def _confirm_click_position(
                     headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
                              "Content-Type": "application/json"},
                     json={"messages": messages, "model": AGENT_MODEL,
-                          "max_completion_tokens": 30},
+                          "max_completion_tokens": 200},
                     timeout=60,
                 ))
             except Exception as exc:
@@ -1061,15 +1119,52 @@ async def _confirm_click_position(
                         "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
                         "last_screenshot_b64": last_screenshot_b64}
             reply = (resp.json().get("choices", [{}])[0]
-                     .get("message", {}).get("content", "") or "").strip().lower()
+                     .get("message", {}).get("content", "") or "").strip()
+            reply_lower = reply.lower()
             logger.info("REQ-052 round %d at (%d,%d): %r",
-                        round_idx, current_x, current_y, reply[:80])
-            if reply.startswith("confirm"):
-                return {"confirmed": True, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            m = _ADJUST_RE.match(reply)
+                        round_idx, current_x, current_y, reply[:200])
+
+            # REQ-421 phase 1: parse evidence-based reply. Expected three-line
+            # format: "row: X", "column: Y", verdict (confirm | adjust X Y).
+            # Backend substring-checks the AI's stated row + column against
+            # step_text (case-insensitive); if the AI issued "confirm" but
+            # the evidence doesn't match the step, REJECT the confirm and
+            # treat as adjust-without-coords (continue with current coords;
+            # next round gives the AI another chance with the same marker).
+            ai_row = _extract_label(reply, "row")
+            ai_col = _extract_label(reply, "col(?:umn)?")
+            verdict = _extract_verdict(reply_lower)
+
+            step_lower = (step_text or "").lower()
+            row_match = bool(ai_row) and ai_row.lower() in step_lower
+            col_match = bool(ai_col) and (
+                ai_col.lower() == "n/a" or ai_col.lower() in step_lower
+            )
+
+            if verdict == "confirm":
+                if row_match and col_match:
+                    logger.info(
+                        "REQ-421 round %d: confirm accepted (row=%r col=%r)",
+                        round_idx, ai_row, ai_col)
+                    return {"confirmed": True, "x": current_x, "y": current_y,
+                            "image_width": cur_img_w, "image_height": cur_img_h,
+                            "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
+                            "last_screenshot_b64": last_screenshot_b64}
+                # REQ-421: AI confirmed but evidence doesn't substring-match
+                # step_text. Reject and continue the loop (gives AI another
+                # round to actually look). This is the case that catches the
+                # 2026-05-23 Monthly-vs-Rarely off-by-one.
+                logger.warning(
+                    "REQ-421 round %d: REJECTED confirm — evidence mismatch "
+                    "(ai_row=%r row_in_step=%s, ai_col=%r col_in_step=%s); "
+                    "treating as adjust, retrying same position",
+                    round_idx, ai_row, row_match, ai_col, col_match)
+                # Continue loop with current coords; AI may correct itself
+                # next round, or we exhaust MAX_CONFIRMATION_ROUNDS and
+                # abort with confirmation_unverified.
+                continue
+
+            m = _ADJUST_RE.search(reply_lower)
             if m:
                 new_x, new_y = int(m.group(1)), int(m.group(2))
                 # Clamp to current image bounds.
