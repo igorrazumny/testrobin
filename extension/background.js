@@ -1,17 +1,32 @@
 /**
  * TestRobin Background Service Worker
  *
+ * REQ-062: extension owns a dedicated test-window from start_run.
+ * The window's testWindowId + testTabId are the ONLY surface identifiers
+ * for the run — used for chrome.tabs.captureVisibleTab, CDP click/type,
+ * Shadow-DOM marker injection, and content-script injection. The
+ * dashboard tab is no longer tracked by the extension; activeTabId /
+ * runLocked / set_active_tab listener / recoverActiveTabId all deleted.
+ *
  * Manages WebSocket connection to backend and routes messages
- * between backend and content scripts.
+ * between backend and the run-owned test tab.
  */
 
 const DEFAULT_WS_URL = "wss://testrobin.9robots.ai/ws";
 
 let ws = null;
-let activeTabId = null;
 let sessionId = crypto.randomUUID();
 let intentionalDisconnect = false;
-let runLocked = false;  // When true, reject set_active_tab from content scripts
+
+// REQ-062: per-run window ownership. Both null between runs.
+let testWindowId = null;
+let testTabId = null;
+
+// REQ-062: runReady is a promise that resolves once start_run's
+// chrome.windows.create completes. All action handlers await this so
+// messages arriving between start_run and window-create wait for the
+// tab to exist rather than failing with no_active_tab.
+let runReady = Promise.resolve();
 
 async function getWsUrl() {
   try {
@@ -33,19 +48,9 @@ async function connect() {
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
-    // remoteLog starts working after ws is open
-    setTimeout(() => remoteLog("info", "Extension connected, activeTabId:", activeTabId), 500);
+    setTimeout(() => remoteLog("info", "Extension connected, testTabId:", testTabId), 500);
     sendToBackend({ type: "register", session_id: sessionId });
     updateStatusDot("#4CAF50");
-    // REQ-038: after reconnect (e.g., post-deploy revision swap), the
-    // service worker may have been unloaded and content scripts haven't
-    // re-fired set_active_tab. Probe for an active tab so the next
-    // take_screenshot has a valid target without user-initiated reconnect.
-    if (!runLocked && !activeTabId) {
-      recoverActiveTabId().then((id) => {
-        if (id) remoteLog("info", "Reconnect recovered activeTabId:", id);
-      }).catch(() => {});
-    }
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
     globalThis._keepAlive = setInterval(() => {
@@ -59,52 +64,107 @@ async function connect() {
     try {
       const msg = JSON.parse(event.data);
       remoteLog("info", "Received from backend:", msg.type, msg.step != null ? `step=${msg.step}` : "");
-      // Lock activeTabId during a run to prevent hijacking.
-      // Always lock unconditionally — even if activeTabId is null now,
-      // navigate (openAndActivateTab) will set it, and the lock must
-      // already be active to prevent content scripts from overriding it.
+
+      // REQ-062: on start_run, open the dedicated test window. All
+      // downstream action handlers await runReady so messages that arrive
+      // between start_run and chrome.windows.create completion are
+      // serialized correctly.
       if (msg.type === "start_run") {
-        runLocked = true;
-        // REQ-051 HOTFIX 2026-05-23: reset activeTabId so the FIRST navigate
-        // of the run always takes the chrome.windows.create (new-window)
-        // branch in openAndActivateTab(). Without this reset, activeTabId
-        // is leftover from the popup Connect flow (it points at the
-        // dashboard tab itself, set via set_active_tab). The "reuse run-
-        // window tab" branch then hijacks the dashboard tab, navigating it
-        // to the test URL — exactly the symptom reported 2026-05-23:
-        // "the main testrobin window was replaced by the linked page."
-        // The reset is safe: there's no run-window yet at start_run, so
-        // there's nothing to lose. Subsequent navigates within this run
-        // reuse the run-window's tab id (set by openAndActivateTab itself).
-        activeTabId = null;
-        console.log("[TestRobin] Run started — activeTabId reset, lock active");
+        runReady = (async () => {
+          try {
+            const win = await chrome.windows.create({
+              url: "about:blank",
+              focused: true,
+              type: "normal",
+            });
+            testWindowId = win.id;
+            const tab = (win.tabs && win.tabs[0]) || null;
+            if (!tab) {
+              const tabs = await chrome.tabs.query({ windowId: win.id });
+              testTabId = tabs && tabs[0] ? tabs[0].id : null;
+            } else {
+              testTabId = tab.id;
+            }
+            if (!testTabId) {
+              throw new Error("REQ-062: chrome.windows.create returned no tab");
+            }
+            // REQ-062: wait for the tab to be capture-ready by
+            // observing chrome.tabs.onUpdated status==="complete" rather than
+            // a hardcoded 200ms sleep. about:blank typically loads instantly,
+            // but this is the structurally correct way to know "ready."
+            // Safety timeout: 2s — if Chrome never fires "complete," proceed
+            // anyway so the run can attempt its first screenshot.
+            await new Promise((resolve) => {
+              let resolved = false;
+              const done = () => {
+                if (resolved) return;
+                resolved = true;
+                chrome.tabs.onUpdated.removeListener(listener);
+                resolve();
+              };
+              function listener(updTabId, info) {
+                if (updTabId === testTabId && info.status === "complete") {
+                  done();
+                }
+              }
+              // Check current status first — about:blank may already be complete
+              chrome.tabs.get(testTabId).then((t) => {
+                if (t.status === "complete") {
+                  done();
+                } else {
+                  chrome.tabs.onUpdated.addListener(listener);
+                }
+              }).catch(done);
+              setTimeout(done, 2000);
+            });
+            console.log("[TestRobin] REQ-062: test window opened",
+                        "windowId=" + testWindowId, "tabId=" + testTabId);
+          } catch (err) {
+            // Don't leave runReady in a "rejected forever" state — handlers
+            // await it. Notify backend; clear IDs so downstream handlers
+            // get clean no_test_tab errors instead of hanging.
+            remoteLog("error", "REQ-062 start_run window create failed:", err.message);
+            testWindowId = null;
+            testTabId = null;
+            sendToBackend({ type: "run_aborted", reason: "window_create_failed", error: err.message });
+            // Re-resolve (not re-reject) so awaiters proceed and individually
+            // fail-fast on testTabId === null rather than awaiting forever.
+          }
+        })();
+        return;
       } else if (msg.type === "finish_run") {
-        runLocked = false;
-        // Defensive cleanup so the next run starts fresh even if start_run
-        // reset is ever skipped (it shouldn't be, but cheap insurance).
-        activeTabId = null;
-        console.log("[TestRobin] Run finished — activeTabId cleared, lock released");
+        // Clear the run-owned IDs; leave the window open for user inspection.
+        console.log("[TestRobin] Run finished — test window left open for inspection",
+                    "windowId=" + testWindowId, "tabId=" + testTabId);
+        testWindowId = null;
+        testTabId = null;
+        return;
       }
 
-      // Handle navigate directly in background — no content script needed
+      // Handle navigate directly in background — no content script needed.
+      // REQ-062: navigate is now a simple update of the run-owned tab.
       if (msg.type === "execute_action" && msg.action && msg.action.action_type === "navigate") {
         const target = msg.action.target || "";
         const urlMatch = target.match(/https?:\/\/[^\s"']+/);
         const url = urlMatch ? urlMatch[0] : target;
         console.log("[TestRobin] Navigate (background):", url);
-        openAndActivateTab(url).then((tabId) => {
-          sendToBackend({
-            source: "content", type: "action_result",
-            step: msg.step || 0,
-            data: { status: "done", action_type: "navigate", url, note: "opened via background" }
-          });
-        }).catch((err) => {
-          sendToBackend({
-            source: "content", type: "action_result",
-            step: msg.step || 0,
-            data: { status: "failed", action_type: "navigate", error: err.message }
-          });
-        });
+        (async () => {
+          try {
+            await runReady;
+            await openAndActivateTab(url);
+            sendToBackend({
+              source: "content", type: "action_result",
+              step: msg.step || 0,
+              data: { status: "done", action_type: "navigate", url, note: "opened via background" }
+            });
+          } catch (err) {
+            sendToBackend({
+              source: "content", type: "action_result",
+              step: msg.step || 0,
+              data: { status: "failed", action_type: "navigate", error: err.message }
+            });
+          }
+        })();
         return;
       }
 
@@ -114,44 +174,44 @@ async function connect() {
         const stepNum = msg.step || 0;
         const x = msg.x, y = msg.y;
         remoteLog("info", `${msg.type} at (${x}, ${y}) via DevTools Protocol`);
-        handleInputAction(msg).then((result) => {
-          sendToBackend({
-            source: "content", type: "action_result",
-            step: stepNum, data: result,
-          });
-        }).catch(async (err) => {
-          // Debugger detached — re-attach and retry once
-          if (err.message && err.message.includes("not attached")) {
-            remoteLog("warn", "Debugger detached, re-attaching and retrying");
-            debuggerAttached = null;
-            try {
-              const result = await handleInputAction(msg);
-              sendToBackend({ source: "content", type: "action_result", step: stepNum, data: result });
-              return;
-            } catch (retryErr) {
-              remoteLog("error", "Retry failed:", retryErr.message);
+        (async () => {
+          try {
+            await runReady;
+            const result = await handleInputAction(msg);
+            sendToBackend({
+              source: "content", type: "action_result",
+              step: stepNum, data: result,
+            });
+          } catch (err) {
+            if (err.message && err.message.includes("not attached")) {
+              remoteLog("warn", "Debugger detached, re-attaching and retrying");
+              debuggerAttached = null;
+              try {
+                const result = await handleInputAction(msg);
+                sendToBackend({ source: "content", type: "action_result", step: stepNum, data: result });
+                return;
+              } catch (retryErr) {
+                remoteLog("error", "Retry failed:", retryErr.message);
+              }
             }
+            sendToBackend({
+              source: "content", type: "action_result",
+              step: stepNum,
+              data: { status: "failed", action_type: msg.type, error: err.message },
+            });
           }
-          sendToBackend({
-            source: "content", type: "action_result",
-            step: stepNum,
-            data: { status: "failed", action_type: msg.type, error: err.message },
-          });
-        });
+        })();
         return;
       }
 
-      // REQ-052: forward show_marker / hide_marker to the active tab's
-      // content script. The marker is pure visualization (Shadow DOM,
-      // pointer-events:none, MutationObserver-protected); the backend
-      // uses it to ask the AI to confirm a proposed click position before
-      // dispatching the actual CDP click.
+      // REQ-052: forward show_marker / hide_marker to the run-owned tab.
       if (msg.type === "show_marker" || msg.type === "hide_marker") {
         const stepNum = msg.step || 0;
         const forwardToTab = async () => {
-          if (!activeTabId) { return { ok: false, error: "no_active_tab" }; }
+          await runReady;
+          if (!testTabId) { return { ok: false, error: "no_test_tab" }; }
           try {
-            const resp = await chrome.tabs.sendMessage(activeTabId, msg);
+            const resp = await chrome.tabs.sendMessage(testTabId, msg);
             return resp || { ok: true };
           } catch (err) {
             return { ok: false, error: String(err && err.message || err) };
@@ -166,44 +226,24 @@ async function connect() {
         return;
       }
 
-      // Handle take_screenshot in background if content script not ready
+      // REQ-062: take_screenshot reads the run-owned tab. No active-tab
+      // probing, no recoverActiveTabId — testTabId is the only target.
       if (msg.type === "take_screenshot") {
         const stepNum = msg.step || 0;
-
-        // REQ-038: validate activeTabId; recover if stale.
-        const validateAndCapture = async () => {
-          if (activeTabId) {
-            try {
-              await chrome.tabs.get(activeTabId);  // throws if tab gone
-            } catch {
-              remoteLog("warn", "activeTabId", activeTabId, "is stale; recovering");
-              activeTabId = null;
-            }
-          }
-          if (!activeTabId) {
-            await recoverActiveTabId();
-          }
-          if (!activeTabId) {
-            // No recoverable tab — send a clean failure so the backend
-            // doesn't have to wait the full 15s screenshot timeout.
-            remoteLog("error", "take_screenshot: no active tab available");
+        (async () => {
+          await runReady;
+          if (!testTabId) {
+            remoteLog("error", "take_screenshot: no test tab (run not started?)");
             sendToBackend({
               source: "content", type: "screenshot_result",
               step: stepNum,
-              data: { error: "no_active_tab", screenshot: null, viewport: {} },
+              data: { error: "no_test_tab", screenshot: null, viewport: {} },
             });
             return;
           }
-          // Try content script first, fall back to background capture.
-          try {
-            await chrome.tabs.sendMessage(activeTabId, msg);
-            return;  // content script handled it
-          } catch {
-            remoteLog("info", "Content script not ready, capturing from background");
-          }
           try {
             const dataUrl = await captureScreenshot();
-            const tab = await chrome.tabs.get(activeTabId);
+            const tab = await chrome.tabs.get(testTabId);
             sendToBackend({
               source: "content", type: "screenshot_result",
               step: stepNum,
@@ -211,9 +251,7 @@ async function connect() {
                 screenshot: dataUrl,
                 // REQ-048: tab.width/height are CSS pixels (Chrome reports them
                 // that way). Hardcoded devicePixelRatio:2 was removed — backend
-                // now reads the actual PNG dimensions from the captured bytes
-                // and translates coordinates accordingly, so any DPR (1x/2x/3x)
-                // works correctly without assumptions baked in here.
+                // now reads actual PNG dimensions from the captured bytes.
                 viewport: { width: tab.width || 1024, height: tab.height || 768,
                             scrollX: 0, scrollY: 0 },
               }
@@ -226,29 +264,26 @@ async function connect() {
               data: { error: err.message, screenshot: null, viewport: {} },
             });
           }
-        };
-        validateAndCapture();
+        })();
         return;
       }
 
-      // REQ-037: query DOM ground truth for the currently-focused element.
-      // Runs scripting.executeScript in the active tab; on denial / no tab,
-      // returns {denied: true, reason}.
+      // REQ-037: query DOM ground truth for focused element in run-owned tab.
       if (msg.type === "query_focused_element") {
         const stepNum = msg.step || 0;
         (async () => {
-          if (!activeTabId) await recoverActiveTabId();
-          if (!activeTabId) {
+          await runReady;
+          if (!testTabId) {
             sendToBackend({
               source: "content", type: "query_focused_element_result",
               step: stepNum,
-              data: { denied: true, reason: "no_active_tab" },
+              data: { denied: true, reason: "no_test_tab" },
             });
             return;
           }
           try {
             const results = await chrome.scripting.executeScript({
-              target: { tabId: activeTabId },
+              target: { tabId: testTabId },
               func: () => {
                 const el = document.activeElement;
                 if (!el || el === document.body) {
@@ -294,7 +329,6 @@ async function connect() {
 
   ws.onclose = () => {
     console.log("[TestRobin] Disconnected from backend");
-    runLocked = false;  // Clear lock on disconnect
     updateStatusDot("#F44336");
     if (typeof _keepAlive !== "undefined") clearInterval(globalThis._keepAlive);
     if (!intentionalDisconnect) {
@@ -319,39 +353,34 @@ function sendToBackend(msg) {
 // Forward extension logs to backend via WebSocket
 function remoteLog(level, ...args) {
   const message = args.map(a => typeof a === "object" ? JSON.stringify(a) : String(a)).join(" ");
-  console[level](message); // still log locally
+  console[level](message);
   sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
 }
 
 // --- Content Script Communication ---
 
 function routeToContentScript(msg) {
-  if (!activeTabId) {
-    console.warn("[TestRobin] No active tab set, cannot route message");
+  if (!testTabId) {
+    console.warn("[TestRobin] No test tab set, cannot route message");
     return;
   }
-  chrome.tabs.sendMessage(activeTabId, msg).catch((err) => {
-    console.warn("[TestRobin] Failed to route to tab", activeTabId, ":", err.message);
+  chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
+    console.warn("[TestRobin] Failed to route to tab", testTabId, ":", err.message);
   });
 }
 
-// Listen for messages from content scripts and popup
+// Listen for messages from content scripts and popup.
+// REQ-062: set_active_tab is intentionally NOT handled — the extension
+// no longer tracks dashboard tabs. content.js may still send it on page
+// load; we just ignore it.
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "set_active_tab") {
-    // During a run, only popup (no sender.tab) and openAndActivateTab can change activeTabId
-    if (runLocked && sender.tab) {
-      console.log("[TestRobin] Ignoring set_active_tab from tab", sender.tab.id,
-                   "— run is active, activeTabId locked to", activeTabId);
-      sendResponse({ ok: false, reason: "run_locked" });
-      return;
-    }
-    activeTabId = sender.tab ? sender.tab.id : msg.tabId;
-    console.log("[TestRobin] Active tab set:", activeTabId);
-    // Re-inject content scripts to ensure fresh connection after extension reload
-    if (activeTabId) {
-      injectContentScripts(activeTabId);
-    }
-    sendResponse({ ok: true });
+    // REQ-062: no-op. content.js auto-fires this on every page load
+    // (legacy from REQ-038 recovery). We respond ok:true so content.js
+    // treats it as a normal acknowledgement rather than an error to log.
+    // The dashboard tab id is intentionally not stored — testTabId is
+    // set ONLY by start_run's chrome.windows.create.
+    sendResponse({ ok: true, note: "deprecated_req062" });
     return;
   }
 
@@ -372,7 +401,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     const isOpen = ws && ws.readyState === WebSocket.OPEN;
     sendResponse({
       connected: isOpen,
-      activeTabId: activeTabId,
+      testWindowId: testWindowId,
+      testTabId: testTabId,
       sessionId: sessionId,
     });
     return;
@@ -386,7 +416,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  // Navigate: open URL in new tab, wait for load, set as active tab
+  // Navigate: only valid inside an active run (testTabId must be set)
   if (msg.type === "open_and_activate") {
     openAndActivateTab(msg.url).then((tabId) => {
       sendResponse({ ok: true, tabId: tabId });
@@ -394,10 +424,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       console.error("[TestRobin] open_and_activate failed:", err);
       sendResponse({ ok: false, error: err.message });
     });
-    return true; // async response
+    return true;
   }
 
-  // Forward content script results to backend
   if (msg.source === "content") {
     sendToBackend(msg);
     sendResponse({ ok: true });
@@ -409,7 +438,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 async function injectContentScripts(tabId) {
   try {
-    // Check if content script is already alive on this tab
     const response = await chrome.tabs.sendMessage(tabId, { type: "ping" })
       .catch(() => null);
     if (response && response.type === "pong") {
@@ -432,73 +460,22 @@ async function injectContentScripts(tabId) {
 }
 
 // --- Tab Navigation ---
+// REQ-062: simplified to a plain tab update. The run-owned window/tab
+// were created at start_run; navigate just updates the existing tab's URL.
 
 async function openAndActivateTab(url) {
-  // REQ-051: navigate opens a DEDICATED NEW WINDOW per test run, not a
-  // new tab in the current window. Reasons (confirmed 2026-05-22):
-  //
-  //   1. Visibility: user can keep the dashboard window open AND watch
-  //      the test window simultaneously. With same-window-new-tab, the
-  //      test tab obscured the dashboard tab; switching back broke
-  //      captureVisibleTab because Chrome captures the currently-active
-  //      tab in the window (chasing focus + tabs.update rate limit).
-  //   2. Capture reliability: the test window has the form tab as its
-  //      only tab, always active there. captureVisibleTab(windowId)
-  //      always returns the form — no tab-swapping needed.
-  //   3. Isolation: the test window doesn't pollute the user's normal
-  //      browsing tabs; closing it after a run leaves no debris.
-  //   4. No hijacking: previous behavior reused any existing tab with
-  //      the same URL (e.g., if user had the form open in their normal
-  //      browsing, the test would commandeer it). New-window behavior
-  //      never touches the user's other tabs.
-  //
-  // Subsequent navigate steps within the SAME run reuse the run-window
-  // by updating activeTabId's URL — no more new windows per step.
-  // Stale activeTabId (window closed mid-run) falls back to a new window.
-  let tab;
-
-  // If activeTabId is set from earlier in this run, navigate that tab.
-  if (activeTabId) {
-    try {
-      const existingTab = await chrome.tabs.get(activeTabId);
-      await chrome.tabs.update(activeTabId, { url, active: true });
-      await chrome.windows.update(existingTab.windowId, { focused: true });
-      tab = await chrome.tabs.get(activeTabId);
-      console.log("[TestRobin] REQ-051: navigated existing run-tab",
-                  activeTabId, "to", url);
-    } catch (err) {
-      // Tab/window closed mid-run — fall through and open a fresh window.
-      console.warn("[TestRobin] REQ-051: stale activeTabId", activeTabId,
-                   "(", err && err.message, ") — opening new window");
-      activeTabId = null;
-    }
+  if (!testTabId) {
+    throw new Error("REQ-062: openAndActivateTab called before start_run created the test window");
   }
-
-  if (!activeTabId) {
-    // No run-window yet (first navigate, or fallback). Open dedicated
-    // NEW WINDOW for this run, isolated from the user's normal browsing.
-    const win = await chrome.windows.create({
-      url, focused: true, type: "normal",
-    });
-    tab = (win.tabs && win.tabs[0]) || null;
-    if (!tab) {
-      // Defensive: chrome.windows.create usually returns win.tabs[0].
-      // If not, find the new window's tab by windowId.
-      const tabs = await chrome.tabs.query({ windowId: win.id });
-      tab = tabs[0];
-    }
-    if (!tab) {
-      throw new Error("REQ-051: failed to create or locate run-window tab");
-    }
-    console.log("[TestRobin] REQ-051: opened dedicated run-window", win.id,
-                "tab", tab.id, "for", url);
-  }
-
+  await chrome.tabs.update(testTabId, { url, active: true });
+  await chrome.windows.update(testWindowId, { focused: true });
+  console.log("[TestRobin] REQ-062: navigated test tab", testTabId, "to", url);
   // Wait for the tab to finish loading
+  const tab = await chrome.tabs.get(testTabId);
   if (tab.status !== "complete") {
     await new Promise((resolve) => {
       function listener(tabId, info) {
-        if (tabId === tab.id && info.status === "complete") {
+        if (tabId === testTabId && info.status === "complete") {
           chrome.tabs.onUpdated.removeListener(listener);
           resolve();
         }
@@ -511,91 +488,53 @@ async function openAndActivateTab(url) {
       }, 15000);
     });
   }
-
-  // Set as active tab and inject content scripts
-  activeTabId = tab.id;
-  await injectContentScripts(tab.id);
+  await injectContentScripts(testTabId);
   // Allow page to settle (SPA hydration, React rendering, auth redirects)
   await new Promise(r => setTimeout(r, 2000));
-  console.log("[TestRobin] Tab ready, activeTabId =", activeTabId);
-  return tab.id;
+  console.log("[TestRobin] Tab ready, testTabId =", testTabId);
+  return testTabId;
 }
 
 // --- Screenshot Capture (serialized to avoid Chrome quota) ---
 
-// Chrome's MAX_CAPTURE_VISIBLE_TAB_CALLS_PER_SECOND is strict.
-// Serialize all captures through a single queue to guarantee spacing.
 let _captureQueue = Promise.resolve(null);
 
 function captureScreenshot() {
-  // Chain onto the queue so only one capture runs at a time
   _captureQueue = _captureQueue.then(() => _doCaptureScreenshot());
   return _captureQueue;
 }
 
 async function _doCaptureScreenshot() {
-  if (!activeTabId) return null;
+  if (!testTabId || !testWindowId) return null;
   try {
-    // Get the target tab's window ID so we capture the correct window
-    const tab = await chrome.tabs.get(activeTabId);
-    // REQ-059: only call chrome.tabs.update when the target tab is NOT
-    // already active in its window. Calling update() too rapidly (e.g. for
-    // two captures within a few hundred ms — which happens on every REQ-052
-    // confirmation loop) hits Chrome's "Tabs cannot be edited right now
-    // (user may be dragging a tab)" error even when no dragging is happening.
-    // Skipping the redundant update eliminates the most common path to that
-    // error. If we DO need to activate and it fails, retry once after a
-    // longer settle delay.
-    if (!tab.active) {
-      try {
-        await chrome.tabs.update(activeTabId, { active: true });
-        await new Promise(r => setTimeout(r, 200));
-      } catch (err) {
-        // "Tabs cannot be edited right now" — wait longer and retry once.
-        if (err && err.message && err.message.includes("Tabs cannot be edited")) {
-          remoteLog("warn", "tabs.update transient block, retrying after 500ms:", err.message);
-          await new Promise(r => setTimeout(r, 500));
-          await chrome.tabs.update(activeTabId, { active: true });
-          await new Promise(r => setTimeout(r, 200));
-        } else {
-          throw err;
-        }
-      }
-    }
-    // Capture the specific window (not null which uses "current" window)
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+    // REQ-062: testTabId is the only tab in testWindowId, so it's always
+    // active in its window. No chrome.tabs.update needed.
+    // REQ-048: capture the test window explicitly (never null = "current focused").
+    const dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
       format: "png",
     });
     // Mandatory cooldown after capture to stay within Chrome's quota
     await new Promise(r => setTimeout(r, 1200));
     return dataUrl;
   } catch (err) {
-    // REQ-059: surface the actual error to backend via remoteLog (was
-    // only console.error before — extension-side, invisible in prod logs).
     remoteLog("error", "Screenshot failed:", err && err.message || String(err));
     console.error("[TestRobin] Screenshot failed:", err);
-    // Cooldown even on failure to avoid hammering
     await new Promise(r => setTimeout(r, 1200));
     return null;
   }
 }
 
-// --- Status dot (small circle on icon corner) ---
-
 // --- Vision-Only Input via Chrome DevTools Protocol ---
-// NO DOM manipulation. Real browser input events at pixel coordinates.
 
-let debuggerAttached = null; // tabId of currently attached debugger
+let debuggerAttached = null;
 
 async function ensureDebugger(tabId) {
-  // Always try to attach — Chrome may have detached silently
   if (debuggerAttached === tabId) {
-    // Verify it's still attached by trying a harmless command
     try {
       await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression: "1" });
-      return; // still attached
+      return;
     } catch {
-      debuggerAttached = null; // was detached, re-attach
+      debuggerAttached = null;
     }
   }
   if (debuggerAttached && debuggerAttached !== tabId) {
@@ -611,27 +550,24 @@ async function cdpSend(method, params) {
 }
 
 async function handleInputAction(msg) {
-  if (!activeTabId) throw new Error("No active tab");
-  await ensureDebugger(activeTabId);
+  if (!testTabId) throw new Error("REQ-062: no test tab (run not started?)");
+  await ensureDebugger(testTabId);
 
   const x = msg.x, y = msg.y;
 
   if (msg.type === "click_at") {
-    // Real mouse click at coordinates
     await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
     await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
     return { status: "done", action_type: "click", x, y, note: "CDP mouse click" };
   }
 
   if (msg.type === "type_at") {
-    // Click to focus first (skip if coords are 0,0 — means "type at current focus")
     if (x > 0 || y > 0) {
       await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
       await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
       await new Promise(r => setTimeout(r, 200));
     }
 
-    // Type each character via real keyboard events
     const text = msg.value || "";
     for (const char of text) {
       await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", text: char, key: char, code: `Key${char.toUpperCase()}` });
@@ -641,63 +577,48 @@ async function handleInputAction(msg) {
   }
 
   if (msg.type === "clear_at") {
-    // Click to focus, select all, delete
     await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
     await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
     await new Promise(r => setTimeout(r, 100));
-    // Ctrl+A to select all
-    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2 }); // 2 = Ctrl
+    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2 });
     await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2 });
-    // Backspace to delete
     await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace" });
     await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace" });
     return { status: "done", action_type: "clear", note: "CDP select-all + delete" };
   }
 
   if (msg.type === "select_at") {
-    // Click to open dropdown, then type the value
     await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
     await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
     return { status: "done", action_type: "select", note: "CDP click (select needs vision for option location)" };
   }
 }
 
-// Clean up debugger and active tab when tab closes (REQ-038).
-// Without clearing activeTabId, a stale id survives across Cloud Run
-// revision swaps and the next take_screenshot fails with
-// "No tab with id: NNNN".
+// REQ-062: cleanup on tab close. If the test tab is closed mid-run
+// (e.g., user closes the window manually), clear IDs and let the
+// backend know via run_aborted so it doesn't hang waiting for actions.
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (debuggerAttached === tabId) {
     debuggerAttached = null;
   }
-  if (activeTabId === tabId && !runLocked) {
-    console.log("[TestRobin] activeTabId cleared — tab", tabId, "closed");
-    activeTabId = null;
+  if (testTabId === tabId) {
+    console.log("[TestRobin] REQ-062: test tab", tabId, "closed mid-run");
+    testTabId = null;
+    testWindowId = null;
+    sendToBackend({ type: "run_aborted", reason: "test_tab_closed" });
   }
 });
 
-// REQ-038: find an active tab to recover from a stale activeTabId.
-// Prefers the active tab in the focused window. Returns tabId or null.
-async function recoverActiveTabId() {
-  if (runLocked) return activeTabId;  // do not change locked tab mid-run
-  try {
-    const tabs = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    if (tabs && tabs.length > 0 && tabs[0].id) {
-      activeTabId = tabs[0].id;
-      remoteLog("info", "activeTabId recovered ->", activeTabId);
-      return activeTabId;
-    }
-    const anyActive = await chrome.tabs.query({ active: true });
-    if (anyActive && anyActive.length > 0 && anyActive[0].id) {
-      activeTabId = anyActive[0].id;
-      remoteLog("info", "activeTabId recovered (any window) ->", activeTabId);
-      return activeTabId;
-    }
-  } catch (err) {
-    remoteLog("error", "recoverActiveTabId failed:", err.message);
+// REQ-062: same handler at window level. If the user closes the entire
+// run-window (more common than just closing the tab), abort cleanly.
+chrome.windows.onRemoved.addListener((windowId) => {
+  if (testWindowId === windowId) {
+    console.log("[TestRobin] REQ-062: test window", windowId, "closed mid-run");
+    testTabId = null;
+    testWindowId = null;
+    sendToBackend({ type: "run_aborted", reason: "test_window_closed" });
   }
-  return null;
-}
+});
 
 function updateStatusDot(color) {
   const size = 32;
@@ -705,13 +626,11 @@ function updateStatusDot(color) {
   const canvas = new OffscreenCanvas(size, size);
   const ctx = canvas.getContext("2d");
 
-  // Load base icon, draw dot on top
   fetch(chrome.runtime.getURL("icons/icon32.png"))
     .then(r => r.blob())
     .then(blob => createImageBitmap(blob))
     .then(img => {
       ctx.drawImage(img, 0, 0, size, size);
-      // Small dot in bottom-right corner
       ctx.beginPath();
       ctx.arc(size - dotRadius - 1, size - dotRadius - 1, dotRadius, 0, 2 * Math.PI);
       ctx.fillStyle = color;
@@ -722,7 +641,6 @@ function updateStatusDot(color) {
       const imageData = ctx.getImageData(0, 0, size, size);
       chrome.action.setIcon({ imageData: { 32: imageData } });
     });
-  // Clear any badge text
   chrome.action.setBadgeText({ text: "" });
 }
 
