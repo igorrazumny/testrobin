@@ -210,6 +210,19 @@ async function connect() {
         const forwardToTab = async () => {
           await runReady;
           if (!testTabId) { return { ok: false, error: "no_test_tab" }; }
+          // REQ-432: defensively re-inject content scripts before forwarding.
+          // Google Forms (and other SPAs) transition pages via JS state
+          // changes that don't trigger our chrome.tabs.update inject hook,
+          // so the content script from page 1 may be missing on page 2.
+          // injectContentScripts is idempotent: pings first, only injects
+          // if no pong. Fast path when content script alive; safe-recovery
+          // when lost. Verified 2026-05-24 by failure on page 2 star click.
+          try {
+            await injectContentScripts(testTabId);
+          } catch (err) {
+            // Inject failure shouldn't block — fall through to sendMessage
+            // which will return a clean error if content script truly gone.
+          }
           try {
             const resp = await chrome.tabs.sendMessage(testTabId, msg);
             return resp || { ok: true };
