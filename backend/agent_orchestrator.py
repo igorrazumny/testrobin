@@ -116,7 +116,9 @@ VERIFICATION_METHODS = {
 # N=2 (initial proposal + 2 corrections). Anything
 # beyond this indicates fundamental UI-recognition failure; more rounds
 # waste tokens without helping.
-MAX_CONFIRMATION_ROUNDS = 2
+# REQ-429: bumped 2→5 (2026-05-24). With REQ-428 context, AI may need 2-3
+# adjusts to converge on a matrix column. Bounded cost (matrix/confused only).
+MAX_CONFIRMATION_ROUNDS = 5
 
 TOOLS = [
     {
@@ -1305,13 +1307,46 @@ async def _confirm_click_position(
                         ext_reply = (extract_resp.json().get("choices", [{}])[0]
                                      .get("message", {}).get("content", "") or "").strip()
                         if ext_reply and ext_reply.lower() != "none":
-                            extracted_context = (
-                                f"The columns of this matrix, in left-to-right "
-                                f"order, are: {ext_reply}"
-                            )
-                            logger.info(
-                                "REQ-428 round %d: extracted context = %r",
-                                round_idx, extracted_context)
+                            # REQ-429: parse headers + find target index in
+                            # step_text so AI jumps directly to target column.
+                            headers = [h.strip() for h in ext_reply.split(",") if h.strip()]
+                            target_idx = None
+                            target_name = None
+                            step_lower_for_match = (step_text or "").lower()
+                            for i, h in enumerate(headers):
+                                if h and h.lower() in step_lower_for_match:
+                                    target_idx = i
+                                    target_name = h
+                                    break
+                            if target_idx is not None:
+                                indexed = ", ".join(
+                                    f"{h}({i+1})" for i, h in enumerate(headers))
+                                extracted_context = (
+                                    f"TARGET COLUMN: '{target_name}' is column "
+                                    f"{target_idx + 1} of {len(headers)}. "
+                                    f"Columns from left to right with their "
+                                    f"indices: {indexed}. Move the click "
+                                    f"position so the marker lands in the "
+                                    f"center of column {target_idx + 1} "
+                                    f"('{target_name}'). Do NOT increment one "
+                                    f"column at a time — jump directly to the "
+                                    f"target column using its index and the "
+                                    f"known column count."
+                                )
+                                logger.info(
+                                    "REQ-429 round %d: target column '%s' = index %d of %d",
+                                    round_idx, target_name, target_idx + 1, len(headers))
+                            else:
+                                # REQ-428 fallback: no recognizable target
+                                # column name in step_text → just inject the
+                                # header list.
+                                extracted_context = (
+                                    f"The columns of this matrix, in left-to-right "
+                                    f"order, are: {ext_reply}"
+                                )
+                                logger.info(
+                                    "REQ-428 round %d: extracted context (no target match) = %r",
+                                    round_idx, extracted_context[:120])
                         else:
                             logger.warning(
                                 "REQ-428 round %d: no headers extracted (reply=%r)",
