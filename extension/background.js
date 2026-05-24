@@ -210,6 +210,24 @@ async function connect() {
         const forwardToTab = async () => {
           await runReady;
           if (!testTabId) { return { ok: false, error: "no_test_tab" }; }
+          // REQ-432: defensively re-inject content scripts before forwarding.
+          // Google Forms (and other SPAs) transition pages via JS state
+          // changes that don't trigger our chrome.tabs.update inject hook,
+          // so the content script from page 1 may be missing on page 2.
+          // injectContentScripts is idempotent: pings first, only injects
+          // if no pong. Fast path when content script alive; safe-recovery
+          // when lost. Verified 2026-05-24 by failure on page 2 star click.
+          try {
+            await injectContentScripts(testTabId);
+          } catch (err) {
+            // REQ-432: don't swallow silently. Log
+            // so a hung step can be diagnosed from extension console
+            // and backend logs. Inject failure still shouldn't block —
+            // sendMessage below will return a clean error if needed.
+            // errStr handles Error/object/primitive without "[object Object]".
+            remoteLog("warn", "REQ-432 inject before " + (msg && msg.type || "marker") +
+              " failed (continuing): " + errStr(err));
+          }
           try {
             const resp = await chrome.tabs.sendMessage(testTabId, msg);
             return resp || { ok: true };
@@ -327,7 +345,21 @@ async function connect() {
         return;
       }
 
-      routeToContentScript(msg);
+      // REQ-432: dispatcher-level safety net. Any
+      // async handler reached from here is fire-and-forget; an unhandled
+      // rejection would terminate the MV3 service worker. Attaching
+      // .catch(remoteLog) here permanently immunizes the dispatcher
+      // against rejections from ANY async handler, not just
+      // routeToContentScript. Sync handlers above already returned;
+      // only fall-through async paths reach this line.
+      const dispatched = routeToContentScript(msg);
+      if (dispatched && typeof dispatched.catch === "function") {
+        dispatched.catch((err) => {
+          remoteLog("error",
+            "REQ-432 dispatcher caught unhandled rejection from handler for " +
+            (msg && msg.type || "unknown") + ": " + errStr(err));
+        });
+      }
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);
     }
@@ -356,23 +388,92 @@ function sendToBackend(msg) {
   }
 }
 
-// Forward extension logs to backend via WebSocket
+// REQ-432: errStr is hoisted ABOVE remoteLog so remoteLog can
+// use it. Handles Error/object/primitive/null without producing
+// "[object Object]" in log lines.
+//
+// NOTE: scripts/test_extension_errstr.sh extracts this function via an
+// awk brace-counter. Keep the function body brace-balanced and avoid
+// raw "{" or "}" inside strings/comments that would confuse the counter.
+function errStr(e) {
+  if (e == null) return "unknown";
+  if (e instanceof Error) return e.message || String(e);
+  if (typeof e === "object") {
+    try { return JSON.stringify(e); } catch (_) { return String(e); }
+  }
+  return String(e);
+}
+
+// Forward extension logs to backend via WebSocket. REQ-432: route
+// Error/object args through errStr so callers don't have to do it manually
+// and so stray .stack-less objects don't render as "[object Object]".
 function remoteLog(level, ...args) {
-  const message = args.map(a => typeof a === "object" ? JSON.stringify(a) : String(a)).join(" ");
-  console[level](message);
-  sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
+  const message = args.map(a => {
+    if (a == null) return "unknown";
+    if (a instanceof Error) return errStr(a);
+    if (typeof a === "object") return errStr(a);
+    return String(a);
+  }).join(" ");
+  // REQ-432: defensive level fallback so a typo'd level
+  // (e.g. "wanring") cannot crash the dispatcher. Valid levels match
+  // console method names; anything else routes to error so the line
+  // is still visible. originalLevel is preserved for backend telemetry
+  // so typos surface in Cloud Logs as a fixable pattern.
+  const safeLevel = (typeof console[level] === "function") ? level : "error";
+  // REQ-432: wrap both console + sendToBackend in try/catch
+  // — they're the dispatcher's safety net, so they MUST NOT throw and
+  // re-trigger the unhandled rejection they exist to prevent.
+  try { console[safeLevel](message); } catch (_) { /* never throw from logger */ }
+  try {
+    sendToBackend({
+      type: "extension_log",
+      level: safeLevel,
+      originalLevel: level,
+      message,
+      ts: new Date().toISOString(),
+    });
+  } catch (_) { /* WS dead or backend dropped — silent is correct here */ }
 }
 
 // --- Content Script Communication ---
 
-function routeToContentScript(msg) {
-  if (!testTabId) {
-    console.warn("[TestRobin] No test tab set, cannot route message");
-    return;
+async function routeToContentScript(msg) {
+  // REQ-432: wrap the whole body in try/catch so an
+  // unhandled rejection from this async function — invoked fire-and-forget
+  // by the WS onmessage listener — cannot crash the service worker.
+  // runReady is structurally guaranteed to RESOLVE (start_run IIFE catches
+  // its own errors), but a future refactor must not be allowed to silently
+  // re-introduce the crash path.
+  try {
+    // REQ-432: gate on runReady like the marker path,
+    // so a backend message that arrives during extension startup waits
+    // for chrome.windows.create instead of racing testTabId === null.
+    await runReady;
+    if (!testTabId) {
+      console.warn("[TestRobin] No test tab set, cannot route message");
+      return;
+    }
+    // REQ-432: same defensive re-inject as the show_marker/
+    // hide_marker path. Any backend → content-script message can hit
+    // a wiped content script after a Google-Forms-style SPA transition.
+    const msgType = (msg && msg.type) || "unknown";
+    try {
+      await injectContentScripts(testTabId);
+    } catch (err) {
+      remoteLog("warn", "REQ-432 inject before route " + msgType +
+        " failed (continuing): " + errStr(err));
+    }
+    chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
+      // REQ-432: route this through remoteLog too so backend Cloud
+      // Logs see the final send failure, not just the extension console.
+      remoteLog("warn", "REQ-432 route " + msgType +
+        " sendMessage failed: " + errStr(err));
+    });
+  } catch (err) {
+    // Last-resort guard — should be unreachable given the inner catches.
+    remoteLog("error", "REQ-432 routeToContentScript unexpected failure: " +
+      errStr(err));
   }
-  chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
-    console.warn("[TestRobin] Failed to route to tab", testTabId, ":", err.message);
-  });
 }
 
 // Listen for messages from content scripts and popup.
