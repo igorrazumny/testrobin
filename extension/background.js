@@ -417,10 +417,22 @@ function remoteLog(level, ...args) {
   // REQ-432: defensive level fallback so a typo'd level
   // (e.g. "wanring") cannot crash the dispatcher. Valid levels match
   // console method names; anything else routes to error so the line
-  // is still visible.
+  // is still visible. originalLevel is preserved for backend telemetry
+  // so typos surface in Cloud Logs as a fixable pattern.
   const safeLevel = (typeof console[level] === "function") ? level : "error";
-  console[safeLevel](message);
-  sendToBackend({ type: "extension_log", level: safeLevel, message, ts: new Date().toISOString() });
+  // REQ-432: wrap both console + sendToBackend in try/catch
+  // — they're the dispatcher's safety net, so they MUST NOT throw and
+  // re-trigger the unhandled rejection they exist to prevent.
+  try { console[safeLevel](message); } catch (_) { /* never throw from logger */ }
+  try {
+    sendToBackend({
+      type: "extension_log",
+      level: safeLevel,
+      originalLevel: level,
+      message,
+      ts: new Date().toISOString(),
+    });
+  } catch (_) { /* WS dead or backend dropped — silent is correct here */ }
 }
 
 // --- Content Script Communication ---
