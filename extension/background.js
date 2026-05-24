@@ -383,6 +383,10 @@ function remoteLog(level, ...args) {
 // --- Content Script Communication ---
 
 async function routeToContentScript(msg) {
+  // REQ-432: gate on runReady like the marker path,
+  // so a backend message that arrives during extension startup waits
+  // for chrome.windows.create instead of racing testTabId === null.
+  await runReady;
   if (!testTabId) {
     console.warn("[TestRobin] No test tab set, cannot route message");
     return;
