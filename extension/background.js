@@ -391,6 +391,10 @@ function sendToBackend(msg) {
 // REQ-432: errStr is hoisted ABOVE remoteLog so remoteLog can
 // use it. Handles Error/object/primitive/null without producing
 // "[object Object]" in log lines.
+//
+// NOTE: scripts/test_extension_errstr.sh extracts this function via an
+// awk brace-counter. Keep the function body brace-balanced and avoid
+// raw "{" or "}" inside strings/comments that would confuse the counter.
 function errStr(e) {
   if (e == null) return "unknown";
   if (e instanceof Error) return e.message || String(e);
@@ -410,8 +414,13 @@ function remoteLog(level, ...args) {
     if (typeof a === "object") return errStr(a);
     return String(a);
   }).join(" ");
-  console[level](message);
-  sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
+  // REQ-432: defensive level fallback so a typo'd level
+  // (e.g. "wanring") cannot crash the dispatcher. Valid levels match
+  // console method names; anything else routes to error so the line
+  // is still visible.
+  const safeLevel = (typeof console[level] === "function") ? level : "error";
+  console[safeLevel](message);
+  sendToBackend({ type: "extension_log", level: safeLevel, message, ts: new Date().toISOString() });
 }
 
 // --- Content Script Communication ---
