@@ -220,8 +220,12 @@ async function connect() {
           try {
             await injectContentScripts(testTabId);
           } catch (err) {
-            // Inject failure shouldn't block — fall through to sendMessage
-            // which will return a clean error if content script truly gone.
+            // REQ-432: don't swallow silently. Log
+            // so a hung step can be diagnosed from extension console
+            // and backend logs. Inject failure still shouldn't block —
+            // sendMessage below will return a clean error if needed.
+            remoteLog("warn", "REQ-432 inject before " + msg.type +
+              " failed (continuing): " + (err && err.message || err));
           }
           try {
             const resp = await chrome.tabs.sendMessage(testTabId, msg);
@@ -378,10 +382,19 @@ function remoteLog(level, ...args) {
 
 // --- Content Script Communication ---
 
-function routeToContentScript(msg) {
+async function routeToContentScript(msg) {
   if (!testTabId) {
     console.warn("[TestRobin] No test tab set, cannot route message");
     return;
+  }
+  // REQ-432: same defensive re-inject as the show_marker/
+  // hide_marker path. Any backend → content-script message can hit
+  // a wiped content script after a Google-Forms-style SPA transition.
+  try {
+    await injectContentScripts(testTabId);
+  } catch (err) {
+    remoteLog("warn", "REQ-432 inject before route " + msg.type +
+      " failed (continuing): " + (err && err.message || err));
   }
   chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
     console.warn("[TestRobin] Failed to route to tab", testTabId, ":", err.message);
