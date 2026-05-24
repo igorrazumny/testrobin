@@ -244,14 +244,20 @@ async function connect() {
           try {
             const dataUrl = await captureScreenshot();
             const tab = await chrome.tabs.get(testTabId);
+            // REQ-425 diag: log what we're actually sending — narrows the
+            // "screenshot=null at backend but no error in extension logs"
+            // mystery to one of: (a) dataUrl is null, (b) WS send drops big
+            // payload, (c) backend ws parsing loses the field.
+            const dataUrlLen = dataUrl ? dataUrl.length : "null";
+            remoteLog("info", "REQ-425 take_screenshot step=" + stepNum +
+                      " responding: dataUrl_len=" + dataUrlLen +
+                      " tabId=" + testTabId + " windowId=" + testWindowId +
+                      " tab.url=" + (tab && tab.url ? tab.url.slice(0, 60) : "?"));
             sendToBackend({
               source: "content", type: "screenshot_result",
               step: stepNum,
               data: {
                 screenshot: dataUrl,
-                // REQ-048: tab.width/height are CSS pixels (Chrome reports them
-                // that way). Hardcoded devicePixelRatio:2 was removed — backend
-                // now reads actual PNG dimensions from the captured bytes.
                 viewport: { width: tab.width || 1024, height: tab.height || 768,
                             scrollX: 0, scrollY: 0 },
               }
@@ -505,7 +511,12 @@ function captureScreenshot() {
 }
 
 async function _doCaptureScreenshot() {
-  if (!testTabId || !testWindowId) return null;
+  if (!testTabId || !testWindowId) {
+    // REQ-425 diag: this silent-null return was a suspected path; logging.
+    remoteLog("info", "REQ-425 _doCaptureScreenshot: testTabId/testWindowId null at entry " +
+              "(testTabId=" + testTabId + " testWindowId=" + testWindowId + ")");
+    return null;
+  }
   try {
     const tab = await chrome.tabs.get(testTabId);
     // REQ-062: pre-emptive synthesis for about:blank / chrome://.
@@ -530,6 +541,10 @@ async function _doCaptureScreenshot() {
       dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
         format: "png",
       });
+      // REQ-425 diag: was captureVisibleTab actually successful?
+      remoteLog("info", "REQ-425 captureVisibleTab returned: len=" +
+                (dataUrl ? dataUrl.length : "null") +
+                " prefix=" + (dataUrl ? dataUrl.slice(0, 30) : "n/a"));
     } catch (err) {
       remoteLog("info", "captureVisibleTab threw, falling back to CDP:",
                 err && err.message || String(err));
