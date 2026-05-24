@@ -1004,7 +1004,14 @@ async def _confirm_click_position(
                         "image_width": cur_img_w, "image_height": cur_img_h,
                         "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
                         "last_screenshot_b64": last_screenshot_b64}
-            mr_data = marker_result.get("data", {}) if isinstance(marker_result, dict) else {}
+            # REQ-426 fix: _wait_for_message returns msg.get("data") already
+            # (orchestrator.py:309) — calling .get("data") a SECOND time here
+            # always returned {} because there's no nested "data" key inside the
+            # data dict. Bug silently false-passed every marker_result (mr_data
+            # was {}, mr_data.get("ok") was None, `None is False` was False, so
+            # the "extension show_marker failed" check never fired). marker_result
+            # IS the data dict; use it directly.
+            mr_data = marker_result if isinstance(marker_result, dict) else {}
             if mr_data.get("ok") is False:
                 logger.warning("REQ-052 round %d: extension show_marker failed: %s",
                                round_idx, mr_data.get("error", "no_active_tab"))
@@ -1017,15 +1024,22 @@ async def _confirm_click_position(
             await asyncio.sleep(0.3)
             # 4. Take a fresh screenshot showing the marker.
             await ws_send({"type": "take_screenshot", "step": sub_step})
-            ss_result = await _wait_for_message(
+            ss_data = await _wait_for_message(
                 "screenshot_result", sub_step, ws_receive_queue, timeout=15, run=run)
-            if ss_result is None:
+            if ss_data is None:
                 logger.warning("REQ-052 round %d: screenshot timeout", round_idx)
                 return {"confirmed": False, "x": current_x, "y": current_y,
                         "image_width": cur_img_w, "image_height": cur_img_h,
                         "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
                         "last_screenshot_b64": last_screenshot_b64}
-            ss_data = ss_result.get("data", {}) or {}
+            # REQ-426 fix: _wait_for_message returns msg.get("data") already
+            # (orchestrator.py:309) — the previous `ss_result.get("data", {})`
+            # was discarding the real screenshot because there's no nested
+            # "data" key INSIDE the data dict. Caused every REQ-052 confirmation
+            # loop screenshot to be treated as null, aborting every coord-action
+            # step with confirmation_unverified for ~20 test rounds (2026-05-22
+            # through 2026-05-24). Use the value directly.
+            ss_data = ss_data or {}
             # REQ-057: extension sends screenshot=None on no_active_tab —
             # dict.get default doesn't catch that, so coerce with `or ""`.
             screenshot_b64 = ss_data.get("screenshot") or ""
