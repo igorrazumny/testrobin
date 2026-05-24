@@ -923,11 +923,11 @@ def _extract_label(reply: str, key_regex: str) -> str:
 
 
 def _extract_verdict(reply_lower: str) -> str:
-    """REQ-421: extract the verdict line from the AI's confirmation reply.
+    """REQ-421+428: extract the verdict line from the AI's confirmation reply.
 
-    Looks for a standalone 'confirm' (not as part of e.g. 'confirmed' inside
-    another word) or 'adjust X Y'. Returns 'confirm', 'adjust', or '' if
-    neither pattern is clearly present.
+    Looks for a standalone 'confirm', 'adjust X Y', or 'need_context'
+    (REQ-428). Returns one of 'confirm', 'adjust', 'need_context', or ''
+    if no clear verdict is present.
     """
     # Look at each line; the verdict is typically the last non-empty line
     # after row: and column: lines.
@@ -940,6 +940,9 @@ def _extract_verdict(reply_lower: str) -> str:
             return "confirm"
         if bare.startswith("adjust"):
             return "adjust"
+        # REQ-428: accept both 'need_context' and 'need context' (with space)
+        if bare.startswith("need_context") or bare.startswith("need context"):
+            return "need_context"
     return ""
 
 
@@ -984,6 +987,14 @@ async def _confirm_click_position(
     cur_img_w, cur_img_h = image_width, image_height
     cur_vp_w, cur_vp_h = viewport_width, viewport_height
     last_screenshot_b64 = None
+    # REQ-428: step-local context extracted by a previous need_context macro.
+    # When AI says column header isn't visible, backend scrolls up, vision-
+    # extracts the headers, scrolls back, and stores the result here. Lives
+    # in this function's local scope only (cleared on return). The next
+    # iteration's confirm_user prompt injects this so AI can identify the
+    # correct column even without the header being visible. NO inter-step
+    # memory: backend state caching was rejected (2026-05-24).
+    extracted_context = None
     try:
         for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
             # unique sub-step per round so a late
@@ -1080,23 +1091,48 @@ async def _confirm_click_position(
             # BEFORE issuing the verdict, then the backend substring-checks
             # both against the target description. The AI cannot produce
             # "confirm" without putting checkable claims on record first.
+            # REQ-428: extracted_context is injected when a previous round in
+            # THIS step used need_context to scroll up and recover headers.
+            # Lives in this function's local scope only; cleared when this
+            # call returns. NO inter-step memory (decided 2026-05-24:
+            # inter-step caching is a silent-false-positive risk).
+            context_prefix = ""
+            if extracted_context:
+                context_prefix = (
+                    f"\n\nSTEP-LOCAL CONTEXT (extracted from a previous "
+                    f"scroll-up of this same step): {extracted_context}\n"
+                    f"Use this header list to identify the correct column "
+                    f"even if the headers themselves are not visible in the "
+                    f"current viewport.\n"
+                )
             confirm_user = (
-                f"For step: {step_text}\n\n"
+                f"For step: {step_text}{context_prefix}\n\n"
                 f"You proposed clicking at the position now marked with a dashed "
                 f"red ring (target: {target_desc!r}).\n\n"
                 f"Reply in EXACTLY this format (three lines, no other text):\n"
                 f"  row: <the row label nearest the red ring>\n"
-                f"  column: <the column header directly above the red ring, "
-                f"or 'n/a' if this UI has no columns>\n"
+                f"  column: <the column header DIRECTLY ABOVE the red ring "
+                f"that you can SEE in the image (or in the step-local context "
+                f"above), OR 'not_visible' if no column header is visible AND "
+                f"no context was provided, OR 'n/a' if this UI has no columns>\n"
                 f"  <verdict>\n\n"
-                f"where <verdict> is EITHER:\n"
-                f"  confirm        — if and only if BOTH the row and column "
-                f"you just stated match what the step asks for\n"
-                f"  adjust X Y     — X and Y are integers in SCREENSHOT pixel "
-                f"space; e.g. \"adjust 1180 540\" moves the ring there\n\n"
-                f"DO NOT issue \"confirm\" unless the row AND column you wrote "
-                f"above exactly match what the step requires. If they don't "
-                f"match, write \"adjust X Y\" pointing to the correct cell."
+                f"where <verdict> is EXACTLY ONE of:\n"
+                f"  confirm        — only if BOTH row AND column match the "
+                f"step's requirements\n"
+                f"  adjust X Y     — to move the ring (integers in SCREENSHOT "
+                f"pixel space; e.g. \"adjust 1180 540\")\n"
+                f"  need_context   — REQ-428: column header is not visible in "
+                f"this view AND no step-local context was provided. Trigger "
+                f"backend to scroll up and extract column headers, then retry.\n\n"
+                f"HONESTY RULES (REQ-428, mandatory):\n"
+                f"- DO NOT issue \"confirm\" unless row AND column EXACTLY match "
+                f"the step's requirements AND you can SEE (or have CONTEXT for) "
+                f"the column.\n"
+                f"- If column is 'not_visible', you MUST output 'need_context' "
+                f"or 'adjust X Y' — NEVER 'confirm'.\n"
+                f"- Do NOT guess the column based on horizontal position alone. "
+                f"If you can't read the header text, say 'not_visible' and "
+                f"output 'need_context'."
             )
             messages = [
                 {"role": "system", "content": confirm_system},
@@ -1155,6 +1191,20 @@ async def _confirm_click_position(
                 ai_col.lower() == "n/a" or ai_col.lower() in step_lower
             )
 
+            # REQ-428 honesty enforcement: if AI claims "confirm" but stated
+            # column as 'not_visible', that's a logical contradiction. Coerce
+            # to need_context so the backend's scroll-up macro can recover.
+            # Catches "AI lies about visibility to avoid extra work" (the
+            # sycophancy class).
+            if verdict == "confirm" and ai_col and ai_col.lower() in (
+                "not_visible", "not visible", "notvisible"
+            ):
+                logger.warning(
+                    "REQ-428 round %d: AI issued confirm with column='%s' — "
+                    "logical contradiction, forcing need_context",
+                    round_idx, ai_col)
+                verdict = "need_context"
+
             if verdict == "confirm":
                 if row_match and col_match:
                     logger.info(
@@ -1176,6 +1226,108 @@ async def _confirm_click_position(
                 # Continue loop with current coords; AI may correct itself
                 # next round, or we exhaust MAX_CONFIRMATION_ROUNDS and
                 # abort with confirmation_unverified.
+                continue
+
+            # REQ-428: need_context — AI admits it can't see the column
+            # header. Backend macro: scroll up → extract headers → scroll
+            # back → re-issue confirmation with extracted context injected
+            # into the prompt. Step-local memory only.
+            if verdict == "need_context":
+                if extracted_context:
+                    # Already provided context once; AI still saying it can't
+                    # see → give up this round, continue loop (may exhaust to
+                    # confirmation_unverified). Avoids infinite scroll-up.
+                    logger.warning(
+                        "REQ-428 round %d: AI still needs_context after "
+                        "prior extraction — declining further scroll macros",
+                        round_idx)
+                    continue
+                logger.info(
+                    "REQ-428 round %d: need_context triggered, running "
+                    "scroll-up macro", round_idx)
+                # 1. Scroll up one viewport-height.
+                await ws_send({"type": "scroll_viewport", "step": sub_step,
+                               "direction": "up"})
+                scr_up = await _wait_for_message(
+                    "scroll_result", sub_step, ws_receive_queue,
+                    timeout=5, run=run)
+                if scr_up is None:
+                    logger.warning("REQ-428 round %d: scroll-up timeout", round_idx)
+                    continue
+                # 2. Take screenshot of scrolled-up view (unique sub-step
+                # to avoid colliding with the regular confirmation screenshot).
+                ctx_step = sub_step + 500
+                await ws_send({"type": "take_screenshot", "step": ctx_step})
+                ctx_ss = await _wait_for_message(
+                    "screenshot_result", ctx_step, ws_receive_queue,
+                    timeout=15, run=run)
+                ctx_ss = ctx_ss or {}
+                ctx_b64 = ctx_ss.get("screenshot") or ""
+                if not ctx_b64:
+                    logger.warning("REQ-428 round %d: scroll-up screenshot empty", round_idx)
+                else:
+                    if "," in ctx_b64:
+                        ctx_b64 = ctx_b64.split(",", 1)[1]
+                    # 3. Ask AI to extract the column headers from the scrolled-
+                    # up view. Lightweight vision call, terse response.
+                    extract_messages = [
+                        {"role": "system",
+                         "content": "You are a header-extraction assistant. Reply terse."},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": (
+                                f"This image is a scrolled-up view of the matrix "
+                                f"targeted by this test step:\n  {step_text}\n\n"
+                                f"List the COLUMN HEADERS visible at the top of "
+                                f"the matrix, in left-to-right order. Reply with "
+                                f"ONE line, comma-separated, like:\n"
+                                f"Daily, Weekly, Monthly, Rarely, Haven't even heard of\n\n"
+                                f"If no matrix column headers are visible, reply "
+                                f"with the single word: none"
+                            )},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:image/png;base64,{ctx_b64}",
+                                "detail": "high",
+                            }},
+                        ]},
+                    ]
+                    try:
+                        extract_resp = await loop.run_in_executor(
+                            None, lambda: requests.post(
+                                "https://api.openai.com/v1/chat/completions",
+                                headers={
+                                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                                    "Content-Type": "application/json"},
+                                json={"messages": extract_messages,
+                                      "model": AGENT_MODEL,
+                                      "max_completion_tokens": 200},
+                                timeout=60,
+                            ))
+                        ext_reply = (extract_resp.json().get("choices", [{}])[0]
+                                     .get("message", {}).get("content", "") or "").strip()
+                        if ext_reply and ext_reply.lower() != "none":
+                            extracted_context = (
+                                f"The columns of this matrix, in left-to-right "
+                                f"order, are: {ext_reply}"
+                            )
+                            logger.info(
+                                "REQ-428 round %d: extracted context = %r",
+                                round_idx, extracted_context)
+                        else:
+                            logger.warning(
+                                "REQ-428 round %d: no headers extracted (reply=%r)",
+                                round_idx, ext_reply[:80])
+                    except Exception as exc:
+                        logger.warning(
+                            "REQ-428 round %d: header extraction failed: %s",
+                            round_idx, exc)
+                # 4. Scroll back down to restore original viewport position.
+                await ws_send({"type": "scroll_viewport", "step": sub_step,
+                               "direction": "down"})
+                await _wait_for_message(
+                    "scroll_result", sub_step, ws_receive_queue,
+                    timeout=5, run=run)
+                # 5. Continue to next round; new confirm_user will inject
+                # extracted_context if it was populated.
                 continue
 
             m = _ADJUST_RE.search(reply_lower)
