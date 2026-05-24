@@ -224,8 +224,9 @@ async function connect() {
             // so a hung step can be diagnosed from extension console
             // and backend logs. Inject failure still shouldn't block —
             // sendMessage below will return a clean error if needed.
-            remoteLog("warn", "REQ-432 inject before " + msg.type +
-              " failed (continuing): " + (err && err.message || err));
+            // errStr handles Error/object/primitive without "[object Object]".
+            remoteLog("warn", "REQ-432 inject before " + (msg && msg.type || "marker") +
+              " failed (continuing): " + errStr(err));
           }
           try {
             const resp = await chrome.tabs.sendMessage(testTabId, msg);
@@ -382,27 +383,55 @@ function remoteLog(level, ...args) {
 
 // --- Content Script Communication ---
 
+// REQ-432: stringify Error/object safely so log lines
+// never become "[object Object]". Falls back to JSON for plain objects,
+// String() for primitives, "unknown" for null/undefined.
+function errStr(e) {
+  if (e == null) return "unknown";
+  if (e instanceof Error) return e.message || String(e);
+  if (typeof e === "object") {
+    try { return JSON.stringify(e); } catch (_) { return String(e); }
+  }
+  return String(e);
+}
+
 async function routeToContentScript(msg) {
-  // REQ-432: gate on runReady like the marker path,
-  // so a backend message that arrives during extension startup waits
-  // for chrome.windows.create instead of racing testTabId === null.
-  await runReady;
-  if (!testTabId) {
-    console.warn("[TestRobin] No test tab set, cannot route message");
-    return;
-  }
-  // REQ-432: same defensive re-inject as the show_marker/
-  // hide_marker path. Any backend → content-script message can hit
-  // a wiped content script after a Google-Forms-style SPA transition.
+  // REQ-432: wrap the whole body in try/catch so an
+  // unhandled rejection from this async function — invoked fire-and-forget
+  // by the WS onmessage listener — cannot crash the service worker.
+  // runReady is structurally guaranteed to RESOLVE (start_run IIFE catches
+  // its own errors), but a future refactor must not be allowed to silently
+  // re-introduce the crash path.
   try {
-    await injectContentScripts(testTabId);
+    // REQ-432: gate on runReady like the marker path,
+    // so a backend message that arrives during extension startup waits
+    // for chrome.windows.create instead of racing testTabId === null.
+    await runReady;
+    if (!testTabId) {
+      console.warn("[TestRobin] No test tab set, cannot route message");
+      return;
+    }
+    // REQ-432: same defensive re-inject as the show_marker/
+    // hide_marker path. Any backend → content-script message can hit
+    // a wiped content script after a Google-Forms-style SPA transition.
+    const msgType = (msg && msg.type) || "unknown";
+    try {
+      await injectContentScripts(testTabId);
+    } catch (err) {
+      remoteLog("warn", "REQ-432 inject before route " + msgType +
+        " failed (continuing): " + errStr(err));
+    }
+    chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
+      // REQ-432: route this through remoteLog too so backend Cloud
+      // Logs see the final send failure, not just the extension console.
+      remoteLog("warn", "REQ-432 route " + msgType +
+        " sendMessage failed: " + errStr(err));
+    });
   } catch (err) {
-    remoteLog("warn", "REQ-432 inject before route " + msg.type +
-      " failed (continuing): " + (err && err.message || err));
+    // Last-resort guard — should be unreachable given the inner catches.
+    remoteLog("error", "REQ-432 routeToContentScript unexpected failure: " +
+      errStr(err));
   }
-  chrome.tabs.sendMessage(testTabId, msg).catch((err) => {
-    console.warn("[TestRobin] Failed to route to tab", testTabId, ":", err.message);
-  });
 }
 
 // Listen for messages from content scripts and popup.
