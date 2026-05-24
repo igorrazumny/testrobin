@@ -33,25 +33,21 @@ echo ""
 # -----------------------------------------------------------------------------
 # 1. Increment Version
 # -----------------------------------------------------------------------------
+# REQ-423: VERSION = YYYY.MM.DD.<short_sha>. The previous stateful disk
+# counter broke on `git reset --hard`:
+# on every deploy, VERSION was overwritten with the committed-in-main
+# value (stale by days), so date_mismatch logic reset suffix to .1 every
+# time. Switching to git short SHA: every commit/merge has a unique SHA, so
+# every distinct-code deploy gets a unique version. The version directly
+# identifies which commit is live. Two deploys of the same commit produce
+# the same version — acceptable because nothing changed.
 VERSION_FILE="$PROJECT_ROOT/VERSION"
-if [ -f "$VERSION_FILE" ]; then
-    OLD_VERSION=$(cat "$VERSION_FILE")
-    TODAY=$(date +%Y.%m.%d)
-    OLD_DATE=$(echo "$OLD_VERSION" | cut -d'.' -f1-3)
-    OLD_N=$(echo "$OLD_VERSION" | cut -d'.' -f4)
-    if [ "$TODAY" = "$OLD_DATE" ]; then
-        NEW_N=$((OLD_N + 1))
-    else
-        NEW_N=1
-    fi
-    NEW_VERSION="${TODAY}.${NEW_N}"
-    echo "$NEW_VERSION" > "$VERSION_FILE"
-    echo "[1/3] Version: $OLD_VERSION -> $NEW_VERSION"
-else
-    NEW_VERSION=$(date +%Y.%m.%d).1
-    echo "$NEW_VERSION" > "$VERSION_FILE"
-    echo "[1/3] Version: $NEW_VERSION (created)"
-fi
+TODAY=$(date +%Y.%m.%d)
+SHORT_SHA=$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo "nogit")
+NEW_VERSION="${TODAY}.${SHORT_SHA}"
+OLD_VERSION="$(cat "$VERSION_FILE" 2>/dev/null || echo '(none)')"
+echo "$NEW_VERSION" > "$VERSION_FILE"
+echo "[1/3] Version: $OLD_VERSION -> $NEW_VERSION"
 
 # -----------------------------------------------------------------------------
 # 2. Build and Push Docker Image

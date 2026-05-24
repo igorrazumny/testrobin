@@ -507,26 +507,51 @@ function captureScreenshot() {
 async function _doCaptureScreenshot() {
   if (!testTabId || !testWindowId) return null;
   try {
-    // REQ-062: chrome.tabs.captureVisibleTab refuses to
-    // capture the about:blank initial URL of the test window — it reports
-    // tab.url as "" and the <all_urls> permission doesn't match. This is
-    // a Chrome platform constraint, not a state-machine bug. Detect the
-    // unloadable URL pre-emptively and synthesize a blank PNG; the agent
-    // sees "blank" + the step's instruction (typically "Navigate to URL")
-    // and emits navigate, after which the tab has a real https URL and
-    // captureVisibleTab works normally.
     const tab = await chrome.tabs.get(testTabId);
+    // REQ-062: pre-emptive synthesis for about:blank / chrome://.
+    // chrome.tabs.captureVisibleTab refuses these (empty/non-host URL).
     if (!tab.url || tab.url === "about:blank" || tab.url.startsWith("chrome://")) {
-      remoteLog("info", "captureVisibleTab not applicable to '" + (tab.url || "") +
+      remoteLog("info", "capture not applicable to '" + (tab.url || "") +
                 "'; returning synthetic blank PNG");
       const blank = await makeBlankPng(tab.width || 1024, tab.height || 768);
       await new Promise(r => setTimeout(r, 1200));
       return blank;
     }
-    // REQ-048: capture the test window explicitly (never null = "current focused").
-    const dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
-      format: "png",
-    });
+
+    // REQ-424: capture order is captureVisibleTab first (no debugger banner
+    // when it works), then CDP Page.captureScreenshot as fallback. The
+    // captureVisibleTab path silently returns null when the test window is
+    // occluded by another window — verified 2026-05-23 via Cloud Run logs
+    // (the dashboard was watched while the run was in progress; pre-step
+    // screenshots succeeded but confirmation-loop screenshots returned
+    // null). CDP renders off-screen so works regardless of focus/occlusion.
+    let dataUrl = null;
+    try {
+      dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
+        format: "png",
+      });
+    } catch (err) {
+      remoteLog("info", "captureVisibleTab threw, falling back to CDP:",
+                err && err.message || String(err));
+    }
+    if (!dataUrl) {
+      // Fall back to CDP. The debugger is already attached for click
+      // dispatch (REQ-200); attaching for screenshots uses the same session.
+      try {
+        await ensureDebugger(testTabId);
+        const result = await chrome.debugger.sendCommand(
+          { tabId: testTabId }, "Page.captureScreenshot", { format: "png" }
+        );
+        if (result && result.data) {
+          dataUrl = "data:image/png;base64," + result.data;
+          remoteLog("info", "Screenshot via CDP fallback (size=" +
+                    result.data.length + " base64 chars)");
+        }
+      } catch (err) {
+        remoteLog("error", "CDP Page.captureScreenshot failed:",
+                  err && err.message || String(err));
+      }
+    }
     // Mandatory cooldown after capture to stay within Chrome's quota
     await new Promise(r => setTimeout(r, 1200));
     return dataUrl;
