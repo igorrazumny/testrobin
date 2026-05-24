@@ -924,6 +924,38 @@ def _extract_label(reply: str, key_regex: str) -> str:
     return val.strip("'\"*` ").strip()
 
 
+def _label_overlap(ai_label: str, step_lower: str, step_text: str) -> bool:
+    """REQ-430: lenient row/column match for REQ-421 evidence verification.
+
+    AI's stated label may be a SUPERSET of what step_text says (AI reads the
+    full visible form text; user often quotes a shorter identifier). Accept
+    a match if ANY of these hold:
+      1. ai_label is substring of step (strict, REQ-421 original)
+      2. Any user-quoted phrase (>=8 chars) from step_text appears in
+         ai_label — the canonical identifier the user wrote
+      3. ai_label's first 30 chars appear in step (reverse substring)
+
+    Returns False on empty / no-match.
+    """
+    if not ai_label:
+        return False
+    ai_lower = ai_label.lower()
+    # 1. strict
+    if ai_lower in step_lower:
+        return True
+    # 2. quoted phrase from step appears in ai_label
+    for q in re.findall(r"'([^']{8,})'|\"([^\"]{8,})\"", step_text or ""):
+        phrase = (q[0] or q[1]).lower()
+        if phrase and phrase in ai_lower:
+            return True
+    # 3. ai_label's first ~30 chars (trimmed) appear in step
+    if len(ai_lower) >= 25:
+        prefix = ai_lower[:30].rstrip()
+        if len(prefix) >= 20 and prefix in step_lower:
+            return True
+    return False
+
+
 def _extract_verdict(reply_lower: str) -> str:
     """REQ-421+428: extract the verdict line from the AI's confirmation reply.
 
@@ -1188,10 +1220,14 @@ async def _confirm_click_position(
             verdict = _extract_verdict(reply_lower)
 
             step_lower = (step_text or "").lower()
-            row_match = bool(ai_row) and ai_row.lower() in step_lower
-            col_match = bool(ai_col) and (
-                ai_col.lower() == "n/a" or ai_col.lower() in step_lower
-            )
+            row_match = _label_overlap(ai_row, step_lower, step_text)
+            # column match: 'n/a' or 'not_visible' are valid wildcards for
+            # non-matrix UIs; otherwise apply the same lenient overlap.
+            col_lower = (ai_col or "").lower()
+            if col_lower in ("n/a", "not_visible", "not visible"):
+                col_match = True
+            else:
+                col_match = _label_overlap(ai_col, step_lower, step_text)
 
             # REQ-428 honesty enforcement: if AI claims "confirm" but stated
             # column as 'not_visible', that's a logical contradiction. Coerce
