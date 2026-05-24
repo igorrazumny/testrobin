@@ -345,7 +345,21 @@ async function connect() {
         return;
       }
 
-      routeToContentScript(msg);
+      // REQ-432: dispatcher-level safety net. Any
+      // async handler reached from here is fire-and-forget; an unhandled
+      // rejection would terminate the MV3 service worker. Attaching
+      // .catch(remoteLog) here permanently immunizes the dispatcher
+      // against rejections from ANY async handler, not just
+      // routeToContentScript. Sync handlers above already returned;
+      // only fall-through async paths reach this line.
+      const dispatched = routeToContentScript(msg);
+      if (dispatched && typeof dispatched.catch === "function") {
+        dispatched.catch((err) => {
+          remoteLog("error",
+            "REQ-432 dispatcher caught unhandled rejection from handler for " +
+            (msg && msg.type || "unknown") + ": " + errStr(err));
+        });
+      }
     } catch (err) {
       console.error("[TestRobin] Invalid JSON from backend:", err);
     }
@@ -374,18 +388,9 @@ function sendToBackend(msg) {
   }
 }
 
-// Forward extension logs to backend via WebSocket
-function remoteLog(level, ...args) {
-  const message = args.map(a => typeof a === "object" ? JSON.stringify(a) : String(a)).join(" ");
-  console[level](message);
-  sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
-}
-
-// --- Content Script Communication ---
-
-// REQ-432: stringify Error/object safely so log lines
-// never become "[object Object]". Falls back to JSON for plain objects,
-// String() for primitives, "unknown" for null/undefined.
+// REQ-432: errStr is hoisted ABOVE remoteLog so remoteLog can
+// use it. Handles Error/object/primitive/null without producing
+// "[object Object]" in log lines.
 function errStr(e) {
   if (e == null) return "unknown";
   if (e instanceof Error) return e.message || String(e);
@@ -394,6 +399,22 @@ function errStr(e) {
   }
   return String(e);
 }
+
+// Forward extension logs to backend via WebSocket. REQ-432: route
+// Error/object args through errStr so callers don't have to do it manually
+// and so stray .stack-less objects don't render as "[object Object]".
+function remoteLog(level, ...args) {
+  const message = args.map(a => {
+    if (a == null) return "unknown";
+    if (a instanceof Error) return errStr(a);
+    if (typeof a === "object") return errStr(a);
+    return String(a);
+  }).join(" ");
+  console[level](message);
+  sendToBackend({ type: "extension_log", level, message, ts: new Date().toISOString() });
+}
+
+// --- Content Script Communication ---
 
 async function routeToContentScript(msg) {
   // REQ-432: wrap the whole body in try/catch so an
