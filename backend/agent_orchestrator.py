@@ -285,6 +285,56 @@ def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
     return s[:limit] + "…(truncated)"
 
 
+def _parse_tool_args_tolerant(raw_args):
+    """REQ-439: parse OpenAI tool-call `arguments` JSON with heuristic
+    repair for observed Qwen-VL quirks.
+
+    Strict `json.loads` first — OpenAI/GPT-5.4 always succeeds here so
+    the slow path never runs for the default provider. On JSONDecodeError
+    apply ordered repairs:
+
+    1. Trailing `]}` → `}` (the dominant Qwen2.5-VL-32B bug observed
+       2026-05-25 at REQ-437 diagnostic deploy: model emits
+       `{"x": 753, "y": 524]}` where it should emit `{"x": 753, "y": 524}`)
+    2. Trailing `]` → `}` when braces dominate (`{` count > `[` count) —
+       same quirk without the extra trailing brace.
+
+    Each repair attempt logs the before/after at INFO so we have
+    visibility into how often Qwen quirks fire.
+
+    Returns the parsed dict on success, or None on truly unparseable
+    input (caller falls through to existing retry path).
+    """
+    if not raw_args or not isinstance(raw_args, str):
+        return None
+    try:
+        return json.loads(raw_args)
+    except (json.JSONDecodeError, TypeError):
+        pass
+    s = raw_args.strip()
+    # Quirk 1: trailing `]}` → `}` (most common Qwen-VL pattern)
+    if s.endswith("]}"):
+        candidate = s[:-2] + "}"
+        try:
+            parsed = json.loads(candidate)
+            logger.info("REQ-439 tool_args_repaired ]}→} raw_tail=%r → %r",
+                        s[-12:], candidate[-12:])
+            return parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+    # Quirk 2: trailing `]` → `}` when the args look like a dominant object
+    if s.endswith("]") and s.count("{") > s.count("["):
+        candidate = s[:-1] + "}"
+        try:
+            parsed = json.loads(candidate)
+            logger.info("REQ-439 tool_args_repaired ]→} raw_tail=%r → %r",
+                        s[-12:], candidate[-12:])
+            return parsed
+        except (json.JSONDecodeError, TypeError):
+            pass
+    return None
+
+
 def _format_step_actions(actions):
     """Format per-step action log for the agent prompt (REQ-032 — legacy).
 
@@ -723,18 +773,24 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 func = tool.get("function", {})
                 tool_name = func.get("name", "unknown")
                 raw_args = func.get("arguments", "")
-                try:
-                    tool_args = json.loads(raw_args) if raw_args else {}
-                except (json.JSONDecodeError, TypeError) as je:
-                    # REQ-437: previously continued SILENTLY on malformed
-                    # arguments — invisible in logs. Now log tool_name + raw
-                    # args (up to 500 chars) + the parse error so we can see
-                    # exactly what Qwen-VL emitted that didn't parse.
+                # REQ-439: tolerant parser handles Qwen-VL's bracket-bug
+                # quirks (trailing `]}` → `}`) before declaring the args
+                # malformed. Strict json.loads is tried first inside the
+                # helper so OpenAI/GPT-5.4 path is unchanged.
+                if raw_args:
+                    tool_args = _parse_tool_args_tolerant(raw_args)
+                else:
+                    tool_args = {}
+                if tool_args is None:
+                    # REQ-437: log raw_args (up to 500 chars) so we can
+                    # see exactly what didn't parse even after REQ-439
+                    # repairs. REQ-439 logs the SUCCESSFUL repairs at INFO;
+                    # this WARN fires only for truly unparseable inputs.
                     logger.warning(
                         "Step %d attempt %d: BAD_TOOL_ARGS tool=%s "
-                        "raw_args=%r error=%s",
+                        "raw_args=%r (unrepairable)",
                         step_idx + 1, attempt + 1, tool_name,
-                        (raw_args or "")[:500], je,
+                        (raw_args or "")[:500],
                     )
                     continue
 
