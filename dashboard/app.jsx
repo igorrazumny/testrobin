@@ -84,8 +84,37 @@ function App() {
   const [dbMode, setDbMode] = useState(false);
   const [selectedApp, setSelectedApp] = useState(null);
   const [sessionCount, setSessionCount] = useState(0);
-  const [scriptText, setScriptText] = useState("");
-  const [scriptTitle, setScriptTitle] = useState("");
+  // REQ-438: hydrate script + title from localStorage so page reload
+  // doesn't lose the editor content. Falls back to empty if absent or
+  // localStorage is unavailable (Safari private mode etc.).
+  const [scriptText, setScriptText] = useState(() => {
+    try { return localStorage.getItem("testrobin.scriptDraft") || ""; }
+    catch (_) { return ""; }
+  });
+  const [scriptTitle, setScriptTitle] = useState(() => {
+    try { return localStorage.getItem("testrobin.scriptTitle") || ""; }
+    catch (_) { return ""; }
+  });
+
+  // REQ-438: persist script content to localStorage with a 500ms debounce
+  // so we don't write on every keystroke. Survives F5, browser restart,
+  // accidental tab close — paired with backend compile_cache to eliminate
+  // the "re-import + re-compile every run" friction.
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try { localStorage.setItem("testrobin.scriptDraft", scriptText || ""); }
+      catch (_) { /* quota / private mode — ignore */ }
+    }, 500);
+    return () => clearTimeout(t);
+  }, [scriptText]);
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      try { localStorage.setItem("testrobin.scriptTitle", scriptTitle || ""); }
+      catch (_) { /* ignore */ }
+    }, 500);
+    return () => clearTimeout(t);
+  }, [scriptTitle]);
 
   // Fetch version on mount + check auth
   useEffect(() => {

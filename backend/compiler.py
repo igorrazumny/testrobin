@@ -1,5 +1,6 @@
 """TestRobin Step Compiler — converts parsed test steps into executable actions via LLM."""
 
+import hashlib
 import json
 import logging
 import os
@@ -49,12 +50,77 @@ Test case steps:
 """
 
 
+def _cache_key(parsed_steps: list[dict]) -> str:
+    """REQ-438: hash the post-merge parsed_steps (canonicalized JSON) so
+    cosmetic whitespace differences in the source script don't bust the
+    cache. Hashing AFTER _merge_parsed_pairs means click+type-merged
+    scripts and the original would-be-merged scripts produce the same
+    key — correct, since the LLM input is identical in both cases."""
+    canonical = json.dumps(parsed_steps, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _current_compile_model() -> str:
+    """Match the model name inference_provider._resolve will pick. For the
+    default openai path that's gpt-5.4; for redpill/dashscope users
+    explicitly set COMPILE_MODEL."""
+    return os.getenv("COMPILE_MODEL", "gpt-5.4")
+
+
+def _cache_lookup(script_hash: str, compile_model: str):
+    """REQ-438: return cached compiled_json or None. Fails silently on
+    DB errors — the cache is a perf optimization, not a correctness
+    requirement. Logs MISS/HIT/ERROR for visibility."""
+    try:
+        from backend.db import _get_session_factory
+        from backend.db.models import CompileCache
+        with _get_session_factory()() as session:
+            row = session.get(CompileCache, (script_hash, compile_model))
+            if row is None:
+                logger.info("compile_cache MISS hash=%s model=%s",
+                            script_hash[:12], compile_model)
+                return None
+            logger.info("compile_cache HIT hash=%s model=%s age=%s",
+                        script_hash[:12], compile_model, row.created_at)
+            return row.compiled_json
+    except Exception as exc:
+        logger.warning("compile_cache lookup failed (%s) — falling back to LLM",
+                       type(exc).__name__)
+        return None
+
+
+def _cache_store(script_hash: str, compile_model: str, compiled: list[dict]):
+    """REQ-438: write compiled output to the cache. Failures logged but
+    not raised — the LLM call already succeeded, we just lose the cache
+    optimization for next time."""
+    try:
+        from backend.db import _get_session_factory
+        from backend.db.models import CompileCache
+        with _get_session_factory()() as session:
+            row = CompileCache(
+                script_hash=script_hash,
+                compile_model=compile_model,
+                compiled_json=compiled,
+            )
+            session.merge(row)  # idempotent insert-or-update on PK
+            session.commit()
+            logger.info("compile_cache STORE hash=%s model=%s entries=%d",
+                        script_hash[:12], compile_model, len(compiled))
+    except Exception as exc:
+        logger.warning("compile_cache store failed (%s) — next run will recompile",
+                       type(exc).__name__)
+
+
 def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     """Compile parsed test steps into executable action-intent objects.
 
     Uses OpenAI API to interpret human-written steps and produce
     structured action objects that the orchestrator can execute.
     Raises RuntimeError if LLM is unavailable — entire pipeline requires LLM.
+
+    REQ-438: cached in Cloud SQL by SHA-256 of the post-merge parsed_steps +
+    current compile_model. Cache HIT skips the LLM call entirely; MISS
+    runs the LLM and writes the result. Per-hash entries never evicted.
 
     Returns list of compiled steps. Steps with confidence="low" have
     suggestion and ambiguity fields for the user to resolve before execution.
@@ -80,12 +146,29 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
         )
     parsed_steps = merged
 
+    # REQ-438: cache hit short-circuits the LLM call.
+    script_hash = _cache_key(parsed_steps)
+    compile_model = _current_compile_model()
+    cached = _cache_lookup(script_hash, compile_model)
+    if cached is not None:
+        # Re-validate in case the cache contains a malformed entry from a
+        # bad schema migration or older code version. Validation is cheap.
+        try:
+            return [_validate_compiled_step(i + 1, s) for i, s in enumerate(cached)]
+        except Exception as exc:
+            logger.warning("compile_cache HIT but validation failed (%s) — "
+                           "ignoring cache and recompiling", exc)
+
     try:
-        return _compile_via_llm(parsed_steps)
+        compiled = _compile_via_llm(parsed_steps)
     except RuntimeError:
         raise
     except Exception as exc:
         raise RuntimeError(f"LLM compilation failed: {exc}") from exc
+
+    # REQ-438: store on miss. Failures here don't abort the compile.
+    _cache_store(script_hash, compile_model, compiled)
+    return compiled
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:

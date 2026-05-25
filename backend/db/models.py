@@ -19,6 +19,24 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+class CompileCache(Base):
+    """REQ-438: cached LLM compile output keyed by SHA-256(script_text) +
+    compile_model. compile_steps() looks here first, returns the cached
+    `compiled_json` on hit, runs the LLM + writes on miss. Per-hash
+    entries never evicted (a handful of scripts per session, not worth
+    a TTL/LRU).
+
+    The compile_model is part of the key so swapping COMPILE_MODEL env
+    var organically invalidates all stale entries.
+    """
+    __tablename__ = "compile_cache"
+
+    script_hash = Column(String(64), primary_key=True)  # SHA-256 hex
+    compile_model = Column(String(255), primary_key=True)
+    compiled_json = Column(JSON, nullable=False)
+    created_at = Column(DateTime, default=_now)
+
+
 class Application(Base):
     __tablename__ = "applications"
 
