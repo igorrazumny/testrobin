@@ -708,8 +708,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 reasoning = choice.get("content", "")
 
                 if not tool_calls:
-                    logger.info("Step %d attempt %d: thinking — %s",
-                                step_idx + 1, attempt + 1, (reasoning or "")[:60])
+                    # REQ-437: log the full reasoning content (up to 500 chars)
+                    # when no tool_call is returned. Open-model failure mode
+                    # observed 2026-05-25: Qwen-VL emits free-text reasoning
+                    # on step 3 (matrix click) instead of calling click().
+                    # Truncated to 60 chars previously, which hid the cause.
+                    logger.info(
+                        "Step %d attempt %d: NO_TOOL_CALL — content=%r",
+                        step_idx + 1, attempt + 1, (reasoning or "")[:500],
+                    )
                     continue
 
                 tool = tool_calls[0]
@@ -718,8 +725,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 raw_args = func.get("arguments", "")
                 try:
                     tool_args = json.loads(raw_args) if raw_args else {}
-                except (json.JSONDecodeError, TypeError):
-                    continue  # bad args, retry
+                except (json.JSONDecodeError, TypeError) as je:
+                    # REQ-437: previously continued SILENTLY on malformed
+                    # arguments — invisible in logs. Now log tool_name + raw
+                    # args (up to 500 chars) + the parse error so we can see
+                    # exactly what Qwen-VL emitted that didn't parse.
+                    logger.warning(
+                        "Step %d attempt %d: BAD_TOOL_ARGS tool=%s "
+                        "raw_args=%r error=%s",
+                        step_idx + 1, attempt + 1, tool_name,
+                        (raw_args or "")[:500], je,
+                    )
+                    continue
 
                 logger.info("Step %d attempt %d: %s(%s)",
                             step_idx + 1, attempt + 1, tool_name, json.dumps(tool_args)[:60])
