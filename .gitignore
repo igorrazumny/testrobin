@@ -12,3 +12,12 @@ package.json
 package-lock.json
 !dashboard/package.json
 dashboard/app.compiled.js
+
+.idea/
+.vscode/
+.Spotlight-V100
+.Trashes
+Thumbs.db
+desktop.ini
+*.pyo
+*.pyd
