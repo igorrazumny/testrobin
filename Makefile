@@ -1,5 +1,10 @@
-.PHONY: deploy deploy-qwen secret-redpill test
+.PHONY: deploy test rollback-openai
 
+# Default prod deploy. cloudrun-env.yaml is the source of truth for
+# AGENT_PROVIDER / AGENT_MODEL — change those two lines + `make deploy`
+# to swap providers (Qwen, Kimi, full Qwen, back to OpenAI, etc.). No
+# parallel revisions, no extension changes — testrobin.9robots.ai always
+# serves whatever model is currently in the YAML.
 deploy:
 	@BRANCH=$$(git rev-parse --abbrev-ref HEAD); \
 	if [ "$$BRANCH" != "main" ]; then \
@@ -13,71 +18,23 @@ deploy:
 	fi
 	bash deploy/deploy-cloudrun.sh
 
-# REQ-434: tagged Cloud Run revision running phala/qwen3-vl-30b-a3b-instruct.
-# Serves 0% traffic; reachable via the --tag=qwen preview URL only. The
-# prod GPT-5.4 revision (testrobin.9robots.ai) keeps serving the baseline
-# untouched so we can run demo on both and compare. Requires
-# REDPILL_API_KEY secret in Secret Manager — run `make secret-redpill` once.
-#
-# Compiler stays on OpenAI/GPT-5.4 for this first cut per REQ-434
-# Expected behavior #5 — vision is the harder test, isolate the variable.
-# Add COMPILE_PROVIDER + COMPILE_MODEL to EXTRA_ENV_VARS if a follow-up
-# REQ moves the compiler to Redpill too.
-deploy-qwen:
-	@BRANCH=$$(git rev-parse --abbrev-ref HEAD); \
-	if [ "$$BRANCH" != "main" ]; then \
-		echo "ERROR: Deploy only from main branch (currently on $$BRANCH)"; \
-		exit 1; \
-	fi
-	@if [ -n "$$(git status --porcelain)" ]; then \
-		echo "ERROR: Working directory not clean."; \
-		exit 1; \
-	fi
-	EXTRA_SECRETS="REDPILL_API_KEY=REDPILL_API_KEY:latest" \
-	EXTRA_ENV_VARS="AGENT_PROVIDER=redpill,AGENT_MODEL=phala/qwen3-vl-30b-a3b-instruct" \
-	DEPLOY_TAG="qwen" \
-	bash deploy/deploy-cloudrun.sh
-
-# REQ-434: one-time creation of REDPILL_API_KEY secret in Secret Manager.
-# Reads the value from the env file COLDVAULT_ENV_PATH names (where the platform
-# already keeps it) and uploads. Idempotent — second run adds a new version
-# instead of failing. Also grants secretAccessor to the testrobin service
-# account so Cloud Run can read it at revision-start.
-secret-redpill:
-	@ENV_PATH="$${COLDVAULT_ENV_PATH:?set COLDVAULT_ENV_PATH to the env file that holds REDPILL_API_KEY}"; \
-	if [ ! -f "$$ENV_PATH" ]; then \
-		echo "ERROR: coldvault .env not found at $$ENV_PATH"; \
-		echo "Override with COLDVAULT_ENV_PATH=/path/to/.env make secret-redpill"; \
-		exit 1; \
-	fi; \
-	REDPILL_KEY=$$(grep '^REDPILL_API_KEY=' "$$ENV_PATH" | cut -d= -f2- | tr -d "\042\047\r\n"); \
-	if [ -z "$$REDPILL_KEY" ]; then \
-		echo "ERROR: REDPILL_API_KEY not found in $$ENV_PATH"; \
-		exit 1; \
-	fi; \
-	PROJECT_ID="$${RUNROBIN_PROJECT_ID:?set RUNROBIN_PROJECT_ID to the Google Cloud project id}"; \
-	if gcloud secrets describe REDPILL_API_KEY --project="$$PROJECT_ID" >/dev/null 2>&1; then \
-		echo "Secret REDPILL_API_KEY exists — adding new version"; \
-		printf '%s' "$$REDPILL_KEY" | gcloud secrets versions add REDPILL_API_KEY \
-			--data-file=- --project="$$PROJECT_ID"; \
-	else \
-		echo "Creating secret REDPILL_API_KEY in $$PROJECT_ID"; \
-		printf '%s' "$$REDPILL_KEY" | gcloud secrets create REDPILL_API_KEY \
-			--data-file=- --replication-policy=automatic --project="$$PROJECT_ID"; \
-	fi; \
-	SA=$$(gcloud run services describe testrobin --project="$$PROJECT_ID" \
+# REQ-434: emergency rollback if Qwen3-VL underperforms. Routes 100%
+# traffic to the last GPT-5.4 revision (testrobin-00152-lkw). Does NOT
+# redeploy — Cloud Run holds 100 revisions of history, so this is
+# instant and reversible. Update REVISION as needed if the GPT-5.4
+# baseline moves.
+rollback-openai:
+	@: "$${RUNROBIN_PROJECT_ID:?set RUNROBIN_PROJECT_ID to the Google Cloud project id}"
+	@REVISION="testrobin-00152-lkw"; \
+	echo "Routing 100% traffic to $$REVISION (last GPT-5.4 revision)"; \
+	gcloud run services update-traffic testrobin \
+		--project="$$RUNROBIN_PROJECT_ID" \
 		--region=us-central1 \
-		--format='value(spec.template.spec.serviceAccountName)' 2>/dev/null); \
-	if [ -n "$$SA" ]; then \
-		echo "Granting secretAccessor to $$SA"; \
-		gcloud secrets add-iam-policy-binding REDPILL_API_KEY \
-			--member="serviceAccount:$$SA" \
-			--role="roles/secretmanager.secretAccessor" \
-			--project="$$PROJECT_ID" >/dev/null; \
-		echo "  ok"; \
-	else \
-		echo "WARNING: could not resolve testrobin service account; grant secretAccessor manually."; \
-	fi
+		--to-revisions="$$REVISION=100" 2>&1 | tail -5; \
+	echo ""; \
+	echo "Note: cloudrun-env.yaml still configures AGENT_PROVIDER=redpill."; \
+	echo "Next 'make deploy' will produce a Qwen revision again."; \
+	echo "To permanently switch back: edit cloudrun-env.yaml + make deploy."
 
 test:
 	cd backend && python -m pytest tests/ -q
