@@ -182,42 +182,27 @@ def test_diag_handles_malformed_url():
     assert ip._host("") == "<malformed>"
 
 
-def test_extra_body_cannot_override_reserved_keys(monkeypatch):
-    """REQ-434: extra_body must not silently overwrite
-    model/messages/max_tokens — those are resolved by the helper and form
-    the contract."""
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
-    captured = {}
+def test_resolve_runtime_error_propagates_through_call_chat(monkeypatch):
+    """REQ-434: contract test for the orchestrator's
+    error path. The three agent_orchestrator call sites all wrap
+    _provider_call_chat in `except Exception as exc:` blocks (verified
+    by grep at lines 497, 700, 1200). RuntimeError from _resolve IS an
+    Exception subclass, so the orchestrator catches it as ai_error
+    instead of crashing the agent loop. This test pins the contract:
+    a misconfigured provider raises RuntimeError BEFORE any HTTP call,
+    and the exception type is what the orchestrator's Exception handler
+    will see."""
+    monkeypatch.setenv("AGENT_PROVIDER", "redpill")
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    monkeypatch.delenv("REDPILL_API_KEY", raising=False)
 
-    def fake_post(url, headers=None, json=None, timeout=None):
-        captured["json"] = json
-
-        class FakeResp:
-            status_code = 200
-            text = ""
-        return FakeResp()
-
-    with mock.patch.object(ip.requests, "post", side_effect=fake_post):
-        ip.call_chat(
-            "agent",
-            [{"role": "user", "content": "real"}],
-            max_completion_tokens=500,
-            extra_body={
-                "model": "evil-override",
-                "messages": [{"role": "user", "content": "evil"}],
-                "max_tokens": 1,
-                "max_completion_tokens": 1,
-                "temperature": 0.5,  # non-reserved — should pass through
-            },
-        )
-
-    # Reserved keys preserved from helper resolution, not overridden:
-    assert captured["json"]["model"] == "gpt-5.4"
-    assert captured["json"]["messages"] == [{"role": "user", "content": "real"}]
-    assert captured["json"]["max_completion_tokens"] == 500
-    assert "max_tokens" not in captured["json"]
-    # Non-reserved extra_body keys pass through:
-    assert captured["json"]["temperature"] == 0.5
+    # call_chat propagates _resolve's RuntimeError. Importantly: no HTTP
+    # call is attempted (no socket open, no requests.post side effect).
+    with mock.patch.object(ip.requests, "post") as fake_post:
+        with pytest.raises(RuntimeError, match="AGENT_MODEL"):
+            ip.call_chat("agent", [{"role": "user", "content": "x"}])
+        # Critical: verify no HTTP attempt was made on misconfig.
+        fake_post.assert_not_called()
 
 
 def test_call_chat_never_sends_both_max_keys_to_openai(monkeypatch):

@@ -111,7 +111,6 @@ def call_chat(
     max_completion_tokens: int | None = None,
     max_tokens: int | None = None,
     timeout: float = 60.0,
-    extra_body: dict[str, Any] | None = None,
 ) -> requests.Response:
     """Synchronous OpenAI-compatible chat completion.
 
@@ -140,20 +139,12 @@ def call_chat(
     # send both fields to OpenAI (which would defeat the cleanup).
     # If both are provided, max_completion_tokens wins for OpenAI and
     # max_tokens is dropped; for non-OpenAI both translate to max_tokens.
+    # REQ-434: extra_body kwarg removed (YAGNI — no caller uses
+    # it, and a silent-drop policy on reserved keys conflicts with the
+    # "No Silent Defaults" principle. Add the kwarg back with explicit
+    # error semantics if a real caller materializes.)
     is_openai = cfg["key_env"] == "OPENAI_API_KEY"
     body: dict[str, Any] = {"model": model, "messages": messages}
-
-    # REQ-434: apply extra_body BEFORE the reserved-key
-    # writes so callers cannot overwrite model/messages/max_*. Reserved
-    # keys are then re-asserted from resolved values, making the helper's
-    # routing guarantee non-bypassable (no silent default — a caller who
-    # tries to override sees their override get dropped, not honoured).
-    RESERVED = {"model", "messages", "max_completion_tokens", "max_tokens"}
-    if extra_body:
-        for k, v in extra_body.items():
-            if k in RESERVED:
-                continue  # silently dropped — call_chat's args are the contract
-            body[k] = v
 
     if tools is not None:
         body["tools"] = tools

@@ -25,7 +25,7 @@ def _mock_llm_response(steps):
     return mock_resp
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_uses_300s_timeout(mock_post):
     """REQ-043: timeout must be 300s so long test cases (~30 steps) don't fail."""
@@ -41,7 +41,7 @@ def test_compile_uses_300s_timeout(mock_post):
     )
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_single_step(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -56,7 +56,7 @@ def test_compile_single_step(mock_post):
     mock_post.assert_called_once()
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_multiple_steps(mock_post):
     mock_post.return_value = _mock_llm_response([
@@ -79,7 +79,7 @@ def test_compile_multiple_steps(mock_post):
     assert result[2]["action_type"] == "click"
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_strips_markdown_fences(mock_post):
     """LLM sometimes wraps JSON in ```json ... ``` fences."""
@@ -120,7 +120,7 @@ def test_llm_failure_raises_runtime_error():
     """When LLM call fails, compile_steps wraps in RuntimeError."""
     # REQ-434: env-var path replaces the compiler module attr; patches now
     # target backend.inference_provider.requests.post (the actual call site).
-    with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}):
+    with patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True):
         with patch("backend.inference_provider.requests.post", side_effect=Exception("API down")):
             with pytest.raises(RuntimeError, match="LLM compilation failed"):
                 compile_steps([_step("Click Save")])
@@ -206,7 +206,7 @@ def test_validate_navigate_without_url_marked_ambiguous():
     assert result["action_type"] == "navigate"  # not silently changed to click
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_endpoint(mock_post):
     from fastapi.testclient import TestClient
@@ -226,7 +226,7 @@ def test_compile_endpoint(mock_post):
     assert len(data["steps"]) == 2
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_compile_steps_json_endpoint(mock_post):
     from fastapi.testclient import TestClient
@@ -352,7 +352,7 @@ def test_req034_merge_parsed_does_not_mutate_caller():
     assert original == snapshot, "merge mutated caller data"
 
 
-@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"})
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
 @patch("backend.inference_provider.requests.post")
 def test_req034_compile_steps_integration_17_to_14(mock_post):
     """REQ-034 integration: compile_steps fed the 17-step grok script must
