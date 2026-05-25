@@ -104,13 +104,6 @@ else
     DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")
 fi
 
-# REQ-434: EXTRA_ENV_VARS for the qwen path (AGENT_PROVIDER, AGENT_MODEL).
-# Comma-separated KEY=VALUE pairs. Layered ON TOP of cloudrun-env.yaml so
-# the qwen overrides win over the baseline file values.
-if [ -n "${EXTRA_ENV_VARS:-}" ]; then
-    DEPLOY_ARGS+=(--update-env-vars="${EXTRA_ENV_VARS}")
-fi
-
 # REQ-434: DEPLOY_TAG creates a named revision that gets its own
 # preview URL (e.g. https://qwen---testrobin-...run.app) and serves 0%
 # of production traffic. Lets us run demo against Qwen3-VL while
@@ -122,8 +115,12 @@ if [ -n "${DEPLOY_TAG:-}" ]; then
     echo "  Tagged deploy: --tag=${DEPLOY_TAG} --no-traffic"
 fi
 
-# CRITICAL: Always use --env-vars-file to preserve required env vars.
-# Without this, gcloud run deploy strips all env vars not in the command.
+# CRITICAL: Always preserve required env vars. The baseline uses
+# --env-vars-file so the YAML stays the source of truth. When EXTRA_ENV_VARS
+# is set (qwen path), gcloud forbids combining --env-vars-file with
+# --update-env-vars (they are mutually exclusive — the first deploy-qwen run
+# returned the gcloud help dump and exit 2). Fix: parse the YAML inline,
+# concat with EXTRA_ENV_VARS, ship as a single --set-env-vars list.
 if [ -f "$ENV_FILE" ]; then
     # Reject template placeholders
     if grep -q '<' "$ENV_FILE"; then
@@ -131,8 +128,39 @@ if [ -f "$ENV_FILE" ]; then
         echo "  Fill in all values before deploying."
         exit 1
     fi
-    echo "  Using env vars from: $ENV_FILE"
-    DEPLOY_ARGS+=(--env-vars-file="$ENV_FILE")
+    if [ -n "${EXTRA_ENV_VARS:-}" ]; then
+        # Parse YAML → KEY1=val1@@@KEY2=val2 via python3 (no yaml lib needed,
+        # the file is flat KEY: VALUE only). Uses gcloud's "^DELIM^" syntax
+        # because at least one value (ALLOWED_ORIGINS) contains commas which
+        # would otherwise corrupt --set-env-vars's default comma separator.
+        # @@@ chosen because it doesn't appear in any current value.
+        EXTRA_PARSED=$(python3 - "$ENV_FILE" "$EXTRA_ENV_VARS" <<'PY'
+import sys
+env_path, extra = sys.argv[1], sys.argv[2]
+pairs = []
+with open(env_path) as f:
+    for line in f:
+        line = line.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        v = v.strip().strip('"').strip("'")
+        pairs.append(f"{k.strip()}={v}")
+# EXTRA_ENV_VARS arrives as comma-separated KEY=VAL pairs (no commas inside
+# the qwen values), so we can split on , safely. If a future caller needs
+# commas in EXTRA_ENV_VARS values, switch to a structured input.
+for kv in extra.split(","):
+    if "=" in kv:
+        pairs.append(kv)
+print("^@@@^" + "@@@".join(pairs))
+PY
+)
+        echo "  Inlining env vars from: $ENV_FILE (+ EXTRA_ENV_VARS for tagged deploy)"
+        DEPLOY_ARGS+=(--set-env-vars="${EXTRA_PARSED}")
+    else
+        echo "  Using env vars from: $ENV_FILE"
+        DEPLOY_ARGS+=(--env-vars-file="$ENV_FILE")
+    fi
 else
     echo "  WARNING: No $ENV_FILE found — env vars may be lost!"
     echo "  Create deploy/cloudrun-env.yaml with required vars."
