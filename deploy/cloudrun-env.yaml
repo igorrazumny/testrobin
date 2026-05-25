@@ -3,12 +3,20 @@ TESTROBIN_LOG_LEVEL: info
 RUNROBIN_USE_DB: "true"
 RUNROBIN_DEV_MODE: "false"
 ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"
-# REQ-434: default prod model is Qwen3-VL hosted in Phala TEE via Redpill.
-# Open-weights vision (30B MoE / 3B active), encrypted-inference-by-design,
-# fits one H100. To swap back to OpenAI GPT-5.4, change these two lines
-# to AGENT_PROVIDER=openai and AGENT_MODEL=gpt-5.4 (or remove them — the
-# inference_provider helper defaults to openai/gpt-5.4 when env vars
-# are unset). Future model tests (Kimi via Redpill, full Qwen, etc.) flip
-# the same two env vars; no extension change, no parallel revisions.
-AGENT_PROVIDER: redpill
-AGENT_MODEL: phala/qwen2.5-vl-72b-instruct
+# REQ-434: smallest open-weights vision model we test for demo viability.
+# Goal today: find ANY open vision model that works (encryption story is
+# deferred — TestRobin staying on GPT-5.4 unencrypted is acceptable as
+# of 2026-05-25 if no open model passes).
+#
+# Search order (smallest-first):
+#   1. dashscope / qwen2.5-vl-32b-instruct   (current — 32B dense, fits 1 H100 fp16)
+#   2. dashscope / qwen3-vl-flash            (Alibaba closed tier, smaller hosted)
+#   3. dashscope / qwen3-vl-235b-a22b-instruct (open weights ceiling; multi-H100)
+#   4. dashscope / qwen-vl-max-latest        (closed; Qwen3-235B-class quality)
+#   5. (Redpill out — catalog misleading, only 30B-A3B is real and it failed)
+#   6. Vertex Model Garden (one open VL at a time) if all DashScope fail
+#
+# Each swap is two-line YAML edit + `make deploy`. Extension never changes.
+# To revert to GPT-5.4 (current rollback target): `make rollback-openai`.
+AGENT_PROVIDER: dashscope
+AGENT_MODEL: qwen2.5-vl-32b-instruct
