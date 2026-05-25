@@ -234,16 +234,15 @@ def test_diag_handles_malformed_url():
     assert ip._host("") == "<malformed>"
 
 
-def test_resolve_runtime_error_propagates_through_call_chat(monkeypatch):
-    """REQ-434: contract test for the orchestrator's
-    error path. The three agent_orchestrator call sites all wrap
-    _provider_call_chat in `except Exception as exc:` blocks (verified
-    by grep at lines 497, 700, 1200). RuntimeError from _resolve IS an
-    Exception subclass, so the orchestrator catches it as ai_error
-    instead of crashing the agent loop. This test pins the contract:
-    a misconfigured provider raises RuntimeError BEFORE any HTTP call,
-    and the exception type is what the orchestrator's Exception handler
-    will see."""
+def test_resolve_runtime_error_raises_in_call_chat_helper(monkeypatch):
+    """REQ-434: corrected test scope. This test verifies
+    the HELPER's behaviour — that call_chat raises RuntimeError BEFORE
+    making any HTTP call when the provider is misconfigured. It does NOT
+    test the orchestrator's catch path; that's covered by the existing
+    `except Exception as exc:` wrappers in agent_orchestrator.py (lines
+    497, 700, 1200 — confirmed by grep, but no orchestrator-side unit
+    test exists). The orchestrator's behaviour under this RuntimeError is
+    validated by the demo E2E acceptance test (TC-REQ-434-03)."""
     monkeypatch.setenv("AGENT_PROVIDER", "redpill")
     monkeypatch.delenv("AGENT_MODEL", raising=False)
     monkeypatch.delenv("REDPILL_API_KEY", raising=False)
