@@ -23,6 +23,11 @@ from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
     active_runs, _wait_for_message,
 )
+# REQ-434: provider-dispatch helper. Three OpenAI-direct call sites in this
+# module (the agent vision call, the REQ-052 confirmation call, the REQ-428
+# context-extraction call) all route through call_chat("agent", ...) so
+# AGENT_PROVIDER + AGENT_MODEL env vars toggle openai|dashscope|redpill.
+from backend.inference_provider import call_chat as _provider_call_chat
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
     is_type_step as _is_type_step,
@@ -472,20 +477,21 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     ]},
                 ]
 
-                # 3. Call AI
+                # 3. Call AI — REQ-434 routes through provider dispatch.
+                # Provider/model picked by AGENT_PROVIDER + AGENT_MODEL env
+                # vars; default openai/gpt-5.4 keeps existing prod behaviour.
                 try:
-                    import requests as req_lib
                     def _call_ai():
-                        r = req_lib.post(
-                            "https://api.openai.com/v1/chat/completions",
-                            headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
-                                     "Content-Type": "application/json"},
-                            json={"model": AGENT_MODEL, "messages": messages,
-                                  "tools": TOOLS, "max_completion_tokens": 500},
+                        r = _provider_call_chat(
+                            "agent",
+                            messages,
+                            tools=TOOLS,
+                            max_completion_tokens=500,
                             timeout=60,
                         )
                         if r.status_code != 200:
-                            logger.error("OpenAI API error %d: %s", r.status_code, r.text[:500])
+                            logger.error("agent provider error %d: %s",
+                                         r.status_code, r.text[:500])
                         r.raise_for_status()
                         return r.json()
                     data = await asyncio.to_thread(_call_ai)
@@ -1182,14 +1188,15 @@ async def _confirm_click_position(
             # inside coroutines on 3.10+; get_running_loop() is the modern API.
             loop = asyncio.get_running_loop()
             try:
-                resp = await loop.run_in_executor(None, lambda: requests.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {OPENAI_API_KEY}",
-                             "Content-Type": "application/json"},
-                    json={"messages": messages, "model": AGENT_MODEL,
-                          "max_completion_tokens": 200},
-                    timeout=60,
-                ))
+                # REQ-434: provider dispatch — same env vars as the main
+                # agent call so the confirmation loop runs on the same
+                # model the agent did.
+                resp = await loop.run_in_executor(
+                    None,
+                    lambda: _provider_call_chat(
+                        "agent", messages, max_completion_tokens=200, timeout=60,
+                    ),
+                )
             except Exception as exc:
                 logger.warning("REQ-052 round %d: confirm call failed: %s", round_idx, exc)
                 return {"confirmed": False, "x": current_x, "y": current_y,
@@ -1329,17 +1336,16 @@ async def _confirm_click_position(
                         ]},
                     ]
                     try:
+                        # REQ-434: provider dispatch — REQ-428 context
+                        # extraction (matrix header scroll-up macro) also
+                        # runs on the configured agent provider/model.
                         extract_resp = await loop.run_in_executor(
-                            None, lambda: requests.post(
-                                "https://api.openai.com/v1/chat/completions",
-                                headers={
-                                    "Authorization": f"Bearer {OPENAI_API_KEY}",
-                                    "Content-Type": "application/json"},
-                                json={"messages": extract_messages,
-                                      "model": AGENT_MODEL,
-                                      "max_completion_tokens": 200},
-                                timeout=60,
-                            ))
+                            None,
+                            lambda: _provider_call_chat(
+                                "agent", extract_messages,
+                                max_completion_tokens=200, timeout=60,
+                            ),
+                        )
                         ext_reply = (extract_resp.json().get("choices", [{}])[0]
                                      .get("message", {}).get("content", "") or "").strip()
                         if ext_reply and ext_reply.lower() != "none":

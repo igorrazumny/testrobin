@@ -8,11 +8,17 @@ import re
 import requests
 
 from backend.step_patterns import merge_parsed_pairs as _merge_parsed_pairs
+# REQ-434: provider dispatch. Compiler uses role="compile" so it can be
+# swapped independently from the agent vision path (different cost/quality
+# tradeoffs — compiler is text-only, vision is the hard one).
+from backend.inference_provider import call_chat as _provider_call_chat
 
 logger = logging.getLogger("testrobin")
 
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-5.4")
+# REQ-434: module-level OPENAI_API_KEY and COMPILE_MODEL constants both
+# removed. compiler now reads os.getenv at call time so the
+# env-var path is hermetic for tests; inference_provider._resolve handles
+# missing-key validation across all providers loudly.
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 
@@ -53,7 +59,12 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     Returns list of compiled steps. Steps with confidence="low" have
     suggestion and ambiguity fields for the user to resolve before execution.
     """
-    if not OPENAI_API_KEY:
+    # REQ-434: key presence check moved into inference_provider._resolve,
+    # which also handles non-OpenAI providers (raises if the configured
+    # provider's key is missing). For the default compile-on-openai path
+    # we still want a clear up-front error when key isn't set.
+    compile_provider = os.getenv("COMPILE_PROVIDER", "openai").lower().strip()
+    if compile_provider == "openai" and not os.getenv("OPENAI_API_KEY"):
         raise RuntimeError("OPENAI_API_KEY not set — cannot compile steps (LLM required)")
 
     # REQ-034: merge adjacent click-on-input + type step descriptions BEFORE
@@ -88,21 +99,16 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
 
     # System/user message separation prevents prompt injection
     system_prompt = COMPILE_PROMPT.replace("\n\nTest case steps:\n{steps}\n", "")
-    resp = requests.post(
-        "https://api.openai.com/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {OPENAI_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": f"Test case steps:\n{steps_text}"},
-            ],
-            "model": COMPILE_MODEL,
-        },
-        # REQ-043: 300s allows ~30-step test cases to compile; 30s
-        # previously timed out on the demo survey (30 steps).
+    # REQ-434: route through provider dispatch — defaults to
+    # openai/gpt-5.4 (COMPILE_PROVIDER/COMPILE_MODEL env vars).
+    # REQ-043: 300s allows ~30-step test cases to compile; 30s
+    # previously timed out on the demo survey (30 steps).
+    resp = _provider_call_chat(
+        "compile",
+        [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": f"Test case steps:\n{steps_text}"},
+        ],
         timeout=300,
     )
     resp.raise_for_status()
@@ -113,7 +119,7 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     # Log consumption
     usage = data.get("usage", {})
     from backend.audit import log_consumption
-    log_consumption("compile", data.get("model", COMPILE_MODEL),
+    log_consumption("compile", data.get("model", os.getenv("COMPILE_MODEL", "gpt-5.4")),
                     usage.get("total_tokens", 0))
 
     # Extract JSON from response (strip markdown fences if present)
