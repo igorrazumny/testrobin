@@ -15,8 +15,10 @@ from backend.inference_provider import call_chat as _provider_call_chat
 
 logger = logging.getLogger("testrobin")
 
+# REQ-434: OPENAI_API_KEY kept for the explicit no-key error message
+# below; COMPILE_MODEL removed because inference_provider._resolve reads
+# COMPILE_MODEL at call time (dead module-level constant was a footgun).
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-COMPILE_MODEL = os.getenv("COMPILE_MODEL", "gpt-5.4")
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 
@@ -117,7 +119,7 @@ def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:
     # Log consumption
     usage = data.get("usage", {})
     from backend.audit import log_consumption
-    log_consumption("compile", data.get("model", COMPILE_MODEL),
+    log_consumption("compile", data.get("model", os.getenv("COMPILE_MODEL", "gpt-5.4")),
                     usage.get("total_tokens", 0))
 
     # Extract JSON from response (strip markdown fences if present)

@@ -10,9 +10,14 @@ Configuration (read at call time, not import time, so deploys can flip
 without rebuilds):
 
     AGENT_PROVIDER   default openai   — picks vision/agent endpoint+key
-    AGENT_MODEL      default gpt-5.4
+    AGENT_MODEL      default gpt-5.4 (only when AGENT_PROVIDER=openai)
     COMPILE_PROVIDER default openai   — picks compiler endpoint+key
-    COMPILE_MODEL    default gpt-5.4
+    COMPILE_MODEL    default gpt-5.4 (only when COMPILE_PROVIDER=openai)
+
+Non-OpenAI providers require their {ROLE}_MODEL env var to
+be set explicitly — there is no implicit cross-provider default. A user who
+sets AGENT_PROVIDER=redpill but forgets AGENT_MODEL now gets a loud
+RuntimeError instead of a confusing 400 from the provider.
 
 Environment variables for keys (one per provider):
 
@@ -60,10 +65,16 @@ def _resolve(role: str) -> tuple[dict[str, str], str, str]:
 
     Raises RuntimeError loudly if the configured provider's key env var is
     unset — silent fallback to OpenAI would mask drift and corrupt audit.
+
+    REQ-434: if the caller picks a non-OpenAI provider
+    but forgets to set {ROLE}_MODEL, do NOT silently default to gpt-5.4
+    (which would fail at the provider with a confusing 400). Raise loudly
+    so the misconfiguration is obvious. OpenAI default stays — that's the
+    existing prod path and gpt-5.4 is the right default there.
     """
     role_upper = role.upper()
     provider = os.getenv(f"{role_upper}_PROVIDER", "openai").lower().strip()
-    model = os.getenv(f"{role_upper}_MODEL", "gpt-5.4").strip()
+    model = os.getenv(f"{role_upper}_MODEL", "").strip()
 
     cfg = PROVIDERS.get(provider)
     if cfg is None:
@@ -71,6 +82,16 @@ def _resolve(role: str) -> tuple[dict[str, str], str, str]:
             f"REQ-434: unknown {role_upper}_PROVIDER={provider!r}; "
             f"valid choices: {sorted(PROVIDERS.keys())}"
         )
+
+    if not model:
+        if provider == "openai":
+            model = "gpt-5.4"
+        else:
+            raise RuntimeError(
+                f"REQ-434: {role_upper}_PROVIDER={provider} requires "
+                f"{role_upper}_MODEL to be set explicitly (no implicit "
+                "default outside openai)"
+            )
 
     api_key = os.getenv(cfg["key_env"])
     if not api_key:
@@ -118,13 +139,17 @@ def call_chat(
     if tools is not None:
         body["tools"] = tools
 
-    # OpenAI accepts max_completion_tokens; others typically accept
-    # max_tokens. Pass whichever the caller specified — if they passed
-    # max_completion_tokens to a non-OpenAI provider, also mirror it to
-    # max_tokens so the provider sees a recognized cap.
+    # REQ-434: previously sent BOTH
+    # max_completion_tokens AND max_tokens to non-OpenAI providers (defensive
+    # mirror). Strict OpenAI-compat layers may reject unknown fields with
+    # 400. Now: for OpenAI, send only max_completion_tokens (new style); for
+    # everyone else, translate to max_tokens (legacy/widely-accepted name)
+    # and DO NOT include max_completion_tokens in the body.
+    is_openai = cfg["key_env"] == "OPENAI_API_KEY"
     if max_completion_tokens is not None:
-        body["max_completion_tokens"] = max_completion_tokens
-        if cfg["key_env"] != "OPENAI_API_KEY":
+        if is_openai:
+            body["max_completion_tokens"] = max_completion_tokens
+        else:
             body["max_tokens"] = max_completion_tokens
     if max_tokens is not None:
         body["max_tokens"] = max_tokens
@@ -143,6 +168,18 @@ def call_chat(
     )
 
 
+def _host(url: str) -> str:
+    """Extract host from URL defensively. Returns "<malformed>" rather than
+    raising on malformed URLs — diag() is called from /health and must not
+    crash the endpoint."""
+    try:
+        from urllib.parse import urlparse
+        host = urlparse(url).netloc or "<malformed>"
+        return host
+    except Exception:
+        return "<malformed>"
+
+
 def diag() -> dict[str, str]:
     """Diagnostic summary for /health and startup logs — what providers
     are configured for this process? Does NOT echo keys."""
@@ -150,7 +187,7 @@ def diag() -> dict[str, str]:
     for role in ("agent", "compile"):
         try:
             cfg, model, _ = _resolve(role)
-            out[role] = f"{cfg['url'].split('//')[1].split('/')[0]} model={model}"
+            out[role] = f"{_host(cfg['url'])} model={model}"
         except RuntimeError as exc:
             out[role] = f"misconfigured: {exc}"
     return out

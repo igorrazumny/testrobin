@@ -133,10 +133,12 @@ def test_call_chat_builds_correct_body(monkeypatch):
     assert captured["timeout"] == 42
 
 
-def test_call_chat_mirrors_max_tokens_for_non_openai(monkeypatch):
-    """OpenAI uses max_completion_tokens, but DashScope/Redpill want
-    max_tokens. Mirror to both when caller passes the OpenAI name to a
-    non-OpenAI provider, so the same call site works across providers."""
+def test_call_chat_translates_max_tokens_for_non_openai(monkeypatch):
+    """REQ-434: previously sent BOTH
+    max_completion_tokens AND max_tokens to non-OpenAI providers (defensive
+    mirror), but strict OpenAI-compat layers may reject the unknown field
+    with 400. Now: for non-OpenAI, translate to max_tokens and drop
+    max_completion_tokens from the body entirely."""
     monkeypatch.setenv("AGENT_PROVIDER", "redpill")
     monkeypatch.setenv("AGENT_MODEL", "phala/qwen3-vl-30b-a3b-instruct")
     monkeypatch.setenv("REDPILL_API_KEY", "rp-fake")
@@ -157,9 +159,27 @@ def test_call_chat_mirrors_max_tokens_for_non_openai(monkeypatch):
             max_completion_tokens=200,
         )
 
-    assert captured["json"]["max_completion_tokens"] == 200
-    # Mirrored:
+    # Translated to max_tokens, NOT mirrored.
     assert captured["json"]["max_tokens"] == 200
+    assert "max_completion_tokens" not in captured["json"]
+
+
+def test_non_openai_provider_requires_explicit_model(monkeypatch):
+    """REQ-434: if AGENT_PROVIDER=redpill but
+    AGENT_MODEL is unset, raise loudly instead of silently defaulting
+    to gpt-5.4 (which would 400 at Redpill)."""
+    monkeypatch.setenv("AGENT_PROVIDER", "redpill")
+    monkeypatch.setenv("REDPILL_API_KEY", "rp-fake")
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    with pytest.raises(RuntimeError, match="AGENT_MODEL"):
+        ip._resolve("agent")
+
+
+def test_diag_handles_malformed_url():
+    """diag() must not throw on malformed URLs — it's called from /health."""
+    assert ip._host("not a url") == "<malformed>"
+    assert ip._host("https://example.com/path") == "example.com"
+    assert ip._host("") == "<malformed>"
 
 
 def test_diag_does_not_leak_keys(monkeypatch):

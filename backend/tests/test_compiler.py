@@ -100,11 +100,20 @@ def test_compile_strips_markdown_fences(mock_post):
     assert result[0]["action_type"] == "click"
 
 
-def test_no_api_key_raises_error():
-    """Without OPENAI_API_KEY, compile_steps raises RuntimeError."""
-    with patch("backend.compiler.OPENAI_API_KEY", ""):
-        with pytest.raises(RuntimeError, match="OPENAI_API_KEY not set"):
-            compile_steps([_step("Click the Save button")])
+def test_no_api_key_raises_error(monkeypatch):
+    """Without OPENAI_API_KEY, compile_steps raises RuntimeError.
+
+    REQ-434: previously patched the dead
+    backend.compiler.OPENAI_API_KEY module attribute. After REQ-434 the
+    compiler reads os.getenv(\"OPENAI_API_KEY\") directly at call time,
+    so the patch was a no-op and the test passed only by accident on
+    CI machines where the key happens to be unset. monkeypatch.delenv
+    is the correct hermetic form.
+    """
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("COMPILE_PROVIDER", raising=False)
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY not set"):
+        compile_steps([_step("Click the Save button")])
 
 
 def test_llm_failure_raises_runtime_error():
