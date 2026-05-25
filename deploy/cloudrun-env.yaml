@@ -11,4 +11,4 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # are unset). Future model tests (Kimi via Redpill, full Qwen, etc.) flip
 # the same two env vars; no extension change, no parallel revisions.
 AGENT_PROVIDER: redpill
-AGENT_MODEL: phala/qwen3-vl-30b-a3b-instruct
+AGENT_MODEL: phala/qwen2.5-vl-72b-instruct
