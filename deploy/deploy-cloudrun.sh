@@ -94,7 +94,33 @@ DEPLOY_ARGS=(
 
 # Inject DATABASE_URL from GCP Secret Manager (not hardcoded — read at deploy time)
 SM_FLAG="--set-secrets"
-DEPLOY_ARGS+=("${SM_FLAG}=DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest")
+SECRETS_BASE="DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest"
+# REQ-434: EXTRA_SECRETS env var lets `make deploy-qwen` (and any future
+# tagged deploy) tack on additional secret-to-env-var mappings without
+# editing this script. Format matches gcloud's: ENVNAME=SECRETNAME:latest,...
+if [ -n "${EXTRA_SECRETS:-}" ]; then
+    DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE},${EXTRA_SECRETS}")
+else
+    DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")
+fi
+
+# REQ-434: EXTRA_ENV_VARS for the qwen path (AGENT_PROVIDER, AGENT_MODEL).
+# Comma-separated KEY=VALUE pairs. Layered ON TOP of cloudrun-env.yaml so
+# the qwen overrides win over the baseline file values.
+if [ -n "${EXTRA_ENV_VARS:-}" ]; then
+    DEPLOY_ARGS+=(--update-env-vars="${EXTRA_ENV_VARS}")
+fi
+
+# REQ-434: DEPLOY_TAG creates a named revision that gets its own
+# preview URL (e.g. https://qwen---testrobin-...run.app) and serves 0%
+# of production traffic. Lets us run demo against Qwen3-VL while
+# the GPT-5.4 prod revision (testrobin.9robots.ai) keeps serving the
+# baseline untouched.
+if [ -n "${DEPLOY_TAG:-}" ]; then
+    DEPLOY_ARGS+=(--tag="${DEPLOY_TAG}" --no-traffic)
+    NO_TRAFFIC=true
+    echo "  Tagged deploy: --tag=${DEPLOY_TAG} --no-traffic"
+fi
 
 # CRITICAL: Always use --env-vars-file to preserve required env vars.
 # Without this, gcloud run deploy strips all env vars not in the command.
