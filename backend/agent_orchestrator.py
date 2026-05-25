@@ -248,13 +248,10 @@ TOOLS = [
 
 STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
 
-DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW. EXCEPTION: actions listed in "WHAT YOU TRIED THIS STEP" below are YOUR OWN actions this step — their effects on the page are NOT dirty environment, they are the result of what you just did.
+DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW. EXCEPTION: any tool calls in the conversation history above ARE YOUR OWN prior actions for this step — their effects on the page are NOT dirty environment, they are the result of what you just did.
 
 CURRENT STEP:
 {step_text}
-
-WHAT YOU TRIED THIS STEP (your own actions — page reflects these):
-{step_actions}
 
 WHAT YOU DID IN PREVIOUS STEPS (for context):
 {history}
@@ -266,7 +263,8 @@ RULES:
 - If a step asks specifically about focus/input state (which element is focused, what value is in a field), call get_focused_element() — DOM is ground truth, screenshots aren't reliable for these. Falls back to screenshot inference if access is denied.
 - If the page is loading, use wait().
 - If you can't find an element, try scrolling.
-- Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action with slightly different coordinates.
+- Prior tool calls visible in the conversation history HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action with slightly different coordinates.
+- REQ-435 anti-loop rule (open-model adaptation): If you ALREADY called navigate(url=...) earlier in this step and the most recent screenshot shows the page LOADED (any real URL, not about:blank), you MUST call done(result="pass") now. Re-emitting navigate when it already succeeded is FORBIDDEN. Same rule for wait: if you already called wait() and the page is now loaded, call done(pass).
 - REQ-044: For clicks on checkboxes, radio buttons, toggles, or star ratings, the post-click screenshot MUST show a visible state-change indicator at the click location (checkmark inside the box, filled/highlighted radio dot, color change, highlighted star). The extension's "done" response only confirms the click was dispatched — it does NOT confirm the click landed on the target. If the screenshot at the target location looks visually identical to the pre-click state (empty checkbox, unfilled radio, unhighlighted star), the click MISSED. Do NOT call done(result="pass"). Retry click_at with adjusted coordinates (typically aim closer to the center of the small control, not the surrounding label/padding), or call done(result="fail") if you've exhausted reasonable retries. **This rule OVERRIDES the preceding "do not retry the same action with slightly different coordinates" rule whenever a checkbox/radio/toggle/star click produced no visible state change** — in that specific case retrying with adjusted coords IS the correct response. The "do not retry" rule applies only when the requested state IS already reflected in the screenshot. This rule does NOT apply to text-input focus clicks (which are merged into type_text per REQ-033) — only to controls whose selected state IS visually verifiable.
 - When done with this step, call done(result="pass", summary="what happened").
 - If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
@@ -288,12 +286,12 @@ def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
 
 
 def _format_step_actions(actions):
-    """Format per-step action log for the agent prompt (REQ-032).
+    """Format per-step action log for the agent prompt (REQ-032 — legacy).
 
-    actions: list of (tool_name, tool_args_dict, result_str) tuples.
-    Returns a bulleted string, one line per attempted action. Long arg values
-    are truncated to keep prompt bloat bounded. Defensive against malformed
-    tool_args (non-dict values are coerced to {}).
+    REQ-435 superseded the in-prompt rendering with proper role:"tool"
+    messages (see _build_tool_history_messages). This stringified form is
+    retained ONLY for diagnostic logging (error reports).
+    Not injected into the prompt anymore.
     """
     if not actions:
         return "Nothing yet — this is your first attempt at this step."
@@ -306,6 +304,91 @@ def _format_step_actions(actions):
         )
         lines.append(f"- {tool_name}({args_str}) → {result}")
     return "\n".join(lines)
+
+
+def _build_tool_history_messages(actions):
+    """REQ-435 fix (a): emit per-step action history as proper
+    role:"assistant"+tool_calls / role:"tool" message pairs.
+
+    Open vision models (Qwen-VL family) were fine-tuned to consume tool
+    results in this OpenAI-native format. The previous design stringified
+    actions into the system prompt — GPT-5.4 tolerated it via RLHF, but
+    Qwen-VL ignored it and looped on the strongest lexical match (the
+    navigate-loop failure observed 2026-05-25).
+
+    actions: list of (tool_name, tool_args_dict, result_str) tuples (same
+    shape produced by the existing agent loop step_actions list).
+
+    Returns a list of OpenAI-style message dicts:
+      [{"role": "assistant", "content": None,
+        "tool_calls": [{"id": "call_N", "type": "function",
+                        "function": {"name": "...", "arguments": "<json>"}}]},
+       {"role": "tool", "tool_call_id": "call_N", "content": "<result_str>"}]
+
+    Empty list when no prior actions in this step.
+    """
+    if not actions:
+        return []
+    messages = []
+    for i, (tool_name, tool_args, result) in enumerate(actions):
+        if not isinstance(tool_args, dict):
+            tool_args = {}
+        # OpenAI tool-call schema: arguments is a JSON string, not an object.
+        try:
+            args_json = json.dumps(tool_args)
+        except (TypeError, ValueError):
+            # Defensive: if a value isn't JSON-serializable, fall back to repr.
+            args_json = json.dumps({k: repr(v) for k, v in tool_args.items()})
+        call_id = f"call_{i + 1}"
+        messages.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": call_id,
+                "type": "function",
+                "function": {"name": tool_name, "arguments": args_json},
+            }],
+        })
+        messages.append({
+            "role": "tool",
+            "tool_call_id": call_id,
+            "content": str(result) if result is not None else "no_result",
+        })
+    return messages
+
+
+# REQ-435 fix (b): per-step TOOLS restriction — reduce open-model lexical
+# bias toward the first/strongest matching tool. Heuristic on the leading
+# verb of step_text. `done` and `stuck` are always available so the agent
+# can always exit cleanly.
+_STEP_TOOL_PROFILES = {
+    "navigate": ("navigate",),
+    "wait":     ("wait", "get_focused_element"),
+    "click":    ("click", "type_text", "scroll"),
+    "type":     ("type_text", "click", "scroll"),
+    "scroll":   ("scroll",),
+    "verify":   ("get_focused_element",),
+}
+
+
+def _tools_for_step(step_text):
+    """Return the subset of TOOLS appropriate for a step's leading verb.
+
+    Always includes done + stuck so the agent can exit. Unknown leading
+    verbs get the full toolbox (no harm; default behaviour preserved).
+    """
+    if not step_text:
+        return TOOLS
+    # First whitespace-separated word, lowercased, stripped of punctuation/numbers.
+    leading = step_text.strip().lower()
+    # Skip a leading "1. " / "2) " etc.
+    leading = re.sub(r"^[\d\W]+", "", leading).strip()
+    verb = leading.split(None, 1)[0] if leading else ""
+    profile = _STEP_TOOL_PROFILES.get(verb)
+    if profile is None:
+        return TOOLS
+    allowed = set(profile) | {"done", "stuck"}
+    return [t for t in TOOLS if t["function"]["name"] in allowed]
 
 
 # REQ-034: merge_click_type_pairs / _is_click_on_input / _is_type_step are
@@ -457,11 +540,17 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # 2. Build prompt for THIS step only
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
                 history_text = "\n".join(completed_history[-5:]) if completed_history else "Nothing yet — this is the first step."
-                step_actions_text = _format_step_actions(step_actions)
+                # REQ-435 fix (a): STEP_PROMPT no longer has {step_actions} —
+                # per-step action history is now structured tool-message pairs.
                 system = STEP_PROMPT.format(
                     step_text=safe_step, history=history_text,
-                    step_actions=step_actions_text,
                     image_width=image_width, image_height=image_height)
+
+                # REQ-435 fix (a): tool history goes BETWEEN the user-with-image
+                # turn and the model's next response, as assistant+tool-result
+                # message pairs. Open Qwen-VL was trained for this format;
+                # GPT-5.4 also handles it correctly (strict OpenAI shape).
+                tool_history = _build_tool_history_messages(step_actions)
 
                 messages = [
                     {"role": "system", "content": system},
@@ -475,7 +564,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             "detail": "high",
                         }},
                     ]},
+                    *tool_history,
                 ]
+
+                # REQ-435 fix (b): pass a per-step minimal tool subset to
+                # reduce open-model lexical bias toward first-matching tool.
+                step_tools = _tools_for_step(step_text)
 
                 # 3. Call AI — REQ-434 routes through provider dispatch.
                 # Provider/model picked by AGENT_PROVIDER + AGENT_MODEL env
@@ -485,7 +579,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         r = _provider_call_chat(
                             "agent",
                             messages,
-                            tools=TOOLS,
+                            tools=step_tools,
                             max_completion_tokens=500,
                             timeout=60,
                         )

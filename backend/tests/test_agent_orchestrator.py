@@ -1390,3 +1390,138 @@ def test_req052_dead_code_regression_via_ast():
         "else clause of `if tool_name in (...)` — the entire feature is "
         "unreachable. Dedent the block one level."
     )
+
+
+# REQ-435 tests: open-model agent-loop adaptations.
+
+def test_req435_tool_history_messages_empty():
+    """Empty action list → no tool-history messages added."""
+    from backend.agent_orchestrator import _build_tool_history_messages
+    assert _build_tool_history_messages([]) == []
+
+
+def test_req435_tool_history_messages_emits_assistant_tool_pair():
+    """Single prior action → one assistant message with tool_calls + one
+    tool-result message. Arguments must be a JSON string (OpenAI spec)."""
+    from backend.agent_orchestrator import _build_tool_history_messages
+    import json
+    msgs = _build_tool_history_messages([
+        ("navigate", {"url": "https://example.com"}, "success"),
+    ])
+    assert len(msgs) == 2, f"expected 2 messages, got {len(msgs)}"
+
+    a = msgs[0]
+    assert a["role"] == "assistant"
+    assert a["content"] is None
+    assert len(a["tool_calls"]) == 1
+    tc = a["tool_calls"][0]
+    assert tc["id"] == "call_1"
+    assert tc["type"] == "function"
+    assert tc["function"]["name"] == "navigate"
+    # arguments is a JSON STRING, not a dict (OpenAI spec)
+    assert isinstance(tc["function"]["arguments"], str)
+    assert json.loads(tc["function"]["arguments"]) == {"url": "https://example.com"}
+
+    t = msgs[1]
+    assert t["role"] == "tool"
+    assert t["tool_call_id"] == "call_1"
+    assert t["content"] == "success"
+
+
+def test_req435_tool_history_multiple_actions_get_unique_ids():
+    """Multiple prior actions → tool_call_ids are unique and correlated."""
+    from backend.agent_orchestrator import _build_tool_history_messages
+    msgs = _build_tool_history_messages([
+        ("navigate", {"url": "https://x.com"}, "success"),
+        ("click", {"x": 100, "y": 200, "description": "btn"}, "failed"),
+    ])
+    assert len(msgs) == 4
+    assert msgs[0]["tool_calls"][0]["id"] == "call_1"
+    assert msgs[1]["tool_call_id"] == "call_1"
+    assert msgs[2]["tool_calls"][0]["id"] == "call_2"
+    assert msgs[3]["tool_call_id"] == "call_2"
+    assert msgs[3]["content"] == "failed"
+
+
+def test_req435_tool_history_handles_non_dict_args():
+    """Defensive: malformed tool_args (non-dict) is coerced to {} so the
+    message build doesn't raise mid-step."""
+    from backend.agent_orchestrator import _build_tool_history_messages
+    import json
+    msgs = _build_tool_history_messages([
+        ("scroll", "not_a_dict", "success"),
+    ])
+    assert json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"]) == {}
+
+
+def test_req435_tools_for_navigate_step_returns_only_navigate_done_stuck():
+    """Step text starting with 'Navigate' → minimal toolset to reduce
+    lexical bias toward first-matching tool. The navigate-loop failure
+    mode on Qwen-VL is the specific behaviour this fixes."""
+    from backend.agent_orchestrator import _tools_for_step
+    tools = _tools_for_step("1. Navigate to https://example.com")
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"navigate", "done", "stuck"}
+
+
+def test_req435_tools_for_click_step_returns_click_subset():
+    """Click steps get click + type_text (atomic merge per REQ-033) + scroll
+    + done + stuck."""
+    from backend.agent_orchestrator import _tools_for_step
+    tools = _tools_for_step("3. Click the Rarely checkbox")
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"click", "type_text", "scroll", "done", "stuck"}
+
+
+def test_req435_tools_for_type_step_returns_type_subset():
+    """Type steps get type_text + click + scroll + done + stuck."""
+    from backend.agent_orchestrator import _tools_for_step
+    tools = _tools_for_step('9. Type "Not applicable"')
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"type_text", "click", "scroll", "done", "stuck"}
+
+
+def test_req435_tools_for_wait_step_returns_wait_subset():
+    """Wait steps get wait + get_focused_element + done + stuck."""
+    from backend.agent_orchestrator import _tools_for_step
+    tools = _tools_for_step("2. Wait for the form to load")
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"wait", "get_focused_element", "done", "stuck"}
+
+
+def test_req435_tools_for_unknown_step_returns_full_toolbox():
+    """Unrecognized leading verb → full TOOLS (no harm, default preserved
+    so we never regress on edge-case step texts)."""
+    from backend.agent_orchestrator import _tools_for_step, TOOLS
+    tools = _tools_for_step("Frobnicate the widget")
+    assert len(tools) == len(TOOLS)
+
+
+def test_req435_tools_for_step_strips_leading_number_punctuation():
+    """Steps usually start with '1. Navigate ...' — the leading number
+    must not confuse the verb-detection heuristic."""
+    from backend.agent_orchestrator import _tools_for_step
+    # '1.' prefix, ' 1)' prefix, '1 -' prefix all map to the underlying verb.
+    for prefix in ("1. ", "1) ", "1 - ", "1: "):
+        tools = _tools_for_step(prefix + "Navigate to URL")
+        names = {t["function"]["name"] for t in tools}
+        assert names == {"navigate", "done", "stuck"}, f"prefix {prefix!r} → {names}"
+
+
+def test_req435_step_prompt_drops_old_step_actions_placeholder():
+    """REQ-435 fix (a) removes {step_actions} from STEP_PROMPT — actions
+    now flow as proper tool-result messages, not stringified into the
+    system prompt. Regression test: ensure the old placeholder doesn't
+    sneak back in via a future refactor."""
+    from backend.agent_orchestrator import STEP_PROMPT
+    assert "{step_actions}" not in STEP_PROMPT
+    assert "WHAT YOU TRIED THIS STEP" not in STEP_PROMPT
+
+
+def test_req435_step_prompt_has_anti_loop_rule():
+    """REQ-435 fix (c) appends a procedural anti-loop rule. Catches
+    accidental removal of the explicit instruction that Qwen-VL needs."""
+    from backend.agent_orchestrator import STEP_PROMPT
+    assert "REQ-435 anti-loop rule" in STEP_PROMPT
+    assert "navigate" in STEP_PROMPT.lower()
+    assert "done(result=\"pass\")" in STEP_PROMPT or "done(result='pass')" in STEP_PROMPT
