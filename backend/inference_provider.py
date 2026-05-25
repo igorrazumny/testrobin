@@ -93,7 +93,10 @@ def _resolve(role: str) -> tuple[dict[str, str], str, str]:
                 "default outside openai)"
             )
 
-    api_key = os.getenv(cfg["key_env"])
+    # REQ-434: .strip() so trailing newlines/whitespace from
+    # Secret Manager mounts (.endswith("\n") is common) don't poison the
+    # Authorization header. An empty-after-strip key still raises loudly.
+    api_key = (os.getenv(cfg["key_env"]) or "").strip()
     if not api_key:
         raise RuntimeError(
             f"REQ-434: {role_upper}_PROVIDER={provider} requires "

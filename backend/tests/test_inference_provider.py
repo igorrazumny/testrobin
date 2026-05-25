@@ -175,6 +175,58 @@ def test_non_openai_provider_requires_explicit_model(monkeypatch):
         ip._resolve("agent")
 
 
+def test_redpill_missing_key_raises_with_provider_name(monkeypatch):
+    """REQ-434: explicit coverage for non-OpenAI
+    missing-key path. The error message must name REDPILL_API_KEY so
+    operators know which secret to set, not the OpenAI key."""
+    monkeypatch.setenv("AGENT_PROVIDER", "redpill")
+    monkeypatch.setenv("AGENT_MODEL", "phala/qwen3-vl-30b-a3b-instruct")
+    monkeypatch.delenv("REDPILL_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-do-not-use")  # decoy
+    with pytest.raises(RuntimeError, match="REDPILL_API_KEY"):
+        ip._resolve("agent")
+
+
+def test_dashscope_missing_key_raises_with_provider_name(monkeypatch):
+    """REQ-434: same coverage for DashScope path."""
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
+    monkeypatch.setenv("AGENT_MODEL", "qwen2.5-vl-32b-instruct")
+    monkeypatch.delenv("DASHSCOPE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="DASHSCOPE_API_KEY"):
+        ip._resolve("agent")
+
+
+def test_compile_provider_non_openai_routes_correctly(monkeypatch):
+    """REQ-434: compiler can also be routed to a
+    non-OpenAI provider. Resolves independently from agent role."""
+    monkeypatch.setenv("COMPILE_PROVIDER", "redpill")
+    monkeypatch.setenv("COMPILE_MODEL", "qwen/qwen3-30b-a3b-instruct-2507")
+    monkeypatch.setenv("REDPILL_API_KEY", "rp-fake")
+    cfg, model, key = ip._resolve("compile")
+    assert "redpill.ai" in cfg["url"]
+    assert model == "qwen/qwen3-30b-a3b-instruct-2507"
+    assert key == "rp-fake"
+
+
+def test_key_with_trailing_whitespace_is_stripped(monkeypatch):
+    """REQ-434: Secret Manager file mounts often
+    include a trailing newline. Authorization: Bearer <key>\\n breaks
+    every provider with 401. Helper strips whitespace before use."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake-with-newline\n")
+    _cfg, _model, key = ip._resolve("agent")
+    assert key == "sk-fake-with-newline"
+    assert "\n" not in key
+
+
+def test_key_only_whitespace_raises_loudly(monkeypatch):
+    """REQ-434: a key value of just whitespace is
+    indistinguishable from missing — raise loudly, don't proceed with
+    an empty Authorization header."""
+    monkeypatch.setenv("OPENAI_API_KEY", "   \n  ")
+    with pytest.raises(RuntimeError, match="OPENAI_API_KEY"):
+        ip._resolve("agent")
+
+
 def test_diag_handles_malformed_url():
     """diag() must not throw on malformed URLs — it's called from /health."""
     assert ip._host("not a url") == "<malformed>"
