@@ -92,26 +92,39 @@ def test_step_actions_resets_between_steps_simulated():
 
 
 def test_step_prompt_template_has_required_placeholders():
-    """REQ-032: prompt template must include step_actions slot."""
+    """REQ-032 (pre-REQ-435): prompt template had a step_actions slot
+    rendering history inside the system prompt.
+    REQ-435 (2026-05-25) moved per-step action history to proper
+    role:"assistant"+tool_calls / role:"tool" message pairs and dropped
+    the {step_actions} placeholder from STEP_PROMPT — open Qwen-VL is
+    fine-tuned for that format, GPT-5.4 RLHF tolerates both shapes.
+
+    This test now verifies the remaining placeholders ({step_text},
+    {history}, {image_width}, {image_height}) still work and that
+    step_actions is intentionally absent (would error if a future
+    refactor reintroduces the placeholder without updating the call site).
+    """
     rendered = STEP_PROMPT.format(
         step_text="Navigate to grok.com",
-        step_actions="- navigate(url='https://grok.com') → done",
         history="Nothing yet — this is the first step.",
         image_width=1024, image_height=768,
     )
-    assert "WHAT YOU TRIED THIS STEP" in rendered
-    assert "navigate(url='https://grok.com') → done" in rendered
     assert "Navigate to grok.com" in rendered
-    # REQ-048: prompt declares image dimensions explicitly. Exact-string check
-    # — tighter than substring (avoids matching "1024
-    # errors at 768 indent" or similar false positives in unrelated text).
+    assert "Nothing yet" in rendered
     assert "1024×768 pixels" in rendered or "1024×768 pixel" in rendered
+    # step_actions placeholder must be GONE — its presence would break
+    # callers post-REQ-435 (no caller passes step_actions=).
+    assert "{step_actions}" not in STEP_PROMPT
 
 
 def test_step_prompt_explicit_about_action_effects_not_being_dirty():
-    """The prompt must distinguish agent's own action effects from dirty environment."""
+    """The prompt must distinguish agent's own action effects from dirty environment.
+
+    REQ-435 dropped {step_actions} from STEP_PROMPT; this test updated
+    to match the new placeholder set.
+    """
     rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
+        step_text="x", history="x", image_width=1, image_height=1,
     )
     # The agent must be told that its own actions' effects are NOT dirty environment
     assert "EXCEPTION" in rendered or "your own actions" in rendered.lower()
@@ -1525,3 +1538,84 @@ def test_req435_step_prompt_has_anti_loop_rule():
     assert "REQ-435 anti-loop rule" in STEP_PROMPT
     assert "navigate" in STEP_PROMPT.lower()
     assert "done(result=\"pass\")" in STEP_PROMPT or "done(result='pass')" in STEP_PROMPT
+
+
+# REQ-436 tests: per-step-type minimal system prompt.
+
+def test_req436_navigate_prompt_is_minimal():
+    """Navigate step gets a tight prompt with anti-loop rule, no REQ-044 noise."""
+    from backend.agent_orchestrator import _step_prompt_for
+    p = _step_prompt_for("1. Navigate to https://example.com", 1280, 1600)
+    # Has the anti-loop rule
+    assert "Re-emitting navigate is FORBIDDEN" in p
+    assert 'done(result="pass")' in p
+    # Stripped GPT-tuned noise — REQ-044 (checkbox visible-state) is
+    # irrelevant for a navigate step and confused open Qwen-VL.
+    assert "REQ-044" not in p
+    assert "OVERRIDES" not in p
+    assert "checkbox" not in p.lower()
+    # Compact — direct-probe diagnostic showed ~200-token prompts work; the
+    # 1.5KB full STEP_PROMPT doesn't. Loose upper bound to allow rule edits.
+    assert len(p) < 600, f"navigate prompt too long: {len(p)} chars"
+
+
+def test_req436_click_prompt_keeps_coordinate_rule_and_state_change_rule():
+    """Click step needs REQ-048 coordinate-space rule + REQ-044 visible
+    state-change rule. Image dimensions interpolated in."""
+    from backend.agent_orchestrator import _step_prompt_for
+    p = _step_prompt_for("3. Click the Rarely checkbox", 1280, 1600)
+    assert "REQ-048" in p
+    assert "1280" in p and "1600" in p
+    # Visible state-change rule is here (without the "OVERRIDES" wording
+    # that confused open models — rephrased more directly).
+    assert "visible state-change" in p.lower() or "state change" in p.lower()
+    assert "checkbox" in p.lower() or "checkboxes" in p.lower()
+
+
+def test_req436_type_prompt_keeps_atomic_and_exact_text_rules():
+    """Type step needs REQ-033 atomic type_text and exact-text-no-substitution."""
+    from backend.agent_orchestrator import _step_prompt_for
+    p = _step_prompt_for('9. Type "Not applicable"', 1280, 1600)
+    assert "type_text(x, y, text) ONCE" in p
+    assert "EXACT text" in p
+    assert "REQ-048" in p
+
+
+def test_req436_wait_prompt_is_minimal():
+    """Wait step gets a tight prompt — wait or done."""
+    from backend.agent_orchestrator import _step_prompt_for
+    p = _step_prompt_for("2. Wait for the form to load", 1280, 1600)
+    assert "wait(seconds=N)" in p
+    assert 'done(result="pass")' in p
+    assert len(p) < 500
+
+
+def test_req436_unknown_verb_falls_back_to_full_step_prompt():
+    """Unknown leading verb → full STEP_PROMPT (existing behaviour
+    preserved on edge cases). DIRTY ENVIRONMENT is a marker of the full
+    prompt that is not in any of the minimal profiles."""
+    from backend.agent_orchestrator import _step_prompt_for
+    p = _step_prompt_for("Frobnicate the widget", 1280, 1600)
+    assert "DIRTY ENVIRONMENT" in p
+
+
+def test_req436_prompt_length_progression():
+    """Minimal prompts are dramatically shorter than the full STEP_PROMPT.
+    Diagnostic check from the direct-probe finding: 1.5KB full prompt loops,
+    ~200-token minimal prompt picks the right tool."""
+    from backend.agent_orchestrator import _step_prompt_for
+    nav_len = len(_step_prompt_for("1. Navigate to URL", 1280, 1600))
+    full_len = len(_step_prompt_for("Frobnicate this", 1280, 1600))
+    assert nav_len < full_len / 5, (
+        f"navigate prompt ({nav_len}) should be much shorter than full "
+        f"STEP_PROMPT fallback ({full_len}) — diet didn't take effect"
+    )
+
+
+def test_req436_navigate_prompt_handles_numbered_prefix():
+    """Step text often starts with '1. ' / '1) ' — verb detection must
+    strip the numbered prefix before matching."""
+    from backend.agent_orchestrator import _step_prompt_for
+    for prefix in ("1. ", "1) ", "1 - "):
+        p = _step_prompt_for(prefix + "Navigate to URL", 1280, 1600)
+        assert "Re-emitting navigate is FORBIDDEN" in p, f"prefix {prefix!r} broke detection"

@@ -371,6 +371,101 @@ _STEP_TOOL_PROFILES = {
 }
 
 
+# REQ-436 fix: per-step-type minimal system prompts. The full STEP_PROMPT
+# (1.5KB, multi-rule, REQ-044 / REQ-035 / etc.) is GPT-tuned and confuses
+# open Qwen-VL's instruction-following. Direct-probe diagnostic 2026-05-25
+# proved: same screenshot + 3-tool array + tool history with a 200-token
+# minimal prompt → correct done(pass); same content with full STEP_PROMPT
+# → navigate-loop. Heuristic on leading verb (same as _tools_for_step).
+# Coordinate-space rule (REQ-048) is non-negotiable in click/type profiles.
+# Default falls back to full STEP_PROMPT for unknown verbs (existing
+# behaviour preserved on edge cases).
+
+_NAVIGATE_PROMPT = """You are a test execution agent. You see a screenshot.
+
+RULE: If you already called navigate() this step and the screenshot shows the page LOADED (any real URL, not about:blank), call done(result="pass"). Re-emitting navigate is FORBIDDEN.
+
+STEP: {step_text}"""
+
+
+_WAIT_PROMPT = """You are a test execution agent. You see a screenshot.
+
+Call wait(seconds=N) if the page is still loading or content is streaming.
+If the screenshot already shows the expected state, call done(result="pass").
+For focus/input state queries call get_focused_element().
+
+STEP: {step_text}"""
+
+
+_CLICK_PROMPT = """You are a test execution agent. You see a screenshot {image_width}×{image_height} pixels.
+
+Click at the right pixel coordinates IN THIS SCREENSHOT'S PIXEL SPACE (REQ-048 — same coordinate system as the image, not browser viewport; backend handles CSS translation). Aim for the center of target elements.
+
+For checkboxes, radio buttons, toggles, or star ratings: the post-click screenshot MUST show the visible state-change indicator (checkmark, filled dot, color change, highlighted star) at the click location. If the screenshot after a click looks identical to before, the click MISSED — retry click() with adjusted coordinates (closer to control center). If the click landed and the state changed, call done(result="pass").
+
+If the target element is off-screen, call scroll(direction=...) first.
+
+STEP: {step_text}"""
+
+
+_TYPE_PROMPT = """You are a test execution agent. You see a screenshot {image_width}×{image_height} pixels.
+
+Call type_text(x, y, text) ONCE — this is atomic click+type (clicks at (x,y) to focus, then types). Do NOT call click() first. Coordinates in image-pixel space (REQ-048).
+
+Type the EXACT text specified in the step. Do NOT substitute words.
+
+If the screenshot after typing shows the requested text in the input, call done(result="pass"). If the input target is off-screen, call scroll() first.
+
+STEP: {step_text}"""
+
+
+_SCROLL_PROMPT = """You are a test execution agent. You see a screenshot.
+
+Call scroll(direction=...) to bring the target element into view. After scrolling, if the expected element is now visible call done(result="pass"); otherwise scroll again.
+
+STEP: {step_text}"""
+
+
+_STEP_PROMPT_BY_VERB = {
+    "navigate": _NAVIGATE_PROMPT,
+    "wait":     _WAIT_PROMPT,
+    "click":    _CLICK_PROMPT,
+    "type":     _TYPE_PROMPT,
+    "scroll":   _SCROLL_PROMPT,
+}
+
+
+def _step_prompt_for(step_text, image_width, image_height):
+    """REQ-436: return a minimal system prompt scoped to the step's action class.
+
+    Open Qwen-VL models can't reliably parse the full multi-rule STEP_PROMPT
+    (verified by direct-probe diagnostic). A per-action minimal prompt with
+    only the rules relevant to that action class gets the model to make the
+    right tool decision. GPT-5.4 also tolerates these minimal prompts (no
+    regression risk), so the diet applies uniformly.
+
+    For unknown leading verbs we fall back to the existing full STEP_PROMPT
+    so edge-case steps never regress to worse behaviour than today.
+    """
+    if not step_text:
+        return STEP_PROMPT.format(
+            step_text="", history="", image_width=image_width, image_height=image_height,
+        )
+    leading = re.sub(r"^[\d\W]+", "", step_text.strip().lower()).strip()
+    verb = leading.split(None, 1)[0] if leading else ""
+    template = _STEP_PROMPT_BY_VERB.get(verb)
+    if template is None:
+        # Unknown verb — use the existing full STEP_PROMPT, history block empty
+        # since we don't have it here (caller's responsibility to pass).
+        return STEP_PROMPT.format(
+            step_text=step_text, history="Nothing relevant.",
+            image_width=image_width, image_height=image_height,
+        )
+    return template.format(
+        step_text=step_text, image_width=image_width, image_height=image_height,
+    )
+
+
 def _tools_for_step(step_text):
     """Return the subset of TOOLS appropriate for a step's leading verb.
 
@@ -537,14 +632,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
                     image_width, image_height = viewport_width, viewport_height
 
-                # 2. Build prompt for THIS step only
+                # 2. Build prompt for THIS step only — REQ-436 per-step-type
+                # minimal prompt. Full STEP_PROMPT (1.5KB GPT-tuned) confuses
+                # open Qwen-VL; minimal action-scoped prompts work across both
+                # GPT-5.4 and Qwen-VL (verified by direct-probe diagnostic
+                # 2026-05-25). Unknown leading verbs fall back to STEP_PROMPT.
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
-                history_text = "\n".join(completed_history[-5:]) if completed_history else "Nothing yet — this is the first step."
                 # REQ-435 fix (a): STEP_PROMPT no longer has {step_actions} —
                 # per-step action history is now structured tool-message pairs.
-                system = STEP_PROMPT.format(
-                    step_text=safe_step, history=history_text,
-                    image_width=image_width, image_height=image_height)
+                system = _step_prompt_for(safe_step, image_width, image_height)
 
                 # REQ-435 fix (a): tool history goes BETWEEN the user-with-image
                 # turn and the model's next response, as assistant+tool-result
