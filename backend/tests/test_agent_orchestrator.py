@@ -1619,3 +1619,64 @@ def test_req436_navigate_prompt_handles_numbered_prefix():
     for prefix in ("1. ", "1) ", "1 - "):
         p = _step_prompt_for(prefix + "Navigate to URL", 1280, 1600)
         assert "Re-emitting navigate is FORBIDDEN" in p, f"prefix {prefix!r} broke detection"
+
+
+# REQ-439 tests: tolerant JSON parser for Qwen-VL bracket-bug tool args.
+
+def test_req439_strict_parse_unchanged():
+    """Valid JSON returns parsed dict (OpenAI path)."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    assert _parse_tool_args_tolerant('{"x": 1, "y": 2}') == {"x": 1, "y": 2}
+    assert _parse_tool_args_tolerant('{}') == {}
+
+
+def test_req439_qwen_bracket_bug_repaired():
+    """The exact Qwen-VL pattern observed 2026-05-25: trailing `]}` instead
+    of `}`. Helper repairs the outer object close."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    bad = '{"description": "Rarely checkbox for DCA", "x": 753, "y": 524]}'
+    parsed = _parse_tool_args_tolerant(bad)
+    assert parsed == {"description": "Rarely checkbox for DCA", "x": 753, "y": 524}
+
+
+def test_req439_qwen_bracket_bug_single_close_repaired():
+    """Variant: trailing `]` (no extra brace). Repair to `}` when braces dominate."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    bad = '{"x": 100, "y": 200]'
+    parsed = _parse_tool_args_tolerant(bad)
+    assert parsed == {"x": 100, "y": 200}
+
+
+def test_req439_actual_array_not_misrepaired():
+    """Genuine JSON array passes through strictly — repair never runs."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    assert _parse_tool_args_tolerant('[1, 2, 3]') == [1, 2, 3]
+
+
+def test_req439_unrepairable_returns_none():
+    """Truly malformed JSON falls back to None so caller retries."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    assert _parse_tool_args_tolerant("not json at all") is None
+    assert _parse_tool_args_tolerant("{this is not}") is None
+    assert _parse_tool_args_tolerant("") is None
+    assert _parse_tool_args_tolerant(None) is None
+
+
+def test_req439_nested_structures_with_bracket_bug():
+    """Nested string with `]` inside doesn't trip the repair heuristic
+    (only the FINAL closer is touched)."""
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    # Valid: string value contains a `]` inside
+    parsed = _parse_tool_args_tolerant('{"text": "foo[bar]", "x": 1}')
+    assert parsed == {"text": "foo[bar]", "x": 1}
+
+
+def test_req439_repair_logs_at_info(caplog):
+    """Confirm successful repair logs at INFO so we can grep production
+    for how often Qwen quirks fire."""
+    import logging
+    from backend.agent_orchestrator import _parse_tool_args_tolerant
+    caplog.set_level(logging.INFO, logger="testrobin")
+    _parse_tool_args_tolerant('{"x": 1, "y": 2]}')
+    assert any("REQ-439 tool_args_repaired" in r.message for r in caplog.records), \
+        "expected INFO log line on successful repair"
