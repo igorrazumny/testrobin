@@ -18,6 +18,11 @@ deploy:
 # prod GPT-5.4 revision (testrobin.9robots.ai) keeps serving the baseline
 # untouched so we can run demo on both and compare. Requires
 # REDPILL_API_KEY secret in Secret Manager — run `make secret-redpill` once.
+#
+# Compiler stays on OpenAI/GPT-5.4 for this first cut per REQ-434
+# Expected behavior #5 — vision is the harder test, isolate the variable.
+# Add COMPILE_PROVIDER + COMPILE_MODEL to EXTRA_ENV_VARS if a follow-up
+# REQ moves the compiler to Redpill too.
 deploy-qwen:
 	@BRANCH=$$(git rev-parse --abbrev-ref HEAD); \
 	if [ "$$BRANCH" != "main" ]; then \
@@ -39,13 +44,15 @@ deploy-qwen:
 # instead of failing. Also grants secretAccessor to the testrobin service
 # account so Cloud Run can read it at revision-start.
 secret-redpill:
-	@if [ ! -f "$${COLDVAULT_ENV_PATH:?set COLDVAULT_ENV_PATH to the env file that holds REDPILL_API_KEY}" ]; then \
-		echo "ERROR: $$COLDVAULT_ENV_PATH not found"; \
+	@ENV_PATH="$${COLDVAULT_ENV_PATH:?set COLDVAULT_ENV_PATH to the env file that holds REDPILL_API_KEY}"; \
+	if [ ! -f "$$ENV_PATH" ]; then \
+		echo "ERROR: coldvault .env not found at $$ENV_PATH"; \
+		echo "Override with COLDVAULT_ENV_PATH=/path/to/.env make secret-redpill"; \
 		exit 1; \
-	fi
-	@REDPILL_KEY=$$(grep '^REDPILL_API_KEY=' "$$COLDVAULT_ENV_PATH" | cut -d= -f2-); \
+	fi; \
+	REDPILL_KEY=$$(grep '^REDPILL_API_KEY=' "$$ENV_PATH" | cut -d= -f2- | tr -d "\042\047\r\n"); \
 	if [ -z "$$REDPILL_KEY" ]; then \
-		echo "ERROR: REDPILL_API_KEY not found in coldvault .env"; \
+		echo "ERROR: REDPILL_API_KEY not found in $$ENV_PATH"; \
 		exit 1; \
 	fi; \
 	PROJECT_ID="$${RUNROBIN_PROJECT_ID:?set RUNROBIN_PROJECT_ID to the Google Cloud project id}"; \
