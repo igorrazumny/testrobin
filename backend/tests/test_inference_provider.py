@@ -182,6 +182,72 @@ def test_diag_handles_malformed_url():
     assert ip._host("") == "<malformed>"
 
 
+def test_extra_body_cannot_override_reserved_keys(monkeypatch):
+    """REQ-434: extra_body must not silently overwrite
+    model/messages/max_tokens — those are resolved by the helper and form
+    the contract."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+
+        class FakeResp:
+            status_code = 200
+            text = ""
+        return FakeResp()
+
+    with mock.patch.object(ip.requests, "post", side_effect=fake_post):
+        ip.call_chat(
+            "agent",
+            [{"role": "user", "content": "real"}],
+            max_completion_tokens=500,
+            extra_body={
+                "model": "evil-override",
+                "messages": [{"role": "user", "content": "evil"}],
+                "max_tokens": 1,
+                "max_completion_tokens": 1,
+                "temperature": 0.5,  # non-reserved — should pass through
+            },
+        )
+
+    # Reserved keys preserved from helper resolution, not overridden:
+    assert captured["json"]["model"] == "gpt-5.4"
+    assert captured["json"]["messages"] == [{"role": "user", "content": "real"}]
+    assert captured["json"]["max_completion_tokens"] == 500
+    assert "max_tokens" not in captured["json"]
+    # Non-reserved extra_body keys pass through:
+    assert captured["json"]["temperature"] == 0.5
+
+
+def test_call_chat_never_sends_both_max_keys_to_openai(monkeypatch):
+    """REQ-434: a caller passing BOTH max_completion_tokens
+    AND max_tokens must NOT result in both fields hitting OpenAI's API
+    (defeats the single-field cleanup)."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-fake")
+    captured = {}
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured["json"] = json
+
+        class FakeResp:
+            status_code = 200
+            text = ""
+        return FakeResp()
+
+    with mock.patch.object(ip.requests, "post", side_effect=fake_post):
+        ip.call_chat(
+            "agent",
+            [{"role": "user", "content": "hi"}],
+            max_completion_tokens=500,
+            max_tokens=999,
+        )
+
+    # max_completion_tokens wins on OpenAI; max_tokens dropped.
+    assert captured["json"]["max_completion_tokens"] == 500
+    assert "max_tokens" not in captured["json"]
+
+
 def test_diag_does_not_leak_keys(monkeypatch):
     monkeypatch.setenv("AGENT_PROVIDER", "redpill")
     monkeypatch.setenv("AGENT_MODEL", "phala/qwen3-vl-30b-a3b-instruct")

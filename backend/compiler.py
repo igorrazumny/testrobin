@@ -15,10 +15,10 @@ from backend.inference_provider import call_chat as _provider_call_chat
 
 logger = logging.getLogger("testrobin")
 
-# REQ-434: OPENAI_API_KEY kept for the explicit no-key error message
-# below; COMPILE_MODEL removed because inference_provider._resolve reads
-# COMPILE_MODEL at call time (dead module-level constant was a footgun).
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+# REQ-434: module-level OPENAI_API_KEY and COMPILE_MODEL constants both
+# removed. compiler now reads os.getenv at call time so the
+# env-var path is hermetic for tests; inference_provider._resolve handles
+# missing-key validation across all providers loudly.
 
 COMPILE_PROMPT = """You are TestRobin, an AI test execution assistant for pharma manufacturing systems.
 

@@ -135,27 +135,42 @@ def call_chat(
     """
     cfg, model, api_key = _resolve(role)
 
+    # REQ-434: canonicalize the token-limit kwargs first
+    # so a caller passing BOTH max_completion_tokens AND max_tokens cannot
+    # send both fields to OpenAI (which would defeat the cleanup).
+    # If both are provided, max_completion_tokens wins for OpenAI and
+    # max_tokens is dropped; for non-OpenAI both translate to max_tokens.
+    is_openai = cfg["key_env"] == "OPENAI_API_KEY"
     body: dict[str, Any] = {"model": model, "messages": messages}
+
+    # REQ-434: apply extra_body BEFORE the reserved-key
+    # writes so callers cannot overwrite model/messages/max_*. Reserved
+    # keys are then re-asserted from resolved values, making the helper's
+    # routing guarantee non-bypassable (no silent default — a caller who
+    # tries to override sees their override get dropped, not honoured).
+    RESERVED = {"model", "messages", "max_completion_tokens", "max_tokens"}
+    if extra_body:
+        for k, v in extra_body.items():
+            if k in RESERVED:
+                continue  # silently dropped — call_chat's args are the contract
+            body[k] = v
+
     if tools is not None:
         body["tools"] = tools
 
-    # REQ-434: previously sent BOTH
-    # max_completion_tokens AND max_tokens to non-OpenAI providers (defensive
-    # mirror). Strict OpenAI-compat layers may reject unknown fields with
-    # 400. Now: for OpenAI, send only max_completion_tokens (new style); for
-    # everyone else, translate to max_tokens (legacy/widely-accepted name)
-    # and DO NOT include max_completion_tokens in the body.
-    is_openai = cfg["key_env"] == "OPENAI_API_KEY"
-    if max_completion_tokens is not None:
-        if is_openai:
+    if is_openai:
+        # Prefer max_completion_tokens (new style) when present; otherwise
+        # accept legacy max_tokens. Never send both.
+        if max_completion_tokens is not None:
             body["max_completion_tokens"] = max_completion_tokens
-        else:
-            body["max_tokens"] = max_completion_tokens
-    if max_tokens is not None:
-        body["max_tokens"] = max_tokens
-
-    if extra_body:
-        body.update(extra_body)
+        elif max_tokens is not None:
+            body["max_tokens"] = max_tokens
+    else:
+        # Non-OpenAI: every limit translates to max_tokens. max_completion_tokens
+        # is dropped from the body to avoid strict-compat 400s.
+        cap = max_completion_tokens if max_completion_tokens is not None else max_tokens
+        if cap is not None:
+            body["max_tokens"] = cap
 
     return requests.post(
         cfg["url"],
