@@ -1680,3 +1680,58 @@ def test_req439_repair_logs_at_info(caplog):
     _parse_tool_args_tolerant('{"x": 1, "y": 2]}')
     assert any("REQ-439 tool_args_repaired" in r.message for r in caplog.records), \
         "expected INFO log line on successful repair"
+
+
+# REQ-440 tests: coord coercion (Qwen-VL list-wrapped coord quirk).
+
+def test_req440_scalar_int_passthrough():
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord(753) == 753
+    assert _coerce_coord(0) == 0
+    assert _coerce_coord(-5) == -5
+
+
+def test_req440_float_truncates_to_int():
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord(753.9) == 753
+    assert _coerce_coord(0.5) == 0
+
+
+def test_req440_single_element_list_unwraps():
+    """The dominant Qwen2.5-VL-32B quirk: `"x": [753]`."""
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord([753]) == 753
+    assert _coerce_coord((524,)) == 524
+
+
+def test_req440_multi_element_list_takes_first():
+    """`"x": [753, 524]` → 753 with a warning log."""
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord([753, 524]) == 753
+
+
+def test_req440_empty_list_returns_default():
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord([]) == 0
+    assert _coerce_coord([], default=42) == 42
+
+
+def test_req440_numeric_string_parsed():
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord("753") == 753
+    assert _coerce_coord(" -10 ") == -10
+    assert _coerce_coord("123.7") == 123
+
+
+def test_req440_garbage_returns_default():
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord("abc") == 0
+    assert _coerce_coord(None) == 0
+    assert _coerce_coord({}) == 0
+    assert _coerce_coord(True) == 0  # bool rejected explicitly
+
+
+def test_req440_nested_single_element_list():
+    """Defensive: handles double-wrapped lists too."""
+    from backend.agent_orchestrator import _coerce_coord
+    assert _coerce_coord([[753]]) == 753

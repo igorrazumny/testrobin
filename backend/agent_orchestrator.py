@@ -285,6 +285,55 @@ def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
     return s[:limit] + "…(truncated)"
 
 
+def _coerce_coord(value, default=0):
+    """REQ-440: coerce a tool-call coord value to a scalar int.
+
+    Qwen2.5-VL-32B occasionally emits coordinates as a single-element list
+    — `"x": [753]` instead of `"x": 753`. The downstream `int(ai_x)` call
+    in _confirm_click_position then crashes with
+    "int() argument must be a string, a bytes-like object or a real
+    number, not 'list'", aborting the run mid-click.
+
+    Coercion rules:
+      - int / float                  → int()
+      - str (numeric)                → int(str)
+      - [N] / (N,) single-element    → int(N)  ← the Qwen quirk
+      - [N, M, ...] multi-element    → int(N)  (first element, with INFO log)
+      - anything else                → default
+
+    Logs a quirk-fired warning when a list is unwrapped so we have
+    visibility into how often this fires in prod.
+    """
+    try:
+        if isinstance(value, bool):
+            return default  # bool is a subclass of int; reject explicitly
+        if isinstance(value, (int, float)):
+            return int(value)
+        if isinstance(value, (list, tuple)):
+            if not value:
+                return default
+            if len(value) > 1:
+                logger.warning(
+                    "REQ-440 coord_coerce list-with-%d-elements taking first: %r",
+                    len(value), value[:5],
+                )
+            else:
+                logger.info("REQ-440 coord_coerce list→scalar %r → %s",
+                            value, value[0])
+            return _coerce_coord(value[0], default)
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.lstrip("-").isdigit():
+                return int(stripped)
+            try:
+                return int(float(stripped))
+            except (ValueError, TypeError):
+                return default
+        return default
+    except (TypeError, ValueError):
+        return default
+
+
 def _parse_tool_args_tolerant(raw_args):
     """REQ-439: parse OpenAI tool-call `arguments` JSON with heuristic
     repair for observed Qwen-VL quirks.
@@ -847,8 +896,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # step FAILED with verification_method=confirmation_unverified
                 # and skip _execute_tool entirely (we do NOT click unsure).
                 if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
-                    proposed_x = tool_args.get("x", 0)
-                    proposed_y = tool_args.get("y", 0)
+                    # REQ-440: Qwen2.5-VL-32B occasionally emits coords as a
+                    # single-element list — `"x": [753]` instead of `"x": 753`.
+                    # _confirm_click_position calls `int(ai_x)` and crashes
+                    # with "int() argument must be ... not 'list'". Defensive
+                    # coercion: if the value is a list/tuple, take the first
+                    # element. OpenAI / GPT-5.4 always emits scalars so the
+                    # default path is unchanged.
+                    proposed_x = _coerce_coord(tool_args.get("x", 0))
+                    proposed_y = _coerce_coord(tool_args.get("y", 0))
                     # Skip confirmation ONLY for the type_text(0,0) sentinel —
                     # REQ-033's "no coord, focus only" mode where the (0,0)
                     # value is explicitly a marker meaning "type at current
