@@ -92,35 +92,18 @@ DEPLOY_ARGS=(
     --add-cloudsql-instances="$CLOUD_SQL_INSTANCE"
 )
 
-# Inject DATABASE_URL from GCP Secret Manager (not hardcoded — read at deploy time)
+# Inject all secrets from Secret Manager (not hardcoded — read at deploy
+# time). REDPILL_API_KEY added 2026-05-25 (REQ-434) because Qwen3-VL is now
+# the default agent model; OPENAI_API_KEY stays for rollback / future tests.
 SM_FLAG="--set-secrets"
-SECRETS_BASE="DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest"
-# REQ-434: EXTRA_SECRETS env var lets `make deploy-qwen` (and any future
-# tagged deploy) tack on additional secret-to-env-var mappings without
-# editing this script. Format matches gcloud's: ENVNAME=SECRETNAME:latest,...
-if [ -n "${EXTRA_SECRETS:-}" ]; then
-    DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE},${EXTRA_SECRETS}")
-else
-    DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")
-fi
+SECRETS_BASE="DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,REDPILL_API_KEY=REDPILL_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest"
+DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")
 
-# REQ-434: DEPLOY_TAG creates a named revision that gets its own
-# preview URL (e.g. https://qwen---testrobin-...run.app) and serves 0%
-# of production traffic. Lets us run demo against Qwen3-VL while
-# the GPT-5.4 prod revision (testrobin.9robots.ai) keeps serving the
-# baseline untouched.
-if [ -n "${DEPLOY_TAG:-}" ]; then
-    DEPLOY_ARGS+=(--tag="${DEPLOY_TAG}" --no-traffic)
-    NO_TRAFFIC=true
-    echo "  Tagged deploy: --tag=${DEPLOY_TAG} --no-traffic"
-fi
-
-# CRITICAL: Always preserve required env vars. The baseline uses
-# --env-vars-file so the YAML stays the source of truth. When EXTRA_ENV_VARS
-# is set (qwen path), gcloud forbids combining --env-vars-file with
-# --update-env-vars (they are mutually exclusive — the first deploy-qwen run
-# returned the gcloud help dump and exit 2). Fix: parse the YAML inline,
-# concat with EXTRA_ENV_VARS, ship as a single --set-env-vars list.
+# CRITICAL: Always use --env-vars-file to preserve required env vars.
+# Without this, gcloud run deploy strips all env vars not in the command.
+# AGENT_PROVIDER / AGENT_MODEL live in this file as the single source of
+# truth — edit the YAML + `make deploy` to swap models, no Makefile target
+# divergence.
 if [ -f "$ENV_FILE" ]; then
     # Reject template placeholders
     if grep -q '<' "$ENV_FILE"; then
@@ -128,39 +111,8 @@ if [ -f "$ENV_FILE" ]; then
         echo "  Fill in all values before deploying."
         exit 1
     fi
-    if [ -n "${EXTRA_ENV_VARS:-}" ]; then
-        # Parse YAML → KEY1=val1@@@KEY2=val2 via python3 (no yaml lib needed,
-        # the file is flat KEY: VALUE only). Uses gcloud's "^DELIM^" syntax
-        # because at least one value (ALLOWED_ORIGINS) contains commas which
-        # would otherwise corrupt --set-env-vars's default comma separator.
-        # @@@ chosen because it doesn't appear in any current value.
-        EXTRA_PARSED=$(python3 - "$ENV_FILE" "$EXTRA_ENV_VARS" <<'PY'
-import sys
-env_path, extra = sys.argv[1], sys.argv[2]
-pairs = []
-with open(env_path) as f:
-    for line in f:
-        line = line.strip()
-        if not line or line.startswith("#") or ":" not in line:
-            continue
-        k, v = line.split(":", 1)
-        v = v.strip().strip('"').strip("'")
-        pairs.append(f"{k.strip()}={v}")
-# EXTRA_ENV_VARS arrives as comma-separated KEY=VAL pairs (no commas inside
-# the qwen values), so we can split on , safely. If a future caller needs
-# commas in EXTRA_ENV_VARS values, switch to a structured input.
-for kv in extra.split(","):
-    if "=" in kv:
-        pairs.append(kv)
-print("^@@@^" + "@@@".join(pairs))
-PY
-)
-        echo "  Inlining env vars from: $ENV_FILE (+ EXTRA_ENV_VARS for tagged deploy)"
-        DEPLOY_ARGS+=(--set-env-vars="${EXTRA_PARSED}")
-    else
-        echo "  Using env vars from: $ENV_FILE"
-        DEPLOY_ARGS+=(--env-vars-file="$ENV_FILE")
-    fi
+    echo "  Using env vars from: $ENV_FILE"
+    DEPLOY_ARGS+=(--env-vars-file="$ENV_FILE")
 else
     echo "  WARNING: No $ENV_FILE found — env vars may be lost!"
     echo "  Create deploy/cloudrun-env.yaml with required vars."

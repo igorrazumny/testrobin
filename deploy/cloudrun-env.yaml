@@ -3,3 +3,12 @@ TESTROBIN_LOG_LEVEL: info
 RUNROBIN_USE_DB: "true"
 RUNROBIN_DEV_MODE: "false"
 ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"
+# REQ-434: default prod model is Qwen3-VL hosted in Phala TEE via Redpill.
+# Open-weights vision (30B MoE / 3B active), encrypted-inference-by-design,
+# fits one H100. To swap back to OpenAI GPT-5.4, change these two lines
+# to AGENT_PROVIDER=openai and AGENT_MODEL=gpt-5.4 (or remove them — the
+# inference_provider helper defaults to openai/gpt-5.4 when env vars
+# are unset). Future model tests (Kimi via Redpill, full Qwen, etc.) flip
+# the same two env vars; no extension change, no parallel revisions.
+AGENT_PROVIDER: redpill
+AGENT_MODEL: phala/qwen3-vl-30b-a3b-instruct
