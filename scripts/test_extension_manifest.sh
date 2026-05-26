@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# test_extension_manifest.sh — REQ-061 automated test (manifest contents)
+# test_extension_manifest.sh — REQ-061 + REQ-454 automated test (manifest contents)
 #
-# Verifies that extension/manifest.json contains the required REQ-061 fields:
-#   1. "key" field is present and is valid base64
-#   2. The decoded "key" is a 2048-bit RSA DER public key
-#   3. "name" field is exactly the expected name
-#   4. The derived Chrome extension ID is the canonical one
+# Verifies that extension/manifest.json carries the canonical fields:
+#   1. "key" field is present and is valid base64       (REQ-061: stable ID via public key)
+#   2. The decoded "key" is a 2048-bit RSA DER public key (REQ-061)
+#   3. "name" field equals the plain canonical name      (REQ-454: leet tag removed)
+#   4. The derived Chrome extension ID is the canonical one (REQ-061: ID derives from key)
 #
 # Exit 0 = all pass, exit 1 = any fail.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="$REPO_ROOT/extension/manifest.json"
-CANONICAL_NAME='TestRobin (4nd7h3n7h3r3w3r3n0n3)'
+CANONICAL_NAME='TestRobin'
 CANONICAL_ID='ojakfopibileekajggookmepjikdijbo'
 
 if [ ! -f "$MANIFEST" ]; then
