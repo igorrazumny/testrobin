@@ -69,10 +69,41 @@ def get_db():
 
 
 def init_db():
-    """Create all tables (dev/test shortcut — production uses Alembic)."""
+    """Create all tables + run Alembic migrations.
+
+    REQ-450 (2026-05-26): production deploys were creating NEW tables via
+    metadata.create_all but never running Alembic to ALTER existing tables.
+    Result: REQ-449 added applications.draft_script as a new column, the
+    code expected it, but production deploy didn't add it → 500s on every
+    /applications request. Fix: run `alembic upgrade head` on startup so
+    every revision is applied automatically when a new Cloud Run instance
+    boots. Idempotent — Alembic skips already-applied revisions.
+
+    Errors are logged but not raised — a migration failure shouldn't
+    prevent the service from starting (then we can roll forward with a
+    fix). create_all() still runs as a safety net for first-time setups.
+    """
     from backend.db.models import Base
     Base.metadata.create_all(bind=_get_engine())
     logger.info("Database tables created (engine: %s)", _get_db_url().split("?")[0])
+
+    # REQ-450: run pending Alembic migrations on startup.
+    try:
+        from pathlib import Path
+        from alembic import command
+        from alembic.config import Config
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        ini_path = repo_root / "alembic.ini"
+        if ini_path.exists():
+            cfg = Config(str(ini_path))
+            cfg.set_main_option("sqlalchemy.url", _get_db_url())
+            cfg.set_main_option("script_location", str(repo_root / "alembic"))
+            command.upgrade(cfg, "head")
+            logger.info("Alembic upgrade head completed")
+        else:
+            logger.warning("alembic.ini not found at %s — skipping migrations", ini_path)
+    except Exception as exc:
+        logger.error("Alembic upgrade failed: %s — continuing with startup", exc)
 
 
 def reset_engine():

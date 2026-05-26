@@ -22,6 +22,13 @@ COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY --from=jsx-build /build/app.compiled.js /app/dashboard/app.compiled.js
 COPY VERSION /app/
+# REQ-450 (2026-05-26): ship Alembic config + migrations into the image
+# so the startup hook in backend/db/__init__.py can run pending
+# migrations against the live Cloud SQL DB. Without this, new columns
+# added via Alembic (e.g., REQ-449 applications.draft_script) silently
+# never get applied → runtime 500s.
+COPY alembic.ini /app/
+COPY alembic/ /app/alembic/
 
 RUN mkdir -p /app/data/traces /app/data/datasets /app/data/corrections
 
