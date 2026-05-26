@@ -893,10 +893,13 @@ def test_req052_verification_method_enum_includes_confirmation_unverified():
     assert "confirmation_unverified" in VERIFICATION_METHODS
 
 
-def test_req052_max_rounds_constant_is_two():
-    """REQ-052: N=2 (initial + 2 adjusts max)."""
+def test_req052_max_rounds_constant_bounded():
+    """REQ-052: bound MAX_CONFIRMATION_ROUNDS to keep tight on cost (no
+    infinite confirmation loops). REQ-452 bumped 5 → 8 for tight visual
+    targets like rating stars; 8 is the current upper bound — assert
+    it's at least 2 and at most 10 (cost cap)."""
     from backend.agent_orchestrator import MAX_CONFIRMATION_ROUNDS
-    assert MAX_CONFIRMATION_ROUNDS == 2
+    assert 2 <= MAX_CONFIRMATION_ROUNDS <= 10
 
 
 def _build_mock_openai_response(content_text):
