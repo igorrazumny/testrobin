@@ -19,4 +19,4 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # Each swap is two-line YAML edit + `make deploy`. Extension never changes.
 # To revert to GPT-5.4 (current rollback target): `make rollback-openai`.
 AGENT_PROVIDER: dashscope
-AGENT_MODEL: qwen2.5-vl-32b-instruct
+AGENT_MODEL: qwen-vl-max-latest
