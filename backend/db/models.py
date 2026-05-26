@@ -49,6 +49,13 @@ class Application(Base):
     grounding_cache_gcs_uri = Column(String(2048), nullable=True)
     settings = Column(JSON, default=dict)
     is_active = Column(Boolean, default=True)
+    # REQ-449: per-app draft script that survives browser/tab/account
+    # changes. The Script Editor reads on app-select, writes on edit
+    # (debounced). Compiled output stays in compile_cache (REQ-438) keyed
+    # by SHA-256(script) so an edit naturally invalidates the cache.
+    draft_script = Column(Text, nullable=True)
+    draft_title = Column(String(255), nullable=True)
+    draft_updated_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=_now)
     updated_at = Column(DateTime, default=_now, onupdate=_now)
 
@@ -62,6 +69,9 @@ class Application(Base):
             "compiled_context": self.compiled_context,
             "settings": self.settings or {},
             "is_active": self.is_active,
+            "draft_script": self.draft_script,
+            "draft_title": self.draft_title,
+            "draft_updated_at": self.draft_updated_at.isoformat() if self.draft_updated_at else None,
         }
 
 

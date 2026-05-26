@@ -344,6 +344,68 @@ def update_app(app_id: str, req: UpdateAppRequest, authorization: str = Header(N
         db.close()
 
 
+class DraftScriptRequest(BaseModel):
+    script: str = ""
+    title: str = ""
+
+
+@app.get("/applications/{app_id}/draft")
+def get_app_draft(app_id: str, authorization: str = Header(None)):
+    """REQ-449: per-application Script Editor draft. Returns the persisted
+    draft_script + draft_title for the app, so the Script Editor reload
+    is no longer dependent on browser localStorage. Compiled output lives
+    separately in compile_cache (REQ-438) and is invalidated by script
+    edits via the SHA-256 hash key."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    from backend.db.models import Application
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+    user = get_current_user(authorization)
+    db = next(get_db())
+    try:
+        app_obj = db.query(Application).filter_by(id=app_id, org_id=user.org_id).first()
+        if not app_obj:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        return {
+            "script": app_obj.draft_script or "",
+            "title": app_obj.draft_title or "",
+            "updated_at": app_obj.draft_updated_at.isoformat() if app_obj.draft_updated_at else None,
+        }
+    finally:
+        db.close()
+
+
+@app.put("/applications/{app_id}/draft")
+def put_app_draft(app_id: str, req: DraftScriptRequest, authorization: str = Header(None)):
+    """REQ-449: persist Script Editor content to the application's draft_script
+    column. Called from the dashboard on debounced edit (500ms idle). Writes
+    are idempotent — same content, same column, just a fresh updated_at."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    from backend.db.models import Application
+    from datetime import datetime, timezone
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+    user = get_current_user(authorization)
+    db = next(get_db())
+    try:
+        app_obj = db.query(Application).filter_by(id=app_id, org_id=user.org_id).first()
+        if not app_obj:
+            return JSONResponse(status_code=404, content={"error": "Application not found"})
+        app_obj.draft_script = req.script or ""
+        app_obj.draft_title = req.title or ""
+        app_obj.draft_updated_at = datetime.now(timezone.utc)
+        db.commit()
+        return {
+            "script": app_obj.draft_script,
+            "title": app_obj.draft_title,
+            "updated_at": app_obj.draft_updated_at.isoformat(),
+        }
+    finally:
+        db.close()
+
+
 @app.delete("/applications/{app_id}")
 def delete_app(app_id: str, authorization: str = Header(None)):
     """Soft-delete an application."""
