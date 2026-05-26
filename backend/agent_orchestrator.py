@@ -534,30 +534,48 @@ _STEP_PROMPT_BY_VERB = {
 }
 
 
-def _step_prompt_for(step_text, image_width, image_height):
-    """REQ-436: return a minimal system prompt scoped to the step's action class.
+def _step_prompt_for(step_text, image_width, image_height, history_text=""):
+    """REQ-436 + REQ-447: per-provider system prompt selection.
 
-    Open Qwen-VL models can't reliably parse the full multi-rule STEP_PROMPT
-    (verified by direct-probe diagnostic). A per-action minimal prompt with
-    only the rules relevant to that action class gets the model to make the
-    right tool decision. GPT-5.4 also tolerates these minimal prompts (no
-    regression risk), so the diet applies uniformly.
+    REQ-436 introduced per-step-type minimal prompts because open Qwen-VL
+    models couldn't parse the full multi-rule STEP_PROMPT (direct-probe
+    diagnostic 2026-05-25). But REQ-444 validation found the minimal
+    prompt regressed GPT-5.4 on a corner case (step 6 BCSQLS Rarely:
+    scroll-then-done(pass) without clicking — the dense full prompt's
+    implicit "do all steps" framing was lost).
 
-    For unknown leading verbs we fall back to the existing full STEP_PROMPT
-    so edge-case steps never regress to worse behaviour than today.
+    REQ-447 split: AGENT_PROVIDER=openai gets the FULL STEP_PROMPT
+    (yesterday's known-good baseline). Any other provider gets the
+    minimal per-step-type diet (today's open-model unblock). Zero
+    regression for GPT-5.4; preserves the open-model breakthrough.
+
+    REQ-445 orchestrator click-guard stays as belt-and-suspenders so
+    even if a future model emits done(pass) without clicking, the
+    orchestrator rejects it.
     """
+    provider = os.getenv("AGENT_PROVIDER", "openai").lower().strip()
+    if provider == "openai":
+        # REQ-447: full STEP_PROMPT for OpenAI — yesterday's demo 1-59
+        # green baseline. Untouched by REQ-436's per-step trimming.
+        return STEP_PROMPT.format(
+            step_text=step_text or "",
+            history=history_text or "Nothing yet — this is the first step.",
+            image_width=image_width, image_height=image_height,
+        )
+    # Non-OpenAI providers: per-step-type minimal prompt (REQ-436).
     if not step_text:
         return STEP_PROMPT.format(
-            step_text="", history="", image_width=image_width, image_height=image_height,
+            step_text="", history=history_text or "",
+            image_width=image_width, image_height=image_height,
         )
     leading = re.sub(r"^[\d\W]+", "", step_text.strip().lower()).strip()
     verb = leading.split(None, 1)[0] if leading else ""
     template = _STEP_PROMPT_BY_VERB.get(verb)
     if template is None:
-        # Unknown verb — use the existing full STEP_PROMPT, history block empty
-        # since we don't have it here (caller's responsibility to pass).
+        # Unknown verb — use the full STEP_PROMPT, history block from caller.
         return STEP_PROMPT.format(
-            step_text=step_text, history="Nothing relevant.",
+            step_text=step_text,
+            history=history_text or "Nothing relevant.",
             image_width=image_width, image_height=image_height,
         )
     return template.format(
@@ -731,15 +749,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
                     image_width, image_height = viewport_width, viewport_height
 
-                # 2. Build prompt for THIS step only — REQ-436 per-step-type
-                # minimal prompt. Full STEP_PROMPT (1.5KB GPT-tuned) confuses
-                # open Qwen-VL; minimal action-scoped prompts work across both
-                # GPT-5.4 and Qwen-VL (verified by direct-probe diagnostic
-                # 2026-05-25). Unknown leading verbs fall back to STEP_PROMPT.
+                # 2. Build prompt for THIS step only — REQ-447 per-provider
+                # selection: AGENT_PROVIDER=openai gets full STEP_PROMPT
+                # (yesterday's known-good baseline), open models get the
+                # REQ-436 per-step-type minimal prompt. _step_prompt_for
+                # handles the switch + the history block.
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
+                history_text = ("\n".join(completed_history[-5:]) if completed_history
+                                else "Nothing yet — this is the first step.")
                 # REQ-435 fix (a): STEP_PROMPT no longer has {step_actions} —
                 # per-step action history is now structured tool-message pairs.
-                system = _step_prompt_for(safe_step, image_width, image_height)
+                system = _step_prompt_for(safe_step, image_width, image_height,
+                                          history_text=history_text)
 
                 # REQ-435 fix (a): tool history goes BETWEEN the user-with-image
                 # turn and the model's next response, as assistant+tool-result
