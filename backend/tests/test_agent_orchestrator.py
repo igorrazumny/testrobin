@@ -1542,8 +1542,10 @@ def test_req435_step_prompt_has_anti_loop_rule():
 
 # REQ-436 tests: per-step-type minimal system prompt.
 
-def test_req436_navigate_prompt_is_minimal():
+def test_req436_navigate_prompt_is_minimal(monkeypatch):
     """Navigate step gets a tight prompt with anti-loop rule, no REQ-044 noise."""
+    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     p = _step_prompt_for("1. Navigate to https://example.com", 1280, 1600)
     # Has the anti-loop rule
@@ -1559,9 +1561,11 @@ def test_req436_navigate_prompt_is_minimal():
     assert len(p) < 600, f"navigate prompt too long: {len(p)} chars"
 
 
-def test_req436_click_prompt_keeps_coordinate_rule_and_state_change_rule():
+def test_req436_click_prompt_keeps_coordinate_rule_and_state_change_rule(monkeypatch):
     """Click step needs REQ-048 coordinate-space rule + REQ-044 visible
     state-change rule. Image dimensions interpolated in."""
+    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     p = _step_prompt_for("3. Click the Rarely checkbox", 1280, 1600)
     assert "REQ-048" in p
@@ -1572,8 +1576,10 @@ def test_req436_click_prompt_keeps_coordinate_rule_and_state_change_rule():
     assert "checkbox" in p.lower() or "checkboxes" in p.lower()
 
 
-def test_req436_type_prompt_keeps_atomic_and_exact_text_rules():
+def test_req436_type_prompt_keeps_atomic_and_exact_text_rules(monkeypatch):
     """Type step needs REQ-033 atomic type_text and exact-text-no-substitution."""
+    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     p = _step_prompt_for('9. Type "Not applicable"', 1280, 1600)
     assert "type_text(x, y, text) ONCE" in p
@@ -1581,8 +1587,10 @@ def test_req436_type_prompt_keeps_atomic_and_exact_text_rules():
     assert "REQ-048" in p
 
 
-def test_req436_wait_prompt_is_minimal():
+def test_req436_wait_prompt_is_minimal(monkeypatch):
     """Wait step gets a tight prompt — wait or done."""
+    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     p = _step_prompt_for("2. Wait for the form to load", 1280, 1600)
     assert "wait(seconds=N)" in p
@@ -1599,10 +1607,11 @@ def test_req436_unknown_verb_falls_back_to_full_step_prompt():
     assert "DIRTY ENVIRONMENT" in p
 
 
-def test_req436_prompt_length_progression():
+def test_req436_prompt_length_progression(monkeypatch):
     """Minimal prompts are dramatically shorter than the full STEP_PROMPT.
     Diagnostic check from the direct-probe finding: 1.5KB full prompt loops,
     ~200-token minimal prompt picks the right tool."""
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     nav_len = len(_step_prompt_for("1. Navigate to URL", 1280, 1600))
     full_len = len(_step_prompt_for("Frobnicate this", 1280, 1600))
@@ -1612,9 +1621,11 @@ def test_req436_prompt_length_progression():
     )
 
 
-def test_req436_navigate_prompt_handles_numbered_prefix():
+def test_req436_navigate_prompt_handles_numbered_prefix(monkeypatch):
     """Step text often starts with '1. ' / '1) ' — verb detection must
     strip the numbered prefix before matching."""
+    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _step_prompt_for
     for prefix in ("1. ", "1) ", "1 - "):
         p = _step_prompt_for(prefix + "Navigate to URL", 1280, 1600)
