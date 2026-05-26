@@ -50,14 +50,27 @@ Test case steps:
 """
 
 
+# REQ-448: bump on every breaking schema /
+# prompt change so stale cache entries from an earlier code version
+# can't replay outdated compiled plans against the current orchestrator.
+# Concat into the hash input so REQ-447 prompt diet vs full prompt
+# doesn't share entries.
+_CACHE_SCHEMA_VERSION = "v2026-05-26-req447"
+
+
 def _cache_key(parsed_steps: list[dict]) -> str:
     """REQ-438: hash the post-merge parsed_steps (canonicalized JSON) so
     cosmetic whitespace differences in the source script don't bust the
     cache. Hashing AFTER _merge_parsed_pairs means click+type-merged
     scripts and the original would-be-merged scripts produce the same
-    key — correct, since the LLM input is identical in both cases."""
+    key — correct, since the LLM input is identical in both cases.
+
+    REQ-448: schema-version included in the hash so cache entries from
+    pre-REQ-447 code don't replay outdated compiled plans.
+    """
     canonical = json.dumps(parsed_steps, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    versioned = f"{_CACHE_SCHEMA_VERSION}\n{canonical}"
+    return hashlib.sha256(versioned.encode("utf-8")).hexdigest()
 
 
 def _current_compile_model() -> str:
