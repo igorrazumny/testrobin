@@ -12,7 +12,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MANIFEST="$REPO_ROOT/extension/manifest.json"
-CANONICAL_NAME='TestRobin (4nd7h3n7h3r3w3r3n0n3)'
+CANONICAL_NAME='TestRobin'
 CANONICAL_ID='ojakfopibileekajggookmepjikdijbo'
 
 if [ ! -f "$MANIFEST" ]; then
