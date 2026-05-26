@@ -87,12 +87,23 @@ function App() {
   // REQ-438: hydrate script + title from localStorage so page reload
   // doesn't lose the editor content. Falls back to empty if absent or
   // localStorage is unavailable (Safari private mode etc.).
+  // REQ-442 diag: explicit console logs on hydrate + every write so the
+  // browser console shows exactly what's happening if persistence breaks.
   const [scriptText, setScriptText] = useState(() => {
-    try { return localStorage.getItem("testrobin.scriptDraft") || ""; }
-    catch (_) { return ""; }
+    try {
+      const v = localStorage.getItem("testrobin.scriptDraft") || "";
+      console.log("[REQ-442] hydrate scriptText:", v.length, "chars,",
+                  "first 50:", JSON.stringify(v.slice(0, 50)));
+      return v;
+    }
+    catch (e) { console.warn("[REQ-442] hydrate scriptText failed:", e); return ""; }
   });
   const [scriptTitle, setScriptTitle] = useState(() => {
-    try { return localStorage.getItem("testrobin.scriptTitle") || ""; }
+    try {
+      const v = localStorage.getItem("testrobin.scriptTitle") || "";
+      console.log("[REQ-442] hydrate scriptTitle:", JSON.stringify(v));
+      return v;
+    }
     catch (_) { return ""; }
   });
 
@@ -102,19 +113,35 @@ function App() {
   // the "re-import + re-compile every run" friction.
   useEffect(() => {
     const t = setTimeout(() => {
-      try { localStorage.setItem("testrobin.scriptDraft", scriptText || ""); }
-      catch (_) { /* quota / private mode — ignore */ }
+      try {
+        localStorage.setItem("testrobin.scriptDraft", scriptText || "");
+        console.log("[REQ-442] wrote scriptText:", (scriptText || "").length, "chars");
+      }
+      catch (e) { console.warn("[REQ-442] write scriptText failed:", e); }
     }, 500);
     return () => clearTimeout(t);
   }, [scriptText]);
 
   useEffect(() => {
     const t = setTimeout(() => {
-      try { localStorage.setItem("testrobin.scriptTitle", scriptTitle || ""); }
+      try {
+        localStorage.setItem("testrobin.scriptTitle", scriptTitle || "");
+        console.log("[REQ-442] wrote scriptTitle:", JSON.stringify(scriptTitle || ""));
+      }
       catch (_) { /* ignore */ }
     }, 500);
     return () => clearTimeout(t);
   }, [scriptTitle]);
+
+  // REQ-442 diag: log when handleReset clears the script — most likely
+  // cause of "doesn't survive refresh" is something triggering a reset
+  // we don't expect.
+  useEffect(() => {
+    if (scriptText === "") {
+      console.log("[REQ-442] scriptText became EMPTY at",
+                  new Date().toISOString(), "— stack:", new Error("trace").stack);
+    }
+  }, [scriptText]);
 
   // Fetch version on mount + check auth
   useEffect(() => {
