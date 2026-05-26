@@ -18,5 +18,5 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 #
 # Each swap is two-line YAML edit + `make deploy`. Extension never changes.
 # To revert to GPT-5.4 (current rollback target): `make rollback-openai`.
-AGENT_PROVIDER: moonshot
-AGENT_MODEL: moonshot-v1-32k-vision-preview
+AGENT_PROVIDER: openai
+AGENT_MODEL: gpt-5.4
