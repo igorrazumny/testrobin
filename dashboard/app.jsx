@@ -107,10 +107,12 @@ function App() {
     catch (_) { return ""; }
   });
 
-  // REQ-438: persist script content to localStorage with a 500ms debounce
-  // so we don't write on every keystroke. Survives F5, browser restart,
-  // accidental tab close — paired with backend compile_cache to eliminate
-  // the "re-import + re-compile every run" friction.
+  // REQ-438: localStorage fallback for offline-first + before-selectedApp
+  // scenarios. REQ-449 makes the DB the source of truth when an app is
+  // selected; localStorage is the last-resort cache.
+  // REQ-449: when selectedApp is set, debounced PUT to /applications/{id}/draft
+  // syncs the script to the DB so hard-refresh / new tab / different
+  // browser still loads the user's last script.
   useEffect(() => {
     const t = setTimeout(() => {
       try {
@@ -118,9 +120,37 @@ function App() {
         console.log("[REQ-442] wrote scriptText:", (scriptText || "").length, "chars");
       }
       catch (e) { console.warn("[REQ-442] write scriptText failed:", e); }
+      if (selectedApp?.id) {
+        authFetch(`${API_BASE}/applications/${selectedApp.id}/draft`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ script: scriptText || "", title: scriptTitle || "" }),
+        }).then(r => {
+          if (r.ok) console.log("[REQ-449] persisted draft to DB for app", selectedApp.id);
+        }).catch((e) => console.warn("[REQ-449] PUT draft failed:", e));
+      }
     }, 500);
     return () => clearTimeout(t);
-  }, [scriptText]);
+  }, [scriptText, selectedApp?.id, scriptTitle]);
+
+  // REQ-449: on selectedApp change, hydrate Script Editor from DB.
+  // Falls back to current state (localStorage value) if the GET fails or
+  // the app has no draft yet.
+  useEffect(() => {
+    if (!selectedApp?.id) return;
+    authFetch(`${API_BASE}/applications/${selectedApp.id}/draft`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (d && d.script !== undefined) {
+          console.log("[REQ-449] loaded draft from DB for app", selectedApp.id,
+                      "— script", (d.script || "").length, "chars");
+          if (d.script) setScriptText(d.script);
+          if (d.title) setScriptTitle(d.title);
+        }
+      })
+      .catch((e) => console.warn("[REQ-449] GET draft failed:", e));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedApp?.id]);
 
   useEffect(() => {
     const t = setTimeout(() => {
