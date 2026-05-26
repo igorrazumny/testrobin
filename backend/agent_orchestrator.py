@@ -123,7 +123,7 @@ VERIFICATION_METHODS = {
 # waste tokens without helping.
 # REQ-429: bumped 2→5 (2026-05-24). With REQ-428 context, AI may need 2-3
 # adjusts to converge on a matrix column. Bounded cost (matrix/confused only).
-MAX_CONFIRMATION_ROUNDS = 5
+MAX_CONFIRMATION_ROUNDS = 8  # REQ-452 bumped 5 → 8 for tight visual targets like rating stars
 
 TOOLS = [
     {
@@ -674,6 +674,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
     try:
         # Single-step injection: feed agent ONE step at a time
+        # REQ-452: per-step attempt count bumped 5 → 10. Rating clicks
+        # (Demo step 11 "3 on 1-5 scale") and small targets occasionally
+        # exhaust 5 attempts on REQ-052 confirmation_unverified before the
+        # model finds an acceptable position. Yesterday's GPT-5.4 1-59 run
+        # was within 5 by luck; today's run hit it at step 11. 10 gives
+        # more headroom for tight visual targets without unbounded loops.
         for step_idx, step_text in enumerate(step_texts):
             if run.abort_requested:
                 _pad_remaining_steps(
@@ -696,7 +702,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
-            for attempt in range(5):
+            for attempt in range(10):  # REQ-452 bumped 5 → 10
                 if run.abort_requested:
                     _pad_remaining_steps(
                         run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
