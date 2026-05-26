@@ -416,6 +416,17 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   // to native resolution, click again returns to 80vw. Backdrop closes.
   const [lightboxZoomed, setLightboxZoomed] = useState(false);
 
+  // REQ-446: auto-scroll the active step into view so the user can leave
+  // the dashboard untouched during a demo recording. Smooth scroll to
+  // center; only fires when current_step changes so manual scrolls aren't
+  // overridden mid-step.
+  const activeStepRef = useRef(null);
+  useEffect(() => {
+    if (activeStepRef.current) {
+      activeStepRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [runStatus?.current_step]);
+
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
   const isRunning = runId && runStatus && !isDone;
   const results = runStatus?.results || [];
@@ -505,9 +516,12 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
             const stepStatus = result ? (result.status === "passed" || result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
             const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
+            const isCurrent = stepStatus === "running";
 
             return (
-              <li key={i} className="step-item" style={{ borderLeft: `3px solid ${statusColor}`, paddingLeft: "12px", marginBottom: "8px", cursor: hasShots ? "pointer" : "default" }}
+              <li key={i} className="step-item"
+                  ref={isCurrent ? activeStepRef : null}
+                  style={{ borderLeft: `3px solid ${statusColor}`, paddingLeft: "12px", marginBottom: "8px", cursor: hasShots ? "pointer" : "default" }}
                   onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}>
                 <div className="step-num" style={{ background: statusColor, color: "#fff" }}>{i + 1}</div>
                 <div className="step-desc" style={{ flex: 1 }}>
