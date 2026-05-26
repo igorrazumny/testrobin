@@ -446,16 +446,32 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
   // to native resolution, click again returns to 80vw. Backdrop closes.
   const [lightboxZoomed, setLightboxZoomed] = useState(false);
 
-  // REQ-446: auto-scroll the active step into view so the user can leave
-  // the dashboard untouched during a demo recording. Smooth scroll to
-  // center; only fires when current_step changes so manual scrolls aren't
-  // overridden mid-step.
-  const activeStepRef = useRef(null);
+  // REQ-446 → REQ-453: robust auto-scroll. The original ref-on-conditional
+  // pattern (ref={isCurrent ? activeStepRef : null}) is fragile because
+  // React reassigns the ref across renders and the useEffect can fire
+  // before the new DOM node is attached. Switched to querySelector against
+  // a data-step-index attribute on each li — works regardless of render
+  // timing and survives across step transitions.
   useEffect(() => {
-    if (activeStepRef.current) {
-      activeStepRef.current.scrollIntoView({ behavior: "smooth", block: "center" });
+    const cur = runStatus?.current_step;
+    if (!cur) {
+      console.log("[REQ-453] auto-scroll skipped: no current_step (runStatus=" +
+        JSON.stringify(runStatus?.status) + ")");
+      return;
     }
-  }, [runStatus?.current_step]);
+    // Wait one frame for the DOM to reflect the new running state.
+    const timer = requestAnimationFrame(() => {
+      const el = document.querySelector(`li[data-step-index="${cur - 1}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        console.log("[REQ-453] auto-scrolled to step", cur);
+      } else {
+        console.log("[REQ-453] step element not found for step", cur,
+          "— DOM may not be rendered yet");
+      }
+    });
+    return () => cancelAnimationFrame(timer);
+  }, [runStatus?.current_step, runStatus?.status]);
 
   const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
   const isRunning = runId && runStatus && !isDone;
@@ -546,11 +562,9 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
             const stepStatus = result ? (result.status === "passed" || result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
             const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
-            const isCurrent = stepStatus === "running";
-
             return (
               <li key={i} className="step-item"
-                  ref={isCurrent ? activeStepRef : null}
+                  data-step-index={i}
                   style={{ borderLeft: `3px solid ${statusColor}`, paddingLeft: "12px", marginBottom: "8px", cursor: hasShots ? "pointer" : "default" }}
                   onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}>
                 <div className="step-num" style={{ background: statusColor, color: "#fff" }}>{i + 1}</div>
