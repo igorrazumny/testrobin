@@ -850,6 +850,31 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if tool_name == "done":
                     result = tool_args.get("result", "pass")
                     summary = tool_args.get("summary", "")
+                    # REQ-445: a click-step cannot legitimately complete via
+                    # done(pass) unless the agent actually called click_at
+                    # (or type_text which is click+type) at some point this
+                    # step. Caught 2026-05-26: GPT-5.4 on step 6 (BCSQLS
+                    # Rarely) emitted scroll(down) → done(pass, "Scrolled
+                    # down to continue toward...") — the scroll counted as
+                    # done, no click ever happened.
+                    leading_verb = re.sub(r"^[\d\W]+", "", (step_text or "").strip().lower()).split(None, 1)
+                    leading_verb = leading_verb[0] if leading_verb else ""
+                    click_required = leading_verb in ("click", "type")
+                    has_click_or_type = any(
+                        a[0] in ("click", "type_text") for a in step_actions
+                    )
+                    if result == "pass" and click_required and not has_click_or_type:
+                        logger.warning(
+                            "Step %d REQ-445 reject done(pass): step is '%s' but no click/type_text fired this step. "
+                            "step_actions=%s — forcing retry.",
+                            step_idx + 1, leading_verb,
+                            [a[0] for a in step_actions],
+                        )
+                        # Don't break — fall through to next attempt loop iteration,
+                        # let agent see "WHAT YOU TRIED" history and pick click.
+                        step_actions.append((tool_name, tool_args,
+                                             "REQUIRES_CLICK_FIRST — done(pass) rejected per REQ-445"))
+                        continue
                     if result == "pass":
                         # Step completed successfully
                         _record_step(run, step_idx, step_text[:40], tool_args,
