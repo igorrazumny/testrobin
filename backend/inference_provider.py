@@ -57,6 +57,16 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "url": "https://api.redpill.ai/v1/chat/completions",
         "key_env": "REDPILL_API_KEY",
     },
+    "moonshot": {
+        # REQ-443: Moonshot AI direct (Kimi family). International endpoint
+        # platform.moonshot.ai serves the same OpenAI-compat API as
+        # Anthropic/OpenAI. Vision models: moonshot-v1-8k-vision-preview,
+        # moonshot-v1-32k-vision-preview, moonshot-v1-128k-vision-preview.
+        # Kimi-K2 line on Redpill is TEXT-ONLY; this direct path is the
+        # only way to test Moonshot's actual vision tier today.
+        "url": "https://api.moonshot.ai/v1/chat/completions",
+        "key_env": "MOONSHOT_API_KEY",
+    },
 }
 
 
