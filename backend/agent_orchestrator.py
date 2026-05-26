@@ -461,12 +461,17 @@ def _build_tool_history_messages(actions):
 # verb of step_text. `done` and `stuck` are always available so the agent
 # can always exit cleanly.
 _STEP_TOOL_PROFILES = {
-    "navigate": ("navigate",),
+    "navigate": ("navigate", "wait"),  # REQ-448: wait for post-navigate load
     "wait":     ("wait", "get_focused_element"),
-    "click":    ("click", "type_text", "scroll"),
-    "type":     ("type_text", "click", "scroll"),
-    "scroll":   ("scroll",),
-    "verify":   ("get_focused_element",),
+    # REQ-448: wait MUST be in click/type profiles —
+    # SPA transitions, animations, lazy loads all need the model to
+    # `wait()` before next action. Stripping it (REQ-435 original) forced
+    # the model to use `scroll` as a "fake wait" which is exactly the
+    # failure mode REQ-436 ran into. Adding wait back closes that loop.
+    "click":    ("click", "type_text", "scroll", "wait"),
+    "type":     ("type_text", "click", "scroll", "wait"),
+    "scroll":   ("scroll", "wait"),
+    "verify":   ("get_focused_element", "wait"),
 }
 
 
@@ -586,9 +591,21 @@ def _step_prompt_for(step_text, image_width, image_height, history_text=""):
 def _tools_for_step(step_text):
     """Return the subset of TOOLS appropriate for a step's leading verb.
 
+    REQ-448: mirror REQ-447's per-provider pattern.
+    OpenAI gets the FULL tool array because the full STEP_PROMPT references
+    navigate / get_focused_element / wait — restricting tools below what
+    the prompt teaches creates cognitive dissonance (model tries to call
+    a tool that's not in the schema). Open models get the per-verb subset
+    because the minimal STEP_PROMPT matches that subset.
+
     Always includes done + stuck so the agent can exit. Unknown leading
-    verbs get the full toolbox (no harm; default behaviour preserved).
+    verbs always get the full toolbox.
     """
+    provider = os.getenv("AGENT_PROVIDER", "openai").lower().strip()
+    if provider == "openai":
+        # REQ-448: OpenAI sees the full STEP_PROMPT (REQ-447); must see
+        # full TOOLS array to avoid prompt-vs-schema mismatch.
+        return TOOLS
     if not step_text:
         return TOOLS
     # First whitespace-separated word, lowercased, stripped of punctuation/numbers.
@@ -884,18 +901,45 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     has_click_or_type = any(
                         a[0] in ("click", "type_text") for a in step_actions
                     )
-                    if result == "pass" and click_required and not has_click_or_type:
+                    # REQ-448: allow done(pass)
+                    # without a click IF the model explicitly claims the UI
+                    # was already in the target state (e.g., radio already
+                    # selected, checkbox already checked). Detect via the
+                    # summary text — model says "already selected" /
+                    # "already checked" / "already in correct state" /
+                    # "no action needed" → accept. Otherwise reject as
+                    # REQ-445 originally did. This prevents an infinite-
+                    # loop on pre-satisfied steps without re-opening the
+                    # scroll-then-done(pass) false-positive that REQ-445
+                    # was patching.
+                    summary_lower = (summary or "").lower()
+                    already_satisfied = any(
+                        marker in summary_lower for marker in (
+                            "already selected", "already checked",
+                            "already in", "no action needed",
+                            "was already", "is already",
+                        )
+                    )
+                    if result == "pass" and click_required and not has_click_or_type and not already_satisfied:
                         logger.warning(
-                            "Step %d REQ-445 reject done(pass): step is '%s' but no click/type_text fired this step. "
-                            "step_actions=%s — forcing retry.",
+                            "Step %d REQ-445 reject done(pass): step is '%s' but no click/type_text fired this step "
+                            "and summary doesn't claim already-satisfied. "
+                            "step_actions=%s summary=%r — forcing retry.",
                             step_idx + 1, leading_verb,
-                            [a[0] for a in step_actions],
+                            [a[0] for a in step_actions], (summary or "")[:80],
                         )
                         # Don't break — fall through to next attempt loop iteration,
                         # let agent see "WHAT YOU TRIED" history and pick click.
                         step_actions.append((tool_name, tool_args,
-                                             "REQUIRES_CLICK_FIRST — done(pass) rejected per REQ-445"))
+                                             "REQUIRES_CLICK_FIRST — done(pass) rejected per REQ-445. "
+                                             "If the target is ALREADY in the correct state, call done(pass) "
+                                             "with summary explicitly saying 'already selected' / 'already checked' / 'was already'."))
                         continue
+                    if result == "pass" and click_required and not has_click_or_type and already_satisfied:
+                        logger.info(
+                            "Step %d REQ-448 accept done(pass) without click — model claims already-satisfied: %r",
+                            step_idx + 1, (summary or "")[:80],
+                        )
                     if result == "pass":
                         # Step completed successfully
                         _record_step(run, step_idx, step_text[:40], tool_args,

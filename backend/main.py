@@ -72,6 +72,23 @@ if _use_db():
         _startup_db.close()
     logger.info("Database initialized with seed data")
 
+# --- REQ-448 startup configuration consistency check ---
+# If AGENT_MODEL is a GPT variant but AGENT_PROVIDER is
+# something other than 'openai', REQ-447's per-provider prompt switch will
+# silently route GPT through the open-model minimal prompt — same regression
+# REQ-447 just patched. Loud-fail at startup so misconfig is caught before
+# any user-facing damage.
+_AGENT_MODEL = os.getenv("AGENT_MODEL", "")
+_AGENT_PROVIDER = os.getenv("AGENT_PROVIDER", "openai").lower()
+if "gpt" in _AGENT_MODEL.lower() and _AGENT_PROVIDER != "openai":
+    raise RuntimeError(
+        f"REQ-448 startup check: AGENT_MODEL={_AGENT_MODEL!r} looks like a "
+        f"GPT model but AGENT_PROVIDER={_AGENT_PROVIDER!r}. GPT models must "
+        f"run with AGENT_PROVIDER=openai so REQ-447 prompt switch picks the "
+        f"full STEP_PROMPT. Set AGENT_PROVIDER=openai or change AGENT_MODEL."
+    )
+logger.info("Agent config: provider=%s model=%s", _AGENT_PROVIDER, _AGENT_MODEL or "(default gpt-5.4)")
+
 
 # --- Active connections (extension + local agent) ---
 # session_id -> WebSocket
