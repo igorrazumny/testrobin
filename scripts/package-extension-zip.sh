@@ -63,7 +63,10 @@ fi
 # interpolation of $sys.argv or the single quotes around 'version'. ---
 VERSION="$(python3 - "$EXT_DIR/manifest.json" <<'PY'
 import json, sys
-with open(sys.argv[1]) as f:
+# Explicit utf-8 so a Windows host (default encoding
+# cp1252) parses manifest.json reliably if it ever gains UTF-8 bytes
+# (description copy, name etc.).
+with open(sys.argv[1], encoding="utf-8") as f:
     m = json.load(f)
 v = m.get("version")
 if not v or not isinstance(v, str):
@@ -106,12 +109,17 @@ mkdir -p "$STAGE/$OUT_NAME"
 # missing — silently skipping background.js or content.js would produce a
 # 'successful' ZIP that Chrome refuses to install. Optional assets (popup.*)
 # may legitimately be absent for non-popup builds; their absence is fine.
+# popup.html is declared in manifest.json as
+# default_popup; shipping the extension without it would make Chrome
+# fail when the user clicks the toolbar icon. popup.js is loaded by
+# popup.html so it is transitively required too.
+# (Comments live OUTSIDE the array literal — bash array parens still
+# track quote state through # so apostrophes in 'it is' inside the
+# array would unbalance the parser.)
 EXT_REQUIRED=(
   "manifest.json"
   "background.js"
   "content.js"
-)
-EXT_OPTIONAL=(
   "popup.html"
   "popup.js"
 )
@@ -124,12 +132,10 @@ for f in "${EXT_REQUIRED[@]}"; do
   fi
   cp "$src" "$STAGE/$OUT_NAME/"
 done
-for f in "${EXT_OPTIONAL[@]}"; do
-  src="$EXT_DIR/$f"
-  if [ -f "$src" ]; then
-    cp "$src" "$STAGE/$OUT_NAME/"
-  fi
-done
+# EXT_OPTIONAL removed; popup.html and popup.js are
+# both required since the manifest declares default_popup. If a future
+# build legitimately needs optional assets, re-introduce the loop with
+# a guard so set -u does not trip on an empty array expansion.
 
 # Directories at the extension root — copy CONTENTS via the src/. form so
 # the behavior is identical on GNU and BSD cp (no trailing-slash quirk).

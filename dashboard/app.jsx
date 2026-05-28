@@ -1348,13 +1348,22 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         await writable.close();
         savePath = "saved";  // first-time Save-As via picker
       } else {
+        // REQ-516: defer revocation by one tick so the
+        // synchronous a.click() can fully kick off the download before
+        // the URL is invalidated (immediate revoke is a known race in
+        // some browsers). setTimeout also guarantees revocation runs
+        // even if click() throws under a strict iframe sandbox policy —
+        // the URL would otherwise leak.
         const blob = new Blob([text], { type: "text/plain" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
         a.download = (title || "test_script") + ".txt";
-        a.click();
-        URL.revokeObjectURL(url);
+        try {
+          a.click();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 0);
+        }
         savePath = "downloaded";  // iframe context OR browser lacks FSA API
       }
       // Visual confirmation — uses the local `savePath` variable tagged in
