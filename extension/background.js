@@ -196,10 +196,20 @@ async function connect() {
                 remoteLog("error", "Retry failed:", retryErr.message);
               }
             }
+            // Preserve the structured error
+            // code (set by _resolveSpecialKey for REQ-477 whitespace
+            // near-misses). Standard JS Error serialization over WS would
+            // drop custom .code property, breaking REQ-464's correction-
+            // turn machinery which needs the code to classify the failure.
             sendToBackend({
               source: "content", type: "action_result",
               step: stepNum,
-              data: { status: "failed", action_type: msg.type, error: err.message },
+              data: {
+                status: "failed",
+                action_type: msg.type,
+                error: err.message,
+                code: err.code || "ExtensionError",
+              },
             });
           }
         })();
@@ -232,9 +242,29 @@ async function connect() {
           }
           try {
             const resp = await chrome.tabs.sendMessage(testTabId, msg);
-            return resp || { ok: true };
+            // REQ-467: when a click triggers a
+            // navigation, the content script is torn down between the
+            // show_marker that landed and our follow-up hide_marker.
+            // chrome.tabs.sendMessage returns `undefined` in that case
+            // (no listener available). Treat that as a successful no-op
+            // for hide_marker only — the page already wiped the marker.
+            // For show_marker an undefined response IS a failure to report.
+            if (resp === undefined) {
+              if (msg.type === "hide_marker") {
+                return { ok: true, note: "content_script_absent" };
+              }
+              return { ok: false, error: "no_response_from_content_script" };
+            }
+            return resp;
           } catch (err) {
-            return { ok: false, error: String(err && err.message || err) };
+            // Same logic as above for the thrown variant (some Chrome
+            // versions throw rather than returning undefined).
+            const errStr2 = String(err && err.message || err);
+            if (msg.type === "hide_marker" &&
+                /receiving end does not exist|message channel closed/i.test(errStr2)) {
+              return { ok: true, note: "content_script_absent" };
+            }
+            return { ok: false, error: errStr2 };
           }
         };
         forwardToTab().then((result) => {
@@ -654,6 +684,25 @@ async function _trDoCdpWheel(msg) {
   else if (dir === "up") deltaY = -600;
   else if (dir === "right") deltaX = 600;
   else if (dir === "left") deltaX = -600;
+
+  // Capture pre/post window scroll position
+  // via chrome.scripting.executeScript so we can verify progress and
+  // emit the SCROLL_NO_PROGRESS sentinel when the wheel did nothing.
+  // Without this, the orchestrator gets a hardcoded changed:true and
+  // the false-pass bug REQ-475 fixes re-appears at Step 3.
+  const readScroll = async () => {
+    try {
+      const [res] = await chrome.scripting.executeScript({
+        target: { tabId: testTabId },
+        func: () => ({ x: Math.round(window.scrollX), y: Math.round(window.scrollY) }),
+      });
+      return res && res.result ? res.result : null;
+    } catch {
+      return null;
+    }
+  };
+  const before = await readScroll();
+
   await cdpSend("Input.dispatchMouseEvent", {
     type: "mouseWheel",
     x: probeX, y: probeY,
@@ -662,14 +711,31 @@ async function _trDoCdpWheel(msg) {
   });
   // Settle window — wheel events animate in some sites.
   await new Promise(r => setTimeout(r, 300));
+
+  const after = await readScroll();
+  // Window scrollY may not change if the wheel scrolled an internal
+  // container (the very case this fallback exists for).  In that case,
+  // the wheel was dispatched but the orchestrator needs to vision-verify
+  // — emit method="wheel_dispatched" (the distinct signal).
+  // If window scrollY did move > 4px, the page itself responded and the
+  // result is unambiguous — method="wheel".
+  const TR_THRESHOLD = 4;
+  const windowMoved = (before && after &&
+    (Math.abs(after.y - before.y) > TR_THRESHOLD ||
+     Math.abs(after.x - before.x) > TR_THRESHOLD));
   sendToBackend({
     source: "content", type: "scroll_result", step: msg.step,
     data: {
-      changed: true,  // dispatched OK; orchestrator vision verifies actual progress
-      method: "wheel",
+      // changed:true only when window actually moved; "wheel_dispatched"
+      // is changed:false so SCROLL_NO_PROGRESS fires and orchestrator
+      // can run its own vision diff to decide.
+      changed: !!windowMoved,
+      method: windowMoved ? "wheel" : "wheel_dispatched",
       probeX, probeY, dpr,
-      scrollX: msg.data?.scrollX || 0,
-      scrollY: msg.data?.scrollY || 0,
+      scrollX: after ? after.x : (msg.data?.scrollX || 0),
+      scrollY: after ? after.y : (msg.data?.scrollY || 0),
+      deltaY: (before && after) ? after.y - before.y : null,
+      deltaX: (before && after) ? after.x - before.x : null,
     },
   });
 }
@@ -907,7 +973,7 @@ async function _doCaptureScreenshot() {
 // image-dims + viewport-dims at one capture moment.
 async function _readViewportMetrics(tabId) {
   try {
-    const [{ result } = {}] = await chrome.scripting.executeScript({
+    const results = await chrome.scripting.executeScript({
       target: { tabId },
       func: () => {
         const vv = window.visualViewport;
@@ -927,6 +993,13 @@ async function _readViewportMetrics(tabId) {
         };
       },
     });
+    // On a restricted page executeScript can
+    // return [] (no frames execute), and accessing [0].result would throw
+    // TypeError that the outer catch would mask as a generic fallback.
+    // Guard explicitly so the null return is intentional, not coincidental.
+    if (!results || !results.length || !results[0]) return null;
+    const result = results[0].result;
+    if (!result) return null;
     if (!result.visualViewport) {
       // Default to scale=1 with a warn rather than
       // failing the capture. Older Chrome (<v90) and some embedded views

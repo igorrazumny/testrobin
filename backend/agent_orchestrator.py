@@ -1327,7 +1327,7 @@ def _check_coord_space_anomaly(
     x: int, y: int,
     image_width: int, image_height: int,
     inner_width: int, inner_height: int,
-    dpr: float, step_idx: int,
+    step_idx: int, dpr: float | None = None,
 ) -> None:
     """REQ-466: detect 'AI emitted a click coordinate in CSS space when the
     screenshot is in device-pixel space' confusion. Log-only — does NOT
@@ -1335,29 +1335,36 @@ def _check_coord_space_anomaly(
     targets to centre/left at smaller breakpoints; semantic rejection
     would cause infinite retries on legitimate clicks).
 
+    dpr is now optional. The caller used to
+    pass `image_width / max(viewport_width, 1)` as dpr, which is just
+    scale_x — making logs misleading. When the actual devicePixelRatio
+    isn't available, we skip the dpr term in the no-confusion check and
+    rely on scale_x / scale_y alone (functionally equivalent — at DPR=2
+    on Retina, both scales are ~2).
+
     Heuristic (ratio-based, replaces the earlier ±5% band):
       - skip if dims are degenerate (≤0)
-      - skip if image_width / inner_width and image_height / inner_height
-        and dpr are all ≤1.05 (no material space difference, no confusion
-        possible)
+      - skip if image-to-viewport scale is ≤1.05 on both axes AND dpr
+        (when known) is ≤1.05 — no material space difference, no
+        confusion possible
       - else if the coords fit inside the CSS viewport, log a
-        coord_space_confusion_suspected warning — the model likely emitted
-        a CSS-coord that happens to fit, but the screenshot was N× larger
-        and the click landed at the top-left N×-th of the page.
+        coord_space_confusion_suspected warning.
     """
     if min(image_width, image_height, inner_width, inner_height) <= 0:
         return
     scale_x = image_width / inner_width
     scale_y = image_height / inner_height
-    if scale_x <= 1.05 and scale_y <= 1.05 and dpr <= 1.05:
+    dpr_ok = (dpr is None) or (dpr <= 1.05)
+    if scale_x <= 1.05 and scale_y <= 1.05 and dpr_ok:
         return
     fits_css = (0 <= x <= inner_width) and (0 <= y <= inner_height)
     if fits_css:
+        dpr_str = f"{dpr:.2f}" if dpr is not None else "unknown"
         logger.warning(
             "REQ-466 coord_space_confusion_suspected step=%d coords=(%d,%d) "
-            "inner=(%d,%d) image=(%d,%d) dpr=%.2f scale=(%.2f,%.2f)",
+            "inner=(%d,%d) image=(%d,%d) dpr=%s scale=(%.2f,%.2f)",
             step_idx + 1, x, y, inner_width, inner_height,
-            image_width, image_height, dpr, scale_x, scale_y,
+            image_width, image_height, dpr_str, scale_x, scale_y,
         )
 
 
@@ -1380,12 +1387,21 @@ def _summarize_scroll_result(result: dict | None, direction: str) -> str:
       "SCROLL_NO_PROGRESS direction={dir}" on cascade-exhausted
       "timeout" when the extension didn't reply
     """
-    if not result:
+    # `None` is the explicit timeout signal from _wait_for_message; an empty
+    # dict means a message was received but had no payload (still a 'no
+    # progress' result, not a timeout). Use `is None` rather than truthiness.
+    if result is None:
         return "timeout"
     data = result.get("data", {}) or {}
     changed = bool(data.get("changed"))
     method = data.get("method", "unknown")
-    if not changed or method == "none":
+    # method="wheel_dispatched" means the extension fired a
+    # CDP mouseWheel but window scrollY did not move >4px — could be an
+    # internal-container scroll (legitimate progress invisible at the
+    # window level) or a no-op. Either way `changed` is false so the
+    # SCROLL_NO_PROGRESS sentinel fires and the orchestrator's vision
+    # diff (REQ-455 done-handler gate, PR 4) decides.
+    if not changed or method in ("none", "wheel_dispatched"):
         return f"SCROLL_NO_PROGRESS direction={direction} method={method}"
     if direction in ("up", "down"):
         delta = data.get("deltaY")
@@ -1970,10 +1986,13 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # > 1.05 or Retina mismatch).  Does NOT reject — the model gets
         # to retry per its own logic.
         if _translate:
+            # REQ-466 log-only anomaly check. Drop the
+            # misleading dpr= argument (it was scale_x, not actual DPR).
+            # _check_coord_space_anomaly now treats dpr as optional and
+            # uses scale_x/scale_y for the no-confusion guard.
             _check_coord_space_anomaly(
                 ai_x, ai_y, image_width, image_height,
                 viewport_width, viewport_height,
-                dpr=image_width / max(viewport_width, 1),
                 step_idx=iteration,
             )
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
