@@ -386,8 +386,18 @@ async function connect() {
 // injection_failed (or any other message) emitted during the handshake race
 // isn't silently dropped. Flush on WS open. Bounded to avoid unbounded growth
 // if WS never connects.
+//
+// Hardening:
+//   - Buffer overflow uses console.error (not warn) + dropCounter so the
+//     drop is loud, not silent.
+//   - Flush failures DROP the offending message (no unshift to head) — head-
+//     of-line blocking would freeze every subsequent buffered message behind
+//     one bad packet. The dropped message is logged at error level for the
+//     post-mortem trail.
 const _wsSendBuffer = [];
 const _WS_BUFFER_MAX = 256;
+let _wsBufferDropCount = 0;
+let _wsFlushFailCount = 0;
 
 function sendToBackend(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -399,22 +409,30 @@ function sendToBackend(msg) {
     if (_wsSendBuffer.length < _WS_BUFFER_MAX) {
       _wsSendBuffer.push(msg);
     } else {
-      console.warn("[TestRobin] WS buffer full, dropping:", msg.type);
+      _wsBufferDropCount++;
+      console.error("[TestRobin] REQ-470 WS buffer overflow (cap=" + _WS_BUFFER_MAX +
+                    ") dropping:", msg.type, "total_dropped=" + _wsBufferDropCount);
     }
     return;
   }
-  console.warn("[TestRobin] Not connected, message dropped:", msg.type);
+  console.error("[TestRobin] REQ-470 Not connected, message dropped:", msg.type);
 }
 
 function _flushWsBuffer() {
   if (!ws || ws.readyState !== WebSocket.OPEN) return;
   while (_wsSendBuffer.length > 0) {
     const msg = _wsSendBuffer.shift();
-    try { ws.send(JSON.stringify(msg)); }
-    catch (err) {
-      console.warn("[TestRobin] WS buffer flush failed:", err);
-      _wsSendBuffer.unshift(msg);  // put back at head
-      break;
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch (err) {
+      _wsFlushFailCount++;
+      // DROP failed message (no unshift head-of-line blocking).
+      // A failed send on an OPEN socket means the message itself is bad
+      // (oversized? malformed?) or the socket transitioned mid-flush. Either
+      // way, putting the message back at the head would freeze the rest of
+      // the buffer behind one bad packet.
+      console.error("[TestRobin] REQ-470 WS flush dropped (no head-of-line blocking):",
+                    msg.type, "err=" + String(err), "total_fail=" + _wsFlushFailCount);
     }
   }
 }
