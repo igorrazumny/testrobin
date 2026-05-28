@@ -1813,9 +1813,16 @@ async def _confirm_click_position(
             # REQ-521: log telemetry on every round so
             # we can debug which path each step actually took during the
             # pilot / demo prep runs.
+            # coerce target_desc to str BEFORE slicing.
+            # A non-string truthy value (dict, int) would TypeError on [:60]
+            # and crash the confirmation loop. Guard via str() instead of
+            # isinstance() so the telemetry path stays diagnostic, not gating.
+            _target_telemetry = (
+                str(target_desc)[:60] if target_desc else None
+            )
             logger.info(
                 "REQ-521 step_intent=%s round=%d step=%r target=%r",
-                step_intent, round_idx, step_text[:60], target_desc[:60] if target_desc else None,
+                step_intent, round_idx, str(step_text)[:60], _target_telemetry,
             )
             # REQ-518: marker color/style
             # rotates per round on the ACTION_CLICK path only (roundIdx is
