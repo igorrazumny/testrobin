@@ -933,6 +933,23 @@ async def websocket_endpoint(ws: WebSocket):
                                 msg.get("step"), msg.get("data", {}).get("kind"),
                                 msg.get("data", {}).get("ok"))
 
+            elif msg_type == "injection_failed":
+                # REQ-470: extension surfaced content.js injection failure.
+                # Restricted schemes (chrome://, devtools://, etc.) = TargetError
+                # (AI mistake); valid URLs = InfraError. Full REQ-459 dispatch
+                # lands in PR 3; this commit logs + forwards classification.
+                tab_url = msg.get("url") or ""
+                ext_err = msg.get("error", "unknown")
+                _RESTRICTED = ("chrome://", "chrome-extension://", "devtools://",
+                               "file://", "view-source:")
+                cls = "target_error" if tab_url.startswith(_RESTRICTED) else "infra_error"
+                logger.warning("REQ-470 injection_failed %s url=%s err=%s",
+                               cls, tab_url[:120], ext_err[:200])
+                q = session_queues.get(session_id)
+                if q:
+                    q.put_nowait({"type": "injection_failed", "url": tab_url,
+                                  "error": ext_err, "classification": cls})
+
             elif msg_type == "extension_log":
                 ext_level = msg.get("level", "info")
                 ext_msg = msg.get("message", "")

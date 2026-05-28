@@ -586,14 +586,55 @@ async function injectContentScripts(tabId) {
     }
   }
 
+  // REQ-470: surface injection failures to backend with one ~200ms retry for
+  // transient SPA-navigation races. After retry, fail definitively and emit
+  // injection_failed so the orchestrator can classify (restricted scheme →
+  // TargetError; valid page → InfraError; classification logic lands with
+  // REQ-459 in PR 3, this just surfaces the signal).
+  const MAX_INJECT_ATTEMPTS = 2;
+  const INJECT_RETRY_MS = 200;
+  let lastErr = null;
+  let tabUrl = null;
+  try { const t = await chrome.tabs.get(tabId); tabUrl = t.url || null; } catch { /* tab gone */ }
+  for (let attempt = 1; attempt <= MAX_INJECT_ATTEMPTS; attempt++) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        files: ["content.js"],
+      });
+      console.log("[TestRobin] Content scripts injected into tab", tabId,
+                  attempt > 1 ? `(attempt ${attempt})` : "");
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_INJECT_ATTEMPTS) {
+        await new Promise(r => setTimeout(r, INJECT_RETRY_MS));
+        continue;
+      }
+    }
+  }
+
+  // Both attempts failed — surface to backend. sendToBackend handles the
+  // WS-not-connected case by buffering (REQ-470; if buffer
+  // not yet present, message is dropped — acceptable since orchestrator
+  // will time out and the next pre-push REQ-470 implementation will add the
+  // buffer). The backend orchestrator classifies by URL scheme.
+  const errMsg = String(lastErr && lastErr.message || lastErr);
+  console.warn("[TestRobin] REQ-470 content.js injection failed after",
+               MAX_INJECT_ATTEMPTS, "attempts:", errMsg, "url=" + tabUrl);
   try {
-    await chrome.scripting.executeScript({
-      target: { tabId: tabId },
-      files: ["content.js"],
-    });
-    console.log("[TestRobin] Content scripts injected into tab", tabId);
-  } catch (err) {
-    console.warn("[TestRobin] Failed to inject content scripts:", err.message);
+    if (typeof sendToBackend === "function") {
+      sendToBackend({
+        source: "extension",
+        type: "injection_failed",
+        tabId: tabId,
+        url: tabUrl,
+        error: errMsg,
+        attempts: MAX_INJECT_ATTEMPTS,
+      });
+    }
+  } catch (e) {
+    console.warn("[TestRobin] REQ-470 sendToBackend(injection_failed) failed:", e);
   }
 }
 
