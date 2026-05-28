@@ -1423,6 +1423,122 @@ def _summarize_scroll_result(result: dict | None, direction: str) -> str:
 _ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")
 
 
+# REQ-521 — interim Option A intent router (deferred proper version is REQ-457
+# in PR 4 — a full 5-class classifier).  The matrix confirmation prompt baked
+# into _confirm_click_position is the RIGHT prompt for demo-style "click
+# Rarely in the DCA row" matrix steps because it forces falsifiable row +
+# column evidence before any 'confirm' verdict.  But it is the WRONG prompt
+# for plain action-click steps like "click Next" or "click Clear form": the
+# step has no row/column structure, the AI cannot satisfy the row requirement,
+# and it defaults to issuing 'adjust' indefinitely until MAX_CONFIRMATION_ROUNDS
+# exhausts and the click is never dispatched.  Observed twice during demo
+# v3 runs 2026-05-28 (step 6 "Click Clear form" and step 36 "Click Next").
+#
+# Conservative classifier: returns "ACTION_CLICK" only if the step text BOTH
+# starts with an action-verb pattern AND ends near a button-like target word,
+# AND does NOT contain matrix vocabulary.  Anything ambiguous falls through to
+# "OTHER" which keeps the existing matrix-strict prompt — zero REQ-421
+# regression.  The proper REQ-457 router (PR 4) supersedes this.
+
+# REQ-521: TYPE-verb early-reject. Without this,
+# relaxing the click-verb anchor would let "Type 'click submit'" route to the
+# simple prompt and silently misclick. _TYPE_VERB_RE is anchored at the start
+# because TYPE steps always begin with the verb.
+_TYPE_VERB_RE = re.compile(
+    r"^(?:\d+[\.\)]\s*)?(?:type|enter|input|fill)\b",
+    re.IGNORECASE,
+)
+
+# REQ-521: anchor REMOVED. The step text
+# "In the modal, click the red Clear form confirmation button" failed under
+# the ^ anchor — exactly the production failure shape we are trying to fix.
+# Type-verb steps are gated by _TYPE_VERB_RE above so the relaxed anchor
+# doesn't introduce Trojan matches via "type 'click here'".
+_ACTION_CLICK_VERBS_RE = re.compile(
+    r"\b(click|tap|press|select|hit|push|choose)\b",
+    re.IGNORECASE,
+)
+
+# Button-like targets the AI emits or that appear in user-authored test
+# scripts.  Conservative — these are unambiguous CTAs that have no row/column
+# structure.  Numbered ratings ("the 3 option", "rating 2") are EXCLUDED
+# precisely because they DO appear in matrix questions and would route the
+# wrong way if matched.
+# Removed `menu` and `tab` (too broad / ambiguous —
+# panels and tabs can appear inside matrix UIs).
+_ACTION_CLICK_TARGETS_RE = re.compile(
+    r"\b("
+    r"next|previous|prev|back|continue|done|finish|"
+    r"submit|send|save|cancel|close|dismiss|"
+    r"clear\s+form|clear|reset|"
+    r"ok|okay|confirm|accept|decline|reject|"
+    r"sign\s*in|sign\s*up|log\s*in|login|logout|sign\s*out|"
+    r"apply|update|create|add|delete|remove|edit|"
+    r"button|link"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Matrix vocabulary — if any of these appear, force the strict row/column
+# prompt even if the step also has action verbs.  REQ-421 protection.
+# Added ordinal terms (first..fifth) + option/choice/
+# question so semantic matrix steps like "Click the third option for
+# question A" route to the strict prompt even without explicit "row".
+_MATRIX_VOCAB_RE = re.compile(
+    r"\b("
+    r"row|column|cell|grid|matrix|table|"
+    r"scale\s+of|"
+    r"rating|stars?|rate(?:\s+the)?|"
+    r"\d+\s*(?:out\s*of|/)\s*\d+|"
+    r"\bnth\b|"
+    r"radio\s+button|checkbox|"
+    r"first|second|third|fourth|fifth|"
+    r"option|choice|question"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _classify_step_intent(step_text: str) -> str:
+    """REQ-521: conservative leading-verb classifier for confirmation-prompt
+    routing.
+
+    Returns:
+      "ACTION_CLICK" — step is a simple click on a labelled CTA (Next, Submit,
+        Clear form, Sign In, etc.).  Use a single-question prompt that asks
+        only whether the ring is on the named control.
+      "OTHER"        — anything else (matrix clicks, vague clicks, types,
+        scrolls, navigates).  Use the existing strict row/column prompt.
+
+    The classifier is intentionally conservative — anything ambiguous falls
+    through to "OTHER" so the existing matrix-strict prompt protects
+    REQ-421's row/column safety.  False positives that route a matrix step
+    to the simple prompt are the only failure that could bypass the safety
+    net; false negatives (matrix steps STAYING on the strict prompt) are
+    harmless to demo success.
+
+    TYPE-verb early-reject so a relaxed
+    click-verb regex (no ^ anchor) can't match Trojan strings like
+    'type "click submit"'.  Matrix-vocab list expanded with ordinal terms
+    + option/choice/question to catch semantic matrix steps.
+    """
+    if not step_text or not isinstance(step_text, str):
+        return "OTHER"
+    s = step_text.strip()
+    # TYPE-verb early reject — guards the relaxed click-verb regex.
+    if _TYPE_VERB_RE.search(s):
+        return "OTHER"
+    # Matrix vocabulary always wins; never route a matrix step to the simple
+    # prompt even if it also has an action verb.
+    if _MATRIX_VOCAB_RE.search(s):
+        return "OTHER"
+    if not _ACTION_CLICK_VERBS_RE.search(s):
+        return "OTHER"
+    if not _ACTION_CLICK_TARGETS_RE.search(s):
+        return "OTHER"
+    return "ACTION_CLICK"
+
+
 def _extract_label(reply: str, key_regex: str) -> str:
     """REQ-421: extract the value following 'row:' or 'col(umn):' from the
     AI's confirmation reply. Case-insensitive; tolerant of leading/trailing
@@ -1560,8 +1676,15 @@ async def _confirm_click_position(
             css_x, css_y = _to_css(current_x, current_y, cur_img_w, cur_img_h,
                                    cur_vp_w, cur_vp_h)
             # 2. Show marker. Extension replies {ok:bool, ...}.
+            # REQ-518: pass round_idx so content.js picks a variant from the
+            # 5-element (color, style) palette. Round 0 keeps the red dashed
+            # ring + crosshair; rounds 1-4 swap to high-contrast alternatives
+            # (blue solid, magenta double, green crosshair-only, orange ring-
+            # only) so a red ring colliding with red Clear Form text isn't
+            # the entire perceptual signal.
             await ws_send({"type": "show_marker", "step": sub_step,
-                           "x": css_x, "y": css_y})
+                           "x": css_x, "y": css_y,
+                           "roundIdx": round_idx})
             marker_result = await _wait_for_message(
                 "marker_result", sub_step, ws_receive_queue, timeout=3, run=run)
             if marker_result is None:
@@ -1637,6 +1760,19 @@ async def _confirm_click_position(
             cur_vp_w = vp.get("width", cur_vp_w)
             cur_vp_h = vp.get("height", cur_vp_h)
             # 5. Ask AI to confirm or adjust.
+            # REQ-521: classify the step once per round to choose between the
+            # matrix-strict prompt and the simple action-click prompt.  The
+            # classifier is conservative — anything ambiguous routes to the
+            # existing matrix prompt so REQ-421's row/column safety is
+            # preserved for matrix steps.
+            step_intent = _classify_step_intent(step_text)
+            # REQ-521: log telemetry on every round so
+            # we can debug which path each step actually took during the
+            # pilot / demo prep runs.
+            logger.info(
+                "REQ-521 step_intent=%s round=%d step=%r target=%r",
+                step_intent, round_idx, step_text[:60], target_desc[:60] if target_desc else None,
+            )
             confirm_system = (
                 "You are TestRobin's pre-click confirmation reviewer.\n"
                 f"The screenshot shows a dashed red ring at the proposed click location.\n"
@@ -1666,35 +1802,74 @@ async def _confirm_click_position(
                     f"even if the headers themselves are not visible in the "
                     f"current viewport.\n"
                 )
-            confirm_user = (
-                f"For step: {step_text}{context_prefix}\n\n"
-                f"You proposed clicking at the position now marked with a dashed "
-                f"red ring (target: {target_desc!r}).\n\n"
-                f"Reply in EXACTLY this format (three lines, no other text):\n"
-                f"  row: <the row label nearest the red ring>\n"
-                f"  column: <the column header DIRECTLY ABOVE the red ring "
-                f"that you can SEE in the image (or in the step-local context "
-                f"above), OR 'not_visible' if no column header is visible AND "
-                f"no context was provided, OR 'n/a' if this UI has no columns>\n"
-                f"  <verdict>\n\n"
-                f"where <verdict> is EXACTLY ONE of:\n"
-                f"  confirm        — only if BOTH row AND column match the "
-                f"step's requirements\n"
-                f"  adjust X Y     — to move the ring (integers in SCREENSHOT "
-                f"pixel space; e.g. \"adjust 1180 540\")\n"
-                f"  need_context   — REQ-428: column header is not visible in "
-                f"this view AND no step-local context was provided. Trigger "
-                f"backend to scroll up and extract column headers, then retry.\n\n"
-                f"HONESTY RULES (REQ-428, mandatory):\n"
-                f"- DO NOT issue \"confirm\" unless row AND column EXACTLY match "
-                f"the step's requirements AND you can SEE (or have CONTEXT for) "
-                f"the column.\n"
-                f"- If column is 'not_visible', you MUST output 'need_context' "
-                f"or 'adjust X Y' — NEVER 'confirm'.\n"
-                f"- Do NOT guess the column based on horizontal position alone. "
-                f"If you can't read the header text, say 'not_visible' and "
-                f"output 'need_context'."
-            )
+            if step_intent == "ACTION_CLICK":
+                # REQ-521: simple prompt for action-click steps (Next, Submit,
+                # Clear form, Sign In etc.).  No row/column gymnastics — the
+                # step has no matrix structure, asking for row/column makes
+                # the AI default to 'adjust' indefinitely.  Single-question
+                # prompt; backend parser still understands 'confirm' / 'adjust'.
+                confirm_user = (
+                    f"For step: {step_text}\n\n"
+                    f"You proposed clicking at the position now marked with a "
+                    f"dashed red ring (target: {target_desc!r}).\n\n"
+                    f"Look at the screenshot.  Is the red ring inside, on, or "
+                    f"clearly touching the control labelled {target_desc!r} "
+                    f"(button, link, menu item, or tab)?  Read the control's "
+                    f"label in the image before answering — name what you see "
+                    f"the ring is on.\n\n"
+                    f"Reply with EXACTLY ONE LINE in one of these formats "
+                    f"(no other text, no row/column structure — this is a "
+                    f"single control click, not a matrix click):\n"
+                    f"  on: <text label of the control the ring is on>\n"
+                    f"  <verdict>\n\n"
+                    f"where <verdict> is EXACTLY ONE of:\n"
+                    f"  confirm        — the ring is on the requested control\n"
+                    f"  adjust X Y     — to move the ring (integers in "
+                    f"SCREENSHOT pixel space; e.g. \"adjust 1180 540\")\n\n"
+                    f"HONESTY RULES:\n"
+                    f"- If the control labelled {target_desc!r} is unambiguously "
+                    f"visible AND the ring overlaps it, choose confirm.  Do "
+                    f"NOT hedge into adjust for sub-pixel positioning if the "
+                    f"control is the obvious target.\n"
+                    f"- If the ring is on a different control, output adjust "
+                    f"with coordinates closer to the requested label.\n"
+                    f"- Do NOT output 'need_context' — that path is for "
+                    f"matrix-column lookups and does not apply here."
+                )
+            else:
+                # REQ-421 strict matrix prompt — unchanged.  Routes here when
+                # the step is a matrix click ("click Rarely in the DCA row")
+                # or anything else the conservative classifier can't claim as
+                # ACTION_CLICK.
+                confirm_user = (
+                    f"For step: {step_text}{context_prefix}\n\n"
+                    f"You proposed clicking at the position now marked with a dashed "
+                    f"red ring (target: {target_desc!r}).\n\n"
+                    f"Reply in EXACTLY this format (three lines, no other text):\n"
+                    f"  row: <the row label nearest the red ring>\n"
+                    f"  column: <the column header DIRECTLY ABOVE the red ring "
+                    f"that you can SEE in the image (or in the step-local context "
+                    f"above), OR 'not_visible' if no column header is visible AND "
+                    f"no context was provided, OR 'n/a' if this UI has no columns>\n"
+                    f"  <verdict>\n\n"
+                    f"where <verdict> is EXACTLY ONE of:\n"
+                    f"  confirm        — only if BOTH row AND column match the "
+                    f"step's requirements\n"
+                    f"  adjust X Y     — to move the ring (integers in SCREENSHOT "
+                    f"pixel space; e.g. \"adjust 1180 540\")\n"
+                    f"  need_context   — REQ-428: column header is not visible in "
+                    f"this view AND no step-local context was provided. Trigger "
+                    f"backend to scroll up and extract column headers, then retry.\n\n"
+                    f"HONESTY RULES (REQ-428, mandatory):\n"
+                    f"- DO NOT issue \"confirm\" unless row AND column EXACTLY match "
+                    f"the step's requirements AND you can SEE (or have CONTEXT for) "
+                    f"the column.\n"
+                    f"- If column is 'not_visible', you MUST output 'need_context' "
+                    f"or 'adjust X Y' — NEVER 'confirm'.\n"
+                    f"- Do NOT guess the column based on horizontal position alone. "
+                    f"If you can't read the header text, say 'not_visible' and "
+                    f"output 'need_context'."
+                )
             messages = [
                 {"role": "system", "content": confirm_system},
                 {"role": "user", "content": [
@@ -1745,6 +1920,32 @@ async def _confirm_click_position(
             # next round gives the AI another chance with the same marker).
             ai_row = _extract_label(reply, "row")
             ai_col = _extract_label(reply, "col(?:umn)?")
+            # REQ-521: also parse the ACTION_CLICK simple-prompt "on: <label>"
+            # evidence line so we can log mismatches between the AI's stated
+            # label and the target_desc.  Soft signal only — does NOT gate
+            # the verdict (the prompt asks for it; the orchestrator surfaces
+            # disagreement in logs so a human reading run logs can spot
+            # hallucinated 'on:' lines paired with 'confirm').
+            ai_on_label = _extract_label(reply, "on")
+            if step_intent == "ACTION_CLICK" and ai_on_label and target_desc:
+                # Lenient substring: AI may say 'the Submit button' when
+                # target_desc is 'Submit', or 'Clear form link' vs
+                # 'Clear form'. Only warn when there's no overlap at all.
+                ai_on_lower = ai_on_label.lower()
+                tgt_lower = target_desc.lower().strip().strip("\"'")
+                # Strip 'the ' prefix and 'button/link' suffix the AI tends
+                # to add — these aren't disagreement, just phrasing.
+                ai_on_clean = re.sub(
+                    r"^the\s+|(?:\s+(?:button|link|menu\s*item|tab|control))$",
+                    "", ai_on_lower).strip()
+                if (tgt_lower and ai_on_clean
+                        and tgt_lower not in ai_on_clean
+                        and ai_on_clean not in tgt_lower):
+                    logger.warning(
+                        "REQ-521 ACTION_CLICK on/target mismatch round=%d "
+                        "on=%r target_desc=%r — verdict may be hallucinated",
+                        round_idx, ai_on_label[:60], target_desc[:60],
+                    )
             verdict = _extract_verdict(reply_lower)
 
             step_lower = (step_text or "").lower()

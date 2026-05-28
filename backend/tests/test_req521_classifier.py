@@ -1,0 +1,180 @@
+"""REQ-521 — _classify_step_intent unit tests.
+
+Pure-Python classifier — no I/O, no async, trivially unit-testable.
+Verifies the hardenings (TYPE-verb early-reject,
+relaxed click-verb anchor, expanded matrix vocab with ordinals +
+option/choice/question, narrowed action targets).
+"""
+
+import pytest
+
+from backend.agent_orchestrator import _classify_step_intent
+
+
+class TestActionClickHits:
+    """Action-click steps the demo blocked on — must route to the
+    simple prompt so the 9-round exhaustion stops happening."""
+
+    def test_click_next_button(self):
+        assert _classify_step_intent(
+            "Click the blue 'Next' button at the BOTTOM-LEFT of the form"
+        ) == "ACTION_CLICK"
+
+    def test_click_clear_form_link(self):
+        assert _classify_step_intent("Click 'Clear form' link") == "ACTION_CLICK"
+
+    def test_click_submit_button(self):
+        assert _classify_step_intent(
+            "Click the blue 'Submit' button to send the form"
+        ) == "ACTION_CLICK"
+
+    def test_click_sign_in(self):
+        assert _classify_step_intent("Click Sign In") == "ACTION_CLICK"
+
+    def test_press_sign_in(self):
+        # Other action verbs (press/tap/select/hit/push/choose) all qualify.
+        assert _classify_step_intent("Press Sign In") == "ACTION_CLICK"
+
+    def test_click_ok_to_dismiss(self):
+        assert _classify_step_intent(
+            "Click the OK button to dismiss the dialog"
+        ) == "ACTION_CLICK"
+
+    def test_numbered_prefix(self):
+        # Numbered step prefix "10. " or "10) " is tolerated.
+        assert _classify_step_intent("10. Click 'Next'") == "ACTION_CLICK"
+
+    def test_click_not_at_start_of_step(self):
+        # The ^ anchor was removed so steps that lead
+        # with "In the modal, click ..." classify correctly.  This is the
+        # exact production failure shape from the demo's step 4.
+        assert _classify_step_intent(
+            "In the 'Clear form?' modal dialog, click the red 'Clear form' "
+            "confirmation button"
+        ) == "ACTION_CLICK"
+
+
+class TestMatrixRoutesToOther:
+    """Matrix steps MUST stay on the strict row/column prompt (REQ-421
+    safety).  Routing one of these to ACTION_CLICK would re-introduce the
+    2026-05-23 'Monthly when asked for Rarely' confirmation bug."""
+
+    def test_row_keyword(self):
+        assert _classify_step_intent(
+            "Click the 'Rarely' checkbox in the DCA row of the familiarity matrix"
+        ) == "OTHER"
+
+    def test_scale_keyword(self):
+        assert _classify_step_intent(
+            "Click the '3' option on the 1-5 scale for 'X'"
+        ) == "OTHER"
+
+    def test_rating_stars(self):
+        assert _classify_step_intent("Click the 2nd star (rating 2)") == "OTHER"
+
+    def test_ordinal_third_option_for_question(self):
+        # Semantic matrix steps without explicit "row" or
+        # "column" still route to OTHER via the expanded vocabulary list.
+        assert _classify_step_intent(
+            "Click the third option for question A"
+        ) == "OTHER"
+
+    def test_ordinal_second_answer(self):
+        assert _classify_step_intent("Click the second answer option") == "OTHER"
+
+    def test_question_keyword_alone(self):
+        assert _classify_step_intent("Click question 5") == "OTHER"
+
+    def test_radio_button_phrase(self):
+        # 'radio button' is matrix vocab even though 'button' alone is an
+        # action target.  Matrix vocab wins.
+        assert _classify_step_intent("Click the 'Other:' radio button") == "OTHER"
+
+    def test_checkbox_keyword(self):
+        # Bare 'checkbox' is matrix vocab.
+        assert _classify_step_intent(
+            "Click the checkbox labeled Accept Terms"
+        ) == "OTHER"
+
+
+class TestTypeVerbTrojans:
+    """TYPE-verb early-reject prevents the relaxed
+    click-verb regex from matching content INSIDE a typed string."""
+
+    def test_type_then_click_phrase(self):
+        # The 'click' inside the typed string MUST NOT route this to
+        # ACTION_CLICK or the type-text step would silently misclick.
+        assert _classify_step_intent(
+            "Type 'click submit and go home'"
+        ) == "OTHER"
+
+    def test_type_click_here_please(self):
+        assert _classify_step_intent('Type "Click here please"') == "OTHER"
+
+    def test_pure_type_step(self):
+        # No click verb at all — already OTHER for the not-found reason.
+        assert _classify_step_intent("Type 'also not applicable'") == "OTHER"
+
+    def test_enter_with_click_in_string(self):
+        assert _classify_step_intent('Enter "click ok to continue"') == "OTHER"
+
+    def test_input_with_click_in_string(self):
+        assert _classify_step_intent('Input "clicked yesterday"') == "OTHER"
+
+
+class TestNonClickSteps:
+    """Steps that are clearly not clicks — wait, navigate, ambiguous."""
+
+    def test_wait_for_load(self):
+        assert _classify_step_intent("Wait for the form titled 'X' to load") == "OTHER"
+
+    def test_navigate(self):
+        assert _classify_step_intent(
+            "Navigate to https://docs.google.com/forms/d/e/abc/viewform"
+        ) == "OTHER"
+
+    def test_submit_without_click_verb(self):
+        # "Submit the form" lacks a click verb — 'submit' alone here is the
+        # action target, not preceded by click/press/tap/etc.
+        assert _classify_step_intent("Submit the form") == "OTHER"
+
+
+class TestDefensiveInput:
+    """Edge cases — empty, None, non-string."""
+
+    def test_empty_string(self):
+        assert _classify_step_intent("") == "OTHER"
+
+    def test_whitespace_only(self):
+        assert _classify_step_intent("   \n  ") == "OTHER"
+
+    def test_none(self):
+        assert _classify_step_intent(None) == "OTHER"
+
+    def test_not_a_string(self):
+        assert _classify_step_intent(42) == "OTHER"
+
+    def test_only_click_word(self):
+        # 'click' alone without an action target = OTHER (no target found).
+        assert _classify_step_intent("Click") == "OTHER"
+
+
+class TestNarrowedActionTargets:
+    """'menu' and 'tab' removed from action targets
+    because both can appear inside matrix UIs."""
+
+    def test_menu_alone_no_longer_qualifies(self):
+        # Previously 'menu' would route this to ACTION_CLICK; the fix
+        # makes 'click the X menu' an OTHER unless other targets present.
+        assert _classify_step_intent("Click the user menu") == "OTHER"
+
+    def test_tab_alone_no_longer_qualifies(self):
+        # Same for 'tab'.
+        assert _classify_step_intent("Click the Profile tab") == "OTHER"
+
+    def test_button_still_qualifies(self):
+        # 'button' and 'link' remain as essential generic fallbacks.
+        assert _classify_step_intent("Click the green button") == "ACTION_CLICK"
+
+    def test_link_still_qualifies(self):
+        assert _classify_step_intent("Click the help link") == "ACTION_CLICK"
