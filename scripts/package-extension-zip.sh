@@ -94,14 +94,29 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$OUT_NAME"
 
 # Files at the extension root.
-EXT_ALLOWLIST=(
+# REQ-514: hard-fail if any REQUIRED runtime asset is
+# missing — silently skipping background.js or content.js would produce a
+# 'successful' ZIP that Chrome refuses to install. Optional assets (popup.*)
+# may legitimately be absent for non-popup builds; their absence is fine.
+EXT_REQUIRED=(
   "manifest.json"
   "background.js"
   "content.js"
+)
+EXT_OPTIONAL=(
   "popup.html"
   "popup.js"
 )
-for f in "${EXT_ALLOWLIST[@]}"; do
+for f in "${EXT_REQUIRED[@]}"; do
+  src="$EXT_DIR/$f"
+  if [ ! -f "$src" ]; then
+    echo "FAIL: required extension asset missing: $src" >&2
+    echo "      Refusing to produce a broken ZIP that Chrome would reject at install." >&2
+    exit 1
+  fi
+  cp "$src" "$STAGE/$OUT_NAME/"
+done
+for f in "${EXT_OPTIONAL[@]}"; do
   src="$EXT_DIR/$f"
   if [ -f "$src" ]; then
     cp "$src" "$STAGE/$OUT_NAME/"
