@@ -2,6 +2,17 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
+// REQ-516 — File System Access API (showSaveFilePicker / showOpenFilePicker)
+// is blocked from cross-origin iframes with the runtime error
+// "Cross origin sub frames aren't allowed to show a file picker". The dashboard
+// is consumed two ways: as a normal tab where the API works, and embedded in a
+// Google Sites iframe where it does not. Detect iframe context once at load and
+// route Save / Import through the legacy blob-download / hidden-input fallback
+// when in an iframe. Defensive try/catch — comparing window references should
+// never throw, but a future browser tightening shouldn't crash the app.
+let IN_IFRAME = false;
+try { IN_IFRAME = window.self !== window.top; } catch (e) { IN_IFRAME = true; }
+
 // Error boundary — prevents white screen crashes
 class ErrorBoundary extends React.Component {
   constructor(props) { super(props); this.state = { error: null }; }
@@ -1243,7 +1254,11 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     setError(null);
     try {
       // Use File System Access API to get a persistent file handle
-      if (window.showOpenFilePicker) {
+      // REQ-516: skip the picker in cross-origin iframes (Google Sites embed)
+      // — the call would throw "Cross origin sub frames aren't allowed to show
+      // a file picker". The hidden-<input type=file> fallback below works in
+      // iframes and is what the rest of the planet uses.
+      if (window.showOpenFilePicker && !IN_IFRAME) {
         const [handle] = await window.showOpenFilePicker({
           types: [{ description: "Test scripts", accept: { "text/*": [".txt", ".csv", ".json"] } }],
           multiple: false,
@@ -1299,6 +1314,12 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     if (!text.trim()) return;
     setError(null);
     setSaveStatus(null);
+    // REQ-516: track which branch actually ran in a local
+    // variable so the status assignment doesn't rely on the React state
+    // closure (which would see stale `fileHandle` and `setFileHandle`
+    // values for a first-time save). Explicit branch tagging avoids
+    // that failure.
+    let savePath = null;
     try {
       if (fileHandle) {
         const fileName = fileHandle.name || "(unknown)";
@@ -1310,7 +1331,13 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         await writable.write(text);
         await writable.close();
         console.log(`[TestRobin] Save: successfully wrote to "${fileName}"`);
-      } else if (window.showSaveFilePicker) {
+        savePath = "saved";  // in-place write via persistent handle
+      // REQ-516: same iframe block as Import — skip showSaveFilePicker in
+      // cross-origin iframes and fall through to the blob-download path so
+      // the script is saveable from inside Google Sites. UX is "saved to
+      // Downloads" instead of a Save-As dialog, which is the only
+      // browser-allowed save UX from within an iframe.
+      } else if (window.showSaveFilePicker && !IN_IFRAME) {
         const handle = await window.showSaveFilePicker({
           suggestedName: (title || "test_script") + ".txt",
           types: [{ description: "Text file", accept: { "text/plain": [".txt"] } }],
@@ -1319,18 +1346,34 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         const writable = await handle.createWritable();
         await writable.write(text);
         await writable.close();
+        savePath = "saved";  // first-time Save-As via picker
       } else {
+        // REQ-516: defer revocation by one tick so the
+        // synchronous a.click() can fully kick off the download before
+        // the URL is invalidated (immediate revoke is a known race in
+        // some browsers). setTimeout also guarantees revocation runs
+        // even if click() throws under a strict iframe sandbox policy —
+        // the URL would otherwise leak.
         const blob = new Blob([text], { type: "text/plain" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
         a.download = (title || "test_script") + ".txt";
-        a.click();
-        URL.revokeObjectURL(url);
+        try {
+          a.click();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 0);
+        }
+        savePath = "downloaded";  // iframe context OR browser lacks FSA API
       }
-      // Visual confirmation
+      // Visual confirmation — uses the local `savePath` variable tagged in
+      // each branch above. Previously inferred from
+      // `fileHandle` + `IN_IFRAME` + `!window.showSaveFilePicker`, but
+      // `fileHandle` was stale in the first-time-save closure and the
+      // nested ternary just-happened to evaluate correctly. Local-variable
+      // tagging is explicit and immune to React-state staleness.
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      setSaveStatus("saved");
+      setSaveStatus(savePath);
       saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000);
     } catch (e) {
       if (e.name === "AbortError") return; // user cancelled picker
@@ -1359,6 +1402,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
             {fileHandle ? "Save" : "Save As"}
           </button>
           {saveStatus === "saved" && <span style={{ fontSize: "11px", color: "#28a745", alignSelf: "center" }}>Saved</span>}
+          {saveStatus === "downloaded" && <span title="Saved to your Downloads folder (browser doesn't allow Save-As inside an embedded iframe)" style={{ fontSize: "11px", color: "#28a745", alignSelf: "center" }}>Downloaded</span>}
           <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
             onChange={(e) => { if (e.target.files[0]) handleFileUploadFallback(e.target.files[0]); e.target.value = ""; }}
             style={{ display: "none" }} />
