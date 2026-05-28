@@ -67,6 +67,19 @@ class TestTargetError:
             "data:text/html,<h1>hi</h1>"
         ) == "target_error"
 
+    def test_blob_url_is_target_error(self):
+        # Blob: URLs are programmatically created object URLs;
+        # AI shouldn't be navigating to them. Without explicit handling
+        # they'd default to infra_error and abort runs (REQ-459 PR 3).
+        assert _classify_injection_failed_url(
+            "blob:https://example.com/uuid"
+        ) == "target_error"
+
+    def test_javascript_scheme_is_target_error(self):
+        # JS-in-URL-bar is AI mistake territory. Was previously
+        # in TestEdgeCases as defaulting to infra_error; now explicit.
+        assert _classify_injection_failed_url("javascript:void(0)") == "target_error"
+
 
 class TestInfraError:
     """Valid HTTP(S) URLs — real infra failure after retries."""
@@ -99,8 +112,5 @@ class TestEdgeCases:
         long_url = "https://example.com/" + "a" * 10000
         assert _classify_injection_failed_url(long_url) == "infra_error"
 
-    def test_javascript_scheme_falls_through_to_infra(self):
-        # javascript: URLs aren't in the explicit restricted list — they
-        # default to infra_error. If this becomes a problem we add them
-        # to _INJECTION_FAILED_RESTRICTED_SCHEMES. Documented as is.
-        assert _classify_injection_failed_url("javascript:void(0)") == "infra_error"
+    # NOTE: blob: and javascript: were moved to TestTargetError after they were
+    # explicitly added to _INJECTION_FAILED_RESTRICTED_SCHEMES.

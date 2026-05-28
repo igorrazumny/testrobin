@@ -45,6 +45,10 @@ logger = logging.getLogger("testrobin")
 _INJECTION_FAILED_RESTRICTED_SCHEMES = (
     "chrome://", "chrome-extension://", "devtools://",
     "file://", "view-source:", "data:",
+    # Explicit handling — would otherwise default to infra_error
+    # and abort runs when REQ-459 dispatch lands in PR 3.
+    "blob:",       # programmatically created object URLs; AI shouldn't navigate here
+    "javascript:", # JS-in-URL-bar; AI mistake territory
 )
 
 def _classify_injection_failed_url(tab_url: str) -> str:
