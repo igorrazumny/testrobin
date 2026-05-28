@@ -53,8 +53,15 @@ if [ ! -f "$INSTALL_MD" ]; then
 fi
 
 # --- Read version from manifest (python3 json.load — survives whitespace and
-# field-order changes that would break grep+sed). ---
-VERSION="$(python3 -c '
+# field-order changes that would break grep+sed).
+# Quoted heredoc (<<'PY') instead of -c with a single-quoted
+# string body. Single quotes inside single quotes cannot be escaped in bash,
+# so the previous form `'version'` actually closed/reopened the shell string
+# mid-script. It worked by coincidence of bash adjacent-string concatenation;
+# the next maintainer to touch the inner Python would have stepped on the
+# trap. The quoted heredoc passes the Python script verbatim — no shell
+# interpolation of $sys.argv or the single quotes around 'version'. ---
+VERSION="$(python3 - "$EXT_DIR/manifest.json" <<'PY'
 import json, sys
 with open(sys.argv[1]) as f:
     m = json.load(f)
@@ -62,7 +69,8 @@ v = m.get("version")
 if not v or not isinstance(v, str):
     sys.exit("manifest.json missing string 'version' field")
 print(v)
-' "$EXT_DIR/manifest.json")"
+PY
+)"
 
 if [ -z "$VERSION" ]; then
   echo "FAIL: could not parse version from manifest.json" >&2

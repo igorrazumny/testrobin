@@ -1314,6 +1314,12 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     if (!text.trim()) return;
     setError(null);
     setSaveStatus(null);
+    // REQ-516: track which branch actually ran in a local
+    // variable so the status assignment doesn't rely on the React state
+    // closure (which would see stale `fileHandle` and `setFileHandle`
+    // values for a first-time save). Explicit branch tagging avoids
+    // that failure.
+    let savePath = null;
     try {
       if (fileHandle) {
         const fileName = fileHandle.name || "(unknown)";
@@ -1325,6 +1331,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         await writable.write(text);
         await writable.close();
         console.log(`[TestRobin] Save: successfully wrote to "${fileName}"`);
+        savePath = "saved";  // in-place write via persistent handle
       // REQ-516: same iframe block as Import — skip showSaveFilePicker in
       // cross-origin iframes and fall through to the blob-download path so
       // the script is saveable from inside Google Sites. UX is "saved to
@@ -1339,6 +1346,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         const writable = await handle.createWritable();
         await writable.write(text);
         await writable.close();
+        savePath = "saved";  // first-time Save-As via picker
       } else {
         const blob = new Blob([text], { type: "text/plain" });
         const url = URL.createObjectURL(blob);
@@ -1347,16 +1355,16 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         a.download = (title || "test_script") + ".txt";
         a.click();
         URL.revokeObjectURL(url);
+        savePath = "downloaded";  // iframe context OR browser lacks FSA API
       }
-      // Visual confirmation.
-      // REQ-516 needs-human: when the blob+download path runs
-      // (iframe context, OR browser without FSA API), the file lands in
-      // the Downloads folder as a fresh file rather than overwriting the
-      // user's original. "Saved" misleads the user into thinking the
-      // original was updated in-place. Surface "Downloaded" instead so
-      // the UX honestly describes what happened.
+      // Visual confirmation — uses the local `savePath` variable tagged in
+      // each branch above. Previously inferred from
+      // `fileHandle` + `IN_IFRAME` + `!window.showSaveFilePicker`, but
+      // `fileHandle` was stale in the first-time-save closure and the
+      // nested ternary just-happened to evaluate correctly. Local-variable
+      // tagging is explicit and immune to React-state staleness.
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
-      setSaveStatus(fileHandle ? "saved" : (IN_IFRAME || !window.showSaveFilePicker ? "downloaded" : "saved"));
+      setSaveStatus(savePath);
       saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000);
     } catch (e) {
       if (e.name === "AbortError") return; // user cancelled picker
