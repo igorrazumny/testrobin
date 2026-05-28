@@ -14,6 +14,11 @@
 
 const DEFAULT_WS_URL = "wss://testrobin.9robots.ai/ws";
 
+// REQ-467: 2s timeout wrapper on chrome.tabs.sendMessage
+// for marker forwards. A wedged content script (listener alive but never
+// replies) would otherwise hang the confirmation loop indefinitely.
+const MARKER_TIMEOUT_MS = 2000;
+
 let ws = null;
 let sessionId = crypto.randomUUID();
 let intentionalDisconnect = false;
@@ -241,14 +246,24 @@ async function connect() {
               " failed (continuing): " + errStr(err));
           }
           try {
-            const resp = await chrome.tabs.sendMessage(testTabId, msg);
-            // REQ-467: when a click triggers a
-            // navigation, the content script is torn down between the
-            // show_marker that landed and our follow-up hide_marker.
-            // chrome.tabs.sendMessage returns `undefined` in that case
-            // (no listener available). Treat that as a successful no-op
-            // for hide_marker only — the page already wiped the marker.
-            // For show_marker an undefined response IS a failure to report.
+            // REQ-467 mandates a bounded wait on sendMessage so a
+            // wedged content script (listener alive but never replies) can't
+            // hang the confirmation loop indefinitely. Promise.race against
+            // MARKER_TIMEOUT_MS surfaces the wedge as a recoverable error.
+            const resp = await Promise.race([
+              chrome.tabs.sendMessage(testTabId, msg),
+              new Promise((_, reject) => setTimeout(
+                () => reject(new Error("sendMessage_timeout_" + MARKER_TIMEOUT_MS + "ms")),
+                MARKER_TIMEOUT_MS,
+              )),
+            ]);
+            // REQ-467: when a click triggers a navigation,
+            // the content script is torn down between the show_marker that
+            // landed and our follow-up hide_marker. chrome.tabs.sendMessage
+            // returns `undefined` in that case (no listener available).
+            // Treat that as a successful no-op for hide_marker only — the
+            // page already wiped the marker. For show_marker an undefined
+            // response IS a failure to report.
             if (resp === undefined) {
               if (msg.type === "hide_marker") {
                 return { ok: true, note: "content_script_absent" };
@@ -675,10 +690,12 @@ async function _trDoCdpWheel(msg) {
   const dir = msg.direction || "down";
   const probeX = msg.data?.probeX ?? Math.floor((msg.data?.scrollX || 0) + 100);
   const probeY = msg.data?.probeY ?? Math.floor((msg.data?.scrollY || 0) + 100);
-  const dpr = msg.data?.devicePixelRatio || 1;
-  // CDP wheel delta values are CSS pixels; one viewport-worth in the
-  // requested direction.  Don't scale by DPR (the delta is what content
-  // perceives, not the dispatch coord).
+  // CDP Input.dispatchMouseEvent expects CSS pixels (DIPs)
+  // for both coordinates AND wheel deltas — the browser applies the
+  // device scale internally. The earlier comment claiming DPR multiplication
+  // was needed was wrong; the unused devicePixelRatio variable has been
+  // removed to avoid future maintainers "fixing" the code by multiplying
+  // and breaking Retina support.
   let deltaX = 0, deltaY = 0;
   if (dir === "down") deltaY = 600;
   else if (dir === "up") deltaY = -600;
@@ -731,7 +748,7 @@ async function _trDoCdpWheel(msg) {
       // can run its own vision diff to decide.
       changed: !!windowMoved,
       method: windowMoved ? "wheel" : "wheel_dispatched",
-      probeX, probeY, dpr,
+      probeX, probeY,
       scrollX: after ? after.x : (msg.data?.scrollX || 0),
       scrollY: after ? after.y : (msg.data?.scrollY || 0),
       deltaY: (before && after) ? after.y - before.y : null,
