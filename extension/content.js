@@ -1,8 +1,23 @@
 /**
  * TestRobin Content Script
  *
- * Injected into the target page (e.g., Emerson PKM).
- * Reads DOM, executes actions, captures state.
+ * ARCHITECTURAL CONSTRAINT (REQ-037, REQ-476):
+ * TestRobin is vision-first. ALL action execution (click_at, type_at,
+ * select_at, clear_at, navigate) lives in background.js via the Chrome
+ * DevTools Protocol. content.js MUST NOT contain DOM-based element-
+ * targeting code paths. Do not add such paths here without an
+ * architectural REQ.
+ *
+ * In-scope (post-REQ-476 cleanup 2026-05-28):
+ *   - ping/pong liveness (REQ-470)
+ *   - Lifecycle ack-only handlers (start_run, finish_run, step_update, step_status)
+ *   - take_screenshot — defers to background.js via capture_screenshot relay
+ *   - scroll_viewport — current behavior (REQ-475 cascade lands in PR 2)
+ *   - hitl_confirm — auto-confirm placeholder until dashboard HITL UI exists
+ *   - Marker overlay (REQ-052) — show/hide red ring at proposed click coords
+ *
+ * scripts/verify_no_dom_actions.sh enforces no resurrection of the
+ * deleted DOM-execution path.
  */
 
 // NOTE: Do NOT auto-register as active tab here.
@@ -98,125 +113,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 });
-
-// --- DOM Actions ---
-
-function doClick(el) {
-  el.focus();
-  // Full pointer + mouse event sequence for React 18 / Vue / Angular compatibility
-  // React 18 uses pointer events for event delegation
-  const rect = el.getBoundingClientRect();
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
-  const opts = { bubbles: true, cancelable: true, view: window,
-                 clientX: cx, clientY: cy };
-  el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1 }));
-  el.dispatchEvent(new MouseEvent('mousedown', opts));
-  el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1 }));
-  el.dispatchEvent(new MouseEvent('mouseup', opts));
-  el.dispatchEvent(new MouseEvent('click', opts));
-  return { status: "done", action_type: "click" };
-}
-
-function doType(el, value) {
-  if (!value && value !== "") {
-    return { status: "failed", action_type: "type", note: "no value provided to type" };
-  }
-
-  // Find the actual typeable element — vision coordinates may hit a wrapper or child
-  let target = el;
-  const tag = el.tagName.toLowerCase();
-  if (tag !== "input" && tag !== "textarea" && !el.isContentEditable) {
-    // Look for input/textarea/contenteditable inside
-    const inner = el.querySelector("input, textarea, [contenteditable]");
-    if (inner) {
-      target = inner;
-    } else {
-      // Walk UP to find contenteditable parent (e.g., clicked <p> inside contenteditable div)
-      let parent = el.parentElement;
-      while (parent && parent !== document.body) {
-        if (parent.isContentEditable) { target = parent; break; }
-        parent = parent.parentElement;
-      }
-      // Last resort: use whatever element has focus after the click
-      if (target === el) {
-        const active = document.activeElement;
-        if (active && active !== document.body && active !== el) {
-          target = active;
-        }
-      }
-    }
-  }
-
-  target.focus();
-  // Small delay for React to register focus
-  return new Promise((resolve) => {
-    setTimeout(() => {
-      // Use execCommand('insertText') — fires native events that React's
-      // event delegation listens for, updating internal fiber state.
-      if (target.select) target.select(); // select all to replace existing text
-      const ok = document.execCommand("insertText", false, value);
-
-      if (!ok) {
-        // Fallback for edge cases where execCommand is not supported
-        setNativeValue(target, value);
-        target.dispatchEvent(new InputEvent('input', {
-          bubbles: true, cancelable: true, inputType: 'insertText', data: value
-        }));
-        target.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-
-      // Final fallback: if value still didn't appear, try keyboard events
-      const currentVal = target.value || target.textContent || "";
-      if (!currentVal.includes(value)) {
-        // Simulate keypress events character by character
-        for (const char of value) {
-          target.dispatchEvent(new KeyboardEvent('keydown', { key: char, bubbles: true }));
-          target.dispatchEvent(new KeyboardEvent('keypress', { key: char, bubbles: true }));
-          target.dispatchEvent(new InputEvent('input', {
-            bubbles: true, inputType: 'insertText', data: char
-          }));
-          target.dispatchEvent(new KeyboardEvent('keyup', { key: char, bubbles: true }));
-        }
-      }
-
-      resolve({ status: "done", action_type: "type", value: value,
-                targetTag: target.tagName, targetId: target.id || "" });
-    }, 100);
-  });
-}
-
-function doScroll() {
-  // Scroll down by one viewport height (generic scroll action)
-  window.scrollBy(0, window.innerHeight);
-  return { status: "done", action_type: "scroll" };
-}
-
-function doSelect(el, value) {
-  el.focus();
-  setNativeValue(el, value);
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { status: "done", action_type: "select", value: value };
-}
-
-function doClear(el) {
-  el.focus();
-  setNativeValue(el, '');
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { status: "done", action_type: "clear" };
-}
-
-function setNativeValue(el, value) {
-  const setter = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(el), 'value'
-  )?.set;
-  if (setter) {
-    setter.call(el, value);
-  } else {
-    el.value = value;
-  }
-}
 
 // --- Screenshot relay ---
 
