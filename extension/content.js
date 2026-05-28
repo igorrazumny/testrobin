@@ -17,24 +17,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return;
   }
 
-  if (msg.type === "read_dom") {
-    const state = readPageState();
-    sendResponse({ source: "content", type: "dom_state", data: state });
-    return;
-  }
-
-  if (msg.type === "execute_action") {
-    const stepNum = msg.step || 0;
-    // Capture before screenshot, execute, capture after screenshot
-    captureAndExecute(msg.action, stepNum).then((result) => {
-      chrome.runtime.sendMessage(
-        { source: "content", type: "action_result", step: stepNum, data: result }
-      );
-    });
-    sendResponse({ source: "content", type: "action_ack" });
-    return true; // Keep channel open for async
-  }
-
   if (msg.type === "start_run") {
     sendResponse({ source: "content", type: "run_started" });
     return;
@@ -74,18 +56,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
     });
     sendResponse({ source: "content", type: "screenshot_ack" });
-    return true;
-  }
-
-  if (msg.type === "click_at" || msg.type === "type_at" ||
-      msg.type === "select_at" || msg.type === "clear_at") {
-    const stepNum = msg.step || 0;
-    captureAndExecuteAt(msg).then((result) => {
-      chrome.runtime.sendMessage(
-        { source: "content", type: "action_result", step: stepNum, data: result }
-      );
-    });
-    sendResponse({ source: "content", type: "action_ack" });
     return true;
   }
 
@@ -506,43 +476,7 @@ function setNativeValue(el, value) {
   }
 }
 
-// --- Screenshot + Execute ---
-
-async function captureAndExecute(action, stepNum) {
-  const actionType = action.action_type;
-
-  // Wait actions: skip before screenshot (nothing changes during a sleep).
-  if (actionType === "wait") {
-    const result = await executeAction(action);
-    const afterShot = await requestScreenshot();
-    const afterDom = readPageState();
-    result.evidence = {
-      before_screenshot: null,
-      after_screenshot: afterShot,
-      before_dom: null,
-      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-      timestamp: new Date().toISOString(),
-    };
-    return result;
-  }
-
-  // Non-element actions (navigate/verify/scroll) — no highlight needed.
-  // Element-targeting actions go through captureAndExecuteAt() via vision.
-  const beforeShot = await requestScreenshot();
-  const beforeDom = readPageState();
-  const result = await executeAction(action);
-
-  const afterShot = await requestScreenshot();
-  const afterDom = readPageState();
-  result.evidence = {
-    before_screenshot: beforeShot,
-    after_screenshot: afterShot,
-    before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
-    after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-    timestamp: new Date().toISOString(),
-  };
-  return result;
-}
+// --- Screenshot relay ---
 
 function requestScreenshot() {
   return new Promise((resolve) => {
@@ -550,60 +484,6 @@ function requestScreenshot() {
       resolve(resp?.screenshot || null);
     });
   });
-}
-
-// --- Coordinate-Based Actions (Vision V2) ---
-
-async function captureAndExecuteAt(msg) {
-  const x = msg.x, y = msg.y;
-
-  // Validate coordinates are within viewport
-  if (typeof x !== "number" || typeof y !== "number" ||
-      x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
-    return { status: "error", note: `Coordinates out of bounds: (${x}, ${y})` };
-  }
-
-  try {
-    const el = document.elementFromPoint(x, y);
-    if (!el) {
-      return { status: "element_not_found", note: `No element at (${x}, ${y})` };
-    }
-
-    const speed = getSpeedSettings();
-    if (speed.highlight > 0) await highlightElement(el);
-    const beforeShot = await requestScreenshot();
-    const beforeDom = readPageState();
-
-    let result;
-    if (msg.type === "click_at") {
-      result = doClick(el);
-      if (speed.highlight > 0) await animateClick(el);
-    } else if (msg.type === "type_at") {
-      doClick(el);  // focus first
-      result = doType(el, msg.value);
-    } else if (msg.type === "select_at") {
-      result = doSelect(el, msg.value);
-    } else if (msg.type === "clear_at") {
-      result = doClear(el);
-    } else {
-      return { status: "error", note: `Unknown coordinate action: ${msg.type}` };
-    }
-
-    removeHighlight(el);
-    await new Promise(r => setTimeout(r, speed.afterAction));
-    const afterShot = await requestScreenshot();
-    const afterDom = readPageState();
-    result.evidence = {
-      before_screenshot: beforeShot,
-      after_screenshot: afterShot,
-      before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
-      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-      timestamp: new Date().toISOString(),
-    };
-    return result;
-  } catch (err) {
-    return { status: "error", note: `captureAndExecuteAt failed: ${err.message}` };
-  }
 }
 
 // ============================================================
