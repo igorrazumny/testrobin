@@ -583,12 +583,78 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  // REQ-475 Step 3: content.js exhausted window + container scrolling and
+  // requests a focus-independent CDP mouseWheel at the probe coordinates.
+  // We dispatch the wheel here (only background.js has chrome.debugger access),
+  // wait for settle, then synthesize a scroll_result so the orchestrator's
+  // _validate_scroll_progress sees a unified shape (method=wheel or
+  // method=none).  The actual "did pixels change?" check lives in the
+  // orchestrator's existing vision pipeline — Step 3 only reports that the
+  // wheel WAS dispatched at the requested coords.
+  if (msg.source === "content" && msg.type === "scroll_needs_wheel") {
+    _trDoCdpWheel(msg).catch(err => {
+      console.error("[TestRobin] REQ-475 Step 3 CDP wheel threw:", err);
+      sendToBackend({
+        source: "content", type: "scroll_result", step: msg.step,
+        data: { changed: false, method: "none", error: String(err) },
+      });
+    });
+    sendResponse({ ok: true });
+    return;
+  }
+
   if (msg.source === "content") {
     sendToBackend(msg);
     sendResponse({ ok: true });
     return;
   }
 });
+
+// REQ-475 Step 3: CDP mouseWheel fallback. Focus-independent — works
+// regardless of which element has keyboard focus (textarea, contenteditable),
+// which is why this layer exists at all (a Trix editor blocked
+// PageDown).  Coords are CSS pixels at probe point × DPR
+// (CDP Input.dispatchMouseEvent expects device pixels on Retina displays).
+async function _trDoCdpWheel(msg) {
+  if (!testTabId) {
+    sendToBackend({
+      source: "content", type: "scroll_result", step: msg.step,
+      data: { changed: false, method: "none", error: "no testTabId" },
+    });
+    return;
+  }
+  await ensureDebugger(testTabId);
+  const dir = msg.direction || "down";
+  const probeX = msg.data?.probeX ?? Math.floor((msg.data?.scrollX || 0) + 100);
+  const probeY = msg.data?.probeY ?? Math.floor((msg.data?.scrollY || 0) + 100);
+  const dpr = msg.data?.devicePixelRatio || 1;
+  // CDP wheel delta values are CSS pixels; one viewport-worth in the
+  // requested direction.  Don't scale by DPR (the delta is what content
+  // perceives, not the dispatch coord).
+  let deltaX = 0, deltaY = 0;
+  if (dir === "down") deltaY = 600;
+  else if (dir === "up") deltaY = -600;
+  else if (dir === "right") deltaX = 600;
+  else if (dir === "left") deltaX = -600;
+  await cdpSend("Input.dispatchMouseEvent", {
+    type: "mouseWheel",
+    x: probeX, y: probeY,
+    deltaX, deltaY,
+    pointerType: "mouse",
+  });
+  // Settle window — wheel events animate in some sites.
+  await new Promise(r => setTimeout(r, 300));
+  sendToBackend({
+    source: "content", type: "scroll_result", step: msg.step,
+    data: {
+      changed: true,  // dispatched OK; orchestrator vision verifies actual progress
+      method: "wheel",
+      probeX, probeY, dpr,
+      scrollX: msg.data?.scrollX || 0,
+      scrollY: msg.data?.scrollY || 0,
+    },
+  });
+}
 
 // --- Content Script Injection ---
 

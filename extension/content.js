@@ -12,7 +12,7 @@
  *   - ping/pong liveness (REQ-470)
  *   - Lifecycle ack-only handlers (start_run, finish_run, step_update, step_status)
  *   - take_screenshot — defers to background.js via capture_screenshot relay
- *   - scroll_viewport — current behavior (REQ-475 cascade lands in PR 2)
+ *   - scroll_viewport — REQ-475 3-step cascade (window → container → CDP wheel)
  *   - hitl_confirm — auto-confirm placeholder until dashboard HITL UI exists
  *   - Marker overlay (REQ-052) — show/hide red ring at proposed click coords
  *
@@ -39,7 +39,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.10";  // bumped per REQ-060; ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.11";  // bumped per REQ-060; ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -92,22 +92,22 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "scroll_viewport") {
-    const dir = msg.direction || "down";
-    const beforeX = window.scrollX, beforeY = window.scrollY;
-    const vw = window.innerWidth, vh = window.innerHeight;
-    if (dir === "down") window.scrollBy(0, vh);
-    else if (dir === "up") window.scrollBy(0, -vh);
-    else if (dir === "right") window.scrollBy(vw, 0);
-    else if (dir === "left") window.scrollBy(-vw, 0);
-    // Wait for scroll to settle
-    setTimeout(() => {
-      const changed = (window.scrollX !== beforeX || window.scrollY !== beforeY);
+    // REQ-475 3-step cascade: window → topmost nested container → CDP wheel.
+    // Demo-critical fix for Google-Forms-style nested-overflow
+    // pages where window.scrollBy is a no-op.  4px threshold defeats sticky-
+    // header false-positives where the window scrolls 1-2px from header-
+    // shrink animation while real content stays put.
+    _trScrollCascade(msg).catch((err) => {
+      console.error("[TestRobin] REQ-475 scroll cascade threw:", err);
       chrome.runtime.sendMessage({
         source: "content", type: "scroll_result",
         step: msg.step || 0,
-        data: { changed, scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
+        data: {
+          changed: false, method: "none", error: String(err),
+          scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+        },
       });
-    }, 300);
+    });
     sendResponse({ source: "content", type: "scroll_ack" });
     return true;
   }
@@ -138,6 +138,182 @@ function requestScreenshot() {
     chrome.runtime.sendMessage({ type: "capture_screenshot" }, (resp) => {
       resolve(resp?.screenshot || null);
     });
+  });
+}
+
+// ============================================================
+// REQ-475: Scroll cascade — window → nested container → CDP wheel
+// ============================================================
+//
+// `window.scrollBy(0, vh)` is a no-op on modern SPAs with fixed-body +
+// internal overflow:auto layouts (Google Forms, Salesforce,
+// Linear, Notion).  The original `scroll_viewport` returned changed=false
+// silently in that case, but the agent saw a stable post-scroll screenshot
+// and decided "we're at the bottom" — masking the true root cause of
+// 3-of-3 demo step-3 failures (PDF 2357b013).
+//
+// Cascade:
+//   Step 1  window.scrollBy() — succeeds when changed > 4 px
+//   Step 2  topmost nested scrollable container at probe point — same threshold
+//   Step 3  CDP-driven mouseWheel at the probe point (fired by background.js)
+//             — focus-independent, defeats textarea/contenteditable focus traps
+//
+// The > 4 px threshold is the subpixel guard (sticky headers
+// that shrink on scroll cause 1-2 px window scrollY drift that doesn't
+// represent real progress).
+
+const TR_SCROLL_THRESHOLD_PX = 4;
+const TR_SCROLL_SETTLE_POLL_MS = 50;
+const TR_SCROLL_SETTLE_MAX_MS = 300;
+
+function _trAxisFor(direction) {
+  return (direction === "left" || direction === "right") ? "horizontal" : "vertical";
+}
+
+function _trDeltaFor(direction) {
+  // Scroll by one viewport in the requested direction.
+  const vw = window.innerWidth, vh = window.innerHeight;
+  if (direction === "down") return { dx: 0, dy: vh };
+  if (direction === "up") return { dx: 0, dy: -vh };
+  if (direction === "right") return { dx: vw, dy: 0 };
+  if (direction === "left") return { dx: -vw, dy: 0 };
+  return { dx: 0, dy: vh };  // default "down"
+}
+
+// Per-axis + per-direction scroll capacity check (// separate axis from direction so the capacity branch fires on the
+// correct dimension; the original draft confused them).
+function _trIsScrollable(el, direction) {
+  if (!el || el === document.documentElement || el === document.body) return false;
+  if (el.nodeType !== Node.ELEMENT_NODE) return false;
+  const cs = getComputedStyle(el);
+  const axis = _trAxisFor(direction);
+  const overflow = (axis === "vertical") ? cs.overflowY : cs.overflowX;
+  if (overflow !== "auto" && overflow !== "scroll" && overflow !== "overlay") return false;
+  if (axis === "vertical") {
+    if (el.scrollHeight - el.clientHeight <= TR_SCROLL_THRESHOLD_PX) return false;
+    if (direction === "down") return el.scrollTop + el.clientHeight + TR_SCROLL_THRESHOLD_PX < el.scrollHeight;
+    if (direction === "up") return el.scrollTop > TR_SCROLL_THRESHOLD_PX;
+  } else {
+    if (el.scrollWidth - el.clientWidth <= TR_SCROLL_THRESHOLD_PX) return false;
+    if (direction === "right") return el.scrollLeft + el.clientWidth + TR_SCROLL_THRESHOLD_PX < el.scrollWidth;
+    if (direction === "left") return el.scrollLeft > TR_SCROLL_THRESHOLD_PX;
+  }
+  return false;
+}
+
+// 5-point probe (center-only misses sidebars, drawers,
+// off-center split panes).  Returns the first topmost scrollable element
+// across center, top-center, bottom-center, center-left, center-right.
+function _trFindScrollContainer(direction) {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const cx = Math.floor(vw / 2), cy = Math.floor(vh / 2);
+  const probes = [
+    { x: cx, y: cy, label: "center" },
+    { x: cx, y: Math.floor(vh * 0.25), label: "top" },
+    { x: cx, y: Math.floor(vh * 0.75), label: "bottom" },
+    { x: Math.floor(vw * 0.25), y: cy, label: "left" },
+    { x: Math.floor(vw * 0.75), y: cy, label: "right" },
+  ];
+  for (const p of probes) {
+    const stack = document.elementsFromPoint(p.x, p.y) || [];
+    for (const el of stack) {
+      if (_trIsScrollable(el, direction)) {
+        return { el, probe: p };
+      }
+    }
+  }
+  return null;
+}
+
+// Polling settle (replace blind 300ms sleep with
+// 50ms poll, max 300ms, stop on two stable consecutive checks).  Returns
+// when the scroll position has stopped changing OR max is reached.
+async function _trWaitForScrollSettle(getPos) {
+  let prev = getPos();
+  let stable = 0;
+  const start = Date.now();
+  while (Date.now() - start < TR_SCROLL_SETTLE_MAX_MS) {
+    await new Promise(r => setTimeout(r, TR_SCROLL_SETTLE_POLL_MS));
+    const cur = getPos();
+    if (Math.abs(cur.x - prev.x) <= 1 && Math.abs(cur.y - prev.y) <= 1) {
+      stable += 1;
+      if (stable >= 2) return;
+    } else {
+      stable = 0;
+      prev = cur;
+    }
+  }
+}
+
+async function _trScrollCascade(msg) {
+  const direction = msg.direction || "down";
+  const step = msg.step || 0;
+  const axis = _trAxisFor(direction);
+  const { dx, dy } = _trDeltaFor(direction);
+
+  // --- Step 1: window scroll ---
+  const windowBeforeX = window.scrollX, windowBeforeY = window.scrollY;
+  window.scrollBy(dx, dy);
+  await _trWaitForScrollSettle(() => ({ x: window.scrollX, y: window.scrollY }));
+  const windowChanged = (axis === "vertical")
+    ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
+    : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX;
+  if (windowChanged) {
+    chrome.runtime.sendMessage({
+      source: "content", type: "scroll_result", step,
+      data: {
+        changed: true, method: "window",
+        scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+        deltaX: window.scrollX - windowBeforeX, deltaY: window.scrollY - windowBeforeY,
+      },
+    });
+    return;
+  }
+
+  // --- Step 2: topmost nested container ---
+  const found = _trFindScrollContainer(direction);
+  if (found) {
+    const { el, probe } = found;
+    const beforeTop = el.scrollTop, beforeLeft = el.scrollLeft;
+    el.scrollBy({ left: dx, top: dy, behavior: "auto" });
+    await _trWaitForScrollSettle(() => ({ x: el.scrollLeft, y: el.scrollTop }));
+    const containerChanged = (axis === "vertical")
+      ? Math.abs(el.scrollTop - beforeTop) > TR_SCROLL_THRESHOLD_PX
+      : Math.abs(el.scrollLeft - beforeLeft) > TR_SCROLL_THRESHOLD_PX;
+    if (containerChanged) {
+      chrome.runtime.sendMessage({
+        source: "content", type: "scroll_result", step,
+        data: {
+          changed: true, method: "container",
+          containerTag: el.tagName, containerProbe: probe.label,
+          scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+          deltaX: el.scrollLeft - beforeLeft, deltaY: el.scrollTop - beforeTop,
+        },
+      });
+      return;
+    }
+    // Step 2 attempted but no change — fall through to Step 3 with the same
+    // probe point so the CDP wheel fires over the element we just tried.
+    chrome.runtime.sendMessage({
+      source: "content", type: "scroll_needs_wheel", step, direction,
+      data: {
+        probeX: probe.x, probeY: probe.y,
+        devicePixelRatio: window.devicePixelRatio || 1,
+        scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+      },
+    });
+    return;
+  }
+
+  // No container found either — Step 3 with viewport-center probe.
+  chrome.runtime.sendMessage({
+    source: "content", type: "scroll_needs_wheel", step, direction,
+    data: {
+      probeX: Math.floor(window.innerWidth / 2),
+      probeY: Math.floor(window.innerHeight / 2),
+      devicePixelRatio: window.devicePixelRatio || 1,
+      scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+    },
   });
 }
 

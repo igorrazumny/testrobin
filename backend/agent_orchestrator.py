@@ -1323,6 +1323,39 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     return css_x, css_y
 
 
+def _summarize_scroll_result(result: dict | None, direction: str) -> str:
+    """REQ-475: render a scroll_result into a step_actions line.
+
+    The cascade (window → container → CDP wheel) emits {changed, method, ...}.
+    The summary string ends up in `step_actions` and is read by the done-
+    handler gate (REQ-455, lands in PR 4) to refuse `done(pass)` on a
+    scroll step that made no progress.  Even before that gate ships, the
+    string lets a human reading run logs see what happened.
+
+    Keys recognized:
+      method = window | container | wheel | none
+      changed = bool
+      deltaY / deltaX / scrollY / scrollX = numeric
+
+    Returns:
+      "scrolled:{method} dy={delta}" on success
+      "SCROLL_NO_PROGRESS direction={dir}" on cascade-exhausted
+      "timeout" when the extension didn't reply
+    """
+    if not result:
+        return "timeout"
+    data = result.get("data", {}) or {}
+    changed = bool(data.get("changed"))
+    method = data.get("method", "unknown")
+    if not changed or method == "none":
+        return f"SCROLL_NO_PROGRESS direction={direction} method={method}"
+    if direction in ("up", "down"):
+        delta = data.get("deltaY")
+        return f"scrolled:{method} dy={delta}" if delta is not None else f"scrolled:{method}"
+    delta = data.get("deltaX")
+    return f"scrolled:{method} dx={delta}" if delta is not None else f"scrolled:{method}"
+
+
 _ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")
 
 
@@ -1920,12 +1953,16 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         return result.get("data", {}).get("status", "unknown") if result else "timeout"
 
     if name == "scroll":
+        # REQ-475: the cascade in content.js + background.js may take up to
+        # ~1.5s (Step 1 settle 300ms + Step 2 settle 300ms + Step 3 CDP wheel
+        # dispatch + 300ms settle).  The old 5s timeout was sized for the old
+        # single-step scroll; bump to 10s with margin.
         direction = args.get("direction", "down")
         await ws_send({"type": "scroll_viewport", "step": iteration,
                        "direction": direction})
         result = await _wait_for_message(
-            "scroll_result", iteration, ws_receive_queue, timeout=5, run=run)
-        return "scrolled" if result else "timeout"
+            "scroll_result", iteration, ws_receive_queue, timeout=10, run=run)
+        return _summarize_scroll_result(result, direction)
 
     if name == "wait":
         seconds = min(args.get("seconds", 3), 10)
