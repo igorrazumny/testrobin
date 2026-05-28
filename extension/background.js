@@ -50,6 +50,8 @@ async function connect() {
     console.log("[TestRobin] Connected to backend");
     setTimeout(() => remoteLog("info", "Extension connected, testTabId:", testTabId), 500);
     sendToBackend({ type: "register", session_id: sessionId });
+    // REQ-470: flush any messages buffered during the WS handshake
+    _flushWsBuffer();
     updateStatusDot("#4CAF50");
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
@@ -380,11 +382,40 @@ async function connect() {
   };
 }
 
+// REQ-470: buffer messages while WS is connecting so an
+// injection_failed (or any other message) emitted during the handshake race
+// isn't silently dropped. Flush on WS open. Bounded to avoid unbounded growth
+// if WS never connects.
+const _wsSendBuffer = [];
+const _WS_BUFFER_MAX = 256;
+
 function sendToBackend(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
-  } else {
-    console.warn("[TestRobin] Not connected, message dropped:", msg.type);
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.CONNECTING) {
+    // Buffer — flushed in ws.onopen below
+    if (_wsSendBuffer.length < _WS_BUFFER_MAX) {
+      _wsSendBuffer.push(msg);
+    } else {
+      console.warn("[TestRobin] WS buffer full, dropping:", msg.type);
+    }
+    return;
+  }
+  console.warn("[TestRobin] Not connected, message dropped:", msg.type);
+}
+
+function _flushWsBuffer() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  while (_wsSendBuffer.length > 0) {
+    const msg = _wsSendBuffer.shift();
+    try { ws.send(JSON.stringify(msg)); }
+    catch (err) {
+      console.warn("[TestRobin] WS buffer flush failed:", err);
+      _wsSendBuffer.unshift(msg);  // put back at head
+      break;
+    }
   }
 }
 

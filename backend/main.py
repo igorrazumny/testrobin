@@ -35,6 +35,32 @@ from backend.traces import export_traces, get_trace, save_trace, trace_stats
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
 
+# REQ-470 URL-scheme classification for injection_failed messages.
+# - Restricted schemes (chrome://, devtools://, data:, etc.) = TargetError
+#   (AI navigated to wrong page; step fails, run continues)
+# - about:blank / about:* = transient REQ-062 startup state (not a failure)
+# - Empty/null URL = tab closed mid-inject (transient, not infra)
+# - Otherwise = InfraError (real infrastructure failure)
+# Full REQ-459 taxonomy dispatch lands in PR 3.
+_INJECTION_FAILED_RESTRICTED_SCHEMES = (
+    "chrome://", "chrome-extension://", "devtools://",
+    "file://", "view-source:", "data:",
+)
+
+def _classify_injection_failed_url(tab_url: str) -> str:
+    """REQ-470: classify content.js injection failure by URL scheme.
+
+    Returns one of: "transient", "target_error", "infra_error".
+    """
+    if not tab_url:
+        return "transient"
+    if tab_url == "about:blank" or tab_url.startswith("about:"):
+        return "transient"
+    if tab_url.startswith(_INJECTION_FAILED_RESTRICTED_SCHEMES):
+        return "target_error"
+    return "infra_error"
+
+
 _version_file = Path(__file__).resolve().parent.parent / "VERSION"
 APP_VERSION = _version_file.read_text().strip() if _version_file.exists() else "dev"
 
@@ -935,18 +961,13 @@ async def websocket_endpoint(ws: WebSocket):
 
             elif msg_type == "injection_failed":
                 # REQ-470: extension surfaced content.js injection failure.
-                # Restricted schemes (chrome://, devtools://, etc.) = TargetError
-                # (AI mistake); valid URLs = InfraError. Full REQ-459 dispatch
-                # lands in PR 3; this commit logs + forwards classification.
                 tab_url = msg.get("url") or ""
                 ext_err = msg.get("error", "unknown")
-                _RESTRICTED = ("chrome://", "chrome-extension://", "devtools://",
-                               "file://", "view-source:")
-                cls = "target_error" if tab_url.startswith(_RESTRICTED) else "infra_error"
+                cls = _classify_injection_failed_url(tab_url)
                 logger.warning("REQ-470 injection_failed %s url=%s err=%s",
                                cls, tab_url[:120], ext_err[:200])
                 q = session_queues.get(session_id)
-                if q:
+                if q is not None:
                     q.put_nowait({"type": "injection_failed", "url": tab_url,
                                   "error": ext_err, "classification": cls})
 
