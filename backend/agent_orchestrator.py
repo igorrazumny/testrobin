@@ -1499,6 +1499,27 @@ _MATRIX_VOCAB_RE = re.compile(
 )
 
 
+def _accept_confirm_verdict(step_intent: str, row_match: bool, col_match: bool) -> bool:
+    """REQ-521 unit-testable extraction of the verdict-acceptance
+    gate logic.  The full `_confirm_click_position` is too entangled with
+    WebSocket I/O and asyncio to mock end-to-end; pulling this small pure-
+    function out lets pytest verify the per-intent acceptance contract in
+    isolation.
+
+    Returns True iff a "confirm" verdict should be accepted given the step
+    intent and the (matrix-prompt-only) row/col evidence flags.
+
+      - ACTION_CLICK (REQ-521): accept unconditionally. The simple prompt
+        doesn't ask for row/col; the soft 'on:' / target_desc mismatch
+        check is observability-only and does not gate acceptance.
+      - OTHER (REQ-421 matrix-strict): require BOTH row_match AND col_match
+        — the 2026-05-23 Monthly-vs-Rarely safety contract.
+    """
+    if step_intent == "ACTION_CLICK":
+        return True
+    return bool(row_match and col_match)
+
+
 def _classify_step_intent(step_text: str) -> str:
     """REQ-521: conservative leading-verb classifier for confirmation-prompt
     routing.
@@ -1682,9 +1703,18 @@ async def _confirm_click_position(
             # (blue solid, magenta double, green crosshair-only, orange ring-
             # only) so a red ring colliding with red Clear Form text isn't
             # the entire perceptual signal.
-            await ws_send({"type": "show_marker", "step": sub_step,
-                           "x": css_x, "y": css_y,
-                           "roundIdx": round_idx})
+            # OMIT roundIdx for OTHER
+            # (matrix) steps so REQ-421 matrix confirmation always shows v0
+            # (red dashed ring + crosshair). Variants v3/v4 hide the ring,
+            # which would strip the AI's primary visual aid for reading
+            # row/column structure. ACTION_CLICK steps only see ring-hiding
+            # variants from round 3 onwards — by then the simple prompt's
+            # localization risk is already different.
+            _marker_msg = {"type": "show_marker", "step": sub_step,
+                           "x": css_x, "y": css_y}
+            if step_intent == "ACTION_CLICK":
+                _marker_msg["roundIdx"] = round_idx
+            await ws_send(_marker_msg)
             marker_result = await _wait_for_message(
                 "marker_result", sub_step, ws_receive_queue, timeout=3, run=run)
             if marker_result is None:
@@ -1944,7 +1974,11 @@ async def _confirm_click_position(
             # disagreement in logs so a human reading run logs can spot
             # hallucinated 'on:' lines paired with 'confirm').
             ai_on_label = _extract_label(reply, "on")
-            if step_intent == "ACTION_CLICK" and ai_on_label and target_desc:
+            # Explicit isinstance check so a None / dict /
+            # int target_desc (defensive against caller drift) doesn't crash
+            # the confirmation loop via AttributeError on .lower().
+            if (step_intent == "ACTION_CLICK" and ai_on_label and
+                    isinstance(target_desc, str) and target_desc.strip()):
                 # Lenient substring: AI may say 'the Submit button' when
                 # target_desc is 'Submit', or 'Clear form link' vs
                 # 'Clear form'. Only warn when there's no overlap at all.
@@ -1990,10 +2024,21 @@ async def _confirm_click_position(
                 verdict = "need_context"
 
             if verdict == "confirm":
-                if row_match and col_match:
-                    logger.info(
-                        "REQ-421 round %d: confirm accepted (row=%r col=%r)",
-                        round_idx, ai_row, ai_col)
+                # REQ-521: the matrix row+col gate
+                # below would silently reject ACTION_CLICK confirms because
+                # the simple prompt doesn't emit row/column.  Decision lives
+                # in _accept_confirm_verdict() so it's unit-testable.
+                if _accept_confirm_verdict(step_intent, row_match, col_match):
+                    if step_intent == "ACTION_CLICK":
+                        logger.info(
+                            "REQ-521 round %d: ACTION_CLICK confirm accepted "
+                            "(on=%r target=%r)",
+                            round_idx, (ai_on_label or "")[:60],
+                            (target_desc or "")[:60])
+                    else:
+                        logger.info(
+                            "REQ-421 round %d: confirm accepted (row=%r col=%r)",
+                            round_idx, ai_row, ai_col)
                     return {"confirmed": True, "x": current_x, "y": current_y,
                             "image_width": cur_img_w, "image_height": cur_img_h,
                             "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,

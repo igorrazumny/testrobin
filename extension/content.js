@@ -469,11 +469,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       _trMarkerGenerationId += 1;
       // REQ-518: pass roundIdx through to the variant picker.  Defaults to 0
       // when the orchestrator omits it (back-compat with pre-REQ-518 calls).
-      const roundIdx = (typeof msg.roundIdx === "number") ? msg.roundIdx : 0;
-      _trShowMarker(msg.x | 0, msg.y | 0, roundIdx);
+      // Normalize ONCE here so the visual variant AND the
+      // telemetry payload always agree. Previously the visual class used
+      // `typeof === "number"` guard but the payload re-computed via
+      // `Math.floor(msg.roundIdx) % 5` without the same guard, producing
+      // `vNaN` in logs whenever roundIdx was a string or missing.
+      const rawIdx = (typeof msg.roundIdx === "number" && Number.isFinite(msg.roundIdx))
+        ? msg.roundIdx : 0;
+      const normalizedIdx = Math.max(0, Math.floor(rawIdx)) % 5;
+      _trShowMarker(msg.x | 0, msg.y | 0, normalizedIdx);
       // REQ-467: hand the generationId back so background.js can pass it
       // to the matching hide_marker call.
-      sendResponse({ ok: true, generationId: _trMarkerGenerationId, variant: "v" + (Math.max(0, Math.floor(roundIdx)) % 5) });
+      sendResponse({ ok: true, generationId: _trMarkerGenerationId, variant: "v" + normalizedIdx });
     } catch (err) {
       sendResponse({ ok: false, error: String(err) });
     }

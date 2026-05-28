@@ -8,7 +8,52 @@ option/choice/question, narrowed action targets).
 
 import pytest
 
-from backend.agent_orchestrator import _classify_step_intent
+from backend.agent_orchestrator import (
+    _accept_confirm_verdict,
+    _classify_step_intent,
+)
+
+
+class TestAcceptConfirmVerdict:
+    """Verdict-acceptance gate for ACTION_CLICK vs OTHER.
+
+    The full _confirm_click_position uses WebSocket I/O and asyncio that
+    are too tangled to mock end-to-end. _accept_confirm_verdict was pulled
+    out as a pure helper so the per-intent acceptance contract can be
+    unit-tested in isolation. This protects against the exact silently-
+    reject-every-confirm regression caught before push.
+    """
+
+    def test_action_click_accepts_regardless_of_row_col(self):
+        # The ACTION_CLICK simple prompt doesn't ask for row/column. row_match
+        # and col_match will be False because ai_row and ai_col come back
+        # empty. The gate must accept anyway — the soft on:/target overlap
+        # check is observability-only.
+        assert _accept_confirm_verdict("ACTION_CLICK", False, False) is True
+        assert _accept_confirm_verdict("ACTION_CLICK", True, False) is True
+        assert _accept_confirm_verdict("ACTION_CLICK", False, True) is True
+        assert _accept_confirm_verdict("ACTION_CLICK", True, True) is True
+
+    def test_other_matrix_path_requires_both(self):
+        # The REQ-421 row/column safety contract for matrix steps is
+        # preserved: BOTH row_match AND col_match are required.
+        assert _accept_confirm_verdict("OTHER", True, True) is True
+        assert _accept_confirm_verdict("OTHER", True, False) is False
+        assert _accept_confirm_verdict("OTHER", False, True) is False
+        assert _accept_confirm_verdict("OTHER", False, False) is False
+
+    def test_unknown_intent_defaults_to_strict(self):
+        # Defensive: a future intent string we haven't taught the gate yet
+        # should default to the strict matrix path (safest direction).
+        assert _accept_confirm_verdict("FUTURE_INTENT", True, True) is True
+        assert _accept_confirm_verdict("FUTURE_INTENT", False, False) is False
+
+    def test_falsy_intent_treated_as_strict(self):
+        assert _accept_confirm_verdict("", False, False) is False
+        assert _accept_confirm_verdict(None, True, True) is True
+
+
+
 
 
 class TestActionClickHits:
