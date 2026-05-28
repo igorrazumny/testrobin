@@ -25,10 +25,27 @@
 // (Gmail, Google, etc.) and would hijack activeTabId from the test target.
 // activeTabId is set explicitly by: popup.js (Connect) and openAndActivateTab (navigate).
 
+// REQ-473: singleton guard. background.js may re-execute this script
+// defensively on SPA transitions (REQ-432) — MV3 executeScript re-runs the
+// file in the same isolated world, stacking top-level onMessage listeners
+// otherwise. Wrap the entire body in `if (!loaded) { ... }` so a second
+// injection short-circuits.
+//
+// If the listener crashes (and __testrobin_loaded stays true), background.js
+// must `executeScript({func: () => delete window.__testrobin_loaded})` BEFORE
+// re-injection — see _injectContentScripts() flag-clear path.
+//
+// The IIFE / top-level-return approach does not work: a standard
+// `if` block is the required pattern.
+if (!window.__testrobin_loaded) {
+  window.__testrobin_loaded = true;
+  window.__testrobin_version = "0.1.0.10";  // bumped per REQ-060; ping/pong returns this for skew detection
+
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "ping") {
-    sendResponse({ type: "pong", url: window.location.href });
+    // REQ-470: liveness probe returns the running version for skew detection
+    sendResponse({ type: "pong", url: window.location.href, version: window.__testrobin_version });
     return;
   }
 
@@ -239,4 +256,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-console.log("[TestRobin] Content script loaded on", window.location.href);
+console.log("[TestRobin] Content script loaded on", window.location.href,
+            "version=" + window.__testrobin_version);
+
+}  // end REQ-473 singleton guard

@@ -544,15 +544,46 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // --- Content Script Injection ---
 
 async function injectContentScripts(tabId) {
+  let needsClear = false;
   try {
     const response = await chrome.tabs.sendMessage(tabId, { type: "ping" })
       .catch(() => null);
     if (response && response.type === "pong") {
-      console.log("[TestRobin] Content script already active on tab", tabId);
+      console.log("[TestRobin] Content script already active on tab", tabId,
+                  "version=" + (response.version || "unknown"));
       return;
     }
+    // No pong but onMessage was reachable means a previous content.js was
+    // present but didn't answer ping → likely the listener crashed while the
+    // REQ-473 __testrobin_loaded flag stayed true, blocking re-injection.
+    needsClear = (response === null);
   } catch {
-    // No response — need to inject
+    // No response — need to inject; default to clearing to be safe
+    needsClear = true;
+  }
+
+  // REQ-473 recovery: if the previous content.js's listener died while
+  // window.__testrobin_loaded === true, the singleton guard would block
+  // re-injection and leave the tab dead. Clear the flag FIRST so the new
+  // injection executes properly.
+  if (needsClear) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        func: () => { delete window.__testrobin_loaded; },
+      });
+    } catch (err) {
+      // Restricted scheme (chrome://, devtools://) or tab gone — log at debug.
+      // The actual injection below will fail with the same error and be
+      // surfaced via REQ-470 (when that lands).
+      const msg = String(err && err.message || err);
+      if (msg.includes("chrome://") || msg.includes("devtools://") ||
+          msg.includes("Cannot access")) {
+        console.log("[TestRobin] REQ-473 flag-clear skipped (restricted scheme):", msg);
+      } else {
+        console.warn("[TestRobin] REQ-473 flag-clear failed (continuing):", msg);
+      }
+    }
   }
 
   try {
