@@ -1323,6 +1323,44 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     return css_x, css_y
 
 
+def _check_coord_space_anomaly(
+    x: int, y: int,
+    image_width: int, image_height: int,
+    inner_width: int, inner_height: int,
+    dpr: float, step_idx: int,
+) -> None:
+    """REQ-466: detect 'AI emitted a click coordinate in CSS space when the
+    screenshot is in device-pixel space' confusion. Log-only — does NOT
+    reject the click (responsive layouts legitimately move right-half
+    targets to centre/left at smaller breakpoints; semantic rejection
+    would cause infinite retries on legitimate clicks).
+
+    Heuristic (ratio-based, replaces the earlier ±5% band):
+      - skip if dims are degenerate (≤0)
+      - skip if image_width / inner_width and image_height / inner_height
+        and dpr are all ≤1.05 (no material space difference, no confusion
+        possible)
+      - else if the coords fit inside the CSS viewport, log a
+        coord_space_confusion_suspected warning — the model likely emitted
+        a CSS-coord that happens to fit, but the screenshot was N× larger
+        and the click landed at the top-left N×-th of the page.
+    """
+    if min(image_width, image_height, inner_width, inner_height) <= 0:
+        return
+    scale_x = image_width / inner_width
+    scale_y = image_height / inner_height
+    if scale_x <= 1.05 and scale_y <= 1.05 and dpr <= 1.05:
+        return
+    fits_css = (0 <= x <= inner_width) and (0 <= y <= inner_height)
+    if fits_css:
+        logger.warning(
+            "REQ-466 coord_space_confusion_suspected step=%d coords=(%d,%d) "
+            "inner=(%d,%d) image=(%d,%d) dpr=%.2f scale=(%.2f,%.2f)",
+            step_idx + 1, x, y, inner_width, inner_height,
+            image_width, image_height, dpr, scale_x, scale_y,
+        )
+
+
 def _summarize_scroll_result(result: dict | None, direction: str) -> str:
     """REQ-475: render a scroll_result into a step_actions line.
 
@@ -1926,7 +1964,18 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # guarantees they're present. We use `args.get(..., 0)` only
         # as a defensive default if the model returns a malformed call.
         ai_x, ai_y = args.get("x", 0), args.get("y", 0)
+        # REQ-466: log-only coord-space anomaly check. Fires when the
+        # model emits a coord that fits the CSS viewport on a screenshot
+        # where image-dims are materially larger than viewport-dims (DPR
+        # > 1.05 or Retina mismatch).  Does NOT reject — the model gets
+        # to retry per its own logic.
         if _translate:
+            _check_coord_space_anomaly(
+                ai_x, ai_y, image_width, image_height,
+                viewport_width, viewport_height,
+                dpr=image_width / max(viewport_width, 1),
+                step_idx=iteration,
+            )
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
                            viewport_width, viewport_height)
         else:

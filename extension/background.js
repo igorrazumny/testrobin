@@ -262,25 +262,43 @@ async function connect() {
             return;
           }
           try {
+            // REQ-466: capture screenshot + read viewport metrics in tight
+            // sequence so the model sees image-dims and viewport-dims from
+            // (close to) the same frame.  True atomicity across two browser
+            // APIs is impossible but the post-capture read is required
+            // 'minimal-skew bundling' — the only thing that could change
+            // between is layout reflow, which the screenshot already
+            // captured.  Sequence: screenshot first, metrics second.
             const dataUrl = await captureScreenshot();
+            const metrics = await _readViewportMetrics(testTabId);
             const tab = await chrome.tabs.get(testTabId);
-            // REQ-425 diag: log what we're actually sending — narrows the
-            // "screenshot=null at backend but no error in extension logs"
-            // mystery to one of: (a) dataUrl is null, (b) WS send drops big
-            // payload, (c) backend ws parsing loses the field.
             const dataUrlLen = dataUrl ? dataUrl.length : "null";
             remoteLog("info", "REQ-425 take_screenshot step=" + stepNum +
                       " responding: dataUrl_len=" + dataUrlLen +
                       " tabId=" + testTabId + " windowId=" + testWindowId +
                       " tab.url=" + (tab && tab.url ? tab.url.slice(0, 60) : "?"));
+            // Build viewport payload — prefer live executeScript metrics,
+            // fall back to chrome.tabs.get bounds if executeScript failed
+            // (CSP / restricted page / executeScript not permitted).
+            const viewport = metrics ? {
+              width: metrics.innerWidth,
+              height: metrics.innerHeight,
+              scrollX: metrics.scrollX,
+              scrollY: metrics.scrollY,
+              pageWidth: metrics.pageWidth,
+              pageHeight: metrics.pageHeight,
+              devicePixelRatio: metrics.devicePixelRatio,
+              visualViewport: metrics.visualViewport,
+            } : {
+              width: tab.width || 1024, height: tab.height || 768,
+              scrollX: 0, scrollY: 0,
+              devicePixelRatio: 1, visualViewport: null,
+              metricsError: "executeScript_failed",
+            };
             sendToBackend({
               source: "content", type: "screenshot_result",
               step: stepNum,
-              data: {
-                screenshot: dataUrl,
-                viewport: { width: tab.width || 1024, height: tab.height || 768,
-                            scrollX: 0, scrollY: 0 },
-              }
+              data: { screenshot: dataUrl, viewport },
             });
           } catch (err) {
             remoteLog("error", "Background screenshot failed:", err.message);
@@ -830,7 +848,7 @@ async function _doCaptureScreenshot() {
   try {
     const tab = await chrome.tabs.get(testTabId);
     // REQ-062: pre-emptive synthesis for about:blank / chrome://.
-    // chrome.tabs.captureVisibleTab refuses these (empty/non-host URL).
+    // CDP Page.captureScreenshot also returns empty/broken data on these.
     if (!tab.url || tab.url === "about:blank" || tab.url.startsWith("chrome://")) {
       remoteLog("info", "capture not applicable to '" + (tab.url || "") +
                 "'; returning synthetic blank PNG");
@@ -839,43 +857,37 @@ async function _doCaptureScreenshot() {
       return blank;
     }
 
-    // REQ-424: capture order is captureVisibleTab first (no debugger banner
-    // when it works), then CDP Page.captureScreenshot as fallback. The
-    // captureVisibleTab path silently returns null when the test window is
-    // occluded by another window — verified 2026-05-23 via Cloud Run logs
-    // (the dashboard was watched while the run was in progress; pre-step
-    // screenshots succeeded but confirmation-loop screenshots returned
-    // null). CDP renders off-screen so works regardless of focus/occlusion.
+    // REQ-465: CDP Page.captureScreenshot ONLY. captureVisibleTab was the
+    // historic fast-path but had two architectural defects:
+    //   1. It targets the active tab in the window, not the run's testTabId.
+    //      A popup or target=_blank link silently captured the wrong tab
+    //      while CDP clicks still landed on testTabId.
+    //   2. It includes the OS scrollbar in the image, breaking REQ-461 image-
+    //      to-CSS coordinate mapping.
+    // CDP targets the specific tab regardless of window focus and excludes
+    // the scrollbar. The 'no fallback' policy means a
+    // CDP failure raises InfraError — no silent path that would feed
+    // corrupted dimensions to the model.
     let dataUrl = null;
     try {
-      dataUrl = await chrome.tabs.captureVisibleTab(testWindowId, {
-        format: "png",
-      });
-      // REQ-425 diag: was captureVisibleTab actually successful?
-      remoteLog("info", "REQ-425 captureVisibleTab returned: len=" +
-                (dataUrl ? dataUrl.length : "null") +
-                " prefix=" + (dataUrl ? dataUrl.slice(0, 30) : "n/a"));
-    } catch (err) {
-      remoteLog("info", "captureVisibleTab threw, falling back to CDP:",
-                err && err.message || String(err));
-    }
-    if (!dataUrl) {
-      // Fall back to CDP. The debugger is already attached for click
-      // dispatch (REQ-200); attaching for screenshots uses the same session.
-      try {
-        await ensureDebugger(testTabId);
-        const result = await chrome.debugger.sendCommand(
-          { tabId: testTabId }, "Page.captureScreenshot", { format: "png" }
-        );
-        if (result && result.data) {
-          dataUrl = "data:image/png;base64," + result.data;
-          remoteLog("info", "Screenshot via CDP fallback (size=" +
-                    result.data.length + " base64 chars)");
-        }
-      } catch (err) {
-        remoteLog("error", "CDP Page.captureScreenshot failed:",
-                  err && err.message || String(err));
+      await ensureDebugger(testTabId);
+      const result = await chrome.debugger.sendCommand(
+        { tabId: testTabId }, "Page.captureScreenshot",
+        { format: "png", captureBeyondViewport: false, fromSurface: true }
+      );
+      if (result && result.data) {
+        dataUrl = "data:image/png;base64," + result.data;
+        remoteLog("info", "REQ-465 CDP screenshot ok (size=" +
+                  result.data.length + " base64 chars)");
+      } else {
+        remoteLog("error", "REQ-465 CDP screenshot returned no data");
       }
+    } catch (err) {
+      remoteLog("error", "REQ-465 CDP Page.captureScreenshot failed: " +
+                (err && err.message || String(err)));
+      // Surface to backend so REQ-459 dispatch (PR 3) can classify InfraError.
+      // No silent fallback to captureVisibleTab — would re-introduce the
+      // scrollbar / wrong-tab bugs this REQ exists to fix.
     }
     // Mandatory cooldown after capture to stay within Chrome's quota
     await new Promise(r => setTimeout(r, 1200));
@@ -884,6 +896,48 @@ async function _doCaptureScreenshot() {
     remoteLog("error", "Screenshot failed:", err && err.message || String(err));
     console.error("[TestRobin] Screenshot failed:", err);
     await new Promise(r => setTimeout(r, 1200));
+    return null;
+  }
+}
+
+// REQ-466: read viewport metrics via chrome.scripting.executeScript
+// (decouples from content.js lifecycle — survives SPA navigation +
+// CSP that may block content-script-side message handlers).  Bundled
+// with the screenshot result so the orchestrator gets atomic
+// image-dims + viewport-dims at one capture moment.
+async function _readViewportMetrics(tabId) {
+  try {
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: () => {
+        const vv = window.visualViewport;
+        return {
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          pageWidth: document.documentElement.scrollWidth,
+          pageHeight: document.documentElement.scrollHeight,
+          devicePixelRatio: window.devicePixelRatio || 1,
+          visualViewport: vv ? {
+            width: vv.width, height: vv.height,
+            scale: vv.scale || 1,
+            offsetLeft: vv.offsetLeft, offsetTop: vv.offsetTop,
+          } : null,
+        };
+      },
+    });
+    if (!result.visualViewport) {
+      // Default to scale=1 with a warn rather than
+      // failing the capture. Older Chrome (<v90) and some embedded views
+      // lack the API; the existing innerWidth/innerHeight metrics still
+      // suffice for the legacy coord-translation path.
+      console.warn("[TestRobin] REQ-466 visualViewport null; defaulting to scale=1");
+    }
+    return result;
+  } catch (err) {
+    remoteLog("warn", "REQ-466 viewport metrics read failed: " +
+              (err && err.message || String(err)));
     return null;
   }
 }
