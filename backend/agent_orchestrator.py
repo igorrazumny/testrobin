@@ -1499,6 +1499,23 @@ _MATRIX_VOCAB_RE = re.compile(
 )
 
 
+def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
+                           step_intent: str, round_idx: int) -> dict:
+    """REQ-518 unit-testable extraction of the show_marker WS
+    payload construction. ACTION_CLICK gets `roundIdx` so content.js
+    rotates through the 5-variant palette; OTHER (matrix) omits it so
+    content.js defaults to v0 (red dashed ring + crosshair) every round,
+    preserving the REQ-421 row/column visual anchor.
+
+    Extracted so pytest can prove the intent-dependent contract without
+    spinning up the full _confirm_click_position async I/O graph.
+    """
+    msg = {"type": "show_marker", "step": sub_step, "x": css_x, "y": css_y}
+    if step_intent == "ACTION_CLICK":
+        msg["roundIdx"] = round_idx
+    return msg
+
+
 def _accept_confirm_verdict(step_intent: str, row_match: bool, col_match: bool) -> bool:
     """REQ-521 unit-testable extraction of the verdict-acceptance
     gate logic.  The full `_confirm_click_position` is too entangled with
@@ -1687,6 +1704,14 @@ async def _confirm_click_position(
     # correct column even without the header being visible. NO inter-step
     # memory: backend state caching was rejected (2026-05-24).
     extracted_context = None
+    # REQ-521: hoist the classifier to BEFORE the
+    # loop. Originally `step_intent = _classify_step_intent(step_text)` was
+    # placed AFTER the marker-message construction that already read
+    # step_intent — Python's function-scope assignment rule turned every
+    # round 0 into an UnboundLocalError, crashing 100% of click
+    # confirmations. step_text is loop-invariant; one call is also faster
+    # than calling it 9× per step.
+    step_intent = _classify_step_intent(step_text)
     try:
         for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
             # unique sub-step per round so a late
@@ -1697,24 +1722,16 @@ async def _confirm_click_position(
             css_x, css_y = _to_css(current_x, current_y, cur_img_w, cur_img_h,
                                    cur_vp_w, cur_vp_h)
             # 2. Show marker. Extension replies {ok:bool, ...}.
-            # REQ-518: pass round_idx so content.js picks a variant from the
-            # 5-element (color, style) palette. Round 0 keeps the red dashed
-            # ring + crosshair; rounds 1-4 swap to high-contrast alternatives
-            # (blue solid, magenta double, green crosshair-only, orange ring-
-            # only) so a red ring colliding with red Clear Form text isn't
-            # the entire perceptual signal.
-            # OMIT roundIdx for OTHER
-            # (matrix) steps so REQ-421 matrix confirmation always shows v0
-            # (red dashed ring + crosshair). Variants v3/v4 hide the ring,
-            # which would strip the AI's primary visual aid for reading
-            # row/column structure. ACTION_CLICK steps only see ring-hiding
-            # variants from round 3 onwards — by then the simple prompt's
-            # localization risk is already different.
-            _marker_msg = {"type": "show_marker", "step": sub_step,
-                           "x": css_x, "y": css_y}
-            if step_intent == "ACTION_CLICK":
-                _marker_msg["roundIdx"] = round_idx
-            await ws_send(_marker_msg)
+            # REQ-518: ACTION_CLICK steps get
+            # roundIdx so content.js rotates through the 5-variant palette;
+            # OTHER (matrix) steps OMIT roundIdx so REQ-421 always sees v0
+            # (red dashed ring + crosshair) — variants v3/v4 hide the ring
+            # and would strip the AI's visual aid for row/column structure.
+            # Construction lives in _build_show_marker_msg() so pytest can
+            # prove the intent-dependent contract.
+            await ws_send(_build_show_marker_msg(
+                sub_step, css_x, css_y, step_intent, round_idx,
+            ))
             marker_result = await _wait_for_message(
                 "marker_result", sub_step, ws_receive_queue, timeout=3, run=run)
             if marker_result is None:
@@ -1790,12 +1807,9 @@ async def _confirm_click_position(
             cur_vp_w = vp.get("width", cur_vp_w)
             cur_vp_h = vp.get("height", cur_vp_h)
             # 5. Ask AI to confirm or adjust.
-            # REQ-521: classify the step once per round to choose between the
-            # matrix-strict prompt and the simple action-click prompt.  The
-            # classifier is conservative — anything ambiguous routes to the
-            # existing matrix prompt so REQ-421's row/column safety is
-            # preserved for matrix steps.
-            step_intent = _classify_step_intent(step_text)
+            # REQ-521: step_intent is now classified BEFORE
+            # this loop (~line 1693). step_text is loop-invariant; classifying
+            # it once is both correct (no UnboundLocalError) and ~9× cheaper.
             # REQ-521: log telemetry on every round so
             # we can debug which path each step actually took during the
             # pilot / demo prep runs.
@@ -1803,19 +1817,22 @@ async def _confirm_click_position(
                 "REQ-521 step_intent=%s round=%d step=%r target=%r",
                 step_intent, round_idx, step_text[:60], target_desc[:60] if target_desc else None,
             )
-            # REQ-518: marker color/style rotates per
-            # round (red dashed ring on round 0, blue solid on round 1,
-            # magenta double-line on round 2, green crosshair-only on round
-            # 3, orange dashed-ring-no-crosshair on round 4). The system
-            # prompt now uses generic language and trusts the AI to localize
-            # the marker visually rather than hard-coding "dashed red ring"
-            # which is wrong for 80% of the rounds.
+            # REQ-518: marker color/style
+            # rotates per round on the ACTION_CLICK path only (roundIdx is
+            # omitted for matrix steps so they always see v0 = red
+            # dashed ring + crosshair). System prompt mentions the round-0
+            # default explicitly so round-0 confirmations (~80% of the
+            # happy path) still benefit from the strong visual anchor; the
+            # qualifier about later-round variation covers the ACTION_CLICK
+            # rounds 1-4 honestly.
             confirm_system = (
                 "You are TestRobin's pre-click confirmation reviewer.\n"
                 f"The screenshot shows a high-contrast visual marker overlay "
-                f"(a ring, a crosshair, or both — color and shape vary across "
-                f"confirmation rounds so each round is visually distinct) at "
-                f"the proposed click location.\n"
+                f"at the proposed click location. On the first round the "
+                f"marker is a dashed red ring with a red crosshair; on later "
+                f"rounds (action-click steps only) the color and shape may "
+                f"change between blue, magenta, green, or orange variants so "
+                f"each round is visually distinct.\n"
                 f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
             )
             # REQ-421 phase 1: evidence-based confirmation. The previous prompt
@@ -1886,15 +1903,18 @@ async def _confirm_click_position(
                 # the step is a matrix click ("click Rarely in the DCA row")
                 # or anything else the conservative classifier can't claim as
                 # ACTION_CLICK.
+                # Matrix path always shows v0 (red dashed
+                # ring + crosshair) because roundIdx is omitted for
+                # OTHER step_intent. So the strong "dashed red ring" visual
+                # anchor is fine to use here verbatim — REQ-518's variant
+                # rotation only affects the ACTION_CLICK path.
                 confirm_user = (
                     f"For step: {step_text}{context_prefix}\n\n"
-                    f"You proposed clicking at the position now marked with the "
-                    f"visual marker overlay (target: {target_desc!r}). The marker "
-                    f"may be a coloured ring, a crosshair, or both — its color "
-                    f"and shape vary per round.\n\n"
+                    f"You proposed clicking at the position now marked with a "
+                    f"dashed red ring (target: {target_desc!r}).\n\n"
                     f"Reply in EXACTLY this format (three lines, no other text):\n"
-                    f"  row: <the row label nearest the marker>\n"
-                    f"  column: <the column header DIRECTLY ABOVE the marker "
+                    f"  row: <the row label nearest the red ring>\n"
+                    f"  column: <the column header DIRECTLY ABOVE the red ring "
                     f"that you can SEE in the image (or in the step-local context "
                     f"above), OR 'not_visible' if no column header is visible AND "
                     f"no context was provided, OR 'n/a' if this UI has no columns>\n"
@@ -1902,7 +1922,7 @@ async def _confirm_click_position(
                     f"where <verdict> is EXACTLY ONE of:\n"
                     f"  confirm        — only if BOTH row AND column match the "
                     f"step's requirements\n"
-                    f"  adjust X Y     — to move the marker (integers in SCREENSHOT "
+                    f"  adjust X Y     — to move the ring (integers in SCREENSHOT "
                     f"pixel space; e.g. \"adjust 1180 540\")\n"
                     f"  need_context   — REQ-428: column header is not visible in "
                     f"this view AND no step-local context was provided. Trigger "

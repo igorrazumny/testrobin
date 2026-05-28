@@ -10,8 +10,61 @@ import pytest
 
 from backend.agent_orchestrator import (
     _accept_confirm_verdict,
+    _build_show_marker_msg,
     _classify_step_intent,
 )
+
+
+class TestBuildShowMarkerMsg:
+    """show_marker WS payload construction.
+
+    ACTION_CLICK must include roundIdx (so content.js rotates color/style);
+    OTHER (matrix) must OMIT roundIdx so content.js defaults to v0 (red
+    dashed ring + crosshair) every round, preserving the REQ-421 row/col
+    visual anchor.
+    """
+
+    def test_action_click_includes_round_idx(self):
+        msg = _build_show_marker_msg(
+            sub_step=1000, css_x=400, css_y=300,
+            step_intent="ACTION_CLICK", round_idx=2,
+        )
+        assert msg["type"] == "show_marker"
+        assert msg["step"] == 1000
+        assert msg["x"] == 400
+        assert msg["y"] == 300
+        assert msg["roundIdx"] == 2
+
+    def test_other_matrix_omits_round_idx(self):
+        msg = _build_show_marker_msg(
+            sub_step=2000, css_x=500, css_y=600,
+            step_intent="OTHER", round_idx=3,
+        )
+        assert msg["type"] == "show_marker"
+        assert msg["step"] == 2000
+        assert msg["x"] == 500
+        assert msg["y"] == 600
+        assert "roundIdx" not in msg
+
+    def test_action_click_round_0_still_includes_round_idx(self):
+        # Round 0 = v0 = red dashed ring (same visual as matrix path's
+        # default), but the payload still carries roundIdx so the extension
+        # can log telemetry and so later rounds receive 1, 2, 3, 4.
+        msg = _build_show_marker_msg(
+            sub_step=0, css_x=0, css_y=0,
+            step_intent="ACTION_CLICK", round_idx=0,
+        )
+        assert msg["roundIdx"] == 0
+
+    def test_unknown_intent_treated_as_matrix(self):
+        # Defensive: a future step_intent we haven't taught the helper
+        # defaults to the safer matrix path (omit roundIdx, force v0).
+        msg = _build_show_marker_msg(
+            sub_step=3000, css_x=100, css_y=200,
+            step_intent="FUTURE_INTENT", round_idx=4,
+        )
+        assert "roundIdx" not in msg
+
 
 
 class TestAcceptConfirmVerdict:
