@@ -2057,11 +2057,16 @@ async def _confirm_click_position(
                 # in _accept_confirm_verdict() so it's unit-testable.
                 if _accept_confirm_verdict(step_intent, row_match, col_match):
                     if step_intent == "ACTION_CLICK":
+                        # (target_desc or "")[:60]
+                        # crashes on truthy non-string (a dict short-circuits
+                        # the `or`, then [:60] TypeErrors). Mirror the
+                        # str() coercion that fixed the telemetry line at
+                        # ~line 1820 — this accept-log site was missed there.
                         logger.info(
                             "REQ-521 round %d: ACTION_CLICK confirm accepted "
                             "(on=%r target=%r)",
-                            round_idx, (ai_on_label or "")[:60],
-                            (target_desc or "")[:60])
+                            round_idx, str(ai_on_label or "")[:60],
+                            str(target_desc)[:60] if target_desc else "")
                     else:
                         logger.info(
                             "REQ-421 round %d: confirm accepted (row=%r col=%r)",
