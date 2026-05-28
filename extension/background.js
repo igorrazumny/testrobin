@@ -592,6 +592,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // --- Content Script Injection ---
 
+// REQ-470 item 4 contract:
+//   Returns { ok: true, alreadyActive?: bool } on success.
+//   Returns { ok: false, error: "injection_failed", url, attempts, cause } on failure.
+// The current callers don't read the return yet (they relied on the WS
+// injection_failed message), but the contract is explicit so REQ-459 (PR 3)
+// orchestrator-side handling can switch to direct return inspection without
+// touching this file again.
 async function injectContentScripts(tabId) {
   let needsClear = false;
   try {
@@ -600,7 +607,7 @@ async function injectContentScripts(tabId) {
     if (response && response.type === "pong") {
       console.log("[TestRobin] Content script already active on tab", tabId,
                   "version=" + (response.version || "unknown"));
-      return;
+      return { ok: true, alreadyActive: true };
     }
     // No pong but onMessage was reachable means a previous content.js was
     // present but didn't answer ping → likely the listener crashed while the
@@ -653,7 +660,7 @@ async function injectContentScripts(tabId) {
       });
       console.log("[TestRobin] Content scripts injected into tab", tabId,
                   attempt > 1 ? `(attempt ${attempt})` : "");
-      return;
+      return { ok: true, alreadyActive: false };
     } catch (err) {
       lastErr = err;
       if (attempt < MAX_INJECT_ATTEMPTS) {
@@ -685,6 +692,13 @@ async function injectContentScripts(tabId) {
   } catch (e) {
     console.warn("[TestRobin] REQ-470 sendToBackend(injection_failed) failed:", e);
   }
+  return {
+    ok: false,
+    error: "injection_failed",
+    url: tabUrl,
+    attempts: MAX_INJECT_ATTEMPTS,
+    cause: errMsg,
+  };
 }
 
 // --- Tab Navigation ---

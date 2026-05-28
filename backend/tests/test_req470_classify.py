@@ -21,10 +21,12 @@ class TestTransient:
     def test_empty_string_is_transient(self):
         assert _classify_injection_failed_url("") == "transient"
 
-    def test_none_treated_as_empty(self):
-        # The WS handler converts None to "" via `msg.get("url") or ""`,
-        # but the helper itself accepts an empty string.
-        assert _classify_injection_failed_url("") == "transient"
+    def test_none_url_handled(self):
+        # The test was previously misleading — it claimed to
+        # exercise None but passed "". Fix: actually pass None, and update
+        # the helper to handle it. The WS handler still
+        # coerces via `msg.get("url") or ""` defensively.
+        assert _classify_injection_failed_url(None) == "transient"
 
     def test_about_blank_is_transient(self):
         assert _classify_injection_failed_url("about:blank") == "transient"

@@ -51,9 +51,10 @@ _INJECTION_FAILED_RESTRICTED_SCHEMES = (
     "javascript:", # JS-in-URL-bar; AI mistake territory
 )
 
-def _classify_injection_failed_url(tab_url: str) -> str:
+def _classify_injection_failed_url(tab_url: "str | None") -> str:
     """REQ-470: classify content.js injection failure by URL scheme.
 
+    Accepts None (tab gone) or empty string — both return "transient".
     Returns one of: "transient", "target_error", "infra_error".
     """
     if not tab_url:
