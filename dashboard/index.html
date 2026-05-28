@@ -43,6 +43,11 @@
        inside iframe. */
     body.embed .topbar { flex-wrap:wrap; gap:8px; }
     body.embed .topbar-left { min-width:0; }
+    /* Intermediate flex container also needs min-width:0
+       or the flexbox 'auto' default keeps the child at intrinsic width and
+       the ellipsis never engages. Without this both .topbar-left AND
+       .topbar-breadcrumb must allow shrinkage for the cascade to work. */
+    body.embed .topbar-breadcrumb { min-width:0; }
     body.embed .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
     @media (max-width: 720px) {
       body.embed .topbar-logo { height:36px !important; }

@@ -1773,9 +1773,19 @@ async def _confirm_click_position(
                 "REQ-521 step_intent=%s round=%d step=%r target=%r",
                 step_intent, round_idx, step_text[:60], target_desc[:60] if target_desc else None,
             )
+            # REQ-518: marker color/style rotates per
+            # round (red dashed ring on round 0, blue solid on round 1,
+            # magenta double-line on round 2, green crosshair-only on round
+            # 3, orange dashed-ring-no-crosshair on round 4). The system
+            # prompt now uses generic language and trusts the AI to localize
+            # the marker visually rather than hard-coding "dashed red ring"
+            # which is wrong for 80% of the rounds.
             confirm_system = (
                 "You are TestRobin's pre-click confirmation reviewer.\n"
-                f"The screenshot shows a dashed red ring at the proposed click location.\n"
+                f"The screenshot shows a high-contrast visual marker overlay "
+                f"(a ring, a crosshair, or both — color and shape vary across "
+                f"confirmation rounds so each round is visually distinct) at "
+                f"the proposed click location.\n"
                 f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
             )
             # REQ-421 phase 1: evidence-based confirmation. The previous prompt
@@ -1808,30 +1818,35 @@ async def _confirm_click_position(
                 # step has no matrix structure, asking for row/column makes
                 # the AI default to 'adjust' indefinitely.  Single-question
                 # prompt; backend parser still understands 'confirm' / 'adjust'.
+                # Removed "EXACTLY ONE LINE" contradiction
+                # (the format is two lines: on: + verdict). Generic marker
+                # language so it stays accurate across all REQ-518 variants.
                 confirm_user = (
                     f"For step: {step_text}\n\n"
-                    f"You proposed clicking at the position now marked with a "
-                    f"dashed red ring (target: {target_desc!r}).\n\n"
-                    f"Look at the screenshot.  Is the red ring inside, on, or "
+                    f"You proposed clicking at the position now marked with the "
+                    f"visual marker overlay (target: {target_desc!r}). "
+                    f"The marker may be a coloured ring, a crosshair, or both — "
+                    f"its color and shape vary per round so each round is "
+                    f"distinct.\n\n"
+                    f"Look at the screenshot.  Is the marker inside, on, or "
                     f"clearly touching the control labelled {target_desc!r} "
-                    f"(button, link, menu item, or tab)?  Read the control's "
-                    f"label in the image before answering — name what you see "
-                    f"the ring is on.\n\n"
-                    f"Reply with EXACTLY ONE LINE in one of these formats "
+                    f"(button or link)?  Read the control's label in the image "
+                    f"before answering — name what you see the marker is on.\n\n"
+                    f"Reply with EXACTLY TWO LINES in this format "
                     f"(no other text, no row/column structure — this is a "
                     f"single control click, not a matrix click):\n"
-                    f"  on: <text label of the control the ring is on>\n"
+                    f"  on: <text label of the control the marker is on>\n"
                     f"  <verdict>\n\n"
                     f"where <verdict> is EXACTLY ONE of:\n"
-                    f"  confirm        — the ring is on the requested control\n"
-                    f"  adjust X Y     — to move the ring (integers in "
+                    f"  confirm        — the marker is on the requested control\n"
+                    f"  adjust X Y     — to move the marker (integers in "
                     f"SCREENSHOT pixel space; e.g. \"adjust 1180 540\")\n\n"
                     f"HONESTY RULES:\n"
                     f"- If the control labelled {target_desc!r} is unambiguously "
-                    f"visible AND the ring overlaps it, choose confirm.  Do "
+                    f"visible AND the marker overlaps it, choose confirm.  Do "
                     f"NOT hedge into adjust for sub-pixel positioning if the "
                     f"control is the obvious target.\n"
-                    f"- If the ring is on a different control, output adjust "
+                    f"- If the marker is on a different control, output adjust "
                     f"with coordinates closer to the requested label.\n"
                     f"- Do NOT output 'need_context' — that path is for "
                     f"matrix-column lookups and does not apply here."
@@ -1843,11 +1858,13 @@ async def _confirm_click_position(
                 # ACTION_CLICK.
                 confirm_user = (
                     f"For step: {step_text}{context_prefix}\n\n"
-                    f"You proposed clicking at the position now marked with a dashed "
-                    f"red ring (target: {target_desc!r}).\n\n"
+                    f"You proposed clicking at the position now marked with the "
+                    f"visual marker overlay (target: {target_desc!r}). The marker "
+                    f"may be a coloured ring, a crosshair, or both — its color "
+                    f"and shape vary per round.\n\n"
                     f"Reply in EXACTLY this format (three lines, no other text):\n"
-                    f"  row: <the row label nearest the red ring>\n"
-                    f"  column: <the column header DIRECTLY ABOVE the red ring "
+                    f"  row: <the row label nearest the marker>\n"
+                    f"  column: <the column header DIRECTLY ABOVE the marker "
                     f"that you can SEE in the image (or in the step-local context "
                     f"above), OR 'not_visible' if no column header is visible AND "
                     f"no context was provided, OR 'n/a' if this UI has no columns>\n"
@@ -1855,7 +1872,7 @@ async def _confirm_click_position(
                     f"where <verdict> is EXACTLY ONE of:\n"
                     f"  confirm        — only if BOTH row AND column match the "
                     f"step's requirements\n"
-                    f"  adjust X Y     — to move the ring (integers in SCREENSHOT "
+                    f"  adjust X Y     — to move the marker (integers in SCREENSHOT "
                     f"pixel space; e.g. \"adjust 1180 540\")\n"
                     f"  need_context   — REQ-428: column header is not visible in "
                     f"this view AND no step-local context was provided. Trigger "
