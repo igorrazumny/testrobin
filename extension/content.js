@@ -39,7 +39,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.12";  // bumped per REQ-060; ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.13";  // bumped per REQ-060; ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -340,6 +340,14 @@ let _trMarkerShadow = null;
 let _trMarkerObserver = null;
 let _trMarkerCurrent = null;  // {x, y} in CSS px; null when hidden
 
+// REQ-467: marker generation counter (simple integer,
+// not UUID). Each show_marker bumps the counter; hide_marker is rejected
+// if msg.generationId doesn't match the current generation. Defeats the
+// race where a delayed hide_marker from generation N tears down a marker
+// that was just shown for generation N+1 (re-using the same host element
+// makes the bug invisible without explicit generation tracking).
+let _trMarkerGenerationId = 0;
+
 function _trEnsureMarkerHost() {
   if (_trMarkerHost && _trMarkerHost.isConnected) return _trMarkerHost;
 
@@ -421,13 +429,36 @@ function _trHideMarker() {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "show_marker") {
-    try { _trShowMarker(msg.x | 0, msg.y | 0); sendResponse({ ok: true }); }
-    catch (err) { sendResponse({ ok: false, error: String(err) }); }
+    try {
+      _trMarkerGenerationId += 1;
+      _trShowMarker(msg.x | 0, msg.y | 0);
+      // REQ-467: hand the generationId back so background.js can pass it
+      // to the matching hide_marker call.
+      sendResponse({ ok: true, generationId: _trMarkerGenerationId });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
     return true;
   }
   if (msg && msg.type === "hide_marker") {
-    try { _trHideMarker(); sendResponse({ ok: true }); }
-    catch (err) { sendResponse({ ok: false, error: String(err) }); }
+    try {
+      // REQ-467: reject hide_marker requests carrying a stale generationId.
+      // A delayed hide for an earlier show — common when a previous step's
+      // confirmation loop straggles into the next step — must not tear
+      // down the marker that the new step just rendered.
+      const requested = (msg.generationId === undefined) ? null : Number(msg.generationId);
+      if (requested !== null && requested !== _trMarkerGenerationId) {
+        sendResponse({
+          ok: true, ignored: true, reason: "stale_generation",
+          requested, current: _trMarkerGenerationId,
+        });
+        return true;
+      }
+      _trHideMarker();
+      sendResponse({ ok: true, generationId: _trMarkerGenerationId });
+    } catch (err) {
+      sendResponse({ ok: false, error: String(err) });
+    }
     return true;
   }
 });

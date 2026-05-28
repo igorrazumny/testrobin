@@ -1475,6 +1475,9 @@ async def _confirm_click_position(
     cur_img_w, cur_img_h = image_width, image_height
     cur_vp_w, cur_vp_h = viewport_width, viewport_height
     last_screenshot_b64 = None
+    # REQ-467: track the last show_marker generationId so the finally-block
+    # hide_marker only tears down the matching marker, never a later step's.
+    last_marker_generation_id = None
     # REQ-428: step-local context extracted by a previous need_context macro.
     # When AI says column header isn't visible, backend scrolls up, vision-
     # extracts the headers, scrolls back, and stores the result here. Lives
@@ -1518,6 +1521,12 @@ async def _confirm_click_position(
                         "image_width": cur_img_w, "image_height": cur_img_h,
                         "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
                         "last_screenshot_b64": last_screenshot_b64}
+            # REQ-467: capture the generationId so the hide_marker we send
+            # later matches this specific show. Without it, a hide from a
+            # straggling earlier round could tear down a later marker.
+            gen = mr_data.get("generationId")
+            if gen is not None:
+                last_marker_generation_id = gen
             # 3. Brief pause for the page to actually render the marker before
             # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
             await asyncio.sleep(0.3)
@@ -1883,8 +1892,15 @@ async def _confirm_click_position(
         # confirm, fail, exception, asyncio.CancelledError.
         # Use the original iteration (not sub_step) so the hide message
         # always matches; extension's marker-host is per-tab, not per-step.
+        # REQ-467: include the generationId so a straggling hide can't tear
+        # down a later step's marker.  None when no show ever succeeded —
+        # extension treats missing generationId as "always hide" for back-
+        # compat with older content.js versions.
         try:
-            await ws_send({"type": "hide_marker", "step": iteration})
+            hide_msg = {"type": "hide_marker", "step": iteration}
+            if last_marker_generation_id is not None:
+                hide_msg["generationId"] = last_marker_generation_id
+            await ws_send(hide_msg)
         except Exception:
             pass  # never let cleanup mask the real return value
 
