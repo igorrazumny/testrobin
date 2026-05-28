@@ -14,11 +14,11 @@ That banner is normal — it's Chrome telling you the extension is using DevTool
 
 ## Install — 5 steps
 
-1. **Unzip** this archive (you should now have a folder containing this `INSTALL.md` and a subfolder named `extension/`).
+1. **Unzip** this archive — you should now have a folder named `testrobin-<version>/` containing `manifest.json`, this `INSTALL.md`, and the extension's assets all at the top level.
 2. Open Chrome and visit **`chrome://extensions`**.
 3. In the top-right of that page, **toggle "Developer mode" on**.
 4. Click **"Load unpacked"** (top-left, appears after Developer mode is on).
-5. In the file picker, select the **`extension/`** subfolder from the unzipped archive. (Pick the folder itself — don't click into it first.)
+5. In the file picker, select the **unzipped folder itself** (the `testrobin-<version>/` folder — the one containing `manifest.json`). Pick the folder; do not double-click into it first.
 
 You should now see a card titled **"TestRobin"** on the extensions page. That's it.
 
@@ -40,6 +40,11 @@ Test progress shows in the demo page as each step completes. At the end you'll s
 | Extension loads but the demo page says "extension not connected" | Extension's connection to backend hasn't established yet | Wait 5 s; click Run again |
 | Test window keeps closing on its own | Banner's **Cancel** button was clicked | Don't click Cancel on the yellow banner — that aborts the run. Restart by clicking Run again. |
 | All test steps fail at step 1 (navigation) | Network firewall blocking `*.run.app` or `testrobin.9robots.ai` | Forward to your contact — they'll relay to the team |
+
+<!-- NOTE: claims in the section below describe the intended behavior. Before
+     handing INSTALL.md to a tester whose security team will scrutinize the
+     wording, verify each bullet against the deployed Cloud Run revision's
+     actual behavior. -->
 
 ## What the extension does (for your security team if asked)
 

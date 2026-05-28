@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
 # package-extension-zip.sh — produce a sideload-ready ZIP for email delivery.
 #
-# Output: dist/testrobin-<version>.zip — contains the extension/
-#   folder + INSTALL.md, ready for the tester to unzip and Load Unpacked.
+# Output: dist/testrobin-<version>.zip
+#   Unzips to a single flat folder containing manifest.json + assets + INSTALL.md
+#   so the tester points "Load Unpacked" at the unzipped folder directly (no
+#   one-level-deeper-into-extension/ trap).
 #
 # Why ZIP not .crx: Chrome has blocked installation of sideloaded .crx files
-# since Chrome 76 (mid-2019). The tester downloads the .crx, then Chrome
-# refuses with no override. Only enterprise force-install, Chrome Web Store,
-# or unpacked Load-Unpacked actually work for non-WebStore distribution. For
+# since Chrome 76. The only paths that actually work for non-WebStore
+# distribution are enterprise force-install or unpacked Load-Unpacked. For
 # Demo-style delivery, unpacked + Load Unpacked is the path of least
 # friction (tester toggles Developer Mode once, then Load Unpacked the folder).
 #
+# Hardening:
+#   - explicit dependency check (zip, python3, mktemp)
+#   - explicit file allowlist (no copy-all + post-prune dance — avoids
+#     accidentally shipping .env / .git / *.pem)
+#   - cross-platform safe directory copy (cp -R src/. dst/ — sidesteps the
+#     GNU vs BSD trailing-slash semantics quirk)
+#   - python3 json.load for manifest version parsing (was grep+sed; brittle
+#     if the manifest is ever reformatted)
+#
 # Usage:
 #   bash scripts/package-extension-zip.sh
-#
-# The script reads the version from extension/manifest.json so the output
-# filename always matches the in-extension version (no drift).
 
 set -euo pipefail
 
@@ -23,6 +30,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EXT_DIR="$REPO_ROOT/extension"
 DIST_DIR="$REPO_ROOT/dist"
 INSTALL_MD="$REPO_ROOT/docs/extension/INSTALL.md"
+
+# --- Dependency check ---
+for dep in zip python3 mktemp; do
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "FAIL: required dependency '$dep' not found on PATH" >&2
+    exit 1
+  fi
+done
 
 if [ ! -d "$EXT_DIR" ]; then
   echo "FAIL: $EXT_DIR not found" >&2
@@ -37,11 +52,17 @@ if [ ! -f "$INSTALL_MD" ]; then
   exit 1
 fi
 
-# Pull version straight from manifest.json so the filename can't drift from
-# what the tester sees in chrome://extensions.  Plain grep+sed; no jq dep.
-VERSION="$(grep -E '"version"\s*:' "$EXT_DIR/manifest.json" \
-  | head -1 \
-  | sed -E 's/.*"version"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
+# --- Read version from manifest (python3 json.load — survives whitespace and
+# field-order changes that would break grep+sed). ---
+VERSION="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as f:
+    m = json.load(f)
+v = m.get("version")
+if not v or not isinstance(v, str):
+    sys.exit("manifest.json missing string 'version' field")
+print(v)
+' "$EXT_DIR/manifest.json")"
 
 if [ -z "$VERSION" ]; then
   echo "FAIL: could not parse version from manifest.json" >&2
@@ -54,24 +75,67 @@ OUT_ZIP="$DIST_DIR/$OUT_NAME.zip"
 mkdir -p "$DIST_DIR"
 rm -f "$OUT_ZIP"
 
-# Stage the contents in a temp dir so the tester's unzip produces a single
-# top-level folder ($OUT_NAME/) instead of dumping files into their cwd.
-# This is the smallest UX safeguard against the "where did my files go"
-# unzip mistake.
+# --- Stage with EXPLICIT allowlist ---
+# Layout the tester sees after unzip:
+#   $OUT_NAME/
+#     manifest.json           ← Load Unpacked points here
+#     background.js
+#     content.js
+#     popup.html
+#     icons/
+#     INSTALL.md
+#
+# Allowlist exists so a stray dev artifact (.env, .git/, *.pem, *.log,
+# node_modules/, .DS_Store) can never leak into the tester's hands.
+# Anything NOT enumerated here is silently dropped, which is the safe default
+# for a customer-facing delivery artifact.
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/$OUT_NAME"
-cp -R "$EXT_DIR/" "$STAGE/$OUT_NAME/extension/"
-cp "$INSTALL_MD" "$STAGE/$OUT_NAME/INSTALL.md"
 
-# Strip macOS noise that would otherwise ship to the tester.
+# Files at the extension root.
+EXT_ALLOWLIST=(
+  "manifest.json"
+  "background.js"
+  "content.js"
+  "popup.html"
+  "popup.js"
+)
+for f in "${EXT_ALLOWLIST[@]}"; do
+  src="$EXT_DIR/$f"
+  if [ -f "$src" ]; then
+    cp "$src" "$STAGE/$OUT_NAME/"
+  fi
+done
+
+# Directories at the extension root — copy CONTENTS via the src/. form so
+# the behavior is identical on GNU and BSD cp (no trailing-slash quirk).
+EXT_DIR_ALLOWLIST=(
+  "icons"
+)
+for d in "${EXT_DIR_ALLOWLIST[@]}"; do
+  src="$EXT_DIR/$d"
+  if [ -d "$src" ]; then
+    mkdir -p "$STAGE/$OUT_NAME/$d"
+    cp -R "$src/." "$STAGE/$OUT_NAME/$d/"
+  fi
+done
+
+# Strip macOS noise that hides inside the copied subdirs.
 find "$STAGE/$OUT_NAME" -name ".DS_Store" -delete
+
+# Tester-facing install guide sits alongside the manifest, not nested.
+cp "$INSTALL_MD" "$STAGE/$OUT_NAME/INSTALL.md"
 
 (cd "$STAGE" && zip -rq "$OUT_ZIP" "$OUT_NAME")
 
 SIZE_KB=$(( $(wc -c < "$OUT_ZIP") / 1024 ))
 echo "OK: $OUT_ZIP ($SIZE_KB KB)"
 echo ""
-echo "Email this file to the tester. They unzip → open chrome://extensions →"
-echo "toggle Developer Mode → Load Unpacked → select the 'extension' subfolder."
+echo "Tester workflow:"
+echo "  1. Unzip → produces folder '$OUT_NAME/'"
+echo "  2. chrome://extensions → toggle Developer Mode"
+echo "  3. Load Unpacked → select the unzipped '$OUT_NAME/' folder directly"
+echo "     (manifest.json sits at the root — no extension/ subfolder this time)"
+echo ""
 echo "Full instructions inside the ZIP as INSTALL.md."
