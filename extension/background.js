@@ -938,6 +938,127 @@ async function cdpSend(method, params) {
   return chrome.debugger.sendCommand({ tabId: debuggerAttached }, method, params);
 }
 
+// REQ-477: async platform detection — memoized Promise to avoid the SW
+// cold-start race. SWs are ephemeral; an automated
+// run that fires clear_at during platform-resolve will silently fail to
+// select-all if we rely on a sync getPlatformInfo() result that hasn't
+// landed yet. Memo the Promise itself, not the resolved value.
+let _platformInfoPromise = null;
+function _isMac() {
+  if (!_platformInfoPromise) {
+    _platformInfoPromise = chrome.runtime.getPlatformInfo()
+      .then(info => info && info.os === "mac")
+      .catch(err => {
+        console.warn("[TestRobin] REQ-477 getPlatformInfo failed, defaulting to non-mac:", err);
+        return false;
+      });
+  }
+  return _platformInfoPromise;
+}
+
+// REQ-477: shared click-at helper with symmetric clickCount on press +
+// release. Without symmetry, some sites' synthetic-click detection
+// treats the dispatch as a drag start.
+async function _clickAt(x, y) {
+  await cdpSend("Input.dispatchMouseEvent", {
+    type: "mousePressed", x, y, button: "left", clickCount: 1,
+  });
+  await cdpSend("Input.dispatchMouseEvent", {
+    type: "mouseReleased", x, y, button: "left", clickCount: 1,
+  });
+}
+
+// REQ-477: SPECIAL_KEYS dictionary. Expanded from the original 4 keys
+// (Enter/Tab/Backspace/Escape) to include
+// Delete/Home/End/PageUp/PageDown/Insert + 4 arrow keys.
+// Format: { key, code, windowsVirtualKeyCode?, commands? }
+const SPECIAL_KEYS = {
+  Enter:      { key: "Enter",      code: "Enter",      windowsVirtualKeyCode: 13 },
+  Tab:        { key: "Tab",        code: "Tab",        windowsVirtualKeyCode: 9  },
+  Backspace:  { key: "Backspace",  code: "Backspace",  windowsVirtualKeyCode: 8  },
+  Escape:     { key: "Escape",     code: "Escape",     windowsVirtualKeyCode: 27 },
+  Delete:     { key: "Delete",     code: "Delete",     windowsVirtualKeyCode: 46 },
+  Home:       { key: "Home",       code: "Home",       windowsVirtualKeyCode: 36 },
+  End:        { key: "End",        code: "End",        windowsVirtualKeyCode: 35 },
+  PageUp:     { key: "PageUp",     code: "PageUp",     windowsVirtualKeyCode: 33 },
+  PageDown:   { key: "PageDown",   code: "PageDown",   windowsVirtualKeyCode: 34 },
+  Insert:     { key: "Insert",     code: "Insert",     windowsVirtualKeyCode: 45 },
+  ArrowUp:    { key: "ArrowUp",    code: "ArrowUp",    windowsVirtualKeyCode: 38 },
+  ArrowDown:  { key: "ArrowDown",  code: "ArrowDown",  windowsVirtualKeyCode: 40 },
+  ArrowLeft:  { key: "ArrowLeft",  code: "ArrowLeft",  windowsVirtualKeyCode: 37 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
+};
+
+// REQ-477: strict whitespace handling. Decided 2026-05-28 — fail-loud
+// rather than silently typing "Enter " as a 6-character string when the
+// LLM hallucinates trailing whitespace. Throws ActionFailedError so the
+// orchestrator's correction-turn machinery (REQ-464) can recover. Returns
+// the special-key descriptor if matched, null if the value is a normal
+// printable string.
+function _resolveSpecialKey(value) {
+  if (typeof value !== "string" || value.length === 0) return null;
+  const trimmed = value.trim();
+  if (trimmed in SPECIAL_KEYS) {
+    if (trimmed !== value) {
+      // Near-miss: "Enter " (trailing space) or "\tTab" — fail loudly.
+      // Silent garbage typing is worse than a loud retry.
+      const err = new Error(
+        `REQ-477 special-key '${trimmed}' had whitespace noise (got ` +
+        `${JSON.stringify(value)}). Re-emit without whitespace.`
+      );
+      err.code = "ActionFailedError";
+      throw err;
+    }
+    return SPECIAL_KEYS[trimmed];
+  }
+  return null;
+}
+
+// REQ-471: Input.insertText for printable text — atomic Unicode insertion,
+// handles emoji + surrogate pairs natively without per-char synthesis.
+// Trade-off: bypasses keydown/keyup events, so will not satisfy strict
+// validators (e.g., phone-number masks built around keypress handlers).
+// Accepted trade-off; the keydown-driven path is reserved
+// for SPECIAL_KEYS (Enter/Tab/etc.) which need physical key semantics.
+async function _dispatchText(text) {
+  if (!text) return;
+  await cdpSend("Input.insertText", { text });
+}
+
+// REQ-477: Cmd+A select-all via full modifier chord (vs single synthetic
+// event with `modifiers: 4`), the industry standard
+// (Puppeteer uses rawKeyDown + commands array). The chord is:
+//   modifier down → rawKeyDown 'A' with commands=['selectAll'] → A up →
+//   modifier up.
+// `commands` is stripped on the keyUp event — Chrome only consumes it on
+// keyDown, and leaving it on keyUp can re-fire the editor command on some
+// platforms.
+async function _selectAllChord() {
+  const isMac = await _isMac();
+  const modifier = isMac ? 4 : 2;  // 4 = Meta (Cmd), 2 = Control
+  const modKey = isMac ? "Meta" : "Control";
+  const modCode = isMac ? "MetaLeft" : "ControlLeft";
+
+  // Modifier down
+  await cdpSend("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: modKey, code: modCode, modifiers: modifier,
+  });
+  // 'A' down with selectAll command — rawKeyDown so Chrome doesn't
+  // synthesize a duplicate char event.
+  await cdpSend("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: "a", code: "KeyA",
+    modifiers: modifier, commands: ["selectAll"],
+  });
+  // 'A' up — no commands (Chrome only consumes on keyDown)
+  await cdpSend("Input.dispatchKeyEvent", {
+    type: "keyUp", key: "a", code: "KeyA", modifiers: modifier,
+  });
+  // Modifier up
+  await cdpSend("Input.dispatchKeyEvent", {
+    type: "keyUp", key: modKey, code: modCode,
+  });
+}
+
 async function handleInputAction(msg) {
   if (!testTabId) throw new Error("REQ-062: no test tab (run not started?)");
   await ensureDebugger(testTabId);
@@ -945,40 +1066,54 @@ async function handleInputAction(msg) {
   const x = msg.x, y = msg.y;
 
   if (msg.type === "click_at") {
-    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await _clickAt(x, y);
     return { status: "done", action_type: "click", x, y, note: "CDP mouse click" };
   }
 
   if (msg.type === "type_at") {
     if (x > 0 || y > 0) {
-      await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-      await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+      await _clickAt(x, y);
       await new Promise(r => setTimeout(r, 200));
     }
-
-    const text = msg.value || "";
-    for (const char of text) {
-      await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", text: char, key: char, code: `Key${char.toUpperCase()}` });
-      await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: char, code: `Key${char.toUpperCase()}` });
+    const value = msg.value || "";
+    // REQ-477: route to special-key dispatch if value resolves to one;
+    // throws on whitespace-noise near-miss.
+    const special = _resolveSpecialKey(value);
+    if (special) {
+      await cdpSend("Input.dispatchKeyEvent", {
+        type: "rawKeyDown", ...special,
+      });
+      await cdpSend("Input.dispatchKeyEvent", {
+        type: "keyUp", key: special.key, code: special.code,
+      });
+      return { status: "done", action_type: "type", value, note: "CDP special key" };
     }
-    return { status: "done", action_type: "type", value: text, note: "CDP keyboard input" };
+    // REQ-471: regular printable text via Input.insertText (atomic Unicode).
+    await _dispatchText(value);
+    return { status: "done", action_type: "type", value, note: "CDP insertText" };
   }
 
   if (msg.type === "clear_at") {
-    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    await _clickAt(x, y);
     await new Promise(r => setTimeout(r, 100));
-    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "a", code: "KeyA", modifiers: 2 });
-    await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "a", code: "KeyA", modifiers: 2 });
-    await cdpSend("Input.dispatchKeyEvent", { type: "keyDown", key: "Backspace", code: "Backspace" });
-    await cdpSend("Input.dispatchKeyEvent", { type: "keyUp", key: "Backspace", code: "Backspace" });
-    return { status: "done", action_type: "clear", note: "CDP select-all + delete" };
+    // REQ-477: Cmd+A on macOS, Ctrl+A elsewhere — full modifier chord.
+    await _selectAllChord();
+    // Then Delete (Delete > Backspace — Backspace can
+    // trigger 'go back' on some pages with empty selection edge cases).
+    await cdpSend("Input.dispatchKeyEvent", {
+      type: "rawKeyDown", ...SPECIAL_KEYS.Delete,
+    });
+    await cdpSend("Input.dispatchKeyEvent", {
+      type: "keyUp", key: "Delete", code: "Delete",
+    });
+    return { status: "done", action_type: "clear",
+             note: (await _isMac()) ? "CDP Cmd+A + Delete" : "CDP Ctrl+A + Delete" };
   }
 
   if (msg.type === "select_at") {
-    await cdpSend("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await cdpSend("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
+    // select_at handles <select> dropdown clicks — keyboard modifiers
+    // would be wrong here. Just click.
+    await _clickAt(x, y);
     return { status: "done", action_type: "select", note: "CDP click (select needs vision for option location)" };
   }
 }
