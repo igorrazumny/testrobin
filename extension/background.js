@@ -275,9 +275,13 @@ async function connect() {
             // Same logic as above for the thrown variant (some Chrome
             // versions throw rather than returning undefined).
             const errStr2 = String(err && err.message || err);
-            if (msg.type === "hide_marker" &&
-                /receiving end does not exist|message channel closed/i.test(errStr2)) {
-              return { ok: true, note: "content_script_absent" };
+            // hide_marker is cleanup — it must never fail
+            // a step. Treat ANY error (timeout, channel-closed, receiving-
+            // end-missing, navigation tear-down) as a content_script_absent
+            // signal so the confirmation loop proceeds. show_marker still
+            // surfaces errors normally so genuine failures are visible.
+            if (msg.type === "hide_marker") {
+              return { ok: true, note: "content_script_absent", reason: errStr2 };
             }
             return { ok: false, error: errStr2 };
           }
@@ -688,14 +692,24 @@ async function _trDoCdpWheel(msg) {
   }
   await ensureDebugger(testTabId);
   const dir = msg.direction || "down";
-  const probeX = msg.data?.probeX ?? Math.floor((msg.data?.scrollX || 0) + 100);
-  const probeY = msg.data?.probeY ?? Math.floor((msg.data?.scrollY || 0) + 100);
-  // CDP Input.dispatchMouseEvent expects CSS pixels (DIPs)
-  // for both coordinates AND wheel deltas — the browser applies the
-  // device scale internally. The earlier comment claiming DPR multiplication
-  // was needed was wrong; the unused devicePixelRatio variable has been
-  // removed to avoid future maintainers "fixing" the code by multiplying
-  // and breaking Retina support.
+  // Probe coordinates must be viewport-relative (CSS pixels
+  // in the visible viewport). The previous fallback to scrollX/scrollY+100
+  // produced page-relative coords that miss the viewport entirely on a
+  // scrolled page. Per the 'no silent defaults' rule, fail loudly if the
+  // probe is missing — content.js should always supply it from the
+  // Step-2 probe loop.
+  const probeX = msg.data?.probeX;
+  const probeY = msg.data?.probeY;
+  if (typeof probeX !== "number" || typeof probeY !== "number") {
+    sendToBackend({
+      source: "content", type: "scroll_result", step: msg.step,
+      data: {
+        changed: false, method: "none",
+        error: "REQ-475 Step 3: no probe coords from content.js",
+      },
+    });
+    return;
+  }
   let deltaX = 0, deltaY = 0;
   if (dir === "down") deltaY = 600;
   else if (dir === "up") deltaY = -600;
@@ -730,29 +744,44 @@ async function _trDoCdpWheel(msg) {
   await new Promise(r => setTimeout(r, 300));
 
   const after = await readScroll();
+  // Distinguish "measurement failed" from "no progress".
+  // If executeScript failed (restricted page, MV3 quirk), before/after
+  // are null — we cannot infer wheel_dispatched (which implies "internal
+  // container may have scrolled, orchestrator should vision-verify").
+  // Emit method="none" with an error code so the orchestrator's
+  // SCROLL_NO_PROGRESS gate treats it as cascade-exhausted, not as
+  // "needs vision diff".
+  if (!before || !after) {
+    sendToBackend({
+      source: "content", type: "scroll_result", step: msg.step,
+      data: {
+        changed: false, method: "none",
+        error: "REQ-475 Step 3: scroll-position measurement failed",
+        probeX, probeY,
+      },
+    });
+    return;
+  }
   // Window scrollY may not change if the wheel scrolled an internal
-  // container (the very case this fallback exists for).  In that case,
-  // the wheel was dispatched but the orchestrator needs to vision-verify
-  // — emit method="wheel_dispatched" (the distinct signal).
-  // If window scrollY did move > 4px, the page itself responded and the
-  // result is unambiguous — method="wheel".
+  // container (the very case this fallback exists for). In that case,
+  // emit method="wheel_dispatched" so the orchestrator vision diff
+  // (PR 4 REQ-455) decides. If window scrollY did move > 4px, the page
+  // itself responded — method="wheel".
   const TR_THRESHOLD = 4;
-  const windowMoved = (before && after &&
-    (Math.abs(after.y - before.y) > TR_THRESHOLD ||
-     Math.abs(after.x - before.x) > TR_THRESHOLD));
+  const windowMoved = Math.abs(after.y - before.y) > TR_THRESHOLD ||
+                      Math.abs(after.x - before.x) > TR_THRESHOLD;
   sendToBackend({
     source: "content", type: "scroll_result", step: msg.step,
     data: {
       // changed:true only when window actually moved; "wheel_dispatched"
       // is changed:false so SCROLL_NO_PROGRESS fires and orchestrator
       // can run its own vision diff to decide.
-      changed: !!windowMoved,
+      changed: windowMoved,
       method: windowMoved ? "wheel" : "wheel_dispatched",
       probeX, probeY,
-      scrollX: after ? after.x : (msg.data?.scrollX || 0),
-      scrollY: after ? after.y : (msg.data?.scrollY || 0),
-      deltaY: (before && after) ? after.y - before.y : null,
-      deltaX: (before && after) ? after.x - before.x : null,
+      scrollX: after.x, scrollY: after.y,
+      deltaY: after.y - before.y,
+      deltaX: after.x - before.x,
     },
   });
 }
@@ -963,10 +992,17 @@ async function _doCaptureScreenshot() {
         remoteLog("info", "REQ-465 CDP screenshot ok (size=" +
                   result.data.length + " base64 chars)");
       } else {
-        remoteLog("error", "REQ-465 CDP screenshot returned no data");
+        // Explicit InfraError-pending log for the interim
+        // gap until PR 3 lands REQ-459 dispatch. Without this, a null
+        // screenshot reaches the agent silently and causes a confusing
+        // failure loop in operator-facing logs.
+        remoteLog("error",
+                  "REQ-465 CDP screenshot returned no data — null screenshot " +
+                  "will reach the agent until PR 3 ships REQ-459 InfraError dispatch");
       }
     } catch (err) {
-      remoteLog("error", "REQ-465 CDP Page.captureScreenshot failed: " +
+      remoteLog("error", "REQ-465 CDP Page.captureScreenshot failed " +
+                "(InfraError pending PR 3): " +
                 (err && err.message || String(err)));
       // Surface to backend so REQ-459 dispatch (PR 3) can classify InfraError.
       // No silent fallback to captureVisibleTab — would re-introduce the

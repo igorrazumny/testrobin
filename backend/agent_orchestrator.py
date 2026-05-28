@@ -740,6 +740,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 viewport = ss_data.get("viewport", {}) or {}
                 viewport_width = viewport.get("width", 1024)
                 viewport_height = viewport.get("height", 768)
+                # REQ-466: surface devicePixelRatio so
+                # _check_coord_space_anomaly can log it accurately on
+                # Retina environments instead of "unknown".
+                viewport_dpr = viewport.get("devicePixelRatio")
                 if not screenshot_b64:
                     logger.warning(
                         "Step %d: no screenshot returned by extension "
@@ -1111,7 +1115,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
                         image_width=image_width, image_height=image_height,
-                        viewport_width=viewport_width, viewport_height=viewport_height)
+                        viewport_width=viewport_width, viewport_height=viewport_height,
+                        viewport_dpr=viewport_dpr)
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
@@ -1961,7 +1966,8 @@ async def _confirm_click_position(
 
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                         image_width=None, image_height=None,
-                        viewport_width=None, viewport_height=None):
+                        viewport_width=None, viewport_height=None,
+                        viewport_dpr=None):
     """Execute a tool via the extension's CDP layer.
 
     REQ-048: when image_width/height differ from viewport_width/height (e.g.
@@ -1986,14 +1992,16 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # > 1.05 or Retina mismatch).  Does NOT reject — the model gets
         # to retry per its own logic.
         if _translate:
-            # REQ-466 log-only anomaly check. Drop the
-            # misleading dpr= argument (it was scale_x, not actual DPR).
-            # _check_coord_space_anomaly now treats dpr as optional and
-            # uses scale_x/scale_y for the no-confusion guard.
+            # REQ-466 log-only anomaly check. Plumb the
+            # real devicePixelRatio from viewport metrics so the log
+            # accurately reflects Retina environments instead of
+            # 'dpr=unknown'.  viewport_dpr is None on older capture paths
+            # that didn't bundle metrics — function handles that gracefully.
             _check_coord_space_anomaly(
                 ai_x, ai_y, image_width, image_height,
                 viewport_width, viewport_height,
                 step_idx=iteration,
+                dpr=viewport_dpr,
             )
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
                            viewport_width, viewport_height)
