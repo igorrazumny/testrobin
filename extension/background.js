@@ -594,7 +594,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // REQ-470 item 4 contract:
 //   Returns { ok: true, alreadyActive?: bool } on success.
-//   Returns { ok: false, error: "injection_failed", url, attempts, cause } on failure.
+//   Returns { ok: false, code: "injection_failed", url, attempts, error } on failure.
+// Previous shape had {error: "injection_failed", cause: errMsg}
+// which was inconsistent with the WS-payload shape (error: errMsg). Renamed to
+// {code, error} so error always means "underlying error message" and code is
+// the categorical reason — same key always means same thing.
 // The current callers don't read the return yet (they relied on the WS
 // injection_failed message), but the contract is explicit so REQ-459 (PR 3)
 // orchestrator-side handling can switch to direct return inspection without
@@ -698,10 +702,10 @@ async function injectContentScripts(tabId) {
   }
   return {
     ok: false,
-    error: "injection_failed",
+    code: "injection_failed",
     url: tabUrl,
     attempts: MAX_INJECT_ATTEMPTS,
-    cause: errMsg,
+    error: errMsg,
   };
 }
 

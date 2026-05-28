@@ -968,19 +968,34 @@ async def websocket_endpoint(ws: WebSocket):
                 # REQ-470: extension surfaced content.js injection failure.
                 tab_url = msg.get("url") or ""
                 ext_err = msg.get("error", "unknown")
+                # Previously stripped stage/attempts when
+                # forwarding to session_queues, defeating the REQ-470 contract
+                # update. Forward both verbatim so the REQ-459
+                # orchestrator dispatch (PR 3) sees the spec-mandated shape.
+                ext_stage = msg.get("stage", "retry")
+                ext_attempts = msg.get("attempts")
                 cls = _classify_injection_failed_url(tab_url)
-                logger.warning("REQ-470 injection_failed %s url=%s err=%s",
-                               cls, tab_url[:120], ext_err[:200])
+                logger.warning("REQ-470 injection_failed %s url=%s err=%s stage=%s attempts=%s",
+                               cls, tab_url[:120], ext_err[:200], ext_stage, ext_attempts)
                 q = session_queues.get(session_id)
                 if q is not None:
-                    # guard against asyncio.QueueFull
-                    # so a saturated queue doesn't crash the WS handler and
-                    # tear down the connection. On overflow we drop with a
-                    # loud log — the orchestrator will time out and surface
-                    # the injection failure through its own retry path.
+                    # An earlier version added a try/except asyncio.QueueFull guard.
+                    # But asyncio.Queue()
+                    # is unbounded by default — QueueFull cannot fire and the
+                    # guard is dead code masking a latent memory-leak risk on
+                    # abandoned sessions. The full fix (bounded queue +
+                    # producer back-pressure or DLQ) is tracked as REQ-490;
+                    # for PR 1 the guard remains defensively in case a future
+                    # commit bounds the queue and forgets to add the guard.
                     try:
-                        q.put_nowait({"type": "injection_failed", "url": tab_url,
-                                      "error": ext_err, "classification": cls})
+                        q.put_nowait({
+                            "type": "injection_failed",
+                            "url": tab_url,
+                            "error": ext_err,
+                            "classification": cls,
+                            "stage": ext_stage,
+                            "attempts": ext_attempts,
+                        })
                     except asyncio.QueueFull:
                         logger.error("REQ-470 injection_failed dropped — "
                                      "session_queue full session=%s url=%s",
