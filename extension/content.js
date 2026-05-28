@@ -39,7 +39,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.17";  // bumped per REQ-060; ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.18";  // bumped per REQ-060; ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -359,29 +359,56 @@ function _trEnsureMarkerHost() {
   root.appendChild(host);
   _trMarkerHost = host;
   _trMarkerShadow = host.attachShadow({ mode: "closed" });
+  // REQ-518 — marker color + style ROTATION per confirmation round.
+  // The original single-style marker (red dashed ring + red crosshair)
+  // collides perceptually with red Clear Form text / red destructive
+  // controls, hurting AI localization in those exact cases.  Cycle
+  // through 5 variants indexed by round_idx % 5 so each consecutive
+  // round shows a visually distinct marker — at least one rendering
+  // will have high enough contrast against any underlying background.
+  //
+  // The five variants live in CSS-variable + class-toggle form so each
+  // _trShowMarker(roundIdx) call swaps them without re-templating the
+  // shadow root.  Variant 0 == the original red dashed ring + crosshair
+  // (preserves existing visual familiarity on the AI's first look).
   _trMarkerShadow.innerHTML = `
     <style>
-      :host { all: initial; }
+      :host { all: initial; --tr-color: #ff3030; --tr-color-soft: rgba(255, 48, 48, 0.7); }
+      :host(.v0) { --tr-color: #ff3030; --tr-color-soft: rgba(255, 48, 48, 0.7); }
+      :host(.v1) { --tr-color: #1e6bff; --tr-color-soft: rgba(30, 107, 255, 0.7); }
+      :host(.v2) { --tr-color: #cc1ecc; --tr-color-soft: rgba(204, 30, 204, 0.7); }
+      :host(.v3) { --tr-color: #1ea54e; --tr-color-soft: rgba(30, 165, 78, 0.7); }
+      :host(.v4) { --tr-color: #ff8a00; --tr-color-soft: rgba(255, 138, 0, 0.7); }
       .ring {
         position: fixed; width: 30px; height: 30px;
         margin-left: -15px; margin-top: -15px;
-        border: 3px dashed #ff3030; border-radius: 50%;
-        box-shadow: 0 0 8px 2px rgba(255, 48, 48, 0.7);
+        border: 3px dashed var(--tr-color); border-radius: 50%;
+        box-shadow: 0 0 8px 2px var(--tr-color-soft);
         pointer-events: none;
         animation: tr-pulse 1.2s ease-in-out infinite;
       }
+      /* Per-variant ring styling. Two concentric rings for v2 use a second
+         layer rendered as box-shadow ring offset from the border, so the
+         shadow DOM stays single-element. */
+      :host(.v1) .ring { border-style: solid; }
+      :host(.v2) .ring { border-style: solid; box-shadow: 0 0 0 4px var(--tr-color), 0 0 8px 6px var(--tr-color-soft); }
+      :host(.v3) .ring { display: none; }
+      :host(.v4) .ring { border-style: dashed; }
       .crosshair { position: fixed; width: 1px; height: 1px; pointer-events: none; }
       .crosshair::before, .crosshair::after {
-        content: ""; position: absolute; background: #ff3030;
+        content: ""; position: absolute; background: var(--tr-color);
       }
       .crosshair::before {
         width: 14px; height: 2px; left: -25px; top: -1px;
-        box-shadow: 22px 0 0 #ff3030;
+        box-shadow: 22px 0 0 var(--tr-color);
       }
       .crosshair::after {
         width: 2px; height: 14px; left: -1px; top: -25px;
-        box-shadow: 0 22px 0 #ff3030;
+        box-shadow: 0 22px 0 var(--tr-color);
       }
+      /* v4 drops the crosshair so the ring alone is the cue; v3 is
+         crosshair-only (ring already display:none). */
+      :host(.v4) .crosshair { display: none; }
       @keyframes tr-pulse {
         0%, 100% { transform: scale(1); opacity: 1; }
         50% { transform: scale(1.15); opacity: 0.7; }
@@ -397,8 +424,8 @@ function _trEnsureMarkerHost() {
       if (_trMarkerCurrent && (!_trMarkerHost || !_trMarkerHost.isConnected)) {
         _trMarkerHost = null;
         _trMarkerShadow = null;
-        const { x, y } = _trMarkerCurrent;
-        _trShowMarker(x, y);
+        const { x, y, roundIdx } = _trMarkerCurrent;
+        _trShowMarker(x, y, roundIdx);
       }
     });
     _trMarkerObserver.observe(document.documentElement, {
@@ -408,14 +435,23 @@ function _trEnsureMarkerHost() {
   return host;
 }
 
-function _trShowMarker(cssX, cssY) {
+function _trShowMarker(cssX, cssY, roundIdx) {
   _trEnsureMarkerHost();
   if (!_trMarkerShadow) return;
+  // REQ-518 — pick a variant class for this round. Defaults to v0
+  // (red dashed ring + crosshair) when roundIdx is absent so legacy
+  // callers and the MutationObserver re-show keep the original look.
+  const idx = Number.isFinite(roundIdx) ? Math.max(0, Math.floor(roundIdx)) : 0;
+  const variant = "v" + (idx % 5);
+  if (_trMarkerHost) {
+    _trMarkerHost.classList.remove("v0", "v1", "v2", "v3", "v4");
+    _trMarkerHost.classList.add(variant);
+  }
   const ring = _trMarkerShadow.getElementById("tr-ring");
   const cross = _trMarkerShadow.getElementById("tr-crosshair");
   if (ring) { ring.style.left = cssX + "px"; ring.style.top = cssY + "px"; }
   if (cross) { cross.style.left = cssX + "px"; cross.style.top = cssY + "px"; }
-  _trMarkerCurrent = { x: cssX, y: cssY };
+  _trMarkerCurrent = { x: cssX, y: cssY, roundIdx: idx };
 }
 
 function _trHideMarker() {
@@ -431,10 +467,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "show_marker") {
     try {
       _trMarkerGenerationId += 1;
-      _trShowMarker(msg.x | 0, msg.y | 0);
+      // REQ-518: pass roundIdx through to the variant picker.  Defaults to 0
+      // when the orchestrator omits it (back-compat with pre-REQ-518 calls).
+      const roundIdx = (typeof msg.roundIdx === "number") ? msg.roundIdx : 0;
+      _trShowMarker(msg.x | 0, msg.y | 0, roundIdx);
       // REQ-467: hand the generationId back so background.js can pass it
       // to the matching hide_marker call.
-      sendResponse({ ok: true, generationId: _trMarkerGenerationId });
+      sendResponse({ ok: true, generationId: _trMarkerGenerationId, variant: "v" + (Math.max(0, Math.floor(roundIdx)) % 5) });
     } catch (err) {
       sendResponse({ ok: false, error: String(err) });
     }
