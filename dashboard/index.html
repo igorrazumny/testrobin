@@ -22,6 +22,38 @@
     html.embed, body.embed { height:100%; }
     body.embed { overflow:hidden; background:#fff; }
     body.embed .app { height:100vh; overflow-y:auto; max-width:100%; padding:16px; background:#fff; }
+
+    /* REQ-517 Step 1 — responsive embed top-bar layout. Scoped to body.embed
+       so normal-tab UX is untouched. Tester runs Google Sites embed in a
+       half-width browser; at ~600px viewport the inline-style top bar
+       overflows (Sign Out clipped, version cut off, horizontal scrollbar
+       appears). This layer:
+       (a) makes the top bar flex-wrap so the right group can drop below the
+           left when truly necessary instead of overflowing;
+       (b) ellipsizes long app names so a 45-char "Demo Towards an AI path..."
+           doesn't shatter the layout;
+       (c) hides non-essential chrome (Apps breadcrumb prefix, version,
+           session text label, separator pipe) at <=720px so Sign Out stays
+           reachable.
+       Inline styles in app.jsx have higher specificity than class CSS, so
+       the override rules use !important — moving every inline style to a
+       class is REQ-520 scope, not this REQ. Step 2 (sticky chrome) deferred
+       because older Intel graphics on the tester's Windows
+       laptop ghost/paint-trail with position:sticky inside overflow:auto
+       inside iframe. */
+    body.embed .topbar { flex-wrap:wrap; gap:8px; }
+    body.embed .topbar-left { min-width:0; }
+    body.embed .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
+    @media (max-width: 720px) {
+      body.embed .topbar-logo { height:36px !important; }
+      body.embed .topbar-breadcrumb-prefix,
+      body.embed .topbar-breadcrumb-sep,
+      body.embed .topbar-session-label,
+      body.embed .topbar-divider,
+      body.embed .topbar-version { display:none !important; }
+      body.embed .topbar-signout { padding:3px 8px !important; font-size:11px !important; }
+    }
+
     h1 { color:#0056b3; margin-bottom:24px; font-size:24px; }
     .card { background:#fff; border-radius:8px; padding:20px; margin-bottom:16px; box-shadow:0 1px 4px rgba(0,0,0,0.06); }
     .card h2 { color:#0056b3; font-size:18px; margin-bottom:12px; }
