@@ -1116,7 +1116,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
                         image_width=image_width, image_height=image_height,
                         viewport_width=viewport_width, viewport_height=viewport_height,
-                        viewport_dpr=viewport_dpr)
+                        viewport_dpr=viewport_dpr,
+                        # Previously passed iteration (global
+                        # WS counter) as step_idx to _check_coord_space_anomaly,
+                        # producing misleading log entries. Plumb the real
+                        # step number from the enumerate loop.
+                        plan_step_idx=step_idx)
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
@@ -1967,7 +1972,7 @@ async def _confirm_click_position(
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                         image_width=None, image_height=None,
                         viewport_width=None, viewport_height=None,
-                        viewport_dpr=None):
+                        viewport_dpr=None, plan_step_idx=None):
     """Execute a tool via the extension's CDP layer.
 
     REQ-048: when image_width/height differ from viewport_width/height (e.g.
@@ -1994,13 +1999,16 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         if _translate:
             # REQ-466 log-only anomaly check. Plumb the
             # real devicePixelRatio from viewport metrics so the log
-            # accurately reflects Retina environments instead of
-            # 'dpr=unknown'.  viewport_dpr is None on older capture paths
-            # that didn't bundle metrics — function handles that gracefully.
+            # accurately reflects Retina environments.
+            # Use plan_step_idx (the actual step number from the plan
+            # enumerate loop) instead of iteration (the global WS-keying
+            # counter), so the log says step=N where N is the human-
+            # facing step number. Falls back to iteration when caller
+            # didn't supply plan_step_idx (e.g., legacy tests).
             _check_coord_space_anomaly(
                 ai_x, ai_y, image_width, image_height,
                 viewport_width, viewport_height,
-                step_idx=iteration,
+                step_idx=plan_step_idx if plan_step_idx is not None else iteration,
                 dpr=viewport_dpr,
             )
             x, y = _to_css(ai_x, ai_y, image_width, image_height,

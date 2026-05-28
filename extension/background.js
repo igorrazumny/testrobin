@@ -250,12 +250,21 @@ async function connect() {
             // wedged content script (listener alive but never replies) can't
             // hang the confirmation loop indefinitely. Promise.race against
             // MARKER_TIMEOUT_MS surfaces the wedge as a recoverable error.
+            // Clear the timeout when sendMessage resolves first,
+            // otherwise the unhandled rejection fires 1950ms after a successful
+            // 50ms sendMessage and floods the SW console with `unhandledrejection`
+            // on every marker call.
+            let timeoutId = null;
             const resp = await Promise.race([
-              chrome.tabs.sendMessage(testTabId, msg),
-              new Promise((_, reject) => setTimeout(
-                () => reject(new Error("sendMessage_timeout_" + MARKER_TIMEOUT_MS + "ms")),
-                MARKER_TIMEOUT_MS,
-              )),
+              chrome.tabs.sendMessage(testTabId, msg).finally(() => {
+                if (timeoutId !== null) clearTimeout(timeoutId);
+              }),
+              new Promise((_, reject) => {
+                timeoutId = setTimeout(
+                  () => reject(new Error("sendMessage_timeout_" + MARKER_TIMEOUT_MS + "ms")),
+                  MARKER_TIMEOUT_MS,
+                );
+              }),
             ]);
             // REQ-467: when a click triggers a navigation,
             // the content script is torn down between the show_marker that
@@ -765,11 +774,16 @@ async function _trDoCdpWheel(msg) {
   // Window scrollY may not change if the wheel scrolled an internal
   // container (the very case this fallback exists for). In that case,
   // emit method="wheel_dispatched" so the orchestrator vision diff
-  // (PR 4 REQ-455) decides. If window scrollY did move > 4px, the page
-  // itself responded — method="wheel".
+  // (PR 4 REQ-455) decides. If window scrollY did move > 4px in the
+  // REQUESTED direction, the page itself responded — method="wheel".
+  // Per-axis check (was OR across both axes), so a page
+  // that consumes a vertical wheel event to drive a horizontal carousel
+  // doesn't falsely register as a successful vertical scroll.
   const TR_THRESHOLD = 4;
-  const windowMoved = Math.abs(after.y - before.y) > TR_THRESHOLD ||
-                      Math.abs(after.x - before.x) > TR_THRESHOLD;
+  const verticalRequest = (dir === "up" || dir === "down");
+  const windowMoved = verticalRequest
+    ? Math.abs(after.y - before.y) > TR_THRESHOLD
+    : Math.abs(after.x - before.x) > TR_THRESHOLD;
   sendToBackend({
     source: "content", type: "scroll_result", step: msg.step,
     data: {
