@@ -2,6 +2,17 @@ const { useState, useCallback, useRef, useEffect } = React;
 
 const API_BASE = window.location.origin;
 
+// REQ-516 — File System Access API (showSaveFilePicker / showOpenFilePicker)
+// is blocked from cross-origin iframes with the runtime error
+// "Cross origin sub frames aren't allowed to show a file picker". The dashboard
+// is consumed two ways: as a normal tab where the API works, and embedded in a
+// Google Sites iframe where it does not. Detect iframe context once at load and
+// route Save / Import through the legacy blob-download / hidden-input fallback
+// when in an iframe. Defensive try/catch — comparing window references should
+// never throw, but a future browser tightening shouldn't crash the app.
+let IN_IFRAME = false;
+try { IN_IFRAME = window.self !== window.top; } catch (e) { IN_IFRAME = true; }
+
 // Error boundary — prevents white screen crashes
 class ErrorBoundary extends React.Component {
   constructor(props) { super(props); this.state = { error: null }; }
@@ -1243,7 +1254,11 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     setError(null);
     try {
       // Use File System Access API to get a persistent file handle
-      if (window.showOpenFilePicker) {
+      // REQ-516: skip the picker in cross-origin iframes (Google Sites embed)
+      // — the call would throw "Cross origin sub frames aren't allowed to show
+      // a file picker". The hidden-<input type=file> fallback below works in
+      // iframes and is what the rest of the planet uses.
+      if (window.showOpenFilePicker && !IN_IFRAME) {
         const [handle] = await window.showOpenFilePicker({
           types: [{ description: "Test scripts", accept: { "text/*": [".txt", ".csv", ".json"] } }],
           multiple: false,
@@ -1310,7 +1325,12 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         await writable.write(text);
         await writable.close();
         console.log(`[TestRobin] Save: successfully wrote to "${fileName}"`);
-      } else if (window.showSaveFilePicker) {
+      // REQ-516: same iframe block as Import — skip showSaveFilePicker in
+      // cross-origin iframes and fall through to the blob-download path so
+      // the script is saveable from inside Google Sites. UX is "saved to
+      // Downloads" instead of a Save-As dialog, which is the only
+      // browser-allowed save UX from within an iframe.
+      } else if (window.showSaveFilePicker && !IN_IFRAME) {
         const handle = await window.showSaveFilePicker({
           suggestedName: (title || "test_script") + ".txt",
           types: [{ description: "Text file", accept: { "text/plain": [".txt"] } }],
