@@ -973,8 +973,18 @@ async def websocket_endpoint(ws: WebSocket):
                                cls, tab_url[:120], ext_err[:200])
                 q = session_queues.get(session_id)
                 if q is not None:
-                    q.put_nowait({"type": "injection_failed", "url": tab_url,
-                                  "error": ext_err, "classification": cls})
+                    # guard against asyncio.QueueFull
+                    # so a saturated queue doesn't crash the WS handler and
+                    # tear down the connection. On overflow we drop with a
+                    # loud log — the orchestrator will time out and surface
+                    # the injection failure through its own retry path.
+                    try:
+                        q.put_nowait({"type": "injection_failed", "url": tab_url,
+                                      "error": ext_err, "classification": cls})
+                    except asyncio.QueueFull:
+                        logger.error("REQ-470 injection_failed dropped — "
+                                     "session_queue full session=%s url=%s",
+                                     session_id, tab_url[:120])
 
             elif msg_type == "extension_log":
                 ext_level = msg.get("level", "info")

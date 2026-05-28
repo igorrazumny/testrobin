@@ -686,6 +686,10 @@ async function injectContentScripts(tabId) {
         tabId: tabId,
         url: tabUrl,
         error: errMsg,
+        // REQ-470 spec mandates `stage: "initial" | "retry"`. We only emit
+        // after both attempts have failed, so the stage is always "retry"
+        // `attempts` is retained as diagnostic context.
+        stage: "retry",
         attempts: MAX_INJECT_ATTEMPTS,
       });
     }
