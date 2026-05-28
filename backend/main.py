@@ -35,6 +35,37 @@ from backend.traces import export_traces, get_trace, save_trace, trace_stats
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("testrobin")
 
+# REQ-470 URL-scheme classification for injection_failed messages.
+# - Restricted schemes (chrome://, devtools://, data:, etc.) = TargetError
+#   (AI navigated to wrong page; step fails, run continues)
+# - about:blank / about:* = transient REQ-062 startup state (not a failure)
+# - Empty/null URL = tab closed mid-inject (transient, not infra)
+# - Otherwise = InfraError (real infrastructure failure)
+# Full REQ-459 taxonomy dispatch lands in PR 3.
+_INJECTION_FAILED_RESTRICTED_SCHEMES = (
+    "chrome://", "chrome-extension://", "devtools://",
+    "file://", "view-source:", "data:",
+    # Explicit handling — would otherwise default to infra_error
+    # and abort runs when REQ-459 dispatch lands in PR 3.
+    "blob:",       # programmatically created object URLs; AI shouldn't navigate here
+    "javascript:", # JS-in-URL-bar; AI mistake territory
+)
+
+def _classify_injection_failed_url(tab_url: "str | None") -> str:
+    """REQ-470: classify content.js injection failure by URL scheme.
+
+    Accepts None (tab gone) or empty string — both return "transient".
+    Returns one of: "transient", "target_error", "infra_error".
+    """
+    if not tab_url:
+        return "transient"
+    if tab_url == "about:blank" or tab_url.startswith("about:"):
+        return "transient"
+    if tab_url.startswith(_INJECTION_FAILED_RESTRICTED_SCHEMES):
+        return "target_error"
+    return "infra_error"
+
+
 _version_file = Path(__file__).resolve().parent.parent / "VERSION"
 APP_VERSION = _version_file.read_text().strip() if _version_file.exists() else "dev"
 
@@ -932,6 +963,43 @@ async def websocket_endpoint(ws: WebSocket):
                     logger.info("Marker result for step %s: kind=%s ok=%s",
                                 msg.get("step"), msg.get("data", {}).get("kind"),
                                 msg.get("data", {}).get("ok"))
+
+            elif msg_type == "injection_failed":
+                # REQ-470: extension surfaced content.js injection failure.
+                tab_url = msg.get("url") or ""
+                ext_err = msg.get("error", "unknown")
+                # Previously stripped stage/attempts when
+                # forwarding to session_queues, defeating the REQ-470 contract
+                # update. Forward both verbatim so the REQ-459
+                # orchestrator dispatch (PR 3) sees the spec-mandated shape.
+                ext_stage = msg.get("stage", "retry")
+                ext_attempts = msg.get("attempts")
+                cls = _classify_injection_failed_url(tab_url)
+                logger.warning("REQ-470 injection_failed %s url=%s err=%s stage=%s attempts=%s",
+                               cls, tab_url[:120], ext_err[:200], ext_stage, ext_attempts)
+                q = session_queues.get(session_id)
+                if q is not None:
+                    # An earlier version added a try/except asyncio.QueueFull guard.
+                    # But asyncio.Queue()
+                    # is unbounded by default — QueueFull cannot fire and the
+                    # guard is dead code masking a latent memory-leak risk on
+                    # abandoned sessions. The full fix (bounded queue +
+                    # producer back-pressure or DLQ) is tracked as REQ-490;
+                    # for PR 1 the guard remains defensively in case a future
+                    # commit bounds the queue and forgets to add the guard.
+                    try:
+                        q.put_nowait({
+                            "type": "injection_failed",
+                            "url": tab_url,
+                            "error": ext_err,
+                            "classification": cls,
+                            "stage": ext_stage,
+                            "attempts": ext_attempts,
+                        })
+                    except asyncio.QueueFull:
+                        logger.error("REQ-470 injection_failed dropped — "
+                                     "session_queue full session=%s url=%s",
+                                     session_id, tab_url[:120])
 
             elif msg_type == "extension_log":
                 ext_level = msg.get("level", "info")

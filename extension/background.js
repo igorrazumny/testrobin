@@ -50,6 +50,8 @@ async function connect() {
     console.log("[TestRobin] Connected to backend");
     setTimeout(() => remoteLog("info", "Extension connected, testTabId:", testTabId), 500);
     sendToBackend({ type: "register", session_id: sessionId });
+    // REQ-470: flush any messages buffered during the WS handshake
+    _flushWsBuffer();
     updateStatusDot("#4CAF50");
     // Keep MV3 service worker alive with periodic pings
     if (typeof _keepAlive !== "undefined") clearInterval(_keepAlive);
@@ -380,11 +382,58 @@ async function connect() {
   };
 }
 
+// REQ-470: buffer messages while WS is connecting so an
+// injection_failed (or any other message) emitted during the handshake race
+// isn't silently dropped. Flush on WS open. Bounded to avoid unbounded growth
+// if WS never connects.
+//
+// Hardening:
+//   - Buffer overflow uses console.error (not warn) + dropCounter so the
+//     drop is loud, not silent.
+//   - Flush failures DROP the offending message (no unshift to head) — head-
+//     of-line blocking would freeze every subsequent buffered message behind
+//     one bad packet. The dropped message is logged at error level for the
+//     post-mortem trail.
+const _wsSendBuffer = [];
+const _WS_BUFFER_MAX = 256;
+let _wsBufferDropCount = 0;
+let _wsFlushFailCount = 0;
+
 function sendToBackend(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(msg));
-  } else {
-    console.warn("[TestRobin] Not connected, message dropped:", msg.type);
+    return;
+  }
+  if (ws && ws.readyState === WebSocket.CONNECTING) {
+    // Buffer — flushed in ws.onopen below
+    if (_wsSendBuffer.length < _WS_BUFFER_MAX) {
+      _wsSendBuffer.push(msg);
+    } else {
+      _wsBufferDropCount++;
+      console.error("[TestRobin] REQ-470 WS buffer overflow (cap=" + _WS_BUFFER_MAX +
+                    ") dropping:", msg.type, "total_dropped=" + _wsBufferDropCount);
+    }
+    return;
+  }
+  console.error("[TestRobin] REQ-470 Not connected, message dropped:", msg.type);
+}
+
+function _flushWsBuffer() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  while (_wsSendBuffer.length > 0) {
+    const msg = _wsSendBuffer.shift();
+    try {
+      ws.send(JSON.stringify(msg));
+    } catch (err) {
+      _wsFlushFailCount++;
+      // DROP failed message (no unshift head-of-line blocking).
+      // A failed send on an OPEN socket means the message itself is bad
+      // (oversized? malformed?) or the socket transitioned mid-flush. Either
+      // way, putting the message back at the head would freeze the rest of
+      // the buffer behind one bad packet.
+      console.error("[TestRobin] REQ-470 WS flush dropped (no head-of-line blocking):",
+                    msg.type, "err=" + String(err), "total_fail=" + _wsFlushFailCount);
+    }
   }
 }
 
@@ -543,27 +592,121 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
 // --- Content Script Injection ---
 
+// REQ-470 item 4 contract:
+//   Returns { ok: true, alreadyActive?: bool } on success.
+//   Returns { ok: false, code: "injection_failed", url, attempts, error } on failure.
+// Previous shape had {error: "injection_failed", cause: errMsg}
+// which was inconsistent with the WS-payload shape (error: errMsg). Renamed to
+// {code, error} so error always means "underlying error message" and code is
+// the categorical reason — same key always means same thing.
+// The current callers don't read the return yet (they relied on the WS
+// injection_failed message), but the contract is explicit so REQ-459 (PR 3)
+// orchestrator-side handling can switch to direct return inspection without
+// touching this file again.
 async function injectContentScripts(tabId) {
+  let needsClear = false;
   try {
     const response = await chrome.tabs.sendMessage(tabId, { type: "ping" })
       .catch(() => null);
     if (response && response.type === "pong") {
-      console.log("[TestRobin] Content script already active on tab", tabId);
-      return;
+      console.log("[TestRobin] Content script already active on tab", tabId,
+                  "version=" + (response.version || "unknown"));
+      return { ok: true, alreadyActive: true };
     }
+    // No pong but onMessage was reachable means a previous content.js was
+    // present but didn't answer ping → likely the listener crashed while the
+    // REQ-473 __testrobin_loaded flag stayed true, blocking re-injection.
+    needsClear = (response === null);
   } catch {
-    // No response — need to inject
+    // No response — need to inject; default to clearing to be safe
+    needsClear = true;
   }
 
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId: tabId },
-      files: ["content.js"],
-    });
-    console.log("[TestRobin] Content scripts injected into tab", tabId);
-  } catch (err) {
-    console.warn("[TestRobin] Failed to inject content scripts:", err.message);
+  // REQ-473 recovery: if the previous content.js's listener died while
+  // window.__testrobin_loaded === true, the singleton guard would block
+  // re-injection and leave the tab dead. Clear the flag FIRST so the new
+  // injection executes properly.
+  if (needsClear) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        func: () => { delete window.__testrobin_loaded; },
+      });
+    } catch (err) {
+      // Restricted scheme (chrome://, devtools://) or tab gone — log at debug.
+      // The actual injection below will fail with the same error and be
+      // surfaced via REQ-470 (when that lands).
+      const msg = String(err && err.message || err);
+      if (msg.includes("chrome://") || msg.includes("devtools://") ||
+          msg.includes("Cannot access")) {
+        console.log("[TestRobin] REQ-473 flag-clear skipped (restricted scheme):", msg);
+      } else {
+        console.warn("[TestRobin] REQ-473 flag-clear failed (continuing):", msg);
+      }
+    }
   }
+
+  // REQ-470: surface injection failures to backend with one ~200ms retry for
+  // transient SPA-navigation races. After retry, fail definitively and emit
+  // injection_failed so the orchestrator can classify (restricted scheme →
+  // TargetError; valid page → InfraError; classification logic lands with
+  // REQ-459 in PR 3, this just surfaces the signal).
+  const MAX_INJECT_ATTEMPTS = 2;
+  const INJECT_RETRY_MS = 200;
+  let lastErr = null;
+  let tabUrl = null;
+  try { const t = await chrome.tabs.get(tabId); tabUrl = t.url || null; } catch { /* tab gone */ }
+  for (let attempt = 1; attempt <= MAX_INJECT_ATTEMPTS; attempt++) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        files: ["content.js"],
+      });
+      console.log("[TestRobin] Content scripts injected into tab", tabId,
+                  attempt > 1 ? `(attempt ${attempt})` : "");
+      return { ok: true, alreadyActive: false };
+    } catch (err) {
+      lastErr = err;
+      if (attempt < MAX_INJECT_ATTEMPTS) {
+        await new Promise(r => setTimeout(r, INJECT_RETRY_MS));
+        continue;
+      }
+    }
+  }
+
+  // Both attempts failed — surface to backend. sendToBackend handles the
+  // WS-not-connected case by buffering (REQ-470; if buffer
+  // not yet present, message is dropped — acceptable since orchestrator
+  // will time out and the next pre-push REQ-470 implementation will add the
+  // buffer). The backend orchestrator classifies by URL scheme.
+  const errMsg = String(lastErr && lastErr.message || lastErr);
+  console.warn("[TestRobin] REQ-470 content.js injection failed after",
+               MAX_INJECT_ATTEMPTS, "attempts:", errMsg, "url=" + tabUrl);
+  try {
+    if (typeof sendToBackend === "function") {
+      sendToBackend({
+        source: "extension",
+        type: "injection_failed",
+        tabId: tabId,
+        url: tabUrl,
+        error: errMsg,
+        // REQ-470 spec mandates `stage: "initial" | "retry"`. We only emit
+        // after both attempts have failed, so the stage is always "retry"
+        // `attempts` is retained as diagnostic context.
+        stage: "retry",
+        attempts: MAX_INJECT_ATTEMPTS,
+      });
+    }
+  } catch (e) {
+    console.warn("[TestRobin] REQ-470 sendToBackend(injection_failed) failed:", e);
+  }
+  return {
+    ok: false,
+    code: "injection_failed",
+    url: tabUrl,
+    attempts: MAX_INJECT_ATTEMPTS,
+    error: errMsg,
+  };
 }
 
 // --- Tab Navigation ---

@@ -1,8 +1,23 @@
 /**
  * TestRobin Content Script
  *
- * Injected into the target page (e.g., Emerson PKM).
- * Reads DOM, executes actions, captures state.
+ * ARCHITECTURAL CONSTRAINT (REQ-037, REQ-476):
+ * TestRobin is vision-first. ALL action execution (click_at, type_at,
+ * select_at, clear_at, navigate) lives in background.js via the Chrome
+ * DevTools Protocol. content.js MUST NOT contain DOM-based element-
+ * targeting code paths. Do not add such paths here without an
+ * architectural REQ.
+ *
+ * In-scope (post-REQ-476 cleanup 2026-05-28):
+ *   - ping/pong liveness (REQ-470)
+ *   - Lifecycle ack-only handlers (start_run, finish_run, step_update, step_status)
+ *   - take_screenshot — defers to background.js via capture_screenshot relay
+ *   - scroll_viewport — current behavior (REQ-475 cascade lands in PR 2)
+ *   - hitl_confirm — auto-confirm placeholder until dashboard HITL UI exists
+ *   - Marker overlay (REQ-052) — show/hide red ring at proposed click coords
+ *
+ * scripts/verify_no_dom_actions.sh enforces no resurrection of the
+ * deleted DOM-execution path.
  */
 
 // NOTE: Do NOT auto-register as active tab here.
@@ -10,29 +25,28 @@
 // (Gmail, Google, etc.) and would hijack activeTabId from the test target.
 // activeTabId is set explicitly by: popup.js (Connect) and openAndActivateTab (navigate).
 
+// REQ-473: singleton guard. background.js may re-execute this script
+// defensively on SPA transitions (REQ-432) — MV3 executeScript re-runs the
+// file in the same isolated world, stacking top-level onMessage listeners
+// otherwise. Wrap the entire body in `if (!loaded) { ... }` so a second
+// injection short-circuits.
+//
+// If the listener crashes (and __testrobin_loaded stays true), background.js
+// must `executeScript({func: () => delete window.__testrobin_loaded})` BEFORE
+// re-injection — see _injectContentScripts() flag-clear path.
+//
+// The IIFE / top-level-return approach does not work: a standard
+// `if` block is the required pattern.
+if (!window.__testrobin_loaded) {
+  window.__testrobin_loaded = true;
+  window.__testrobin_version = "0.1.0.10";  // bumped per REQ-060; ping/pong returns this for skew detection
+
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === "ping") {
-    sendResponse({ type: "pong", url: window.location.href });
+    // REQ-470: liveness probe returns the running version for skew detection
+    sendResponse({ type: "pong", url: window.location.href, version: window.__testrobin_version });
     return;
-  }
-
-  if (msg.type === "read_dom") {
-    const state = readPageState();
-    sendResponse({ source: "content", type: "dom_state", data: state });
-    return;
-  }
-
-  if (msg.type === "execute_action") {
-    const stepNum = msg.step || 0;
-    // Capture before screenshot, execute, capture after screenshot
-    captureAndExecute(msg.action, stepNum).then((result) => {
-      chrome.runtime.sendMessage(
-        { source: "content", type: "action_result", step: stepNum, data: result }
-      );
-    });
-    sendResponse({ source: "content", type: "action_ack" });
-    return true; // Keep channel open for async
   }
 
   if (msg.type === "start_run") {
@@ -77,18 +91,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
-  if (msg.type === "click_at" || msg.type === "type_at" ||
-      msg.type === "select_at" || msg.type === "clear_at") {
-    const stepNum = msg.step || 0;
-    captureAndExecuteAt(msg).then((result) => {
-      chrome.runtime.sendMessage(
-        { source: "content", type: "action_result", step: stepNum, data: result }
-      );
-    });
-    sendResponse({ source: "content", type: "action_ack" });
-    return true;
-  }
-
   if (msg.type === "scroll_viewport") {
     const dir = msg.direction || "down";
     const beforeX = window.scrollX, beforeY = window.scrollY;
@@ -129,420 +131,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-// --- DOM Reading ---
-
-function readPageState() {
-  const elements = [];
-  const interactiveSelectors = [
-    'input', 'textarea', 'select', 'button',
-    'a[href]', '[role="button"]', '[role="link"]',
-    '[role="textbox"]', '[role="combobox"]',
-    '[onclick]', '[tabindex]',
-  ];
-
-  const found = document.querySelectorAll(interactiveSelectors.join(', '));
-  found.forEach((el, idx) => {
-    if (!isVisible(el)) return;
-
-    elements.push({
-      index: idx,
-      tag: el.tagName.toLowerCase(),
-      type: el.type || null,
-      id: el.id || null,
-      name: el.name || null,
-      role: el.getAttribute('role'),
-      ariaLabel: el.getAttribute('aria-label'),
-      label: getLabel(el),
-      placeholder: el.placeholder || null,
-      value: el.value || null,
-      text: el.textContent?.trim().substring(0, 200) || null,
-      disabled: el.disabled || false,
-      rect: getBoundingInfo(el),
-    });
-  });
-
-  return {
-    url: window.location.href,
-    title: document.title,
-    timestamp: new Date().toISOString(),
-    elementCount: elements.length,
-    elements: elements,
-  };
-}
-
-function isVisible(el) {
-  const style = window.getComputedStyle(el);
-  if (style.display === 'none' || style.visibility === 'hidden') return false;
-  if (style.opacity === '0') return false;
-  const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0;
-}
-
-function getLabel(el) {
-  // Check for associated <label>
-  if (el.id) {
-    const label = document.querySelector(`label[for="${escapeCSS(el.id)}"]`);
-    if (label) return label.textContent.trim();
-  }
-  // Check parent label
-  const parentLabel = el.closest('label');
-  if (parentLabel) return parentLabel.textContent.trim();
-  // Check aria-labelledby
-  const labelledBy = el.getAttribute('aria-labelledby');
-  if (labelledBy) {
-    const labelEl = document.getElementById(labelledBy);
-    if (labelEl) return labelEl.textContent.trim();
-  }
-  return null;
-}
-
-function getBoundingInfo(el) {
-  const rect = el.getBoundingClientRect();
-  return {
-    x: Math.round(rect.x),
-    y: Math.round(rect.y),
-    width: Math.round(rect.width),
-    height: Math.round(rect.height),
-  };
-}
-
-// --- Action Execution ---
-
-async function executeAction(action) {
-  const actionType = action.action_type;
-  const target = action.target;
-
-  try {
-    // Non-vision actions (navigate/wait/verify/scroll)
-    // Element-targeting actions (click/type/select/clear) go through
-    // captureAndExecuteAt() via the vision pipeline instead.
-    if (actionType === "navigate") {
-      return doNavigate(target);
-    }
-    if (actionType === "wait") {
-      return await doWait();
-    }
-    if (actionType === "verify") {
-      return doVerify(target, action.expected_result);
-    }
-    if (actionType === "scroll") {
-      return doScroll();
-    }
-    return { status: "unknown_action", action_type: actionType };
-  } catch (err) {
-    return { status: "error", message: err.message };
-  }
-}
-
-async function doNavigate(target) {
-  // Extract URL from target
-  const urlMatch = target.match(/https?:\/\/[^\s"']+/);
-  const url = urlMatch ? urlMatch[0] : target;
-
-  // If already on this page, pass
-  if (window.location.href.startsWith(url) || window.location.origin === url) {
-    return { status: "done", action_type: "navigate", note: "already on page" };
-  }
-
-  // Open target in a new tab via background script — this ensures activeTabId
-  // is updated and content scripts are injected before we return "done".
-  // Without this, subsequent steps would be routed to the wrong tab.
-  return new Promise((resolve) => {
-    chrome.runtime.sendMessage(
-      { type: "open_and_activate", url: url },
-      (resp) => {
-        if (resp && resp.ok) {
-          resolve({ status: "done", action_type: "navigate", url: url,
-                    note: "opened in new tab, tab ready" });
-        } else {
-          // Fallback: direct navigation
-          window.location.href = url;
-          resolve({ status: "done", action_type: "navigate", url: url });
-        }
-      }
-    );
-  });
-}
-
-async function doWait() {
-  // Thin client: wait briefly for page to settle, then return for backend AI validation.
-  // The 3s floor ensures the screenshot captures a more realistic page state
-  // (not a loading spinner). Backend orchestrator drives the full wait loop.
-  await new Promise(r => setTimeout(r, 3000));
-  return { status: "done", action_type: "wait",
-           note: "screenshot captured for backend AI validation" };
-}
-
-function doVerify(target, expectedResult) {
-  // Thin client: always return "done" and let backend AI do the real verification.
-  // The old keyword-matching approach was fragile — e.g., "All models failed to respond."
-  // on the page triggered hasFailed even when the actual response was fine.
-  // Backend has rich context (test plan, user prompt, full screenshots) and does a much
-  // better job evaluating response quality via vision_validate_response_quality().
-  const contentLength = (document.body.innerText || "").trim().length;
-  return { status: "done", action_type: "verify",
-           note: "screenshot captured for backend AI validation (" + contentLength + " chars on page)" };
-}
-
-// escapeCSS is still used by getLabel() for label[for] lookup
-function escapeCSS(str) {
-  return CSS.escape ? CSS.escape(str) : str.replace(/[!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~]/g, '\\$&');
-}
-
-// --- Visual Observation Mode ---
-
-function getSpeedSettings() {
-  // Default observation-mode speed (overlay no longer provides speed control)
-  return { highlight: 800, afterAction: 400 };
-}
-
-function _injectHighlightStyles() {
-  if (document.getElementById("testrobin-highlight-styles")) return;
-  const style = document.createElement("style");
-  style.id = "testrobin-highlight-styles";
-  style.textContent = `
-    @keyframes testrobin-pulse {
-      0% { box-shadow: 0 0 0 3px rgba(0, 200, 255, 0.7); }
-      50% { box-shadow: 0 0 0 6px rgba(0, 200, 255, 0.3); }
-      100% { box-shadow: 0 0 0 3px rgba(0, 200, 255, 0.7); }
-    }
-    .testrobin-highlight {
-      outline: 2px solid #00c8ff !important;
-      outline-offset: 2px !important;
-      animation: testrobin-pulse 0.6s ease-in-out 2 !important;
-      transition: outline 0.2s ease !important;
-    }
-    .testrobin-highlight-success {
-      outline: 2px solid #19875480 !important;
-      outline-offset: 2px !important;
-    }
-    #testrobin-cursor {
-      position: fixed;
-      width: 20px;
-      height: 20px;
-      border-radius: 50%;
-      background: rgba(0, 200, 255, 0.5);
-      border: 2px solid #00c8ff;
-      pointer-events: none;
-      z-index: 2147483646;
-      transition: all 0.4s cubic-bezier(0.25, 0.1, 0.25, 1);
-      opacity: 0;
-    }
-    #testrobin-cursor.visible { opacity: 1; }
-    #testrobin-cursor.click {
-      transform: scale(0.6);
-      background: rgba(0, 200, 255, 0.8);
-    }
-  `;
-  document.head.appendChild(style);
-}
-
-function _getCursor() {
-  let cursor = document.getElementById("testrobin-cursor");
-  if (!cursor) {
-    cursor = document.createElement("div");
-    cursor.id = "testrobin-cursor";
-    document.body.appendChild(cursor);
-  }
-  return cursor;
-}
-
-async function highlightElement(el) {
-  _injectHighlightStyles();
-
-  // Smooth scroll to element
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  await new Promise(r => setTimeout(r, 300));
-
-  // Move visual cursor to element
-  const rect = el.getBoundingClientRect();
-  const cursor = _getCursor();
-  cursor.style.left = (rect.left + rect.width / 2 - 10) + "px";
-  cursor.style.top = (rect.top + rect.height / 2 - 10) + "px";
-  cursor.classList.add("visible");
-
-  // Highlight the element
-  el.classList.add("testrobin-highlight");
-
-  // Pause so user can see what will be acted on
-  const speed = getSpeedSettings();
-  await new Promise(r => setTimeout(r, speed.highlight));
-}
-
-function removeHighlight(el) {
-  el.classList.remove("testrobin-highlight");
-  el.classList.add("testrobin-highlight-success");
-  const cursor = document.getElementById("testrobin-cursor");
-  if (cursor) cursor.classList.remove("visible");
-  // Clean up after animation
-  setTimeout(() => {
-    el.classList.remove("testrobin-highlight-success");
-  }, 1000);
-}
-
-async function animateClick(el) {
-  const cursor = _getCursor();
-  cursor.classList.add("click");
-  await new Promise(r => setTimeout(r, 150));
-  cursor.classList.remove("click");
-}
-
-// --- DOM Actions ---
-
-function doClick(el) {
-  el.focus();
-  // Full pointer + mouse event sequence for React 18 / Vue / Angular compatibility
-  // React 18 uses pointer events for event delegation
-  const rect = el.getBoundingClientRect();
-  const cx = rect.left + rect.width / 2;
-  const cy = rect.top + rect.height / 2;
-  const opts = { bubbles: true, cancelable: true, view: window,
-                 clientX: cx, clientY: cy };
-  el.dispatchEvent(new PointerEvent('pointerdown', { ...opts, pointerId: 1 }));
-  el.dispatchEvent(new MouseEvent('mousedown', opts));
-  el.dispatchEvent(new PointerEvent('pointerup', { ...opts, pointerId: 1 }));
-  el.dispatchEvent(new MouseEvent('mouseup', opts));
-  el.dispatchEvent(new MouseEvent('click', opts));
-  return { status: "done", action_type: "click" };
-}
-
-function doType(el, value) {
-  if (!value && value !== "") {
-    return { status: "failed", action_type: "type", note: "no value provided to type" };
-  }
-
-  // Find the actual typeable element — vision coordinates may hit a wrapper or child
-  let target = el;
-  const tag = el.tagName.toLowerCase();
-  if (tag !== "input" && tag !== "textarea" && !el.isContentEditable) {
-    // Look for input/textarea/contenteditable inside
-    const inner = el.querySelector("input, textarea, [contenteditable]");
-    if (inner) {
-      target = inner;
-    } else {
-      // Walk UP to find contenteditable parent (e.g., clicked <p> inside contenteditable div)
-      let parent = el.parentElement;
-      while (parent && parent !== document.body) {
-        if (parent.isContentEditable) { target = parent; break; }
-        parent = parent.parentElement;
-      }
-      // Last resort: use whatever element has focus after the click
-      if (target === el) {
-        const active = document.activeElement;
-        if (active && active !== document.body && active !== el) {
-          target = active;
-        }
-      }
-    }
-  }
-
-  target.focus();
-  // Small delay for React to register focus
-  return new Promise((resolve) => {
-    setTimeout(() => {
-      // Use execCommand('insertText') — fires native events that React's
-      // event delegation listens for, updating internal fiber state.
-      if (target.select) target.select(); // select all to replace existing text
-      const ok = document.execCommand("insertText", false, value);
-
-      if (!ok) {
-        // Fallback for edge cases where execCommand is not supported
-        setNativeValue(target, value);
-        target.dispatchEvent(new InputEvent('input', {
-          bubbles: true, cancelable: true, inputType: 'insertText', data: value
-        }));
-        target.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-
-      // Final fallback: if value still didn't appear, try keyboard events
-      const currentVal = target.value || target.textContent || "";
-      if (!currentVal.includes(value)) {
-        // Simulate keypress events character by character
-        for (const char of value) {
-          target.dispatchEvent(new KeyboardEvent('keydown', { key: char, bubbles: true }));
-          target.dispatchEvent(new KeyboardEvent('keypress', { key: char, bubbles: true }));
-          target.dispatchEvent(new InputEvent('input', {
-            bubbles: true, inputType: 'insertText', data: char
-          }));
-          target.dispatchEvent(new KeyboardEvent('keyup', { key: char, bubbles: true }));
-        }
-      }
-
-      resolve({ status: "done", action_type: "type", value: value,
-                targetTag: target.tagName, targetId: target.id || "" });
-    }, 100);
-  });
-}
-
-function doScroll() {
-  // Scroll down by one viewport height (generic scroll action)
-  window.scrollBy(0, window.innerHeight);
-  return { status: "done", action_type: "scroll" };
-}
-
-function doSelect(el, value) {
-  el.focus();
-  setNativeValue(el, value);
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { status: "done", action_type: "select", value: value };
-}
-
-function doClear(el) {
-  el.focus();
-  setNativeValue(el, '');
-  el.dispatchEvent(new Event('input', { bubbles: true }));
-  el.dispatchEvent(new Event('change', { bubbles: true }));
-  return { status: "done", action_type: "clear" };
-}
-
-function setNativeValue(el, value) {
-  const setter = Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(el), 'value'
-  )?.set;
-  if (setter) {
-    setter.call(el, value);
-  } else {
-    el.value = value;
-  }
-}
-
-// --- Screenshot + Execute ---
-
-async function captureAndExecute(action, stepNum) {
-  const actionType = action.action_type;
-
-  // Wait actions: skip before screenshot (nothing changes during a sleep).
-  if (actionType === "wait") {
-    const result = await executeAction(action);
-    const afterShot = await requestScreenshot();
-    const afterDom = readPageState();
-    result.evidence = {
-      before_screenshot: null,
-      after_screenshot: afterShot,
-      before_dom: null,
-      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-      timestamp: new Date().toISOString(),
-    };
-    return result;
-  }
-
-  // Non-element actions (navigate/verify/scroll) — no highlight needed.
-  // Element-targeting actions go through captureAndExecuteAt() via vision.
-  const beforeShot = await requestScreenshot();
-  const beforeDom = readPageState();
-  const result = await executeAction(action);
-
-  const afterShot = await requestScreenshot();
-  const afterDom = readPageState();
-  result.evidence = {
-    before_screenshot: beforeShot,
-    after_screenshot: afterShot,
-    before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
-    after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-    timestamp: new Date().toISOString(),
-  };
-  return result;
-}
+// --- Screenshot relay ---
 
 function requestScreenshot() {
   return new Promise((resolve) => {
@@ -550,60 +139,6 @@ function requestScreenshot() {
       resolve(resp?.screenshot || null);
     });
   });
-}
-
-// --- Coordinate-Based Actions (Vision V2) ---
-
-async function captureAndExecuteAt(msg) {
-  const x = msg.x, y = msg.y;
-
-  // Validate coordinates are within viewport
-  if (typeof x !== "number" || typeof y !== "number" ||
-      x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) {
-    return { status: "error", note: `Coordinates out of bounds: (${x}, ${y})` };
-  }
-
-  try {
-    const el = document.elementFromPoint(x, y);
-    if (!el) {
-      return { status: "element_not_found", note: `No element at (${x}, ${y})` };
-    }
-
-    const speed = getSpeedSettings();
-    if (speed.highlight > 0) await highlightElement(el);
-    const beforeShot = await requestScreenshot();
-    const beforeDom = readPageState();
-
-    let result;
-    if (msg.type === "click_at") {
-      result = doClick(el);
-      if (speed.highlight > 0) await animateClick(el);
-    } else if (msg.type === "type_at") {
-      doClick(el);  // focus first
-      result = doType(el, msg.value);
-    } else if (msg.type === "select_at") {
-      result = doSelect(el, msg.value);
-    } else if (msg.type === "clear_at") {
-      result = doClear(el);
-    } else {
-      return { status: "error", note: `Unknown coordinate action: ${msg.type}` };
-    }
-
-    removeHighlight(el);
-    await new Promise(r => setTimeout(r, speed.afterAction));
-    const afterShot = await requestScreenshot();
-    const afterDom = readPageState();
-    result.evidence = {
-      before_screenshot: beforeShot,
-      after_screenshot: afterShot,
-      before_dom: { url: beforeDom.url, elementCount: beforeDom.elementCount },
-      after_dom: { url: afterDom.url, elementCount: afterDom.elementCount },
-      timestamp: new Date().toISOString(),
-    };
-    return result;
-  } catch (err) {
-    return { status: "error", note: `captureAndExecuteAt failed: ${err.message}` };
-  }
 }
 
 // ============================================================
@@ -721,4 +256,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
-console.log("[TestRobin] Content script loaded on", window.location.href);
+console.log("[TestRobin] Content script loaded on", window.location.href,
+            "version=" + window.__testrobin_version);
+
+}  // end REQ-473 singleton guard
