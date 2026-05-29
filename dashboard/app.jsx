@@ -376,25 +376,27 @@ function App() {
 
   return (
     <div className="app">
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <img src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }} />
+      {/* REQ-517 — className anchors so the responsive embed CSS in
+          dashboard/index.html can compact the bar at narrow widths. */}
+      <div className="topbar" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
+        <div className="topbar-left" style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+          <img className="topbar-logo" src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }} />
           {selectedApp && (
-            <div style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "14px" }}>
-              <span style={{ color: "#999", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }}>Apps</span>
-              <span style={{ color: "#999" }}>/</span>
-              <span style={{ color: "#0056b3", fontWeight: 600 }}>{selectedApp.name}</span>
+            <div className="topbar-breadcrumb" style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "14px" }}>
+              <span className="topbar-breadcrumb-prefix" style={{ color: "#999", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }}>Apps</span>
+              <span className="topbar-breadcrumb-sep" style={{ color: "#999" }}>/</span>
+              <span className="topbar-app-name" style={{ color: "#0056b3", fontWeight: 600 }}>{selectedApp.name}</span>
             </div>
           )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-          <span title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: sessionCount > 0 ? "#198754" : "#999" }}>
-            <span style={{ width: "8px", height: "8px", borderRadius: "50%", background: sessionCount > 0 ? "#198754" : "#ccc", display: "inline-block" }} />
-            {sessionCount > 0 ? `${sessionCount} session${sessionCount > 1 ? "s" : ""}` : "no session"}
+        <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+          <span className="topbar-session" title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: sessionCount > 0 ? "#198754" : "#999" }}>
+            <span className="topbar-session-dot" style={{ width: "8px", height: "8px", borderRadius: "50%", background: sessionCount > 0 ? "#198754" : "#ccc", display: "inline-block" }} />
+            <span className="topbar-session-label">{sessionCount > 0 ? `${sessionCount} session${sessionCount > 1 ? "s" : ""}` : "no session"}</span>
           </span>
-          <span style={{ color: "#ddd" }}>|</span>
-          <span style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
-          {dbMode && <button className="btn btn-secondary" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
+          <span className="topbar-divider" style={{ color: "#ddd" }}>|</span>
+          <span className="topbar-version" style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
+          {dbMode && <button className="btn btn-secondary topbar-signout" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
       </div>
 
