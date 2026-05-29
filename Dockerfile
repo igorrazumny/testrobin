@@ -34,6 +34,30 @@ RUN mkdir -p /app/data/traces /app/data/datasets /app/data/corrections
 
 ENV PORT=8080
 
+# REQ-522 critical visibility fix 2026-05-29: PYTHONUNBUFFERED=1 +
+# PYTHONIOENCODING=utf-8.
+#
+# Without unbuffered stdout/stderr, Python's logger.info(...) calls
+# stack in the process buffer indefinitely on a long-running WebSocket
+# service (the process never gracefully terminates → buffer never
+# flushes → Cloud Logging never sees a single application log line).
+# Symptom: `gcloud logging logs list` shows NO run.googleapis.com/stdout
+# or /stderr stream for the testrobin service, only /requests.
+#
+# Production consequence (2026-05-29): a step-15 confirmation-loop
+# exhaustion bug went undebuggable because we could not read the
+# REQ-521 step_intent telemetry, the REQ-052 round-by-round AI
+# replies, or any logger.info / logger.warning emitted by the
+# orchestrator. Without them a failing run cannot be diagnosed.
+#
+# Both env vars must be set BEFORE the Python interpreter starts —
+# setting them inside the app is too late. uvicorn's --log-level info
+# is a separate concern (uvicorn's own access logs); the
+# PYTHONUNBUFFERED env governs ALL Python-level writes including the
+# application logger.
+ENV PYTHONUNBUFFERED=1
+ENV PYTHONIOENCODING=utf-8
+
 EXPOSE 8080
 
-CMD ["python", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
+CMD ["python", "-u", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
