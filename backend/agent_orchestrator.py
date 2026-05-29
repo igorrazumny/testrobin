@@ -1490,9 +1490,16 @@ _ACTION_CLICK_TARGETS_RE = re.compile(
 
 # Matrix vocabulary — if any of these appear, force the strict row/column
 # prompt even if the step also has action verbs.  REQ-421 protection.
-# Added ordinal terms (first..fifth) + option/choice/
-# question so semantic matrix steps like "Click the third option for
-# question A" route to the strict prompt even without explicit "row".
+# The production-failure narrowing (2026-05-29) supersedes the earlier expansion:
+# the earlier expansion (ordinals + option/choice/question + bare
+# checkbox/radio button) was TOO broad and routed single CTAs into the
+# unsatisfiable matrix-strict path, exhausting confirmation rounds on
+# bare consent checkboxes. Matrix vocab now keys ONLY on explicit
+# positional words; honest matrix steps must name the structure
+# ("in the X row" / "in column N" / "in the grid").  Implicit matrix
+# steps without positional words (e.g. "Click the third option") now
+# route to ACTION_CLICK — an accepted tradeoff until REQ-457 LLM
+# classifier supersedes.
 _MATRIX_VOCAB_RE = re.compile(
     r"\b("
     r"row|column|cell|grid|matrix|table|"
