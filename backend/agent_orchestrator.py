@@ -1546,7 +1546,17 @@ def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
     regardless — that preserves REQ-518's "round 0 byte-identical to
     pre-REQ-518" guarantee. We pass roundIdx anyway so the extension
     can log it for telemetry parity across paths.
+
+    `step_intent` is intentionally kept in the signature even though it
+    is no longer read: removing
+    it would force caller + 6 test updates without behavioural benefit,
+    and re-adding it later as a rotation gate would just re-introduce
+    the exact bug REQ-518 fixed. Keeping the param + a comment is
+    the lowest-blast-radius signal that "intent does not gate rotation;
+    don't try to re-narrow it here."
     """
+    # step_intent: intentionally unused per REQ-518 (see docstring).
+    _ = step_intent  # silence static analyzers without changing arity
     return {
         "type": "show_marker",
         "step": sub_step,
