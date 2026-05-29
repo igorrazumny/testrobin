@@ -170,28 +170,26 @@ class TestMatrixRoutesToOther:
     def test_rating_stars(self):
         assert _classify_step_intent("Click the 2nd star (rating 2)") == "OTHER"
 
-    def test_ordinal_third_option_for_question(self):
-        # Semantic matrix steps without explicit "row" or
-        # "column" still route to OTHER via the expanded vocabulary list.
+    def test_ordinal_third_option_in_explicit_row(self):
+        # REQ-521 demo-fix: bare ordinals + 'option' + 'question'
+        # removed from matrix vocab. Matrix steps MUST now name the
+        # positional structure explicitly ("in the X row" / "in column N").
+        # The previous over-broad routing falsely captured single CTAs
+        # like "Click the first 'Next' button" → matrix-strict → exhaust.
         assert _classify_step_intent(
-            "Click the third option for question A"
+            "Click the third option in the question A row"
         ) == "OTHER"
 
-    def test_ordinal_second_answer(self):
-        assert _classify_step_intent("Click the second answer option") == "OTHER"
-
-    def test_question_keyword_alone(self):
-        assert _classify_step_intent("Click question 5") == "OTHER"
-
-    def test_radio_button_phrase(self):
-        # 'radio button' is matrix vocab even though 'button' alone is an
-        # action target.  Matrix vocab wins.
-        assert _classify_step_intent("Click the 'Other:' radio button") == "OTHER"
-
-    def test_checkbox_keyword(self):
-        # Bare 'checkbox' is matrix vocab.
+    def test_explicit_column_matrix_step(self):
         assert _classify_step_intent(
-            "Click the checkbox labeled Accept Terms"
+            "Select the checkbox in the Monthly column for question 3"
+        ) == "OTHER"
+
+    def test_grid_keyword(self):
+        # 'grid' is one of the four positional words (row|column|grid|matrix)
+        # that remain as honest matrix triggers.
+        assert _classify_step_intent(
+            "Click the Rarely cell in the familiarity grid"
         ) == "OTHER"
 
 
@@ -276,3 +274,65 @@ class TestNarrowedActionTargets:
 
     def test_link_still_qualifies(self):
         assert _classify_step_intent("Click the help link") == "ACTION_CLICK"
+
+
+class TestDemoFix:
+    """REQ-521 production-failure regression guard.
+
+    On 2026-05-29 the deployed v0.1.0.18 build exhausted 9 confirmation
+    rounds on step 14 (no click_at, run finished). Root cause: bare
+    `checkbox` + ordinals + `option`/`choice`/`question` in
+    _MATRIX_VOCAB_RE routed a single CTA checkbox into the matrix-strict
+    path. The strict prompt asks for row+column evidence; a standalone
+    checkbox has no row or column → orchestrator rejects the confirm
+    every round → 9 rounds exhaust → no click.
+
+    These cases lock the new routing: single CTA goes ACTION_CLICK;
+    matrix safety is preserved by explicit positional words only.
+    """
+
+    def test_bare_checkbox_is_action_click(self):
+        # The exact failure shape from step 14 production run 2026-05-29.
+        assert _classify_step_intent(
+            "Click the 'I agree' checkbox"
+        ) == "ACTION_CLICK"
+
+    def test_consent_checkbox_with_button_target(self):
+        # 'Accept' is also a target word — would have classified as
+        # ACTION_CLICK if the bare 'checkbox' veto were lifted.
+        assert _classify_step_intent(
+            "Click the checkbox labeled Accept Terms"
+        ) == "ACTION_CLICK"
+
+    def test_bare_radio_button_is_action_click(self):
+        # 'radio button' contains 'button' which IS an action target.
+        # Previously matrix-veto'd via 'radio button' vocab; the fix
+        # lets the action target win.
+        assert _classify_step_intent(
+            "Click the 'Other:' radio button"
+        ) == "ACTION_CLICK"
+
+    def test_choose_option_to_clear_the_form(self):
+        # Hypothesized "Clear form" failure: natural-language phrasing
+        # 'Choose the option to clear the form' previously got vetoed by
+        # 'option' AND missed the original 'clear\s+form' regex because
+        # of the inserted 'the'. The fix removes the veto AND
+        # expands the target to 'clear(?:\s+the)?\s+form'.
+        assert _classify_step_intent(
+            "Choose the option to clear the form"
+        ) == "ACTION_CLICK"
+
+    # REQ-421 safety preservation — bake explicit row/column words into
+    # the matrix steps. These cases verify the safety contract still
+    # holds for HONEST matrix steps (the ones a user
+    # actually writes).
+
+    def test_explicit_row_still_routes_matrix(self):
+        assert _classify_step_intent(
+            "Click the 'Rarely' checkbox in the DCA row"
+        ) == "OTHER"
+
+    def test_explicit_column_still_routes_matrix(self):
+        assert _classify_step_intent(
+            "Select the first option in column 3"
+        ) == "OTHER"

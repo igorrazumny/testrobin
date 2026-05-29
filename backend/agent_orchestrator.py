@@ -1470,10 +1470,19 @@ _ACTION_CLICK_TARGETS_RE = re.compile(
     r"\b("
     r"next|previous|prev|back|continue|done|finish|"
     r"submit|send|save|cancel|close|dismiss|"
-    r"clear\s+form|clear|reset|"
+    r"clear(?:\s+the)?\s+form|clear|reset|"
     r"ok|okay|confirm|accept|decline|reject|"
     r"sign\s*in|sign\s*up|log\s*in|login|logout|sign\s*out|"
     r"apply|update|create|add|delete|remove|edit|"
+    # REQ-521 demo-fix: ADDED `checkbox` and `radio button`
+    # as action targets — they were ONLY in matrix vocab before, which
+    # meant a step like "Click the 'I agree' checkbox" failed BOTH
+    # vetoes (no row/column word OR no target word). With matrix
+    # vocab no longer claiming bare `checkbox`, it must qualify here
+    # as a target instead. Honest matrix checkbox steps still route
+    # OTHER via the explicit "in the X row" / "column N" structural
+    # words; this only catches the bare CTA case.
+    r"checkbox|radio\s+button|"
     r"button|link"
     r")\b",
     re.IGNORECASE,
@@ -1490,10 +1499,19 @@ _MATRIX_VOCAB_RE = re.compile(
     r"scale\s+of|"
     r"rating|stars?|rate(?:\s+the)?|"
     r"\d+\s*(?:out\s*of|/)\s*\d+|"
-    r"\bnth\b|"
-    r"radio\s+button|checkbox|"
-    r"first|second|third|fourth|fifth|"
-    r"option|choice|question"
+    r"\bnth\b"
+    # REQ-521 demo-fix: REMOVED `radio button`, `checkbox`, ordinals
+    # (first..fifth), `option`, `choice`, `question`.  Production failure
+    # 2026-05-29 step 14 — bare "Click the X checkbox" routed to OTHER
+    # (matrix-strict), the AI could not satisfy the row/column gate on
+    # a standalone checkbox, 9 rounds exhausted, run finished without
+    # click_at. These vocab words match too broadly: a single CTA
+    # checkbox / radio / "first Next button" / "Choose the option to
+    # clear the form" all got swept into the matrix path. REQ-421
+    # row/column safety remains protected by the explicit positional
+    # words (row|column|cell|grid|matrix|table|scale\s+of) which DO
+    # appear in any honest matrix step. REQ-457 LLM classifier
+    # eventually supersedes this entirely.
     r")\b",
     re.IGNORECASE,
 )
