@@ -41,15 +41,23 @@
        because older Intel graphics on the tester's Windows
        laptop ghost/paint-trail with position:sticky inside overflow:auto
        inside iframe. */
-    body.embed .topbar { flex-wrap:wrap; gap:8px; }
+    /* min-width:0 is layout-invariant — it must apply at every embed
+       viewport so the ellipsis cascade is ready when it's needed.  It
+       does NOT change wide-mode rendering (the children only shrink
+       when there's pressure to). Safe to keep outside the @media.
+       Intermediate flex container also needs
+       min-width:0 or the flexbox 'auto' default keeps the child at
+       intrinsic width and the ellipsis never engages. */
     body.embed .topbar-left { min-width:0; }
-    /* Intermediate flex container also needs min-width:0
-       or the flexbox 'auto' default keeps the child at intrinsic width and
-       the ellipsis never engages. Without this both .topbar-left AND
-       .topbar-breadcrumb must allow shrinkage for the cascade to work. */
     body.embed .topbar-breadcrumb { min-width:0; }
     body.embed .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
     @media (max-width: 720px) {
+      /* flex-wrap + gap had leaked into global
+         body.embed .topbar, altering wrap behavior at WIDE embed
+         viewports.  REQ-517 scope is "Step 1 responsive top-bar at
+         narrow viewports" — move both rules inside the @media so
+         wide embed mode keeps its original single-line layout. */
+      body.embed .topbar { flex-wrap:wrap; gap:8px; }
       body.embed .topbar-logo { height:36px !important; }
       body.embed .topbar-breadcrumb-prefix,
       body.embed .topbar-breadcrumb-sep,
