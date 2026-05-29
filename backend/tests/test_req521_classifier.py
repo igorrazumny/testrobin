@@ -353,27 +353,41 @@ class TestDemoFix:
         # Ordinals no longer matrix-veto; "button" is a target.
         assert _classify_step_intent("Click the third button") == "ACTION_CLICK"
 
-    def test_implicit_matrix_step_known_regression(self):
-        # Documented tradeoff: a step like "Click the third option"
-        # — semantically a matrix step but with no explicit positional
-        # word — now routes to ACTION_CLICK. This IS a regression from
-        # the expanded matrix vocab but a deliberate one: the
-        # bare-CTA failure mode it caused in production was worse than
-        # this known edge case. REQ-457 LLM classifier eventually fixes
-        # both directions properly. Locking the current behavior so a
-        # future agent doesn't "fix" it by re-adding the over-broad vocab.
+    def test_third_option_routes_other_via_no_target(self):
+        # "Click the third option" still routes to OTHER, but
+        # NOT because matrix vocab claims it (it doesn't anymore — `option`
+        # was removed). It routes OTHER via the no-target fallback because
+        # 'option' isn't in action targets either. Locking this so a future
+        # agent doesn't accidentally re-introduce 'option' as either a
+        # target or matrix vocab and break the no-target safety net.
         assert _classify_step_intent("Click the third option") == "OTHER"
-        # ↑ This still routes OTHER because "option" is not in action
-        # targets either — falls through to no-target reason. The
-        # known-regression case is "Click the third checkbox"
-        # (below) where the target word saves it from OTHER.
 
-    def test_implicit_matrix_third_checkbox_now_action(self):
-        # The actual regression: "Click the third checkbox" now ACTION_CLICK.
-        # Previously matrix-veto'd via 'third' + 'checkbox'. Now both veto
-        # sources are gone and "checkbox" qualifies as a target.
-        # A case to be aware of: any matrix step that
-        # users write loosely (ordinal + bare control, no row/column word)
-        # bypasses REQ-421 protection. Practical mitigation = user-author
-        # convention; mechanical mitigation = REQ-457.
+    def test_third_checkbox_is_the_real_known_regression(self):
+        # THIS is the actual regression case worth knowing about:
+        # 'checkbox' IS in action targets (added so bare consent
+        # checkboxes route ACTION_CLICK). Combined with 'third' no longer
+        # forcing OTHER via matrix vocab, this means a user who writes a
+        # positional matrix step ('Click the third checkbox') bypasses
+        # REQ-421 row/column protection.
+        #
+        # Per the decision of 2026-05-29 and the architecture notes, "Test Authoring
+        # Principle": this is acceptable because positional matrix steps
+        # are anti-patterns. Real test authors write semantically
+        # ("Click Rarely for the DCA question"), which contains neither
+        # 'checkbox' nor any ordinal — and routes OTHER cleanly via
+        # no-target. The regression only affects an anti-pattern grammar.
+        # REQ-457 LLM classifier obsoletes the whole regex entirely.
         assert _classify_step_intent("Click the third checkbox") == "ACTION_CLICK"
+
+    def test_semantic_matrix_step_routes_other_cleanly(self):
+        # The honest matrix-step grammar per ARCHITECTURE.md: 'For
+        # <question> the answer is <value>' OR 'Click <value> for
+        # <question>'. Neither names a widget (checkbox/radio) nor a
+        # position (third/fourth). The classifier routes OTHER via the
+        # no-target fallback — which is exactly the right answer for
+        # matrix safety. The matrix-strict prompt then asks the AI for
+        # row + column evidence, which it can produce by reading the
+        # question + answer labels off the screenshot.
+        assert _classify_step_intent(
+            "Click Rarely for the DCA question"
+        ) == "OTHER"
