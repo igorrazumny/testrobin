@@ -1405,6 +1405,13 @@ def _scroll_position_suffix(data: dict, direction: str) -> str:
             return ""  # no denominator → no suffix
         if not isinstance(pos, (int, float)):
             return ""
+        # when the page is no taller than the viewport,
+        # there is nothing to scroll. Return no suffix rather than
+        # reporting at_top on an unscrollable page (the JS cascade would
+        # report SCROLL_NO_PROGRESS in this case, so this branch is a
+        # safety net for payloads that bypass the cascade).
+        if page <= vp:
+            return ""
         scrollable = max(1, page - vp)
         # at_top / at_bottom take precedence over pos= rendering so the
         # AI gets the cleanest semantic signal.
@@ -1427,6 +1434,9 @@ def _scroll_position_suffix(data: dict, direction: str) -> str:
     if not isinstance(vp, (int, float)) or vp <= 0:
         return ""
     if not isinstance(pos, (int, float)):
+        return ""
+    # see vertical branch comment.
+    if page <= vp:
         return ""
     scrollable = max(1, page - vp)
     if pos <= 1:

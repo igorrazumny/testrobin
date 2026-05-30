@@ -87,10 +87,22 @@ class TestPositionSuffixVertical:
         assert _scroll_position_suffix(data, "up") == " pos=75%"
 
     def test_page_smaller_than_viewport_no_suffix(self):
-        # pageHeight <= viewportHeight → scrollable=max(1,negative)=1.
-        # scrollY can only be 0 in this case (no scrolling possible).
+        # pageHeight <= viewportHeight means nothing
+        # to scroll. The helper now returns "" (no suffix) instead of
+        # " at_top" which contradicted the test name and would have
+        # confused the AI on the rare path where the JS cascade fails
+        # to short-circuit such pages with SCROLL_NO_PROGRESS.
         data = {"scrollY": 0, "pageHeight": 500, "viewportHeight": 1000}
-        assert _scroll_position_suffix(data, "down") == " at_top"
+        assert _scroll_position_suffix(data, "down") == ""
+
+    def test_page_equal_to_viewport_no_suffix(self):
+        # Boundary: page == viewport → no scrolling possible.
+        data = {"scrollY": 0, "pageHeight": 1000, "viewportHeight": 1000}
+        assert _scroll_position_suffix(data, "down") == ""
+
+    def test_page_smaller_than_viewport_horizontal_no_suffix(self):
+        data = {"scrollX": 0, "pageWidth": 500, "viewportWidth": 1000}
+        assert _scroll_position_suffix(data, "right") == ""
 
     def test_missing_viewportheight_returns_empty_back_compat(self):
         # Old extension didn't send viewportHeight → graceful degradation.
