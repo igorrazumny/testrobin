@@ -16,12 +16,17 @@ from backend.agent_orchestrator import (
 
 
 class TestBuildShowMarkerMsg:
-    """show_marker WS payload construction.
+    """REQ-518 (2026-05-29) — show_marker WS payload construction now
+    passes roundIdx unconditionally for ALL intents.
 
-    ACTION_CLICK must include roundIdx (so content.js rotates color/style);
-    OTHER (matrix) must OMIT roundIdx so content.js defaults to v0 (red
-    dashed ring + crosshair) every round, preserving the REQ-421 row/col
-    visual anchor.
+    The original ACTION_CLICK-only conditional was an un-requested scope
+    limit ("preserve REQ-421's red anchor on matrix") that caused the
+    work-laptop step-15 production failure: matrix path stayed on v0
+    (red ring) every round, and on a red-when-selected checkbox the
+    marker became visually indistinguishable. Decision 2026-05-29:
+    all paths rotate, all 5 variants. content.js still renders round 0
+    as v0 to preserve REQ-518's 'round 0 byte-identical to pre-REQ-518'
+    guarantee; the payload always carries roundIdx for telemetry parity.
     """
 
     def test_action_click_includes_round_idx(self):
@@ -35,7 +40,10 @@ class TestBuildShowMarkerMsg:
         assert msg["y"] == 300
         assert msg["roundIdx"] == 2
 
-    def test_other_matrix_omits_round_idx(self):
+    def test_other_matrix_includes_round_idx(self):
+        # REQ-518: was omits_round_idx; now includes so the
+        # matrix path rotates through the 5-variant palette and
+        # red-on-red collisions resolve on later rounds.
         msg = _build_show_marker_msg(
             sub_step=2000, css_x=500, css_y=600,
             step_intent="OTHER", round_idx=3,
@@ -44,26 +52,50 @@ class TestBuildShowMarkerMsg:
         assert msg["step"] == 2000
         assert msg["x"] == 500
         assert msg["y"] == 600
-        assert "roundIdx" not in msg
+        assert msg["roundIdx"] == 3
 
     def test_action_click_round_0_still_includes_round_idx(self):
-        # Round 0 = v0 = red dashed ring (same visual as matrix path's
-        # default), but the payload still carries roundIdx so the extension
-        # can log telemetry and so later rounds receive 1, 2, 3, 4.
+        # Round 0 = v0 = red dashed ring (rendered by content.js). The
+        # payload always carries roundIdx so the extension can log it
+        # for telemetry and so later rounds receive 1, 2, 3, 4.
         msg = _build_show_marker_msg(
             sub_step=0, css_x=0, css_y=0,
             step_intent="ACTION_CLICK", round_idx=0,
         )
         assert msg["roundIdx"] == 0
 
-    def test_unknown_intent_treated_as_matrix(self):
-        # Defensive: a future step_intent we haven't taught the helper
-        # defaults to the safer matrix path (omit roundIdx, force v0).
+    def test_other_matrix_round_0_also_includes_round_idx(self):
+        # REQ-518: matrix path round 0 must also carry roundIdx.
+        # content.js still renders v0 for round 0; the payload is for
+        # telemetry parity across paths.
+        msg = _build_show_marker_msg(
+            sub_step=2000, css_x=500, css_y=600,
+            step_intent="OTHER", round_idx=0,
+        )
+        assert msg["roundIdx"] == 0
+
+    def test_other_matrix_round_4_includes_round_idx(self):
+        # REQ-518: explicit coverage for round_idx=4 on matrix
+        # path (the v4 variant — orange dashed ring). Verifies the
+        # rotation actually reaches the end of the palette for
+        # matrix steps.
+        msg = _build_show_marker_msg(
+            sub_step=2000, css_x=500, css_y=600,
+            step_intent="OTHER", round_idx=4,
+        )
+        assert msg["roundIdx"] == 4
+
+    def test_unknown_intent_also_includes_round_idx(self):
+        # REQ-518: a future intent string we haven't taught the
+        # helper STILL gets roundIdx (no allowlist). content.js's
+        # missing/invalid roundIdx fallback to v0 is the safety net,
+        # not a backend allowlist. This is the exact lesson from the
+        # work-laptop step-15 production failure.
         msg = _build_show_marker_msg(
             sub_step=3000, css_x=100, css_y=200,
             step_intent="FUTURE_INTENT", round_idx=4,
         )
-        assert "roundIdx" not in msg
+        assert msg["roundIdx"] == 4
 
 
 

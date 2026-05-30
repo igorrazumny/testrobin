@@ -170,9 +170,13 @@ async def test_matrix_path_no_crash(monkeypatch):
         iteration=3,
     )
     assert result["confirmed"] is True
-    # Matrix path must OMIT roundIdx so content.js defaults to v0
-    # (red dashed ring + crosshair) per the fix.
+    # REQ-518 (2026-05-29): matrix path now
+    # INCLUDES roundIdx so it rotates through the 5-variant palette and
+    # red-on-red collisions resolve on later rounds. content.js still
+    # renders v0 for round 0 to preserve the REQ-518 'round 0 byte-
+    # identical to pre-REQ-518' guarantee; the payload always carries
+    # roundIdx for telemetry parity.
     show_marker_calls = [c.args[0] for c in ws_send.call_args_list
                          if c.args[0].get("type") == "show_marker"]
     assert show_marker_calls
-    assert "roundIdx" not in show_marker_calls[0]
+    assert show_marker_calls[0]["roundIdx"] == 0

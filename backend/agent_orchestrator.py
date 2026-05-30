@@ -1527,18 +1527,43 @@ _MATRIX_VOCAB_RE = re.compile(
 def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
                            step_intent: str, round_idx: int) -> dict:
     """REQ-518 unit-testable extraction of the show_marker WS
-    payload construction. ACTION_CLICK gets `roundIdx` so content.js
-    rotates through the 5-variant palette; OTHER (matrix) omits it so
-    content.js defaults to v0 (red dashed ring + crosshair) every round,
-    preserving the REQ-421 row/column visual anchor.
+    payload construction.
 
-    Extracted so pytest can prove the intent-dependent contract without
-    spinning up the full _confirm_click_position async I/O graph.
+    REQ-518 (2026-05-29): pass `roundIdx`
+    unconditionally for ALL step intents. The original conditional
+    (ACTION_CLICK only) was an un-requested scope limit —
+    "preserve REQ-421's red anchor on matrix" — which made the matrix
+    path silently fail on red-when-selected checkboxes (red marker on
+    red checkbox = invisible). Decision: all paths rotate, all 5
+    variants in the palette. v3 (green crosshair, no ring) included
+    despite the missing ring on dense grids — single palette is
+    architecturally cleaner, and if a round burns on v3 the next round
+    moves to v4 which has the ring. content.js handles missing /
+    invalid roundIdx by defaulting to v0, so this stays safe for
+    future intent strings we haven't taught the helper.
+
+    Note: content.js renders round 0 as v0 (red dashed ring + crosshair)
+    regardless — that preserves REQ-518's "round 0 byte-identical to
+    pre-REQ-518" guarantee. We pass roundIdx anyway so the extension
+    can log it for telemetry parity across paths.
+
+    `step_intent` is intentionally kept in the signature even though it
+    is no longer read: removing
+    it would force caller + 6 test updates without behavioural benefit,
+    and re-adding it later as a rotation gate would just re-introduce
+    the exact bug REQ-518 fixed. Keeping the param + a comment is
+    the lowest-blast-radius signal that "intent does not gate rotation;
+    don't try to re-narrow it here."
     """
-    msg = {"type": "show_marker", "step": sub_step, "x": css_x, "y": css_y}
-    if step_intent == "ACTION_CLICK":
-        msg["roundIdx"] = round_idx
-    return msg
+    # step_intent: intentionally unused per REQ-518 (see docstring).
+    _ = step_intent  # silence static analyzers without changing arity
+    return {
+        "type": "show_marker",
+        "step": sub_step,
+        "x": css_x,
+        "y": css_y,
+        "roundIdx": round_idx,
+    }
 
 
 def _accept_confirm_verdict(step_intent: str, row_match: bool, col_match: bool) -> bool:
