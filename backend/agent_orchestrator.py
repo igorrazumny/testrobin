@@ -1382,31 +1382,37 @@ def _scroll_position_suffix(data: dict, direction: str) -> str:
     """REQ-524 A: render the page-position telemetry suffix.
 
     Returns ' pos=N%' / ' at_bottom' / ' at_top' (with a leading space),
-    or '' if the extension didn't send pageWidth/pageHeight (back-compat
-    with pre-REQ-524 extensions that haven't been reloaded yet).
+    or '' if the extension didn't send the required dimension keys
+    (back-compat with pre-REQ-524 extensions that haven't been reloaded
+    yet, AND with the REQ-524 container-scroll path which intentionally
+    omits these keys).
+
+    The denominator is `pageHeight - viewportHeight`
+    (the scrollable range), NOT `pageHeight - 1`. In real browsers
+    `scrollY` maxes out at `pageHeight - innerHeight`; using `pageHeight`
+    as denominator structurally never reaches 100% on a real page.
+    Requires the extension to send `viewportHeight` / `viewportWidth`;
+    when absent (old extension or container path) the helper degrades
+    to no suffix.
     """
     if direction in ("up", "down"):
         page = data.get("pageHeight")
+        vp = data.get("viewportHeight")
         pos = data.get("scrollY")
-        # The viewport-height isn't in the payload, but the orchestrator
-        # also receives it from take_screenshot (`viewport.height`). For
-        # the scroll-result summary we approximate the addressable scroll
-        # range as max(1, pageHeight - viewport_estimate). Without the
-        # exact viewport here we fall back to the conservative
-        # (pageHeight - 1) which only matters for the edge case where
-        # pageHeight == viewport (no scrolling possible) — in that case
-        # we still want to report at_bottom / at_top correctly.
         if not isinstance(page, (int, float)) or page <= 0:
             return ""
+        if not isinstance(vp, (int, float)) or vp <= 0:
+            return ""  # no denominator → no suffix
         if not isinstance(pos, (int, float)):
             return ""
+        scrollable = max(1, page - vp)
         # at_top / at_bottom take precedence over pos= rendering so the
         # AI gets the cleanest semantic signal.
         if pos <= 1:
             return " at_top"
-        if pos + 1 >= page:
+        if pos + 1 >= scrollable:
             return " at_bottom"
-        pct = round(pos / max(1, page - 1) * 100)
+        pct = round(pos / scrollable * 100)
         if pct >= 99:
             return " at_bottom"
         if pct <= 1:
@@ -1414,16 +1420,20 @@ def _scroll_position_suffix(data: dict, direction: str) -> str:
         return f" pos={pct}%"
     # Horizontal symmetric.
     page = data.get("pageWidth")
+    vp = data.get("viewportWidth")
     pos = data.get("scrollX")
     if not isinstance(page, (int, float)) or page <= 0:
         return ""
+    if not isinstance(vp, (int, float)) or vp <= 0:
+        return ""
     if not isinstance(pos, (int, float)):
         return ""
+    scrollable = max(1, page - vp)
     if pos <= 1:
         return " at_left"
-    if pos + 1 >= page:
+    if pos + 1 >= scrollable:
         return " at_right"
-    pct = round(pos / max(1, page - 1) * 100)
+    pct = round(pos / scrollable * 100)
     if pct >= 99:
         return " at_right"
     if pct <= 1:

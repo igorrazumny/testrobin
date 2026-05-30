@@ -305,9 +305,14 @@ async function _trScrollCascade(msg) {
         changed: true, method: usedSnap ? "window-snap" : "window",
         scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
         deltaX: window.scrollX - windowBeforeX, deltaY: window.scrollY - windowBeforeY,
-        // REQ-524 A: page dimensions in the payload so the orchestrator can
-        // compute scroll position % and surface it to the AI's next prompt.
-        pageWidth, pageHeight,
+        // REQ-524 A: page + viewport dimensions in the payload so the
+        // orchestrator can compute scroll position % using the correct
+        // denominator (pageHeight - viewportHeight).
+        // The earlier payload only included pageHeight/pageWidth, forcing
+        // the backend to fall back to pageHeight-1 as a denominator, which
+        // structurally never reports at_bottom on real pages (where scrollY
+        // maxes out at pageHeight - innerHeight).
+        pageWidth, pageHeight, viewportWidth: vw, viewportHeight: vh,
       },
     });
     return;
@@ -324,6 +329,16 @@ async function _trScrollCascade(msg) {
       ? Math.abs(el.scrollTop - beforeTop) > TR_SCROLL_THRESHOLD_PX
       : Math.abs(el.scrollLeft - beforeLeft) > TR_SCROLL_THRESHOLD_PX;
     if (containerChanged) {
+      // REQ-524 A: container scrolls do NOT change
+      // window.scrollY, so sending document-level pageHeight + the
+      // unchanged window scrollY would make the backend report
+      // pos=0%/at_top repeatedly while the container actually scrolls
+      // to its bottom. Omit pageWidth/pageHeight/viewport* from this
+      // payload — the backend's _scroll_position_suffix gracefully
+      // degrades to no suffix when those keys are absent. Properly
+      // computing container-scroll percentages (using el.scrollHeight /
+      // el.clientHeight / el.scrollTop) is intentionally out of REQ-524
+      // scope; deltaY still surfaces forward progress.
       chrome.runtime.sendMessage({
         source: "content", type: "scroll_result", step,
         data: {
@@ -331,13 +346,6 @@ async function _trScrollCascade(msg) {
           containerTag: el.tagName, containerProbe: probe.label,
           scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
           deltaX: el.scrollLeft - beforeLeft, deltaY: el.scrollTop - beforeTop,
-          // REQ-524 A: page dimensions for pos% telemetry, same as the
-          // window-scroll path. Note: container scroll percentages would
-          // ideally use the container's scrollHeight/clientHeight, not the
-          // document's — but the document-level numbers are still useful
-          // for the orchestrator's "near end of page" heuristic and the
-          // delta on the container is already in the payload.
-          pageWidth, pageHeight,
         },
       });
       return;
