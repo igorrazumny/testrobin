@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,6 +18,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Optional
 from pydantic import BaseModel, Field
+
+print("REQ-526-PROBE startup", file=sys.stderr, flush=True)  # TODO: remove after REQ-526 verified in prod logs
+logging.basicConfig(level=logging.INFO, force=True)  # REQ-526: override uvicorn root handler
+logger = logging.getLogger("testrobin")
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import vision_locate
@@ -31,9 +36,6 @@ from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
 from backend.traces import export_traces, get_trace, save_trace, trace_stats
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("testrobin")
 
 # REQ-470 URL-scheme classification for injection_failed messages.
 # - Restricted schemes (chrome://, devtools://, data:, etc.) = TargetError
@@ -716,149 +718,12 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
     return result
 
 
-@app.get("/applications/{app_id}/test-cases")
-def list_test_cases(app_id: str, authorization: str = Header(None)):
-    """List test cases for an application."""
-    from backend.db import use_db, get_db
-    from backend.auth_local import get_current_user
-    if not use_db():
-        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
-
-    user = get_current_user(authorization)
-    from backend.db.models import TestCase
-    db = next(get_db())
-    try:
-        cases = db.query(TestCase).filter_by(
-            app_id=app_id, org_id=user.org_id,
-        ).order_by(TestCase.created_at.desc()).all()
-        return {"test_cases": [tc.to_dict() for tc in cases]}
-    finally:
-        db.close()
-
-
-@app.get("/test-cases/{test_case_id}")
-def get_test_case(test_case_id: str, authorization: str = Header(None)):
-    """Get a single test case by ID."""
-    from backend.db import use_db, get_db
-    from backend.auth_local import get_current_user
-    if not use_db():
-        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
-
-    user = get_current_user(authorization)
-    from backend.db.models import TestCase
-    db = next(get_db())
-    try:
-        tc = db.query(TestCase).filter_by(
-            id=test_case_id, org_id=user.org_id,
-        ).first()
-        if not tc:
-            return JSONResponse(status_code=404, content={"error": "Test case not found"})
-        return tc.to_dict()
-    finally:
-        db.close()
-
-
-class UpdateTestCaseRequest(BaseModel):
-    title: str = None
-    steps: list[dict] = None
-    recompile: bool = False
-
-
-@app.put("/test-cases/{test_case_id}")
-def update_test_case(test_case_id: str, req: UpdateTestCaseRequest,
-                     authorization: str = Header(None)):
-    """Update a test case's title and/or steps, optionally recompile."""
-    from backend.db import use_db, get_db
-    from backend.auth_local import get_current_user
-    if not use_db():
-        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
-
-    user = get_current_user(authorization)
-    from backend.db.models import TestCase
-    db = next(get_db())
-    try:
-        tc = db.query(TestCase).filter_by(
-            id=test_case_id, org_id=user.org_id,
-        ).first()
-        if not tc:
-            return JSONResponse(status_code=404, content={"error": "Test case not found"})
-
-        if req.title is not None:
-            tc.title = req.title
-        if req.steps is not None:
-            tc.steps = req.steps
-            if req.recompile:
-                compiled = compile_steps(req.steps)
-                tc.compiled_actions = compiled
-                tc.status = "compiled"
-        tc.version = (tc.version or 1) + 1
-        db.commit()
-        db.refresh(tc)
-        from backend.audit import log_action
-        log_action(db, user.org_id, user.id, "update_test_case", "test_case", tc.id,
-                   detail={"version": tc.version})
-        return tc.to_dict()
-    finally:
-        db.close()
-
-
-@app.delete("/test-cases/{test_case_id}")
-def delete_test_case(test_case_id: str, authorization: str = Header(None)):
-    """Delete a test case."""
-    from backend.db import use_db, get_db
-    from backend.auth_local import get_current_user
-    if not use_db():
-        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
-
-    user = get_current_user(authorization)
-    from backend.db.models import TestCase
-    db = next(get_db())
-    try:
-        tc = db.query(TestCase).filter_by(
-            id=test_case_id, org_id=user.org_id,
-        ).first()
-        if not tc:
-            return JSONResponse(status_code=404, content={"error": "Test case not found"})
-        from backend.audit import log_action
-        log_action(db, user.org_id, user.id, "delete_test_case", "test_case", tc.id)
-        db.delete(tc)
-        db.commit()
-        return {"deleted": True}
-    finally:
-        db.close()
-
-
-class GenerateRequest(BaseModel):
-    requirements: str
-
-
-@app.post("/test-cases/generate")
-def generate_from_requirements(req: GenerateRequest):
-    """Generate test cases from user requirements text (TR-601)."""
-    result = generate_test_cases(req.requirements)
-    if "error" in result:
-        return result
-    logger.info("Generated %d test cases from requirements (%s)",
-                result["count"], result["source"])
-    return result
-
-
-class GapAnalysisRequest(BaseModel):
-    requirements: str
-    test_cases: list[dict]
-
-
-@app.post("/test-cases/gaps")
-def analyze_test_gaps(req: GapAnalysisRequest):
-    """Analyze coverage gaps between requirements and existing tests (TR-602)."""
-    result = analyze_gaps(req.requirements, req.test_cases)
-    if "error" in result:
-        return result
-    logger.info("Gap analysis: %d requirements, %d%% covered (%s)",
-                result["summary"]["total_requirements"],
-                result["summary"]["coverage_pct"],
-                result.get("source", "unknown"))
-    return result
+# REQ-530: test-case CRUD + generate + gaps routes moved to
+# backend/routes/test_cases.py. Routes mount at the same paths with
+# byte-identical bodies; no API contract change. Reduces main.py under the
+# 1500-line file cap. Frontend dashboard/app.jsx refactor is REQ-520, separate.
+from backend.routes.test_cases import router as test_cases_router
+app.include_router(test_cases_router)
 
 
 class BrainstormRequest(BaseModel):
