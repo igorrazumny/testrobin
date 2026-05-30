@@ -1439,10 +1439,22 @@ def test_req435_tools_for_type_step_returns_type_subset(monkeypatch):
 
 def test_req435_tools_for_wait_step_returns_wait_subset(monkeypatch):
     """REQ-435 + REQ-528: wait steps get wait + done + stuck.
-    get_focused_element was removed in REQ-528 (vision-only architecture)."""
+    The legacy DOM-focus tool was removed in REQ-528 (vision-only architecture)."""
     monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
     from backend.agent_orchestrator import _tools_for_step
     tools = _tools_for_step("2. Wait for the form to load")
+    names = {t["function"]["name"] for t in tools}
+    assert names == {"wait", "done", "stuck"}
+
+
+def test_req435_tools_for_verify_step_returns_verify_subset(monkeypatch):
+    """REQ-435 + REQ-528: verify steps get wait + done + stuck.
+    Symmetric coverage with the wait-profile test,
+    so future tool-profile edits can't silently
+    re-introduce a DOM tool to the verify path."""
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
+    from backend.agent_orchestrator import _tools_for_step
+    tools = _tools_for_step("4. Verify the user is logged in")
     names = {t["function"]["name"] for t in tools}
     assert names == {"wait", "done", "stuck"}
 
