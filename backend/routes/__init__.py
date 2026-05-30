@@ -1,4 +1,4 @@
-"""REQ-520: route module split.
+"""REQ-530: route module split.
 
 backend/main.py exceeded the 1500-line file cap. Routes are being extracted
 into per-domain modules under backend/routes/. Each module defines an

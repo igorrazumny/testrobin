@@ -19,7 +19,7 @@ from fastapi.staticfiles import StaticFiles
 from typing import Optional
 from pydantic import BaseModel, Field
 
-print("REQ-526-PROBE", file=sys.stderr, flush=True)  # see commit message
+print("REQ-526-PROBE startup", file=sys.stderr, flush=True)  # TODO: remove after REQ-526 verified in prod logs
 logging.basicConfig(level=logging.INFO, force=True)  # REQ-526: override uvicorn root handler
 logger = logging.getLogger("testrobin")
 
@@ -718,10 +718,10 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
     return result
 
 
-# REQ-520: test-case CRUD + generate + gaps routes moved to
+# REQ-530: test-case CRUD + generate + gaps routes moved to
 # backend/routes/test_cases.py. Routes mount at the same paths with
 # byte-identical bodies; no API contract change. Reduces main.py under the
-# 1500-line file cap.
+# 1500-line file cap. Frontend dashboard/app.jsx refactor is REQ-520, separate.
 from backend.routes.test_cases import router as test_cases_router
 app.include_router(test_cases_router)
 

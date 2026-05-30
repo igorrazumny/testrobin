@@ -1,4 +1,4 @@
-"""REQ-520: test-case CRUD + generate + gaps routes extracted from main.py.
+"""REQ-530: test-case CRUD + generate + gaps routes extracted from main.py.
 
 Verbatim move of lines 718-862 from backend/main.py at parent commit
 f7a4140 (list_test_cases through analyze_test_gaps). Only mechanical
@@ -7,7 +7,6 @@ change, no path change. Pydantic models stay attached to their routes.
 """
 
 import logging
-from typing import Optional
 
 from fastapi import APIRouter, Header
 from fastapi.responses import JSONResponse
