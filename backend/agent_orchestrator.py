@@ -1378,6 +1378,79 @@ def _check_coord_space_anomaly(
         )
 
 
+def _scroll_position_suffix(data: dict, direction: str) -> str:
+    """REQ-524 A: render the page-position telemetry suffix.
+
+    Returns ' pos=N%' / ' at_bottom' / ' at_top' (with a leading space),
+    or '' if the extension didn't send the required dimension keys
+    (back-compat with pre-REQ-524 extensions that haven't been reloaded
+    yet, AND with the REQ-524 container-scroll path which intentionally
+    omits these keys).
+
+    The denominator is `pageHeight - viewportHeight`
+    (the scrollable range), NOT `pageHeight - 1`. In real browsers
+    `scrollY` maxes out at `pageHeight - innerHeight`; using `pageHeight`
+    as denominator structurally never reaches 100% on a real page.
+    Requires the extension to send `viewportHeight` / `viewportWidth`;
+    when absent (old extension or container path) the helper degrades
+    to no suffix.
+    """
+    if direction in ("up", "down"):
+        page = data.get("pageHeight")
+        vp = data.get("viewportHeight")
+        pos = data.get("scrollY")
+        if not isinstance(page, (int, float)) or page <= 0:
+            return ""
+        if not isinstance(vp, (int, float)) or vp <= 0:
+            return ""  # no denominator → no suffix
+        if not isinstance(pos, (int, float)):
+            return ""
+        # when the page is no taller than the viewport,
+        # there is nothing to scroll. Return no suffix rather than
+        # reporting at_top on an unscrollable page (the JS cascade would
+        # report SCROLL_NO_PROGRESS in this case, so this branch is a
+        # safety net for payloads that bypass the cascade).
+        if page <= vp:
+            return ""
+        scrollable = max(1, page - vp)
+        # at_top / at_bottom take precedence over pos= rendering so the
+        # AI gets the cleanest semantic signal.
+        if pos <= 1:
+            return " at_top"
+        if pos + 1 >= scrollable:
+            return " at_bottom"
+        pct = round(pos / scrollable * 100)
+        if pct >= 99:
+            return " at_bottom"
+        if pct <= 1:
+            return " at_top"
+        return f" pos={pct}%"
+    # Horizontal symmetric.
+    page = data.get("pageWidth")
+    vp = data.get("viewportWidth")
+    pos = data.get("scrollX")
+    if not isinstance(page, (int, float)) or page <= 0:
+        return ""
+    if not isinstance(vp, (int, float)) or vp <= 0:
+        return ""
+    if not isinstance(pos, (int, float)):
+        return ""
+    # see vertical branch comment.
+    if page <= vp:
+        return ""
+    scrollable = max(1, page - vp)
+    if pos <= 1:
+        return " at_left"
+    if pos + 1 >= scrollable:
+        return " at_right"
+    pct = round(pos / scrollable * 100)
+    if pct >= 99:
+        return " at_right"
+    if pct <= 1:
+        return " at_left"
+    return f" pos={pct}%"
+
+
 def _summarize_scroll_result(result: dict | None, direction: str) -> str:
     """REQ-475: render a scroll_result into a step_actions line.
 
@@ -1388,13 +1461,20 @@ def _summarize_scroll_result(result: dict | None, direction: str) -> str:
     string lets a human reading run logs see what happened.
 
     Keys recognized:
-      method = window | container | wheel | none
+      method = window | window-snap | container | wheel | none
       changed = bool
       deltaY / deltaX / scrollY / scrollX = numeric
+      pageHeight / pageWidth = numeric (REQ-524 A)
+
+    REQ-524 A: success strings now end with a position suffix —
+      ' pos=N%' (mid-page), ' at_top' / ' at_bottom' / ' at_left' /
+      ' at_right' (at the boundary) — so the AI knows whether to
+      keep scrolling without inferring it from the screenshot alone.
 
     Returns:
-      "scrolled:{method} dy={delta}" on success
-      "SCROLL_NO_PROGRESS direction={dir}" on cascade-exhausted
+      "scrolled:{method} dy={delta} pos=N%" on success
+      "scrolled:window-snap dy={delta} at_bottom" when REQ-524 C snap fired
+      "SCROLL_NO_PROGRESS direction={dir} method={method}" on cascade-exhausted
       "timeout" when the extension didn't reply
     """
     # `None` is the explicit timeout signal from _wait_for_message; an empty
@@ -1413,11 +1493,14 @@ def _summarize_scroll_result(result: dict | None, direction: str) -> str:
     # diff (REQ-455 done-handler gate, PR 4) decides.
     if not changed or method in ("none", "wheel_dispatched"):
         return f"SCROLL_NO_PROGRESS direction={direction} method={method}"
+    suffix = _scroll_position_suffix(data, direction)
     if direction in ("up", "down"):
         delta = data.get("deltaY")
-        return f"scrolled:{method} dy={delta}" if delta is not None else f"scrolled:{method}"
-    delta = data.get("deltaX")
-    return f"scrolled:{method} dx={delta}" if delta is not None else f"scrolled:{method}"
+        head = f"scrolled:{method} dy={delta}" if delta is not None else f"scrolled:{method}"
+    else:
+        delta = data.get("deltaX")
+        head = f"scrolled:{method} dx={delta}" if delta is not None else f"scrolled:{method}"
+    return head + suffix
 
 
 _ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")

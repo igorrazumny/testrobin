@@ -171,13 +171,19 @@ function _trAxisFor(direction) {
 }
 
 function _trDeltaFor(direction) {
-  // Scroll by one viewport in the requested direction.
+  // REQ-524 B (80% overshoot): consecutive scrolls overlap by ~20% so a
+  // target near the previous viewport's boundary lands inside the next
+  // viewport with margin, never on its edge. Pre-REQ-524 this was a
+  // full viewport per scroll, causing the Clear-form-at-edge failure
+  // observed on the 2026-05-30 Google Forms run.
   const vw = window.innerWidth, vh = window.innerHeight;
-  if (direction === "down") return { dx: 0, dy: vh };
-  if (direction === "up") return { dx: 0, dy: -vh };
-  if (direction === "right") return { dx: vw, dy: 0 };
-  if (direction === "left") return { dx: -vw, dy: 0 };
-  return { dx: 0, dy: vh };  // default "down"
+  const stepX = Math.round(vw * 0.8);
+  const stepY = Math.round(vh * 0.8);
+  if (direction === "down") return { dx: 0, dy: stepY };
+  if (direction === "up") return { dx: 0, dy: -stepY };
+  if (direction === "right") return { dx: stepX, dy: 0 };
+  if (direction === "left") return { dx: -stepX, dy: 0 };
+  return { dx: 0, dy: stepY };  // default "down"
 }
 
 // Per-axis + per-direction scroll capacity check (// separate axis from direction so the capacity branch fires on the
@@ -250,21 +256,84 @@ async function _trScrollCascade(msg) {
   const step = msg.step || 0;
   const axis = _trAxisFor(direction);
   const { dx, dy } = _trDeltaFor(direction);
+  const vw = window.innerWidth, vh = window.innerHeight;
+  // REQ-524: legacy/quirks-mode pages where
+  // document.body is taller than document.documentElement would have
+  // their full page height under-reported using documentElement alone.
+  // That would cause premature snap-to-end and false at_bottom telemetry
+  // on those pages. Math.max across both elements covers the quirk.
+  const pageWidth = Math.max(
+    document.documentElement.scrollWidth,
+    document.body ? document.body.scrollWidth : 0,
+  );
+  const pageHeight = Math.max(
+    document.documentElement.scrollHeight,
+    document.body ? document.body.scrollHeight : 0,
+  );
 
   // --- Step 1: window scroll ---
+  // REQ-524 C (snap-to-end if close): if a normal scrollBy would leave
+  // less than 30% of a viewport between the new position and the
+  // page boundary, jump directly to the boundary instead. This
+  // eliminates the "scroll once, end up with target dangling at the
+  // edge, can't reliably click" failure mode. Reports method:
+  // "window-snap" so the AI sees the difference in the result string.
   const windowBeforeX = window.scrollX, windowBeforeY = window.scrollY;
-  window.scrollBy(dx, dy);
+  let usedSnap = false;
+  if (axis === "vertical") {
+    const remainingDown = pageHeight - (windowBeforeY + vh);
+    const remainingUp = windowBeforeY;
+    if (direction === "down" && remainingDown > 0 && remainingDown < vh * 0.3) {
+      window.scrollTo(windowBeforeX, pageHeight);
+      usedSnap = true;
+    } else if (direction === "up" && remainingUp > 0 && remainingUp < vh * 0.3) {
+      window.scrollTo(windowBeforeX, 0);
+      usedSnap = true;
+    } else {
+      window.scrollBy(dx, dy);
+    }
+  } else {
+    const remainingRight = pageWidth - (windowBeforeX + vw);
+    const remainingLeft = windowBeforeX;
+    if (direction === "right" && remainingRight > 0 && remainingRight < vw * 0.3) {
+      window.scrollTo(pageWidth, windowBeforeY);
+      usedSnap = true;
+    } else if (direction === "left" && remainingLeft > 0 && remainingLeft < vw * 0.3) {
+      window.scrollTo(0, windowBeforeY);
+      usedSnap = true;
+    } else {
+      window.scrollBy(dx, dy);
+    }
+  }
   await _trWaitForScrollSettle(() => ({ x: window.scrollX, y: window.scrollY }));
-  const windowChanged = (axis === "vertical")
-    ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
-    : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX;
+  // REQ-524 needs-human fix: if snap-to-end fired, we
+  // intentionally jumped the AI to the page boundary. The resulting
+  // delta could be < 4px (TR_SCROLL_THRESHOLD_PX) if the AI was
+  // already 1-4 pixels from the bottom — without the `usedSnap`
+  // short-circuit, the cascade would mark the scroll as unchanged
+  // and fall through to scroll a container instead, which would
+  // surprise the AI mid-decision. Snap intent is explicit, so
+  // report it as a successful scroll regardless of the pixel delta.
+  const windowChanged = usedSnap || (
+    (axis === "vertical")
+      ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
+      : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX
+  );
   if (windowChanged) {
     chrome.runtime.sendMessage({
       source: "content", type: "scroll_result", step,
       data: {
-        changed: true, method: "window",
+        changed: true, method: usedSnap ? "window-snap" : "window",
         scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
         deltaX: window.scrollX - windowBeforeX, deltaY: window.scrollY - windowBeforeY,
+        // REQ-524 A: page + viewport dimensions in the payload so the
+        // orchestrator can compute scroll position % using the correct
+        // denominator (pageHeight - viewportHeight).
+        // The earlier payload only included pageHeight/pageWidth, forcing
+        // the backend to fall back to pageHeight-1 as a denominator, which
+        // structurally never reports at_bottom on real pages (where scrollY
+        // maxes out at pageHeight - innerHeight).
+        pageWidth, pageHeight, viewportWidth: vw, viewportHeight: vh,
       },
     });
     return;
@@ -281,6 +350,16 @@ async function _trScrollCascade(msg) {
       ? Math.abs(el.scrollTop - beforeTop) > TR_SCROLL_THRESHOLD_PX
       : Math.abs(el.scrollLeft - beforeLeft) > TR_SCROLL_THRESHOLD_PX;
     if (containerChanged) {
+      // REQ-524 A: container scrolls do NOT change
+      // window.scrollY, so sending document-level pageHeight + the
+      // unchanged window scrollY would make the backend report
+      // pos=0%/at_top repeatedly while the container actually scrolls
+      // to its bottom. Omit pageWidth/pageHeight/viewport* from this
+      // payload — the backend's _scroll_position_suffix gracefully
+      // degrades to no suffix when those keys are absent. Properly
+      // computing container-scroll percentages (using el.scrollHeight /
+      // el.clientHeight / el.scrollTop) is intentionally out of REQ-524
+      // scope; deltaY still surfaces forward progress.
       chrome.runtime.sendMessage({
         source: "content", type: "scroll_result", step,
         data: {
