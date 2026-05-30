@@ -4,7 +4,6 @@
 
 const statusBar = document.getElementById("statusBar");
 const connectBtn = document.getElementById("connectBtn");
-const readDomBtn = document.getElementById("readDomBtn");
 const info = document.getElementById("info");
 const sessionInfo = document.getElementById("sessionInfo");
 const sessionIdEl = document.getElementById("sessionId");
@@ -57,19 +56,6 @@ connectBtn.addEventListener("click", () => {
         setTimeout(() => window.close(), 500);
       });
     }
-  });
-});
-
-readDomBtn.addEventListener("click", () => {
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    if (!tabs[0]) return;
-    chrome.tabs.sendMessage(tabs[0].id, { type: "read_dom" }, (resp) => {
-      if (resp && resp.data) {
-        info.textContent = `Found ${resp.data.elementCount} interactive elements on ${resp.data.url}`;
-      } else {
-        info.textContent = "No response from content script";
-      }
-    });
   });
 });
 
