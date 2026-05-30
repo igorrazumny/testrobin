@@ -39,7 +39,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.22";  // ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.23";  // ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

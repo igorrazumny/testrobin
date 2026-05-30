@@ -779,8 +779,7 @@ async def websocket_endpoint(ws: WebSocket):
     - Extension connects and sends {"type": "register", "session_id": "..."}
     - Backend sends commands: {"type": "execute_action", "step": N, "action": {...}}
     - Extension responds: {"type": "action_result", "step": N, "data": {...}}
-    - Backend sends {"type": "read_dom"} to request page state
-    - Extension responds: {"type": "dom_state", "data": {...}}
+    - REQ-528: read_dom / dom_state retired with the vision-only architecture.
     """
     await ws.accept()
     session_id = None

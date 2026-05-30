@@ -370,58 +370,10 @@ async function connect() {
         return;
       }
 
-      // REQ-037: query DOM ground truth for focused element in run-owned tab.
-      if (msg.type === "query_focused_element") {
-        const stepNum = msg.step || 0;
-        (async () => {
-          await runReady;
-          if (!testTabId) {
-            sendToBackend({
-              source: "content", type: "query_focused_element_result",
-              step: stepNum,
-              data: { denied: true, reason: "no_test_tab" },
-            });
-            return;
-          }
-          try {
-            const results = await chrome.scripting.executeScript({
-              target: { tabId: testTabId },
-              func: () => {
-                const el = document.activeElement;
-                if (!el || el === document.body) {
-                  return { tag: "BODY", id: "", name: "", type: "",
-                           value: "", placeholder: "", visible: true };
-                }
-                const r = el.getBoundingClientRect();
-                return {
-                  tag: el.tagName || "",
-                  id: el.id || "",
-                  name: el.getAttribute("name") || "",
-                  type: el.getAttribute("type") || "",
-                  value: typeof el.value === "string"
-                    ? el.value.slice(0, 200) : "",
-                  placeholder: el.getAttribute("placeholder") || "",
-                  visible: r.width > 0 && r.height > 0,
-                };
-              },
-            });
-            const data = (results && results[0] && results[0].result) || {
-              denied: true, reason: "no_result",
-            };
-            sendToBackend({
-              source: "content", type: "query_focused_element_result",
-              step: stepNum, data,
-            });
-          } catch (err) {
-            sendToBackend({
-              source: "content", type: "query_focused_element_result",
-              step: stepNum,
-              data: { denied: true, reason: err.message || "scripting_failed" },
-            });
-          }
-        })();
-        return;
-      }
+      // REQ-528 (2026-05-31): query_focused_element handler removed —
+      // the get_focused_element tool is gone from the backend per the
+      // vision-only architecture (REQ-529). Any stale backend send of
+      // query_focused_element falls through silently here.
 
       // REQ-432: dispatcher-level safety net. Any
       // async handler reached from here is fire-and-forget; an unhandled

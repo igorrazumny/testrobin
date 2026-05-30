@@ -80,8 +80,7 @@ class ExecutionRun:
         self.finished_at: float | None = None
         self.status_message: str | None = None
         self.next_check_at: float | None = None  # epoch timestamp for countdown
-        self.dom_context: str = ""  # cached DOM summary for AI context
-        self._dom_url: str = ""  # URL when DOM was captured (invalidate on navigate)
+        # REQ-528 (2026-05-31): dom_context + _dom_url fields removed; vision-only architecture.
         self.abort_requested: bool = False  # set by stop endpoint
 
     def to_dict(self) -> dict:
@@ -193,88 +192,11 @@ def _verify_action_effect(before_b64: str, after_b64: str,
     return {"passed": passed, "reasoning": reasoning, "confidence": confidence}
 
 
-def _format_dom_context(dom_state: dict) -> str:
-    """Format DOM state from extension into readable text for AI context.
-
-    Converts interactive elements into a compact summary that helps the AI
-    understand page structure (including off-screen elements, dropdown values,
-    disabled states) beyond what's visible in the screenshot.
-    """
-    elements = dom_state.get("elements", [])
-    if not elements:
-        return ""
-
-    url = dom_state.get("url", "")
-    title = dom_state.get("title", "")
-    lines = [f"PAGE DOM ({len(elements)} interactive elements)"]
-    if title:
-        lines[0] += f" — {title}"
-    if url:
-        lines.append(f"URL: {url}")
-    lines.append("")
-
-    for el in elements:
-        tag = el.get("tag", "?")
-        parts = [tag]
-
-        # Element type/role
-        if el.get("type") and el["type"] != tag:
-            parts.append(f'type="{el["type"]}"')
-        if el.get("role"):
-            parts.append(f'role="{el["role"]}"')
-
-        # Identity (best label wins)
-        label = (el.get("ariaLabel") or el.get("label")
-                 or el.get("placeholder") or el.get("name") or el.get("id"))
-        if label:
-            parts.append(f'"{label[:80]}"')
-
-        # State
-        if el.get("value"):
-            parts.append(f'value="{el["value"][:50]}"')
-        if el.get("disabled"):
-            parts.append("DISABLED")
-
-        # Visible text (for buttons/links)
-        text = el.get("text", "")
-        if text and text != label and tag in ("button", "a"):
-            parts.append(f'text="{text[:60]}"')
-
-        lines.append(f"  - {' '.join(parts)}")
-
-    return "\n".join(lines)
-
-
-async def _capture_dom(run, ws_send, ws_receive_queue) -> str:
-    """Capture DOM from extension and cache formatted context on the run.
-
-    Returns cached DOM if available (same page, no navigate since last capture).
-    Only sends read_dom when cache is empty (first call or after navigate).
-    """
-    if not run:
-        return ""
-
-    # Return cached DOM if available (invalidated on navigate)
-    if run.dom_context:
-        return run.dom_context
-
-    try:
-        await ws_send({"type": "read_dom", "step": 0})
-        dom_data = await _wait_for_message(
-            "dom_state", 0, ws_receive_queue, timeout=5)
-        if dom_data is None:
-            logger.warning("DOM capture timeout — proceeding without DOM context")
-            return ""
-
-        run.dom_context = _format_dom_context(dom_data)
-        run._dom_url = dom_data.get("url", "")
-        logger.info("DOM captured: %d elements from %s",
-                    dom_data.get("elementCount", 0),
-                    _sanitize_log(run._dom_url))
-        return run.dom_context
-    except Exception as e:
-        logger.warning("DOM capture failed: %s — proceeding without", e)
-        return run.dom_context
+# REQ-528 (2026-05-31): _format_dom_context + _capture_dom deleted —
+# vision-only architecture per REQ-529 forbids DOM context capture.
+# The legacy execute_run path that used to call _capture_dom now runs
+# without a "PAGE DOM" textual summary; AI must infer page structure
+# from the screenshot like agent_execute_run does.
 
 
 def _is_destructive(step: dict) -> bool:
@@ -333,9 +255,8 @@ async def _vision_execute_step(
     step_num = step.get("step_number", step_index)
     intent = step.get("intent", step.get("description", f"Step {step_index}"))
 
-    # Capture DOM for AI context (cached per URL, refreshed on navigate)
-    # DOM is included via _build_test_context → run.dom_context
-    await _capture_dom(run, ws_send, ws_receive_queue)
+    # REQ-528: DOM capture removed — vision-only. _build_test_context now
+    # returns step history without any DOM summary.
     context = _build_test_context(run, step_index - 1) if run else ""
 
     for attempt in range(MAX_RETRIES + 1):
@@ -847,10 +768,7 @@ async def _direct_execute_step(
             status = response.get("status", "unknown")
 
             if status == "done":
-                # Invalidate DOM cache after navigation (new page)
-                if action_type == "navigate" and run:
-                    run.dom_context = ""
-                    run._dom_url = ""
+                # REQ-528: DOM cache fields removed; no invalidation needed on navigate.
 
                 # AI validation gate for wait/verify steps
                 if action_type == "wait":
@@ -1169,10 +1087,7 @@ def _build_test_context(run, step_index: int) -> str:
 
     lines.append("")
 
-    # Include cached DOM context if available
-    if run.dom_context:
-        lines.append(run.dom_context)
-        lines.append("")
+    # REQ-528: DOM context removed; vision-only architecture.
 
     return "\n".join(lines)
 
