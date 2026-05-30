@@ -1,5 +1,12 @@
 TESTROBIN_ENV: production
 TESTROBIN_LOG_LEVEL: info
+# REQ-522: must live HERE, not in Dockerfile.
+# Cloud Run `--env-vars-file` REPLACES the Dockerfile ENV block, so the
+# Dockerfile-only declarations were silently dropped on every deploy.
+# Without these, Python buffers stdout in the long-running WebSocket
+# process; logger.info / .warning never reach Cloud Logging.
+PYTHONUNBUFFERED: "1"
+PYTHONIOENCODING: utf-8
 RUNROBIN_USE_DB: "true"
 RUNROBIN_DEV_MODE: "false"
 ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"
