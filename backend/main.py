@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -17,6 +18,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from typing import Optional
 from pydantic import BaseModel, Field
+
+print("REQ-526-PROBE", file=sys.stderr, flush=True)  # see commit message
+logging.basicConfig(level=logging.INFO, force=True)  # REQ-526: override uvicorn root handler
+logger = logging.getLogger("testrobin")
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import vision_locate
@@ -31,9 +36,6 @@ from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
 from backend.traces import export_traces, get_trace, save_trace, trace_stats
-
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("testrobin")
 
 # REQ-470 URL-scheme classification for injection_failed messages.
 # - Restricted schemes (chrome://, devtools://, data:, etc.) = TargetError
