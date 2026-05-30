@@ -306,9 +306,19 @@ async function _trScrollCascade(msg) {
     }
   }
   await _trWaitForScrollSettle(() => ({ x: window.scrollX, y: window.scrollY }));
-  const windowChanged = (axis === "vertical")
-    ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
-    : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX;
+  // REQ-524 needs-human fix: if snap-to-end fired, we
+  // intentionally jumped the AI to the page boundary. The resulting
+  // delta could be < 4px (TR_SCROLL_THRESHOLD_PX) if the AI was
+  // already 1-4 pixels from the bottom — without the `usedSnap`
+  // short-circuit, the cascade would mark the scroll as unchanged
+  // and fall through to scroll a container instead, which would
+  // surprise the AI mid-decision. Snap intent is explicit, so
+  // report it as a successful scroll regardless of the pixel delta.
+  const windowChanged = usedSnap || (
+    (axis === "vertical")
+      ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
+      : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX
+  );
   if (windowChanged) {
     chrome.runtime.sendMessage({
       source: "content", type: "scroll_result", step,

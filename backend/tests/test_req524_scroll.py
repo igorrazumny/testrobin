@@ -211,6 +211,24 @@ class TestSummarizeScrollResult:
             "scrolled:window-snap dy=200 at_bottom"
         )
 
+    def test_window_snap_at_right_horizontal_mirror(self):
+        # REQ-524: horizontal snap was missing from the
+        # summarize matrix even though the suffix helper covered it.
+        # Mirrors test_window_snap_at_bottom_realistic_state in the
+        # horizontal direction so the integration is locked end-to-end.
+        result = {
+            "data": {
+                "changed": True, "method": "window-snap",
+                "deltaX": 100, "scrollX": SCROLL_MAX_X,
+                "pageHeight": 768, "pageWidth": PAGE_W,
+                "viewportHeight": 600, "viewportWidth": VP_W,
+                "scrollY": 0,
+            }
+        }
+        assert _summarize_scroll_result(result, "right") == (
+            "scrolled:window-snap dx=100 at_right"
+        )
+
     def test_container_scroll_no_position_suffix(self):
         # REQ-524 A: container scrolls intentionally
         # omit pageHeight/viewportHeight so the backend gracefully degrades
