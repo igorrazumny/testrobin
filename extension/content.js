@@ -257,8 +257,19 @@ async function _trScrollCascade(msg) {
   const axis = _trAxisFor(direction);
   const { dx, dy } = _trDeltaFor(direction);
   const vw = window.innerWidth, vh = window.innerHeight;
-  const pageWidth = document.documentElement.scrollWidth;
-  const pageHeight = document.documentElement.scrollHeight;
+  // REQ-524: legacy/quirks-mode pages where
+  // document.body is taller than document.documentElement would have
+  // their full page height under-reported using documentElement alone.
+  // That would cause premature snap-to-end and false at_bottom telemetry
+  // on those pages. Math.max across both elements covers the quirk.
+  const pageWidth = Math.max(
+    document.documentElement.scrollWidth,
+    document.body ? document.body.scrollWidth : 0,
+  );
+  const pageHeight = Math.max(
+    document.documentElement.scrollHeight,
+    document.body ? document.body.scrollHeight : 0,
+  );
 
   // --- Step 1: window scroll ---
   // REQ-524 C (snap-to-end if close): if a normal scrollBy would leave
