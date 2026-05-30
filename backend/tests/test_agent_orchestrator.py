@@ -552,11 +552,24 @@ def test_req036_pad_rejects_unknown_method():
 
 
 # --- REQ-037: DOM-state sensor tool — DEPRECATED by REQ-528 (2026-05-31) ---
-# Five tests deleted (tool definition, routing to query_focused_element WS,
-# timeout → denied, no-data → denied, STEP_PROMPT mentions tool). The
-# get_focused_element tool was removed as part of the vision-only
-# architecture (REQ-529); no replacement tests are needed here — vision-only
-# verification lives in test_vision_locate / agent_execute_run tests.
+# Five tests deleted (tool definition, routing, timeout, no-data, prompt
+# mention). The legacy DOM-focus tool was removed as part of the vision-
+# only architecture (REQ-529). The single replacement test below pins the
+# tool registry to "no DOM-focus tool ever again" so a future agent
+# can't silently re-add it via prompt-injection or auto-completion.
+
+
+def test_req528_no_dom_focus_tool_in_tools_registry():
+    """REQ-528 + REQ-529 negative gate: the legacy DOM-focus tool must NEVER
+    re-appear in the tool registry. Vision-only architecture is the contract.
+    """
+    from backend.agent_orchestrator import TOOLS
+    names = {t["function"]["name"] for t in TOOLS}
+    forbidden = {"get_focused_element"}
+    assert not (names & forbidden), (
+        f"REQ-528 violation: forbidden DOM-focus tool re-introduced: "
+        f"{names & forbidden}. See ARCHITECTURE.md 'Vision-Only Pipeline'."
+    )
 
 
 def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():

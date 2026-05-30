@@ -584,8 +584,8 @@ def _tools_for_step(step_text):
     every tool; restricting tools below what the prompt teaches creates
     cognitive dissonance (model tries to call a tool that's not in the
     schema). Open models get the per-verb subset because the minimal
-    STEP_PROMPT matches that subset. (REQ-528: get_focused_element
-    removed from the toolset entirely — vision-only architecture.)
+    STEP_PROMPT matches that subset. (REQ-528: the legacy DOM-focus tool
+    was removed from the toolset entirely — vision-only architecture.)
 
     Always includes done + stuck so the agent can exit. Unknown leading
     verbs always get the full toolbox.
