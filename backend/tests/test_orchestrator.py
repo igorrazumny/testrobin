@@ -17,9 +17,9 @@ from backend.orchestrator import (
     VALID_ACTIONS,
     VISION_ACTIONS,
     _build_test_context,
-    _format_dom_context,
     execute_run,
 )
+# REQ-528: _format_dom_context removed from orchestrator.py.
 
 
 def _make_step(num, action="navigate", target="https://example.com",
@@ -508,31 +508,10 @@ _FAKE_DOM = {
 }
 
 
-def test_format_dom_context_basic():
-    """DOM state is formatted into readable text with element details."""
-    result = _format_dom_context(_FAKE_DOM)
-    assert "3 interactive elements" in result
-    assert "Login — Example App" in result
-    assert "https://example.com/login" in result
-    assert '"Email address"' in result
-    assert '"Password"' in result
-    assert "DISABLED" in result
-    assert 'text="Sign In"' in result
-
-
-def test_format_dom_context_empty():
-    """Empty DOM returns empty string."""
-    assert _format_dom_context({}) == ""
-    assert _format_dom_context({"elements": []}) == ""
-
-
-def test_dom_context_in_build_test_context():
-    """Cached DOM context is included in _build_test_context output."""
-    run = ExecutionRun("r1", "s1", [_make_step(1)])
-    run.dom_context = "PAGE DOM (5 interactive elements)\n  - input email"
-    ctx = _build_test_context(run, 0)
-    assert "PAGE DOM" in ctx
-    assert "input email" in ctx
+# REQ-528 (2026-05-31): test_format_dom_context_basic,
+# test_format_dom_context_empty, and test_dom_context_in_build_test_context
+# deleted along with _format_dom_context + Run.dom_context. Vision-only
+# architecture (REQ-529) does not include DOM context in the AI prompt.
 
 
 def test_app_context_in_build_test_context():
@@ -553,52 +532,11 @@ def test_app_context_empty_not_included():
     assert "APPLICATION OVERVIEW" not in ctx
 
 
-@pytest.mark.asyncio
-async def test_vision_step_captures_dom():
-    """Vision step sends read_dom and includes DOM context in vision call."""
-    steps = [_make_step(1, action="click", target="Login button")]
-    run = ExecutionRun("rd1", "s1", steps)
-    sender = FakeSender()
-    # Queue: dom_state → screenshot → vision finds → action done
-    queue = _q([
-        {"type": "dom_state", "step": 0, "data": _FAKE_DOM},
-        _ss(1),
-        _ar(1),
-    ])
-
-    with patch("backend.orchestrator.vision_locate", return_value=_vision_found()):
-        result = await execute_run(run, sender, queue)
-
-    assert result.status == RunStatus.COMPLETED
-    # Verify read_dom was requested
-    types = [m["type"] for m in sender.sent]
-    assert "read_dom" in types
-    # DOM context is cached on the run
-    assert "3 interactive elements" in run.dom_context
-
-
-@pytest.mark.asyncio
-async def test_navigate_invalidates_dom_cache():
-    """After navigate, DOM cache is cleared for fresh capture on next step."""
-    steps = [
-        _make_step(1, action="navigate", target="https://example.com"),
-        _make_step(2, action="click", target="Button"),
-    ]
-    run = ExecutionRun("rd2", "s1", steps)
-    run.dom_context = "old stale DOM"
-    run._dom_url = "https://old-page.com"
-    sender = FakeSender()
-    # Queue: navigate done → dom_state for step 2 → screenshot → action done
-    queue = _q([
-        _ar(1),
-        {"type": "dom_state", "step": 0, "data": _FAKE_DOM},
-        _ss(2),
-        _ar(2),
-    ])
-
-    with patch("backend.orchestrator.vision_locate", return_value=_vision_found()):
-        result = await execute_run(run, sender, queue)
-
-    assert result.status == RunStatus.COMPLETED
-    # DOM was refreshed (not the old stale value)
-    assert "3 interactive elements" in run.dom_context
+# REQ-528 (2026-05-31): tests test_vision_step_captures_dom and
+# test_navigate_invalidates_dom_cache deleted. The behaviors they tested
+# (read_dom WS message, run.dom_context caching, navigate-driven cache
+# invalidation) were all removed as part of the vision-only architecture
+# (REQ-529). The replacement contract is: vision step does NOT request a
+# DOM summary and works from screenshot pixels alone. No replacement
+# tests are needed at this layer — the vision pipeline's screenshot-only
+# behavior is covered by existing test_vision_locate tests.
