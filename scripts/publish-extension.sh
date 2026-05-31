@@ -55,6 +55,11 @@ for dep in python3 mktemp gsutil gcloud; do
         exit 1
     fi
 done
+# Shasum/sha256sum are explicit deps for the provenance log.
+if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+    echo "❌ REQ-531: need either 'shasum' (macOS) or 'sha256sum' (Linux) for CRX provenance" >&2
+    exit 1
+fi
 
 # --- Locate Chrome binary ---
 CHROME_BIN="${CHROME_BIN:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
@@ -76,23 +81,48 @@ LOCAL_VER=$(python3 -c "import json; print(json.load(open('$EXT_DIR/manifest.jso
 echo "Local manifest version: $LOCAL_VER" >&2
 
 # --- Remote (currently-published) version via gsutil ---
-# Parse via xml.etree.ElementTree to avoid the heredoc-quoting hell of regex.
-REMOTE_XML=$(gsutil cat "gs://${BUCKET}/updates.xml" 2>/dev/null || echo "")
+# Parse via xml.etree.ElementTree (avoids heredoc-quoting hell of regex).
+# Distinguish "no updates.xml exists" (first publish) from
+# "updates.xml exists but parse failed" (corrupt remote → must NOT proceed).
+GSUTIL_STDERR="$(mktemp -t xrobin-gsutil-stderr-XXXXXX)"
+REMOTE_XML="$(gsutil cat "gs://${BUCKET}/updates.xml" 2>"$GSUTIL_STDERR" || true)"
 PUBLISHED_VER=""
-if [ -n "$REMOTE_XML" ]; then
-    PUBLISHED_VER=$(echo "$REMOTE_XML" | python3 -c "
+if [ -z "$REMOTE_XML" ]; then
+    # Empty result. Could be "doesn't exist" (404) or "fetch failed".
+    if grep -qE "NotFound|No URLs matched|does not exist" "$GSUTIL_STDERR"; then
+        echo "✓ No updates.xml in bucket — this is the first publish." >&2
+    else
+        echo "❌ REQ-531: gsutil cat failed and updates.xml was not a known-not-found:" >&2
+        cat "$GSUTIL_STDERR" >&2
+        rm -f "$GSUTIL_STDERR"
+        exit 1
+    fi
+else
+    PUBLISHED_VER="$(echo "$REMOTE_XML" | python3 -c "
 import sys, xml.etree.ElementTree as ET
+xml_text = sys.stdin.read()
 try:
-    root = ET.fromstring(sys.stdin.read())
-    # updatecheck is namespaced; use local-name() via iter.
-    for el in root.iter():
-        if el.tag.endswith('}updatecheck') or el.tag == 'updatecheck':
-            print(el.attrib.get('version', ''))
-            break
-except Exception as e:
-    print('', file=sys.stderr)
-")
+    root = ET.fromstring(xml_text)
+except ET.ParseError as e:
+    print(f'❌ REQ-531: remote updates.xml is malformed: {e}', file=sys.stderr)
+    sys.exit(3)
+for el in root.iter():
+    if el.tag.endswith('}updatecheck') or el.tag == 'updatecheck':
+        v = el.attrib.get('version', '')
+        if not v:
+            print('❌ REQ-531: updatecheck tag has no version attribute', file=sys.stderr)
+            sys.exit(3)
+        print(v)
+        sys.exit(0)
+print('❌ REQ-531: updates.xml has no <updatecheck> element', file=sys.stderr)
+sys.exit(3)
+")" || {
+        echo "❌ REQ-531: failed to parse remote updates.xml (see error above)" >&2
+        rm -f "$GSUTIL_STDERR"
+        exit 1
+    }
 fi
+rm -f "$GSUTIL_STDERR"
 
 # --- Version-bump assertion: local > remote (Chrome's 4-tuple semantics) ---
 python3 - << PYEOF
@@ -130,15 +160,24 @@ else:
 PYEOF
 
 # --- Stream signing key from Secret Manager to a private tmpfile ---
+# Capture gcloud stderr to a temp file; cat on failure so the
+# real error (auth, IAM, missing secret, network) is visible.
 KEY_DIR="$(mktemp -d -t xrobin-ext-key-XXXXXX)"
 chmod 700 "$KEY_DIR"
 KEY_TMP="$KEY_DIR/key.pem"
-gcloud secrets versions access latest \
-    --secret $SECRET --project $PROJECT \
-    --quiet > "$KEY_TMP" 2>/dev/null
+GCLOUD_STDERR="$(mktemp -t xrobin-gcloud-stderr-XXXXXX)"
+if ! gcloud secrets versions access latest \
+        --secret $SECRET --project $PROJECT \
+        --quiet > "$KEY_TMP" 2>"$GCLOUD_STDERR"; then
+    echo "❌ REQ-531: gcloud secrets versions access failed:" >&2
+    cat "$GCLOUD_STDERR" >&2
+    rm -f "$GCLOUD_STDERR"
+    exit 1
+fi
+rm -f "$GCLOUD_STDERR"
 chmod 600 "$KEY_TMP"
 if [ ! -s "$KEY_TMP" ]; then
-    echo "❌ REQ-531: failed to read signing key from Secret Manager" >&2
+    echo "❌ REQ-531: signing key fetched from Secret Manager is empty" >&2
     exit 1
 fi
 
@@ -176,13 +215,22 @@ done
 PROFILE_DIR="$(mktemp -d -t xrobin-ext-profile-XXXXXX)"
 chmod 700 "$PROFILE_DIR"
 
-"$CHROME_BIN" \
-    --pack-extension="$STAGE_DIR" \
-    --pack-extension-key="$KEY_TMP" \
-    --user-data-dir="$PROFILE_DIR" \
-    --no-first-run \
-    --no-default-browser-check \
-    >/dev/null 2>&1
+# Capture Chrome's stderr; cat it on failure (drag-install
+# debugging in the future will appreciate not chasing /dev/null).
+CHROME_STDERR="$(mktemp -t xrobin-chrome-stderr-XXXXXX)"
+if ! "$CHROME_BIN" \
+        --pack-extension="$STAGE_DIR" \
+        --pack-extension-key="$KEY_TMP" \
+        --user-data-dir="$PROFILE_DIR" \
+        --no-first-run \
+        --no-default-browser-check \
+        >/dev/null 2>"$CHROME_STDERR"; then
+    echo "❌ REQ-531: Chrome --pack-extension failed:" >&2
+    cat "$CHROME_STDERR" >&2
+    rm -f "$CHROME_STDERR"
+    exit 1
+fi
+rm -f "$CHROME_STDERR"
 
 # Chrome writes the CRX adjacent to the staged dir: <STAGE_DIR>.crx
 PACKED_CRX="${STAGE_DIR}.crx"

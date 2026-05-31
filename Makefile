@@ -51,8 +51,11 @@ publish-extension:
 		echo "Merge to main first, then publish."; \
 		exit 1; \
 	fi
-	@if [ -n "$$(git status --porcelain extension/)" ]; then \
-		echo "ERROR: extension/ has uncommitted changes. Commit + merge first."; \
+	@# Also block if the publish script itself is uncommitted —
+	@# ensures the script that signs+ships the CRX is the merged main-branch
+	@# version, not an untracked local edit that nobody reviewed.
+	@if [ -n "$$(git status --porcelain extension/ scripts/publish-extension.sh)" ]; then \
+		echo "ERROR: extension/ or scripts/publish-extension.sh has uncommitted changes. Commit + merge first."; \
 		exit 1; \
 	fi
 	bash scripts/publish-extension.sh
