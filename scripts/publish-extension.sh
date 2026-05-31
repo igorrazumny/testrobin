@@ -38,13 +38,21 @@ SECRET="${SECRET:-testrobin-extension-signing-key}"
 APP_ID="ojakfopibileekajggookmepjikdijbo"
 
 # Cleanup vars + trap. Set early so any subsequent failure cleans up.
+# Include stderr-capture tmpfiles so an early-exit
+# (signal, set -e abort) doesn't leak them in /tmp.
 KEY_DIR=""
 STAGE_DIR=""
 PROFILE_DIR=""
+GSUTIL_STDERR=""
+GCLOUD_STDERR=""
+CHROME_STDERR=""
 cleanup() {
     [ -n "${KEY_DIR:-}" ] && [ -d "$KEY_DIR" ] && rm -rf "$KEY_DIR"
     [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
     [ -n "${PROFILE_DIR:-}" ] && [ -d "$PROFILE_DIR" ] && rm -rf "$PROFILE_DIR"
+    [ -n "${GSUTIL_STDERR:-}" ] && [ -f "$GSUTIL_STDERR" ] && rm -f "$GSUTIL_STDERR"
+    [ -n "${GCLOUD_STDERR:-}" ] && [ -f "$GCLOUD_STDERR" ] && rm -f "$GCLOUD_STDERR"
+    [ -n "${CHROME_STDERR:-}" ] && [ -f "$CHROME_STDERR" ] && rm -f "$CHROME_STDERR"
 }
 trap cleanup EXIT
 
