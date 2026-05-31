@@ -1032,6 +1032,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             proposed_x, proposed_y, target_desc, step_text,
                             image_width, image_height, viewport_width, viewport_height,
                             ws_send, ws_receive_queue, run, iteration,
+                            viewport_dpr=viewport_dpr,
                         )
                     except asyncio.CancelledError:
                         # NEVER swallow task cancellation.
@@ -1780,6 +1781,7 @@ async def _confirm_click_position(
     ai_x, ai_y, target_desc, step_text,
     image_width, image_height, viewport_width, viewport_height,
     ws_send, ws_receive_queue, run, iteration,
+    viewport_dpr=None,
 ):
     """REQ-052: pre-click confirmation loop.
 
@@ -1856,7 +1858,8 @@ async def _confirm_click_position(
                 "img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
                 iteration, round_idx, current_x, current_y, css_x, css_y,
                 cur_img_w, cur_img_h, cur_vp_w, cur_vp_h,
-                viewport_dpr, "unknown",
+                viewport_dpr if viewport_dpr is not None else "unknown",
+                "unknown",
             )
             # 2. Show marker. Extension replies {ok:bool, ...}.
             # REQ-518: ACTION_CLICK steps get
