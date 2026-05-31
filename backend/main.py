@@ -22,6 +22,14 @@ from pydantic import BaseModel, Field
 print("REQ-526-PROBE startup", file=sys.stderr, flush=True)  # TODO: remove after REQ-526 verified in prod logs
 logging.basicConfig(level=logging.INFO, force=True)  # REQ-526: override uvicorn root handler
 logger = logging.getLogger("testrobin")
+# REQ-538 surgical fix: the "testrobin" Python logger has been silently
+# dropping INFO messages on prod Cloud Logging (per-step run logs invisible
+# while "runrobin" logger from backend/db works). Forcing level + propagate
+# at the source unblocks visibility without hunting the upstream suppressor
+# (deferred to REQ-539). The risk of double-logging is preferable to flying
+# blind on cross-machine regressions.
+logger.setLevel(logging.INFO)
+logger.propagate = True
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import vision_locate

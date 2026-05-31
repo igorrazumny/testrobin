@@ -53,7 +53,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.28";  // ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.29";  // ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -285,6 +285,12 @@ async function _trScrollCascade(msg) {
     ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
     : Math.abs(window.scrollX - windowBeforeX) > TR_SCROLL_THRESHOLD_PX;
   if (windowChanged) {
+    // REQ-538: stabilization delay after successful scroll. Pages with lazy-
+    // loaded images, sticky-header animations, or scroll-driven CSS transitions
+    // need a brief settle window before the next screenshot. Without this,
+    // the AI captures a mid-animation state and clicks at a coord whose target
+    // has since moved (the "State Drift" hypothesis).
+    await new Promise(r => setTimeout(r, 100));
     chrome.runtime.sendMessage({
       source: "content", type: "scroll_result", step,
       data: {
@@ -307,6 +313,8 @@ async function _trScrollCascade(msg) {
       ? Math.abs(el.scrollTop - beforeTop) > TR_SCROLL_THRESHOLD_PX
       : Math.abs(el.scrollLeft - beforeLeft) > TR_SCROLL_THRESHOLD_PX;
     if (containerChanged) {
+      // REQ-538: stabilization delay (see window-scroll branch above).
+      await new Promise(r => setTimeout(r, 100));
       chrome.runtime.sendMessage({
         source: "content", type: "scroll_result", step,
         data: {
@@ -385,13 +393,17 @@ function _trEnsureMarkerHost() {
   root.appendChild(host);
   _trMarkerHost = host;
   _trMarkerShadow = host.attachShadow({ mode: "closed" });
-  // REQ-518 — marker color + style ROTATION per confirmation round.
-  // The original single-style marker (red dashed ring + red crosshair)
-  // collides perceptually with red Clear Form text / red destructive
-  // controls, hurting AI localization in those exact cases.  Cycle
-  // through 5 variants indexed by round_idx % 5 so each consecutive
-  // round shows a visually distinct marker — at least one rendering
-  // will have high enough contrast against any underlying background.
+  // REQ-518 — marker COLOR rotation per confirmation round.
+  // The original single-color marker (red ring + crosshair) collides
+  // perceptually with red Clear Form text / red destructive controls,
+  // hurting AI localization in those exact cases. Cycle through 5
+  // colors indexed by round_idx % 5 so at least one round shows a
+  // marker with high contrast against the underlying background.
+  // REQ-538 (2026-05-31): shape is now CONSTANT across all variants
+  // (solid ring + crosshair, transparent center). The earlier shape
+  // rotation introduced AI-confirmation noise — the model had to
+  // normalize 5 different visual presentations to answer the "is the
+  // marker on the target?" question. Only color rotates now.
   //
   // The five variants live in CSS-variable + class-toggle form so each
   // _trShowMarker(roundIdx) call swaps them without re-templating the
@@ -405,36 +417,33 @@ function _trEnsureMarkerHost() {
       :host(.v2) { --tr-color: #cc1ecc; --tr-color-soft: rgba(204, 30, 204, 0.7); }
       :host(.v3) { --tr-color: #1ea54e; --tr-color-soft: rgba(30, 165, 78, 0.7); }
       :host(.v4) { --tr-color: #ff8a00; --tr-color-soft: rgba(255, 138, 0, 0.7); }
+      /* REQ-538: shape is now CONSTANT across all variants (solid ring +
+         crosshair, transparent center). Only COLOR rotates per round to
+         provide background contrast (REQ-518's actual functional goal).
+         Prior shape rotation introduced AI-confirmation noise per the
+         REQ-538 — the model had to mentally normalize 5
+         different visual presentations to answer 'is the marker on the
+         target?'. Now the shape is identical every round; only hue varies. */
       .ring {
         position: fixed; width: 30px; height: 30px;
         margin-left: -15px; margin-top: -15px;
-        border: 3px dashed var(--tr-color); border-radius: 50%;
-        box-shadow: 0 0 8px 2px var(--tr-color-soft);
+        border: 2px solid var(--tr-color); border-radius: 50%;
+        box-shadow: 0 0 6px 1px var(--tr-color-soft);
         pointer-events: none;
         animation: tr-pulse 1.2s ease-in-out infinite;
       }
-      /* Per-variant ring styling. Two concentric rings for v2 use a second
-         layer rendered as box-shadow ring offset from the border, so the
-         shadow DOM stays single-element. */
-      :host(.v1) .ring { border-style: solid; }
-      :host(.v2) .ring { border-style: solid; box-shadow: 0 0 0 4px var(--tr-color), 0 0 8px 6px var(--tr-color-soft); }
-      :host(.v3) .ring { display: none; }
-      :host(.v4) .ring { border-style: dashed; }
       .crosshair { position: fixed; width: 1px; height: 1px; pointer-events: none; }
       .crosshair::before, .crosshair::after {
         content: ""; position: absolute; background: var(--tr-color);
       }
       .crosshair::before {
-        width: 14px; height: 2px; left: -25px; top: -1px;
+        width: 14px; height: 1px; left: -25px; top: -0.5px;
         box-shadow: 22px 0 0 var(--tr-color);
       }
       .crosshair::after {
-        width: 2px; height: 14px; left: -1px; top: -25px;
+        width: 1px; height: 14px; left: -0.5px; top: -25px;
         box-shadow: 0 22px 0 var(--tr-color);
       }
-      /* v4 drops the crosshair so the ring alone is the cue; v3 is
-         crosshair-only (ring already display:none). */
-      :host(.v4) .crosshair { display: none; }
       @keyframes tr-pulse {
         0%, 100% { transform: scale(1); opacity: 1; }
         50% { transform: scale(1.15); opacity: 0.7; }

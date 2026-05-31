@@ -703,16 +703,56 @@ def test_req048_click_translates_image_to_css(mock_wait):
     assert msg["y"] == 540
 
 
-def test_req048_click_passes_through_when_dims_omitted(mock_wait):
-    """REQ-048 backwards-compat: legacy callers / tests that don't pass
-    image/viewport dims get identity behavior (no translation)."""
+def test_req538_click_fails_loud_when_dims_missing(mock_wait):
+    """REQ-538: the old REQ-048 'backwards-compat' silent-pass-through
+    fallback was the root cause of the 2026-05-31 off-target click
+    regression. On DPR≠1 displays, raw image-pixel coords sent to CDP
+    (which expects CSS pixels) clicked at 2× the intended location.
+
+    The fix: ALWAYS convert. If dims are missing/zero, raise loudly so
+    the caller sees the misconfiguration immediately rather than getting
+    silently-wrong clicks. This test pins the new contract: a click call
+    without viewport dims MUST raise RuntimeError.
+    """
+    sends = _SendRecorder()
+    with pytest.raises(RuntimeError, match="REQ-538"):
+        asyncio.run(_execute_tool(
+            "click", {"x": 100, "y": 200, "description": "x"},
+            sends, asyncio.Queue(), object(), 1,
+        ))
+    # No WS message sent because the RuntimeError fires before ws_send.
+    assert len(sends.messages) == 0
+
+
+def test_req538_type_text_with_coords_fails_loud_when_dims_missing(mock_wait):
+    """REQ-538 amendment: parity with click — type_text(x,y,text)
+    when coords are non-zero must fail loud if viewport dims missing.
+    The old _translate fallback was the same hidden bug here."""
+    sends = _SendRecorder()
+    with pytest.raises(RuntimeError, match="REQ-538"):
+        asyncio.run(_execute_tool(
+            "type_text", {"x": 100, "y": 200, "text": "hello"},
+            sends, asyncio.Queue(), object(), 1,
+        ))
+    assert len(sends.messages) == 0
+
+
+def test_req538_type_text_focus_only_sentinel_does_not_require_dims(mock_wait):
+    """REQ-538 amendment: the REQ-033 'type at current focus'
+    sentinel — type_text with x=0, y=0 — does NOT require viewport dims
+    because there's nothing to transform. The fail-loud rule applies only
+    to real coordinate inputs."""
     sends = _SendRecorder()
     asyncio.run(_execute_tool(
-        "click", {"x": 100, "y": 200, "description": "x"},
+        "type_text", {"x": 0, "y": 0, "text": "hello"},
         sends, asyncio.Queue(), object(), 1,
     ))
-    assert sends.messages[0]["x"] == 100
-    assert sends.messages[0]["y"] == 200
+    assert len(sends.messages) == 1
+    msg = sends.messages[0]
+    assert msg["type"] == "type_at"
+    assert msg["x"] == 0
+    assert msg["y"] == 0
+    assert msg["value"] == "hello"
 
 
 # ────────────────────────────────────────────────────────────────────────

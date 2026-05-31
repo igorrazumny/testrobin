@@ -1615,10 +1615,11 @@ def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
     invalid roundIdx by defaulting to v0, so this stays safe for
     future intent strings we haven't taught the helper.
 
-    Note: content.js renders round 0 as v0 (red dashed ring + crosshair)
-    regardless — that preserves REQ-518's "round 0 byte-identical to
-    pre-REQ-518" guarantee. We pass roundIdx anyway so the extension
-    can log it for telemetry parity across paths.
+    Note: content.js renders round 0 as v0 (red ring + crosshair) — REQ-538
+    standardized all variants to the same shape (solid ring + crosshair,
+    transparent center). Only color rotates per round for background
+    contrast. We pass roundIdx so the extension can pick the color class
+    and log it for telemetry parity across paths.
 
     `step_intent` is intentionally kept in the signature even though it
     is no longer read: removing
@@ -1844,12 +1845,25 @@ async def _confirm_click_position(
             # have updated last round if user resized window mid-loop).
             css_x, css_y = _to_css(current_x, current_y, cur_img_w, cur_img_h,
                                    cur_vp_w, cur_vp_h)
+            # REQ-538: per-marker COORD_TRACE — same schema as the click
+            # trace in _execute_tool so a side-by-side log comparison shows
+            # marker + click using identical math on any user's machine.
+            # visual_scale = 'unknown' until REQ-539 plumbs the real
+            # visualViewport.scale from the extension
+            # (never emit a synthetic value).
+            logger.info(
+                "COORD_TRACE marker step=%s round=%d ai=(%s,%s) css=(%s,%s) "
+                "img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
+                iteration, round_idx, current_x, current_y, css_x, css_y,
+                cur_img_w, cur_img_h, cur_vp_w, cur_vp_h,
+                viewport_dpr, "unknown",
+            )
             # 2. Show marker. Extension replies {ok:bool, ...}.
             # REQ-518: ACTION_CLICK steps get
-            # roundIdx so content.js rotates through the 5-variant palette;
-            # OTHER (matrix) steps OMIT roundIdx so REQ-421 always sees v0
-            # (red dashed ring + crosshair) — variants v3/v4 hide the ring
-            # and would strip the AI's visual aid for row/column structure.
+            # roundIdx so content.js cycles the 5 COLOR variants per round
+            # (REQ-538: shape now standardized — only color rotates). OTHER
+            # (matrix) steps still OMIT roundIdx so REQ-421 always sees v0
+            # (red), preserving the matrix row/column visual contract.
             # Construction lives in _build_show_marker_msg() so pytest can
             # prove the intent-dependent contract.
             await ws_send(_build_show_marker_msg(
@@ -2393,15 +2407,49 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                         viewport_dpr=None, plan_step_idx=None):
     """Execute a tool via the extension's CDP layer.
 
-    REQ-048: when image_width/height differ from viewport_width/height (e.g.
-    Retina capture vs CSS viewport), click and type_text coordinates emitted
-    by the agent (image-pixel space) are translated to CSS-pixel space before
-    WebSocket dispatch. When dimension args are omitted (legacy callers,
-    tests), coords pass through unchanged for backwards-compat.
+    REQ-048 + REQ-538: agent emits coords in image-pixel space (screenshot
+    pixels). _to_css converts to CSS-pixel space for CDP Input.dispatchMouseEvent.
+    REQ-538 removed the prior `_translate` silent-fallback flag — production
+    paths MUST supply all 4 viewport dims; missing dims now fail-loud rather
+    than send raw image-pixel coords to a CDP endpoint expecting CSS pixels
+    (root cause of the 2026-05-31 off-target click regression on DPR≠1
+    machines).
     """
-    # Backwards-compat: if any dim is missing, skip translation.
-    _translate = all(d and d > 0 for d in
-                     (image_width, image_height, viewport_width, viewport_height))
+
+    def _require_dims(reason: str) -> None:
+        """REQ-538: fail-loud when production tools are called without full
+        viewport dims. The old `_translate` flag silently fell back to raw
+        image-pixel coords which on DPR=2 screens click at 2× the intended
+        location."""
+        missing = [n for n, v in [
+            ("image_width", image_width), ("image_height", image_height),
+            ("viewport_width", viewport_width), ("viewport_height", viewport_height),
+        ] if not v or v <= 0]
+        if missing:
+            raise RuntimeError(
+                f"REQ-538: _execute_tool({reason}) missing viewport dims {missing}. "
+                f"Cannot transform coords from image-pixel to CSS-pixel space."
+            )
+
+    def _coord_trace(tool: str, ai_x: int, ai_y: int, css_x: int, css_y: int) -> None:
+        """REQ-538: per-click + per-marker telemetry log so coord divergence
+        on ANY user's machine is visible in Cloud Logging without needing
+        env-gated debug mode. The cost of a few extra log lines is zero
+        compared to flying blind on the next cross-machine bug report.
+
+        Schema: ai=(x,y) css=(x,y) img=WxH vp=WxH dpr=N visual_scale=N
+        visual_scale comes from window.visualViewport.scale when the page
+        is pinch-zoomed. NOT currently plumbed from the extension —
+        emits 'unknown' rather than a synthetic value (REQ-538:
+        never log false data). REQ-539 plumbs the real
+        scale from extension/background.js _readViewportMetrics.
+        """
+        logger.info(
+            "COORD_TRACE %s step=%s ai=(%s,%s) css=(%s,%s) img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
+            tool, iteration, ai_x, ai_y, css_x, css_y,
+            image_width, image_height, viewport_width, viewport_height,
+            viewport_dpr, "unknown",  # REQ-539 will plumb actual visualViewport.scale
+        )
 
     if name == "click":
         # NOTE: click ALWAYS has x,y in the schema (both required), so
@@ -2409,30 +2457,18 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # guarantees they're present. We use `args.get(..., 0)` only
         # as a defensive default if the model returns a malformed call.
         ai_x, ai_y = args.get("x", 0), args.get("y", 0)
-        # REQ-466: log-only coord-space anomaly check. Fires when the
-        # model emits a coord that fits the CSS viewport on a screenshot
-        # where image-dims are materially larger than viewport-dims (DPR
-        # > 1.05 or Retina mismatch).  Does NOT reject — the model gets
-        # to retry per its own logic.
-        if _translate:
-            # REQ-466 log-only anomaly check. Plumb the
-            # real devicePixelRatio from viewport metrics so the log
-            # accurately reflects Retina environments.
-            # Use plan_step_idx (the actual step number from the plan
-            # enumerate loop) instead of iteration (the global WS-keying
-            # counter), so the log says step=N where N is the human-
-            # facing step number. Falls back to iteration when caller
-            # didn't supply plan_step_idx (e.g., legacy tests).
-            _check_coord_space_anomaly(
-                ai_x, ai_y, image_width, image_height,
-                viewport_width, viewport_height,
-                step_idx=plan_step_idx if plan_step_idx is not None else iteration,
-                dpr=viewport_dpr,
-            )
-            x, y = _to_css(ai_x, ai_y, image_width, image_height,
-                           viewport_width, viewport_height)
-        else:
-            x, y = ai_x, ai_y
+        _require_dims("click")
+        # REQ-466 log-only anomaly check. plan_step_idx is the human-facing
+        # step number (the global iteration counter is WS-keying noise).
+        _check_coord_space_anomaly(
+            ai_x, ai_y, image_width, image_height,
+            viewport_width, viewport_height,
+            step_idx=plan_step_idx if plan_step_idx is not None else iteration,
+            dpr=viewport_dpr,
+        )
+        x, y = _to_css(ai_x, ai_y, image_width, image_height,
+                       viewport_width, viewport_height)
+        _coord_trace("click", ai_x, ai_y, x, y)
         await ws_send({"type": "click_at", "step": iteration, "x": x, "y": y})
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
@@ -2446,14 +2482,17 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # in one atomic action; when omitted (or 0), types at current focus.
         # Per the REQ-033 contract, 0 is the sentinel for "no coord, focus only"
         # — so a `0` value here is NOT a literal coordinate. We intentionally
-        # use truthiness (not `is not None`) to preserve that contract; the
-        # the `is not None` concern does NOT apply here.
+        # use truthiness (not `is not None`) to preserve that contract.
         ai_x = args.get("x", 0) or 0
         ai_y = args.get("y", 0) or 0
-        if _translate and ai_x and ai_y:
+        if ai_x and ai_y:
+            # Real coord: REQ-538 fail-loud + unified _to_css; no silent fallback.
+            _require_dims("type_text")
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
                            viewport_width, viewport_height)
+            _coord_trace("type_text", ai_x, ai_y, x, y)
         else:
+            # Sentinel "type at current focus" — no coord transform.
             x, y = ai_x, ai_y
         await ws_send({"type": "type_at", "step": iteration,
                        "x": x, "y": y, "value": text})
