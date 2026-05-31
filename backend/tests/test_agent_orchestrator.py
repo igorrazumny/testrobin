@@ -8,8 +8,34 @@ from backend.agent_orchestrator import (
     STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions,
     _is_click_on_input, _is_type_step,
     _png_dimensions, _to_css, _overlay_target_dot,
+    _step_prompt_for, _tools_for_step,
     merge_click_type_pairs,
 )
+
+
+def test_req541_platform_provider_gets_full_prompt_and_tools(monkeypatch):
+    """REQ-541: AGENT_PROVIDER=platform (Claude Opus via ColdVault Platform)
+    must receive the FULL STEP_PROMPT and the FULL TOOLS array — the same
+    privileged path as openai — NOT the REQ-436 open-model "diet". This is
+    the variable-isolation safeguard: only the model changes vs the GPT-5.4
+    baseline. Guards against a future refactor silently sending Opus the diet."""
+    step = "Click the Clear Form button"
+    monkeypatch.setenv("AGENT_PROVIDER", "platform")
+    full_prompt = _step_prompt_for(step, 100, 100, history_text="none")
+    # Exact-string equality: platform must get the verbatim full
+    # STEP_PROMPT, not merely a same-length string.
+    assert _tools_for_step(step) is TOOLS
+    assert full_prompt == STEP_PROMPT.format(
+        step_text=step, history="none", image_width=100, image_height=100
+    )
+
+    # openai stays on the full path (unchanged baseline).
+    monkeypatch.setenv("AGENT_PROVIDER", "openai")
+    assert _tools_for_step(step) is TOOLS
+
+    # A weak open-model provider still gets the trimmed diet (subset of TOOLS).
+    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
+    assert _tools_for_step(step) is not TOOLS
 
 
 def test_format_step_actions_empty():

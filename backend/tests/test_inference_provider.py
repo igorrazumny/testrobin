@@ -27,6 +27,7 @@ def _clean_env(monkeypatch):
         "AGENT_PROVIDER", "AGENT_MODEL",
         "COMPILE_PROVIDER", "COMPILE_MODEL",
         "OPENAI_API_KEY", "DASHSCOPE_API_KEY", "REDPILL_API_KEY",
+        "MOONSHOT_API_KEY", "COLDVAULT_API_KEY",
     ):
         monkeypatch.delenv(var, raising=False)
     yield
@@ -62,6 +63,53 @@ def test_agent_provider_dashscope_uses_singapore_url(monkeypatch):
     assert cfg["key_env"] == "DASHSCOPE_API_KEY"
     assert model == "qwen2.5-vl-32b-instruct"
     assert key == "ds-fake-key"
+
+
+def test_req541_agent_provider_platform_uses_coldvault_inference(monkeypatch):
+    """REQ-541: AGENT_PROVIDER=platform routes to ColdVault Platform's
+    inference endpoint, authed with COLDVAULT_API_KEY, model = capability
+    alias (anthropic-opus). No native Anthropic key needed."""
+    monkeypatch.setenv("AGENT_PROVIDER", "platform")
+    monkeypatch.setenv("AGENT_MODEL", "anthropic-opus")
+    monkeypatch.setenv("COLDVAULT_API_KEY", "cv-fake-key")
+    cfg, model, key = ip._resolve("agent")
+    assert cfg["url"] == "https://api.coldvault.ai/api/v1/inference"
+    assert cfg["key_env"] == "COLDVAULT_API_KEY"
+    assert model == "anthropic-opus"
+    assert key == "cv-fake-key"
+
+
+def test_req541_platform_body_uses_max_tokens_and_alias_model(monkeypatch):
+    """REQ-541: platform is non-OpenAI, so call_chat must POST to the
+    inference URL with max_tokens (not max_completion_tokens) and the
+    alias model — the exact shape the live probe confirmed works."""
+    monkeypatch.setenv("AGENT_PROVIDER", "platform")
+    monkeypatch.setenv("AGENT_MODEL", "anthropic-opus")
+    monkeypatch.setenv("COLDVAULT_API_KEY", "cv-fake-key")
+    captured = {}
+
+    def fake_post(url, **kwargs):
+        captured["url"] = url
+        captured["json"] = kwargs["json"]
+        captured["headers"] = kwargs["headers"]
+
+        class _R:
+            status_code = 200
+        return _R()
+
+    with mock.patch.object(ip.requests, "post", side_effect=fake_post):
+        ip.call_chat(
+            "agent",
+            [{"role": "user", "content": "x"}],
+            tools=[{"type": "function", "function": {"name": "click"}}],
+            max_completion_tokens=500,
+        )
+    assert captured["url"] == "https://api.coldvault.ai/api/v1/inference"
+    assert captured["json"]["model"] == "anthropic-opus"
+    assert captured["json"]["max_tokens"] == 500
+    assert "max_completion_tokens" not in captured["json"]
+    assert captured["json"]["tools"]
+    assert captured["headers"]["Authorization"] == "Bearer cv-fake-key"
 
 
 def test_unknown_provider_raises_loudly(monkeypatch):

@@ -17,8 +17,9 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # deferred — TestRobin staying on GPT-5.4 unencrypted is acceptable as
 # of 2026-05-25 if no open model passes).
 #
-# Search order (smallest-first):
-#   1. dashscope / qwen2.5-vl-32b-instruct   (current — 32B dense, fits 1 H100 fp16)
+# Search order (smallest-first) — HISTORICAL REQ-434 open-model
+# exploration; SUPERSEDED by REQ-541 (agent now on platform/anthropic-opus below):
+#   1. dashscope / qwen2.5-vl-32b-instruct   (32B dense, fits 1 H100 fp16)
 #   2. dashscope / qwen3-vl-flash            (Alibaba closed tier, smaller hosted)
 #   3. dashscope / qwen3-vl-235b-a22b-instruct (open weights ceiling; multi-H100)
 #   4. dashscope / qwen-vl-max-latest        (closed; Qwen3-235B-class quality)
@@ -27,5 +28,13 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 #
 # Each swap is two-line YAML edit + `make deploy`. Extension never changes.
 # To revert to GPT-5.4 (current rollback target): `make rollback-openai`.
-AGENT_PROVIDER: openai
-AGENT_MODEL: gpt-5.4
+#
+# REQ-541 (2026-05-31): swap the vision/agent model to Claude Opus, routed
+# through ColdVault Platform (products
+# never call provider APIs directly). `platform` provider is defined in
+# backend/inference_provider.py; AGENT_MODEL is a Platform capability alias.
+# `anthropic-opus` currently resolves to Claude Opus 4.7 server-side; the 4.8
+# bump is platform-side and needs NO change here. Auth reuses the existing
+# COLDVAULT_API_KEY secret already mounted on this service.
+AGENT_PROVIDER: platform
+AGENT_MODEL: anthropic-opus

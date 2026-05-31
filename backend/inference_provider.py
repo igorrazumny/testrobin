@@ -24,6 +24,8 @@ Environment variables for keys (one per provider):
     openai     → OPENAI_API_KEY
     dashscope  → DASHSCOPE_API_KEY
     redpill    → REDPILL_API_KEY
+    platform   → COLDVAULT_API_KEY  (REQ-541; {ROLE}_MODEL is a capability
+                 alias resolved by ColdVault Platform, e.g. anthropic-opus)
 
 If the configured provider's key is missing, raises RuntimeError loudly
 rather than falling back silently (no silent defaults).
@@ -66,6 +68,20 @@ PROVIDERS: dict[str, dict[str, str]] = {
         # only way to test Moonshot's actual vision tier today.
         "url": "https://api.moonshot.ai/v1/chat/completions",
         "key_env": "MOONSHOT_API_KEY",
+    },
+    "platform": {
+        # REQ-541: ColdVault Platform — the sanctioned route for all model
+        # access (products never call
+        # provider APIs directly). OpenAI-wire-compatible: accepts the same
+        # messages array (incl. multimodal image_url content parts) + tools,
+        # returns choices[0].message.tool_calls. Tools + multimodal added by
+        # Platform REQ-081 Phase 1+2 (prod 2026-05-27/28). The {ROLE}_MODEL
+        # env var carries a CAPABILITY ALIAS (e.g. anthropic-opus), resolved
+        # server-side; the X-Resolved-Model-Id response header echoes the
+        # concrete model. Auth reuses the existing COLDVAULT_API_KEY secret
+        # already wired into Cloud Run for the test-generation Platform calls.
+        "url": "https://api.coldvault.ai/api/v1/inference",
+        "key_env": "COLDVAULT_API_KEY",
     },
 }
 
