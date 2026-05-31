@@ -10,7 +10,12 @@ from backend.db.models import Base
 
 config = context.config
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # REQ-538: disable_existing_loggers=False so alembic's fileConfig
+    # does NOT silently kill the testrobin logger configured in backend.main.
+    # Default is True, which had been disabling testrobin between line 51
+    # (init probe) and line 106 (Database initialized) during module import,
+    # causing all subsequent INFO:testrobin: messages to vanish from stderr.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
