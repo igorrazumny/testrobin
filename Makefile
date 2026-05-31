@@ -1,4 +1,4 @@
-.PHONY: deploy test rollback-openai
+.PHONY: deploy test rollback-openai publish-extension
 
 # Default prod deploy. cloudrun-env.yaml is the source of truth for
 # AGENT_PROVIDER / AGENT_MODEL — change those two lines + `make deploy`
@@ -38,3 +38,24 @@ rollback-openai:
 
 test:
 	cd backend && python -m pytest tests/ -q
+
+# REQ-531: publish the extension as a signed CRX to the auto-update GCS
+# bucket. Independent of `deploy` (lets you ship extension-only fixes
+# without touching the backend, or backend fixes without re-signing the
+# extension). Branch + clean-tree guards mirror the deploy target's
+# discipline.
+publish-extension:
+	@BRANCH=$$(git rev-parse --abbrev-ref HEAD); \
+	if [ "$$BRANCH" != "main" ]; then \
+		echo "ERROR: Publish extension only from main branch (currently on $$BRANCH)"; \
+		echo "Merge to main first, then publish."; \
+		exit 1; \
+	fi
+	@# Also block if the publish script itself is uncommitted —
+	@# ensures the script that signs+ships the CRX is the merged main-branch
+	@# version, not an untracked local edit that nobody reviewed.
+	@if [ -n "$$(git status --porcelain extension/ scripts/publish-extension.sh)" ]; then \
+		echo "ERROR: extension/ or scripts/publish-extension.sh has uncommitted changes. Commit + merge first."; \
+		exit 1; \
+	fi
+	bash scripts/publish-extension.sh
