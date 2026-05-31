@@ -35,6 +35,11 @@ DIST_DIR="$REPO_ROOT/dist"
 PROJECT="${PROJECT:-nr-5334nd4c7-prod}"
 BUCKET="${BUCKET:-xrobin-extension-updates}"
 SECRET="${SECRET:-testrobin-extension-signing-key}"
+# APP_ID is derived from the public key embedded in extension/manifest.json
+# (`key` field). If that key is ever rotated, this constant MUST change to
+# match the new extension ID — see the operations guide,
+# "Signing-key rotation". A key rotation is a destructive event that
+# requires reinstall-everywhere; treat APP_ID as long-lived alongside it.
 APP_ID="ojakfopibileekajggookmepjikdijbo"
 
 # Cleanup vars + trap. Set early so any subsequent failure cleans up.
@@ -92,8 +97,26 @@ if [ ! -f "$EXT_DIR/manifest.json" ]; then
     echo "❌ REQ-531: $EXT_DIR/manifest.json not found" >&2
     exit 1
 fi
-LOCAL_VER=$(python3 -c "import json; print(json.load(open('$EXT_DIR/manifest.json'))['version'])")
+LOCAL_VER=$(REQ531_MANIFEST="$EXT_DIR/manifest.json" python3 -c "
+import json, os
+print(json.load(open(os.environ['REQ531_MANIFEST']))['version'])
+")
 echo "Local manifest version: $LOCAL_VER" >&2
+
+# Assert content.js __testrobin_version matches the
+# manifest version. The two versions are bumped by hand; drift breaks the
+# REQ-470 ping/pong skew detection silently. Catch it before publish.
+CONTENT_VER=$(grep -oE '__testrobin_version = "[^"]+"' "$EXT_DIR/content.js" \
+    | head -1 | sed -E 's/.*"([^"]+)".*/\1/' || true)
+if [ -z "$CONTENT_VER" ]; then
+    echo "❌ REQ-531: could not extract __testrobin_version from $EXT_DIR/content.js" >&2
+    exit 1
+fi
+if [ "$CONTENT_VER" != "$LOCAL_VER" ]; then
+    echo "❌ REQ-531: extension/content.js __testrobin_version ($CONTENT_VER) does not match manifest.json version ($LOCAL_VER)." >&2
+    echo "Bump BOTH together; the REQ-470 ping/pong skew detector reports content.js's value." >&2
+    exit 1
+fi
 
 # --- Remote (currently-published) version via gsutil ---
 # Use `gsutil stat` for existence check (explicit, returns
@@ -229,6 +252,18 @@ for d in "${ALLOWED_DIRS[@]}"; do
     fi
 done
 
+# Warn (don't fail) if extension/ has files that
+# weren't on the allowlist. They WILL NOT ship to users because we only
+# copy allowlisted entries — but the warning surfaces accidental leftover
+# files (a half-deleted feature, a stale build artifact, an editor backup)
+# so they don't silently drift away from what's actually in production.
+EXPECTED_PATTERN="$(printf '%s\n' "${ALLOWED_FILES[@]}" "${ALLOWED_DIRS[@]}" | paste -sd'|' -)"
+UNEXPECTED=$(ls "$EXT_DIR" 2>/dev/null | grep -vE "^($EXPECTED_PATTERN)$" || true)
+if [ -n "$UNEXPECTED" ]; then
+    echo "⚠️  REQ-531: extension/ contains files not on the publish allowlist (will NOT ship to users):" >&2
+    echo "$UNEXPECTED" | sed 's/^/    /' >&2
+fi
+
 # --- Pack via Chrome with an isolated profile ---
 PROFILE_DIR="$(mktemp -d -t xrobin-ext-profile-XXXXXX)"
 chmod 700 "$PROFILE_DIR"
@@ -298,14 +333,18 @@ echo "Uploading CRX → ${CRX_URL}" >&2
 gsutil -h "Cache-Control:public,max-age=31536000,immutable" \
     cp "$CRX" "gs://${BUCKET}/testrobin-${LOCAL_VER}.crx" >&2
 
-cat > "$DIST_DIR/updates.xml" << XML
-<?xml version='1.0' encoding='UTF-8'?>
+# Pass values via env into a single-quoted heredoc
+# so the XML body is literal (matches the Python heredoc hardening pattern).
+REQ531_APP_ID="$APP_ID" REQ531_CRX_URL="$CRX_URL" REQ531_LOCAL_VER="$LOCAL_VER" \
+    python3 - > "$DIST_DIR/updates.xml" << 'PYEOF'
+import os
+print(f"""<?xml version='1.0' encoding='UTF-8'?>
 <gupdate xmlns='http://www.google.com/update2/response' protocol='2.0'>
-  <app appid='${APP_ID}'>
-    <updatecheck codebase='${CRX_URL}' version='${LOCAL_VER}' />
+  <app appid='{os.environ["REQ531_APP_ID"]}'>
+    <updatecheck codebase='{os.environ["REQ531_CRX_URL"]}' version='{os.environ["REQ531_LOCAL_VER"]}' />
   </app>
-</gupdate>
-XML
+</gupdate>""")
+PYEOF
 
 echo "Uploading updates.xml" >&2
 # `max-age=300, no-cache` is semantically muddled
