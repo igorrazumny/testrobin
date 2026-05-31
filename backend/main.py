@@ -22,14 +22,23 @@ from pydantic import BaseModel, Field
 print("REQ-526-PROBE startup", file=sys.stderr, flush=True)  # TODO: remove after REQ-526 verified in prod logs
 logging.basicConfig(level=logging.INFO, force=True)  # REQ-526: override uvicorn root handler
 logger = logging.getLogger("testrobin")
-# REQ-538 surgical fix: the "testrobin" Python logger has been silently
-# dropping INFO messages on prod Cloud Logging (per-step run logs invisible
-# while "runrobin" logger from backend/db works). Forcing level + propagate
-# at the source unblocks visibility without hunting the upstream suppressor
-# (deferred to REQ-539). The risk of double-logging is preferable to flying
-# blind on cross-machine regressions.
+# REQ-538: the surgical setLevel/propagate fix did NOT unblock the
+# testrobin logger on prod (verified 2026-05-31: Agent config + STEP logs
+# still invisible after deploy). Something between this point and the
+# actual logger.info calls still suppresses the named "testrobin" logger,
+# while the "runrobin" logger from backend/db works fine via the same
+# root handler. Stronger fix: attach an EXPLICIT StreamHandler on
+# sys.stderr directly to the testrobin logger so messages reach stderr
+# regardless of propagation / root handler / Uvicorn dictConfig state.
+# Then propagate=False so we don't double-log via root.
 logger.setLevel(logging.INFO)
-logger.propagate = True
+_testrobin_handler = logging.StreamHandler(sys.stderr)
+_testrobin_handler.setLevel(logging.INFO)
+_testrobin_handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+logger.addHandler(_testrobin_handler)
+logger.propagate = False
+print("REQ-538-LOGGER-PROBE testrobin handler attached", file=sys.stderr, flush=True)
+logger.info("REQ-538 testrobin logger initialized at INFO with direct stderr handler")
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import vision_locate
