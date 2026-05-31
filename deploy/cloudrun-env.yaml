@@ -17,8 +17,9 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # deferred — TestRobin staying on GPT-5.4 unencrypted is acceptable as
 # of 2026-05-25 if no open model passes).
 #
-# Search order (smallest-first):
-#   1. dashscope / qwen2.5-vl-32b-instruct   (current — 32B dense, fits 1 H100 fp16)
+# Search order (smallest-first) — HISTORICAL REQ-434 open-model
+# exploration; SUPERSEDED by REQ-541 (agent now on platform/anthropic-opus below):
+#   1. dashscope / qwen2.5-vl-32b-instruct   (32B dense, fits 1 H100 fp16)
 #   2. dashscope / qwen3-vl-flash            (Alibaba closed tier, smaller hosted)
 #   3. dashscope / qwen3-vl-235b-a22b-instruct (open weights ceiling; multi-H100)
 #   4. dashscope / qwen-vl-max-latest        (closed; Qwen3-235B-class quality)

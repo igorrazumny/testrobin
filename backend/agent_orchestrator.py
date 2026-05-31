@@ -585,12 +585,14 @@ def _tools_for_step(step_text):
     """Return the subset of TOOLS appropriate for a step's leading verb.
 
     REQ-448: mirror REQ-447's per-provider pattern.
-    OpenAI gets the FULL tool array because the full STEP_PROMPT teaches
-    every tool; restricting tools below what the prompt teaches creates
+    OpenAI — and, per REQ-541, the `platform` provider (Claude Opus via
+    ColdVault Platform) — get the FULL tool array because the full STEP_PROMPT
+    teaches every tool; restricting tools below what the prompt teaches creates
     cognitive dissonance (model tries to call a tool that's not in the
-    schema). Open models get the per-verb subset because the minimal
-    STEP_PROMPT matches that subset. (REQ-528: the legacy DOM-focus tool
-    was removed from the toolset entirely — vision-only architecture.)
+    schema). Weak open-weights models (dashscope/redpill) get the per-verb
+    subset because their minimal STEP_PROMPT matches that subset. (REQ-528:
+    the legacy DOM-focus tool was removed from the toolset entirely —
+    vision-only architecture.)
 
     Always includes done + stuck so the agent can exit. Unknown leading
     verbs always get the full toolbox.
