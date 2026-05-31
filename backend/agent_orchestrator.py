@@ -548,9 +548,13 @@ def _step_prompt_for(step_text, image_width, image_height, history_text=""):
     orchestrator rejects it.
     """
     provider = os.getenv("AGENT_PROVIDER", "openai").lower().strip()
-    if provider == "openai":
+    if provider in ("openai", "platform"):
         # REQ-447: full STEP_PROMPT for OpenAI — yesterday's demo 1-59
         # green baseline. Untouched by REQ-436's per-step trimming.
+        # REQ-541: `platform` (Claude Opus via ColdVault Platform) also gets
+        # the FULL prompt — VARIABLE ISOLATION: the only variable changing vs
+        # the GPT-5.4 baseline must be the model. The REQ-436 per-step "diet"
+        # exists to unblock weak open-weights models (Qwen), not frontier ones.
         return STEP_PROMPT.format(
             step_text=step_text or "",
             history=history_text or "Nothing yet — this is the first step.",
@@ -592,9 +596,11 @@ def _tools_for_step(step_text):
     verbs always get the full toolbox.
     """
     provider = os.getenv("AGENT_PROVIDER", "openai").lower().strip()
-    if provider == "openai":
+    if provider in ("openai", "platform"):
         # REQ-448: OpenAI sees the full STEP_PROMPT (REQ-447); must see
         # full TOOLS array to avoid prompt-vs-schema mismatch.
+        # REQ-541: `platform` (Opus via Platform) gets the full TOOLS array
+        # for the same reason — full prompt is paired with the full toolset.
         return TOOLS
     if not step_text:
         return TOOLS

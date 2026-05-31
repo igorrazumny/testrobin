@@ -95,7 +95,11 @@ DEPLOY_ARGS=(
 # Inject all secrets from Secret Manager (not hardcoded — read at deploy
 # time). REDPILL_API_KEY added 2026-05-25 (REQ-434) because Qwen3-VL is now
 # the default agent model; OPENAI_API_KEY stays for rollback / future tests.
-SM_FLAG="--set-secrets"
+# REQ-541 (2026-05-31): use the ADDITIVE update-secrets flag, not the
+# destructive replace-all set-secrets. Replace-all silently drops any secret
+# manually attached to the service but absent from SECRETS_BASE on every
+# deploy (additive, never replace-all).
+SM_FLAG="--update-secrets"
 SECRETS_BASE="DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,REDPILL_API_KEY=REDPILL_API_KEY:latest,DASHSCOPE_API_KEY=DASHSCOPE_API_KEY:latest,MOONSHOT_API_KEY=MOONSHOT_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest"
 DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")
 
