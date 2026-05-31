@@ -56,7 +56,14 @@ for dep in python3 mktemp gsutil gcloud; do
     fi
 done
 # Shasum/sha256sum are explicit deps for the provenance log.
-if ! command -v shasum >/dev/null 2>&1 && ! command -v sha256sum >/dev/null 2>&1; then
+# Choose the available command into SHASUM_CMD so the actual sha-256 call later
+# uses the one we confirmed exists (was previously hard-coded `shasum -a 256`
+# which fails on Linux without the macOS-style wrapper).
+if command -v shasum >/dev/null 2>&1; then
+    SHASUM_CMD="shasum -a 256"
+elif command -v sha256sum >/dev/null 2>&1; then
+    SHASUM_CMD="sha256sum"
+else
     echo "❌ REQ-531: need either 'shasum' (macOS) or 'sha256sum' (Linux) for CRX provenance" >&2
     exit 1
 fi
@@ -81,54 +88,57 @@ LOCAL_VER=$(python3 -c "import json; print(json.load(open('$EXT_DIR/manifest.jso
 echo "Local manifest version: $LOCAL_VER" >&2
 
 # --- Remote (currently-published) version via gsutil ---
-# Parse via xml.etree.ElementTree (avoids heredoc-quoting hell of regex).
-# Distinguish "no updates.xml exists" (first publish) from
-# "updates.xml exists but parse failed" (corrupt remote → must NOT proceed).
+# Use `gsutil stat` for existence check (explicit, returns
+# non-zero on not-found) instead of grepping gsutil cat's stderr for substrings
+# like "NotFound" which can change across gsutil versions.
 GSUTIL_STDERR="$(mktemp -t xrobin-gsutil-stderr-XXXXXX)"
-REMOTE_XML="$(gsutil cat "gs://${BUCKET}/updates.xml" 2>"$GSUTIL_STDERR" || true)"
 PUBLISHED_VER=""
-if [ -z "$REMOTE_XML" ]; then
-    # Empty result. Could be "doesn't exist" (404) or "fetch failed".
-    if grep -qE "NotFound|No URLs matched|does not exist" "$GSUTIL_STDERR"; then
-        echo "✓ No updates.xml in bucket — this is the first publish." >&2
-    else
-        echo "❌ REQ-531: gsutil cat failed and updates.xml was not a known-not-found:" >&2
+if gsutil stat "gs://${BUCKET}/updates.xml" >/dev/null 2>"$GSUTIL_STDERR"; then
+    REMOTE_XML="$(gsutil cat "gs://${BUCKET}/updates.xml" 2>"$GSUTIL_STDERR")" || {
+        echo "❌ REQ-531: gsutil cat failed on existing updates.xml:" >&2
         cat "$GSUTIL_STDERR" >&2
         rm -f "$GSUTIL_STDERR"
         exit 1
-    fi
-else
+    }
     PUBLISHED_VER="$(echo "$REMOTE_XML" | python3 -c "
 import sys, xml.etree.ElementTree as ET
 xml_text = sys.stdin.read()
 try:
     root = ET.fromstring(xml_text)
 except ET.ParseError as e:
-    print(f'❌ REQ-531: remote updates.xml is malformed: {e}', file=sys.stderr)
+    print(f'REQ-531: remote updates.xml is malformed: {e}', file=sys.stderr)
     sys.exit(3)
 for el in root.iter():
     if el.tag.endswith('}updatecheck') or el.tag == 'updatecheck':
         v = el.attrib.get('version', '')
         if not v:
-            print('❌ REQ-531: updatecheck tag has no version attribute', file=sys.stderr)
+            print('REQ-531: updatecheck tag has no version attribute', file=sys.stderr)
             sys.exit(3)
         print(v)
         sys.exit(0)
-print('❌ REQ-531: updates.xml has no <updatecheck> element', file=sys.stderr)
+print('REQ-531: updates.xml has no <updatecheck> element', file=sys.stderr)
 sys.exit(3)
 ")" || {
         echo "❌ REQ-531: failed to parse remote updates.xml (see error above)" >&2
         rm -f "$GSUTIL_STDERR"
         exit 1
     }
+else
+    echo "✓ No updates.xml in bucket — this is the first publish." >&2
 fi
 rm -f "$GSUTIL_STDERR"
 
 # --- Version-bump assertion: local > remote (Chrome's 4-tuple semantics) ---
-python3 - << PYEOF
-import sys
-local = "$LOCAL_VER"
-published = "$PUBLISHED_VER"
+# Pass versions via env vars, not shell-interpolation
+# into a Python heredoc (was a shell-injection vector). The 'PYEOF' marker
+# is single-quoted so the heredoc body is literal Python — no $ expansion.
+REQ531_LOCAL_VER="$LOCAL_VER" \
+REQ531_PUBLISHED_VER="$PUBLISHED_VER" \
+python3 - << 'PYEOF'
+import os, sys
+
+local = os.environ['REQ531_LOCAL_VER']
+published = os.environ['REQ531_PUBLISHED_VER']
 
 def parse(v):
     if not v:
@@ -246,9 +256,10 @@ if [ "$MAGIC" != "Cr24" ]; then
     exit 1
 fi
 # CRX version is bytes 4-7 as little-endian uint32. Read first 8 bytes, parse.
-CRX_VERSION=$(python3 -c "
-import struct
-with open('$PACKED_CRX', 'rb') as f:
+# Pass path via env to avoid shell interpolation.
+CRX_VERSION=$(REQ531_CRX_PATH="$PACKED_CRX" python3 -c "
+import os, struct
+with open(os.environ['REQ531_CRX_PATH'], 'rb') as f:
     f.seek(4)
     print(struct.unpack('<I', f.read(4))[0])
 ")
@@ -263,7 +274,9 @@ CRX="$DIST_DIR/testrobin-${LOCAL_VER}.crx"
 mv "$PACKED_CRX" "$CRX"
 
 # Provenance log (no determinism, so log inputs+outputs).
-CRX_SHA=$(shasum -a 256 "$CRX" | awk '{print $1}')
+# Use $SHASUM_CMD set during dep check (was hardcoded
+# `shasum -a 256` which fails on Linux without macOS-style wrapper).
+CRX_SHA=$($SHASUM_CMD "$CRX" | awk '{print $1}')
 echo "CRX: $CRX (${CRX_SHA})" >&2
 
 # Cleanup key + stage + profile early. The trap is belt-and-suspenders.
@@ -287,7 +300,11 @@ cat > "$DIST_DIR/updates.xml" << XML
 XML
 
 echo "Uploading updates.xml" >&2
-gsutil -h "Cache-Control:max-age=300, no-cache" \
+# `max-age=300, no-cache` is semantically muddled
+# (no-cache forces revalidation every fetch, undermining max-age=300).
+# Use `max-age=300, must-revalidate` — caches updates.xml for 5min, then
+# revalidates against the origin, matching the documented 5min behaviour.
+gsutil -h "Cache-Control:max-age=300, must-revalidate" \
     cp "$DIST_DIR/updates.xml" "gs://${BUCKET}/updates.xml" >&2
 
 echo "" >&2
