@@ -714,7 +714,6 @@ def test_req538_click_fails_loud_when_dims_missing(mock_wait):
     silently-wrong clicks. This test pins the new contract: a click call
     without viewport dims MUST raise RuntimeError.
     """
-    import pytest
     sends = _SendRecorder()
     with pytest.raises(RuntimeError, match="REQ-538"):
         asyncio.run(_execute_tool(
@@ -723,6 +722,37 @@ def test_req538_click_fails_loud_when_dims_missing(mock_wait):
         ))
     # No WS message sent because the RuntimeError fires before ws_send.
     assert len(sends.messages) == 0
+
+
+def test_req538_type_text_with_coords_fails_loud_when_dims_missing(mock_wait):
+    """REQ-538 amendment: parity with click — type_text(x,y,text)
+    when coords are non-zero must fail loud if viewport dims missing.
+    The old _translate fallback was the same hidden bug here."""
+    sends = _SendRecorder()
+    with pytest.raises(RuntimeError, match="REQ-538"):
+        asyncio.run(_execute_tool(
+            "type_text", {"x": 100, "y": 200, "text": "hello"},
+            sends, asyncio.Queue(), object(), 1,
+        ))
+    assert len(sends.messages) == 0
+
+
+def test_req538_type_text_focus_only_sentinel_does_not_require_dims(mock_wait):
+    """REQ-538 amendment: the REQ-033 'type at current focus'
+    sentinel — type_text with x=0, y=0 — does NOT require viewport dims
+    because there's nothing to transform. The fail-loud rule applies only
+    to real coordinate inputs."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "type_text", {"x": 0, "y": 0, "text": "hello"},
+        sends, asyncio.Queue(), object(), 1,
+    ))
+    assert len(sends.messages) == 1
+    msg = sends.messages[0]
+    assert msg["type"] == "type_at"
+    assert msg["x"] == 0
+    assert msg["y"] == 0
+    assert msg["value"] == "hello"
 
 
 # ────────────────────────────────────────────────────────────────────────

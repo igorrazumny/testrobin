@@ -1848,12 +1848,15 @@ async def _confirm_click_position(
             # REQ-538: per-marker COORD_TRACE — same schema as the click
             # trace in _execute_tool so a side-by-side log comparison shows
             # marker + click using identical math on any user's machine.
+            # visual_scale = 'unknown' until REQ-539 plumbs the real
+            # visualViewport.scale from the extension
+            # (never emit a synthetic value).
             logger.info(
                 "COORD_TRACE marker step=%s round=%d ai=(%s,%s) css=(%s,%s) "
                 "img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
                 iteration, round_idx, current_x, current_y, css_x, css_y,
                 cur_img_w, cur_img_h, cur_vp_w, cur_vp_h,
-                viewport_dpr, viewport_dpr,  # mirror until REQ-539 plumbs visualViewport.scale
+                viewport_dpr, "unknown",
             )
             # 2. Show marker. Extension replies {ok:bool, ...}.
             # REQ-518: ACTION_CLICK steps get
@@ -2436,13 +2439,16 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
 
         Schema: ai=(x,y) css=(x,y) img=WxH vp=WxH dpr=N visual_scale=N
         visual_scale comes from window.visualViewport.scale when the page
-        is pinch-zoomed; otherwise it's the layout dpr or unknown.
+        is pinch-zoomed. NOT currently plumbed from the extension —
+        emits 'unknown' rather than a synthetic value (REQ-538:
+        never log false data). REQ-539 plumbs the real
+        scale from extension/background.js _readViewportMetrics.
         """
         logger.info(
             "COORD_TRACE %s step=%s ai=(%s,%s) css=(%s,%s) img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
             tool, iteration, ai_x, ai_y, css_x, css_y,
             image_width, image_height, viewport_width, viewport_height,
-            viewport_dpr, viewport_dpr,  # extension's visualViewport.scale not currently plumbed; mirror dpr until REQ-539
+            viewport_dpr, "unknown",  # REQ-539 will plumb actual visualViewport.scale
         )
 
     if name == "click":

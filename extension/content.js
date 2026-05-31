@@ -393,13 +393,17 @@ function _trEnsureMarkerHost() {
   root.appendChild(host);
   _trMarkerHost = host;
   _trMarkerShadow = host.attachShadow({ mode: "closed" });
-  // REQ-518 — marker color + style ROTATION per confirmation round.
-  // The original single-style marker (red dashed ring + red crosshair)
-  // collides perceptually with red Clear Form text / red destructive
-  // controls, hurting AI localization in those exact cases.  Cycle
-  // through 5 variants indexed by round_idx % 5 so each consecutive
-  // round shows a visually distinct marker — at least one rendering
-  // will have high enough contrast against any underlying background.
+  // REQ-518 — marker COLOR rotation per confirmation round.
+  // The original single-color marker (red ring + crosshair) collides
+  // perceptually with red Clear Form text / red destructive controls,
+  // hurting AI localization in those exact cases. Cycle through 5
+  // colors indexed by round_idx % 5 so at least one round shows a
+  // marker with high contrast against the underlying background.
+  // REQ-538 (2026-05-31): shape is now CONSTANT across all variants
+  // (solid ring + crosshair, transparent center). The earlier shape
+  // rotation introduced AI-confirmation noise — the model had to
+  // normalize 5 different visual presentations to answer the "is the
+  // marker on the target?" question. Only color rotates now.
   //
   // The five variants live in CSS-variable + class-toggle form so each
   // _trShowMarker(roundIdx) call swaps them without re-templating the
