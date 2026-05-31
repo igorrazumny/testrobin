@@ -703,16 +703,26 @@ def test_req048_click_translates_image_to_css(mock_wait):
     assert msg["y"] == 540
 
 
-def test_req048_click_passes_through_when_dims_omitted(mock_wait):
-    """REQ-048 backwards-compat: legacy callers / tests that don't pass
-    image/viewport dims get identity behavior (no translation)."""
+def test_req538_click_fails_loud_when_dims_missing(mock_wait):
+    """REQ-538: the old REQ-048 'backwards-compat' silent-pass-through
+    fallback was the root cause of the 2026-05-31 off-target click
+    regression. On DPR≠1 displays, raw image-pixel coords sent to CDP
+    (which expects CSS pixels) clicked at 2× the intended location.
+
+    The fix: ALWAYS convert. If dims are missing/zero, raise loudly so
+    the caller sees the misconfiguration immediately rather than getting
+    silently-wrong clicks. This test pins the new contract: a click call
+    without viewport dims MUST raise RuntimeError.
+    """
+    import pytest
     sends = _SendRecorder()
-    asyncio.run(_execute_tool(
-        "click", {"x": 100, "y": 200, "description": "x"},
-        sends, asyncio.Queue(), object(), 1,
-    ))
-    assert sends.messages[0]["x"] == 100
-    assert sends.messages[0]["y"] == 200
+    with pytest.raises(RuntimeError, match="REQ-538"):
+        asyncio.run(_execute_tool(
+            "click", {"x": 100, "y": 200, "description": "x"},
+            sends, asyncio.Queue(), object(), 1,
+        ))
+    # No WS message sent because the RuntimeError fires before ws_send.
+    assert len(sends.messages) == 0
 
 
 # ────────────────────────────────────────────────────────────────────────

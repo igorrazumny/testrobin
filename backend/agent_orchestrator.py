@@ -1615,10 +1615,11 @@ def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
     invalid roundIdx by defaulting to v0, so this stays safe for
     future intent strings we haven't taught the helper.
 
-    Note: content.js renders round 0 as v0 (red dashed ring + crosshair)
-    regardless — that preserves REQ-518's "round 0 byte-identical to
-    pre-REQ-518" guarantee. We pass roundIdx anyway so the extension
-    can log it for telemetry parity across paths.
+    Note: content.js renders round 0 as v0 (red ring + crosshair) — REQ-538
+    standardized all variants to the same shape (solid ring + crosshair,
+    transparent center). Only color rotates per round for background
+    contrast. We pass roundIdx so the extension can pick the color class
+    and log it for telemetry parity across paths.
 
     `step_intent` is intentionally kept in the signature even though it
     is no longer read: removing
@@ -1844,20 +1845,22 @@ async def _confirm_click_position(
             # have updated last round if user resized window mid-loop).
             css_x, css_y = _to_css(current_x, current_y, cur_img_w, cur_img_h,
                                    cur_vp_w, cur_vp_h)
-            # REQ-538: per-marker COORD_TRACE so we can verify marker + click
-            # use identical math on any user's machine.
+            # REQ-538: per-marker COORD_TRACE — same schema as the click
+            # trace in _execute_tool so a side-by-side log comparison shows
+            # marker + click using identical math on any user's machine.
             logger.info(
                 "COORD_TRACE marker step=%s round=%d ai=(%s,%s) css=(%s,%s) "
-                "img=%sx%s vp=%sx%s",
+                "img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
                 iteration, round_idx, current_x, current_y, css_x, css_y,
                 cur_img_w, cur_img_h, cur_vp_w, cur_vp_h,
+                viewport_dpr, viewport_dpr,  # mirror until REQ-539 plumbs visualViewport.scale
             )
             # 2. Show marker. Extension replies {ok:bool, ...}.
             # REQ-518: ACTION_CLICK steps get
-            # roundIdx so content.js rotates through the 5-variant palette;
-            # OTHER (matrix) steps OMIT roundIdx so REQ-421 always sees v0
-            # (red dashed ring + crosshair) — variants v3/v4 hide the ring
-            # and would strip the AI's visual aid for row/column structure.
+            # roundIdx so content.js cycles the 5 COLOR variants per round
+            # (REQ-538: shape now standardized — only color rotates). OTHER
+            # (matrix) steps still OMIT roundIdx so REQ-421 always sees v0
+            # (red), preserving the matrix row/column visual contract.
             # Construction lives in _build_show_marker_msg() so pytest can
             # prove the intent-dependent contract.
             await ws_send(_build_show_marker_msg(
@@ -2429,12 +2432,17 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         """REQ-538: per-click + per-marker telemetry log so coord divergence
         on ANY user's machine is visible in Cloud Logging without needing
         env-gated debug mode. The cost of a few extra log lines is zero
-        compared to flying blind on the next cross-machine bug report."""
+        compared to flying blind on the next cross-machine bug report.
+
+        Schema: ai=(x,y) css=(x,y) img=WxH vp=WxH dpr=N visual_scale=N
+        visual_scale comes from window.visualViewport.scale when the page
+        is pinch-zoomed; otherwise it's the layout dpr or unknown.
+        """
         logger.info(
-            "COORD_TRACE %s step=%s ai=(%s,%s) css=(%s,%s) img=%sx%s vp=%sx%s dpr=%s",
+            "COORD_TRACE %s step=%s ai=(%s,%s) css=(%s,%s) img=%sx%s vp=%sx%s dpr=%s visual_scale=%s",
             tool, iteration, ai_x, ai_y, css_x, css_y,
             image_width, image_height, viewport_width, viewport_height,
-            viewport_dpr,
+            viewport_dpr, viewport_dpr,  # extension's visualViewport.scale not currently plumbed; mirror dpr until REQ-539
         )
 
     if name == "click":
