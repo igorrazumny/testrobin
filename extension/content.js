@@ -1,20 +1,34 @@
 /**
  * TestRobin Content Script
  *
- * ARCHITECTURAL CONSTRAINT (REQ-037, REQ-476):
- * TestRobin is vision-first. ALL action execution (click_at, type_at,
- * select_at, clear_at, navigate) lives in background.js via the Chrome
- * DevTools Protocol. content.js MUST NOT contain DOM-based element-
- * targeting code paths. Do not add such paths here without an
- * architectural REQ.
+ * ARCHITECTURAL CONSTRAINT (REQ-037, REQ-476, REQ-529):
+ * TestRobin is vision-only. The pipeline takes screenshots IN and emits
+ * coordinates OUT. There is NO DOM access of any kind — no targeting,
+ * no state read-back, no ground-truth queries. This rule exists because
+ * future targets (legacy desktop apps, native Windows/macOS clients)
+ * have no DOM at all; any feature that depends on DOM will break the
+ * moment we leave the browser. The rule: DOM is not available
+ * by default, not in general. Earlier wording said "no DOM-
+ * based element-TARGETING"; that loophole let DOM read-back proposals
+ * sneak through (REQ-527 v1 was rejected for this exact reason). The
+ * strengthened rule covers ANY DOM read or write.
  *
- * In-scope (post-REQ-476 cleanup 2026-05-28):
+ * ALL action execution (click_at, type_at, select_at, clear_at,
+ * navigate) lives in background.js via the Chrome DevTools Protocol.
+ *
+ * In-scope (post-REQ-476 + REQ-528 cleanup):
  *   - ping/pong liveness (REQ-470)
  *   - Lifecycle ack-only handlers (start_run, finish_run, step_update, step_status)
  *   - take_screenshot — defers to background.js via capture_screenshot relay
  *   - scroll_viewport — REQ-475 3-step cascade (window → container → CDP wheel)
  *   - hitl_confirm — auto-confirm placeholder until dashboard HITL UI exists
  *   - Marker overlay (REQ-052) — show/hide red ring at proposed click coords
+ *
+ * Browser-only mechanical primitives that touch DOM out of necessity
+ * (scroll geometry, marker shadow root, elementsFromPoint scroll-cascade
+ * probe) are explicitly carved out as "browser-mechanics" and will need
+ * OS-level analogs when we port to non-browser targets — tracked
+ * separately, NOT a license to add new DOM features here.
  *
  * scripts/verify_no_dom_actions.sh enforces no resurrection of the
  * deleted DOM-execution path.
@@ -39,7 +53,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.18";  // bumped per REQ-060; ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.23";  // ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

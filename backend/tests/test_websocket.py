@@ -28,15 +28,8 @@ def test_websocket_register():
     assert "test-ws-001" not in active_connections
 
 
-def test_websocket_dom_state():
-    with client.websocket_connect("/ws") as ws:
-        ws.send_json({"type": "register", "session_id": "test-ws-002"})
-        ws.receive_json()  # consume register response
-        ws.send_json({
-            "type": "dom_state",
-            "data": {"elementCount": 42, "url": "https://pkm.example.com"},
-        })
-        # No response expected — server logs only (consumed by orchestrator later)
+# REQ-528 (2026-05-31): test_websocket_dom_state deleted — dom_state
+# message routing removed with the vision-only architecture.
 
 
 def test_websocket_action_result():

@@ -779,8 +779,8 @@ async def websocket_endpoint(ws: WebSocket):
     - Extension connects and sends {"type": "register", "session_id": "..."}
     - Backend sends commands: {"type": "execute_action", "step": N, "action": {...}}
     - Extension responds: {"type": "action_result", "step": N, "data": {...}}
-    - Backend sends {"type": "read_dom"} to request page state
-    - Extension responds: {"type": "dom_state", "data": {...}}
+    - REQ-528: the legacy DOM-summary message pair was retired with the
+      vision-only architecture (REQ-529).
     """
     await ws.accept()
     session_id = None
@@ -800,7 +800,7 @@ async def websocket_endpoint(ws: WebSocket):
                 logger.info("%s registered: %s", agent_type.title(), session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
-            elif msg_type in ("action_result", "dom_state", "hitl_response",
+            elif msg_type in ("action_result", "hitl_response",
                                "screenshot_result", "scroll_result",
                                "marker_result"):
                 # Route to orchestrator queue. REQ-058 (post-REQ-052): added
@@ -809,6 +809,7 @@ async def websocket_endpoint(ws: WebSocket):
                 # _confirm_click_position finds the reply instead of timing
                 # out (which would silently abort every click step with
                 # confirmation_unverified — observed 2026-05-22 20:42).
+                # REQ-528: dom_state removed from the routed set; no caller.
                 queue = session_queues.get(session_id)
                 if queue:
                     queue.put_nowait(msg)
@@ -821,9 +822,6 @@ async def websocket_endpoint(ws: WebSocket):
                 elif msg_type == "scroll_result":
                     logger.info("Scroll result for step %s: changed=%s",
                                 msg.get("step"), msg.get("data", {}).get("changed"))
-                elif msg_type == "dom_state":
-                    logger.info("DOM state received: %d elements",
-                                msg.get("data", {}).get("elementCount", 0))
                 elif msg_type == "marker_result":
                     logger.info("Marker result for step %s: kind=%s ok=%s",
                                 msg.get("step"), msg.get("data", {}).get("kind"),
