@@ -99,6 +99,9 @@ DEPLOY_ARGS=(
 # destructive replace-all set-secrets. Replace-all silently drops any secret
 # manually attached to the service but absent from SECRETS_BASE on every
 # deploy (additive, never replace-all).
+# CAVEAT (additive tradeoff): a secret REMOVED from SECRETS_BASE below is NOT
+# unmounted by this deploy — it persists on the service. To retire one:
+#   gcloud run services update testrobin --region=us-central1 --remove-secrets=NAME
 SM_FLAG="--update-secrets"
 SECRETS_BASE="DATABASE_URL=RUNROBIN_DATABASE_URL:latest,COLDVAULT_API_KEY=COLDVAULT_API_KEY:latest,OPENAI_API_KEY=OPENAI_API_KEY:latest,REDPILL_API_KEY=REDPILL_API_KEY:latest,DASHSCOPE_API_KEY=DASHSCOPE_API_KEY:latest,MOONSHOT_API_KEY=MOONSHOT_API_KEY:latest,RUNROBIN_JWT_SECRET=RUNROBIN_JWT_SECRET:latest,RUNROBIN_SEED_PASSWORD=RUNROBIN_SEED_PASSWORD:latest"
 DEPLOY_ARGS+=("${SM_FLAG}=${SECRETS_BASE}")

@@ -22,11 +22,11 @@ def test_req541_platform_provider_gets_full_prompt_and_tools(monkeypatch):
     step = "Click the Clear Form button"
     monkeypatch.setenv("AGENT_PROVIDER", "platform")
     full_prompt = _step_prompt_for(step, 100, 100, history_text="none")
-    # The full STEP_PROMPT is substantially longer than any per-verb diet.
+    # Exact-string equality: platform must get the verbatim full
+    # STEP_PROMPT, not merely a same-length string.
     assert _tools_for_step(step) is TOOLS
-    assert len(full_prompt) == len(
-        STEP_PROMPT.format(step_text=step, history="none",
-                           image_width=100, image_height=100)
+    assert full_prompt == STEP_PROMPT.format(
+        step_text=step, history="none", image_width=100, image_height=100
     )
 
     # openai stays on the full path (unchanged baseline).
