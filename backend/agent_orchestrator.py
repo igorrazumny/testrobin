@@ -1146,6 +1146,31 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             gres.pixel[0], gres.pixel[1])).decode()
                     except Exception:
                         last_marker_b64 = None
+                    # REQ-542: show the on-page marker at the resolved click point
+                    # so the user can SEE where it lands (grid grounding bypassed
+                    # the REQ-052 live marker). Visibility only — the click is
+                    # already resolved; we show briefly then hide BEFORE the CDP
+                    # click (matching REQ-052's safe sequence). Non-fatal on error.
+                    try:
+                        mcx, mcy = _to_css(gres.pixel[0], gres.pixel[1],
+                                           image_width, image_height,
+                                           viewport_width, viewport_height)
+                        await ws_send(_build_show_marker_msg(
+                            step_idx + 1, mcx, mcy, "GRID", 0))
+                        mres = await _wait_for_message(
+                            "marker_result", step_idx + 1, ws_receive_queue,
+                            timeout=3, run=run)
+                        await asyncio.sleep(0.6)  # leave the pointer visible briefly
+                        hide = {"type": "hide_marker", "step": step_idx + 1}
+                        if isinstance(mres, dict) and mres.get("generationId") is not None:
+                            hide["generationId"] = mres["generationId"]
+                        await ws_send(hide)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "REQ-542 step %d show-marker (visibility) failed, non-fatal: %s",
+                            step_idx + 1, exc)
 
                 if needs_confirm and not _use_grid_grounding(tool_name):
                     target_desc = (tool_args.get("description")
