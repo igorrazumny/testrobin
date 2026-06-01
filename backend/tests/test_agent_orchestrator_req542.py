@@ -36,6 +36,16 @@ def test_use_grid_grounding_routing(monkeypatch):
     assert ao._use_grid_grounding("scroll") is False
 
 
+def test_grid_click_feedback_is_confident():
+    # REQ-544: the click-result message must counter the agent's telemetry-
+    # observed doubts ("missed" / "stale") and cue done(pass) on a vanished target.
+    msg = ao._grid_click_feedback(598, 474)
+    assert "(598,474)" in msg
+    assert "done(result=pass)" in msg
+    assert "fresh" in msg.lower() and "stale" in msg.lower()
+    assert "miss" in msg.lower()
+
+
 def test_build_hide_marker_msg():
     # REQ-542 marker teardown payload (used in the finally block to guarantee
     # the visibility marker is hidden even on timeout).
