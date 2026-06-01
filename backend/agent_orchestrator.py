@@ -1056,8 +1056,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                     def _grid_call(msgs):
                         try:
+                            # 256 (not 64): a reasoning model may spend tokens
+                            # before emitting the short cell label.
                             r = _provider_call_chat("agent", msgs,
-                                                    max_completion_tokens=64, timeout=60)
+                                                    max_completion_tokens=256, timeout=60)
                             if r.status_code != 200:
                                 logger.error("REQ-542 grid HTTP %d: %s",
                                              r.status_code, r.text[:300])

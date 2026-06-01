@@ -97,6 +97,9 @@ def render_grid(im: Image.Image, cols: int, rows: int,
     """Draw a two-tone labeled grid (cols A.., rows 1..) on a COPY of `im`.
     Returns (gridded, cell_w, cell_h). Two-tone = outline underlay + color
     overlay so it stays visible over any background (REQ-542)."""
+    # labels use A-Z (single letter) — guard the config contract.
+    if not (1 <= cols <= 26) or not (1 <= rows <= 99):
+        raise ValueError(f"grid must be 1-26 cols x 1-99 rows, got {cols}x{rows}")
     im = im.convert("RGB").copy()
     W, H = im.size
     cw, ch = W / cols, H / rows
@@ -138,14 +141,15 @@ def parse_answer(text: str, cols: int, rows: int) -> dict | None:
     if not text:
         return None
     up = text.strip().upper()
+    # check for a valid in-range CELL first, so a chatty reply like
+    # "This is not AMBIGUOUS, it is C7" yields C7 rather than a false abstain.
+    m = re.search(r"\b([A-Z])\s*([0-9]{1,2})\b", up)
+    if m:
+        col = ord(m.group(1)) - 65
+        row = int(m.group(2)) - 1
+        if 0 <= col < cols and 0 <= row < rows:
+            return {"cell": (col, row)}
     for tok in ABSTAIN_TOKENS:
         if tok in up:
             return {"abstain": tok}
-    m = re.search(r"\b([A-Z])\s*([0-9]{1,2})\b", up)
-    if not m:
-        return None
-    col = ord(m.group(1)) - 65
-    row = int(m.group(2)) - 1
-    if 0 <= col < cols and 0 <= row < rows:
-        return {"cell": (col, row)}
     return None

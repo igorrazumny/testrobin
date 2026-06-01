@@ -18,6 +18,17 @@ def test_parse_answer_chatty():
     assert gr.parse_answer("The cell is **F7**", 10, 10) == {"cell": (5, 6)}
 
 
+def test_parse_answer_cell_first_beats_chatty_abstain():
+    # a valid cell wins over a stray abstain word in the same reply.
+    assert gr.parse_answer("This is not AMBIGUOUS, it is C7", 12, 13) == {"cell": (2, 6)}
+
+
+def test_render_grid_rejects_over_26_cols():
+    import pytest
+    with pytest.raises(ValueError):
+        gr.render_grid(Image.new("RGB", (500, 500)), 27, 10, (0, 90, 255), (0, 0, 0))
+
+
 def test_parse_answer_abstain_tokens():
     assert gr.parse_answer("NOT_VISIBLE", 12, 13) == {"abstain": "NOT_VISIBLE"}
     assert gr.parse_answer("I'd say AMBIGUOUS here", 12, 13) == {"abstain": "AMBIGUOUS"}
