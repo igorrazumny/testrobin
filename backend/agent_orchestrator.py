@@ -100,6 +100,10 @@ AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
 # REQ-542: grid-select grounding for clicks. Default OFF — flip via cloudrun-env.yaml
 # (GRID_GROUNDING_ENABLED=true) once validated. type_text keeps the legacy REQ-052 loop.
 GRID_GROUNDING_ENABLED = os.getenv("GRID_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
+# REQ-542: bound consecutive NOT_VISIBLE re-scrolls per step so a
+# persistently-invisible target fails fast instead of amplifying grounding
+# calls across the full 10-attempt budget (caps worst-case API spend/latency).
+GRID_NOT_VISIBLE_MAX = int(os.getenv("GRID_NOT_VISIBLE_MAX", "3"))
 
 
 def _use_grid_grounding(tool_name: str) -> bool:
@@ -722,6 +726,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             # REQ-032: per-step action log — resets at each step start.
             step_actions = []
+            grid_nv_count = 0  # REQ-542: consecutive grid NOT_VISIBLE this step
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
@@ -1090,7 +1095,26 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                 step_idx + 1, getattr(gres, "trace", None))
                     _decision = _grid_decision(gres)
                     if _decision == "scroll":
-                        # Target not on screen — hint the agent to scroll, then retry.
+                        # Target not on screen — hint a scroll then retry, but cap the
+                        # re-scroll attempts so a persistently-invisible target fails
+                        # fast instead of amplifying calls.
+                        grid_nv_count += 1
+                        if grid_nv_count >= GRID_NOT_VISIBLE_MAX:
+                            logger.info("REQ-542 step %d: NOT_VISIBLE x%d — failing step",
+                                        step_idx + 1, grid_nv_count)
+                            _record_step(
+                                run, step_idx, step_text[:40], tool_args,
+                                StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                verification_method="grid_unverified",
+                                marker_screenshot_b64=last_marker_b64)
+                            _pad_remaining_steps(run, StepStatus.FAILED,
+                                                 on_step_complete, last_screenshot_b64)
+                            run.status = RunStatus.ABORTED
+                            run.status_message = (
+                                f"Step {step_idx + 1}: target not visible after "
+                                f"{grid_nv_count} scroll attempts")
+                            step_done = True
+                            break
                         step_actions.append(("click", tool_args,
                             "TARGET_NOT_VISIBLE — not in the current screenshot. "
                             "Call scroll() to bring it into view, then try again."))
