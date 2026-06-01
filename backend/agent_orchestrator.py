@@ -113,6 +113,35 @@ def _use_grid_grounding(tool_name: str) -> bool:
     return GRID_GROUNDING_ENABLED and tool_name == "click"
 
 
+def _grid_click_feedback(x: int, y: int) -> str:
+    """REQ-544: confident click-result message for the agent's tool-history.
+    The reasoning telemetry showed the agent doubts its own grid click ("my
+    click may have missed" / "the screenshot may be stale") and loops instead
+    of done(pass) after a modal it clicked has closed. With grid grounding we
+    KNOW the click landed at a precise pixel, so we tell the agent so."""
+    return (f"click DISPATCHED at the pixel you selected ({x},{y}) — it executed "
+            "at that exact grid-resolved coordinate. The screenshot you see NEXT is "
+            "the FRESH page state immediately after this click; it is NOT stale. "
+            "If the element/dialog you clicked is no longer present in that "
+            "screenshot, your click dismissed/activated it and the action "
+            "SUCCEEDED — call done(result=pass) if this completes the step; do NOT "
+            "re-click or keep searching for the vanished element. (If instead the "
+            "target is still visible and unchanged, the click may not have "
+            "registered — you may retry.)")
+
+
+def _record_click_result(grid_clicked: bool, grid_click_xy, tool_result):
+    """REQ-544: choose the tool-history result string for a click attempt. For a
+    grid-resolved click that DISPATCHED (allow-list `== "done"`, NOT a deny-list,
+    so a future result state can't be mistaken for success), return the confident
+    feedback; otherwise the raw result (failures/timeouts stay raw). Pure +
+    testable; the result string is consumed only by the LLM-facing tool-history,
+    never parsed programmatically."""
+    if grid_clicked and grid_click_xy is not None and tool_result == "done":
+        return _grid_click_feedback(*grid_click_xy)
+    return tool_result
+
+
 def _grid_decision(gres) -> str:
     """REQ-542: map a grid GroundResult to an orchestrator action. Pure +
     unit-testable so the click-path branching is covered without the full
@@ -1058,6 +1087,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     needs_confirm = not is_type_text_sentinel
                 else:
                     needs_confirm = False
+                # REQ-544: track a successful grid-resolved click so we can give
+                # the agent CONFIDENT feedback (it landed; the next screenshot is
+                # fresh) — the telemetry showed it doubts "my click missed / the
+                # screenshot is stale" and wanders instead of done(pass).
+                grid_clicked = False
+                grid_click_xy = None
                 # Dead code: the `if needs_confirm:`
                 # block below must sit at the SAME indentation as the
                 # `if/else needs_confirm` above — NOT inside the `else:`
@@ -1145,6 +1180,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # unchanged image_width/height feed _to_css for the DPR
                     # transform (REQ-542 invariant 3: no double-scaling).
                     tool_args["x"], tool_args["y"] = gres.pixel
+                    grid_clicked = True            # REQ-544: confident-feedback flag
+                    grid_click_xy = gres.pixel
                     logger.info("REQ-542 COORD_TRACE step=%d grid pixel=(%d,%d) calls=%d",
                                 step_idx + 1, gres.pixel[0], gres.pixel[1], gres.calls)
                     try:
@@ -1288,7 +1325,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     tool_result = "failed"
 
                 # REQ-032: record this attempt so the next attempt sees it.
-                step_actions.append((tool_name, tool_args, tool_result))
+                # REQ-544: for a grid-resolved click that dispatched, record a
+                # CONFIDENT result (it landed; screenshot is fresh; vanished
+                # target = success) instead of the bare "done" the agent distrusts.
+                step_actions.append((tool_name, tool_args,
+                                     _record_click_result(grid_clicked, grid_click_xy, tool_result)))
 
                 # REQ-035: optimistic focus pass for non-mergeable click-on-input
                 # steps. If REQ-034 didn't merge this step (no following type),

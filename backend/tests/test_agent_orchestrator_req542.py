@@ -36,6 +36,29 @@ def test_use_grid_grounding_routing(monkeypatch):
     assert ao._use_grid_grounding("scroll") is False
 
 
+def test_grid_click_feedback_is_confident():
+    # REQ-544: the click-result message must counter the agent's telemetry-
+    # observed doubts ("missed" / "stale") and cue done(pass) on a vanished target.
+    msg = ao._grid_click_feedback(598, 474)
+    assert "(598,474)" in msg
+    assert "done(result=pass)" in msg
+    assert "fresh" in msg.lower() and "stale" in msg.lower()
+    # softened: no "did not miss" overclaim; preserves a retry path for a genuine miss
+    assert "retry" in msg.lower()
+
+
+def test_record_click_result():
+    # REQ-544: confident feedback only on a grid click that DISPATCHED (allow-list);
+    # failures/timeouts and non-grid clicks keep the raw result.
+    fb = ao._grid_click_feedback(5, 6)
+    assert ao._record_click_result(True, (5, 6), "done") == fb
+    assert ao._record_click_result(True, (5, 6), "failed") == "failed"
+    assert ao._record_click_result(True, (5, 6), "timeout") == "timeout"
+    assert ao._record_click_result(True, (5, 6), "weird_new_state") == "weird_new_state"  # allow-list
+    assert ao._record_click_result(False, None, "done") == "done"
+    assert ao._record_click_result(True, None, "done") == "done"
+
+
 def test_build_hide_marker_msg():
     # REQ-542 marker teardown payload (used in the finally block to guarantee
     # the visibility marker is hidden even on timeout).
