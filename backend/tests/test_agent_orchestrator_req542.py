@@ -43,7 +43,8 @@ def test_grid_click_feedback_is_confident():
     assert "(598,474)" in msg
     assert "done(result=pass)" in msg
     assert "fresh" in msg.lower() and "stale" in msg.lower()
-    assert "miss" in msg.lower()
+    # softened: no "did not miss" overclaim; preserves a retry path for a genuine miss
+    assert "retry" in msg.lower()
 
 
 def test_record_click_result():

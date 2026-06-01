@@ -119,13 +119,15 @@ def _grid_click_feedback(x: int, y: int) -> str:
     click may have missed" / "the screenshot may be stale") and loops instead
     of done(pass) after a modal it clicked has closed. With grid grounding we
     KNOW the click landed at a precise pixel, so we tell the agent so."""
-    return (f"click DISPATCHED at pixel ({x},{y}) via grid grounding "
-            "(coordinate verified — the click did NOT miss). The screenshot you "
-            "see NEXT is the FRESH page state AFTER this click; it is not stale. "
-            "If the element/dialog you just clicked is no longer visible, that "
-            "means your click WORKED (it was dismissed/activated) — the action "
-            "succeeded: call done(result=pass) if this completes the step. Do NOT "
-            "re-click or keep searching for the vanished element.")
+    return (f"click DISPATCHED at the pixel you selected ({x},{y}) — it executed "
+            "at that exact grid-resolved coordinate. The screenshot you see NEXT is "
+            "the FRESH page state immediately after this click; it is NOT stale. "
+            "If the element/dialog you clicked is no longer present in that "
+            "screenshot, your click dismissed/activated it and the action "
+            "SUCCEEDED — call done(result=pass) if this completes the step; do NOT "
+            "re-click or keep searching for the vanished element. (If instead the "
+            "target is still visible and unchanged, the click may not have "
+            "registered — you may retry.)")
 
 
 def _record_click_result(grid_clicked: bool, grid_click_xy, tool_result):
