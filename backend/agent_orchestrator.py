@@ -102,6 +102,13 @@ AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
 GRID_GROUNDING_ENABLED = os.getenv("GRID_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
 
 
+def _use_grid_grounding(tool_name: str) -> bool:
+    """REQ-542: grid grounding applies to CLICK only — type_text keeps the legacy
+    REQ-052 path even when the flag is ON. Testable routing predicate (reads the
+    module flag at call time)."""
+    return GRID_GROUNDING_ENABLED and tool_name == "click"
+
+
 def _grid_decision(gres) -> str:
     """REQ-542: map a grid GroundResult to an orchestrator action. Pure +
     unit-testable so the click-path branching is covered without the full
@@ -1044,7 +1051,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # `if/else needs_confirm` above — NOT inside the `else:`
                 # branch where it would be unreachable. This is the
                 # confirmation entry point for click + type_text-with-coords.
-                if needs_confirm and GRID_GROUNDING_ENABLED and tool_name == "click":
+                if needs_confirm and _use_grid_grounding(tool_name):
                     # REQ-542: grid-select coarse->fine grounding REPLACES the
                     # REQ-052 free-coordinate confirm loop for CLICKS (type_text
                     # stays on the legacy loop below). The model selects a cell;
@@ -1116,7 +1123,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     except Exception:
                         last_marker_b64 = None
 
-                if needs_confirm and not (GRID_GROUNDING_ENABLED and tool_name == "click"):
+                if needs_confirm and not _use_grid_grounding(tool_name):
                     target_desc = (tool_args.get("description")
                                    or tool_args.get("text")
                                    or step_text[:60])

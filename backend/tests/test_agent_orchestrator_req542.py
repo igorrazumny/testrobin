@@ -24,6 +24,18 @@ def test_locate_click_target_wired():
     assert hasattr(ao, "locate_click_target")
 
 
+def test_use_grid_grounding_routing(monkeypatch):
+    # Flag OFF (default): never routes to grid.
+    monkeypatch.setattr(ao, "GRID_GROUNDING_ENABLED", False)
+    assert ao._use_grid_grounding("click") is False
+    assert ao._use_grid_grounding("type_text") is False
+    # Flag ON: grid for click ONLY; type_text stays on the legacy path (#2 regression guard).
+    monkeypatch.setattr(ao, "GRID_GROUNDING_ENABLED", True)
+    assert ao._use_grid_grounding("click") is True
+    assert ao._use_grid_grounding("type_text") is False
+    assert ao._use_grid_grounding("scroll") is False
+
+
 def test_grid_decision_click_on_success():
     assert ao._grid_decision(GroundResult(pixel=(100, 200))) == "click"
 
