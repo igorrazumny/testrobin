@@ -36,6 +36,14 @@ def test_use_grid_grounding_routing(monkeypatch):
     assert ao._use_grid_grounding("scroll") is False
 
 
+def test_build_hide_marker_msg():
+    # REQ-542 marker teardown payload (used in the finally block to guarantee
+    # the visibility marker is hidden even on timeout).
+    assert ao._build_hide_marker_msg(4) == {"type": "hide_marker", "step": 4}
+    assert ao._build_hide_marker_msg(4, "gen-9") == {
+        "type": "hide_marker", "step": 4, "generationId": "gen-9"}
+
+
 def test_grid_decision_click_on_success():
     assert ao._grid_decision(GroundResult(pixel=(100, 200))) == "click"
 

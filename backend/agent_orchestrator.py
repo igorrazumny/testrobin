@@ -1146,6 +1146,40 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             gres.pixel[0], gres.pixel[1])).decode()
                     except Exception:
                         last_marker_b64 = None
+                    # REQ-542: show the on-page marker at the resolved click point
+                    # so the user can SEE where it lands (grid grounding bypassed
+                    # the REQ-052 live marker). Visibility only — the click is
+                    # already resolved; we show briefly then hide BEFORE the CDP
+                    # click (matching REQ-052's safe sequence). Non-fatal on error.
+                    _marker_shown = False
+                    _marker_gen = None
+                    try:
+                        mcx, mcy = _to_css(gres.pixel[0], gres.pixel[1],
+                                           image_width, image_height,
+                                           viewport_width, viewport_height)
+                        await ws_send(_build_show_marker_msg(
+                            step_idx + 1, mcx, mcy, "GRID", 0))
+                        _marker_shown = True
+                        mres = await _wait_for_message(
+                            "marker_result", step_idx + 1, ws_receive_queue,
+                            timeout=3, run=run)
+                        if isinstance(mres, dict):
+                            _marker_gen = mres.get("generationId")
+                        await asyncio.sleep(0.6)  # leave the pointer visible briefly
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "REQ-542 step %d show-marker (visibility) failed, non-fatal: %s",
+                            step_idx + 1, exc)
+                    finally:
+                        # guarantee teardown even on timeout/error so the
+                        # marker never sticks on the user's screen.
+                        if _marker_shown:
+                            try:
+                                await ws_send(_build_hide_marker_msg(step_idx + 1, _marker_gen))
+                            except Exception:
+                                pass
 
                 if needs_confirm and not _use_grid_grounding(tool_name):
                     target_desc = (tool_args.get("description")
@@ -1768,6 +1802,15 @@ def _build_show_marker_msg(sub_step: int, css_x: int, css_y: int,
         "y": css_y,
         "roundIdx": round_idx,
     }
+
+
+def _build_hide_marker_msg(step: int, generation_id=None) -> dict:
+    """REQ-542: hide_marker WS payload (testable). generationId (REQ-467) scopes
+    the hide to a specific show so a straggling hide can't tear down a later marker."""
+    msg = {"type": "hide_marker", "step": step}
+    if generation_id is not None:
+        msg["generationId"] = generation_id
+    return msg
 
 
 def _accept_confirm_verdict(step_intent: str, row_match: bool, col_match: bool) -> bool:
