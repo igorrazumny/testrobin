@@ -42,7 +42,10 @@ DEFAULTS: dict[str, Any] = {
     "crop_padding_cells": 1,
     "fine_cell_stop_px": 12,      # stop zooming once a fine cell maps to <= this in ORIGINAL px
     "max_fine_passes": 2,
-    "max_model_calls": 4,         # circuit breaker: total model calls per click
+    # circuit breaker: total model calls per click. 6 leaves room for the
+    # WRONG_REGION redo path (coarse + fine + fine-WR + re-coarse + fine) so a
+    # redo can actually do a productive fine pass instead of dying at the cap.
+    "max_model_calls": 6,
     "no_resize_long_edge": 1568,  # Anthropic API resizes above this
     "no_resize_megapixels": 1_150_000,
 }
@@ -190,6 +193,8 @@ def locate_click_target(screenshot_png: bytes, target: str,
             tok = ans["abstain"]
             if tok == "WRONG_REGION" and not redo_used and res.calls < max_calls:
                 redo_used = True
+                passes -= 1  # give back the fine-pass slot this WR call consumed so
+                             # the re-coarse'd region gets a productive fine pass
                 region = _coarse()  # one re-coarse; bounded by redo_used + call cap
                 if region is None:
                     return res

@@ -69,3 +69,14 @@ def test_locate_wrong_region_redo_once_then_converges():
     stub = _Stub(["G11", "WRONG_REGION", "C3", "F7"])     # coarse, fine-wrong, redo-coarse, fine-ok
     r = gg.locate_click_target(_png(), "x", stub, cfg)
     assert r.ok and r.pixel is not None and r.calls == 4
+
+
+def test_locate_wrong_region_on_LAST_fine_pass_recovers():
+    # Reproduces the prod step-4 failure: with the default stop_px the first fine
+    # pass does NOT converge, so WRONG_REGION lands on the LAST pass. The redo
+    # must still get a productive fine pass (max_calls 4->6 + passes give-back).
+    # coarse -> fine(non-converged) -> fine WRONG_REGION -> re-coarse -> fine -> converge
+    stub = _Stub(["G11", "F7", "WRONG_REGION", "C3", "F7"])
+    r = gg.locate_click_target(_png(), "x", stub)   # default cfg (stop_px=12, max_calls=6)
+    assert r.ok and r.pixel is not None
+    assert r.calls <= 6 and r.fail is None
