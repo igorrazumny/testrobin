@@ -921,6 +921,13 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                 logger.info("Step %d attempt %d: %s(%s)",
                             step_idx + 1, attempt + 1, tool_name, json.dumps(tool_args)[:60])
+                # REQ-544 telemetry: log the model's reasoning on EVERY attempt
+                # (not just NO_TOOL_CALL), so we can see WHY it chose this tool —
+                # e.g. why it scrolls/verifies instead of done(pass) after a
+                # modal it clicked has closed. Truncated to 600 chars.
+                if reasoning:
+                    logger.info("Step %d attempt %d REASONING: %s",
+                                step_idx + 1, attempt + 1, reasoning[:600])
 
                 # 5. Handle done/stuck from agent
                 if tool_name == "done":
