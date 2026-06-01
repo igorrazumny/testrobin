@@ -1,0 +1,42 @@
+"""REQ-542 tests for the agent_orchestrator grid-grounding wiring.
+
+Covers the pure branch-decision helper + the safety invariants (flag default
+off so the legacy path stays pristine; verification_method registered). The
+full async click-path is exercised by the live validation gate.
+"""
+from __future__ import annotations
+
+from backend import agent_orchestrator as ao
+from backend.grid_grounding import GroundResult
+
+
+def test_flag_defaults_off_legacy_path_pristine():
+    # With the flag off, click keeps the legacy REQ-052 path (prod unchanged).
+    assert ao.GRID_GROUNDING_ENABLED is False
+
+
+def test_grid_unverified_in_verification_methods_enum():
+    # REQ-036 closed enumeration must include the new failure method.
+    assert "grid_unverified" in ao.VERIFICATION_METHODS
+
+
+def test_locate_click_target_wired():
+    assert hasattr(ao, "locate_click_target")
+
+
+def test_grid_decision_click_on_success():
+    assert ao._grid_decision(GroundResult(pixel=(100, 200))) == "click"
+
+
+def test_grid_decision_scroll_on_not_visible():
+    assert ao._grid_decision(GroundResult(abstain="NOT_VISIBLE")) == "scroll"
+
+
+def test_grid_decision_fail_on_failure_or_none():
+    assert ao._grid_decision(GroundResult(fail="circuit breaker")) == "fail"
+    assert ao._grid_decision(None) == "fail"
+
+
+def test_grid_decision_fail_when_pixel_but_also_failed():
+    # provisional-pixel-leak guard: a pixel set alongside fail is NOT a click.
+    assert ao._grid_decision(GroundResult(pixel=(1, 2), fail="exhausted")) == "fail"

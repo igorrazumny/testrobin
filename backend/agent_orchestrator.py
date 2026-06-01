@@ -100,6 +100,18 @@ AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
 # REQ-542: grid-select grounding for clicks. Default OFF — flip via cloudrun-env.yaml
 # (GRID_GROUNDING_ENABLED=true) once validated. type_text keeps the legacy REQ-052 loop.
 GRID_GROUNDING_ENABLED = os.getenv("GRID_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
+
+
+def _grid_decision(gres) -> str:
+    """REQ-542: map a grid GroundResult to an orchestrator action. Pure +
+    unit-testable so the click-path branching is covered without the full
+    async run harness. Returns 'click' (use gres.pixel), 'scroll' (target not
+    visible — hint + retry), or 'fail' (abort the step loudly)."""
+    if gres is None:
+        return "fail"
+    if gres.abstain == "NOT_VISIBLE":
+        return "scroll"
+    return "click" if gres.ok else "fail"
 MAX_ITERATIONS = 50
 
 # REQ-036: closed enumeration of verification_method values. Every step
@@ -119,6 +131,8 @@ VERIFICATION_METHODS = {
     "confirmation_unverified", # REQ-052 — pre-click confirmation loop exhausted
                                # N rounds without the AI confirming the marker
                                # lands on the intended target. We did NOT click.
+    "grid_unverified",         # REQ-542 — grid-select grounding failed (AMBIGUOUS,
+                               # circuit breaker, or error). We did NOT click.
 }
 
 # REQ-052: maximum pre-click confirmation rounds (initial + N adjusts).
@@ -1065,13 +1079,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         gres = None
                     logger.info("REQ-542 step %d grid trace=%s",
                                 step_idx + 1, getattr(gres, "trace", None))
-                    if gres is not None and gres.abstain == "NOT_VISIBLE":
+                    _decision = _grid_decision(gres)
+                    if _decision == "scroll":
                         # Target not on screen — hint the agent to scroll, then retry.
                         step_actions.append(("click", tool_args,
                             "TARGET_NOT_VISIBLE — not in the current screenshot. "
                             "Call scroll() to bring it into view, then try again."))
                         continue
-                    if gres is None or not gres.ok:
+                    if _decision == "fail":
                         reason = getattr(gres, "fail", None) or "grid grounding error"
                         logger.info("REQ-542 step %d grid FAIL: %s", step_idx + 1, reason)
                         _record_step(

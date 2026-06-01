@@ -21,6 +21,7 @@ through Platform in production.
 from __future__ import annotations
 
 import io
+import math
 import string
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -78,8 +79,9 @@ def _fine_messages(context: Image.Image, zoomed: Image.Image,
          f"IMAGE 2 = that area enlarged with a labeled grid (columns A-{last}, rows 1-{rows}). "
          f"Target: {target}. "
          "Using ONLY Image 2's grid, reply with ONLY the single cell whose center is on the "
-         "target (e.g. 'F7'). If the target is not inside Image 2, reply WRONG_REGION. "
-         "If you cannot disambiguate it, reply AMBIGUOUS.")
+         "target (e.g. 'F7'). If the target is in the wider page (Image 1) but NOT inside the "
+         "Image 2 crop, reply WRONG_REGION. If the target is nowhere on the page, reply "
+         "NOT_VISIBLE. If you cannot disambiguate it, reply AMBIGUOUS.")
     return [{"role": "user", "content": [
         {"type": "text", "text": q},
         {"type": "text", "text": "IMAGE 1 (context, no grid):"}, _img_part(context),
@@ -98,7 +100,9 @@ class GroundResult:
 
     @property
     def ok(self) -> bool:
-        return self.pixel is not None
+        # REQ-542: a set pixel is a SUCCESS only if nothing failed/abstained
+        # — guards the provisional-pixel-leak (unconverged coords as success).
+        return self.pixel is not None and self.fail is None and self.abstain is None
 
 
 def locate_click_target(screenshot_png: bytes, target: str,
@@ -146,8 +150,13 @@ def locate_click_target(screenshot_png: bytes, target: str,
         return res
 
     redo_used = False
-    zoom = _cfg(cfg, "zoom_factor")
-    for _ in range(_cfg(cfg, "max_fine_passes")):
+    zoom_cfg = _cfg(cfg, "zoom_factor")
+    max_long = _cfg(cfg, "no_resize_long_edge")
+    max_mp = _cfg(cfg, "no_resize_megapixels")
+    stop_px = _cfg(cfg, "fine_cell_stop_px")
+    max_fine = _cfg(cfg, "max_fine_passes")
+    passes = 0
+    while passes < max_fine:
         if res.calls >= max_calls:
             res.fail = f"circuit breaker: {res.calls} calls without convergence"
             return res
@@ -156,16 +165,22 @@ def locate_click_target(screenshot_png: bytes, target: str,
         if crop.width == 0 or crop.height == 0:
             res.fail = "fine: empty crop region"
             return res
-        zc = crop.resize((max(1, crop.width * zoom), max(1, crop.height * zoom)))
+        # zoom UP to fill the no-resize envelope but NEVER exceed it
+        # (else the API silently downscales the gridded crop and cell->pixel
+        # mapping breaks). Never downscale below 1x. Use the actual factor `zf`
+        # in the back-mapping.
+        cw0, ch0 = crop.size
+        zf = max(1.0, min(zoom_cfg, max_long / max(cw0, ch0), math.sqrt(max_mp / (cw0 * ch0))))
+        zc = crop.resize((max(1, int(cw0 * zf)), max(1, int(ch0 * zf))))
         fcols, frows = _cfg(cfg, "fine_cols"), _cfg(cfg, "fine_rows")
         fcolor, foutline = pick_contrasting_color(zc)
         gz, fcw, fch = render_grid(zc, fcols, frows, fcolor, foutline)
-        context, cscale = fit_no_resize(orig, _cfg(cfg, "no_resize_long_edge"),
-                                        _cfg(cfg, "no_resize_megapixels"))
+        context, cscale = fit_no_resize(orig, max_long, max_mp)
         ctx = context.copy()
         ImageDraw.Draw(ctx).rectangle(
             (x0 * cscale, y0 * cscale, x1 * cscale, y1 * cscale), outline=(230, 0, 0), width=5)
         res.calls += 1
+        passes += 1
         ans = parse_answer(call_model(_fine_messages(ctx, gz, fcols, frows, target)), fcols, frows)
         res.trace.append(f"fine#{res.calls}={ans}")
         if ans is None:
@@ -175,23 +190,24 @@ def locate_click_target(screenshot_png: bytes, target: str,
             tok = ans["abstain"]
             if tok == "WRONG_REGION" and not redo_used and res.calls < max_calls:
                 redo_used = True
-                region = _coarse()
+                region = _coarse()  # one re-coarse; bounded by redo_used + call cap
                 if region is None:
                     return res
                 continue
-            res.fail = f"fine: {tok}"
+            res.abstain = "NOT_VISIBLE" if tok == "NOT_VISIBLE" else None
+            res.fail = None if res.abstain else f"fine: {tok}"
             return res
         c, r = ans["cell"]
-        px = int(x0 + ((c + 0.5) * fcw) / zoom)
-        py = int(y0 + ((r + 0.5) * fch) / zoom)
-        fine_cell_orig = fcw / zoom  # ORIGINAL px per fine cell
-        res.pixel = (px, py)
-        if fine_cell_orig > _cfg(cfg, "fine_cell_stop_px"):
-            half = int(fine_cell_orig * 1.5)
-            region = (max(0, px - half), max(0, py - half), min(OW, px + half), min(OH, py + half))
-            continue  # zoom once more (geometric stopping rule); res.pixel is provisional
-        return res
+        px = int(x0 + ((c + 0.5) * fcw) / zf)
+        py = int(y0 + ((r + 0.5) * fch) / zf)
+        # geometric stop uses the LARGER cell dimension in ORIGINAL px.
+        fine_cell_orig = max(fcw, fch) / zf
+        if fine_cell_orig <= stop_px or passes >= max_fine:
+            res.pixel = (px, py)   # set pixel ONLY when returning (no leak)
+            return res
+        half = int(fine_cell_orig * 1.5)
+        region = (max(0, px - half), max(0, py - half), min(OW, px + half), min(OH, py + half))
+        # do NOT set res.pixel — loop to refine (no provisional leak)
 
-    if res.pixel is None:
-        res.fail = "fine: did not converge within max_fine_passes"
+    res.fail = "fine: did not converge within max_fine_passes"
     return res
