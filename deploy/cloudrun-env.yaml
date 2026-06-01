@@ -38,3 +38,8 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # COLDVAULT_API_KEY secret already mounted on this service.
 AGENT_PROVIDER: platform
 AGENT_MODEL: anthropic-opus
+# REQ-542 (2026-06-01): enable grid-select coarse->fine click grounding for the
+# demo. Clicks now resolve via grid-cell SELECTION + zoom (model picks a cell,
+# backend maps to a pixel) instead of raw-pixel emission. type_text keeps the
+# legacy REQ-052 path. Flip back to "false" to instantly revert (then redeploy).
+GRID_GROUNDING_ENABLED: "true"
