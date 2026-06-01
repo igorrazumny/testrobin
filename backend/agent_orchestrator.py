@@ -128,6 +128,18 @@ def _grid_click_feedback(x: int, y: int) -> str:
             "re-click or keep searching for the vanished element.")
 
 
+def _record_click_result(grid_clicked: bool, grid_click_xy, tool_result):
+    """REQ-544: choose the tool-history result string for a click attempt. For a
+    grid-resolved click that DISPATCHED (allow-list `== "done"`, NOT a deny-list,
+    so a future result state can't be mistaken for success), return the confident
+    feedback; otherwise the raw result (failures/timeouts stay raw). Pure +
+    testable; the result string is consumed only by the LLM-facing tool-history,
+    never parsed programmatically."""
+    if grid_clicked and grid_click_xy is not None and tool_result == "done":
+        return _grid_click_feedback(*grid_click_xy)
+    return tool_result
+
+
 def _grid_decision(gres) -> str:
     """REQ-542: map a grid GroundResult to an orchestrator action. Pure +
     unit-testable so the click-path branching is covered without the full
@@ -1314,10 +1326,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-544: for a grid-resolved click that dispatched, record a
                 # CONFIDENT result (it landed; screenshot is fresh; vanished
                 # target = success) instead of the bare "done" the agent distrusts.
-                if grid_clicked and grid_click_xy is not None and tool_result not in ("timeout", "failed"):
-                    step_actions.append((tool_name, tool_args, _grid_click_feedback(*grid_click_xy)))
-                else:
-                    step_actions.append((tool_name, tool_args, tool_result))
+                step_actions.append((tool_name, tool_args,
+                                     _record_click_result(grid_clicked, grid_click_xy, tool_result)))
 
                 # REQ-035: optimistic focus pass for non-mergeable click-on-input
                 # steps. If REQ-034 didn't merge this step (no following type),
