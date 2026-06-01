@@ -28,6 +28,7 @@ from backend.orchestrator import (
 # context-extraction call) all route through call_chat("agent", ...) so
 # AGENT_PROVIDER + AGENT_MODEL env vars toggle openai|dashscope|redpill.
 from backend.inference_provider import call_chat as _provider_call_chat
+from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
     is_type_step as _is_type_step,
@@ -96,6 +97,9 @@ def _overlay_target_dot(png_bytes: bytes, x: int, y: int) -> bytes:
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 AGENT_MODEL = os.getenv("AGENT_MODEL", "gpt-5.4")
+# REQ-542: grid-select grounding for clicks. Default OFF — flip via cloudrun-env.yaml
+# (GRID_GROUNDING_ENABLED=true) once validated. type_text keeps the legacy REQ-052 loop.
+GRID_GROUNDING_ENABLED = os.getenv("GRID_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
 MAX_ITERATIONS = 50
 
 # REQ-036: closed enumeration of verification_method values. Every step
@@ -1026,7 +1030,76 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # `if/else needs_confirm` above — NOT inside the `else:`
                 # branch where it would be unreachable. This is the
                 # confirmation entry point for click + type_text-with-coords.
-                if needs_confirm:
+                if needs_confirm and GRID_GROUNDING_ENABLED and tool_name == "click":
+                    # REQ-542: grid-select coarse->fine grounding REPLACES the
+                    # REQ-052 free-coordinate confirm loop for CLICKS (type_text
+                    # stays on the legacy loop below). The model selects a cell;
+                    # locate_click_target returns a pixel in ORIGINAL screenshot
+                    # space (same space _to_css expects — no double-scaling).
+                    grid_target = (tool_args.get("target")
+                                   or tool_args.get("description")
+                                   or step_text[:80])
+
+                    def _grid_call(msgs):
+                        try:
+                            r = _provider_call_chat("agent", msgs,
+                                                    max_completion_tokens=64, timeout=60)
+                            if r.status_code != 200:
+                                logger.error("REQ-542 grid HTTP %d: %s",
+                                             r.status_code, r.text[:300])
+                                return ""
+                            return (r.json().get("choices", [{}])[0]
+                                    .get("message", {}).get("content", "") or "")
+                        except Exception as exc:
+                            logger.warning("REQ-542 grid call failed: %s", exc)
+                            return ""
+                    try:
+                        gres = await asyncio.to_thread(
+                            locate_click_target, base64.b64decode(screenshot_b64),
+                            grid_target, _grid_call)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.exception("REQ-542 step %d: grid grounding raised: %s",
+                                         step_idx + 1, exc)
+                        gres = None
+                    logger.info("REQ-542 step %d grid trace=%s",
+                                step_idx + 1, getattr(gres, "trace", None))
+                    if gres is not None and gres.abstain == "NOT_VISIBLE":
+                        # Target not on screen — hint the agent to scroll, then retry.
+                        step_actions.append(("click", tool_args,
+                            "TARGET_NOT_VISIBLE — not in the current screenshot. "
+                            "Call scroll() to bring it into view, then try again."))
+                        continue
+                    if gres is None or not gres.ok:
+                        reason = getattr(gres, "fail", None) or "grid grounding error"
+                        logger.info("REQ-542 step %d grid FAIL: %s", step_idx + 1, reason)
+                        _record_step(
+                            run, step_idx, step_text[:40], tool_args,
+                            StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                            verification_method="grid_unverified",
+                            marker_screenshot_b64=last_marker_b64)
+                        _pad_remaining_steps(run, StepStatus.FAILED,
+                                             on_step_complete, last_screenshot_b64)
+                        run.status = RunStatus.ABORTED
+                        run.status_message = (
+                            f"Step {step_idx + 1}: REQ-542 grid grounding failed: {reason}")
+                        step_done = True
+                        break
+                    # Success — write the resolved ORIGINAL-space pixel; the
+                    # unchanged image_width/height feed _to_css for the DPR
+                    # transform (REQ-542 invariant 3: no double-scaling).
+                    tool_args["x"], tool_args["y"] = gres.pixel
+                    logger.info("REQ-542 COORD_TRACE step=%d grid pixel=(%d,%d) calls=%d",
+                                step_idx + 1, gres.pixel[0], gres.pixel[1], gres.calls)
+                    try:
+                        last_marker_b64 = base64.b64encode(_overlay_target_dot(
+                            base64.b64decode(screenshot_b64),
+                            gres.pixel[0], gres.pixel[1])).decode()
+                    except Exception:
+                        last_marker_b64 = None
+
+                if needs_confirm and not (GRID_GROUNDING_ENABLED and tool_name == "click"):
                     target_desc = (tool_args.get("description")
                                    or tool_args.get("text")
                                    or step_text[:60])
