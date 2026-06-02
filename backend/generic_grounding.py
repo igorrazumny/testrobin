@@ -1,0 +1,209 @@
+"""REQ-545 Phase 1: continuous-grid mosaic CAPTURE engine (isolated).
+
+Builds the tile mosaic the generic grounder reasons over; Phase 2 does the
+grounding (continuous-grid prompt + zoom + live-verify) and routing.
+
+Design (the architecture notes, "UI Grounding"):
+  - Scrolling uses the most generic mechanism — wheel input via the injected
+    `scroll` callback (the extension's `_trScrollCascade`/`_trDoCdpWheel`), so
+    it works for document scroll, inner overflow containers, and eventually
+    native surfaces. We never detect the scroll container.
+  - Edge detection is geometry-first, AI-second: a window-scroll move
+    (`method == "wheel"`) reports an exact delta, so no model call is needed;
+    only when the window did NOT move (`wheel_dispatched`/`none` — an inner
+    container may have scrolled, or we hit the end) do we ASK the model
+    "did it scroll or reach the end?" (a pixel diff would be fooled by a
+    carousel/cursor — see REQ-546 for the consensus-robustness follow-up).
+  - Caps fail LOUD (no silent truncation); payload over the model's image
+    limit fails loud pending the coarsen mechanism (Phase 1 gap, demo pages
+    stay well under).
+
+All I/O is injected (capture / scroll / call_model) so the engine is
+unit-testable with fakes and wires to the extension + Platform in Phase 2.
+"""
+from __future__ import annotations
+
+import base64
+import io
+import re
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable
+
+from PIL import Image
+
+from backend.grid_render import crop_fresh_strip, overlap_px
+
+DEFAULTS: dict = {
+    "max_v_scrolls": 20,        # fail loud past this many downward scrolls/step
+    "max_h_scrolls": 10,        # fail loud past this many rightward scrolls/step
+    "max_images": 20,           # model per-request image budget (whole mosaic)
+    "nominal_scroll_px": 600,   # wheel delta; used when window geometry is unknown
+}
+
+CaptureFn = Callable[[], Awaitable[bytes]]
+ScrollFn = Callable[[str], Awaitable["ScrollOutcome"]]
+ModelFn = Callable[[list[dict]], Awaitable[str]]
+
+
+def _cfg(cfg: dict | None, key: str):
+    return cfg[key] if cfg and key in cfg else DEFAULTS[key]
+
+
+@dataclass
+class ScrollOutcome:
+    """Normalized result of one wheel scroll (Phase 2 maps the extension's
+    `scroll_result` onto this). `method` mirrors the extension:
+    'wheel' = window moved by (dx,dy) (exact); 'wheel_dispatched' = window
+    static, an inner container may have moved; 'none' = measurement failed."""
+    method: str = "wheel"
+    dx: int = 0
+    dy: int = 0
+
+    @property
+    def window_moved(self) -> bool:
+        return self.method == "wheel"
+
+
+@dataclass
+class Tile:
+    """A captured (overlap-cropped) tile and its PAGE-space offset. Phase 2
+    overlays the continuous grid using these offsets + a global cell size."""
+    png: bytes
+    page_x: int
+    page_y: int
+    width: int
+    height: int
+
+
+@dataclass
+class Mosaic:
+    tiles: list[Tile] = field(default_factory=list)
+    fail: str | None = None
+    trace: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.fail is None and bool(self.tiles)
+
+
+def edge_messages(prev_png: bytes, new_png: bytes, axis: str) -> list[dict]:
+    """Structured edge-check prompt. Returns a yes/no on whether the scroll
+    revealed new content or hit the end — robust to looping animations."""
+    move = "downward" if axis == "y" else "rightward"
+
+    def part(b: bytes) -> dict:
+        return {"type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{base64.b64encode(b).decode()}",
+                              "detail": "high"}}
+
+    q = ("Two screenshots of the SAME UI: BEFORE and AFTER a "
+         f"{move} scroll attempt. Did the content actually scroll to reveal NEW "
+         "material, or did we reach the end (the frames show the same content, "
+         "ignoring any looping animation / video / blinking cursor)? "
+         'Reply with ONLY JSON: {"reached_end": true} or {"reached_end": false}.')
+    return [{"role": "user", "content": [
+        {"type": "text", "text": q},
+        {"type": "text", "text": "BEFORE:"}, part(prev_png),
+        {"type": "text", "text": "AFTER:"}, part(new_png),
+    ]}]
+
+
+def parse_edge_answer(text: str) -> bool | None:
+    """Parse an edge-check reply into reached_end (bool), or None if junk.
+    Tolerant of JSON, chatty prose, and bare yes/no."""
+    if not text:
+        return None
+    m = re.search(r'"?reached_end"?\s*[:=]\s*(true|false)', text, re.I)
+    if m:
+        return m.group(1).lower() == "true"
+    low = text.strip().lower()
+    if re.search(r"\b(reached the end|end of (the )?(page|content)|no more|nothing new|same content|identical)\b", low):
+        return True
+    if re.search(r"\b(scrolled|new content|revealed|more content|advanced|moved down|moved right)\b", low):
+        return False
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    return None
+
+
+async def _ai_reached_end(call_model: ModelFn, prev: bytes, new: bytes,
+                          axis: str, trace: list[str]) -> bool:
+    raw = await call_model(edge_messages(prev, new, axis))
+    val = parse_edge_answer(raw)
+    trace.append(f"{axis}: edge-check {raw!r} -> {val}")
+    if val is None:
+        # Window already static here; the dominant window-static case IS the
+        # document edge, so stop. Loudly traced; REQ-546 hardens this judgment.
+        trace.append(f"{axis}: edge-check UNPARSEABLE -> treating as end")
+        return True
+    return val
+
+
+async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
+                        axis: str, cfg: dict | None = None) -> tuple[list[Tile], str | None, list[str]]:
+    """Capture a 1-D tile strip along `axis` ('y'=down, 'x'=right). tiles[0] is
+    the current viewport; each later tile is the fresh (overlap-cropped) strip a
+    scroll revealed. Returns (tiles, fail, trace). fail is set (loud) if the
+    scroll cap is hit while content is still scrolling."""
+    if axis not in ("x", "y"):
+        raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
+    direction = "down" if axis == "y" else "right"
+    max_scrolls = _cfg(cfg, "max_v_scrolls" if axis == "y" else "max_h_scrolls")
+    nominal = _cfg(cfg, "nominal_scroll_px")
+    trace: list[str] = []
+
+    first = await capture()
+    im0 = Image.open(io.BytesIO(first))
+    vw, vh = im0.size
+    viewport = vh if axis == "y" else vw
+    tiles = [Tile(png=first, page_x=0, page_y=0, width=vw, height=vh)]
+    page = 0
+
+    for n in range(max_scrolls):
+        prev = tiles[-1].png
+        out = await scroll(direction)
+        new_png = await capture()
+        moved = abs(out.dy if axis == "y" else out.dx)
+        if out.window_moved and moved > 0:
+            delta = moved                       # exact window-scroll geometry
+        else:
+            # window static -> ask the model whether it ended or an inner
+            # container scrolled (no geometry to lean on)
+            if await _ai_reached_end(call_model, prev, new_png, axis, trace):
+                trace.append(f"{axis}: end at scroll {n + 1}")
+                return tiles, None, trace
+            delta = nominal                      # inner container advanced (approx)
+        ov = overlap_px(viewport, delta)
+        strip = crop_fresh_strip(Image.open(io.BytesIO(new_png)), ov, axis)
+        page += delta
+        buf = io.BytesIO()
+        strip.convert("RGB").save(buf, format="PNG")
+        px, py = (0, page) if axis == "y" else (page, 0)
+        tiles.append(Tile(png=buf.getvalue(), page_x=px, page_y=py,
+                          width=strip.width, height=strip.height))
+        trace.append(f"{axis}: tile {len(tiles)} page={page} delta={delta} "
+                     f"method={out.method}")
+    # cap exhausted without reaching the end -> fail loud (never truncate silently)
+    return tiles, (f"{axis}-axis scroll cap ({max_scrolls}) hit before the end "
+                   "(content still scrolling) — fail loud"), trace
+
+
+async def build_mosaic(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
+                       cfg: dict | None = None) -> Mosaic:
+    """Build the page mosaic. Phase 1 captures the VERTICAL strip (the common +
+    demo case: headers scroll off the top). 2-D horizontal composition reuses
+    `capture_strip(axis='x')` and is the next increment (documented loudly; the
+    near-term targets are document-scroll vertical)."""
+    tiles, fail, trace = await capture_strip(capture, scroll, call_model, "y", cfg)
+    m = Mosaic(tiles=tiles, fail=fail, trace=trace)
+    if fail:
+        return m
+    max_images = _cfg(cfg, "max_images")
+    if len(m.tiles) > max_images:
+        # Never silently drop tiles. Coarsening (REQ-545: merge+downscale groups
+        # to fit the image budget) is a Phase-1 gap — fail loud until built.
+        m.fail = (f"mosaic has {len(m.tiles)} tiles > max_images {max_images}; "
+                  "coarsening not yet implemented — fail loud (no tile dropped)")
+    return m
