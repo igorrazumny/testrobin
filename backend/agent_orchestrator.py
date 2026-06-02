@@ -113,6 +113,29 @@ def _use_grid_grounding(tool_name: str) -> bool:
     return GRID_GROUNDING_ENABLED and tool_name == "click"
 
 
+# REQ-545: generic continuous-grid grounder. Default OFF. Staged migration —
+# route the BROKEN cases (type_text + matrix/off-screen) here first; simple
+# visible-CTA clicks stay on the proven REQ-542 path until the post-demo collapse.
+GENERIC_GROUNDING_ENABLED = os.getenv(
+    "GENERIC_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
+
+
+def _use_generic_grounding(tool_name: str, step_text: str) -> bool:
+    """REQ-545 staged routing predicate. type_text always goes to the generic
+    grounder (it was the step-11 failure on the legacy loop); a click goes
+    generic only when the step carries matrix/row-column semantics (reuses the
+    REQ-421 matrix vocabulary), since that is the headers-scroll-off case
+    REQ-545 fixes. Everything else (simple CTA clicks) stays on REQ-542. Reads
+    the module flag at call time (testable)."""
+    if not GENERIC_GROUNDING_ENABLED:
+        return False
+    if tool_name == "type_text":
+        return True
+    if tool_name == "click":
+        return bool(step_text) and _MATRIX_VOCAB_RE.search(step_text) is not None
+    return False
+
+
 def _grid_click_feedback(x: int, y: int) -> str:
     """REQ-544: confident click-result message for the agent's tool-history.
     The reasoning telemetry showed the agent doubts its own grid click ("my

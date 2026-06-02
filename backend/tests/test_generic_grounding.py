@@ -220,3 +220,34 @@ def test_locate_in_mosaic_unparseable_fails():
 def test_locate_in_mosaic_empty_fails():
     res = asyncio.run(gg.locate_in_mosaic(gg.Mosaic(), "x", _const_model("C11")))
     assert res.fail == "empty mosaic"
+
+
+# ── scroll_outcome_from_result adapter + window_moved ────────────────────────
+
+@pytest.mark.parametrize("method,moved", [
+    ("window", True), ("window-snap", True), ("wheel", True),
+    ("container", False), ("wheel_dispatched", False), ("none", False),
+])
+def test_window_moved_recognizes_window_scroll_methods(method, moved):
+    assert gg.ScrollOutcome(method=method).window_moved is moved
+
+
+def test_scroll_outcome_from_result_window_move():
+    out = gg.scroll_outcome_from_result(
+        {"data": {"method": "wheel", "deltaY": 600, "deltaX": 0}})
+    assert out.method == "wheel" and out.dy == 600 and out.window_moved
+
+
+def test_scroll_outcome_from_result_container_static():
+    out = gg.scroll_outcome_from_result({"data": {"method": "wheel_dispatched"}})
+    assert not out.window_moved and out.dy == 0
+
+
+def test_scroll_outcome_from_result_timeout_is_none_method():
+    out = gg.scroll_outcome_from_result(None)
+    assert out.method == "none" and not out.window_moved
+
+
+def test_scroll_outcome_from_result_tolerates_bad_delta():
+    out = gg.scroll_outcome_from_result({"data": {"method": "wheel", "deltaY": "x"}})
+    assert out.dy == 0  # non-numeric delta -> 0, no crash

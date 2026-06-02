@@ -56,19 +56,41 @@ def _cfg(cfg: dict | None, key: str):
     return cfg[key] if cfg and key in cfg else DEFAULTS[key]
 
 
+# Extension scroll methods (REQ-475 cascade) where the WINDOW moved by a
+# measurable delta — geometry is reliable, no AI edge-check needed. The rest
+# (container / wheel_dispatched / none) left the window static: an inner
+# container may have scrolled or we hit the end, so the model must decide.
+WINDOW_SCROLL_METHODS = frozenset({"window", "window-snap", "wheel"})
+
+
 @dataclass
 class ScrollOutcome:
-    """Normalized result of one wheel scroll (Phase 2 maps the extension's
-    `scroll_result` onto this). `method` mirrors the extension:
-    'wheel' = window moved by (dx,dy) (exact); 'wheel_dispatched' = window
-    static, an inner container may have moved; 'none' = measurement failed."""
+    """Normalized result of one scroll (Phase 2b maps the extension's
+    `scroll_result` onto this via `scroll_outcome_from_result`). `method`
+    mirrors the extension cascade; a window-moving method carries an exact
+    (dx,dy); container/wheel_dispatched/none left the window static."""
     method: str = "wheel"
     dx: int = 0
     dy: int = 0
 
     @property
     def window_moved(self) -> bool:
-        return self.method == "wheel"
+        return self.method in WINDOW_SCROLL_METHODS
+
+
+def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
+    """Map the extension's `scroll_result` payload (REQ-475 cascade) onto a
+    ScrollOutcome. `None`/empty (timeout / no-progress) -> method 'none'
+    (window static -> the loop asks the model). Window-moving methods carry the
+    exact deltaX/deltaY; container/wheel_dispatched are window-static."""
+    data = (result or {}).get("data", {}) or {}
+    method = data.get("method") or "none"
+    try:
+        dx = int(data.get("deltaX", 0) or 0)
+        dy = int(data.get("deltaY", 0) or 0)
+    except (TypeError, ValueError):
+        dx = dy = 0
+    return ScrollOutcome(method=method, dx=dx, dy=dy)
 
 
 @dataclass
