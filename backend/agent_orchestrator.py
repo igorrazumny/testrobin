@@ -180,6 +180,20 @@ async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
     raise RuntimeError(f"generic grounding: no screenshot after {attempts} attempts")
 
 
+async def _generic_scroll(ws_send, ws_receive_queue, next_step, direction, run,
+                          *, timeout: int = 10):
+    """REQ-547: scroll for the generic grounder. Sends `scroll_viewport` and
+    awaits `"scroll_result"` (echoing the sub-step id), mapping it via
+    `scroll_outcome_from_result`. A timeout / no-reply maps to
+    ScrollOutcome(method="none") (window not moved → the capture loop's AI
+    edge-check decides). Extracted to module level so the contract is testable."""
+    s = next_step()
+    await ws_send({"type": "scroll_viewport", "step": s, "direction": direction})
+    d = await _wait_for_message("scroll_result", s, ws_receive_queue,
+                                timeout=timeout, run=run)
+    return scroll_outcome_from_result(d)
+
+
 def _grid_click_feedback(x: int, y: int) -> str:
     """REQ-544: confident click-result message for the agent's tool-history.
     The reasoning telemetry showed the agent doubts its own grid click ("my
@@ -1195,12 +1209,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             label=f"step {step_idx + 1}")
 
                     async def _gscroll(direction):
-                        s = _gnext()
-                        await ws_send({"type": "scroll_viewport", "step": s,
-                                       "direction": direction})
-                        d = await _wait_for_message("scroll_result", s, ws_receive_queue,
-                                                    timeout=10, run=run)
-                        return scroll_outcome_from_result(d)
+                        # REQ-547: delegate to the module-level, unit-tested
+                        # _generic_scroll (awaits "scroll_result" + sub-step id).
+                        return await _generic_scroll(
+                            ws_send, ws_receive_queue, _gnext, direction, run)
 
                     def _gcall_sync(msgs):
                         # raise on failure instead of returning "" — a

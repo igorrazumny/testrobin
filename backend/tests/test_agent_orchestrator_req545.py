@@ -141,3 +141,45 @@ def test_generic_capture_all_empty_fails_loud():
     with pytest.raises(RuntimeError, match="no screenshot after 2 attempts"):
         asyncio.run(ao._generic_capture(ws_send, q, _counter(), None,
                                         attempts=2, timeout=2))
+
+
+def test_generic_capture_wrong_step_id_does_not_match():
+    # REQ-547: a screenshot_result with a MISMATCHED step id must NOT be matched
+    # (else replies could cross between in-flight requests / the main loop).
+    q = asyncio.Queue()
+
+    async def ws_send(msg):
+        if msg["type"] == "take_screenshot":
+            await q.put({"type": "screenshot_result", "step": msg["step"] + 999,  # WRONG step
+                         "data": {"screenshot": _GOOD_PNG}})
+
+    with pytest.raises(RuntimeError, match="no screenshot"):
+        asyncio.run(ao._generic_capture(ws_send, q, _counter(), None,
+                                        attempts=1, timeout=1))
+
+
+def test_generic_scroll_maps_scroll_result():
+    # REQ-547: _generic_scroll awaits 'scroll_result' (+ sub-step id) and maps it.
+    q = asyncio.Queue()
+
+    async def ws_send(msg):
+        if msg["type"] == "scroll_viewport":
+            await q.put({"type": "scroll_result", "step": msg["step"],
+                         "data": {"method": "wheel", "deltaY": 600, "scrollY": 600}})
+
+    out = asyncio.run(ao._generic_scroll(ws_send, q, _counter(), "down", None, timeout=2))
+    assert out.method == "wheel" and out.dy == 600 and out.window_moved
+
+
+def test_generic_scroll_wrong_type_yields_none_method():
+    # A reply typed 'scroll' (wrong) / a timeout -> method 'none' (window static)
+    # so the capture loop's AI edge-check decides — never a false window-moved.
+    q = asyncio.Queue()
+
+    async def ws_send(msg):
+        if msg["type"] == "scroll_viewport":
+            await q.put({"type": "scroll", "step": msg["step"],   # WRONG type
+                         "data": {"method": "wheel", "deltaY": 600}})
+
+    out = asyncio.run(ao._generic_scroll(ws_send, q, _counter(), "down", None, timeout=1))
+    assert out.method == "none" and not out.window_moved
