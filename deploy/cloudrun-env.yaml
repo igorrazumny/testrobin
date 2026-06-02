@@ -56,4 +56,4 @@ GRID_GROUNDING_ENABLED: "true"
 # rollback was because _gcap awaited "screenshot" -> crashed every matrix step.
 # REQ-542 grid path still handles simple CTA clicks. Rollback = flip "false" +
 # redeploy, or make rollback-openai.
-GENERIC_GROUNDING_ENABLED: "true"
+GENERIC_GROUNDING_ENABLED: "false"
