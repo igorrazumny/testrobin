@@ -177,3 +177,46 @@ def test_build_mosaic_payload_budget_fails_loud():
     m = asyncio.run(gg.build_mosaic(cap, scr, cm, {"max_images": 2}))
     assert not m.ok and "max_images 2" in m.fail
     assert len(m.tiles) == 3  # captured, not dropped
+
+
+# ── locate_in_mosaic (Phase 2a) ──────────────────────────────────────────────
+
+def _mosaic_2tiles() -> gg.Mosaic:
+    return gg.Mosaic(tiles=[
+        gg.Tile(png=_png(800, 1000), page_x=0, page_y=0, width=800, height=1000),
+        gg.Tile(png=_png(800, 600), page_x=0, page_y=600, width=800, height=600),
+    ])
+
+
+def _const_model(reply: str):
+    async def cm(messages):
+        return reply
+    return cm
+
+
+def test_locate_in_mosaic_maps_cell_to_page_pixel():
+    # 12x13 grid over an 800x1000 viewport -> cell_w=66.67, cell_h=76.92.
+    # 'C11' => col 2, row 10 => ((2.5)*66.67, (10.5)*76.92) = (166, 807) page-space.
+    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "the Rarely checkbox",
+                                          _const_model("C11")))
+    assert res.ok and res.page_pixel == (166, 807) and res.calls == 1
+
+
+def test_locate_in_mosaic_not_visible_abstains():
+    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("NOT_VISIBLE")))
+    assert res.abstain == "NOT_VISIBLE" and res.page_pixel is None
+
+
+def test_locate_in_mosaic_ambiguous_fails():
+    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("AMBIGUOUS")))
+    assert res.fail and not res.ok and res.abstain is None
+
+
+def test_locate_in_mosaic_unparseable_fails():
+    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("um, dunno")))
+    assert res.fail and "unparseable" in res.fail
+
+
+def test_locate_in_mosaic_empty_fails():
+    res = asyncio.run(gg.locate_in_mosaic(gg.Mosaic(), "x", _const_model("C11")))
+    assert res.fail == "empty mosaic"

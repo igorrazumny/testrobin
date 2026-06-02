@@ -31,13 +31,20 @@ from typing import Awaitable, Callable
 
 from PIL import Image
 
-from backend.grid_render import crop_fresh_strip, overlap_px
+from backend.grid_render import (
+    b64_png, cell_center_px, crop_fresh_strip, fit_no_resize, index_to_col_label,
+    overlap_px, parse_answer, pick_contrasting_color, render_grid,
+)
 
 DEFAULTS: dict = {
     "max_v_scrolls": 20,        # fail loud past this many downward scrolls/step
     "max_h_scrolls": 10,        # fail loud past this many rightward scrolls/step
     "max_images": 20,           # model per-request image budget (whole mosaic)
     "nominal_scroll_px": 600,   # wheel delta; used when window geometry is unknown
+    "coarse_cols": 12,          # continuous-grid columns across the page width
+    "coarse_rows": 13,          # grid rows per viewport-height (sets global cell_h)
+    "no_resize_long_edge": 1568,
+    "no_resize_megapixels": 1_150_000,
 }
 
 CaptureFn = Callable[[], Awaitable[bytes]]
@@ -207,3 +214,89 @@ async def build_mosaic(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn
         m.fail = (f"mosaic has {len(m.tiles)} tiles > max_images {max_images}; "
                   "coarsening not yet implemented — fail loud (no tile dropped)")
     return m
+
+
+# ── Phase 2a: grounding over the mosaic (coarse page location) ───────────────
+# The L1 pass finds WHICH global cell holds the target -> a PAGE-space pixel.
+# Phase 2b scrolls that into the live viewport and re-grounds with the proven
+# REQ-542 grid_grounding for the exact pixel (that IS the live-verify pass), so
+# there is no separate L2 zoom here.
+
+@dataclass
+class GenericGroundResult:
+    """Coarse grounding outcome. `page_pixel` is in PAGE space (top-left of the
+    full scrollable page = origin) — Phase 2b scrolls it into view to act."""
+    page_pixel: tuple[int, int] | None = None
+    abstain: str | None = None     # NOT_VISIBLE (nowhere in the mosaic)
+    fail: str | None = None        # AMBIGUOUS / unparseable / empty
+    calls: int = 0
+    trace: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.page_pixel is not None and self.fail is None and self.abstain is None
+
+
+def _mosaic_messages(parts: list[tuple], ccols: int, total_rows: int, target: str) -> list[dict]:
+    last = index_to_col_label(ccols - 1)
+    q = (f"These {len(parts)} images are TOP-TO-BOTTOM slices of ONE web page that "
+         f"share a SINGLE continuous grid: columns A-{last} left-to-right, rows "
+         f"numbered 1-{total_rows} continuously DOWN the whole page. A slice's row "
+         "numbers CONTINUE from the slice above — they do NOT restart per image. "
+         f"Find the target: {target}. Reply with ONLY the single global cell whose "
+         "center is on the target (e.g. 'C11'). If the target is in none of the "
+         "slices, reply NOT_VISIBLE. If you cannot tell which cell, reply AMBIGUOUS.")
+    content: list[dict] = [{"type": "text", "text": q}]
+    for i, (img, rs, re_) in enumerate(parts):
+        content.append({"type": "text", "text": f"SLICE {i + 1} (rows {rs + 1}-{re_}):"})
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64_png(img)}",
+                                      "detail": "high"}})
+    return [{"role": "user", "content": content}]
+
+
+async def locate_in_mosaic(mosaic: Mosaic, target: str, call_model: ModelFn,
+                           cfg: dict | None = None) -> GenericGroundResult:
+    """L1: render the continuous grid across the mosaic's tiles, ask the model
+    for the single GLOBAL cell on the target, and map it to a PAGE-space pixel.
+    One model call; precision comes from the Phase-2b live re-grounding."""
+    res = GenericGroundResult(trace=list(mosaic.trace))
+    if not mosaic.tiles:
+        res.fail = "empty mosaic"
+        return res
+    t0 = mosaic.tiles[0]
+    ccols, crows = _cfg(cfg, "coarse_cols"), _cfg(cfg, "coarse_rows")
+    cell_w = t0.width / ccols          # global cell size (page space, from viewport)
+    cell_h = t0.height / crows
+    max_long, max_mp = _cfg(cfg, "no_resize_long_edge"), _cfg(cfg, "no_resize_megapixels")
+
+    parts: list[tuple] = []
+    total_rows = 0
+    for t in mosaic.tiles:
+        im = Image.open(io.BytesIO(t.png)).convert("RGB")
+        im, _ = fit_no_resize(im, max_long, max_mp)   # keep tiles API-sharp
+        row_start = round(t.page_y / cell_h)
+        rows = max(1, round(t.height / cell_h))
+        color, outline = pick_contrasting_color(im)
+        gridded, _, _ = render_grid(im, ccols, rows, color, outline,
+                                    col_start=0, row_start=row_start)
+        parts.append((gridded, row_start, row_start + rows))
+        total_rows = max(total_rows, row_start + rows)
+
+    res.calls += 1
+    reply = await call_model(_mosaic_messages(parts, ccols, total_rows, target))
+    ans = parse_answer(reply, ccols, total_rows)
+    res.trace.append(f"mosaic L1 reply={reply!r} -> {ans}")
+    if ans is None:
+        res.fail = "mosaic: unparseable reply"
+        return res
+    if "abstain" in ans:
+        res.abstain = "NOT_VISIBLE" if ans["abstain"] == "NOT_VISIBLE" else None
+        if res.abstain is None:
+            res.fail = f"mosaic: {ans['abstain']}"
+        return res
+    c, r = ans["cell"]
+    x, y = cell_center_px(c, r, cell_w, cell_h)   # global cell -> PAGE-space pixel
+    res.page_pixel = (int(x), int(y))
+    res.trace.append(f"mosaic cell=({c},{r}) -> page=({int(x)},{int(y)})")
+    return res
