@@ -18,6 +18,7 @@ import time
 from io import BytesIO
 
 import requests
+from PIL import Image  # top-level so missing deps fail fast
 
 from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
@@ -198,7 +199,8 @@ def _parse_focus(text: str) -> bool | None:
     """Parse the focus-check reply -> bool, or None if unparseable (fail loud)."""
     if not text:
         return None
-    m = re.search(r'"?focused"?\s*[:=]\s*(true|false)', text, re.I)
+    # word boundary so "unfocused" can't match (which would invert it).
+    m = re.search(r'\b"?focused"?\s*[:=]\s*(true|false)', text, re.I)
     if m:
         return m.group(1).lower() == "true"
     low = text.strip().lower()
@@ -1199,9 +1201,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # path so a matrix click takes the mosaic route, not REQ-542.
                 used_generic = needs_confirm and _use_generic_grounding(tool_name)
                 if used_generic:
-                    import io as _io
-                    from PIL import Image as _Image
-
                     # pass the FULL step text (no [:80]) — the mosaic
                     # grounder relies on the complete column/header semantics, and
                     # truncation violates the No-Premature-Optimization rule.
@@ -1306,7 +1305,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # window CSS size doesn't change when you scroll), so the outer
                     # viewport values stay correct for _to_css.
                     screenshot_b64 = base64.b64encode(gclick.frame_png).decode()
-                    image_width, image_height = _Image.open(_io.BytesIO(gclick.frame_png)).size
+                    image_width, image_height = Image.open(BytesIO(gclick.frame_png)).size
                     tool_args["x"], tool_args["y"] = gclick.pixel
                     grid_clicked = True            # REQ-544: confident-feedback flag
                     grid_click_xy = gclick.pixel

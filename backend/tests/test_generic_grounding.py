@@ -379,6 +379,14 @@ def test_ground_target_refine_miss_fails():
     assert res.fail and "refine" in res.fail and not res.ok
 
 
+def test_ground_target_refine_out_of_bounds_fails_loud():
+    # a crop-space pixel outside the crop must FAIL LOUD, not map to an
+    # off-target frame pixel.
+    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=(-5, 10))
+    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
+    assert res.fail and "out of crop bounds" in res.fail and not res.ok
+
+
 # ── _reposition reached/not-reached ───────────────────────────────
 
 def test_reposition_reached_when_target_in_first_view():
