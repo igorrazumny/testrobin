@@ -1211,7 +1211,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # Success — the pixel is in the FRESH repositioned frame; make
                     # that frame the basis for _to_css + marker + evidence (the
                     # page is currently AT that scroll position, so the CDP click
-                    # dispatches at the right place).
+                    # dispatches at the right place). Rebase the image dims to the
+                    # fresh frame; viewport_width/height are scroll-INVARIANT (the
+                    # window CSS size doesn't change when you scroll), so the outer
+                    # viewport values stay correct for _to_css.
                     screenshot_b64 = base64.b64encode(gclick.frame_png).decode()
                     image_width, image_height = _Image.open(_io.BytesIO(gclick.frame_png)).size
                     tool_args["x"], tool_args["y"] = gclick.pixel

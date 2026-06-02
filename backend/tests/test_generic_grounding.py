@@ -50,9 +50,10 @@ def _fakes(shots: list[bytes], scrolls: list[ScrollOutcome], answers: list[str])
     ('{"reached_end": true}', True),
     ('{"reached_end": false}', False),
     ("reached_end=false", False),
-    ("It reached the end of the page.", True),
-    ("The page scrolled and revealed new content.", False),
     ("yes", True), ("no", False),
+    # chatty/ambiguous prose now returns None (fail loud), no phrase guess
+    ("It reached the end of the page.", None),
+    ("The page scrolled and revealed new content.", None),
     ("", None), ("banana", None),
 ])
 def test_parse_edge_answer(text, expect):
@@ -87,8 +88,10 @@ def test_document_scroll_tiles_and_overlap():
     tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
     assert fail is None
     assert len(tiles) == 3
-    # tile0 = full viewport; tiles 1,2 = fresh strips (1000 - overlap(1000,600)=400 => 600)
-    assert [t.page_y for t in tiles] == [0, 600, 1200]
+    # fresh strips start at the PREVIOUS viewport bottom (cum+viewport),
+    # not the scroll offset — tile1 top=0+1000=1000, tile2 top=600+1000=1600.
+    assert [t.page_y for t in tiles] == [0, 1000, 1600]
+    # tile0 = full viewport (1000); strips = delta = 600 (1000 - overlap(1000,600)=400)
     assert [_img_size(t.png)[1] for t in tiles] == [1000, 600, 600]
     assert [_img_size(t.png)[0] for t in tiles] == [800, 800, 800]
 
@@ -127,7 +130,8 @@ def test_inner_container_scroll_advances_nominal():
     )
     tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
     assert fail is None and len(tiles) == 2
-    assert tiles[1].page_y == gg.DEFAULTS["nominal_scroll_px"]
+    # window-static advance: strip top = cum(0) + viewport(1000) = 1000
+    assert tiles[1].page_y == 1000
 
 
 # ── fail-loud caps ───────────────────────────────────────────────────────────

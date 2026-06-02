@@ -157,14 +157,13 @@ def parse_edge_answer(text: str) -> bool | None:
     if m:
         return m.group(1).lower() == "true"
     low = text.strip().lower()
-    if re.search(r"\b(reached the end|end of (the )?(page|content)|no more|nothing new|same content|identical)\b", low):
-        return True
-    if re.search(r"\b(scrolled|new content|revealed|more content|advanced|moved down|moved right)\b", low):
-        return False
     if low in ("true", "yes"):
         return True
     if low in ("false", "no"):
         return False
+    # NO loose phrase-matching — a chatty/ambiguous reply returns None
+    # so the caller fails loud rather than risking a false-positive "end" that
+    # silently truncates the mosaic. The prompt mandates JSON; REQ-546 hardens it.
     return None
 
 
@@ -202,7 +201,7 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     vw, vh = im0.size
     viewport = vh if axis == "y" else vw
     tiles = [Tile(png=first, page_x=0, page_y=0, width=vw, height=vh)]
-    page = 0
+    cum = 0   # cumulative scroll BEFORE the current iteration (page-space, S_{n-1})
 
     for n in range(max_scrolls):
         prev = tiles[-1].png
@@ -224,13 +223,18 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             delta = nominal                      # inner container advanced (approx)
         ov = overlap_px(viewport, delta)
         strip = crop_fresh_strip(Image.open(io.BytesIO(new_png)), ov, axis)
-        page += delta
+        # the fresh strip (top `overlap` px cropped off) starts at the
+        # PREVIOUS viewport's bottom = cum + viewport, NOT the cumulative scroll
+        # `cum + delta`. Using the scroll offset corrupted the continuous row
+        # numbering (tiles overlapping by `overlap` -> duplicate row labels).
+        top = cum + viewport
+        cum += delta
         buf = io.BytesIO()
         strip.convert("RGB").save(buf, format="PNG")
-        px, py = (0, page) if axis == "y" else (page, 0)
+        px, py = (0, top) if axis == "y" else (top, 0)
         tiles.append(Tile(png=buf.getvalue(), page_x=px, page_y=py,
                           width=strip.width, height=strip.height))
-        trace.append(f"{axis}: tile {len(tiles)} page={page} delta={delta} "
+        trace.append(f"{axis}: tile {len(tiles)} top={top} delta={delta} "
                      f"method={out.method}")
     # cap exhausted without reaching the end -> fail loud (never truncate silently)
     return tiles, (f"{axis}-axis scroll cap ({max_scrolls}) hit before the end "
