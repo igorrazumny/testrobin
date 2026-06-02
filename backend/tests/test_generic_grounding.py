@@ -1,0 +1,179 @@
+"""REQ-545 Phase 1 tests — the mosaic capture engine.
+
+Drives the async engine with fake capture/scroll/call_model callbacks (no
+event loop infra needed beyond asyncio.run), covering: single-viewport (page
+fits), document-scroll tiling with exact overlap cropping, the geometry-first /
+AI-second edge logic, inner-container (window-static) scrolling, fail-loud
+scroll caps, fail-loud payload budget, and edge-answer parsing.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+
+import pytest
+from PIL import Image
+
+from backend import generic_grounding as gg
+from backend.generic_grounding import ScrollOutcome
+
+
+def _png(w: int = 800, h: int = 1000, color=(255, 255, 255)) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _img_size(png: bytes) -> tuple[int, int]:
+    return Image.open(io.BytesIO(png)).size
+
+
+def _fakes(shots: list[bytes], scrolls: list[ScrollOutcome], answers: list[str]):
+    """Build async capture/scroll/call_model that pop from the given queues."""
+    sh, sc, an = list(shots), list(scrolls), list(answers)
+
+    async def capture():
+        return sh.pop(0)
+
+    async def scroll(direction):
+        return sc.pop(0)
+
+    async def call_model(messages):
+        return an.pop(0)
+
+    return capture, scroll, call_model
+
+
+# ── parse_edge_answer ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text,expect", [
+    ('{"reached_end": true}', True),
+    ('{"reached_end": false}', False),
+    ("reached_end=false", False),
+    ("It reached the end of the page.", True),
+    ("The page scrolled and revealed new content.", False),
+    ("yes", True), ("no", False),
+    ("", None), ("banana", None),
+])
+def test_parse_edge_answer(text, expect):
+    assert gg.parse_edge_answer(text) == expect
+
+
+# ── single viewport (page fits) ──────────────────────────────────────────────
+
+def test_single_viewport_one_tile():
+    # First scroll attempt: window static -> ask model -> reached_end => stop.
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png()],
+        scrolls=[ScrollOutcome(method="wheel_dispatched")],
+        answers=['{"reached_end": true}'],
+    )
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is None
+    assert len(tiles) == 1
+    assert tiles[0].page_y == 0 and _img_size(tiles[0].png) == (800, 1000)
+
+
+# ── document scroll: exact overlap cropping ──────────────────────────────────
+
+def test_document_scroll_tiles_and_overlap():
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png(), _png(), _png()],
+        scrolls=[ScrollOutcome("wheel", dy=600),
+                 ScrollOutcome("wheel", dy=600),
+                 ScrollOutcome("wheel_dispatched")],
+        answers=['{"reached_end": true}'],   # only consulted on the static scroll
+    )
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is None
+    assert len(tiles) == 3
+    # tile0 = full viewport; tiles 1,2 = fresh strips (1000 - overlap(1000,600)=400 => 600)
+    assert [t.page_y for t in tiles] == [0, 600, 1200]
+    assert [_img_size(t.png)[1] for t in tiles] == [1000, 600, 600]
+    assert [_img_size(t.png)[0] for t in tiles] == [800, 800, 800]
+
+
+def test_no_model_call_when_window_moves():
+    # Every scroll moves the window (exact geometry) then ends; the edge model
+    # is consulted ONCE, only on the final window-static scroll.
+    calls = {"n": 0}
+
+    async def cap():
+        return _png()
+
+    outs = [ScrollOutcome("wheel", dy=600), ScrollOutcome("wheel_dispatched")]
+
+    async def scr(direction):
+        return outs.pop(0)
+
+    async def cm(messages):
+        calls["n"] += 1
+        return '{"reached_end": true}'
+
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is None and len(tiles) == 2
+    assert calls["n"] == 1  # geometry-first: no model call for the moving scroll
+
+
+# ── inner container (window static, but content scrolled) ────────────────────
+
+def test_inner_container_scroll_advances_nominal():
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png(), _png()],
+        scrolls=[ScrollOutcome("wheel_dispatched"),   # window static
+                 ScrollOutcome("wheel_dispatched")],
+        answers=['{"reached_end": false}',            # 1st: container scrolled
+                 '{"reached_end": true}'],            # 2nd: ended
+    )
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is None and len(tiles) == 2
+    assert tiles[1].page_y == gg.DEFAULTS["nominal_scroll_px"]
+
+
+# ── fail-loud caps ───────────────────────────────────────────────────────────
+
+def test_scroll_cap_fails_loud():
+    # Window keeps moving forever -> never ends -> cap hit -> loud fail.
+    async def cap():
+        return _png()
+
+    async def scr(direction):
+        return ScrollOutcome("wheel", dy=600)
+
+    async def cm(messages):
+        return '{"reached_end": false}'
+
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y", {"max_v_scrolls": 3}))
+    assert fail is not None and "cap (3)" in fail and "fail loud" in fail
+
+
+def test_capture_strip_rejects_bad_axis():
+    cap, scr, cm = _fakes([_png()], [], [])
+    with pytest.raises(ValueError):
+        asyncio.run(gg.capture_strip(cap, scr, cm, "z"))
+
+
+# ── build_mosaic + payload budget ────────────────────────────────────────────
+
+def test_build_mosaic_ok():
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png()],
+        scrolls=[ScrollOutcome("wheel_dispatched")],
+        answers=['{"reached_end": true}'],
+    )
+    m = asyncio.run(gg.build_mosaic(cap, scr, cm))
+    assert m.ok and len(m.tiles) == 1
+
+
+def test_build_mosaic_payload_budget_fails_loud():
+    # 3 tiles but max_images=2 -> loud fail, no tile dropped.
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png(), _png(), _png()],
+        scrolls=[ScrollOutcome("wheel", dy=600),
+                 ScrollOutcome("wheel", dy=600),
+                 ScrollOutcome("wheel_dispatched")],
+        answers=['{"reached_end": true}'],
+    )
+    m = asyncio.run(gg.build_mosaic(cap, scr, cm, {"max_images": 2}))
+    assert not m.ok and "max_images 2" in m.fail
+    assert len(m.tiles) == 3  # captured, not dropped
