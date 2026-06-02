@@ -18,6 +18,7 @@ import time
 from io import BytesIO
 
 import requests
+from PIL import Image  # top-level so missing deps fail fast
 
 from backend.orchestrator import (
     ExecutionRun, RunStatus, StepResult, StepStatus,
@@ -123,33 +124,17 @@ GENERIC_GROUNDING_ENABLED = os.getenv(
     "GENERIC_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
 
 
-# REQ-545 live-retest fix: the broad _MATRIX_VOCAB_RE (bare "row|column|table…")
-# false-positived on prose like "a navigation ROW that contains Next" (step 3, a
-# simple link click) and mis-routed it to the generic grounder. This TIGHTER
-# regex requires genuine matrix-CELL semantics — "matrix"/"grid", or row/column
-# used as a positional locator ("row of …", "checkbox/radio in …", "in column N")
-# — so layout words like "navigation row" / "bottom row" do NOT trigger it.
-_GENERIC_MATRIX_RE = re.compile(
-    r"\b(matrix|grid"
-    r"|row\s+of|column\s+of"
-    r"|in\s+(?:the\s+)?(?:row|column)\s+\w+"
-    r"|(?:checkbox|radio|option|star|cell)\s+in)\b", re.I)
-
-
-def _use_generic_grounding(tool_name: str, step_text: str) -> bool:
-    """REQ-545 staged routing predicate. type_text always goes to the generic
-    grounder (it was the step-11 failure on the legacy loop); a click goes
-    generic only when the step carries genuine matrix-CELL semantics
-    (`_GENERIC_MATRIX_RE`, NOT bare "row"), the headers-scroll-off case REQ-545
-    fixes. Everything else (simple CTA clicks, incl. prose that merely mentions a
-    layout "row") stays on REQ-542. Reads the module flag at call time (testable)."""
-    if not GENERIC_GROUNDING_ENABLED:
-        return False
-    if tool_name == "type_text":
-        return True
-    if tool_name == "click":
-        return bool(step_text) and _GENERIC_MATRIX_RE.search(step_text) is not None
-    return False
+def _use_generic_grounding(tool_name: str) -> bool:
+    """REQ-548 routing: FLAG-GATED, not prose-based. The earlier keyword regex
+    (`_GENERIC_MATRIX_RE`) misrouted by design — a "navigation ROW" link matched
+    "row" and crashed. UI prose and matrix semantics share vocabulary, so prose
+    is a terrible routing signal. When GENERIC_GROUNDING_ENABLED is on
+    (a TEST flag = the staging gate), ALL clicks + type_text go to the generic
+    grounder — matching REQ-545's "always build the full mosaic" end-state (a
+    single-viewport page short-circuits to one tile, so simple clicks are cheap
+    and still resolve via the same REQ-542 grounder underneath). Reads the flag
+    at call time (testable)."""
+    return GENERIC_GROUNDING_ENABLED and tool_name in ("click", "type_text")
 
 
 async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
@@ -192,6 +177,38 @@ async def _generic_scroll(ws_send, ws_receive_queue, next_step, direction, run,
     d = await _wait_for_message("scroll_result", s, ws_receive_queue,
                                 timeout=timeout, run=run)
     return scroll_outcome_from_result(d)
+
+
+def _focus_check_messages(frame_png: bytes, target: str) -> list[dict]:
+    """REQ-548 #5: ask the model whether the TARGET field is now focused after
+    the focus click (blinking caret / highlighted border), as a structured
+    boolean. Name the target so it verifies the CORRECT field is
+    focused, not just any field on the page."""
+    b = base64.b64encode(frame_png).decode()
+    q = (f"A click was just made on what should be the input for: {target}. Is "
+         "THAT field now FOCUSED for typing — a blinking text cursor (caret) "
+         "inside it, or a highlighted/active border on it? "
+         'Reply with ONLY JSON: {"focused": true} or {"focused": false}.')
+    return [{"role": "user", "content": [
+        {"type": "text", "text": q},
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b}",
+                                            "detail": "high"}}]}]
+
+
+def _parse_focus(text: str) -> bool | None:
+    """Parse the focus-check reply -> bool, or None if unparseable (fail loud)."""
+    if not text:
+        return None
+    # word boundary so "unfocused" can't match (which would invert it).
+    m = re.search(r'\b"?focused"?\s*[:=]\s*(true|false)', text, re.I)
+    if m:
+        return m.group(1).lower() == "true"
+    low = text.strip().lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    return None
 
 
 def _grid_click_feedback(x: int, y: int) -> str:
@@ -1182,11 +1199,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-545: generic continuous-grid grounder for the routed cases
                 # (type_text + matrix/off-screen clicks). Checked BEFORE the grid
                 # path so a matrix click takes the mosaic route, not REQ-542.
-                used_generic = needs_confirm and _use_generic_grounding(tool_name, step_text)
+                used_generic = needs_confirm and _use_generic_grounding(tool_name)
                 if used_generic:
-                    import io as _io
-                    from PIL import Image as _Image
-
                     # pass the FULL step text (no [:80]) — the mosaic
                     # grounder relies on the complete column/header semantics, and
                     # truncation violates the No-Premature-Optimization rule.
@@ -1236,8 +1250,20 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return await asyncio.wait_for(
                             asyncio.to_thread(_gcall_sync, msgs), timeout=90)
 
+                    def _grefine_sync(crop_png, tgt):
+                        # REQ-548 #1: resolve the precise pixel with the PROVEN
+                        # REQ-542 grounder (circuit breaker / WRONG_REGION redo /
+                        # convergence) on the column-constrained crop — NOT a
+                        # reimplemented single-pass. Returns (x,y) in CROP space.
+                        gres = locate_click_target(crop_png, tgt, _gcall_sync)
+                        return gres.pixel if (gres and gres.ok) else None
+
+                    async def _grefine(crop_png, tgt):
+                        return await asyncio.wait_for(
+                            asyncio.to_thread(_grefine_sync, crop_png, tgt), timeout=120)
+
                     try:
-                        gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
+                        gclick = await ground_target(_gcap, _gscroll, _gcall, _grefine, generic_target)
                     except asyncio.CancelledError:
                         raise
                     except asyncio.TimeoutError:
@@ -1279,7 +1305,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # window CSS size doesn't change when you scroll), so the outer
                     # viewport values stay correct for _to_css.
                     screenshot_b64 = base64.b64encode(gclick.frame_png).decode()
-                    image_width, image_height = _Image.open(_io.BytesIO(gclick.frame_png)).size
+                    image_width, image_height = Image.open(BytesIO(gclick.frame_png)).size
                     tool_args["x"], tool_args["y"] = gclick.pixel
                     grid_clicked = True            # REQ-544: confident-feedback flag
                     grid_click_xy = gclick.pixel
@@ -1292,13 +1318,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         last_marker_b64 = None
                     _marker_shown = False
                     _marker_gen = None
+                    # REQ-548 #4: the marker must use a SUB-STEP id (same namespace
+                    # as the generic captures), NOT the raw step_idx+1 — else its
+                    # show/marker_result/hide traffic races with the main loop's
+                    # own marker for this step on the shared WebSocket queue.
+                    _marker_sub = _gnext()
                     try:
                         mcx, mcy = _to_css(gclick.pixel[0], gclick.pixel[1],
                                            image_width, image_height,
                                            viewport_width, viewport_height)
-                        await ws_send(_build_show_marker_msg(step_idx + 1, mcx, mcy, "GRID", 0))
+                        await ws_send(_build_show_marker_msg(_marker_sub, mcx, mcy, "GRID", 0))
                         _marker_shown = True
-                        mres = await _wait_for_message("marker_result", step_idx + 1,
+                        mres = await _wait_for_message("marker_result", _marker_sub,
                                                        ws_receive_queue, timeout=3, run=run)
                         if isinstance(mres, dict):
                             _marker_gen = mres.get("generationId")
@@ -1311,12 +1342,59 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     finally:
                         if _marker_shown:
                             try:
-                                await ws_send(_build_hide_marker_msg(step_idx + 1, _marker_gen))
+                                await ws_send(_build_hide_marker_msg(_marker_sub, _marker_gen))
                             except Exception as exc:
                                 # don't swallow silently — a stuck marker
                                 # is bad UX; surface it (No Silent Defaults).
                                 logger.warning("REQ-545 step %d hide-marker failed "
                                                "(marker may persist): %s", step_idx + 1, exc)
+
+                    if tool_name == "type_text":
+                        # REQ-548 #5: focus-verify before typing. Click the
+                        # grounded focus pixel, screenshot, confirm a field is
+                        # focused, THEN type at the focused field (sentinel 0,0 =
+                        # type at current focus, no re-click). Fail loud if focus
+                        # can't be confirmed — never blind-type into the wrong place.
+                        _focus_ok = None
+                        try:
+                            fcx, fcy = _to_css(gclick.pixel[0], gclick.pixel[1],
+                                               image_width, image_height,
+                                               viewport_width, viewport_height)
+                            _click_sub = _gnext()
+                            await ws_send({"type": "click_at", "step": _click_sub,
+                                           "x": fcx, "y": fcy})
+                            # AWAIT the click's action_result (not a bare
+                            # sleep) so focus has actually changed before we
+                            # screenshot — same pattern as the main click path.
+                            await _wait_for_message("action_result", _click_sub,
+                                                    ws_receive_queue, timeout=10, run=run)
+                            await asyncio.sleep(0.3)   # brief settle for caret/highlight render
+                            _fframe = await _gcap()
+                            _focus_ok = _parse_focus(
+                                await _gcall(_focus_check_messages(_fframe, generic_target)))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning("REQ-545 step %d focus-verify error: %s",
+                                           step_idx + 1, exc)
+                            _focus_ok = None
+                        if not _focus_ok:
+                            logger.info("REQ-545 step %d focus NOT verified -> fail loud",
+                                        step_idx + 1)
+                            _record_step(
+                                run, step_idx, step_text[:40], tool_args,
+                                StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                verification_method="grid_unverified",
+                                marker_screenshot_b64=last_marker_b64)
+                            _pad_remaining_steps(run, StepStatus.FAILED,
+                                                 on_step_complete, last_screenshot_b64)
+                            run.status = RunStatus.ABORTED
+                            run.status_message = (
+                                f"Step {step_idx + 1}: type_text focus not verified")
+                            step_done = True
+                            break
+                        # Focus confirmed — type at the current focus (no re-click).
+                        tool_args["x"], tool_args["y"] = 0, 0
 
                 if needs_confirm and not used_generic and _use_grid_grounding(tool_name):
                     # REQ-542: grid-select coarse->fine grounding REPLACES the
