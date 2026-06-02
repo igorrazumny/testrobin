@@ -29,6 +29,9 @@ from backend.orchestrator import (
 # AGENT_PROVIDER + AGENT_MODEL env vars toggle openai|dashscope|redpill.
 from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
+from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
+    GroundedClick, ground_target, scroll_outcome_from_result,
+)
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
     is_type_step as _is_type_step,
@@ -111,6 +114,29 @@ def _use_grid_grounding(tool_name: str) -> bool:
     REQ-052 path even when the flag is ON. Testable routing predicate (reads the
     module flag at call time)."""
     return GRID_GROUNDING_ENABLED and tool_name == "click"
+
+
+# REQ-545: generic continuous-grid grounder. Default OFF. Staged migration —
+# route the BROKEN cases (type_text + matrix/off-screen) here first; simple
+# visible-CTA clicks stay on the proven REQ-542 path until the post-demo collapse.
+GENERIC_GROUNDING_ENABLED = os.getenv(
+    "GENERIC_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
+
+
+def _use_generic_grounding(tool_name: str, step_text: str) -> bool:
+    """REQ-545 staged routing predicate. type_text always goes to the generic
+    grounder (it was the step-11 failure on the legacy loop); a click goes
+    generic only when the step carries matrix/row-column semantics (reuses the
+    REQ-421 matrix vocabulary), since that is the headers-scroll-off case
+    REQ-545 fixes. Everything else (simple CTA clicks) stays on REQ-542. Reads
+    the module flag at call time (testable)."""
+    if not GENERIC_GROUNDING_ENABLED:
+        return False
+    if tool_name == "type_text":
+        return True
+    if tool_name == "click":
+        return bool(step_text) and _MATRIX_VOCAB_RE.search(step_text) is not None
+    return False
 
 
 def _grid_click_feedback(x: int, y: int) -> str:
@@ -1098,7 +1124,152 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # `if/else needs_confirm` above — NOT inside the `else:`
                 # branch where it would be unreachable. This is the
                 # confirmation entry point for click + type_text-with-coords.
-                if needs_confirm and _use_grid_grounding(tool_name):
+                # REQ-545: generic continuous-grid grounder for the routed cases
+                # (type_text + matrix/off-screen clicks). Checked BEFORE the grid
+                # path so a matrix click takes the mosaic route, not REQ-542.
+                used_generic = needs_confirm and _use_generic_grounding(tool_name, step_text)
+                if used_generic:
+                    import io as _io
+                    from PIL import Image as _Image
+
+                    # pass the FULL step text (no [:80]) — the mosaic
+                    # grounder relies on the complete column/header semantics, and
+                    # truncation violates the No-Premature-Optimization rule.
+                    generic_target = (tool_args.get("target")
+                                      or tool_args.get("description")
+                                      or tool_args.get("text")
+                                      or step_text)
+                    _gstep = [0]
+
+                    def _gnext():
+                        _gstep[0] += 1
+                        return (step_idx + 1) * 10000 + _gstep[0]
+
+                    async def _gcap():
+                        s = _gnext()
+                        await ws_send({"type": "take_screenshot", "step": s})
+                        d = await _wait_for_message("screenshot", s, ws_receive_queue,
+                                                    timeout=15, run=run)
+                        b = (d or {}).get("screenshot") or ""
+                        if "," in b:
+                            b = b.split(",", 1)[1]
+                        if not b:
+                            raise RuntimeError("generic grounding: no screenshot")
+                        return base64.b64decode(b)
+
+                    async def _gscroll(direction):
+                        s = _gnext()
+                        await ws_send({"type": "scroll_viewport", "step": s,
+                                       "direction": direction})
+                        d = await _wait_for_message("scroll_result", s, ws_receive_queue,
+                                                    timeout=10, run=run)
+                        return scroll_outcome_from_result(d)
+
+                    def _gcall_sync(msgs):
+                        # raise on failure instead of returning "" — a
+                        # swallowed error is indistinguishable from a model parse
+                        # failure in the trace. The exception propagates to the
+                        # ground_target try/except below (logged + step fails).
+                        # Log STATUS ONLY (no response body) to avoid info disclosure.
+                        r = _provider_call_chat("agent", msgs,
+                                                max_completion_tokens=256, timeout=60)
+                        if r.status_code != 200:
+                            logger.error("REQ-545 generic model HTTP %d", r.status_code)
+                            raise RuntimeError(f"generic grounding model HTTP {r.status_code}")
+                        return (r.json().get("choices", [{}])[0]
+                                .get("message", {}).get("content", "") or "")
+
+                    async def _gcall(msgs):
+                        # bound the worker thread so a hung HTTP/thread
+                        # can't stall the step. Inner _provider_call_chat timeout
+                        # is 60s; cap a bit above. TimeoutError -> ground_target
+                        # try/except -> step fails loud.
+                        return await asyncio.wait_for(
+                            asyncio.to_thread(_gcall_sync, msgs), timeout=90)
+
+                    try:
+                        gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
+                    except asyncio.CancelledError:
+                        raise
+                    except asyncio.TimeoutError:
+                        # surface a distinct timeout (model/thread hang via
+                        # the _gcall wait_for) rather than a generic error.
+                        logger.warning("REQ-545 step %d generic grounding TIMED OUT",
+                                       step_idx + 1)
+                        gclick = GroundedClick(fail="generic grounding timed out")
+                    except Exception as exc:
+                        logger.exception("REQ-545 step %d generic grounding raised: %s",
+                                         step_idx + 1, exc)
+                        gclick = None
+                    logger.info("REQ-545 step %d generic trace=%s",
+                                step_idx + 1, getattr(gclick, "trace", None))
+
+                    if gclick is None or not gclick.ok:
+                        reason = (getattr(gclick, "fail", None)
+                                  or (f"target not found on page ({gclick.abstain})"
+                                      if gclick and gclick.abstain else "generic grounding error"))
+                        logger.info("REQ-545 step %d generic FAIL: %s", step_idx + 1, reason)
+                        _record_step(
+                            run, step_idx, step_text[:40], tool_args,
+                            StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                            verification_method="grid_unverified",
+                            marker_screenshot_b64=last_marker_b64)
+                        _pad_remaining_steps(run, StepStatus.FAILED,
+                                             on_step_complete, last_screenshot_b64)
+                        run.status = RunStatus.ABORTED
+                        run.status_message = (
+                            f"Step {step_idx + 1}: REQ-545 generic grounding failed: {reason}")
+                        step_done = True
+                        break
+
+                    # Success — the pixel is in the FRESH repositioned frame; make
+                    # that frame the basis for _to_css + marker + evidence (the
+                    # page is currently AT that scroll position, so the CDP click
+                    # dispatches at the right place). Rebase the image dims to the
+                    # fresh frame; viewport_width/height are scroll-INVARIANT (the
+                    # window CSS size doesn't change when you scroll), so the outer
+                    # viewport values stay correct for _to_css.
+                    screenshot_b64 = base64.b64encode(gclick.frame_png).decode()
+                    image_width, image_height = _Image.open(_io.BytesIO(gclick.frame_png)).size
+                    tool_args["x"], tool_args["y"] = gclick.pixel
+                    grid_clicked = True            # REQ-544: confident-feedback flag
+                    grid_click_xy = gclick.pixel
+                    logger.info("REQ-545 COORD_TRACE step=%d generic pixel=(%d,%d) calls=%d",
+                                step_idx + 1, gclick.pixel[0], gclick.pixel[1], gclick.calls)
+                    try:
+                        last_marker_b64 = base64.b64encode(_overlay_target_dot(
+                            gclick.frame_png, gclick.pixel[0], gclick.pixel[1])).decode()
+                    except Exception:
+                        last_marker_b64 = None
+                    _marker_shown = False
+                    _marker_gen = None
+                    try:
+                        mcx, mcy = _to_css(gclick.pixel[0], gclick.pixel[1],
+                                           image_width, image_height,
+                                           viewport_width, viewport_height)
+                        await ws_send(_build_show_marker_msg(step_idx + 1, mcx, mcy, "GRID", 0))
+                        _marker_shown = True
+                        mres = await _wait_for_message("marker_result", step_idx + 1,
+                                                       ws_receive_queue, timeout=3, run=run)
+                        if isinstance(mres, dict):
+                            _marker_gen = mres.get("generationId")
+                        await asyncio.sleep(0.6)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("REQ-545 step %d show-marker failed, non-fatal: %s",
+                                       step_idx + 1, exc)
+                    finally:
+                        if _marker_shown:
+                            try:
+                                await ws_send(_build_hide_marker_msg(step_idx + 1, _marker_gen))
+                            except Exception as exc:
+                                # don't swallow silently — a stuck marker
+                                # is bad UX; surface it (No Silent Defaults).
+                                logger.warning("REQ-545 step %d hide-marker failed "
+                                               "(marker may persist): %s", step_idx + 1, exc)
+
+                if needs_confirm and not used_generic and _use_grid_grounding(tool_name):
                     # REQ-542: grid-select coarse->fine grounding REPLACES the
                     # REQ-052 free-coordinate confirm loop for CLICKS (type_text
                     # stays on the legacy loop below). The model selects a cell;
@@ -1225,7 +1396,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             except Exception:
                                 pass
 
-                if needs_confirm and not _use_grid_grounding(tool_name):
+                if needs_confirm and not used_generic and not _use_grid_grounding(tool_name):
                     target_desc = (tool_args.get("description")
                                    or tool_args.get("text")
                                    or step_text[:60])

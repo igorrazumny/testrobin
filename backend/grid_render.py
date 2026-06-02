@@ -1,9 +1,12 @@
-"""REQ-542: rendering + parsing utilities for grid-select click grounding.
+"""REQ-542 / REQ-545: rendering + parsing utilities for grid-select grounding.
 
-Pure, side-effect-free helpers used by `grid_grounding.locate_click_target`:
-adaptive two-tone contrast color, no-API-downscale sizing, labeled grid
-overlay, and robust model-reply parsing. Kept separate from the orchestrator
-so each stays small and independently testable.
+Pure, side-effect-free helpers used by the grounders: adaptive two-tone
+contrast color, no-API-downscale sizing, labeled grid overlay, and robust
+model-reply parsing. REQ-545 adds the continuous-grid primitives — bijective
+base-26 column labels (past Z -> AA), offset-aware `render_grid`, multi-letter
+tolerant `parse_answer`, and tile-mosaic geometry (`overlap_px`,
+`crop_fresh_strip`, `cell_center_px`). Kept separate from the orchestrator so
+each stays small and independently testable.
 """
 from __future__ import annotations
 
@@ -11,7 +14,6 @@ import base64
 import io
 import math
 import re
-import string
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -28,6 +30,33 @@ PALETTE: list[tuple[int, int, int]] = [
 ]
 
 ABSTAIN_TOKENS = ("NOT_VISIBLE", "AMBIGUOUS", "WRONG_REGION")
+
+
+def index_to_col_label(idx: int) -> str:
+    """0-based column index -> spreadsheet label (REQ-545 continuous grid).
+    0->A, 25->Z, 26->AA, 27->AB. Bijective base-26 so a single global grid can
+    span more than 26 columns across tiles, matching the spreadsheet addressing
+    frontier models are trained on."""
+    if idx < 0:
+        raise ValueError(f"column index must be >= 0, got {idx}")
+    num = idx + 1
+    label = ""
+    while num > 0:
+        num, rem = divmod(num - 1, 26)
+        label = chr(65 + rem) + label
+    return label
+
+
+def col_label_to_index(label: str) -> int:
+    """Inverse of index_to_col_label: 'A'->0, 'Z'->25, 'AA'->26. Raises on a
+    non-alphabetic label."""
+    s = label.strip().upper()
+    if not s or not all("A" <= c <= "Z" for c in s):
+        raise ValueError(f"not a column label: {label!r}")
+    num = 0
+    for c in s:
+        num = num * 26 + (ord(c) - 64)
+    return num - 1
 
 
 def _luminance(c: tuple[int, int, int]) -> float:
@@ -81,6 +110,43 @@ def fit_no_resize(im: Image.Image, max_long: int, max_mp: int) -> tuple[Image.Im
     return im.resize((max(1, int(w * s)), max(1, int(h * s)))), s
 
 
+def overlap_px(viewport_dim: int, scroll_delta: int) -> int:
+    """REQ-545 tile mosaic: overlap (px) between two consecutive tiles after a
+    scroll of `scroll_delta` within a `viewport_dim`-sized window. The fresh
+    (non-duplicated) strip of the new tile is `viewport_dim - overlap`. A
+    full-viewport scroll => 0 overlap; a partial (edge) scroll => positive
+    overlap to crop off the region already shown by the previous tile."""
+    if viewport_dim <= 0:
+        raise ValueError(f"viewport_dim must be > 0, got {viewport_dim}")
+    if scroll_delta < 0:
+        raise ValueError(f"scroll_delta must be >= 0, got {scroll_delta}")
+    return max(0, viewport_dim - scroll_delta)
+
+
+def crop_fresh_strip(im: Image.Image, overlap: int, axis: str = "y") -> Image.Image:
+    """Crop the leading `overlap` px off `im` along `axis` ('y' = top, 'x' =
+    left) so the returned strip holds only content not already shown by the
+    previous tile (REQ-545 fractional-last-tile dedupe). overlap <= 0 returns
+    the image unchanged; an overlap >= the dimension yields an empty crop guard."""
+    if overlap <= 0:
+        return im
+    w, h = im.size
+    if axis == "y":
+        return im.crop((0, min(overlap, h - 1), w, h))
+    if axis == "x":
+        return im.crop((min(overlap, w - 1), 0, w, h))
+    raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
+
+
+def cell_center_px(col_idx: int, row_idx: int, cell_w: float, cell_h: float,
+                   col_start: int = 0, row_start: int = 0) -> tuple[float, float]:
+    """Pixel center of GLOBAL cell (col_idx,row_idx) within a tile whose
+    top-left cell is (col_start,row_start). Pure geometry — the caller adds the
+    tile's page/viewport offset to get an actionable coordinate (REQ-545)."""
+    return ((col_idx - col_start + 0.5) * cell_w,
+            (row_idx - row_start + 0.5) * cell_h)
+
+
 def _font(size: int):
     for p in ("/System/Library/Fonts/Supplemental/Arial Bold.ttf",
               "/System/Library/Fonts/Helvetica.ttc",
@@ -93,18 +159,32 @@ def _font(size: int):
 
 
 def render_grid(im: Image.Image, cols: int, rows: int,
-                color: tuple[int, int, int], outline: tuple[int, int, int]):
-    """Draw a two-tone labeled grid (cols A.., rows 1..) on a COPY of `im`.
-    Returns (gridded, cell_w, cell_h). Two-tone = outline underlay + color
-    overlay so it stays visible over any background (REQ-542)."""
-    # labels use A-Z (single letter) — guard the config contract.
-    if not (1 <= cols <= 26) or not (1 <= rows <= 99):
-        raise ValueError(f"grid must be 1-26 cols x 1-99 rows, got {cols}x{rows}")
+                color: tuple[int, int, int], outline: tuple[int, int, int],
+                col_start: int = 0, row_start: int = 0):
+    """Draw a two-tone labeled grid on a COPY of `im`. Returns (gridded,
+    cell_w, cell_h). Two-tone = outline underlay + color overlay so it stays
+    visible over any background (REQ-542).
+
+    REQ-545: labels are GLOBAL/continuous — `col_start`/`row_start` offset the
+    cell labels so a tile shows its real position in the page-wide grid
+    (col A.. extends past Z to AA/AB via index_to_col_label; rows 1..). With
+    the defaults (0,0) the output matches the REQ-542 single-tile behavior;
+    column labels shrink to fit only when multi-letter."""
+    if cols < 1 or rows < 1:
+        raise ValueError(f"grid must be >= 1 col x >= 1 row, got {cols}x{rows}")
     im = im.convert("RGB").copy()
     W, H = im.size
     cw, ch = W / cols, H / rows
     d = ImageDraw.Draw(im)
-    f = _font(max(12, int(cw * 0.30)))
+    # Row labels keep the REQ-542 size (left margin has room). Column labels are
+    # width-constrained by the cell, so multi-letter labels (AA, AB) shrink.
+    row_f = _font(max(12, int(cw * 0.30)))
+
+    def _col_font(text: str):
+        base = cw * 0.30
+        if len(text) > 1:
+            base = min(base, cw * 0.55 / len(text))
+        return _font(max(10, int(base)))
 
     def line(p0, p1):
         d.line([(p0[0] - 1, p0[1] - 1), (p1[0] - 1, p1[1] - 1)], fill=outline, width=4)
@@ -117,14 +197,17 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         y = int(r * ch)
         line((0, y), (W, y))
 
-    def label(x, y, t):
+    def label(x, y, t, f):
         d.text((x, y), t, fill=outline, font=f)
         d.text((x - 1, y - 1), t, fill=color, font=f)
 
     for c in range(cols):
-        label(int((c + 0.5) * cw) - 8, 3, string.ascii_uppercase[c])
+        t = index_to_col_label(col_start + c)
+        f = _col_font(t)
+        tw = d.textlength(t, font=f)
+        label(int((c + 0.5) * cw - tw / 2), 3, t, f)
     for r in range(rows):
-        label(4, int((r + 0.5) * ch) - 12, str(r + 1))
+        label(4, int((r + 0.5) * ch) - 12, str(row_start + r + 1), row_f)
     return im, cw, ch
 
 
@@ -143,9 +226,13 @@ def parse_answer(text: str, cols: int, rows: int) -> dict | None:
     up = text.strip().upper()
     # check for a valid in-range CELL first, so a chatty reply like
     # "This is not AMBIGUOUS, it is C7" yields C7 rather than a false abstain.
-    m = re.search(r"\b([A-Z])\s*([0-9]{1,2})\b", up)
+    # REQ-545: labels may be multi-letter (AA..) and rows multi-digit (100..).
+    m = re.search(r"\b([A-Z]{1,3})\s*([0-9]{1,3})\b", up)
     if m:
-        col = ord(m.group(1)) - 65
+        try:
+            col = col_label_to_index(m.group(1))
+        except ValueError:
+            col = -1
         row = int(m.group(2)) - 1
         if 0 <= col < cols and 0 <= row < rows:
             return {"cell": (col, row)}
