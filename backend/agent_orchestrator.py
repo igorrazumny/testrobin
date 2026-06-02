@@ -123,19 +123,32 @@ GENERIC_GROUNDING_ENABLED = os.getenv(
     "GENERIC_GROUNDING_ENABLED", "false").lower().strip() in ("1", "true", "yes")
 
 
+# REQ-545 live-retest fix: the broad _MATRIX_VOCAB_RE (bare "row|column|table…")
+# false-positived on prose like "a navigation ROW that contains Next" (step 3, a
+# simple link click) and mis-routed it to the generic grounder. This TIGHTER
+# regex requires genuine matrix-CELL semantics — "matrix"/"grid", or row/column
+# used as a positional locator ("row of …", "checkbox/radio in …", "in column N")
+# — so layout words like "navigation row" / "bottom row" do NOT trigger it.
+_GENERIC_MATRIX_RE = re.compile(
+    r"\b(matrix|grid"
+    r"|row\s+of|column\s+of"
+    r"|in\s+(?:the\s+)?(?:row|column)\s+\w+"
+    r"|(?:checkbox|radio|option|star|cell)\s+in)\b", re.I)
+
+
 def _use_generic_grounding(tool_name: str, step_text: str) -> bool:
     """REQ-545 staged routing predicate. type_text always goes to the generic
     grounder (it was the step-11 failure on the legacy loop); a click goes
-    generic only when the step carries matrix/row-column semantics (reuses the
-    REQ-421 matrix vocabulary), since that is the headers-scroll-off case
-    REQ-545 fixes. Everything else (simple CTA clicks) stays on REQ-542. Reads
-    the module flag at call time (testable)."""
+    generic only when the step carries genuine matrix-CELL semantics
+    (`_GENERIC_MATRIX_RE`, NOT bare "row"), the headers-scroll-off case REQ-545
+    fixes. Everything else (simple CTA clicks, incl. prose that merely mentions a
+    layout "row") stays on REQ-542. Reads the module flag at call time (testable)."""
     if not GENERIC_GROUNDING_ENABLED:
         return False
     if tool_name == "type_text":
         return True
     if tool_name == "click":
-        return bool(step_text) and _MATRIX_VOCAB_RE.search(step_text) is not None
+        return bool(step_text) and _GENERIC_MATRIX_RE.search(step_text) is not None
     return False
 
 
@@ -1146,16 +1159,24 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return (step_idx + 1) * 10000 + _gstep[0]
 
                     async def _gcap():
-                        s = _gnext()
-                        await ws_send({"type": "take_screenshot", "step": s})
-                        d = await _wait_for_message("screenshot", s, ws_receive_queue,
-                                                    timeout=15, run=run)
-                        b = (d or {}).get("screenshot") or ""
-                        if "," in b:
-                            b = b.split(",", 1)[1]
-                        if not b:
-                            raise RuntimeError("generic grounding: no screenshot")
-                        return base64.b64decode(b)
+                        # tolerate a transient empty screenshot
+                        # (extension no_active_tab / mid-capture hiccup) by
+                        # retrying, like the main loop does — instead of raising
+                        # on the first empty (which crashed the mosaic build).
+                        for _att in range(3):
+                            s = _gnext()
+                            await ws_send({"type": "take_screenshot", "step": s})
+                            d = await _wait_for_message("screenshot", s, ws_receive_queue,
+                                                        timeout=15, run=run)
+                            b = (d or {}).get("screenshot") or ""
+                            if "," in b:
+                                b = b.split(",", 1)[1]
+                            if b:
+                                return base64.b64decode(b)
+                            logger.warning("REQ-545 step %d: empty screenshot "
+                                           "(attempt %d/3), retrying", step_idx + 1, _att + 1)
+                            await asyncio.sleep(0.4)
+                        raise RuntimeError("generic grounding: no screenshot after 3 attempts")
 
                     async def _gscroll(direction):
                         s = _gnext()

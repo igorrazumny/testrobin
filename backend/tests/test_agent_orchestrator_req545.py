@@ -18,16 +18,21 @@ def test_use_generic_grounding_routing(monkeypatch):
     # Flag OFF: never routes to generic, regardless of step text.
     monkeypatch.setattr(ao, "GENERIC_GROUNDING_ENABLED", False)
     assert ao._use_generic_grounding("type_text", "Your answer") is False
-    assert ao._use_generic_grounding("click", "Click Rarely in the DCA row") is False
+    assert ao._use_generic_grounding("click", "the Rarely checkbox in the DCA row of the matrix") is False
 
     # Flag ON.
     monkeypatch.setattr(ao, "GENERIC_GROUNDING_ENABLED", True)
     # type_text always routes to generic (step-11 was the legacy-loop failure).
     assert ao._use_generic_grounding("type_text", "type your answer") is True
     assert ao._use_generic_grounding("type_text", "") is True
-    # click routes to generic ONLY for matrix/row-column-semantic steps.
-    assert ao._use_generic_grounding("click", "For the Data-Products row, Rarely") is True
+    # click routes to generic ONLY for genuine matrix-CELL semantics.
+    assert ao._use_generic_grounding(
+        "click", 'the "Rarely" checkbox in the "BCSQLS" row of the familiarity matrix') is True
     assert ao._use_generic_grounding("click", "select the option in column 4") is True
+    # layout "row" prose (step 3) must NOT route to generic.
+    assert ao._use_generic_grounding(
+        "click", "Click the Clear form link, located in a navigation row that also contains Next") is False
+    assert ao._use_generic_grounding("click", "Click Next in the bottom row") is False
     # simple CTA clicks stay on the proven REQ-542 path.
     assert ao._use_generic_grounding("click", "Click the Submit button") is False
     assert ao._use_generic_grounding("click", "Clear form") is False
