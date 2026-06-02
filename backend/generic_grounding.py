@@ -421,20 +421,25 @@ async def _scroll_to_top(scroll: ScrollFn, cfg: dict | None) -> None:
 
 
 async def _reposition(scroll: ScrollFn, target_y: int, viewport_h: int,
-                      cfg: dict | None) -> int:
-    """Scroll the target page-Y back into the live viewport (replay-to-tile via
-    window-scroll geometry). Returns the resulting scroll offset (page-space)."""
+                      cfg: dict | None) -> tuple[int, bool]:
+    """Scroll the target page-Y into the live viewport (replay-to-tile via
+    window-scroll accumulation). Returns (scroll_offset, reached). reached is
+    True iff the target ended up inside the viewport; reached=False means the
+    window could not scroll far enough — document end, or an inner-container /
+    native scroll we don't yet drive — so the caller FAILS LOUD
+    instead of refining a mispositioned frame."""
     await _scroll_to_top(scroll, cfg)
     acc = 0
-    aim = max(0, target_y - int(viewport_h * 0.4))   # land target ~40% down the view
+    comfort = int(viewport_h * 0.9)   # pull the target up to within ~90% of the view
     for _ in range(_cfg(cfg, "max_v_scrolls")):
-        if acc >= aim:
+        if target_y <= acc + comfort:
             break
         out = await scroll("down")
         if not out.window_moved:
-            break                                     # can't scroll further
+            break                                     # window can't scroll further
         acc += abs(out.dy)
-    return acc
+    reached = acc <= target_y < acc + viewport_h
+    return acc, reached
 
 
 async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
@@ -461,7 +466,13 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
         return res
     page_x, page_y = loc.page_pixel
     viewport_h = mosaic.tiles[0].height
-    scroll_y = await _reposition(scroll, page_y, viewport_h, cfg)
+    scroll_y, reached = await _reposition(scroll, page_y, viewport_h, cfg)
+    if not reached:
+        res.fail = ("could not scroll the target into the viewport (window scroll "
+                    "exhausted — likely an inner-container/native scroll, deferred "
+                    "to the 2D phase)")
+        res.trace.append(f"reposition scroll_y={scroll_y} target_y={page_y} NOT reached")
+        return res
     frame = await capture()
     res.frame_png = frame
     vx, vy = page_x, page_y - scroll_y

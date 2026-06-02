@@ -346,3 +346,31 @@ def test_ground_target_refine_miss_fails():
     cap, scr, cm = _lenient(['{"reached_end": true}', "C11", "NOT_VISIBLE"])
     res = asyncio.run(gg.ground_target(cap, scr, cm, "x"))
     assert res.fail and "refine" in res.fail and not res.ok
+
+
+# ── _reposition reached/not-reached ───────────────────────────────
+
+def test_reposition_reached_when_target_in_first_view():
+    async def scr(direction):
+        return ScrollOutcome(method="wheel_dispatched")  # window static
+    acc, reached = asyncio.run(gg._reposition(scr, target_y=500, viewport_h=1000, cfg=None))
+    assert acc == 0 and reached is True  # target already visible from the top
+
+
+def test_reposition_not_reached_when_window_static_and_target_deep():
+    async def scr(direction):
+        return ScrollOutcome(method="wheel_dispatched")  # window can't scroll
+    acc, reached = asyncio.run(gg._reposition(scr, target_y=5000, viewport_h=1000, cfg=None))
+    assert acc == 0 and reached is False  # deep target unreachable -> caller fails loud
+
+
+def test_reposition_reached_via_window_scroll():
+    calls = {"n": 0}
+
+    async def scr(direction):
+        calls["n"] += 1
+        return ScrollOutcome(method="wheel", dy=600)  # window moves 600/scroll
+
+    acc, reached = asyncio.run(gg._reposition(scr, target_y=1500, viewport_h=1000, cfg=None))
+    # need target 1500 within ~90% of view: scroll once -> acc 600, 1500 <= 600+900 -> stop
+    assert reached is True and acc == 600

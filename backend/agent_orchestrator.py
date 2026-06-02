@@ -1163,18 +1163,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return scroll_outcome_from_result(d)
 
                     def _gcall_sync(msgs):
-                        try:
-                            r = _provider_call_chat("agent", msgs,
-                                                    max_completion_tokens=256, timeout=60)
-                            if r.status_code != 200:
-                                logger.error("REQ-545 generic HTTP %d: %s",
-                                             r.status_code, r.text[:300])
-                                return ""
-                            return (r.json().get("choices", [{}])[0]
-                                    .get("message", {}).get("content", "") or "")
-                        except Exception as exc:
-                            logger.warning("REQ-545 generic model call failed: %s", exc)
-                            return ""
+                        # raise on failure instead of returning "" — a
+                        # swallowed error is indistinguishable from a model parse
+                        # failure in the trace. The exception propagates to the
+                        # ground_target try/except below (logged + step fails).
+                        # Log STATUS ONLY (no response body) to avoid info disclosure.
+                        r = _provider_call_chat("agent", msgs,
+                                                max_completion_tokens=256, timeout=60)
+                        if r.status_code != 200:
+                            logger.error("REQ-545 generic model HTTP %d", r.status_code)
+                            raise RuntimeError(f"generic grounding model HTTP {r.status_code}")
+                        return (r.json().get("choices", [{}])[0]
+                                .get("message", {}).get("content", "") or "")
 
                     async def _gcall(msgs):
                         return await asyncio.to_thread(_gcall_sync, msgs)
