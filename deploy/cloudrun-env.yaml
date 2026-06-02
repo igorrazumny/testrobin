@@ -43,3 +43,11 @@ AGENT_MODEL: anthropic-opus
 # backend maps to a pixel) instead of raw-pixel emission. type_text keeps the
 # legacy REQ-052 path. Flip back to "false" to instantly revert (then redeploy).
 GRID_GROUNDING_ENABLED: "true"
+
+# REQ-545 (2026-06-02): enable the generic continuous-grid tiled grounder for
+# the live retest. Routes type_text + matrix/row-column clicks through the mosaic
+# grounder (header context survives scroll); simple CTA clicks still use
+# GRID_GROUNDING_ENABLED above. Checked BEFORE the grid path. Document-scroll
+# vertical for this phase (2D-horizontal + payload coarsening deferred, fail
+# loud). Flip back to "false" to instantly revert (then redeploy).
+GENERIC_GROUNDING_ENABLED: "true"
