@@ -23,10 +23,12 @@ def test_parse_answer_cell_first_beats_chatty_abstain():
     assert gr.parse_answer("This is not AMBIGUOUS, it is C7", 12, 13) == {"cell": (2, 6)}
 
 
-def test_render_grid_rejects_over_26_cols():
-    import pytest
-    with pytest.raises(ValueError):
-        gr.render_grid(Image.new("RGB", (500, 500)), 27, 10, (0, 90, 255), (0, 0, 0))
+def test_render_grid_allows_over_26_cols_req545():
+    # REQ-545: the continuous grid spans past Z (AA, AB...) so >26 cols is now
+    # valid (was rejected under REQ-542's single-letter contract). Degenerate
+    # grids (<1) still raise — see test_grid_render_req545.py.
+    out, cw, _ = gr.render_grid(Image.new("RGB", (540, 500)), 27, 10, (0, 90, 255), (0, 0, 0))
+    assert out.size == (540, 500) and cw == 20.0
 
 
 def test_parse_answer_abstain_tokens():
