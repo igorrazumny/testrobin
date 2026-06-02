@@ -152,6 +152,48 @@ def _use_generic_grounding(tool_name: str, step_text: str) -> bool:
     return False
 
 
+async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
+                           *, attempts: int = 3, timeout: int = 15, label: str = "generic"):
+    """REQ-547: capture a screenshot for the generic grounder's mosaic build.
+
+    THE CONTRACT (extracted to module level so it is unit-testable — the gap that
+    let the original typo ship): the extension replies to `take_screenshot` with
+    msg type **`screenshot_result`** (NOT `screenshot`; the legacy vision path in
+    orchestrator.py uses screenshot_result too), echoing the `step` we sent. We
+    await that exact type + sub-step id, strip any `data:` prefix, and tolerate a
+    genuinely-empty frame (extension no_test_tab / CDP null) via bounded retry,
+    then FAIL LOUD. `next_step()` yields a unique sub-step id per request.
+    """
+    for att in range(attempts):
+        s = next_step()
+        await ws_send({"type": "take_screenshot", "step": s})
+        d = await _wait_for_message("screenshot_result", s, ws_receive_queue,
+                                    timeout=timeout, run=run)
+        b = (d or {}).get("screenshot") or ""
+        if "," in b:
+            b = b.split(",", 1)[1]
+        if b:
+            return base64.b64decode(b)
+        logger.warning("REQ-545 %s: empty screenshot (attempt %d/%d), retrying",
+                       label, att + 1, attempts)
+        await asyncio.sleep(0.4)
+    raise RuntimeError(f"generic grounding: no screenshot after {attempts} attempts")
+
+
+async def _generic_scroll(ws_send, ws_receive_queue, next_step, direction, run,
+                          *, timeout: int = 10):
+    """REQ-547: scroll for the generic grounder. Sends `scroll_viewport` and
+    awaits `"scroll_result"` (echoing the sub-step id), mapping it via
+    `scroll_outcome_from_result`. A timeout / no-reply maps to
+    ScrollOutcome(method="none") (window not moved → the capture loop's AI
+    edge-check decides). Extracted to module level so the contract is testable."""
+    s = next_step()
+    await ws_send({"type": "scroll_viewport", "step": s, "direction": direction})
+    d = await _wait_for_message("scroll_result", s, ws_receive_queue,
+                                timeout=timeout, run=run)
+    return scroll_outcome_from_result(d)
+
+
 def _grid_click_feedback(x: int, y: int) -> str:
     """REQ-544: confident click-result message for the agent's tool-history.
     The reasoning telemetry showed the agent doubts its own grid click ("my
@@ -1159,32 +1201,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return (step_idx + 1) * 10000 + _gstep[0]
 
                     async def _gcap():
-                        # tolerate a transient empty screenshot
-                        # (extension no_active_tab / mid-capture hiccup) by
-                        # retrying, like the main loop does — instead of raising
-                        # on the first empty (which crashed the mosaic build).
-                        for _att in range(3):
-                            s = _gnext()
-                            await ws_send({"type": "take_screenshot", "step": s})
-                            d = await _wait_for_message("screenshot", s, ws_receive_queue,
-                                                        timeout=15, run=run)
-                            b = (d or {}).get("screenshot") or ""
-                            if "," in b:
-                                b = b.split(",", 1)[1]
-                            if b:
-                                return base64.b64decode(b)
-                            logger.warning("REQ-545 step %d: empty screenshot "
-                                           "(attempt %d/3), retrying", step_idx + 1, _att + 1)
-                            await asyncio.sleep(0.4)
-                        raise RuntimeError("generic grounding: no screenshot after 3 attempts")
+                        # REQ-547: delegate to the module-level, unit-tested
+                        # _generic_capture (waits for "screenshot_result" + the
+                        # sub-step id; bounded retry; fail loud).
+                        return await _generic_capture(
+                            ws_send, ws_receive_queue, _gnext, run,
+                            label=f"step {step_idx + 1}")
 
                     async def _gscroll(direction):
-                        s = _gnext()
-                        await ws_send({"type": "scroll_viewport", "step": s,
-                                       "direction": direction})
-                        d = await _wait_for_message("scroll_result", s, ws_receive_queue,
-                                                    timeout=10, run=run)
-                        return scroll_outcome_from_result(d)
+                        # REQ-547: delegate to the module-level, unit-tested
+                        # _generic_scroll (awaits "scroll_result" + sub-step id).
+                        return await _generic_scroll(
+                            ws_send, ws_receive_queue, _gnext, direction, run)
 
                     def _gcall_sync(msgs):
                         # raise on failure instead of returning "" — a
