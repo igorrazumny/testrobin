@@ -251,3 +251,70 @@ def test_scroll_outcome_from_result_timeout_is_none_method():
 def test_scroll_outcome_from_result_tolerates_bad_delta():
     out = gg.scroll_outcome_from_result({"data": {"method": "wheel", "deltaY": "x"}})
     assert out.dy == 0  # non-numeric delta -> 0, no crash
+
+
+def test_scroll_outcome_from_result_unwrapped_shape():
+    # _wait_for_message returns the UNWRAPPED data dict (method at top level).
+    out = gg.scroll_outcome_from_result({"method": "wheel", "deltaY": 600})
+    assert out.method == "wheel" and out.dy == 600 and out.window_moved
+
+
+def test_locate_in_mosaic_sets_tile_index():
+    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("C11")))
+    assert res.tile_index == 0  # row 10 falls in tile 0's row range
+
+
+# ── refine_in_frame (Phase 2b-ii localized fine pass) ────────────────────────
+
+def test_refine_in_frame_returns_pixel_in_bounds():
+    frame = _png(800, 1000)
+    px = asyncio.run(gg.refine_in_frame(frame, 400, 500, "the checkbox",
+                                        _const_model("F6")))
+    assert px is not None and 0 <= px[0] < 800 and 0 <= px[1] < 1000
+
+
+def test_refine_in_frame_abstain_returns_none():
+    frame = _png(800, 1000)
+    px = asyncio.run(gg.refine_in_frame(frame, 400, 500, "x", _const_model("NOT_VISIBLE")))
+    assert px is None
+
+
+# ── ground_target end-to-end (Phase 2b-ii) ───────────────────────────────────
+
+def _lenient(model_answers: list[str]):
+    """Static-scroll fakes: scroll never moves the window (so scroll-to-top and
+    capture loops terminate immediately), capture returns a fixed frame, and the
+    model answers come from the queue (edge-check -> mosaic cell -> refine cell)."""
+    answers = list(model_answers)
+    png = _png(800, 1000)
+
+    async def cap():
+        return png
+
+    async def scr(direction):
+        return ScrollOutcome(method="wheel_dispatched")  # window static
+
+    async def cm(messages):
+        return answers.pop(0) if answers else "AMBIGUOUS"
+
+    return cap, scr, cm
+
+
+def test_ground_target_end_to_end_ok():
+    cap, scr, cm = _lenient(['{"reached_end": true}', "C11", "F6"])
+    res = asyncio.run(gg.ground_target(cap, scr, cm, "the Rarely checkbox"))
+    assert res.ok and res.pixel is not None and res.frame_png is not None
+    assert 0 <= res.pixel[0] < 800 and 0 <= res.pixel[1] < 1000
+
+
+def test_ground_target_not_visible_abstains():
+    cap, scr, cm = _lenient(['{"reached_end": true}', "NOT_VISIBLE"])
+    res = asyncio.run(gg.ground_target(cap, scr, cm, "x"))
+    assert res.abstain == "NOT_VISIBLE" and res.pixel is None
+
+
+def test_ground_target_refine_miss_fails():
+    # mosaic + locate succeed, but the live refine can't find it near the cell.
+    cap, scr, cm = _lenient(['{"reached_end": true}', "C11", "NOT_VISIBLE"])
+    res = asyncio.run(gg.ground_target(cap, scr, cm, "x"))
+    assert res.fail and "refine" in res.fail and not res.ok

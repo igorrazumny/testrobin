@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import io
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -43,6 +44,9 @@ DEFAULTS: dict = {
     "nominal_scroll_px": 600,   # wheel delta; used when window geometry is unknown
     "coarse_cols": 12,          # continuous-grid columns across the page width
     "coarse_rows": 13,          # grid rows per viewport-height (sets global cell_h)
+    "fine_cols": 10,            # localized refine grid
+    "fine_rows": 10,
+    "zoom_factor": 3,
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
 }
@@ -82,8 +86,15 @@ def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
     """Map the extension's `scroll_result` payload (REQ-475 cascade) onto a
     ScrollOutcome. `None`/empty (timeout / no-progress) -> method 'none'
     (window static -> the loop asks the model). Window-moving methods carry the
-    exact deltaX/deltaY; container/wheel_dispatched are window-static."""
-    data = (result or {}).get("data", {}) or {}
+    exact deltaX/deltaY; container/wheel_dispatched are window-static.
+
+    Shape-robust: `_wait_for_message` returns the UNWRAPPED data dict (it has
+    'method' directly), but a caller may also pass the full {'data': {...}}
+    envelope — accept either."""
+    d = result or {}
+    if "method" not in d and isinstance(d.get("data"), dict):
+        d = d["data"]
+    data = d or {}
     method = data.get("method") or "none"
     try:
         dx = int(data.get("deltaX", 0) or 0)
@@ -249,6 +260,7 @@ class GenericGroundResult:
     """Coarse grounding outcome. `page_pixel` is in PAGE space (top-left of the
     full scrollable page = origin) — Phase 2b scrolls it into view to act."""
     page_pixel: tuple[int, int] | None = None
+    tile_index: int | None = None  # which tile holds the target (for reposition)
     abstain: str | None = None     # NOT_VISIBLE (nowhere in the mosaic)
     fail: str | None = None        # AMBIGUOUS / unparseable / empty
     calls: int = 0
@@ -320,5 +332,134 @@ async def locate_in_mosaic(mosaic: Mosaic, target: str, call_model: ModelFn,
     c, r = ans["cell"]
     x, y = cell_center_px(c, r, cell_w, cell_h)   # global cell -> PAGE-space pixel
     res.page_pixel = (int(x), int(y))
-    res.trace.append(f"mosaic cell=({c},{r}) -> page=({int(x)},{int(y)})")
+    res.tile_index = next((i for i, (_, rs, re_) in enumerate(parts) if rs <= r < re_),
+                          len(parts) - 1)
+    res.trace.append(f"mosaic cell=({c},{r}) tile={res.tile_index} "
+                     f"-> page=({int(x)},{int(y)})")
+    return res
+
+
+# ── Phase 2b-ii: reposition + localized refine + end-to-end ground_target ────
+
+def _refine_messages(gridded: Image.Image, cols: int, rows: int, target: str) -> list[dict]:
+    last = index_to_col_label(cols - 1)
+    q = (f"This image is a ZOOMED crop around a target, with a labeled grid "
+         f"(columns A-{last}, rows 1-{rows}). It is already at the correct column "
+         f"— just pin the exact spot. Find: {target}. Reply with ONLY the single "
+         "cell whose center is on the target (e.g. 'F6'). If the target is not in "
+         "this crop, reply NOT_VISIBLE. If you cannot tell, reply AMBIGUOUS.")
+    return [{"role": "user", "content": [
+        {"type": "text", "text": q},
+        {"type": "image_url", "image_url": {
+            "url": f"data:image/png;base64,{b64_png(gridded)}", "detail": "high"}}]}]
+
+
+async def refine_in_frame(frame_png: bytes, vx: int, vy: int, target: str,
+                          call_model: ModelFn, cfg: dict | None = None) -> tuple[int, int] | None:
+    """Localized fine pass on a fresh live frame. Crops a tight region around the
+    mosaic's coarse viewport point (ALREADY column-correct from the continuous
+    grid's header context), zooms + fine-grids it, and pins the exact pixel. The
+    crop IS the column constraint, so this refines WITHOUT re-deciding the column
+    — that is what avoids the headers-scrolled-off wrong-column bug. Returns
+    (px,py) in frame space, or None (abstain / unparseable / empty crop)."""
+    im = Image.open(io.BytesIO(frame_png)).convert("RGB")
+    W, H = im.size
+    cw, ch = W / _cfg(cfg, "coarse_cols"), H / _cfg(cfg, "coarse_rows")
+    hw, hh = cw * 1.5, ch * 1.5
+    x0, y0 = max(0, int(vx - hw)), max(0, int(vy - hh))
+    x1, y1 = min(W, int(vx + hw)), min(H, int(vy + hh))
+    crop = im.crop((x0, y0, x1, y1))
+    if crop.width < 2 or crop.height < 2:
+        return None
+    max_long, max_mp = _cfg(cfg, "no_resize_long_edge"), _cfg(cfg, "no_resize_megapixels")
+    zf = max(1.0, min(_cfg(cfg, "zoom_factor"), max_long / max(crop.size),
+                      math.sqrt(max_mp / (crop.width * crop.height))))
+    zc = crop.resize((max(1, int(crop.width * zf)), max(1, int(crop.height * zf))))
+    fcols, frows = _cfg(cfg, "fine_cols"), _cfg(cfg, "fine_rows")
+    color, outline = pick_contrasting_color(zc)
+    gz, fcw, fch = render_grid(zc, fcols, frows, color, outline)
+    ans = parse_answer(await call_model(_refine_messages(gz, fcols, frows, target)), fcols, frows)
+    if not ans or "cell" not in ans:
+        return None
+    c, r = ans["cell"]
+    return (int(x0 + ((c + 0.5) * fcw) / zf), int(y0 + ((r + 0.5) * fch) / zf))
+
+
+@dataclass
+class GroundedClick:
+    """Final outcome of ground_target. `pixel` is in the FRESH FRAME's screenshot
+    space (same space the orchestrator's _to_css expects). `frame_png` is that
+    frame (for the marker + evidence)."""
+    pixel: tuple[int, int] | None = None
+    frame_png: bytes | None = None
+    abstain: str | None = None
+    fail: str | None = None
+    calls: int = 0
+    trace: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return self.pixel is not None and self.fail is None and self.abstain is None
+
+
+async def _scroll_to_top(scroll: ScrollFn, cfg: dict | None) -> None:
+    for _ in range(_cfg(cfg, "max_v_scrolls")):
+        out = await scroll("up")
+        if not out.window_moved:
+            break
+
+
+async def _reposition(scroll: ScrollFn, target_y: int, viewport_h: int,
+                      cfg: dict | None) -> int:
+    """Scroll the target page-Y back into the live viewport (replay-to-tile via
+    window-scroll geometry). Returns the resulting scroll offset (page-space)."""
+    await _scroll_to_top(scroll, cfg)
+    acc = 0
+    aim = max(0, target_y - int(viewport_h * 0.4))   # land target ~40% down the view
+    for _ in range(_cfg(cfg, "max_v_scrolls")):
+        if acc >= aim:
+            break
+        out = await scroll("down")
+        if not out.window_moved:
+            break                                     # can't scroll further
+        acc += abs(out.dy)
+    return acc
+
+
+async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
+                        target: str, cfg: dict | None = None) -> GroundedClick:
+    """End-to-end generic grounding: scroll to top -> build the mosaic ->
+    locate the global cell (column from header context) -> reposition the target
+    into the live viewport -> localized fine refine for the exact pixel. The
+    returned pixel is in the fresh frame's screenshot space."""
+    res = GroundedClick()
+    await _scroll_to_top(scroll, cfg)
+    mosaic = await build_mosaic(capture, scroll, call_model, cfg)
+    res.trace += mosaic.trace
+    if not mosaic.ok:
+        res.fail = mosaic.fail or "mosaic build failed"
+        return res
+    loc = await locate_in_mosaic(mosaic, target, call_model, cfg)
+    res.trace += loc.trace
+    res.calls += loc.calls
+    if loc.abstain:
+        res.abstain = loc.abstain
+        return res
+    if not loc.ok:
+        res.fail = loc.fail or "mosaic locate failed"
+        return res
+    page_x, page_y = loc.page_pixel
+    viewport_h = mosaic.tiles[0].height
+    scroll_y = await _reposition(scroll, page_y, viewport_h, cfg)
+    frame = await capture()
+    res.frame_png = frame
+    vx, vy = page_x, page_y - scroll_y
+    res.trace.append(f"reposition scroll_y={scroll_y} -> coarse viewport=({vx},{vy})")
+    res.calls += 1
+    fine = await refine_in_frame(frame, vx, vy, target, call_model, cfg)
+    if fine is None:
+        res.fail = "refine: target not found near the resolved cell"
+        return res
+    res.pixel = fine
+    res.trace.append(f"refine -> pixel={fine}")
     return res
