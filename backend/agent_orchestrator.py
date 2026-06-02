@@ -1177,7 +1177,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                 .get("message", {}).get("content", "") or "")
 
                     async def _gcall(msgs):
-                        return await asyncio.to_thread(_gcall_sync, msgs)
+                        # bound the worker thread so a hung HTTP/thread
+                        # can't stall the step. Inner _provider_call_chat timeout
+                        # is 60s; cap a bit above. TimeoutError -> ground_target
+                        # try/except -> step fails loud.
+                        return await asyncio.wait_for(
+                            asyncio.to_thread(_gcall_sync, msgs), timeout=90)
 
                     try:
                         gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)

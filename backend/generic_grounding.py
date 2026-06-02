@@ -40,7 +40,11 @@ from backend.grid_render import (
 DEFAULTS: dict = {
     "max_v_scrolls": 20,        # fail loud past this many downward scrolls/step
     "max_h_scrolls": 10,        # fail loud past this many rightward scrolls/step
-    "max_images": 20,           # model per-request image budget (whole mosaic)
+    # model per-request image budget (whole mosaic). MUST exceed the max tile
+    # count from the scroll cap (1 initial + max_v_scrolls = 21) so the intended
+    # SCROLL cap fails loud first, not this payload backstop. Well
+    # under Anthropic's ~100-images/request ceiling.
+    "max_images": 24,
     "nominal_scroll_px": 600,   # wheel delta; used when window geometry is unknown
     "coarse_cols": 12,          # continuous-grid columns across the page width
     "coarse_rows": 13,          # grid rows per viewport-height (sets global cell_h)
@@ -377,6 +381,9 @@ async def refine_in_frame(frame_png: bytes, vx: int, vy: int, target: str,
     W, H = im.size
     cw, ch = W / _cfg(cfg, "coarse_cols"), H / _cfg(cfg, "coarse_rows")
     hw, hh = cw * 1.5, ch * 1.5
+    # Clamp the crop to the frame: a target near an edge yields an asymmetric
+    # (not centered) crop, but it still CONTAINS the target, so the fine pass
+    # finds it (reposition's comfort=0.9 already leaves a margin).
     x0, y0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     x1, y1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((x0, y0, x1, y1))
