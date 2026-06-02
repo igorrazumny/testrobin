@@ -1360,9 +1360,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             fcx, fcy = _to_css(gclick.pixel[0], gclick.pixel[1],
                                                image_width, image_height,
                                                viewport_width, viewport_height)
-                            await ws_send({"type": "click_at", "step": _gnext(),
+                            _click_sub = _gnext()
+                            await ws_send({"type": "click_at", "step": _click_sub,
                                            "x": fcx, "y": fcy})
-                            await asyncio.sleep(0.4)
+                            # AWAIT the click's action_result (not a bare
+                            # sleep) so focus has actually changed before we
+                            # screenshot — same pattern as the main click path.
+                            await _wait_for_message("action_result", _click_sub,
+                                                    ws_receive_queue, timeout=10, run=run)
+                            await asyncio.sleep(0.3)   # brief settle for caret/highlight render
                             _fframe = await _gcap()
                             _focus_ok = _parse_focus(
                                 await _gcall(_focus_check_messages(_fframe, generic_target)))
