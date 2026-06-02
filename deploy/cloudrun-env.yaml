@@ -50,4 +50,9 @@ GRID_GROUNDING_ENABLED: "true"
 # GRID_GROUNDING_ENABLED above. Checked BEFORE the grid path. Document-scroll
 # vertical for this phase (2D-horizontal + payload coarsening deferred, fail
 # loud). Flip back to "false" to instantly revert (then redeploy).
-GENERIC_GROUNDING_ENABLED: "true"
+# ROLLED BACK to "false" 2026-06-02 after the live retest: every matrix step
+# crashed "no screenshot" (root cause: _gcap waited for the wrong message type
+# "screenshot" instead of "screenshot_result"). REQ-542 grid path stays active
+# for clicks. Re-enable only after REQ-547 (live-integration contract) fix is
+# reviewed + merged.
+GENERIC_GROUNDING_ENABLED: "false"
