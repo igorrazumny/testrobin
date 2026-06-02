@@ -1246,8 +1246,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         if _marker_shown:
                             try:
                                 await ws_send(_build_hide_marker_msg(step_idx + 1, _marker_gen))
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                # don't swallow silently — a stuck marker
+                                # is bad UX; surface it (No Silent Defaults).
+                                logger.warning("REQ-545 step %d hide-marker failed "
+                                               "(marker may persist): %s", step_idx + 1, exc)
 
                 if needs_confirm and not used_generic and _use_grid_grounding(tool_name):
                     # REQ-542: grid-select coarse->fine grounding REPLACES the

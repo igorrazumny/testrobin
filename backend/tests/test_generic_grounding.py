@@ -153,6 +153,30 @@ def test_capture_strip_rejects_bad_axis():
         asyncio.run(gg.capture_strip(cap, scr, cm, "z"))
 
 
+def test_capture_strip_unparseable_edge_fails_loud():
+    # window static -> model asked -> unparseable answer must FAIL LOUD,
+    # never silently truncate the mosaic by guessing "end".
+    cap, scr, cm = _fakes(
+        shots=[_png(), _png()],
+        scrolls=[ScrollOutcome(method="wheel_dispatched")],
+        answers=["uhh, hard to say"],
+    )
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is not None and "unparseable" in fail
+
+
+def test_locate_in_mosaic_pixel_is_scale_invariant():
+    # cell_w/cell_h derive from the ORIGINAL tile dims, and the
+    # model picks a cell by INDEX, so the page pixel is independent of any
+    # fit_no_resize downscale. A tall tile (long edge > 1568 -> downscaled on the
+    # wire) must map 'C11' to the SAME page pixel as the un-downscaled case.
+    tall = gg.Mosaic(tiles=[
+        gg.Tile(png=_png(800, 2000), page_x=0, page_y=0, width=800, height=2000)])
+    res = asyncio.run(gg.locate_in_mosaic(tall, "x", _const_model("C11")))
+    # cell_w=800/12=66.67, cell_h=2000/13=153.8 -> C11 = ((2.5)*66.67,(10.5)*153.8)
+    assert res.ok and res.page_pixel == (166, 1615)
+
+
 # ── build_mosaic + payload budget ────────────────────────────────────────────
 
 def test_build_mosaic_ok():

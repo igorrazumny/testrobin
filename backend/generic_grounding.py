@@ -169,15 +169,18 @@ def parse_edge_answer(text: str) -> bool | None:
 
 
 async def _ai_reached_end(call_model: ModelFn, prev: bytes, new: bytes,
-                          axis: str, trace: list[str]) -> bool:
+                          axis: str, trace: list[str]) -> bool | None:
     raw = await call_model(edge_messages(prev, new, axis))
     val = parse_edge_answer(raw)
     trace.append(f"{axis}: edge-check {raw!r} -> {val}")
     if val is None:
-        # Window already static here; the dominant window-static case IS the
-        # document edge, so stop. Loudly traced; REQ-546 hardens this judgment.
-        trace.append(f"{axis}: edge-check UNPARSEABLE -> treating as end")
-        return True
+        # No silent truncation (REQ-545 mandate): an unparseable
+        # edge answer must NOT be guessed as "end" — that could drop un-captured
+        # content holding the target. Signal a loud failure to the caller (None);
+        # REQ-546's light-model consensus hardens this so a genuine page doesn't
+        # trip on a rare parse miss.
+        trace.append(f"{axis}: edge-check UNPARSEABLE -> fail loud (no truncation)")
+        return None
     return val
 
 
@@ -211,7 +214,11 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
         else:
             # window static -> ask the model whether it ended or an inner
             # container scrolled (no geometry to lean on)
-            if await _ai_reached_end(call_model, prev, new_png, axis, trace):
+            ended = await _ai_reached_end(call_model, prev, new_png, axis, trace)
+            if ended is None:                    # unparseable -> fail loud
+                return tiles, (f"{axis}-axis edge check unparseable — fail loud "
+                               "(no silent mosaic truncation; REQ-546 hardens it)"), trace
+            if ended:
                 trace.append(f"{axis}: end at scroll {n + 1}")
                 return tiles, None, trace
             delta = nominal                      # inner container advanced (approx)
