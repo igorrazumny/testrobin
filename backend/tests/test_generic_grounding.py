@@ -193,8 +193,10 @@ def test_build_mosaic_ok():
     assert m.ok and len(m.tiles) == 1
 
 
-def test_build_mosaic_payload_budget_fails_loud():
-    # 3 tiles but max_images=2 -> loud fail, no tile dropped.
+def test_build_mosaic_payload_budget_floored_to_scroll_cap():
+    # an explicit small max_images is FLOORED to max_v_scrolls+4, so the
+    # SCROLL cap governs (vertical tiles <= 1+max_v_scrolls can never exceed it).
+    # 3 vertical tiles with max_images=2 must NOT trip the payload backstop.
     cap, scr, cm = _fakes(
         shots=[_png(), _png(), _png(), _png()],
         scrolls=[ScrollOutcome("wheel", dy=600),
@@ -203,8 +205,7 @@ def test_build_mosaic_payload_budget_fails_loud():
         answers=['{"reached_end": true}'],
     )
     m = asyncio.run(gg.build_mosaic(cap, scr, cm, {"max_images": 2}))
-    assert not m.ok and "max_images 2" in m.fail
-    assert len(m.tiles) == 3  # captured, not dropped
+    assert m.ok and len(m.tiles) == 3  # floored budget (>=24) pre-empts the payload cap
 
 
 # ── locate_in_mosaic (Phase 2a) ──────────────────────────────────────────────
@@ -285,6 +286,26 @@ def test_scroll_outcome_from_result_unwrapped_shape():
     # _wait_for_message returns the UNWRAPPED data dict (method at top level).
     out = gg.scroll_outcome_from_result({"method": "wheel", "deltaY": 600})
     assert out.method == "wheel" and out.dy == 600 and out.window_moved
+
+
+def test_scroll_outcome_from_result_reads_scroll_y():
+    out = gg.scroll_outcome_from_result({"method": "wheel", "deltaY": -600, "scrollY": 0})
+    assert out.scroll_y == 0
+    assert gg.scroll_outcome_from_result({"method": "none"}).scroll_y is None
+
+
+def test_scroll_to_top_stops_at_scroll_y_zero():
+    # scroll up until window.scrollY == 0 (authoritative), even while the
+    # window is still moving (window_moved True).
+    seq = [ScrollOutcome(method="wheel", dy=-600, scroll_y=400),
+           ScrollOutcome(method="wheel", dy=-400, scroll_y=0),
+           ScrollOutcome(method="wheel", dy=-600, scroll_y=0)]  # extra, must NOT be used
+
+    async def scr(direction):
+        return seq.pop(0)
+
+    asyncio.run(gg._scroll_to_top(scr, None))
+    assert len(seq) == 1  # stopped right after scroll_y reached 0 (consumed 2 of 3)
 
 
 def test_locate_in_mosaic_sets_tile_index():

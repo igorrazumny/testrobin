@@ -1132,10 +1132,13 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     import io as _io
                     from PIL import Image as _Image
 
+                    # pass the FULL step text (no [:80]) — the mosaic
+                    # grounder relies on the complete column/header semantics, and
+                    # truncation violates the No-Premature-Optimization rule.
                     generic_target = (tool_args.get("target")
                                       or tool_args.get("description")
                                       or tool_args.get("text")
-                                      or step_text[:80])
+                                      or step_text)
                     _gstep = [0]
 
                     def _gnext():

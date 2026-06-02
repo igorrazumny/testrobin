@@ -80,6 +80,7 @@ class ScrollOutcome:
     method: str = "wheel"
     dx: int = 0
     dy: int = 0
+    scroll_y: int | None = None   # absolute window.scrollY after the scroll (if known)
 
     @property
     def window_moved(self) -> bool:
@@ -105,7 +106,12 @@ def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
         dy = int(data.get("deltaY", 0) or 0)
     except (TypeError, ValueError):
         dx = dy = 0
-    return ScrollOutcome(method=method, dx=dx, dy=dy)
+    sy = data.get("scrollY")
+    try:
+        scroll_y = int(sy) if sy is not None else None
+    except (TypeError, ValueError):
+        scroll_y = None
+    return ScrollOutcome(method=method, dx=dx, dy=dy, scroll_y=scroll_y)
 
 
 @dataclass
@@ -255,7 +261,10 @@ async def build_mosaic(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn
     m = Mosaic(tiles=tiles, fail=fail, trace=trace)
     if fail:
         return m
-    max_images = _cfg(cfg, "max_images")
+    # derive the budget so it ALWAYS exceeds the scroll-cap tile count
+    # (1 + max_v_scrolls), keeping the SCROLL cap the first-firing bound even if
+    # max_v_scrolls is later raised.
+    max_images = max(_cfg(cfg, "max_images"), _cfg(cfg, "max_v_scrolls") + 4)
     if len(m.tiles) > max_images:
         # Never silently drop tiles. Coarsening (REQ-545: merge+downscale groups
         # to fit the image budget) is a Phase-1 gap — fail loud until built.
@@ -421,8 +430,14 @@ class GroundedClick:
 
 
 async def _scroll_to_top(scroll: ScrollFn, cfg: dict | None) -> None:
+    # prefer the authoritative signal — window.scrollY == 0 means
+    # definitively at the document top. Fall back to "window didn't move" when
+    # scrollY is unknown (the window-static fallback can be fooled by an inner
+    # container, the deferred case).
     for _ in range(_cfg(cfg, "max_v_scrolls")):
         out = await scroll("up")
+        if out.scroll_y == 0:
+            break
         if not out.window_moved:
             break
 
