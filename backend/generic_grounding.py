@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import base64
 import io
-import math
 import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -45,12 +44,10 @@ DEFAULTS: dict = {
     # SCROLL cap fails loud first, not this payload backstop. Well
     # under Anthropic's ~100-images/request ceiling.
     "max_images": 24,
-    "nominal_scroll_px": 600,   # wheel delta; used when window geometry is unknown
     "coarse_cols": 12,          # continuous-grid columns across the page width
     "coarse_rows": 13,          # grid rows per viewport-height (sets global cell_h)
-    "fine_cols": 10,            # localized refine grid
-    "fine_rows": 10,
-    "zoom_factor": 3,
+    # the column-constrained crop handed to REQ-542 is ±crop_cols_half x
+    # ±crop_rows_half coarse cells around the resolved point.
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
 }
@@ -58,6 +55,10 @@ DEFAULTS: dict = {
 CaptureFn = Callable[[], Awaitable[bytes]]
 ScrollFn = Callable[[str], Awaitable["ScrollOutcome"]]
 ModelFn = Callable[[list[dict]], Awaitable[str]]
+# REQ-548: the precise-pixel resolver — the orchestrator wires this to the proven
+# REQ-542 grid_grounding.locate_click_target (run in a thread). Takes a
+# COLUMN-CONSTRAINED crop + the target, returns (x,y) in CROP space, or None.
+RefineFn = Callable[[bytes, str], Awaitable["tuple[int, int] | None"]]
 
 
 def _cfg(cfg: dict | None, key: str):
@@ -203,7 +204,6 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
         raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
     direction = "down" if axis == "y" else "right"
     max_scrolls = _cfg(cfg, "max_v_scrolls" if axis == "y" else "max_h_scrolls")
-    nominal = _cfg(cfg, "nominal_scroll_px")
     trace: list[str] = []
 
     first = await capture()
@@ -221,8 +221,13 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
         if out.window_moved and moved > 0:
             delta = moved                       # exact window-scroll geometry
         else:
-            # window static -> ask the model whether it ended or an inner
-            # container scrolled (no geometry to lean on)
+            # Window static. REQ-548 #6 short-circuit: at the very top with
+            # nothing to scroll (scroll_y == 0 on the first probe), the page fits
+            # the viewport -> single-tile mosaic, no AI edge-check needed.
+            if n == 0 and out.scroll_y == 0:
+                trace.append(f"{axis}: single viewport (scroll_y==0, window static)")
+                return tiles, None, trace
+            # Otherwise ask the model whether we reached the end.
             ended = await _ai_reached_end(call_model, prev, new_png, axis, trace)
             if ended is None:                    # unparseable -> fail loud
                 return tiles, (f"{axis}-axis edge check unparseable — fail loud "
@@ -230,7 +235,14 @@ async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             if ended:
                 trace.append(f"{axis}: end at scroll {n + 1}")
                 return tiles, None, trace
-            delta = nominal                      # inner container advanced (approx)
+            # REQ-548 #3: window static but the model says content scrolled = an
+            # inner-container / native scroll whose delta we CANNOT measure.
+            # Do NOT fake `delta = nominal` (that built a corrupted mosaic and
+            # crashed later). Fail loud — this layout is the documented Phase-2
+            # deferred case.
+            return tiles, (f"{axis}-axis: content scrolled but the window did not move "
+                           "(inner-container/native scroll) — unmeasurable, fail loud "
+                           "(deferred to the 2D/inner-scroll phase)"), trace
         ov = overlap_px(viewport, delta)
         strip = crop_fresh_strip(Image.open(io.BytesIO(new_png)), ov, axis)
         # the fresh strip (top `overlap` px cropped off) starts at the
@@ -363,53 +375,11 @@ async def locate_in_mosaic(mosaic: Mosaic, target: str, call_model: ModelFn,
     return res
 
 
-# ── Phase 2b-ii: reposition + localized refine + end-to-end ground_target ────
-
-def _refine_messages(gridded: Image.Image, cols: int, rows: int, target: str) -> list[dict]:
-    last = index_to_col_label(cols - 1)
-    q = (f"This image is a ZOOMED crop around a target, with a labeled grid "
-         f"(columns A-{last}, rows 1-{rows}). It is already at the correct column "
-         f"— just pin the exact spot. Find: {target}. Reply with ONLY the single "
-         "cell whose center is on the target (e.g. 'F6'). If the target is not in "
-         "this crop, reply NOT_VISIBLE. If you cannot tell, reply AMBIGUOUS.")
-    return [{"role": "user", "content": [
-        {"type": "text", "text": q},
-        {"type": "image_url", "image_url": {
-            "url": f"data:image/png;base64,{b64_png(gridded)}", "detail": "high"}}]}]
-
-
-async def refine_in_frame(frame_png: bytes, vx: int, vy: int, target: str,
-                          call_model: ModelFn, cfg: dict | None = None) -> tuple[int, int] | None:
-    """Localized fine pass on a fresh live frame. Crops a tight region around the
-    mosaic's coarse viewport point (ALREADY column-correct from the continuous
-    grid's header context), zooms + fine-grids it, and pins the exact pixel. The
-    crop IS the column constraint, so this refines WITHOUT re-deciding the column
-    — that is what avoids the headers-scrolled-off wrong-column bug. Returns
-    (px,py) in frame space, or None (abstain / unparseable / empty crop)."""
-    im = Image.open(io.BytesIO(frame_png)).convert("RGB")
-    W, H = im.size
-    cw, ch = W / _cfg(cfg, "coarse_cols"), H / _cfg(cfg, "coarse_rows")
-    hw, hh = cw * 1.5, ch * 1.5
-    # Clamp the crop to the frame: a target near an edge yields an asymmetric
-    # (not centered) crop, but it still CONTAINS the target, so the fine pass
-    # finds it (reposition's comfort=0.9 already leaves a margin).
-    x0, y0 = max(0, int(vx - hw)), max(0, int(vy - hh))
-    x1, y1 = min(W, int(vx + hw)), min(H, int(vy + hh))
-    crop = im.crop((x0, y0, x1, y1))
-    if crop.width < 2 or crop.height < 2:
-        return None
-    max_long, max_mp = _cfg(cfg, "no_resize_long_edge"), _cfg(cfg, "no_resize_megapixels")
-    zf = max(1.0, min(_cfg(cfg, "zoom_factor"), max_long / max(crop.size),
-                      math.sqrt(max_mp / (crop.width * crop.height))))
-    zc = crop.resize((max(1, int(crop.width * zf)), max(1, int(crop.height * zf))))
-    fcols, frows = _cfg(cfg, "fine_cols"), _cfg(cfg, "fine_rows")
-    color, outline = pick_contrasting_color(zc)
-    gz, fcw, fch = render_grid(zc, fcols, frows, color, outline)
-    ans = parse_answer(await call_model(_refine_messages(gz, fcols, frows, target)), fcols, frows)
-    if not ans or "cell" not in ans:
-        return None
-    c, r = ans["cell"]
-    return (int(x0 + ((c + 0.5) * fcw) / zf), int(y0 + ((r + 0.5) * fch) / zf))
+# ── reposition + end-to-end ground_target ───────────────────────────────────
+# (REQ-548: refine_in_frame retired — the precise pixel is resolved by the
+#  injected RefineFn, which the orchestrator wires to the proven REQ-542
+#  grid_grounding.locate_click_target. The generic path no longer reimplements
+#  the fine-grounding state machine.)
 
 
 @dataclass
@@ -465,11 +435,16 @@ async def _reposition(scroll: ScrollFn, target_y: int, viewport_h: int,
 
 
 async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
-                        target: str, cfg: dict | None = None) -> GroundedClick:
-    """End-to-end generic grounding: scroll to top -> build the mosaic ->
-    locate the global cell (column from header context) -> reposition the target
-    into the live viewport -> localized fine refine for the exact pixel. The
-    returned pixel is in the fresh frame's screenshot space."""
+                        refine: "RefineFn", target: str,
+                        cfg: dict | None = None) -> GroundedClick:
+    """End-to-end generic grounding (REQ-545/548): scroll to top -> build the
+    mosaic -> locate the global cell (column from header context) -> reposition
+    the target into the live viewport -> hand a COLUMN-CONSTRAINED crop of the
+    fresh frame to the injected `refine` (the PROVEN REQ-542 grounder) for the
+    exact pixel. `refine(crop_png, target) -> (x,y) in CROP space or None`.
+    REQ-548: the generic path solves the GLOBAL-context problem; REQ-542 solves
+    the precise-pixel problem (its circuit breaker / WRONG_REGION redo /
+    convergence) — we do NOT reimplement it. Returns the pixel in FRAME space."""
     res = GroundedClick()
     await _scroll_to_top(scroll, cfg)
     mosaic = await build_mosaic(capture, scroll, call_model, cfg)
@@ -499,11 +474,27 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     res.frame_png = frame
     vx, vy = page_x, page_y - scroll_y
     res.trace.append(f"reposition scroll_y={scroll_y} -> coarse viewport=({vx},{vy})")
-    res.calls += 1
-    fine = await refine_in_frame(frame, vx, vy, target, call_model, cfg)
-    if fine is None:
-        res.fail = "refine: target not found near the resolved cell"
+    # Column-constrained crop around the coarse point (narrow in x = the column
+    # constraint, so REQ-542 can't re-decide the column; taller in y for context),
+    # then hand it to the proven grounder for the precise pixel (REQ-548).
+    im = Image.open(io.BytesIO(frame)).convert("RGB")
+    W, H = im.size
+    cw = W / _cfg(cfg, "coarse_cols")
+    ch = H / _cfg(cfg, "coarse_rows")
+    hw, hh = cw * 1.5, ch * 3
+    cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
+    cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
+    crop = im.crop((cx0, cy0, cx1, cy1))
+    if crop.width < 2 or crop.height < 2:
+        res.fail = "refine: empty crop region"
         return res
-    res.pixel = fine
-    res.trace.append(f"refine -> pixel={fine}")
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG")
+    res.calls += 1
+    cell = await refine(buf.getvalue(), target)   # (x,y) in CROP space via REQ-542
+    if cell is None:
+        res.fail = "refine: REQ-542 grounder did not resolve a pixel in the crop"
+        return res
+    res.pixel = (cx0 + int(cell[0]), cy0 + int(cell[1]))   # crop -> frame
+    res.trace.append(f"refine(REQ-542) crop=({cx0},{cy0},{cx1},{cy1}) cell={cell} -> pixel={res.pixel}")
     return res

@@ -120,18 +120,36 @@ def test_no_model_call_when_window_moves():
 
 # ── inner container (window static, but content scrolled) ────────────────────
 
-def test_inner_container_scroll_advances_nominal():
+def test_inner_container_scroll_fails_loud():
+    # REQ-548 #3: window static (scroll_y!=0) but the model says content scrolled
+    # = inner-container/native scroll whose delta we CANNOT measure. We must FAIL
+    # LOUD (not fake delta=nominal and build a corrupted mosaic).
     cap, scr, cm = _fakes(
-        shots=[_png(), _png(), _png()],
-        scrolls=[ScrollOutcome("wheel_dispatched"),   # window static
-                 ScrollOutcome("wheel_dispatched")],
-        answers=['{"reached_end": false}',            # 1st: container scrolled
-                 '{"reached_end": true}'],            # 2nd: ended
+        shots=[_png(), _png()],
+        scrolls=[ScrollOutcome("wheel_dispatched", scroll_y=300)],  # static, not at top
+        answers=['{"reached_end": false}'],                          # content scrolled
     )
     tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is None and len(tiles) == 2
-    # window-static advance: strip top = cum(0) + viewport(1000) = 1000
-    assert tiles[1].page_y == 1000
+    assert fail is not None and "inner-container" in fail
+
+
+def test_single_viewport_short_circuits_no_model_call():
+    # REQ-548 #6: first scroll window-static at scroll_y==0 -> page fits -> single
+    # tile, NO AI edge-check (model must not be called).
+    called = {"n": 0}
+
+    async def cap():
+        return _png()
+
+    async def scr(direction):
+        return ScrollOutcome("wheel_dispatched", scroll_y=0)  # at top, static
+
+    async def cm(messages):
+        called["n"] += 1
+        return '{"reached_end": true}'
+
+    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
+    assert fail is None and len(tiles) == 1 and called["n"] == 0  # short-circuit, no model call
 
 
 # ── fail-loud caps ───────────────────────────────────────────────────────────
@@ -313,27 +331,14 @@ def test_locate_in_mosaic_sets_tile_index():
     assert res.tile_index == 0  # row 10 falls in tile 0's row range
 
 
-# ── refine_in_frame (Phase 2b-ii localized fine pass) ────────────────────────
+# ── ground_target end-to-end (REQ-548: hands off to the injected REQ-542 refine) ─
 
-def test_refine_in_frame_returns_pixel_in_bounds():
-    frame = _png(800, 1000)
-    px = asyncio.run(gg.refine_in_frame(frame, 400, 500, "the checkbox",
-                                        _const_model("F6")))
-    assert px is not None and 0 <= px[0] < 800 and 0 <= px[1] < 1000
-
-
-def test_refine_in_frame_abstain_returns_none():
-    frame = _png(800, 1000)
-    px = asyncio.run(gg.refine_in_frame(frame, 400, 500, "x", _const_model("NOT_VISIBLE")))
-    assert px is None
-
-
-# ── ground_target end-to-end (Phase 2b-ii) ───────────────────────────────────
-
-def _lenient(model_answers: list[str]):
-    """Static-scroll fakes: scroll never moves the window (so scroll-to-top and
-    capture loops terminate immediately), capture returns a fixed frame, and the
-    model answers come from the queue (edge-check -> mosaic cell -> refine cell)."""
+def _lenient(model_answers: list[str], refine_result):
+    """Static-scroll fakes + an injected `refine` (the REQ-542 grounder stand-in).
+    scroll never moves the window (loops terminate), capture returns a fixed
+    frame, model answers come from the queue (edge-check -> mosaic cell), and
+    `refine(crop_png, target)` returns `refine_result` (a (x,y) in crop space, or
+    None)."""
     answers = list(model_answers)
     png = _png(800, 1000)
 
@@ -346,26 +351,31 @@ def _lenient(model_answers: list[str]):
     async def cm(messages):
         return answers.pop(0) if answers else "AMBIGUOUS"
 
-    return cap, scr, cm
+    async def refine(crop_png, target):
+        return refine_result
+
+    return cap, scr, cm, refine
 
 
 def test_ground_target_end_to_end_ok():
-    cap, scr, cm = _lenient(['{"reached_end": true}', "C11", "F6"])
-    res = asyncio.run(gg.ground_target(cap, scr, cm, "the Rarely checkbox"))
+    # REQ-548: the precise pixel comes from the injected refine (REQ-542), mapped
+    # back from crop space to frame space; the result is in bounds.
+    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=(10, 20))
+    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "the Rarely checkbox"))
     assert res.ok and res.pixel is not None and res.frame_png is not None
     assert 0 <= res.pixel[0] < 800 and 0 <= res.pixel[1] < 1000
 
 
 def test_ground_target_not_visible_abstains():
-    cap, scr, cm = _lenient(['{"reached_end": true}', "NOT_VISIBLE"])
-    res = asyncio.run(gg.ground_target(cap, scr, cm, "x"))
+    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "NOT_VISIBLE"], refine_result=(1, 1))
+    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
     assert res.abstain == "NOT_VISIBLE" and res.pixel is None
 
 
 def test_ground_target_refine_miss_fails():
-    # mosaic + locate succeed, but the live refine can't find it near the cell.
-    cap, scr, cm = _lenient(['{"reached_end": true}', "C11", "NOT_VISIBLE"])
-    res = asyncio.run(gg.ground_target(cap, scr, cm, "x"))
+    # mosaic + locate succeed, but the REQ-542 refine returns None on the crop.
+    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=None)
+    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
     assert res.fail and "refine" in res.fail and not res.ok
 
 
