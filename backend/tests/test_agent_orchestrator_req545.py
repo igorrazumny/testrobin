@@ -21,40 +21,39 @@ def test_generic_flag_defaults_off():
 
 
 def test_use_generic_grounding_routing(monkeypatch):
-    # Flag OFF: never routes to generic, regardless of step text.
+    # REQ-548: FLAG-GATED routing — no prose regex (the keyword router misrouted
+    # "navigation row" and crashed). Flag OFF -> never generic.
     monkeypatch.setattr(ao, "GENERIC_GROUNDING_ENABLED", False)
-    assert ao._use_generic_grounding("type_text", "Your answer") is False
-    assert ao._use_generic_grounding("click", "the Rarely checkbox in the DCA row of the matrix") is False
+    assert ao._use_generic_grounding("type_text") is False
+    assert ao._use_generic_grounding("click") is False
 
-    # Flag ON.
+    # Flag ON -> ALL clicks + type_text go to generic (REQ-545 "always mosaic"
+    # end-state; a single-viewport page short-circuits to one tile). No prose.
     monkeypatch.setattr(ao, "GENERIC_GROUNDING_ENABLED", True)
-    # type_text always routes to generic (step-11 was the legacy-loop failure).
-    assert ao._use_generic_grounding("type_text", "type your answer") is True
-    assert ao._use_generic_grounding("type_text", "") is True
-    # click routes to generic ONLY for genuine matrix-CELL semantics.
-    assert ao._use_generic_grounding(
-        "click", 'the "Rarely" checkbox in the "BCSQLS" row of the familiarity matrix') is True
-    assert ao._use_generic_grounding("click", "select the option in column 4") is True
-    # layout "row" prose (step 3) must NOT route to generic.
-    assert ao._use_generic_grounding(
-        "click", "Click the Clear form link, located in a navigation row that also contains Next") is False
-    assert ao._use_generic_grounding("click", "Click Next in the bottom row") is False
-    # simple CTA clicks stay on the proven REQ-542 path.
-    assert ao._use_generic_grounding("click", "Click the Submit button") is False
-    assert ao._use_generic_grounding("click", "Clear form") is False
-    assert ao._use_generic_grounding("click", "") is False
+    assert ao._use_generic_grounding("type_text") is True
+    assert ao._use_generic_grounding("click") is True
     # other tools never use generic.
-    assert ao._use_generic_grounding("scroll", "in the grid") is False
+    assert ao._use_generic_grounding("scroll") is False
+    assert ao._use_generic_grounding("wait") is False
 
 
 def test_generic_and_grid_predicates_are_independent(monkeypatch):
-    # With BOTH flags on, a matrix click is generic-eligible; the loop must
-    # check generic FIRST (wired in the async branch) so it doesn't also take
-    # the grid path. Here we just assert both predicates report as designed.
+    # With BOTH flags on, a click is generic-eligible; the loop checks generic
+    # FIRST (wired in the async branch) so it doesn't also take the grid path.
     monkeypatch.setattr(ao, "GENERIC_GROUNDING_ENABLED", True)
     monkeypatch.setattr(ao, "GRID_GROUNDING_ENABLED", True)
-    assert ao._use_generic_grounding("click", "Rarely in the grid") is True
+    assert ao._use_generic_grounding("click") is True
     assert ao._use_grid_grounding("click") is True  # generic must win at the call site
+
+
+def test_parse_focus():
+    # REQ-548 #5: focus-check parser (structured boolean; None = fail loud).
+    assert ao._parse_focus('{"focused": true}') is True
+    assert ao._parse_focus('{"focused": false}') is False
+    assert ao._parse_focus("yes") is True
+    assert ao._parse_focus("no") is False
+    assert ao._parse_focus("hard to tell") is None
+    assert ao._parse_focus("") is None
 
 
 # ── REQ-547: generic-grounder live-capture contract (harnessed async) ─────────
