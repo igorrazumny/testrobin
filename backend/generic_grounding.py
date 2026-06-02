@@ -495,6 +495,11 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     if cell is None:
         res.fail = "refine: REQ-542 grounder did not resolve a pixel in the crop"
         return res
+    # bounds-check the crop-space pixel before mapping to the frame, so
+    # a bogus coordinate can't translate into an off-target frame pixel.
+    if not (0 <= cell[0] < crop.width and 0 <= cell[1] < crop.height):
+        res.fail = f"refine: pixel {tuple(cell)} out of crop bounds {crop.width}x{crop.height}"
+        return res
     res.pixel = (cx0 + int(cell[0]), cy0 + int(cell[1]))   # crop -> frame
     res.trace.append(f"refine(REQ-542) crop=({cx0},{cy0},{cx1},{cy1}) cell={cell} -> pixel={res.pixel}")
     return res

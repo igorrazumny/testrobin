@@ -178,13 +178,15 @@ async def _generic_scroll(ws_send, ws_receive_queue, next_step, direction, run,
     return scroll_outcome_from_result(d)
 
 
-def _focus_check_messages(frame_png: bytes) -> list[dict]:
-    """REQ-548 #5: ask the model whether a text field is now focused after the
-    focus click (blinking caret / highlighted border), as a structured boolean."""
+def _focus_check_messages(frame_png: bytes, target: str) -> list[dict]:
+    """REQ-548 #5: ask the model whether the TARGET field is now focused after
+    the focus click (blinking caret / highlighted border), as a structured
+    boolean. Name the target so it verifies the CORRECT field is
+    focused, not just any field on the page."""
     b = base64.b64encode(frame_png).decode()
-    q = ("A click was just made on what should be a text input. Is a field now "
-         "FOCUSED for typing — i.e. a blinking text cursor (caret) is inside it, "
-         "or it has a highlighted/active border? "
+    q = (f"A click was just made on what should be the input for: {target}. Is "
+         "THAT field now FOCUSED for typing — a blinking text cursor (caret) "
+         "inside it, or a highlighted/active border on it? "
          'Reply with ONLY JSON: {"focused": true} or {"focused": false}.')
     return [{"role": "user", "content": [
         {"type": "text", "text": q},
@@ -1363,7 +1365,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                            "x": fcx, "y": fcy})
                             await asyncio.sleep(0.4)
                             _fframe = await _gcap()
-                            _focus_ok = _parse_focus(await _gcall(_focus_check_messages(_fframe)))
+                            _focus_ok = _parse_focus(
+                                await _gcall(_focus_check_messages(_fframe, generic_target)))
                         except asyncio.CancelledError:
                             raise
                         except Exception as exc:
