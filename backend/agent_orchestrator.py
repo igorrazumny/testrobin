@@ -30,7 +30,7 @@ from backend.orchestrator import (
 from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
-    ground_target, scroll_outcome_from_result,
+    GroundedClick, ground_target, scroll_outcome_from_result,
 )
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
@@ -1188,6 +1188,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
                     except asyncio.CancelledError:
                         raise
+                    except asyncio.TimeoutError:
+                        # surface a distinct timeout (model/thread hang via
+                        # the _gcall wait_for) rather than a generic error.
+                        logger.warning("REQ-545 step %d generic grounding TIMED OUT",
+                                       step_idx + 1)
+                        gclick = GroundedClick(fail="generic grounding timed out")
                     except Exception as exc:
                         logger.exception("REQ-545 step %d generic grounding raised: %s",
                                          step_idx + 1, exc)
