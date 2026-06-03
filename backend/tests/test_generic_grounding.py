@@ -230,11 +230,24 @@ def test_unparseable_nav_fails_loud():
     assert not res.ok and res.fail and "unparseable" in res.fail
 
 
-def test_nav_cap_fails_loud():
-    # always-scroll-down never grounds -> hits max_nav and fails loud
+def test_discovery_scroll_budget_fails_loud():
+    # always-scroll-down never grounds -> spends the whole shared budget -> fail loud
     h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}'])
     res = _ground(h)
-    assert not res.ok and res.fail and "cap" in res.fail
+    assert not res.ok and res.fail and "exhausted" in res.fail
+    assert h.scroll_calls == CFG["max_nav"]      # exactly max_nav scrolls, no more
+
+
+def test_shared_scroll_budget_spans_discovery_and_reposition():
+    # max_nav is a SHARED TOTAL. With max_nav=1, discovery spends
+    # the one scroll, so reposition has 0 left and fails loud — under a per-phase
+    # budget reposition would still have 1 and could reach the target.
+    cfg = {**CFG, "max_nav": 1}
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"CELL","cell":"C20"}'])
+    res = _run(gg.ground_target(h.capture, h.scroll, h.call_model, h.refine, "x", cfg=cfg))
+    assert not res.ok and res.fail and "budget" in res.fail
+    assert h.scroll_calls == 1                   # the single shared scroll spent in discovery
 
 
 def test_refine_miss_fails():
@@ -266,6 +279,31 @@ def test_missing_scrollY_anchors_relative_origin():
     res = _ground(h)
     assert res.ok
     assert any("relative origin" in t for t in res.trace)
+
+
+def test_mid_nav_missing_scrollY_warns_drift():
+    # scrollY present at start but ABSENT on a later scroll capture ->
+    # dy-delta fallback must emit the loud drift warning.
+    state = {"sy": 0, "n": 0}
+
+    async def capture():
+        state["n"] += 1
+        return _png(), (state["sy"] if state["n"] == 1 else None)   # first ok, later None
+
+    async def scroll(direction):
+        state["sy"] += 130
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=state["sy"])
+
+    replies = iter(['{"action":"SCROLL_DOWN"}', '{"action":"CELL","cell":"C20"}'])
+
+    async def call_model(_msgs):
+        return next(replies)
+
+    async def refine(_crop, _t):
+        return (5, 5)
+
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert any("drift" in t for t in res.trace)
 
 
 # ── scroll_outcome_from_result (retained) ────────────────────────────────────

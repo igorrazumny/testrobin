@@ -342,6 +342,10 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
         return s
 
     cur = _store(png, cur)
+    # REQ-549 mechanic: max_nav is a SHARED TOTAL scroll budget
+    # across BOTH discovery and reposition, not per-phase — so a single step can
+    # never scroll more than max_nav times even in the worst case.
+    scrolls_left = max_nav
 
     for turn in range(max_nav + 1):
         ordered = sorted(tiles.values(), key=lambda t: t.scroll_y)
@@ -385,8 +389,13 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
                 res.fail = ("overlay/modal active but target below its fold — internal-modal "
                             "scroll needs the extension cascade-variant (deferred)")
                 return res
+            if scrolls_left <= 0:
+                res.fail = (f"scroll budget (max_nav={max_nav}) exhausted during discovery "
+                            "— fail loud (no runaway scrolling)")
+                return res
             direction = "up" if nav.action == "SCROLL_UP" else "down"
             out = await scroll(direction)
+            scrolls_left -= 1
             npng, nsy = await capture()
             if nsy is None:
                 # No scrollY from the capture — fall back to the scroll
@@ -417,11 +426,11 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
                     res.fail = ("overlay active but the chosen cell is outside the current "
                                 "view (below the modal fold) — deferred")
                     return res
-                reached, cur, frame = await _reposition_to(
-                    scroll, capture, abs_y, vh, cur, eps, max_nav, res.trace)
+                reached, cur, frame, scrolls_left = await _reposition_to(
+                    scroll, capture, abs_y, vh, cur, eps, scrolls_left, res.trace)
                 if not reached:
-                    res.fail = ("could not bring the target into view (window scroll exhausted "
-                                "— likely document end or inner-container scroll)")
+                    res.fail = ("could not bring the target into view (shared scroll budget "
+                                "exhausted, document end, or inner-container scroll)")
                     return res
                 fpng, fsy = frame
                 fsy = int(fsy) if fsy is not None else cur
@@ -445,29 +454,34 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
 
 
 async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
-                         vh: int, cur: int, eps: int, max_nav: int,
-                         trace: list[str]) -> tuple[bool, int, tuple[bytes, int | None]]:
+                         vh: int, cur: int, eps: int, budget: int,
+                         trace: list[str]) -> tuple[bool, int, tuple[bytes, int | None], int]:
     """Scroll from the CURRENT position toward `target_y` (absolute doc-Y) until it is
     inside the viewport — directional, never reset-to-top (mechanic 3; there is no
-    absolute scrollTo in the extension). Returns (reached, scroll_y, (png, scroll_y))."""
+    absolute scrollTo in the extension). `budget` is the SHARED remaining scroll budget
+ — reposition spends from it and returns what's left, so discovery +
+    reposition together never exceed max_nav scrolls. Returns
+    (reached, scroll_y, (png, scroll_y), budget_left)."""
     last: tuple[bytes, int | None] | None = None
-    for _ in range(max_nav):
+    while budget > 0:
         if cur <= target_y < cur + vh:
             if last is None:
                 last = await capture()
                 ls = last[1]
                 cur = int(ls) if ls is not None else cur
-            return True, cur, last
+            return True, cur, last, budget
         direction = "down" if target_y >= cur + vh else "up"
         out = await scroll(direction)
+        budget -= 1
         npng, nsy = await capture()
         nsy = int(nsy) if nsy is not None else cur + int(out.dy or 0)
-        trace.append(f"reposition {direction}: {cur}->{nsy} (target_y={target_y:.0f})")
+        trace.append(f"reposition {direction}: {cur}->{nsy} (target_y={target_y:.0f}, "
+                     f"budget_left={budget})")
         if abs(nsy - cur) <= eps:
-            return (cur <= target_y < cur + vh), cur, (npng, nsy)
+            return (cur <= target_y < cur + vh), cur, (npng, nsy), budget
         cur = nsy
         last = (npng, nsy)
-    return (cur <= target_y < cur + vh), cur, (last or await capture())
+    return (cur <= target_y < cur + vh), cur, (last or await capture()), budget
 
 
 async def _refine_pixel(refine: "RefineFn", frame: bytes, vx: float, vy: float,
