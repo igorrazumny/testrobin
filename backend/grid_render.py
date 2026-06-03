@@ -160,7 +160,7 @@ def _font(size: int):
 
 def render_grid(im: Image.Image, cols: int, rows: int,
                 color: tuple[int, int, int], outline: tuple[int, int, int],
-                col_start: int = 0, row_start: int = 0):
+                col_start: int = 0, row_start: int = 0, y_offset_px: float = 0.0):
     """Draw a two-tone labeled grid on a COPY of `im`. Returns (gridded,
     cell_w, cell_h). Two-tone = outline underlay + color overlay so it stays
     visible over any background (REQ-542).
@@ -169,7 +169,14 @@ def render_grid(im: Image.Image, cols: int, rows: int,
     cell labels so a tile shows its real position in the page-wide grid
     (col A.. extends past Z to AA/AB via index_to_col_label; rows 1..). With
     the defaults (0,0) the output matches the REQ-542 single-tile behavior;
-    column labels shrink to fit only when multi-letter."""
+    column labels shrink to fit only when multi-letter.
+
+    REQ-549: `y_offset_px` shifts the HORIZONTAL grid up by that many pixels so
+    the rows anchor to absolute document-Y. The tile top sits `y_offset_px` into
+    row `row_start`; the first interior gridline is at `ch - y_offset_px`, and a
+    partial band appears at the top (row `row_start`) and bottom. Use it with
+    rows = ceil((H + y_offset_px)/ch) so the whole tile is covered. With the
+    default 0.0 the rendering is byte-identical to the REQ-542 path."""
     if cols < 1 or rows < 1:
         raise ValueError(f"grid must be >= 1 col x >= 1 row, got {cols}x{rows}")
     im = im.convert("RGB").copy()
@@ -190,24 +197,40 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         d.line([(p0[0] - 1, p0[1] - 1), (p1[0] - 1, p1[1] - 1)], fill=outline, width=4)
         d.line([p0, p1], fill=color, width=2)
 
-    for c in range(cols + 1):
-        x = int(c * cw)
-        line((x, 0), (x, H))
-    for r in range(rows + 1):
-        y = int(r * ch)
-        line((0, y), (W, y))
-
     def label(x, y, t, f):
         d.text((x, y), t, fill=outline, font=f)
         d.text((x - 1, y - 1), t, fill=color, font=f)
 
+    for c in range(cols + 1):
+        x = int(c * cw)
+        line((x, 0), (x, H))
     for c in range(cols):
         t = index_to_col_label(col_start + c)
         f = _col_font(t)
         tw = d.textlength(t, font=f)
         label(int((c + 0.5) * cw - tw / 2), 3, t, f)
-    for r in range(rows):
-        label(4, int((r + 0.5) * ch) - 12, str(row_start + r + 1), row_f)
+
+    if y_offset_px == 0.0:
+        # REQ-542 path — unchanged.
+        for r in range(rows + 1):
+            y = int(r * ch)
+            line((0, y), (W, y))
+        for r in range(rows):
+            label(4, int((r + 0.5) * ch) - 12, str(row_start + r + 1), row_f)
+        return im, cw, ch
+
+    # REQ-549 continuous-grid path: interior lines anchored to absolute doc-Y
+    # (shifted up by y_offset_px), plus the image-edge borders at y=0 and y=H.
+    line((0, 0), (W, 0))
+    line((0, H), (W, H))
+    for b in range(rows + 2):
+        y = int(b * ch - y_offset_px)
+        if 0 < y < H:
+            line((0, y), (W, y))
+    for b in range(rows + 2):
+        cy = (b + 0.5) * ch - y_offset_px
+        if 0 <= cy < H:                       # band center visible -> label it
+            label(4, max(2, int(cy) - 12), str(row_start + b + 1), row_f)
     return im, cw, ch
 
 

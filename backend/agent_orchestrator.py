@@ -148,6 +148,9 @@ async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
     await that exact type + sub-step id, strip any `data:` prefix, and tolerate a
     genuinely-empty frame (extension no_test_tab / CDP null) via bounded retry,
     then FAIL LOUD. `next_step()` yields a unique sub-step id per request.
+
+    REQ-549: returns (png_bytes, scroll_y|None) — the absolute window.scrollY of
+    the frame (from screenshot_result), which the AI-driven grounder keys tiles by.
     """
     for att in range(attempts):
         s = next_step()
@@ -158,7 +161,15 @@ async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
         if "," in b:
             b = b.split(",", 1)[1]
         if b:
-            return base64.b64decode(b)
+            # REQ-549: return the ABSOLUTE window.scrollY alongside the frame —
+            # the AI-driven grounder keys tiles by scrollY. screenshot_result
+            # carries it (background.js metrics); None if the extension omitted it.
+            _sy = (d or {}).get("scrollY")
+            try:
+                _sy = int(_sy) if _sy is not None else None
+            except (TypeError, ValueError):
+                _sy = None
+            return base64.b64decode(b), _sy
         logger.warning("REQ-545 %s: empty screenshot (attempt %d/%d), retrying",
                        label, att + 1, attempts)
         await asyncio.sleep(0.4)
@@ -1215,9 +1226,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return (step_idx + 1) * 10000 + _gstep[0]
 
                     async def _gcap():
-                        # REQ-547: delegate to the module-level, unit-tested
+                        # REQ-547/549: delegate to the module-level, unit-tested
                         # _generic_capture (waits for "screenshot_result" + the
-                        # sub-step id; bounded retry; fail loud).
+                        # sub-step id; bounded retry; fail loud). Returns
+                        # (png, scrollY) — the grounder keys tiles by scrollY.
                         return await _generic_capture(
                             ws_send, ws_receive_queue, _gnext, run,
                             label=f"step {step_idx + 1}")
@@ -1369,7 +1381,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             await _wait_for_message("action_result", _click_sub,
                                                     ws_receive_queue, timeout=10, run=run)
                             await asyncio.sleep(0.3)   # brief settle for caret/highlight render
-                            _fframe = await _gcap()
+                            _fframe, _ = await _gcap()   # REQ-549: _gcap now returns (png, scrollY)
                             _focus_ok = _parse_focus(
                                 await _gcall(_focus_check_messages(_fframe, generic_target)))
                         except asyncio.CancelledError:
