@@ -223,16 +223,21 @@ def render_grid(im: Image.Image, cols: int, rows: int,
     # (shifted up by y_offset_px), plus the image-edge borders at y=0 and y=H.
     line((0, 0), (W, 0))
     line((0, H), (W, H))
-    for b in range(rows + 2):
+    # Bands b=0..rows: b=0 is the PARTIAL top band (row_start), b=rows is the
+    # PARTIAL bottom band. With ch = H/rows and 0 < y_offset_px < ch, band b=rows
+    # always has band_top = H - y_offset_px < H (visible) and band b=rows+1 always
+    # has band_top = H + ch - y_offset_px > H (invisible) — so range(rows+1) paints
+    # EXACTLY the visible bands and never advertises a label beyond the last one
+    # (keeps the painted max label aligned with the caller's row_hi).
+    for b in range(rows + 1):
         y = int(b * ch - y_offset_px)
         if 0 < y < H:
             line((0, y), (W, y))
-    # Label EVERY band that intersects the tile — including the PARTIAL top band
-    # (row_start) and the PARTIAL bottom band, whose centers may fall outside
-    # [0,H]. Labeling only by center left the bottom partial band
-    # unlabeled when the offset was < half a cell, so a target at the tile's
-    # bottom edge had no grid label. Clamp the label position into the image.
-    for b in range(rows + 2):
+    # Label EVERY band that intersects the tile — including the partial top/bottom
+    # bands, whose centers may fall outside [0,H]. Labeling by center alone
+    # left the bottom partial band unlabeled when the offset was < half a cell.
+    # Clamp the label position into the image.
+    for b in range(rows + 1):
         band_top = b * ch - y_offset_px
         band_bot = (b + 1) * ch - y_offset_px
         if band_bot > 0 and band_top < H:                 # band is visible at all

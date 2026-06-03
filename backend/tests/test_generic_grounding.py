@@ -119,10 +119,22 @@ def test_parse_nav_out_of_range_cell_degrades_to_ambiguous():
 # ── _grid_tile anchoring (floor) ─────────────────────────────────────────────
 
 def test_grid_tile_floor_anchors_labels_to_scrollY():
-    # scroll_y=250, cell_h=20 -> base_row=floor(250/20)=12 -> top label 13 (1-based)
-    g, top, bottom = gg._grid_tile(_png(), 12, 13, 20.0, 250, 1568, 1_150_000)
-    assert top == 13
-    assert bottom == 13 + 13      # base_row+1 .. base_row+crows+1
+    # Use scroll_y=270 so floor and round DIFFER and the test actually
+    # locks the mechanic: 270/20 = 13.5 -> floor=13 (top label 14), round=14 (which
+    # would give top label 15). Asserting 14 fails if anyone reverts floor->round.
+    g, top, bottom = gg._grid_tile(_png(), 12, 13, 20.0, 270, 1568, 1_150_000)
+    assert top == 14              # floor(270/20)=13 -> +1; round() would give 15
+    assert bottom == 14 + 13      # frac>0 -> offset path paints one extra partial band
+
+
+def test_grid_tile_bottom_label_matches_painted_bands():
+    # bottom_label must equal the LAST band render_grid paints.
+    # frac==0 -> default path paints exactly crows bands (labels 1..13).
+    _, top0, bot0 = gg._grid_tile(_png(), 12, 13, 20.0, 0, 1568, 1_150_000)
+    assert (top0, bot0) == (1, 13)
+    # frac>0 -> offset path paints one extra partial bottom band (labels 1..14).
+    _, topn, botn = gg._grid_tile(_png(), 12, 13, 20.0, 10, 1568, 1_150_000)
+    assert (topn, botn) == (1, 14)
 
 
 # ── ground_target: in-view / no scroll (modal & visible case) ────────────────

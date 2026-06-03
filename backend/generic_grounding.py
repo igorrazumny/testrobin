@@ -297,7 +297,11 @@ def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
     gridded, _, _ = render_grid(im, ccols, crows, color, outline,
                                 col_start=0, row_start=base_row, y_offset_px=frac * f)
     top_label = base_row + 1
-    bottom_label = base_row + crows + 1                # safe upper bound for the prompt range
+    # bottom_label must equal the LAST label render_grid actually paints, so parse_nav's
+    # row_hi never advertises a row the model can't see. When frac>0 the
+    # offset path paints crows+1 bands (one extra partial); when frac==0 render_grid
+    # takes the default path and paints exactly crows bands. Match both.
+    bottom_label = base_row + crows + (1 if frac > 0 else 0)
     return gridded, top_label, bottom_label
 
 
