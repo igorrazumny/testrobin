@@ -227,10 +227,18 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         y = int(b * ch - y_offset_px)
         if 0 < y < H:
             line((0, y), (W, y))
+    # Label EVERY band that intersects the tile — including the PARTIAL top band
+    # (row_start) and the PARTIAL bottom band, whose centers may fall outside
+    # [0,H]. Labeling only by center left the bottom partial band
+    # unlabeled when the offset was < half a cell, so a target at the tile's
+    # bottom edge had no grid label. Clamp the label position into the image.
     for b in range(rows + 2):
-        cy = (b + 0.5) * ch - y_offset_px
-        if 0 <= cy < H:                       # band center visible -> label it
-            label(4, max(2, int(cy) - 12), str(row_start + b + 1), row_f)
+        band_top = b * ch - y_offset_px
+        band_bot = (b + 1) * ch - y_offset_px
+        if band_bot > 0 and band_top < H:                 # band is visible at all
+            cy = (b + 0.5) * ch - y_offset_px
+            ly = min(max(2, int(cy) - 12), H - 14)
+            label(4, ly, str(row_start + b + 1), row_f)
     return im, cw, ch
 
 

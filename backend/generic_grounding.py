@@ -37,6 +37,7 @@ orchestrator's `_generic_capture` surfaces it.
 from __future__ import annotations
 
 import io
+import json
 import math
 import re
 from dataclasses import dataclass, field
@@ -45,7 +46,8 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, fit_no_resize, index_to_col_label, pick_contrasting_color, render_grid,
+    b64_png, col_label_to_index, fit_no_resize, index_to_col_label,
+    pick_contrasting_color, render_grid,
 )
 
 DEFAULTS: dict = {
@@ -192,56 +194,83 @@ def _nav_messages(parts: list[tuple], ccols: int, row_lo: int, row_hi: int,
     return [{"role": "user", "content": content}]
 
 
+def _extract_json(text: str) -> dict | None:
+    """Pull the model's JSON object out of the reply (the prompt mandates JSON).
+    Tries the whole string, then the first balanced/greedy {...} block. None if no
+    JSON dict is present (caller then uses the prose fallback)."""
+    candidates = [text]
+    candidates += re.findall(r"\{.*?\}", text, re.S)   # first minimal object
+    candidates += re.findall(r"\{.*\}", text, re.S)    # greedy (nested / whole)
+    for c in candidates:
+        try:
+            v = json.loads(c)
+        except Exception:
+            continue
+        if isinstance(v, dict):
+            return v
+    return None
+
+
+def _parse_cell(s: str, ccols: int, row_lo: int, row_hi: int) -> tuple[int, int] | None:
+    """A "C11"-style token -> (col_idx 0-based, global_row 1-based), validated against
+    the shown grid. None if absent or out of range."""
+    m = re.search(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", s.upper())
+    if not m:
+        return None
+    try:
+        col = col_label_to_index(m.group(1))           # reuse grid_render (A=0, Z=25, AA=26)
+    except ValueError:
+        return None
+    grow = int(m.group(2))
+    if 0 <= col < ccols and row_lo <= grow <= row_hi:
+        return (col, grow)
+    return None
+
+
 def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | None:
-    """Parse the model's nav reply into a NavDecision, or None for junk. Tolerant of
-    JSON, chatty prose, and case. A CELL action requires an in-range cell (col in
-    [0,ccols), global row in [row_lo,row_hi]); otherwise it degrades to AMBIGUOUS."""
+    """Parse the model's nav reply into a NavDecision, or None for junk.
+
+    JSON-FIRST: the prompt mandates a JSON object, so we json.loads it and
+    read overlay/action/cell as STRUCTURED fields. Only when there is no JSON at all
+    do we fall back to scanning prose — and even then a concrete in-range CELL wins
+    over a bare scroll token, so chain-of-thought like "I considered SCROLL_DOWN but
+    chose C5" grounds C5 instead of scrolling. A CELL action with no valid cell
+    degrades to AMBIGUOUS (fail loud upstream)."""
     if not text:
         return None
+    data = _extract_json(text)
     up = text.strip().upper()
-    overlay = bool(re.search(r'"?OVERLAY"?\s*[:=]\s*TRUE', up))
 
-    # Action: prefer an explicit "action": "X"; else scan for a bare token. Order
-    # matters — SCROLL_UP/SCROLL_DOWN before a generic search.
-    action = ""
-    m = re.search(r'"?ACTION"?\s*[:=]\s*"?([A-Z_]+)"?', up)
-    if m and m.group(1) in _NAV_ACTIONS:
-        action = m.group(1)
-    if not action:
-        for tok in ("SCROLL_UP", "SCROLL_DOWN", "NOT_VISIBLE", "AMBIGUOUS", "CELL"):
-            if tok in up:
-                action = tok
-                break
-
-    # Cell: a "C11"-style token. Extract from an explicit "cell" field if present,
-    # else the first grid-cell-looking token in the reply.
-    cell = None
-    cm = re.search(r'"?CELL"?\s*[:=]\s*"?([A-Z]{1,3})\s*([0-9]{1,4})', up)
-    if not cm:
-        cm = re.search(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", up)
-    if cm:
-        col = _col_to_index(cm.group(1))
-        grow = int(cm.group(2))               # 1-based global row
-        if 0 <= col < ccols and row_lo <= grow <= row_hi:
-            cell = (col, grow)
-
-    if not action:
-        # No explicit action but a valid cell -> treat as CELL; else junk.
+    if data is not None:
+        overlay = bool(data.get("overlay"))
+        action = str(data.get("action") or "").strip().upper()
+        if action not in _NAV_ACTIONS:
+            action = ""
+        cell_str = str(data.get("cell") or "")
+        cell = _parse_cell(cell_str, ccols, row_lo, row_hi) if cell_str else None
+        if not action:
+            action = "CELL" if cell else ""
+        if not action:
+            return None
+    else:
+        # No JSON — prose fallback. Cell first (a concrete answer beats a scroll
+        # mention buried in reasoning), then bare action tokens.
+        overlay = bool(re.search(r'"?OVERLAY"?\s*[:=]\s*TRUE', up))
+        cell = _parse_cell(up, ccols, row_lo, row_hi)
         if cell:
             action = "CELL"
         else:
-            return None
+            action = ""
+            for tok in ("NOT_VISIBLE", "AMBIGUOUS", "SCROLL_UP", "SCROLL_DOWN", "CELL"):
+                if re.search(rf"\b{tok}\b", up):
+                    action = tok
+                    break
+            if not action:
+                return None
+
     if action == "CELL" and cell is None:
         action = "AMBIGUOUS"            # claimed a cell we couldn't validate -> fail loud upstream
     return NavDecision(overlay=overlay, action=action, cell=cell)
-
-
-def _col_to_index(label: str) -> int:
-    """Base-26 spreadsheet column label -> 0-based index (A=0, Z=25, AA=26)."""
-    idx = 0
-    for ch in label:
-        idx = idx * 26 + (ord(ch) - ord("A") + 1)
-    return idx - 1
 
 
 # ── continuous-grid tile rendering (floor + sub-cell offset) ─────────────────
@@ -329,6 +358,15 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             return res
 
         if nav.action == "NOT_VISIBLE":
+            if nav.overlay:
+                # REQ-549 mechanic 5: a modal is active and the target
+                # isn't in it -> it's below the modal's own fold. We must NOT page-
+                # scroll (would move the background); internal-modal scroll is the
+                # deferred extension work. Fail loud, do not abstain.
+                res.fail = ("overlay/modal active and target NOT_VISIBLE within it — likely "
+                            "below the modal's own fold; internal-modal scroll needs the "
+                            "extension cascade-variant (deferred), fail loud")
+                return res
             res.abstain = "NOT_VISIBLE"
             return res
         if nav.action == "AMBIGUOUS":
@@ -346,7 +384,15 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             direction = "up" if nav.action == "SCROLL_UP" else "down"
             out = await scroll(direction)
             npng, nsy = await capture()
-            nsy = int(nsy) if nsy is not None else cur + int(out.dy or 0)
+            if nsy is None:
+                # No scrollY from the capture — fall back to the scroll
+                # delta. This accumulates rounding drift if scrollY is PERSISTENTLY
+                # missing, so make it loud (the demo path always has scrollY).
+                nsy = cur + int(out.dy or 0)
+                res.trace.append("WARN: scroll capture had no scrollY; using dy-delta "
+                                 "fallback (drift risk if persistent)")
+            else:
+                nsy = int(nsy)
             if abs(nsy - cur) <= eps:
                 # The requested scroll did not move the window: page end, or an
                 # inner-container/native scroll we don't drive. Circuit-break (no

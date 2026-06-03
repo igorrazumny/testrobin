@@ -96,6 +96,19 @@ def test_parse_nav_junk_is_none():
     assert gg.parse_nav("", 12, 1, 20) is None
 
 
+def test_parse_nav_chain_of_thought_cell_beats_scroll_mention():
+    # Prose reasoning that MENTIONS a scroll but CHOOSES a cell must
+    # ground the cell, not scroll. (No JSON -> prose fallback, cell wins.)
+    nav = gg.parse_nav("I considered SCROLL_DOWN but the target is at C5", 12, 1, 20)
+    assert nav.action == "CELL" and nav.cell == (2, 5)
+
+
+def test_parse_nav_json_scroll_action_not_misread_as_cell():
+    # A JSON SCROLL decision with an incidental number in prose must stay SCROLL.
+    nav = gg.parse_nav('{"action":"SCROLL_DOWN"} (about 3 rows)', 12, 1, 20)
+    assert nav.action == "SCROLL_DOWN" and nav.cell is None
+
+
 def test_parse_nav_out_of_range_cell_degrades_to_ambiguous():
     # row 99 is outside the shown 1-20 range -> cell rejected -> CELL claim degrades
     nav = gg.parse_nav('{"action":"CELL","cell":"C99"}', 12, 1, 20)
@@ -170,6 +183,27 @@ def test_not_visible_abstains():
     h = _Harness(['{"action":"NOT_VISIBLE"}'])
     res = _ground(h)
     assert res.abstain == "NOT_VISIBLE" and not res.ok
+
+
+def test_overlay_not_visible_fails_loud():
+    # Modal active + target not in it -> below the modal fold -> fail loud,
+    # NOT a plain abstain (must not page-scroll behind the modal).
+    h = _Harness(['{"overlay":true,"action":"NOT_VISIBLE"}'])
+    res = _ground(h)
+    assert not res.ok and res.abstain is None
+    assert res.fail and "modal" in res.fail
+    assert h.scroll_calls == 0
+
+
+def test_bottom_of_page_start_scrolls_up_to_ground():
+    # Explicit bottom-of-page start. sy=520; model scrolls UP twice to
+    # bring an upper cell into view, then grounds it.
+    h = _Harness(['{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"CELL","cell":"C14"}'], sy0=520)
+    res = _ground(h)
+    assert res.ok
+    assert h.directions[:2] == ["up", "up"]
 
 
 def test_ambiguous_fails_loud():
