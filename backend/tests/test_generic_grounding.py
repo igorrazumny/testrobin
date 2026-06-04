@@ -116,6 +116,24 @@ def test_parse_nav_out_of_range_cell_degrades_to_ambiguous():
     assert nav.cell is None
 
 
+def test_parse_nav_prose_modal_keyword_guards_scroll():
+    # A chatty (no-JSON) reply that names a modal AND suggests scrolling
+    # must set overlay so the loop treats it as the overlay-guard case (fail loud)
+    # instead of scrolling the background behind the modal.
+    nav = gg.parse_nav("There's a modal dialog; I think I should SCROLL_DOWN", 12, 1, 20)
+    assert nav is not None and nav.overlay is True and nav.action == "SCROLL_DOWN"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (123, 123), (123.0, 123), ("00123", 123), (None, None),
+    ("123.0", None), ("abc", None), ({}, None),
+])
+def test_coerce_scroll_y(raw, expected):
+    # The orchestrator's scrollY coercion, unit-tested here (orchestrator
+    # module isn't collectable in CI).
+    assert gg.coerce_scroll_y(raw) == expected
+
+
 # ── _grid_tile anchoring (floor) ─────────────────────────────────────────────
 
 def test_grid_tile_floor_anchors_labels_to_scrollY():

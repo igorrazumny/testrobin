@@ -222,7 +222,7 @@ def render_grid(im: Image.Image, cols: int, rows: int,
     # REQ-549 continuous-grid path: interior lines anchored to absolute doc-Y
     # (shifted up by y_offset_px), plus the image-edge borders at y=0 and y=H.
     line((0, 0), (W, 0))
-    line((0, H), (W, H))
+    line((0, H - 1), (W, H - 1))   # y=H is off-image (valid rows 0..H-1)
     # Bands b=0..rows: b=0 is the PARTIAL top band (row_start), b=rows is the
     # PARTIAL bottom band. With ch = H/rows and 0 < y_offset_px < ch, band b=rows
     # always has band_top = H - y_offset_px < H (visible) and band b=rows+1 always

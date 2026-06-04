@@ -55,7 +55,7 @@ DEFAULTS: dict = {
     "coarse_cols": 12,          # continuous-grid columns across the viewport width
     "coarse_rows": 13,          # grid rows per viewport height (sets the global cell_h)
     "dedup_epsilon_px": 8,      # two captures within this scrollY = the same tile
-    "max_images": 24,           # model per-request image budget (> max_nav+1 tiles)
+    # (no max_images: max_nav+1 bounds the tile/image count directly — REQ-549)
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
     # the column-constrained crop handed to REQ-542: ±crop_cols_half cols (narrow in
@@ -116,6 +116,20 @@ def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
     except (TypeError, ValueError):
         scroll_y = None
     return ScrollOutcome(method=method, dx=dx, dy=dy, scroll_y=scroll_y)
+
+
+def coerce_scroll_y(value) -> int | None:
+    """Coerce a raw scrollY (from the extension's screenshot_result) to int, or None if
+    absent/malformed. The extension sends Math.round(window.scrollY) — normally already
+    an int — but this is the defensive coercion the orchestrator applies before handing
+    it to the grounder. Pure + testable here (the orchestrator module isn't
+    collectable in CI, so the parsing logic lives where it can be unit-tested)."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 @dataclass
@@ -255,7 +269,12 @@ def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | 
     else:
         # No JSON — prose fallback. Cell first (a concrete answer beats a scroll
         # mention buried in reasoning), then bare action tokens.
-        overlay = bool(re.search(r'"?OVERLAY"?\s*[:=]\s*TRUE', up))
+        # A chatty reply won't say OVERLAY:TRUE, so also treat natural-
+        # language overlay words as an overlay. Over-triggering is the SAFE
+        # direction — it suppresses a page scroll (the background-scroll bug) rather
+        # than risking it; the worst case is grounding the current view / fail-loud.
+        overlay = bool(re.search(r'"?OVERLAY"?\s*[:=]\s*TRUE', up)
+                       or re.search(r"\b(OVERLAY|MODAL|DIALOG|POPUP)\b", up))
         cell = _parse_cell(up, ccols, row_lo, row_hi)
         if cell:
             action = "CELL"
@@ -334,10 +353,13 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     tiles: dict[int, Tile] = {}
 
     def _store(p: bytes, s: int) -> int:
+        im = Image.open(io.BytesIO(p))
         for k in tiles:                          # yo-yo dedup: same scrollY (±eps) = same tile
             if abs(k - s) <= eps:
+                # Refresh the cached frame so the nav loop reasons on the
+                # LATEST content (lazy-load/animation may have changed this scrollY).
+                tiles[k] = Tile(png=p, scroll_y=k, width=im.width, height=im.height)
                 return k
-        im = Image.open(io.BytesIO(p))
         tiles[s] = Tile(png=p, scroll_y=s, width=im.width, height=im.height)
         return s
 
@@ -439,6 +461,11 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
                 fsy = int(fsy) if fsy is not None else cur
                 cur = fsy
 
+            # Stale-cur drift: vy is recomputed against the FRESH capture's
+            # scrollY (fsy), not the stale `cur` used for the in_view decision — so a
+            # scroll shift between the decision and the capture is reflected here. If
+            # the target left the frame entirely -> fail loud below; a sub-band shift
+            # is absorbed by _refine_pixel's ±crop_rows_half-tall crop handed to REQ-542.
             vy = abs_y - fsy
             vx = abs_x
             if not (0 <= vy < vh):

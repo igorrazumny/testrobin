@@ -31,7 +31,7 @@ from backend.orchestrator import (
 from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
-    GroundedClick, ground_target, scroll_outcome_from_result,
+    GroundedClick, coerce_scroll_y, ground_target, scroll_outcome_from_result,
 )
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
@@ -163,13 +163,9 @@ async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
         if b:
             # REQ-549: return the ABSOLUTE window.scrollY alongside the frame —
             # the AI-driven grounder keys tiles by scrollY. screenshot_result
-            # carries it (background.js metrics); None if the extension omitted it.
-            _sy = (d or {}).get("scrollY")
-            try:
-                _sy = int(_sy) if _sy is not None else None
-            except (TypeError, ValueError):
-                _sy = None
-            return base64.b64decode(b), _sy
+            # carries it (background.js metrics); coerce_scroll_y -> int or None
+            # (pure + unit-tested in test_generic_grounding).
+            return base64.b64decode(b), coerce_scroll_y((d or {}).get("scrollY"))
         logger.warning("REQ-545 %s: empty screenshot (attempt %d/%d), retrying",
                        label, att + 1, attempts)
         await asyncio.sleep(0.4)
