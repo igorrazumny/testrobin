@@ -11,10 +11,13 @@ from backend.grid_grounding import GroundResult
 
 
 def test_req551_act_tools_exclude_done():
-    # ACT phase: the model can act but NOT end the step (no `done`).
+    # ACT phase: the model can act but NOT end the step (no `done`). `skip` lets it
+    # decline to act when the target is already in the desired state (REQ-551).
     names = {t["function"]["name"] for t in ao.ACT_TOOLS}
     assert "done" not in names
-    assert {"click", "type_text", "scroll", "wait", "navigate", "stuck"} <= names
+    assert {"click", "type_text", "scroll", "wait", "navigate", "skip", "stuck"} <= names
+    # skip is NON-mutating (no toggle risk) and retry-able (a wrong skip loops to ACT)
+    assert "skip" not in ao._MUTATING_TOOLS and "skip" in ao._RETRYABLE_TOOLS
 
 
 def test_req551_verify_tools_are_verdict_only():
@@ -47,6 +50,8 @@ def test_req551_verify_outcome_retry_policy():
     assert ao._verify_outcome("", "click") == "fail"
     assert ao._verify_outcome("", "scroll") == "retry"
     assert ao._verify_outcome("garbage", "type_text") == "fail"
+    # skip (already-satisfied no-op) is retry-able: a wrong skip loops back to ACT
+    assert ao._verify_outcome("retry", "skip") == "retry"
 
 
 def test_req551_prompts_format_cleanly():

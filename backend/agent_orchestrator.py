@@ -409,8 +409,9 @@ TOOLS = [
 _MUTATING_TOOLS = frozenset({"click", "type_text", "navigate"})
 # Only these may loop back to ACT on a `retry` verdict (positive allow-list):
 # a mutating action (or any unexpected tool) is NEVER retried — a second click toggles a
-# checkbox OFF / double-submits. scroll/wait are non-destructive.
-_RETRYABLE_TOOLS = frozenset({"scroll", "wait"})
+# checkbox OFF / double-submits. scroll/wait/skip are non-destructive (skip = no-op, so a
+# wrong skip can loop back to ACT to actually act).
+_RETRYABLE_TOOLS = frozenset({"scroll", "wait", "skip"})
 
 
 def _verify_outcome(verdict: str, action_tool: str) -> str:
@@ -427,7 +428,14 @@ def _verify_outcome(verdict: str, action_tool: str) -> str:
     return "retry" if action_tool in _RETRYABLE_TOOLS else "fail"
 
 
-ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] != "done"]
+ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] != "done"] + [
+    {"type": "function", "function": {
+        "name": "skip",
+        "description": "The step's target is ALREADY in the required state (e.g. the checkbox you were told to check is ALREADY checked) — take NO action. Use ONLY when the desired state already holds and acting would UNDO it.",
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "What you see that shows the desired state already holds"}},
+            "required": ["reason"]}}},
+]
 VERIFY_TOOLS = [
     {"type": "function", "function": {
         "name": "done_pass",
@@ -460,8 +468,9 @@ RULES:
 - To type, call type_text(text="<exact text>", description="<the field>"). Type the EXACT text; do not substitute.
 - If the target is not visible in the screenshot, call scroll(direction). Do not guess at off-screen elements.
 - If the page is loading, call wait(seconds).
+- If the step's target is ALREADY in the required state (e.g. the checkbox is already checked), call skip(reason) — do NOT click it, because clicking would UNDO it (toggle it off).
 - If you genuinely cannot proceed, call stuck(reason).
-You have these tools only: click, type_text, scroll, wait, navigate, stuck. There is NO "done" tool here — you only act."""
+You have these tools only: click, type_text, scroll, wait, navigate, skip, stuck. There is NO "done" tool here — you only act."""
 
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
@@ -1655,15 +1664,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     except Exception as exc:
                         # A verify-call failure must NOT silently `continue` (that
                         # re-acts on a mutated state). Leave verdict "" → policy force-fails
-                        # a mutating action.
+                        # a mutating action. Keep a readable diagnostic.
                         logger.warning("Step %d VERIFY call failed: %s", step_idx + 1, exc)
+                        vsummary = f"VERIFY call failed: {exc}"
                 else:
                     vsummary = "VERIFY screenshot capture failed"
                 logger.info("Step %d VERIFY -> %s: %s",
                             step_idx + 1, verdict or "(none)", str(vsummary)[:120])
 
                 outcome = _verify_outcome(verdict, tool_name)   # pure policy
-                _evidence_b64 = verify_b64 or last_screenshot_b64
+                # Evidence is the FRESH verify frame, or None if the capture
+                # failed — do NOT poison the audit log with the stale pre-action frame.
+                _evidence_b64 = verify_b64
                 if outcome == "pass":
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.PASSED, on_step_complete, _evidence_b64, vsummary,
@@ -2992,6 +3004,12 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
             image_width, image_height, viewport_width, viewport_height,
             viewport_dpr, "unknown",  # REQ-539 will plumb actual visualViewport.scale
         )
+
+    if name == "skip":
+        # REQ-551: the ACT model asserts the step's target is ALREADY in the required
+        # state — there is nothing to do. Non-mutating no-op; the VERIFY phase then
+        # confirms the end-state on a fresh screenshot (catches a wrong skip).
+        return "done"
 
     if name == "click":
         # NOTE: click ALWAYS has x,y in the schema (both required), so
