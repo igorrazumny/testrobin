@@ -281,7 +281,15 @@ def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
     coarse indices + sub-offset) or None. Forgiving: finds the LAST `X..Y..` token
     in chatty text. Validates the coarse index is within the rendered crop and the
     sub-offset is within [0, fine_per_coarse) so an out-of-grid hallucination is a
-    clean miss, not a wrong click."""
+    clean miss, not a wrong click.
+
+    Deliberate strictness (REQ-552): we REQUIRE the `X<col>Y<row>` order and
+    REJECT (None) anything malformed or out-of-range rather than guessing, because a
+    mis-grounded click is worse than a re-ask. The caller's bounded retry (then the
+    nav-level fail-loud) handles a transient bad reply. `last-wins` mirrors the nav
+    parser so an example token inside chain-of-thought reasoning can't hijack the final
+    answer. If a specific VLM is observed reversing the order, add a `Y..X..` fallback
+    HERE (one place) — do not loosen the range validation."""
     if not text:
         return None
     matches = list(_SKIP_CELL_RE.finditer(text))
@@ -366,13 +374,14 @@ def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | 
     (vision-only: the form's label column is the only dark content left of a matrix,
     so this crops away the empty margin without knowing the layout).
 
-    LIMITATION (REQ-552): `bg=235` assumes DARK text on a LIGHT background
-    (the common web-form case the demo targets). On a DARK theme (light text on dark)
-    the mask inverts and this returns the whole frame as "content" → no useful
-    trimming; the caller then falls back to the untrimmed (full) strip, which is
-    SAFE (labels are still present, just with extra margin) — never a wrong click.
-    A theme-adaptive threshold (sample the modal/page background) is the follow-up if
-    dark-theme forms enter scope."""
+    LIMITATION (REQ-552 / r2 #4): `bg=235` assumes DARK text on a LIGHT
+    background (the common web-form case the demo targets). On a DARK theme (light text
+    on dark) every pixel is darker than `bg`, so the mask is all-on and the bbox is the
+    WHOLE frame → no trimming. This is NOT a safe no-op: the caller's untrimmed strip can
+    then dominate the zoom image (the very bug commit edf40f0 fixed), so the caller
+    traces a loud WARN when it falls back. Labels are still PRESENT (never a wrong click),
+    but the layout degrades. A theme-adaptive threshold (sample the page/modal background)
+    is the follow-up when dark-theme forms enter scope."""
     mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
     return mask.getbbox()
 

@@ -564,12 +564,17 @@ def test_rewrite_target_matrix_row_column():
     out = gg.rewrite_target("the Rarely checkbox in the DRA - Demo Reporting Application row")
     assert "row labeled 'DRA - Demo Reporting Application'" in out
     assert "column labeled 'Rarely'" in out
-    out2 = gg.rewrite_target("Rarely for DCA")
+    out2 = gg.rewrite_target("Rarely for the DCA question")
     assert "row labeled 'DCA'" in out2 and "column labeled 'Rarely'" in out2
+    out3 = gg.rewrite_target("the Often radio in the Sales row")
+    assert "row labeled 'Sales'" in out3 and "column labeled 'Often'" in out3
 
 
 def test_rewrite_target_passes_through_lone_targets():
-    for t in ("the Submit button", "Navigate to the homepage", "the search field"):
+    # A plain "<x> for <y>" with NO matrix anchor must NOT be hijacked.
+    for t in ("the Submit button", "Navigate to the homepage", "the search field",
+              "Submit for review", "Search for products", "the Submit button for review",
+              "wait for the page to load"):
         assert gg.rewrite_target(t) == t
 
 

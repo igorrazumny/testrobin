@@ -188,3 +188,18 @@ def test_compose_gutters_aligns_to_inner_not_padded_body():
     assert out.size == (112, 132)
     assert out.getpixel((10, 5)) == (255, 255, 255)       # left pad -> white margin
     assert out.getpixel((55, 5))[0] < 200                 # over grid columns -> header strip
+
+
+def test_compose_gutters_row_alignment_to_inner():
+    # Prove the LEFT (row-label) gutter aligns to the grid ROWS, not stretched
+    # across the pad. A mark at the strip's center must land at the body's grid-center row.
+    body = Image.new("RGB", (112, 112), "white")          # crop 60 + 26px pad each side
+    for x in range(30, 80):                                # red bar at body row y=56 (inner center)
+        body.putpixel((x, 56), (255, 0, 0))
+    left = Image.new("RGB", (40, 60), "white")            # left strip = crop height 60
+    for x in range(0, 40):                                # blue bar at strip center y=30
+        left.putpixel((x, 30), (0, 0, 255))
+    out = gr.compose_gutters(body, left, None, inner=(26, 26, 60, 60))
+    # left resized to (40, 60) pasted at (0, 26) -> blue at y=26+30=56; body red at y=56.
+    assert out.getpixel((20, 56)) == (0, 0, 255)          # row label in gutter at y=56
+    assert out.getpixel((75, 56))[0] > 200                # grid row in body at the SAME y=56

@@ -606,14 +606,19 @@ async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
 # and COLUMN, restate it as an explicit row/column instruction so the model matches the
 # carried gutters directly instead of re-parsing free text mid-zoom. Conservative — only
 # rewrites on a clear matrix pattern; lone (non-matrix) targets pass through unchanged.
+# Patterns REQUIRE a matrix anchor so a plain "Submit for review" / "Search for
+# products" / "Submit button for X" can NEVER be hijacked into a matrix instruction. The
+# grid words are checkbox/option/radio/cell ONLY (NOT "button" — "X button for Y" is common
+# non-matrix); the bare "<col> for <row>" form must END in "question"/"row" (the Google-Forms
+# matrix phrasing) to match.
 _MATRIX_TARGET_PATTERNS = [
     # "the Rarely checkbox in the DRA - ... row"  /  "Rarely option for the DRA row"
-    re.compile(r"^(?:the\s+)?['\"]?(?P<col>.+?)['\"]?\s+(?:checkbox|option|radio|button|cell)\s+"
+    re.compile(r"^(?:the\s+)?['\"]?(?P<col>.+?)['\"]?\s+(?:checkbox|option|radio|cell)\s+"
                r"(?:in|for|on|under)\s+(?:the\s+)?(?:row\s+)?['\"]?(?P<row>.+?)['\"]?(?:\s+row)?$",
                re.I),
-    # "Rarely for DCA"  /  "Rarely for the DCA question"
-    re.compile(r"^['\"]?(?P<col>.+?)['\"]?\s+for\s+(?:the\s+)?['\"]?(?P<row>.+?)['\"]?(?:\s+question)?$",
-               re.I),
+    # "Rarely for DCA question"  /  "Rarely for the DCA row" — must end in question|row
+    re.compile(r"^['\"]?(?P<col>.+?)['\"]?\s+for\s+(?:the\s+)?['\"]?(?P<row>.+?)['\"]?\s+"
+               r"(?:question|row)$", re.I),
 ]
 
 
@@ -706,6 +711,12 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
         bb = content_bbox(ls)
         if bb:
             ls = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
+        elif ls.width > 80:
+            # content_bbox found nothing on a wide strip → likely a dark theme
+            # (bg=235 assumes dark-on-light). NOT a "safe" no-op: the untrimmed wide strip
+            # can dominate the image. Trace it loudly so a dark-theme regression is visible.
+            res.trace.append(f"WARN: left-gutter content_bbox empty on a {ls.width}px strip "
+                             "(dark theme?) — using untrimmed strip")
         left_strip = ls
     if cy0 > 0:
         th = min(cy0, max(40, int(crop.height * 0.45)))
