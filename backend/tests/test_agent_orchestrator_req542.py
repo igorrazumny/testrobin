@@ -45,6 +45,9 @@ def test_grid_click_feedback_is_confident():
     assert "fresh" in msg.lower() and "stale" in msg.lower()
     # softened: no "did not miss" overclaim; preserves a retry path for a genuine miss
     assert "retry" in msg.lower()
+    # REQ-544 Phase 2: a marker in the frame is a post-action indicator, NOT staleness
+    # (the persisting-reticle misread is what made the agent wander after the modal click).
+    assert "marker" in msg.lower()
 
 
 def test_record_click_result():

@@ -229,6 +229,8 @@ def _grid_click_feedback(x: int, y: int) -> str:
     return (f"click DISPATCHED at the pixel you selected ({x},{y}) — it executed "
             "at that exact grid-resolved coordinate. The screenshot you see NEXT is "
             "the FRESH page state immediately after this click; it is NOT stale. "
+            "Any marker/dot/circle you see in a screenshot is a post-action indicator "
+            "of where you clicked — it is NOT a sign the frame is old or pre-click. "
             "If the element/dialog you clicked is no longer present in that "
             "screenshot, your click dismissed/activated it and the action "
             "SUCCEEDED — call done(result=pass) if this completes the step; do NOT "
@@ -1318,38 +1320,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             gclick.frame_png, gclick.pixel[0], gclick.pixel[1])).decode()
                     except Exception:
                         last_marker_b64 = None
-                    _marker_shown = False
-                    _marker_gen = None
-                    # REQ-548 #4: the marker must use a SUB-STEP id (same namespace
-                    # as the generic captures), NOT the raw step_idx+1 — else its
-                    # show/marker_result/hide traffic races with the main loop's
-                    # own marker for this step on the shared WebSocket queue.
-                    _marker_sub = _gnext()
-                    try:
-                        mcx, mcy = _to_css(gclick.pixel[0], gclick.pixel[1],
-                                           image_width, image_height,
-                                           viewport_width, viewport_height)
-                        await ws_send(_build_show_marker_msg(_marker_sub, mcx, mcy, "GRID", 0))
-                        _marker_shown = True
-                        mres = await _wait_for_message("marker_result", _marker_sub,
-                                                       ws_receive_queue, timeout=3, run=run)
-                        if isinstance(mres, dict):
-                            _marker_gen = mres.get("generationId")
-                        await asyncio.sleep(0.6)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        logger.warning("REQ-545 step %d show-marker failed, non-fatal: %s",
-                                       step_idx + 1, exc)
-                    finally:
-                        if _marker_shown:
-                            try:
-                                await ws_send(_build_hide_marker_msg(_marker_sub, _marker_gen))
-                            except Exception as exc:
-                                # don't swallow silently — a stuck marker
-                                # is bad UX; surface it (No Silent Defaults).
-                                logger.warning("REQ-545 step %d hide-marker failed "
-                                               "(marker may persist): %s", step_idx + 1, exc)
+                    # REQ-544 Phase 2 (EVIDENCE-ONLY marker): do NOT send a LIVE
+                    # show_marker/hide_marker to the browser on the grid path. The grid
+                    # resolves the pixel deterministically (no REQ-052 confirm loop needs
+                    # it), so the live marker is purely cosmetic — and when its hide can't
+                    # resolve a generationId it PERSISTS, polluting the agent's next fresh
+                    # screenshot with a reticle the agent then reads as "stale/pre-click",
+                    # making it wander after a successful (e.g. modal-dismissing) click.
+                    # The where-we-clicked evidence is preserved by the `last_marker_b64`
+                    # overlay (_overlay_target_dot) above, shown on the saved report image.
 
                     if tool_name == "type_text":
                         # REQ-548 #5: focus-verify before typing. Click the
