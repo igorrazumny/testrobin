@@ -124,6 +124,17 @@ def test_parse_nav_prose_modal_keyword_guards_scroll():
     assert nav is not None and nav.overlay is True and nav.action == "SCROLL_DOWN"
 
 
+def test_scroll_y_from_capture_reads_nested_viewport():
+    # Live-retest bug 2026-06-04: screenshot_result nests scrollY at data.viewport.scrollY
+    # (content.js/background.js), but the orchestrator read top-level d['scrollY'] -> None
+    # -> first-frame anchor fail-loud aborted step 3. Lock the real payload shape.
+    assert gg.scroll_y_from_capture({"screenshot": "x", "viewport": {"scrollY": 850}}) == 850
+    assert gg.scroll_y_from_capture({"viewport": {"scrollY": 0}}) == 0        # top of page
+    assert gg.scroll_y_from_capture({"viewport": {}}) is None                  # genuinely absent
+    assert gg.scroll_y_from_capture({"scrollY": 42}) == 42                     # defensive fallback
+    assert gg.scroll_y_from_capture(None) is None
+
+
 @pytest.mark.parametrize("raw,expected", [
     (123, 123), (123.0, 123), ("00123", 123), (None, None),
     ("123.0", None), ("abc", None), ({}, None),

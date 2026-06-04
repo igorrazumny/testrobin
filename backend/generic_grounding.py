@@ -133,6 +133,22 @@ def coerce_scroll_y(value) -> int | None:
         return None
 
 
+def scroll_y_from_capture(payload: dict | None) -> int | None:
+    """Extract absolute scrollY from a screenshot_result payload. CONTRACT (content.js
+    + background.js): the message is {type:"screenshot_result", data:{screenshot,
+    viewport:{...,scrollY}}}, and `_wait_for_message` returns the unwrapped `data` dict
+    — so scrollY lives at payload['viewport']['scrollY'], NOT top-level (live-retest bug
+    2026-06-04: reading payload['scrollY'] gave None on every frame → the first-capture
+    anchor fail-loud aborted step 3). NOTE scroll_result nests scrollY DIFFERENTLY (at
+    data.scrollY top-level), which is why scrolling worked but capture didn't. Defensive
+    top-level fallback kept for robustness."""
+    d = payload or {}
+    vp = d.get("viewport")
+    if isinstance(vp, dict) and vp.get("scrollY") is not None:
+        return coerce_scroll_y(vp.get("scrollY"))
+    return coerce_scroll_y(d.get("scrollY"))      # defensive top-level fallback
+
+
 @dataclass
 class Tile:
     """A FULL viewport screenshot and the ABSOLUTE window.scrollY of its top. The

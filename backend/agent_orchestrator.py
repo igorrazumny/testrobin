@@ -31,7 +31,7 @@ from backend.orchestrator import (
 from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
-    GroundedClick, coerce_scroll_y, ground_target, scroll_outcome_from_result,
+    GroundedClick, ground_target, scroll_outcome_from_result, scroll_y_from_capture,
 )
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
@@ -161,11 +161,13 @@ async def _generic_capture(ws_send, ws_receive_queue, next_step, run,
         if "," in b:
             b = b.split(",", 1)[1]
         if b:
-            # REQ-549: return the ABSOLUTE window.scrollY alongside the frame —
-            # the AI-driven grounder keys tiles by scrollY. screenshot_result
-            # carries it (background.js metrics); coerce_scroll_y -> int or None
-            # (pure + unit-tested in test_generic_grounding).
-            return base64.b64decode(b), coerce_scroll_y((d or {}).get("scrollY"))
+            # REQ-549: return the ABSOLUTE window.scrollY alongside the frame — the
+            # grounder keys tiles by scrollY. screenshot_result nests it at
+            # data.viewport.scrollY (content.js/background.js); _wait_for_message
+            # returns the unwrapped `data`, so scroll_y_from_capture reads
+            # d['viewport']['scrollY']. Live-retest fix 2026-06-04: the prior
+            # d.get('scrollY') read top-level -> None -> first-frame anchor fail-loud.
+            return base64.b64decode(b), scroll_y_from_capture(d)
         logger.warning("REQ-545 %s: empty screenshot (attempt %d/%d), retrying",
                        label, att + 1, attempts)
         await asyncio.sleep(0.4)
