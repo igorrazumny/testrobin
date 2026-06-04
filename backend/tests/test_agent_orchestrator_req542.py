@@ -32,6 +32,23 @@ def test_req551_mutating_tools_never_retry():
     assert "scroll" not in ao._MUTATING_TOOLS and "wait" not in ao._MUTATING_TOOLS
 
 
+def test_req551_verify_outcome_retry_policy():
+    # the core safety state machine, as a pure function.
+    assert ao._verify_outcome("done_pass", "click") == "pass"
+    assert ao._verify_outcome("done_fail", "click") == "fail"
+    # retry verdict on a MUTATING action -> NEVER retry (would toggle/double-submit) -> fail
+    for m in ("click", "type_text", "navigate"):
+        assert ao._verify_outcome("retry", m) == "fail"
+    # retry verdict on a non-destructive scroll/wait -> loop back to ACT
+    assert ao._verify_outcome("retry", "scroll") == "retry"
+    assert ao._verify_outcome("retry", "wait") == "retry"
+    # a FAILED verify (verdict "" because the call/capture errored) is NOT a
+    # free re-act — a mutating action force-fails; only scroll/wait may retry.
+    assert ao._verify_outcome("", "click") == "fail"
+    assert ao._verify_outcome("", "scroll") == "retry"
+    assert ao._verify_outcome("garbage", "type_text") == "fail"
+
+
 def test_req551_prompts_format_cleanly():
     a = ao.ACT_PROMPT.format(step_text="Click the Rarely checkbox")
     assert "Click the Rarely checkbox" in a and "ONE action" in a

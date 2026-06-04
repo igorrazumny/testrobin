@@ -407,6 +407,26 @@ TOOLS = [
 # action tools — the model can only render a verdict, so it physically cannot
 # re-click and toggle off its own correct action (the structural fix).
 _MUTATING_TOOLS = frozenset({"click", "type_text", "navigate"})
+# Only these may loop back to ACT on a `retry` verdict (positive allow-list):
+# a mutating action (or any unexpected tool) is NEVER retried — a second click toggles a
+# checkbox OFF / double-submits. scroll/wait are non-destructive.
+_RETRYABLE_TOOLS = frozenset({"scroll", "wait"})
+
+
+def _verify_outcome(verdict: str, action_tool: str) -> str:
+    """REQ-551 retry policy as a PURE, testable function. Given the VERIFY verdict and the
+    ACT tool just executed, return 'pass' | 'fail' | 'retry'. done_pass→pass, done_fail→
+    fail; anything else (retry, OR an unparseable/missing verdict because the verify call
+    or capture FAILED) → 'retry' ONLY for a non-destructive scroll/wait, else 'fail'. So a
+    failed verify on a mutating action force-FAILS — it never silently re-acts on an
+    already-mutated state."""
+    if verdict == "done_pass":
+        return "pass"
+    if verdict == "done_fail":
+        return "fail"
+    return "retry" if action_tool in _RETRYABLE_TOOLS else "fail"
+
+
 ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] != "done"]
 VERIFY_TOOLS = [
     {"type": "function", "function": {
@@ -1588,85 +1608,82 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                 # ── REQ-551 VERIFY phase ── a SEPARATE model call with NO action tools
                 # (done_pass/done_fail/retry only) → the model PHYSICALLY cannot re-click
-                # and toggle off its own correct action. Judges the END-STATE.
+                # and toggle off its own correct action. Judges the FRESH END-STATE.
                 _vc = [0]
 
                 def _vnext():
                     _vc[0] += 1
                     return iteration * 1000 + _vc[0]
 
+                verify_b64 = None
                 try:
                     _vbytes, _ = await _generic_capture(
                         ws_send, ws_receive_queue, _vnext, run,
                         label=f"verify step {step_idx + 1}")
                     verify_b64 = base64.b64encode(_vbytes).decode()
+                    last_screenshot_b64 = verify_b64
                 except Exception as exc:
-                    logger.warning("Step %d verify capture failed (%s); using the ACT frame",
-                                   step_idx + 1, exc)
-                    verify_b64 = screenshot_b64
-                last_screenshot_b64 = verify_b64
-                vmessages = [
-                    {"role": "system",
-                     "content": VERIFY_PROMPT.format(step_text=safe_step, action=tool_name)},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": f"Did this action satisfy the step? Step: {safe_step}"},
-                        {"type": "image_url", "image_url": {
-                            "url": f"data:image/png;base64,{verify_b64}", "detail": "high"}},
-                    ]},
-                ]
-                try:
-                    def _call_verify():
-                        r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
-                                                max_completion_tokens=300, timeout=60)
-                        r.raise_for_status()
-                        return r.json()
-                    vdata = await asyncio.to_thread(_call_verify)
-                except Exception as exc:
-                    logger.warning("Step %d verify call failed (%s); retrying cycle",
-                                   step_idx + 1, exc)
-                    continue
-                vchoice = vdata.get("choices", [{}])[0].get("message", {})
-                vcalls = vchoice.get("tool_calls", [])
-                verdict = (vcalls[0].get("function", {}).get("name", "") if vcalls else "")
-                vargs = (_parse_tool_args_tolerant(
-                    vcalls[0].get("function", {}).get("arguments", "")) if vcalls else {}) or {}
-                vsummary = vargs.get("summary") or vargs.get("reason") or (vchoice.get("content") or "")
+                    # Do NOT fall back to the STALE pre-action frame — VERIFY
+                    # exists to judge the FRESH end-state. Leave it None; the policy below
+                    # then force-fails a mutating action (never re-acts on a mutated state).
+                    logger.warning("Step %d VERIFY capture failed: %s", step_idx + 1, exc)
+
+                verdict, vsummary = "", ""
+                if verify_b64 is not None:
+                    vmessages = [
+                        {"role": "system",
+                         "content": VERIFY_PROMPT.format(step_text=safe_step, action=tool_name)},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": f"Did this action satisfy the step? Step: {safe_step}"},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:image/png;base64,{verify_b64}", "detail": "high"}},
+                        ]},
+                    ]
+                    try:
+                        def _call_verify():
+                            r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
+                                                    max_completion_tokens=300, timeout=60)
+                            r.raise_for_status()
+                            return r.json()
+                        vdata = await asyncio.to_thread(_call_verify)
+                        vchoice = vdata.get("choices", [{}])[0].get("message", {})
+                        vcalls = vchoice.get("tool_calls", [])
+                        verdict = (vcalls[0].get("function", {}).get("name", "") if vcalls else "")
+                        vargs = (_parse_tool_args_tolerant(
+                            vcalls[0].get("function", {}).get("arguments", "")) if vcalls else {}) or {}
+                        vsummary = vargs.get("summary") or vargs.get("reason") or (vchoice.get("content") or "")
+                    except Exception as exc:
+                        # A verify-call failure must NOT silently `continue` (that
+                        # re-acts on a mutated state). Leave verdict "" → policy force-fails
+                        # a mutating action.
+                        logger.warning("Step %d VERIFY call failed: %s", step_idx + 1, exc)
+                else:
+                    vsummary = "VERIFY screenshot capture failed"
                 logger.info("Step %d VERIFY -> %s: %s",
                             step_idx + 1, verdict or "(none)", str(vsummary)[:120])
 
-                if verdict == "done_pass":
+                outcome = _verify_outcome(verdict, tool_name)   # pure policy
+                _evidence_b64 = verify_b64 or last_screenshot_b64
+                if outcome == "pass":
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.PASSED, on_step_complete, verify_b64, vsummary,
+                                 StepStatus.PASSED, on_step_complete, _evidence_b64, vsummary,
                                  verification_method="agent_done_pass",
                                  marker_screenshot_b64=last_marker_b64)
                     completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
                     step_done = True
                     break
-                if verdict == "done_fail":
+                if outcome == "fail":
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, verify_b64, vsummary,
+                                 StepStatus.FAILED, on_step_complete, _evidence_b64, vsummary,
                                  verification_method="agent_done_fail",
                                  marker_screenshot_b64=last_marker_b64)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
-                    run.status_message = f"Step {step_idx + 1} failed: {vsummary}"
+                    run.status_message = (f"Step {step_idx + 1} not verified ({tool_name}): "
+                                          f"{vsummary}")
                     step_done = True
                     break
-                # verdict == "retry" (or unparseable): NEVER retry a MUTATING action — a
-                # second click toggles a checkbox OFF / double-submits → force fail. Only
-                # scroll/wait may loop back to ACT (bounded by the cycle range).
-                if tool_name in _MUTATING_TOOLS:
-                    _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, verify_b64, vsummary,
-                                 verification_method="agent_done_fail",
-                                 marker_screenshot_b64=last_marker_b64)
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                    run.status = RunStatus.ABORTED
-                    run.status_message = (f"Step {step_idx + 1}: mutating action not verified, "
-                                          f"unsafe to retry: {vsummary}")
-                    step_done = True
-                    break
-                # non-mutating (scroll/wait) → loop back to ACT.
+                # outcome == "retry" — only a non-destructive scroll/wait reaches here.
                 continue
 
             else:
