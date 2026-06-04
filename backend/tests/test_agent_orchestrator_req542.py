@@ -50,6 +50,22 @@ def test_grid_click_feedback_is_confident():
     assert "marker" in msg.lower()
 
 
+def test_generic_grid_path_sends_no_live_marker():
+    # REQ-544 Phase 2: the generic/grid click branch must NOT send a live
+    # show_marker (evidence-only — a persisting reticle made the agent misread its fresh
+    # frame as stale and wander after a successful click). Source-level lock: the inline
+    # branch in agent_execute_run isn't async-harnessed, so assert the live-marker call is
+    # absent from that branch (and the EVIDENCE-ONLY rationale is present).
+    import inspect
+    src = inspect.getsource(ao.agent_execute_run)
+    start = src.index("if used_generic:")
+    end = src.index("and not used_generic")        # start of the dormant REQ-542 grid path
+    generic_branch = src[start:end]
+    assert "_build_show_marker_msg" not in generic_branch
+    assert "EVIDENCE-ONLY" in generic_branch
+    assert "_overlay_target_dot" in generic_branch  # evidence overlay IS kept
+
+
 def test_record_click_result():
     # REQ-544: confident feedback only on a grid click that DISPATCHED (allow-list);
     # failures/timeouts and non-grid clicks keep the raw result.
