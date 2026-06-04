@@ -93,3 +93,76 @@ def test_render_grid_returns_cell_dims():
     im, cw, ch = gr.render_grid(Image.new("RGB", (1200, 1300)), 12, 13, (0, 90, 255), (0, 0, 0))
     assert im.size == (1200, 1300)
     assert abs(cw - 100) < 1 and abs(ch - 100) < 1
+
+
+# --- REQ-552 skip-numbered named-cell zoom -------------------------------
+
+def test_skip_label_and_format():
+    assert gr.skip_label(7, 0) == 70
+    assert gr.skip_label(7, 2) == 72
+    assert gr.skip_label(11, 3) == 113
+    assert gr.format_skip_cell(7, 2, 11, 3) == "X72Y113"
+
+
+def test_skip_label_rejects_two_digit_sub():
+    import pytest
+    with pytest.raises(ValueError):
+        gr.skip_label(7, 10)
+
+
+def test_parse_skip_cell_roundtrip():
+    # crop spans coarse cols 6..8, rows 10..12, 4 fine each
+    got = gr.parse_skip_cell("X72Y113", 6, 3, 10, 3, 4)
+    assert got == {"col_coarse": 7, "col_sub": 2, "row_coarse": 11, "row_sub": 3}
+
+
+def test_parse_skip_cell_chatty_last_wins():
+    # an example token in reasoning must not hijack the real answer
+    got = gr.parse_skip_cell("e.g. X60Y100 — but the target is at X72Y113", 6, 3, 10, 3, 4)
+    assert got == {"col_coarse": 7, "col_sub": 2, "row_coarse": 11, "row_sub": 3}
+
+
+def test_parse_skip_cell_out_of_range_is_none():
+    # coarse col 9 outside the 6..8 crop -> clean miss, not a wrong click
+    assert gr.parse_skip_cell("X90Y110", 6, 3, 10, 3, 4) is None
+    # sub-offset 5 >= fine_per_coarse 4 -> miss
+    assert gr.parse_skip_cell("X75Y110", 6, 3, 10, 3, 4) is None
+    assert gr.parse_skip_cell("no cell here", 6, 3, 10, 3, 4) is None
+
+
+def test_skip_cell_to_crop_px_center():
+    # 3 coarse cols x 3 coarse rows, 4 fine each -> 12x12 fine over a 120x120 crop
+    # => fine cell 10x10. Cell X72Y113 = global col7/sub2, row11/sub3.
+    # fcol = (7-6)*4+2 = 6 ; frow = (11-10)*4+3 = 7
+    cw = ch = 10.0
+    x, y = gr.skip_cell_to_crop_px(7, 2, 11, 3, 6, 10, cw, ch, 4)
+    assert x == (6 + 0.5) * 10.0
+    assert y == (7 + 0.5) * 10.0
+
+
+def test_render_skip_zoom_grid_shape_and_geometry():
+    crop = Image.new("RGB", (120, 120), (240, 240, 240))
+    img, cw, ch, pad = gr.render_skip_zoom_grid(crop, 6, 3, 10, 3, 4, (0, 90, 255), (255, 255, 255), pad=26)
+    assert img.size == (120 + 52, 120 + 52)            # padded both sides
+    assert abs(cw - 10.0) < 1e-6 and abs(ch - 10.0) < 1e-6  # 120 / (3*4) fine cells
+    assert pad == 26
+
+
+def test_render_skip_zoom_grid_rejects_bad_fine():
+    import pytest
+    crop = Image.new("RGB", (60, 60), (255, 255, 255))
+    with pytest.raises(ValueError):
+        gr.render_skip_zoom_grid(crop, 0, 2, 0, 2, 10, (0, 90, 255), (255, 255, 255))
+
+
+def test_compose_gutters_dimensions():
+    body = Image.new("RGB", (200, 150), (255, 255, 255))
+    left = Image.new("RGB", (40, 999), (200, 200, 200))    # row labels (height resized)
+    top = Image.new("RGB", (999, 30), (180, 180, 180))     # col headers (width resized)
+    out = gr.compose_gutters(body, left, top)
+    assert out.size == (200 + 40, 150 + 30)
+
+
+def test_compose_gutters_handles_missing_strips():
+    body = Image.new("RGB", (100, 100), (255, 255, 255))
+    assert gr.compose_gutters(body, None, None).size == (100, 100)
