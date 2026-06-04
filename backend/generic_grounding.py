@@ -598,13 +598,15 @@ async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
 
 def _zoom_messages(gridded: Image.Image, zc: int, zr: int, target: str) -> list[dict]:
     """Level-2 zoom prompt: a finer grid over the located cell's neighborhood. The model
-    names ONE fine cell on the target — no pixels (mechanic 8)."""
+    names ONE fine cell on the target — no pixels (mechanic 8). NOTE: do NOT claim the
+    target is centered — an edge-clamped crop can push it off-center, and
+    asserting 'center' would bias the model away from the real target."""
     last_col = index_to_col_label(zc - 1)
-    q = (f"This is a ZOOMED-IN close-up centered on a target you already located on the "
-         f"page. It has a fine grid: columns A-{last_col} left-to-right, rows 1-{zr} top-to-"
-         f"bottom. Find the target: {target}. It is at or near the CENTER of this close-up. "
-         "Reply with ONLY the single grid cell whose center is exactly on the target "
-         "(e.g. 'C4'). If you genuinely cannot see it here, reply NONE.")
+    q = (f"This is a ZOOMED-IN close-up of the area around a target you already located "
+         f"on the page. It has a fine grid: columns A-{last_col} left-to-right, rows 1-{zr} "
+         f"top-to-bottom. Find the target: {target}. Reply with ONLY the single grid cell "
+         "whose center is exactly on the target (e.g. 'C4'). If you genuinely cannot see "
+         "it in this close-up, reply NONE.")
     return [{"role": "user", "content": [
         {"type": "text", "text": q},
         {"type": "image_url",
@@ -634,13 +636,23 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     zc, zr = _cfg(cfg, "zoom_cols"), _cfg(cfg, "zoom_rows")
     color, outline = pick_contrasting_color(crop)
     gridded, zcw, zch = render_grid(crop, zc, zr, color, outline)   # local A1.. fine grid
-    res.calls += 1
-    reply = await call_model(_zoom_messages(gridded, zc, zr, target))
-    ans = parse_answer(reply, zc, zr)
-    res.trace.append(f"zoom crop=({cx0},{cy0},{cx1},{cy1}) grid={zc}x{zr} "
-                     f"reply={reply!r} -> {ans}")
+    # don't fail loud on the first
+    # un-parseable zoom reply — bounded re-ask. parse_answer is already tolerant of chatty
+    # text ("it's F6"); the retry covers a transient NONE / no-cell reply.
+    msgs = _zoom_messages(gridded, zc, zr, target)
+    retries = _cfg(cfg, "max_parse_retries")
+    ans, reply = None, ""
+    for attempt in range(retries + 1):
+        res.calls += 1
+        reply = await call_model(msgs)
+        ans = parse_answer(reply, zc, zr)
+        res.trace.append(f"zoom attempt={attempt} crop=({cx0},{cy0},{cx1},{cy1}) "
+                         f"grid={zc}x{zr} reply={reply!r} -> {ans}")
+        if ans and "cell" in ans:
+            break
     if not ans or "cell" not in ans:
-        res.fail = f"zoom: model did not name a fine cell on the target (reply={reply!r})"
+        res.fail = (f"zoom: model did not name a fine cell on the target after "
+                    f"{retries + 1} tries (last reply={reply!r})")
         return res
     c, r = ans["cell"]
     px, py = cell_center_px(c, r, zcw, zch)                  # fine cell center in CROP space

@@ -25,6 +25,13 @@ def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
+def _is_zoom(msgs) -> bool:
+    # the model is called for BOTH the Level-1 nav and the Level-2 zoom.
+    # Fakes route on this STABLE prompt marker (a deliberate test contract — if the zoom
+    # prompt wording changes, update here only). Centralized so it's not scattered.
+    return "ZOOMED-IN" in str(msgs)
+
+
 # small cfg so caps are cheap to hit; geometry: 240x260, 12 cols x 13 rows -> 20px cells
 CFG = {"coarse_cols": 12, "coarse_rows": 13, "max_nav": 4, "dedup_epsilon_px": 8}
 
@@ -62,7 +69,7 @@ class _Harness:
         # mechanic 8: the model is called for BOTH the Level-1 nav decision and the
         # Level-2 zoom. Route by the zoom prompt marker so nav replies stay scripted.
         self.model_calls += 1
-        if "ZOOMED-IN" in str(msgs):
+        if _is_zoom(msgs):
             self.zoom_calls += 1
             return self.zoom_reply
         r = self.replies[min(self.nav_calls, len(self.replies) - 1)]
@@ -173,11 +180,14 @@ def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
         return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=sy + 130)
 
     async def call_model(msgs):
-        return "F6" if "ZOOMED-IN" in str(msgs) else '{"overlay":false,"action":"CELL","cell":"C5"}'
+        return "F6" if _is_zoom(msgs) else '{"overlay":false,"action":"CELL","cell":"C5"}'
 
     res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert res.ok
-    assert abs((sy + res.pixel[1]) - (5 - 0.5) * 20) < 20    # within one cell of row-5 center
+    # assert the EXACT Level-2 zoom geometry (not a loose row check). C5 ->
+    # cell center (vx=50, vy=79); zoom crop ±1.5 cells = [20,80]x[49,109] (60x60); 12x12
+    # grid -> fine cell 5px; F6 (col5,row5) center (27.5,27.5) -> frame (20+27, 49+27).
+    assert res.pixel == (47, 76)
 
 
 def test_reposition_bottom_boundary_scrolls_down_not_up():
@@ -338,7 +348,7 @@ def test_ask_nav_plain_retry_before_clarify():
 
     async def call_model(msgs):
         seen.append(msgs)
-        if "ZOOMED-IN" in str(msgs):
+        if _is_zoom(msgs):
             return "F6"
         return next(replies)
 
@@ -437,7 +447,7 @@ def test_mid_nav_missing_scrollY_warns_drift():
     replies = iter(['{"action":"SCROLL_DOWN"}', '{"action":"CELL","cell":"C20"}'])
 
     async def call_model(msgs):
-        return "F6" if "ZOOMED-IN" in str(msgs) else next(replies)
+        return "F6" if _is_zoom(msgs) else next(replies)
 
     res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert any("drift" in t for t in res.trace)
