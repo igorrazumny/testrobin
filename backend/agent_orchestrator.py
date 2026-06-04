@@ -409,9 +409,11 @@ TOOLS = [
 _MUTATING_TOOLS = frozenset({"click", "type_text", "navigate"})
 # Only these may loop back to ACT on a `retry` verdict (positive allow-list):
 # a mutating action (or any unexpected tool) is NEVER retried — a second click toggles a
-# checkbox OFF / double-submits. scroll/wait/skip are non-destructive (skip = no-op, so a
-# wrong skip can loop back to ACT to actually act).
-_RETRYABLE_TOOLS = frozenset({"scroll", "wait", "skip"})
+# checkbox OFF / double-submits. ONLY scroll/wait are retryable: each changes what's on
+# screen, so a re-ACT sees a DIFFERENT state. `skip` is deliberately NOT here:
+# a skip leaves the screenshot UNCHANGED, so a skip↔retry disagreement would deadlock on
+# the identical state and burn the budget — a skip VERIFY won't confirm just FAILS.
+_RETRYABLE_TOOLS = frozenset({"scroll", "wait"})
 
 
 def _verify_outcome(verdict: str, action_tool: str) -> str:
@@ -1648,25 +1650,31 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                 "url": f"data:image/png;base64,{verify_b64}", "detail": "high"}},
                         ]},
                     ]
-                    try:
-                        def _call_verify():
-                            r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
-                                                    max_completion_tokens=300, timeout=60)
-                            r.raise_for_status()
-                            return r.json()
-                        vdata = await asyncio.to_thread(_call_verify)
-                        vchoice = vdata.get("choices", [{}])[0].get("message", {})
-                        vcalls = vchoice.get("tool_calls", [])
-                        verdict = (vcalls[0].get("function", {}).get("name", "") if vcalls else "")
-                        vargs = (_parse_tool_args_tolerant(
-                            vcalls[0].get("function", {}).get("arguments", "")) if vcalls else {}) or {}
-                        vsummary = vargs.get("summary") or vargs.get("reason") or (vchoice.get("content") or "")
-                    except Exception as exc:
-                        # A verify-call failure must NOT silently `continue` (that
-                        # re-acts on a mutated state). Leave verdict "" → policy force-fails
-                        # a mutating action. Keep a readable diagnostic.
-                        logger.warning("Step %d VERIFY call failed: %s", step_idx + 1, exc)
-                        vsummary = f"VERIFY call failed: {exc}"
+                    def _call_verify():
+                        r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
+                                                max_completion_tokens=300, timeout=60)
+                        r.raise_for_status()
+                        return r.json()
+                    # re-calling VERIFY is NON-mutating (the action already
+                    # happened), so retry the verify CALL on a transient API error instead
+                    # of letting one 502 kill the run. We NEVER re-ACT — only re-verify.
+                    # If all attempts fail, verdict stays "" → the policy force-fails a
+                    # mutating action.
+                    for _vatt in range(3):
+                        try:
+                            vdata = await asyncio.to_thread(_call_verify)
+                            vchoice = vdata.get("choices", [{}])[0].get("message", {})
+                            vcalls = vchoice.get("tool_calls", [])
+                            verdict = (vcalls[0].get("function", {}).get("name", "") if vcalls else "")
+                            vargs = (_parse_tool_args_tolerant(
+                                vcalls[0].get("function", {}).get("arguments", "")) if vcalls else {}) or {}
+                            vsummary = vargs.get("summary") or vargs.get("reason") or (vchoice.get("content") or "")
+                            break
+                        except Exception as exc:
+                            logger.warning("Step %d VERIFY call attempt %d/3 failed: %s",
+                                           step_idx + 1, _vatt + 1, exc)
+                            vsummary = f"VERIFY call failed after retries: {exc}"
+                            await asyncio.sleep(0.5)
                 else:
                     vsummary = "VERIFY screenshot capture failed"
                 logger.info("Step %d VERIFY -> %s: %s",

@@ -16,8 +16,9 @@ def test_req551_act_tools_exclude_done():
     names = {t["function"]["name"] for t in ao.ACT_TOOLS}
     assert "done" not in names
     assert {"click", "type_text", "scroll", "wait", "navigate", "skip", "stuck"} <= names
-    # skip is NON-mutating (no toggle risk) and retry-able (a wrong skip loops to ACT)
-    assert "skip" not in ao._MUTATING_TOOLS and "skip" in ao._RETRYABLE_TOOLS
+    # skip is NON-mutating, but NOT retryable: it leaves the screen unchanged,
+    # so a skip<->retry disagreement would deadlock — an unconfirmed skip just fails.
+    assert "skip" not in ao._MUTATING_TOOLS and "skip" not in ao._RETRYABLE_TOOLS
 
 
 def test_req551_verify_tools_are_verdict_only():
@@ -50,8 +51,18 @@ def test_req551_verify_outcome_retry_policy():
     assert ao._verify_outcome("", "click") == "fail"
     assert ao._verify_outcome("", "scroll") == "retry"
     assert ao._verify_outcome("garbage", "type_text") == "fail"
-    # skip (already-satisfied no-op) is retry-able: a wrong skip loops back to ACT
-    assert ao._verify_outcome("retry", "skip") == "retry"
+    # Skip is NOT retryable (would deadlock on the unchanged screen) -> a skip
+    # VERIFY won't confirm just fails.
+    assert ao._verify_outcome("retry", "skip") == "fail"
+
+
+def test_req551_execute_tool_skip_is_noop():
+    # The skip ACT tool is a pure no-op that returns "done" (then VERIFY judges
+    # the unchanged end-state). Locks that skip never dispatches a browser action.
+    import asyncio
+    out = asyncio.new_event_loop().run_until_complete(
+        ao._execute_tool("skip", {"reason": "already checked"}, None, None, None, 1))
+    assert out == "done"
 
 
 def test_req551_prompts_format_cleanly():
