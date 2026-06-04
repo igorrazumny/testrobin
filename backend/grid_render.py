@@ -360,6 +360,15 @@ def render_skip_zoom_grid(crop: Image.Image, col_coarse_lo: int, n_cols_coarse: 
     return canvas, cw, ch, pad
 
 
+def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | None:
+    """Bounding box (x0,y0,x1,y1) of non-background (darker than `bg`) content in
+    `im`, or None if blank. Used to tightly bound a label gutter to the actual text
+    (vision-only: the form's label column is the only dark content left of a matrix,
+    so this crops away the empty margin without knowing the layout)."""
+    mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
+    return mask.getbbox()
+
+
 def compose_gutters(body: Image.Image, left_strip: Image.Image | None,
                     top_strip: Image.Image | None) -> Image.Image:
     """REQ-552 matrix fix: paste the form's ROW-label column (left) and

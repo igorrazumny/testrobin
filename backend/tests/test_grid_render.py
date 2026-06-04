@@ -166,3 +166,14 @@ def test_compose_gutters_dimensions():
 def test_compose_gutters_handles_missing_strips():
     body = Image.new("RGB", (100, 100), (255, 255, 255))
     assert gr.compose_gutters(body, None, None).size == (100, 100)
+
+
+def test_content_bbox_finds_dark_region_and_blank_is_none():
+    blank = Image.new("RGB", (100, 80), (255, 255, 255))
+    assert gr.content_bbox(blank) is None
+    im = Image.new("RGB", (100, 80), (255, 255, 255))
+    for x in range(20, 40):
+        for y in range(10, 30):
+            im.putpixel((x, y), (0, 0, 0))
+    bb = gr.content_bbox(im)
+    assert bb is not None and bb[0] == 20 and bb[1] == 10 and bb[2] == 40 and bb[3] == 30

@@ -46,8 +46,8 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, col_label_to_index, compose_gutters, fit_no_resize, index_to_col_label,
-    parse_skip_cell, pick_contrasting_color, render_grid,
+    b64_png, col_label_to_index, compose_gutters, content_bbox, fit_no_resize,
+    index_to_col_label, parse_skip_cell, pick_contrasting_color, render_grid,
     render_skip_zoom_grid, skip_cell_to_crop_px,
 )
 
@@ -664,10 +664,25 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     gridded, zcw, zch, _pad = render_skip_zoom_grid(
         crop, col_lo, ncc, row_lo, nrc, fpc, color, outline)
     # REQ-552 matrix fix: carry the form's labels as gutters cropped from the SAME
-    # frame at the crop's Y range (row labels, left of the crop) and X range (column
-    # headers, above the crop). Absent/zero-size strips → no gutter (lone targets).
-    left_strip = im.crop((0, cy0, cx0, cy1)) if cx0 > 0 else None
-    top_strip = im.crop((cx0, 0, cx1, cy0)) if cy0 > 0 else None
+    # frame, tightly BOUNDED (vision-only) so they don't swallow the whole page. LEFT
+    # gutter = the crop's full Y range, narrowed to the row-label text via content_bbox
+    # (drops the empty left margin). TOP gutter = the nearest band ABOVE the crop
+    # (bounded height), trimmed to its content top so the column headers sit just above
+    # the body. Absent/blank strips → no gutter (lone targets need none).
+    left_strip = top_strip = None
+    if cx0 > 0:
+        ls = im.crop((0, cy0, cx0, cy1))
+        bb = content_bbox(ls)
+        if bb:
+            ls = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
+        left_strip = ls
+    if cy0 > 0:
+        th = min(cy0, max(40, int(crop.height * 0.45)))
+        ts = im.crop((cx0, cy0 - th, cx1, cy0))
+        bb = content_bbox(ts)
+        if bb:
+            ts = ts.crop((0, bb[1], ts.width, ts.height))
+        top_strip = ts
     model_img = compose_gutters(gridded, left_strip, top_strip)
     # Forgiving parse + bounded PLAIN retry:
     # a NONE reply is a legitimate "not in this close-up" miss, not a format error.
