@@ -269,6 +269,32 @@ def test_unparseable_nav_fails_loud_after_retries():
     assert h.model_calls == CFG.get("max_parse_retries", 2) + 1   # initial + retries
 
 
+def test_ask_nav_plain_retry_before_clarify():
+    # Attempt 0 = initial, attempt 1 = PLAIN retry (same prompt), attempt 2 =
+    # clarify (echoes the bad reply). Junk twice then valid exercises all three.
+    seen = []
+    replies = iter(['junk0', 'junk1', '{"overlay":false,"action":"CELL","cell":"C13"}'])
+
+    async def capture():
+        return _png(), 0
+
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=130)
+
+    async def call_model(msgs):
+        seen.append(msgs)
+        return next(replies)
+
+    async def refine(_c, _t):
+        return (5, 5)
+
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert res.ok
+    assert "not in the required format" not in str(seen[0])     # initial
+    assert "not in the required format" not in str(seen[1])     # PLAIN retry
+    assert "not in the required format" in str(seen[2])         # clarify
+
+
 def test_unparseable_reply_retries_then_succeeds():
     # REQ-549 mechanic 7: first reply is junk, the clarify retry returns valid JSON ->
     # grounds instead of failing loud on the first junk.
@@ -323,11 +349,20 @@ def test_yoyo_scroll_dedup_still_grounds():
     assert h.directions == ["down", "up"]
 
 
-def test_missing_scrollY_anchors_relative_origin():
+def test_missing_first_scrollY_fails_loud():
+    # No scrollY on the FIRST capture -> can't anchor the absolute grid ->
+    # fail loud (defaulting to 0 would mis-anchor every label = silent wrong clicks).
     h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], sy_none=True)
     res = _ground(h)
-    assert res.ok
-    assert any("relative origin" in t for t in res.trace)
+    assert not res.ok and res.fail and "anchor" in res.fail
+
+
+def test_parse_nav_string_false_overlay_is_false():
+    # LLMs emit stringly-typed booleans; "false" must not arm the guard.
+    nav = gg.parse_nav('{"overlay":"false","action":"SCROLL_DOWN"}', 12, 1, 20)
+    assert nav is not None and nav.overlay is False
+    nav2 = gg.parse_nav('{"overlay":"true","action":"SCROLL_DOWN"}', 12, 1, 20)
+    assert nav2.overlay is True
 
 
 def test_mid_nav_missing_scrollY_warns_drift():

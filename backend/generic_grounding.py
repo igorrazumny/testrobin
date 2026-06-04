@@ -233,6 +233,15 @@ def _extract_json(text: str) -> dict | None:
     return with_action[-1] if with_action else valid[-1]
 
 
+def _as_bool(v) -> bool:
+    """Truthiness that handles LLM stringly-typed JSON: the string "false" is FALSE,
+    not Python-truthy (bool("false") is True, which would falsely arm the
+    overlay guard and suppress legitimate scrolls)."""
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("true", "1", "yes")
+
+
 def _parse_cell(s: str, ccols: int, row_lo: int, row_hi: int) -> tuple[int, int] | None:
     """A "C11"-style token -> (col_idx 0-based, global_row 1-based), validated against
     the shown grid. None if absent or out of range."""
@@ -264,7 +273,7 @@ def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | 
     up = text.strip().upper()
 
     if data is not None:
-        overlay = bool(data.get("overlay"))
+        overlay = _as_bool(data.get("overlay"))      # "false" string -> False
         action = str(data.get("action") or "").strip().upper()
         if action not in _NAV_ACTIONS:
             action = ""
@@ -300,10 +309,13 @@ def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | 
     return NavDecision(overlay=overlay, action=action, cell=cell)
 
 
-def _clarify_messages(base: list[dict], last_reply: str, ccols: int, row_hi: int) -> list[dict]:
+def _clarify_messages(base: list[dict], last_reply: str, ccols: int,
+                      row_lo: int, row_hi: int) -> list[dict]:
     """Follow-up turn when the model's reply didn't parse: echo the bad reply back and
     restate the EXACT required format (REQ-549 mechanic 7 — showing the model its own
-    off-format output is more productive than a blind re-request)."""
+    off-format output is more productive than a blind re-request). The row range is the
+    ACTUALLY VISIBLE row_lo-row_hi (not 1-row_hi, which invited out-of-range
+    picks)."""
     last_col = index_to_col_label(ccols - 1)
     return base + [
         {"role": "assistant", "content": last_reply or "(empty)"},
@@ -311,7 +323,8 @@ def _clarify_messages(base: list[dict], last_reply: str, ccols: int, row_hi: int
             "Your previous reply was not in the required format. Reply with ONLY a JSON "
             'object: {"overlay": true|false, "action": "CELL"|"SCROLL_UP"|"SCROLL_DOWN"|'
             '"NOT_VISIBLE"|"AMBIGUOUS", "cell": "C11"}. Include "cell" only for CELL; it '
-            f"is a grid cell, column A-{last_col}, row 1-{row_hi}. No prose — just the JSON.")}]},
+            f"is a grid cell, column A-{last_col}, row {row_lo}-{row_hi}. No prose — just "
+            "the JSON.")}]},
     ]
 
 
@@ -319,14 +332,18 @@ async def _ask_nav(call_model: ModelFn, parts: list[tuple], ccols: int, row_lo: 
                    row_hi: int, target: str, retries: int, trace: list[str],
                    cur: int) -> "tuple[NavDecision | None, int]":
     """Ask the model for the nav decision, FORGIVINGLY (REQ-549 mechanic 7): on an
-    unparseable reply, RE-ASK rather than fail loud — a plain retry then a clarify turn
-    that echoes the bad reply + restates the format, up to `retries`. Returns
-    (NavDecision or None after all attempts, model_calls_used)."""
+    unparseable reply, RE-ASK rather than fail loud — first a PLAIN retry (re-send the
+    same prompt), THEN clarify turns that echo the bad reply + restate the format,
+    up to `retries`. Returns (NavDecision or None after all attempts, calls_used)."""
     base = _nav_messages(parts, ccols, row_lo, row_hi, target)
     last_reply = ""
     calls = 0
     for attempt in range(retries + 1):
-        msgs = base if attempt == 0 else _clarify_messages(base, last_reply, ccols, row_hi)
+        # attempt 0 = initial, attempt 1 = plain retry (same prompt), attempt >=2 = clarify.
+        if attempt <= 1:
+            msgs = base
+        else:
+            msgs = _clarify_messages(base, last_reply, ccols, row_lo, row_hi)
         reply = await call_model(msgs)
         calls += 1
         nav = parse_nav(reply, ccols, row_lo, row_hi)
@@ -391,10 +408,14 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     vw, vh = im0.size
     cell_w, cell_h = vw / ccols, vh / crows
     if sy is None:
-        # No scrollY from the capture: anchor a relative origin at the current view
-        # (loud — labels are then relative, not absolute, but stay consistent).
-        sy = 0
-        res.trace.append("WARN: first capture had no scrollY; anchoring relative origin at 0")
+        # The FIRST capture is the anchor for the absolute-scrollY continuous
+        # grid. Defaulting to 0 when the page is actually mid-scroll would mis-anchor
+        # EVERY floor-based row label -> silently wrong clicks. Fail loud (No Silent
+        # Defaults). Mid-navigation None is still absorbed by dy-delta (we have an
+        # anchor by then); only the first frame is unrecoverable.
+        res.fail = ("first capture returned no scrollY — cannot anchor the continuous grid "
+                    "to absolute document-Y (would risk silently wrong clicks); fail loud")
+        return res
     cur = int(sy)                                # current_live_scrollY
     tiles: dict[int, Tile] = {}
 
