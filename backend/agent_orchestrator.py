@@ -1610,12 +1610,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 step_actions.append((tool_name, tool_args,
                                      _record_click_result(grid_clicked, grid_click_xy, tool_result)))
 
-                # REQ-551: transport error (the action didn't even dispatch) → retry
-                # this cycle (non-destructive — the action did not take effect).
+                # REQ-551: do NOT `continue` on a transport error. A click may
+                # have ALREADY mutated the DOM even though its result timed out, and a blind
+                # re-ACT (same screenshot, no new frame) would re-click = a double-click,
+                # defeating the whole invariant. ALWAYS fall through to VERIFY, which judges
+                # the ACTUAL end-state — and the mutating-no-retry policy fails safely if the
+                # action truly did not dispatch (VERIFY sees no change → mutating → fail).
                 if tool_result in ("timeout", "failed"):
-                    logger.warning("Step %d cycle %d: %s transport error: %s",
+                    logger.warning("Step %d cycle %d: %s transport result=%s — verifying actual state",
                                    step_idx + 1, attempt + 1, tool_name, tool_result)
-                    continue
 
                 # ── REQ-551 VERIFY phase ── a SEPARATE model call with NO action tools
                 # (done_pass/done_fail/retry only) → the model PHYSICALLY cannot re-click
@@ -1651,8 +1654,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         ]},
                     ]
                     def _call_verify():
+                        # 500 (match ACT) — a reasoning model (Opus) can spend
+                        # tokens thinking before the tool call; 300 risked truncating the
+                        # verdict to empty → a spurious force-fail on the strict policy.
                         r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
-                                                max_completion_tokens=300, timeout=60)
+                                                max_completion_tokens=500, timeout=60)
                         r.raise_for_status()
                         return r.json()
                     # re-calling VERIFY is NON-mutating (the action already
