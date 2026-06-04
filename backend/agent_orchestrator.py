@@ -1260,20 +1260,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         return await asyncio.wait_for(
                             asyncio.to_thread(_gcall_sync, msgs), timeout=90)
 
-                    def _grefine_sync(crop_png, tgt):
-                        # REQ-548 #1: resolve the precise pixel with the PROVEN
-                        # REQ-542 grounder (circuit breaker / WRONG_REGION redo /
-                        # convergence) on the column-constrained crop — NOT a
-                        # reimplemented single-pass. Returns (x,y) in CROP space.
-                        gres = locate_click_target(crop_png, tgt, _gcall_sync)
-                        return gres.pixel if (gres and gres.ok) else None
-
-                    async def _grefine(crop_png, tgt):
-                        return await asyncio.wait_for(
-                            asyncio.to_thread(_grefine_sync, crop_png, tgt), timeout=120)
-
+                    # REQ-549 mechanic 8 (NEVER pixels): the REQ-542 pixel-refine
+                    # hand-off (`_grefine`/locate_click_target) is GONE. Precision now
+                    # comes from the Level-2 grid ZOOM inside ground_target, which uses
+                    # the same `_gcall` model — no separate pixel grounder.
                     try:
-                        gclick = await ground_target(_gcap, _gscroll, _gcall, _grefine, generic_target)
+                        gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
                     except asyncio.CancelledError:
                         raise
                     except asyncio.TimeoutError:

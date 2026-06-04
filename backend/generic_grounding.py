@@ -46,8 +46,8 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, col_label_to_index, fit_no_resize, index_to_col_label,
-    pick_contrasting_color, render_grid,
+    b64_png, cell_center_px, col_label_to_index, fit_no_resize, index_to_col_label,
+    parse_answer, pick_contrasting_color, render_grid,
 )
 
 DEFAULTS: dict = {
@@ -59,19 +59,21 @@ DEFAULTS: dict = {
     # (no max_images: max_nav+1 bounds the tile/image count directly — REQ-549)
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
-    # the column-constrained crop handed to REQ-542: ±crop_cols_half cols (narrow in
-    # x = the column constraint) x ±crop_rows_half rows (taller for context).
-    "crop_cols_half": 1.5,
-    "crop_rows_half": 3.0,
+    # mechanic 8 Level-2 grid zoom: crop a ±zoom_cells_half-cell neighborhood around the
+    # located Level-1 cell (tolerates a ±1-cell Level-1 error + gives context), overlay a
+    # FINER zoom_cols x zoom_rows grid, ask the SAME model for the precise cell. NEVER
+    # pixels — the model only names grid cells; we click the fine cell's center.
+    "zoom_cells_half": 1.5,
+    "zoom_cols": 12,
+    "zoom_rows": 12,
 }
 
 # Capture returns (png, absolute scrollY|None). Scroll takes a direction and returns
-# a ScrollOutcome. call_model takes chat messages -> text. refine resolves the exact
-# pixel via REQ-542 on a column-constrained crop (returns (x,y) in CROP space or None).
+# a ScrollOutcome. call_model takes chat messages -> text (used for BOTH the Level-1 nav
+# decision and the Level-2 grid zoom — mechanic 8, no pixel refiner anymore).
 CaptureFn = Callable[[], Awaitable["tuple[bytes, int | None]"]]
 ScrollFn = Callable[[str], Awaitable["ScrollOutcome"]]
 ModelFn = Callable[[list[dict]], Awaitable[str]]
-RefineFn = Callable[[bytes, str], Awaitable["tuple[int, int] | None"]]
 
 
 def _cfg(cfg: dict | None, key: str):
@@ -406,13 +408,13 @@ def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
 # ── the AI-driven grounding loop ─────────────────────────────────────────────
 
 async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
-                        refine: "RefineFn", target: str,
-                        cfg: dict | None = None) -> GroundedClick:
-    """End-to-end generic grounding (REQ-549). AI-driven incremental mosaic: start
-    from the current view, let the model scroll toward the target, ground the global
-    cell on the continuous grid, then hand a column-constrained crop to the proven
-    REQ-542 grounder (`refine`) for the exact pixel. Returns the pixel in the final
-    live FRAME's space. Same signature as REQ-548 so the orchestrator is unchanged."""
+                        target: str, cfg: dict | None = None) -> GroundedClick:
+    """End-to-end generic grounding (REQ-549, mechanic 8 — GRID ONLY, NEVER pixels).
+    AI-driven incremental mosaic: start from the current view, let the model scroll
+    toward the target, locate the global CELL on the continuous grid (Level-1), then a
+    Level-2 grid ZOOM (a finer grid over that cell's neighborhood) for the precise click.
+    No REQ-542/pixel refiner — the model only ever names grid cells. Returns the click
+    pixel in the final live FRAME's space."""
     res = GroundedClick()
     ccols, crows = _cfg(cfg, "coarse_cols"), _cfg(cfg, "coarse_rows")
     max_nav = _cfg(cfg, "max_nav")
@@ -546,15 +548,15 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
 
             # Stale-cur drift: vy is recomputed against the FRESH capture's
             # scrollY (fsy), not the stale `cur` used for the in_view decision — so a
-            # scroll shift between the decision and the capture is reflected here. If
-            # the target left the frame entirely -> fail loud below; a sub-band shift
-            # is absorbed by _refine_pixel's ±crop_rows_half-tall crop handed to REQ-542.
+            # scroll shift between the decision and the capture is reflected here. If the
+            # target left the frame entirely -> fail loud below; a sub-cell shift is
+            # absorbed by the Level-2 zoom's neighborhood crop.
             vy = abs_y - fsy
             vx = abs_x
             if not (0 <= vy < vh):
                 res.fail = f"target row not in frame after positioning (vy={vy:.0f}, vh={vh})"
                 return res
-            return await _refine_pixel(refine, fpng, vx, vy, cell_w, cell_h, target, res, cfg)
+            return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg)
 
         res.fail = f"unknown navigation action {nav.action!r}"
         return res
@@ -594,33 +596,74 @@ async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
     return (cur <= target_y < cur + vh), cur, (last or await capture()), budget
 
 
-async def _refine_pixel(refine: "RefineFn", frame: bytes, vx: float, vy: float,
-                        cell_w: float, cell_h: float, target: str,
-                        res: GroundedClick, cfg: dict | None) -> GroundedClick:
-    """Hand a COLUMN-CONSTRAINED crop of `frame` (narrow in x = the column lock, taller
-    in y for context) around the coarse point to the proven REQ-542 grounder for the
-    exact pixel, then map it back to frame space (REQ-548 hand-off)."""
+def _zoom_messages(gridded: Image.Image, zc: int, zr: int, target: str) -> list[dict]:
+    """Level-2 zoom prompt: a finer grid over the located cell's neighborhood. The model
+    names ONE fine cell on the target — no pixels (mechanic 8). NOTE: do NOT claim the
+    target is centered — an edge-clamped crop can push it off-center, and
+    asserting 'center' would bias the model away from the real target."""
+    last_col = index_to_col_label(zc - 1)
+    q = (f"This is a ZOOMED-IN close-up of the area around a target you already located "
+         f"on the page. It has a fine grid: columns A-{last_col} left-to-right, rows 1-{zr} "
+         f"top-to-bottom. Find the target: {target}. Reply with ONLY the single grid cell "
+         "whose center is exactly on the target (e.g. 'C4'). If you genuinely cannot see "
+         "it in this close-up, reply NONE.")
+    return [{"role": "user", "content": [
+        {"type": "text", "text": q},
+        {"type": "image_url",
+         "image_url": {"url": f"data:image/png;base64,{b64_png(gridded)}", "detail": "high"}},
+    ]}]
+
+
+async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
+                       cell_w: float, cell_h: float, target: str,
+                       res: GroundedClick, cfg: dict | None) -> GroundedClick:
+    """Mechanic 8 (NEVER pixels) — Level-2 grid ZOOM. The Level-1 continuous grid
+    located the cell at (vx,vy); crop a small ±zoom_cells_half-cell neighborhood around
+    it, overlay a FINER grid, and ask the SAME model which fine cell is on the target.
+    The fine cell's CENTER is the click point. This gives checkbox-level precision while
+    keeping each grid easy to read, and corrects a ±1-cell Level-1 error. The only pixel
+    is the deterministic cell-center→coordinate translation (NOT model pixel grounding)."""
     im = Image.open(io.BytesIO(frame)).convert("RGB")
     W, H = im.size
-    hw = cell_w * _cfg(cfg, "crop_cols_half")
-    hh = cell_h * _cfg(cfg, "crop_rows_half")
+    half = _cfg(cfg, "zoom_cells_half")
+    hw, hh = cell_w * half, cell_h * half
     cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((cx0, cy0, cx1, cy1))
-    if crop.width < 2 or crop.height < 2:
-        res.fail = "refine: empty crop region"
+    zc, zr = _cfg(cfg, "zoom_cols"), _cfg(cfg, "zoom_rows")
+    # the crop must be big enough for the fine grid to be renderable/legible
+    # (>= ~2px per fine cell), else fail loud — a sub-grid crop (e.g. a pathological edge
+    # clamp) can't carry a usable zoom. The normal crop is ~3 cells (~hundreds of px).
+    if crop.width < 2 * zc or crop.height < 2 * zr:
+        res.fail = (f"zoom: crop {crop.width}x{crop.height} too small for a {zc}x{zr} fine "
+                    "grid (edge-clamped/degenerate) — fail loud")
         return res
-    buf = io.BytesIO()
-    crop.save(buf, format="PNG")
-    res.calls += 1
-    cell = await refine(buf.getvalue(), target)       # (x,y) in CROP space via REQ-542
-    if cell is None:
-        res.fail = "refine: REQ-542 grounder did not resolve a pixel in the crop"
+    color, outline = pick_contrasting_color(crop)
+    gridded, zcw, zch = render_grid(crop, zc, zr, color, outline)   # local A1.. fine grid
+    # don't fail loud on the
+    # first un-parseable zoom reply — bounded PLAIN retry (NOT the nav's clarify turn).
+    # A "NONE" reply means "the target isn't in this close-up" — a legitimate miss, not a
+    # format error — so echoing "your format was wrong" (a clarify turn) would mis-message
+    # it; and parse_answer already tolerates chatty
+    # text ("it's F6"); the retry covers a transient NONE / no-cell reply.
+    msgs = _zoom_messages(gridded, zc, zr, target)
+    retries = _cfg(cfg, "max_parse_retries")
+    ans, reply = None, ""
+    for attempt in range(retries + 1):
+        res.calls += 1
+        reply = await call_model(msgs)
+        ans = parse_answer(reply, zc, zr)
+        res.trace.append(f"zoom attempt={attempt} crop=({cx0},{cy0},{cx1},{cy1}) "
+                         f"grid={zc}x{zr} reply={reply!r} -> {ans}")
+        if ans and "cell" in ans:
+            break
+    if not ans or "cell" not in ans:
+        res.fail = (f"zoom: model did not name a fine cell on the target after "
+                    f"{retries + 1} tries (last reply={reply!r})")
         return res
-    if not (0 <= cell[0] < crop.width and 0 <= cell[1] < crop.height):
-        res.fail = f"refine: pixel {tuple(cell)} out of crop bounds {crop.width}x{crop.height}"
-        return res
-    res.pixel = (cx0 + int(cell[0]), cy0 + int(cell[1]))   # crop -> frame
+    c, r = ans["cell"]
+    px, py = cell_center_px(c, r, zcw, zch)                  # fine cell center in CROP space
+    res.pixel = (cx0 + int(px), cy0 + int(py))             # crop -> frame
     res.frame_png = frame
-    res.trace.append(f"refine(REQ-542) crop=({cx0},{cy0},{cx1},{cy1}) cell={cell} -> pixel={res.pixel}")
+    res.trace.append(f"zoom cell=({c},{r}) -> pixel={res.pixel}")
     return res

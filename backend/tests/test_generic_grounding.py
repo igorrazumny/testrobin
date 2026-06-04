@@ -25,23 +25,32 @@ def _run(coro):
     return asyncio.new_event_loop().run_until_complete(coro)
 
 
+def _is_zoom(msgs) -> bool:
+    # the model is called for BOTH the Level-1 nav and the Level-2 zoom.
+    # Fakes route on this STABLE prompt marker (a deliberate test contract — if the zoom
+    # prompt wording changes, update here only). Centralized so it's not scattered.
+    return "ZOOMED-IN" in str(msgs)
+
+
 # small cfg so caps are cheap to hit; geometry: 240x260, 12 cols x 13 rows -> 20px cells
 CFG = {"coarse_cols": 12, "coarse_rows": 13, "max_nav": 4, "dedup_epsilon_px": 8}
 
 
 class _Harness:
-    """Scriptable capture/scroll/model/refine fakes sharing a scrollY."""
+    """Scriptable capture/scroll/model fakes sharing a scrollY (mechanic 8: the model
+    call serves both the Level-1 nav and the Level-2 zoom; no separate refiner)."""
     def __init__(self, replies, *, sy0=0, sy_none=False, step_px=130,
-                 refine_xy=(5, 5), no_move=False):
+                 zoom_reply="F6", no_move=False):
         self.sy = sy0
         self.sy_none = sy_none
         self.step_px = step_px
-        self.refine_xy = refine_xy
+        self.zoom_reply = zoom_reply       # mechanic 8: Level-2 zoom answer (a fine cell)
         self.no_move = no_move
         self.replies = list(replies)
         self.model_calls = 0
+        self.nav_calls = 0
+        self.zoom_calls = 0
         self.scroll_calls = 0
-        self.refine_calls = 0
         self.directions = []
 
     async def capture(self):
@@ -58,17 +67,19 @@ class _Harness:
                              scroll_y=self.sy)
 
     async def call_model(self, msgs):
-        r = self.replies[min(self.model_calls, len(self.replies) - 1)]
+        # mechanic 8: the model is called for BOTH the Level-1 nav decision and the
+        # Level-2 zoom. Route by the zoom prompt marker so nav replies stay scripted.
         self.model_calls += 1
+        if _is_zoom(msgs):
+            self.zoom_calls += 1
+            return self.zoom_reply
+        r = self.replies[min(self.nav_calls, len(self.replies) - 1)]
+        self.nav_calls += 1
         return r
-
-    async def refine(self, crop_png, target):
-        self.refine_calls += 1
-        return self.refine_xy
 
 
 def _ground(h):
-    return _run(gg.ground_target(h.capture, h.scroll, h.call_model, h.refine,
+    return _run(gg.ground_target(h.capture, h.scroll, h.call_model,
                                  "the Rarely checkbox", cfg=CFG))
 
 
@@ -157,10 +168,10 @@ def test_grid_tile_floor_anchors_labels_to_scrollY():
 
 
 def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
-    # a tile starting mid-cell (frac=11 > cell_h/2=10) must still ground the
-    # row the model picked — no off-by-one between the painted label and ground_target's
-    # absolute mapping. refine returns the crop CENTER, so the final pixel maps back to
-    # the chosen cell's center; assert sy + pixel_y == the absolute center of that row.
+    # Mechanic 8: a tile starting mid-cell (frac=11 > cell_h/2=10) must still
+    # ground the row the model picked — no off-by-one. Level-1 picks C5; the Level-2 zoom
+    # centers on that cell, so the click lands within ONE cell of row 5's center
+    # (abs-Y 90), i.e. NOT off by a whole row.
     sy = 11   # cell_h=20 -> base_row=0, frac=11 (> half a cell)
 
     async def capture():
@@ -169,16 +180,15 @@ def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
     async def scroll(_d):
         return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=sy + 130)
 
-    async def call_model(_m):
-        return '{"overlay":false,"action":"CELL","cell":"C5"}'
+    async def call_model(msgs):
+        return "F6" if _is_zoom(msgs) else '{"overlay":false,"action":"CELL","cell":"C5"}'
 
-    async def refine(crop_png, _t):
-        im = Image.open(io.BytesIO(crop_png))
-        return (im.width // 2, im.height // 2)        # crop center
-
-    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert res.ok
-    assert abs((sy + res.pixel[1]) - (5 - 0.5) * 20) <= 2    # row 5 center = abs-Y 90
+    # assert the EXACT Level-2 zoom geometry (not a loose row check). C5 ->
+    # cell center (vx=50, vy=79); zoom crop ±1.5 cells = [20,80]x[49,109] (60x60); 12x12
+    # grid -> fine cell 5px; F6 (col5,row5) center (27.5,27.5) -> frame (20+27, 49+27).
+    assert res.pixel == (47, 76)
 
 
 def test_reposition_bottom_boundary_scrolls_down_not_up():
@@ -219,7 +229,7 @@ def test_ground_in_current_view_does_not_scroll():
     res = _ground(h)
     assert res.ok and res.pixel is not None
     assert h.scroll_calls == 0          # NEVER scrolled — the modal/visible win
-    assert h.refine_calls == 1
+    assert h.zoom_calls == 1            # mechanic 8: one Level-2 grid zoom for the click
 
 
 def test_overlay_grounds_current_view_without_scrolling():
@@ -339,12 +349,11 @@ def test_ask_nav_plain_retry_before_clarify():
 
     async def call_model(msgs):
         seen.append(msgs)
+        if _is_zoom(msgs):
+            return "F6"
         return next(replies)
 
-    async def refine(_c, _t):
-        return (5, 5)
-
-    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert res.ok
     assert "not in the required format" not in str(seen[0])     # initial
     assert "not in the required format" not in str(seen[1])     # PLAIN retry
@@ -358,7 +367,7 @@ def test_unparseable_reply_retries_then_succeeds():
                   '{"overlay":false,"action":"CELL","cell":"C13"}'])
     res = _ground(h)
     assert res.ok and res.pixel is not None
-    assert h.model_calls == 2                       # junk -> clarify -> valid
+    assert h.nav_calls == 2                         # junk -> retry -> valid (then a zoom call)
 
 
 def test_discovery_scroll_budget_fails_loud():
@@ -376,21 +385,38 @@ def test_shared_scroll_budget_spans_discovery_and_reposition():
     cfg = {**CFG, "max_nav": 1}
     h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
                   '{"overlay":false,"action":"CELL","cell":"C20"}'])
-    res = _run(gg.ground_target(h.capture, h.scroll, h.call_model, h.refine, "x", cfg=cfg))
+    res = _run(gg.ground_target(h.capture, h.scroll, h.call_model, "x", cfg=cfg))
     assert not res.ok and res.fail and "budget" in res.fail
     assert h.scroll_calls == 1                   # the single shared scroll spent in discovery
 
 
-def test_refine_miss_fails():
-    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], refine_xy=None)
+def test_zoom_cannot_see_target_fails_loud():
+    # mechanic 8: the Level-2 zoom model replies NONE (can't see it) -> fail loud.
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], zoom_reply="NONE")
     res = _ground(h)
-    assert not res.ok and res.fail and "REQ-542" in res.fail
+    assert not res.ok and res.fail and "fine cell" in res.fail
 
 
-def test_refine_out_of_bounds_fails_loud():
-    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], refine_xy=(9999, 9999))
+@pytest.mark.parametrize("bad", ["Z99", "C99"])     # Z99 = col out of range; C99 = ROW out
+def test_zoom_out_of_range_cell_fails_loud(bad):
+    # zoom names a cell outside the fine grid -> parse_answer rejects BOTH
+    # out-of-range columns AND rows -> fail loud (never a pixel outside the crop).
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], zoom_reply=bad)
     res = _ground(h)
-    assert not res.ok and res.fail and "out of crop bounds" in res.fail
+    assert not res.ok and res.fail and "fine cell" in res.fail
+
+
+def test_zoom_edge_clamped_crop_maps_correctly():
+    # a target near the LEFT edge clamps the crop to x=0 (asymmetric). Verify
+    # the fine-cell pixel still maps correctly and stays in-frame. vx=5, half=1.5*20=30 ->
+    # cx0=0, cx1=35 (35x60 crop, 12x12 grid); A1 center -> frame (1, 102).
+    res = gg.GroundedClick()
+    async def call_model(_m):
+        return "A1"
+    out = _run(gg._zoom_refine(call_model, _png(240, 260), 5, 130, 20.0, 20.0,
+                               "x", res, CFG))
+    assert out.ok and out.pixel == (1, 102)
+    assert 0 <= out.pixel[0] < 240 and 0 <= out.pixel[1] < 260
 
 
 # ── yo-yo dedup + scrollY-None fallback ──────────────────────────────────────
@@ -436,13 +462,10 @@ def test_mid_nav_missing_scrollY_warns_drift():
 
     replies = iter(['{"action":"SCROLL_DOWN"}', '{"action":"CELL","cell":"C20"}'])
 
-    async def call_model(_msgs):
-        return next(replies)
+    async def call_model(msgs):
+        return "F6" if _is_zoom(msgs) else next(replies)
 
-    async def refine(_crop, _t):
-        return (5, 5)
-
-    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert any("drift" in t for t in res.trace)
 
 
