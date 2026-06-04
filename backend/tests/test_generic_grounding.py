@@ -145,6 +145,51 @@ def test_grid_tile_floor_anchors_labels_to_scrollY():
     assert bottom == 14 + 13      # frac>0 -> offset path paints one extra partial band
 
 
+def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
+    # a tile starting mid-cell (frac=11 > cell_h/2=10) must still ground the
+    # row the model picked — no off-by-one between the painted label and ground_target's
+    # absolute mapping. refine returns the crop CENTER, so the final pixel maps back to
+    # the chosen cell's center; assert sy + pixel_y == the absolute center of that row.
+    sy = 11   # cell_h=20 -> base_row=0, frac=11 (> half a cell)
+
+    async def capture():
+        return _png(), sy
+
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=sy + 130)
+
+    async def call_model(_m):
+        return '{"overlay":false,"action":"CELL","cell":"C5"}'
+
+    async def refine(crop_png, _t):
+        im = Image.open(io.BytesIO(crop_png))
+        return (im.width // 2, im.height // 2)        # crop center
+
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert res.ok
+    assert abs((sy + res.pixel[1]) - (5 - 0.5) * 20) <= 2    # row 5 center = abs-Y 90
+
+
+def test_reposition_bottom_boundary_scrolls_down_not_up():
+    # target exactly at cur+vh must scroll DOWN (the `>=` branch), not yo-yo
+    # up. Direct _reposition_to check at the boundary.
+    state = {"sy": 0}
+    dirs = []
+
+    async def capture():
+        return _png(), state["sy"]
+
+    async def scroll(d):
+        dirs.append(d)
+        state["sy"] += 130 if d == "down" else -130
+        return ScrollOutcome(method="window", dx=0,
+                             dy=(130 if d == "down" else -130), scroll_y=state["sy"])
+
+    reached, cur, frame, budget = _run(
+        gg._reposition_to(scroll, capture, 260.0, 260, 0, 8, 4, []))
+    assert reached and dirs and dirs[0] == "down"
+
+
 def test_grid_tile_bottom_label_matches_painted_bands():
     # bottom_label must equal the LAST band render_grid paints.
     # frac==0 -> default path paints exactly crows bands (labels 1..13).
