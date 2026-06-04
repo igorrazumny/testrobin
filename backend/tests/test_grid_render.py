@@ -177,3 +177,14 @@ def test_content_bbox_finds_dark_region_and_blank_is_none():
             im.putpixel((x, y), (0, 0, 0))
     bb = gr.content_bbox(im)
     assert bb is not None and bb[0] == 20 and bb[1] == 10 and bb[2] == 40 and bb[3] == 30
+
+
+def test_compose_gutters_aligns_to_inner_not_padded_body():
+    # With `inner`, the top strip aligns to the GRID columns (inset by pad),
+    # not stretched across the padded body — so headers sit over their real columns.
+    body = Image.new("RGB", (112, 112), "white")          # crop 60 + 26px pad each side
+    top = Image.new("RGB", (60, 20), (90, 90, 90))
+    out = gr.compose_gutters(body, None, top, inner=(26, 26, 60, 60))
+    assert out.size == (112, 132)
+    assert out.getpixel((10, 5)) == (255, 255, 255)       # left pad -> white margin
+    assert out.getpixel((55, 5))[0] < 200                 # over grid columns -> header strip

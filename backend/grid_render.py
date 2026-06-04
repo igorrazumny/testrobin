@@ -364,25 +364,41 @@ def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | 
     """Bounding box (x0,y0,x1,y1) of non-background (darker than `bg`) content in
     `im`, or None if blank. Used to tightly bound a label gutter to the actual text
     (vision-only: the form's label column is the only dark content left of a matrix,
-    so this crops away the empty margin without knowing the layout)."""
+    so this crops away the empty margin without knowing the layout).
+
+    LIMITATION (REQ-552): `bg=235` assumes DARK text on a LIGHT background
+    (the common web-form case the demo targets). On a DARK theme (light text on dark)
+    the mask inverts and this returns the whole frame as "content" → no useful
+    trimming; the caller then falls back to the untrimmed (full) strip, which is
+    SAFE (labels are still present, just with extra margin) — never a wrong click.
+    A theme-adaptive threshold (sample the modal/page background) is the follow-up if
+    dark-theme forms enter scope."""
     mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
     return mask.getbbox()
 
 
 def compose_gutters(body: Image.Image, left_strip: Image.Image | None,
-                    top_strip: Image.Image | None) -> Image.Image:
+                    top_strip: Image.Image | None,
+                    inner: tuple[int, int, int, int] | None = None) -> Image.Image:
     """REQ-552 matrix fix: paste the form's ROW-label column (left) and
     COLUMN-header row (top) — cropped from the ORIGINAL frame at the SAME Y/X range
     as the zoom — as gutters so the model grounds the cell by NAME. Strips are
-    display-only context; click coordinates are unaffected. Strips are resized to
-    match the body edge they border."""
+    display-only context; click coordinates are unaffected.
+
+    `inner` = (x, y, w, h) of the GRID-content rect WITHIN `body` (the body is padded
+    by render_skip_zoom_grid). The row labels are aligned to the grid rows and the
+    column headers to the grid columns by pasting each strip over `inner`'s span —
+    NOT stretched across the padding (stretching the top strip over the
+    pad shifted headers off their columns). With each strip cropped at the grid's
+    own Y/X range, the resize is a near-no-op, so text isn't distorted either."""
+    ix, iy, iw, ih = inner if inner else (0, 0, body.width, body.height)
     gw = left_strip.width if left_strip else 0
     gh = top_strip.height if top_strip else 0
     canvas = Image.new("RGB", (body.width + gw, body.height + gh), (255, 255, 255))
-    if top_strip is not None:
-        canvas.paste(top_strip.resize((body.width, gh)), (gw, 0))
-    if left_strip is not None:
-        canvas.paste(left_strip.resize((gw, body.height)), (0, gh))
+    if top_strip is not None:                       # align over the grid COLUMNS (x: ix..ix+iw)
+        canvas.paste(top_strip.resize((iw, gh)), (gw + ix, 0))
+    if left_strip is not None:                      # align over the grid ROWS (y: iy..iy+ih)
+        canvas.paste(left_strip.resize((gw, ih)), (0, gh + iy))
     canvas.paste(body, (gw, gh))
     return canvas
 

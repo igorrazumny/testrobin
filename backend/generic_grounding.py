@@ -602,6 +602,37 @@ async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
     return (cur <= target_y < cur + vh), cur, (last or await capture()), budget
 
 
+# REQ-552 context-aware target rewriting. If the target names a matrix ROW
+# and COLUMN, restate it as an explicit row/column instruction so the model matches the
+# carried gutters directly instead of re-parsing free text mid-zoom. Conservative — only
+# rewrites on a clear matrix pattern; lone (non-matrix) targets pass through unchanged.
+_MATRIX_TARGET_PATTERNS = [
+    # "the Rarely checkbox in the DRA - ... row"  /  "Rarely option for the DRA row"
+    re.compile(r"^(?:the\s+)?['\"]?(?P<col>.+?)['\"]?\s+(?:checkbox|option|radio|button|cell)\s+"
+               r"(?:in|for|on|under)\s+(?:the\s+)?(?:row\s+)?['\"]?(?P<row>.+?)['\"]?(?:\s+row)?$",
+               re.I),
+    # "Rarely for DCA"  /  "Rarely for the DCA question"
+    re.compile(r"^['\"]?(?P<col>.+?)['\"]?\s+for\s+(?:the\s+)?['\"]?(?P<row>.+?)['\"]?(?:\s+question)?$",
+               re.I),
+]
+
+
+def rewrite_target(target: str) -> str:
+    """REQ-552: if `target` names a matrix ROW + COLUMN, restate it explicitly so the
+    model matches the carried left/top gutters directly. Falls back to the original
+    target unchanged (lone, non-matrix targets have no row/column)."""
+    t = (target or "").strip()
+    for pat in _MATRIX_TARGET_PATTERNS:
+        m = pat.match(t)
+        if m:
+            row, col = m.group("row").strip(), m.group("col").strip()
+            if row and col and row.lower() != col.lower():
+                return (f"Find the checkbox at the row labeled '{row}' (match it in the LEFT "
+                        f"gutter) and the column labeled '{col}' (match it in the TOP gutter). "
+                        f"Original step: {target}")
+    return target
+
+
 def _zoom_messages(model_img: Image.Image, target: str) -> list[dict]:
     """REQ-552 Level-2 zoom prompt. ONE continuous skip-numbered plane: columns
     labeled `X<n>` along the TOP and BOTTOM, rows `Y<n>` along the LEFT and RIGHT
@@ -683,10 +714,14 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
         if bb:
             ts = ts.crop((0, bb[1], ts.width, ts.height))
         top_strip = ts
-    model_img = compose_gutters(gridded, left_strip, top_strip)
+    # Align the gutters to the GRID (inset by _pad inside the body), not the
+    # padded body, so headers sit over their real columns and aren't stretched.
+    model_img = compose_gutters(gridded, left_strip, top_strip,
+                                inner=(_pad, _pad, crop.width, crop.height))
     # Forgiving parse + bounded PLAIN retry:
     # a NONE reply is a legitimate "not in this close-up" miss, not a format error.
-    msgs = _zoom_messages(model_img, target)
+    # Rewrite the target into an explicit row/column instruction first.
+    msgs = _zoom_messages(model_img, rewrite_target(target))
     retries = _cfg(cfg, "max_parse_retries")
     ans, reply = None, ""
     for attempt in range(retries + 1):

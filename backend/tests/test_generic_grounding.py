@@ -556,3 +556,37 @@ def test_zoom_out_of_range_reply_fails_loud():
     out = _run(gg._zoom_refine(call_model, _png(240, 260), 50, 130, 20.0, 20.0,
                                "x", res, CFG, fsy=0))
     assert not out.ok and out.pixel is None and "did not name a valid fine cell" in out.fail
+
+
+# ── REQ-552: target rewriting + global-row labels under scroll ─────────
+
+def test_rewrite_target_matrix_row_column():
+    out = gg.rewrite_target("the Rarely checkbox in the DRA - Demo Reporting Application row")
+    assert "row labeled 'DRA - Demo Reporting Application'" in out
+    assert "column labeled 'Rarely'" in out
+    out2 = gg.rewrite_target("Rarely for DCA")
+    assert "row labeled 'DCA'" in out2 and "column labeled 'Rarely'" in out2
+
+
+def test_rewrite_target_passes_through_lone_targets():
+    for t in ("the Submit button", "Navigate to the homepage", "the search field"):
+        assert gg.rewrite_target(t) == t
+
+
+def test_zoom_uses_global_rows_with_scroll_offset():
+    # REQ-552 invariant: skip-row labels are GLOBAL (offset by fsy). At fsy=200 the
+    # located rows are 15..17, so X60Y150 grounds; the same label that would be valid at
+    # fsy=0 (Y50 / row 5) is OUT of range -> fail loud. Proves fsy shifts the plane.
+    res = gg.GroundedClick()
+
+    async def cm_ok(_m):
+        return "X60Y150"
+    out = _run(gg._zoom_refine(cm_ok, _png(240, 260), 130, 130, 20.0, 20.0, "x", res, CFG, fsy=200))
+    assert out.ok and out.pixel is not None
+
+    res2 = gg.GroundedClick()
+
+    async def cm_stale(_m):
+        return "X60Y50"            # row 5 — only in range if fsy were 0
+    out2 = _run(gg._zoom_refine(cm_stale, _png(240, 260), 130, 130, 20.0, 20.0, "x", res2, CFG, fsy=200))
+    assert not out2.ok
