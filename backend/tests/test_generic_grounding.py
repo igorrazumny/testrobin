@@ -7,12 +7,16 @@ REQ-542 refine hand-off — plus the fail-loud paths (no silent truncation).
 """
 import asyncio
 import io
+import re
 
 import pytest
 from PIL import Image
 
 from backend import generic_grounding as gg
 from backend.generic_grounding import ScrollOutcome
+from backend.grid_render import col_label_to_index, format_skip_cell
+
+_FPC = 4   # generic_grounding DEFAULTS["fine_per_coarse"] — harness builds zoom replies to match
 
 
 def _png(w=240, h=260, color="white") -> bytes:
@@ -26,10 +30,20 @@ def _run(coro):
 
 
 def _is_zoom(msgs) -> bool:
-    # the model is called for BOTH the Level-1 nav and the Level-2 zoom.
-    # Fakes route on this STABLE prompt marker (a deliberate test contract — if the zoom
-    # prompt wording changes, update here only). Centralized so it's not scattered.
-    return "ZOOMED-IN" in str(msgs)
+    # The model is called for BOTH the Level-1 nav and the Level-2 zoom. Fakes route on
+    # this STABLE prompt marker (a deliberate test contract — if the zoom prompt wording
+    # changes, update here only). REQ-552: the zoom prompt opens "This is a ZOOMED close-up".
+    return "ZOOMED close-up" in str(msgs)
+
+
+def _skip_reply_for(cell_str: str) -> str:
+    """REQ-552: build a valid skip-cell zoom reply targeting the CENTER of the Level-1
+    cell the nav picked (e.g. 'C5' -> col 2, global row 4 (0-based) -> 'X22Y42'). The
+    sub-offset _FPC//2 lands mid-cell, in-range for the ±cell zoom crop."""
+    m = re.search(r"([A-Z]+)\s*([0-9]+)", cell_str)
+    col = col_label_to_index(m.group(1))
+    grow0 = int(m.group(2)) - 1                      # nav row is 1-based global
+    return format_skip_cell(col, _FPC // 2, grow0, _FPC // 2)
 
 
 # small cfg so caps are cheap to hit; geometry: 240x260, 12 cols x 13 rows -> 20px cells
@@ -40,13 +54,16 @@ class _Harness:
     """Scriptable capture/scroll/model fakes sharing a scrollY (mechanic 8: the model
     call serves both the Level-1 nav and the Level-2 zoom; no separate refiner)."""
     def __init__(self, replies, *, sy0=0, sy_none=False, step_px=130,
-                 zoom_reply="F6", no_move=False):
+                 zoom_reply=None, no_move=False):
         self.sy = sy0
         self.sy_none = sy_none
         self.step_px = step_px
-        self.zoom_reply = zoom_reply       # mechanic 8: Level-2 zoom answer (a fine cell)
+        # REQ-552: None -> auto-build a geometry-correct skip cell from the picked nav
+        # cell; an explicit string overrides (for the format/NONE-retry tests).
+        self.zoom_reply = zoom_reply
         self.no_move = no_move
         self.replies = list(replies)
+        self._last_cell = None             # last CELL the nav served (for the auto zoom reply)
         self.model_calls = 0
         self.nav_calls = 0
         self.zoom_calls = 0
@@ -72,9 +89,14 @@ class _Harness:
         self.model_calls += 1
         if _is_zoom(msgs):
             self.zoom_calls += 1
-            return self.zoom_reply
+            if self.zoom_reply is not None:
+                return self.zoom_reply
+            return _skip_reply_for(self._last_cell) if self._last_cell else "NONE"
         r = self.replies[min(self.nav_calls, len(self.replies) - 1)]
         self.nav_calls += 1
+        cell = re.search(r'"cell"\s*:\s*"([A-Z]+[0-9]+)"', r) or re.search(r"\b([A-Z][0-9]+)\b", r)
+        if cell:
+            self._last_cell = cell.group(1)
         return r
 
 
@@ -181,14 +203,16 @@ def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
         return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=sy + 130)
 
     async def call_model(msgs):
-        return "F6" if _is_zoom(msgs) else '{"overlay":false,"action":"CELL","cell":"C5"}'
+        # REQ-552: zoom reply is a skip cell at C5's center -> col2/sub2, global row4/sub2.
+        return "X22Y42" if _is_zoom(msgs) else '{"overlay":false,"action":"CELL","cell":"C5"}'
 
     res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
     assert res.ok
-    # assert the EXACT Level-2 zoom geometry (not a loose row check). C5 ->
-    # cell center (vx=50, vy=79); zoom crop ±1.5 cells = [20,80]x[49,109] (60x60); 12x12
-    # grid -> fine cell 5px; F6 (col5,row5) center (27.5,27.5) -> frame (20+27, 49+27).
-    assert res.pixel == (47, 76)
+    # REQ-552 EXACT skip-zoom geometry. C5 -> cell center (vx=50, vy=79); zoom crop ±1.5
+    # cells = [20,80]x[49,109] (60x60). Coarse span: col_lo=1 ncc=3, row_lo=3 nrc=3; fpc=4
+    # -> 12x12 fine cells of 5px. X22Y42 = col_coarse2/sub2, row_coarse4/sub2 ->
+    # fcol=(2-1)*4+2=6, frow=(4-3)*4+2=6 -> center (32.5,32.5) -> frame (20+32, 49+32).
+    assert res.pixel == (52, 81)
 
 
 def test_reposition_bottom_boundary_scrolls_down_not_up():
@@ -350,7 +374,7 @@ def test_ask_nav_plain_retry_before_clarify():
     async def call_model(msgs):
         seen.append(msgs)
         if _is_zoom(msgs):
-            return "F6"
+            return "X22Y122"        # REQ-552: valid skip cell on the located C13 cell
         return next(replies)
 
     res = _run(gg.ground_target(capture, scroll, call_model, "x", cfg=CFG))
@@ -407,15 +431,17 @@ def test_zoom_out_of_range_cell_fails_loud(bad):
 
 
 def test_zoom_edge_clamped_crop_maps_correctly():
-    # a target near the LEFT edge clamps the crop to x=0 (asymmetric). Verify
-    # the fine-cell pixel still maps correctly and stays in-frame. vx=5, half=1.5*20=30 ->
-    # cx0=0, cx1=35 (35x60 crop, 12x12 grid); A1 center -> frame (1, 102).
+    # REQ-552: a target near the LEFT edge clamps the crop to x=0 (asymmetric). Verify the
+    # skip-fine-cell pixel still maps correctly and stays in-frame. vx=5, half=1.5*20=30 ->
+    # cx0=0, cx1=35, cy0=100, cy1=160 (35x60 crop). col_lo=0 ncc=2, row_lo=5 nrc=3; fpc=4
+    # -> 8x12 fine (cw=35/8=4.375, ch=5). X0Y50 (top-left fine cell) center (2.19,2.5) ->
+    # frame (0+2, 100+2).
     res = gg.GroundedClick()
     async def call_model(_m):
-        return "A1"
+        return "X0Y50"
     out = _run(gg._zoom_refine(call_model, _png(240, 260), 5, 130, 20.0, 20.0,
                                "x", res, CFG))
-    assert out.ok and out.pixel == (1, 102)
+    assert out.ok and out.pixel == (2, 102)
     assert 0 <= out.pixel[0] < 240 and 0 <= out.pixel[1] < 260
 
 
@@ -484,3 +510,49 @@ def test_scroll_outcome_from_result_none_is_static():
 def test_scroll_outcome_unwraps_data_envelope():
     o = gg.scroll_outcome_from_result({"data": {"method": "container", "deltaY": 5}})
     assert o.method == "container" and o.dy == 5 and not o.window_moved
+
+
+# ── REQ-552: skip-numbered zoom with carried-label gutters ───────────────────
+
+def test_zoom_prompt_mentions_gutters_and_skip_format():
+    from backend.generic_grounding import _zoom_messages
+    msgs = _zoom_messages(Image.new("RGB", (120, 120), "white"), "the Rarely checkbox in DRA")
+    txt = str(msgs)
+    assert "LEFT gutter" in txt and "TOP gutter" in txt          # carried labels
+    assert "X<n>" in txt and "Y<n>" in txt                       # skip-number axes
+    assert "TOP and BOTTOM" in txt and "LEFT\n" not in txt       # 4-side axis hint
+    assert "X72Y113" in txt                                      # example token
+
+
+def test_zoom_carries_gutters_into_model_image():
+    # A non-edge target -> the model image must be LARGER than the bare gridded crop,
+    # proving the row-label (left) and column-header (top) gutters were pasted in.
+    sizes = {}
+
+    async def call_model(msgs):
+        # decode the image the model actually sees
+        import base64
+        data = re.search(r"base64,([A-Za-z0-9+/=]+)", str(msgs)).group(1)
+        img = Image.open(io.BytesIO(base64.b64decode(data)))
+        sizes["w"], sizes["h"] = img.size
+        return "X22Y62"                                          # valid for the center crop
+
+    res = gg.GroundedClick()
+    out = _run(gg._zoom_refine(call_model, _png(240, 260), 50, 130, 20.0, 20.0,
+                               "x", res, CFG, fsy=0))
+    # crop 60x60 -> gridded padded 112x112; left gutter (w=20) + top gutter (h=100) added.
+    assert out.ok
+    assert sizes["w"] > 112 and sizes["h"] > 112
+
+
+def test_zoom_out_of_range_reply_fails_loud():
+    # A skip cell naming a coarse column outside the crop -> clean fail-loud, never a
+    # wrong click (No Silent Defaults).
+    res = gg.GroundedClick()
+
+    async def call_model(_m):
+        return "X90Y110"            # col_coarse 9 is outside the center crop's cols 1..3
+
+    out = _run(gg._zoom_refine(call_model, _png(240, 260), 50, 130, 20.0, 20.0,
+                               "x", res, CFG, fsy=0))
+    assert not out.ok and out.pixel is None and "did not name a valid fine cell" in out.fail

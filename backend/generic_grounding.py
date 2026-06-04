@@ -46,8 +46,9 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, cell_center_px, col_label_to_index, fit_no_resize, index_to_col_label,
-    parse_answer, pick_contrasting_color, render_grid,
+    b64_png, col_label_to_index, compose_gutters, fit_no_resize, index_to_col_label,
+    parse_skip_cell, pick_contrasting_color, render_grid,
+    render_skip_zoom_grid, skip_cell_to_crop_px,
 )
 
 DEFAULTS: dict = {
@@ -66,6 +67,10 @@ DEFAULTS: dict = {
     "zoom_cells_half": 1.5,
     "zoom_cols": 12,
     "zoom_rows": 12,
+    # REQ-552: each coarse Level-1 cell owns this many fine sub-cells per axis in
+    # the zoom (cell_w/cell_h ≈ 171px coarse → ~43px fine ≈ a matrix checkbox).
+    # Must be <= 9 (the sub-digit stays under the tens place of the skip label).
+    "fine_per_coarse": 4,
 }
 
 # Capture returns (png, absolute scrollY|None). Scroll takes a direction and returns
@@ -556,7 +561,8 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             if not (0 <= vy < vh):
                 res.fail = f"target row not in frame after positioning (vy={vy:.0f}, vh={vh})"
                 return res
-            return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg)
+            return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg,
+                                      fsy=int(fsy))
 
         res.fail = f"unknown navigation action {nav.action!r}"
         return res
@@ -596,74 +602,94 @@ async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
     return (cur <= target_y < cur + vh), cur, (last or await capture()), budget
 
 
-def _zoom_messages(gridded: Image.Image, zc: int, zr: int, target: str) -> list[dict]:
-    """Level-2 zoom prompt: a finer grid over the located cell's neighborhood. The model
-    names ONE fine cell on the target — no pixels (mechanic 8). NOTE: do NOT claim the
-    target is centered — an edge-clamped crop can push it off-center, and
-    asserting 'center' would bias the model away from the real target."""
-    last_col = index_to_col_label(zc - 1)
-    q = (f"This is a ZOOMED-IN close-up of the area around a target you already located "
-         f"on the page. It has a fine grid: columns A-{last_col} left-to-right, rows 1-{zr} "
-         f"top-to-bottom. Find the target: {target}. Reply with ONLY the single grid cell "
-         "whose center is exactly on the target (e.g. 'C4'). If you genuinely cannot see "
-         "it in this close-up, reply NONE.")
+def _zoom_messages(model_img: Image.Image, target: str) -> list[dict]:
+    """REQ-552 Level-2 zoom prompt. ONE continuous skip-numbered plane: columns
+    labeled `X<n>` along the TOP and BOTTOM, rows `Y<n>` along the LEFT and RIGHT
+    (bold lines = coarse anchors, thin lines = finer subdivisions of the SAME
+    numbering). The form's ROW labels sit in the LEFT gutter and COLUMN headers in
+    the TOP gutter — so the model grounds the cell by NAME (the step-7 fix), then
+    names ONE cell. NEVER pixels; do NOT assert the target is centered (an
+    edge-clamped crop can push it off-center)."""
+    q = (f"This is a ZOOMED close-up around a target you already located, with a FINE grid. "
+         f"Columns are labeled X<n> along the TOP and BOTTOM edges; rows Y<n> along the LEFT "
+         f"and RIGHT edges (BOLD lines are coarse anchors, THIN lines are finer subdivisions "
+         f"of the SAME numbering). The form's ROW labels are shown in the LEFT gutter and its "
+         f"COLUMN headers in the TOP gutter.\n"
+         f"Target: {target}\n"
+         f"First match the target's ROW to the matching LEFT-gutter label and its COLUMN to the "
+         f"matching TOP-gutter header; then reply with ONLY the single grid cell sitting on the "
+         f"target's center, e.g. 'X72Y113'. If you genuinely cannot see the target here, reply NONE.")
     return [{"role": "user", "content": [
         {"type": "text", "text": q},
         {"type": "image_url",
-         "image_url": {"url": f"data:image/png;base64,{b64_png(gridded)}", "detail": "high"}},
+         "image_url": {"url": f"data:image/png;base64,{b64_png(model_img)}", "detail": "high"}},
     ]}]
 
 
 async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
                        cell_w: float, cell_h: float, target: str,
-                       res: GroundedClick, cfg: dict | None) -> GroundedClick:
-    """Mechanic 8 (NEVER pixels) — Level-2 grid ZOOM. The Level-1 continuous grid
-    located the cell at (vx,vy); crop a small ±zoom_cells_half-cell neighborhood around
-    it, overlay a FINER grid, and ask the SAME model which fine cell is on the target.
-    The fine cell's CENTER is the click point. This gives checkbox-level precision while
-    keeping each grid easy to read, and corrects a ±1-cell Level-1 error. The only pixel
-    is the deterministic cell-center→coordinate translation (NOT model pixel grounding)."""
+                       res: GroundedClick, cfg: dict | None, fsy: int = 0) -> GroundedClick:
+    """REQ-552 (supersedes mechanic 8) — Level-2 grid ZOOM on ONE continuous
+    skip-numbered plane, with the form's row/column labels carried in as gutters.
+    The Level-1 grid located the cell at (vx,vy) in the frame (fsy = the frame's
+    absolute scrollY, so a coarse-row label is global/relatable). We crop a small
+    ±zoom_cells_half-cell neighborhood, draw the skip-numbered fine grid (coarse
+    lines bold, revealed-fine lines thin), paste the row-label/column-header strips
+    cropped from the SAME frame as left/top gutters, and ask the model to name ONE
+    fine cell. Its CENTER is the click point — the only pixel is that deterministic
+    cell→coordinate translation (NOT model pixel grounding). The gutters fix the
+    matrix row-identity failure (step 7); the skip labels keep the zoom relatable to
+    the mosaic; the ±cell neighborhood corrects a ±1-cell Level-1 error."""
     im = Image.open(io.BytesIO(frame)).convert("RGB")
     W, H = im.size
     half = _cfg(cfg, "zoom_cells_half")
+    fpc = _cfg(cfg, "fine_per_coarse")
     hw, hh = cell_w * half, cell_h * half
     cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((cx0, cy0, cx1, cy1))
-    zc, zr = _cfg(cfg, "zoom_cols"), _cfg(cfg, "zoom_rows")
-    # the crop must be big enough for the fine grid to be renderable/legible
-    # (>= ~2px per fine cell), else fail loud — a sub-grid crop (e.g. a pathological edge
-    # clamp) can't carry a usable zoom. The normal crop is ~3 cells (~hundreds of px).
-    if crop.width < 2 * zc or crop.height < 2 * zr:
-        res.fail = (f"zoom: crop {crop.width}x{crop.height} too small for a {zc}x{zr} fine "
-                    "grid (edge-clamped/degenerate) — fail loud")
+    # Global coarse-cell span of the crop (X has no scroll offset; rows are offset by
+    # the frame's absolute scrollY so the skip labels match Level-1's global rows).
+    col_lo = int(cx0 // cell_w)
+    ncc = max(1, math.ceil(cx1 / cell_w) - col_lo)
+    row_lo = int((fsy + cy0) // cell_h)
+    nrc = max(1, math.ceil((fsy + cy1) / cell_h) - row_lo)
+    # The fine grid must be renderable (≥ ~2px per fine cell), else fail loud (No
+    # Silent Defaults) — a degenerate edge-clamped crop can't carry a usable zoom.
+    if crop.width < 2 * ncc * fpc or crop.height < 2 * nrc * fpc:
+        res.fail = (f"zoom: crop {crop.width}x{crop.height} too small for a "
+                    f"{ncc * fpc}x{nrc * fpc} fine grid (edge-clamped) — fail loud")
         return res
     color, outline = pick_contrasting_color(crop)
-    gridded, zcw, zch = render_grid(crop, zc, zr, color, outline)   # local A1.. fine grid
-    # don't fail loud on the
-    # first un-parseable zoom reply — bounded PLAIN retry (NOT the nav's clarify turn).
-    # A "NONE" reply means "the target isn't in this close-up" — a legitimate miss, not a
-    # format error — so echoing "your format was wrong" (a clarify turn) would mis-message
-    # it; and parse_answer already tolerates chatty
-    # text ("it's F6"); the retry covers a transient NONE / no-cell reply.
-    msgs = _zoom_messages(gridded, zc, zr, target)
+    gridded, zcw, zch, _pad = render_skip_zoom_grid(
+        crop, col_lo, ncc, row_lo, nrc, fpc, color, outline)
+    # REQ-552 matrix fix: carry the form's labels as gutters cropped from the SAME
+    # frame at the crop's Y range (row labels, left of the crop) and X range (column
+    # headers, above the crop). Absent/zero-size strips → no gutter (lone targets).
+    left_strip = im.crop((0, cy0, cx0, cy1)) if cx0 > 0 else None
+    top_strip = im.crop((cx0, 0, cx1, cy0)) if cy0 > 0 else None
+    model_img = compose_gutters(gridded, left_strip, top_strip)
+    # Forgiving parse + bounded PLAIN retry:
+    # a NONE reply is a legitimate "not in this close-up" miss, not a format error.
+    msgs = _zoom_messages(model_img, target)
     retries = _cfg(cfg, "max_parse_retries")
     ans, reply = None, ""
     for attempt in range(retries + 1):
         res.calls += 1
         reply = await call_model(msgs)
-        ans = parse_answer(reply, zc, zr)
+        ans = parse_skip_cell(reply, col_lo, ncc, row_lo, nrc, fpc)
         res.trace.append(f"zoom attempt={attempt} crop=({cx0},{cy0},{cx1},{cy1}) "
-                         f"grid={zc}x{zr} reply={reply!r} -> {ans}")
-        if ans and "cell" in ans:
+                         f"coarse=col{col_lo}+{ncc} row{row_lo}+{nrc} fpc={fpc} "
+                         f"reply={reply!r} -> {ans}")
+        if ans:
             break
-    if not ans or "cell" not in ans:
-        res.fail = (f"zoom: model did not name a fine cell on the target after "
+    if not ans:
+        res.fail = (f"zoom: model did not name a valid fine cell on the target after "
                     f"{retries + 1} tries (last reply={reply!r})")
         return res
-    c, r = ans["cell"]
-    px, py = cell_center_px(c, r, zcw, zch)                  # fine cell center in CROP space
+    px, py = skip_cell_to_crop_px(ans["col_coarse"], ans["col_sub"], ans["row_coarse"],
+                                  ans["row_sub"], col_lo, row_lo, zcw, zch, fpc)
     res.pixel = (cx0 + int(px), cy0 + int(py))             # crop -> frame
     res.frame_png = frame
-    res.trace.append(f"zoom cell=({c},{r}) -> pixel={res.pixel}")
+    res.trace.append(f"zoom cell={ans} -> pixel={res.pixel}")
     return res
