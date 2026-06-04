@@ -1,13 +1,10 @@
-"""REQ-545 Phase 1 tests — the mosaic capture engine.
+"""REQ-549 tests — AI-driven incremental continuous-grid grounder.
 
-Drives the async engine with fake capture/scroll/call_model callbacks (no
-event loop infra needed beyond asyncio.run), covering: single-viewport (page
-fits), document-scroll tiling with exact overlap cropping, the geometry-first /
-AI-second edge logic, inner-container (window-static) scrolling, fail-loud
-scroll caps, fail-loud payload budget, and edge-answer parsing.
+Covers the locked mechanics: dict-by-scrollY tile store + yo-yo dedup, floor+offset
+row anchoring, current_live_scrollY reposition (directional, no reset-to-top),
+full-viewport tiles (no strip crop), the modal/overlay vision guard, and the
+REQ-542 refine hand-off — plus the fail-loud paths (no silent truncation).
 """
-from __future__ import annotations
-
 import asyncio
 import io
 
@@ -18,398 +15,438 @@ from backend import generic_grounding as gg
 from backend.generic_grounding import ScrollOutcome
 
 
-def _png(w: int = 800, h: int = 1000, color=(255, 255, 255)) -> bytes:
-    buf = io.BytesIO()
-    Image.new("RGB", (w, h), color).save(buf, format="PNG")
-    return buf.getvalue()
+def _png(w=240, h=260, color="white") -> bytes:
+    b = io.BytesIO()
+    Image.new("RGB", (w, h), color).save(b, "PNG")
+    return b.getvalue()
 
 
-def _img_size(png: bytes) -> tuple[int, int]:
-    return Image.open(io.BytesIO(png)).size
+def _run(coro):
+    return asyncio.new_event_loop().run_until_complete(coro)
 
 
-def _fakes(shots: list[bytes], scrolls: list[ScrollOutcome], answers: list[str]):
-    """Build async capture/scroll/call_model that pop from the given queues."""
-    sh, sc, an = list(shots), list(scrolls), list(answers)
+# small cfg so caps are cheap to hit; geometry: 240x260, 12 cols x 13 rows -> 20px cells
+CFG = {"coarse_cols": 12, "coarse_rows": 13, "max_nav": 4, "dedup_epsilon_px": 8}
+
+
+class _Harness:
+    """Scriptable capture/scroll/model/refine fakes sharing a scrollY."""
+    def __init__(self, replies, *, sy0=0, sy_none=False, step_px=130,
+                 refine_xy=(5, 5), no_move=False):
+        self.sy = sy0
+        self.sy_none = sy_none
+        self.step_px = step_px
+        self.refine_xy = refine_xy
+        self.no_move = no_move
+        self.replies = list(replies)
+        self.model_calls = 0
+        self.scroll_calls = 0
+        self.refine_calls = 0
+        self.directions = []
+
+    async def capture(self):
+        return _png(), (None if self.sy_none else self.sy)
+
+    async def scroll(self, direction):
+        self.scroll_calls += 1
+        self.directions.append(direction)
+        if self.no_move:
+            return ScrollOutcome(method="none", dx=0, dy=0, scroll_y=self.sy)
+        self.sy += self.step_px if direction == "down" else -self.step_px
+        return ScrollOutcome(method="window", dx=0,
+                             dy=self.step_px if direction == "down" else -self.step_px,
+                             scroll_y=self.sy)
+
+    async def call_model(self, msgs):
+        r = self.replies[min(self.model_calls, len(self.replies) - 1)]
+        self.model_calls += 1
+        return r
+
+    async def refine(self, crop_png, target):
+        self.refine_calls += 1
+        return self.refine_xy
+
+
+def _ground(h):
+    return _run(gg.ground_target(h.capture, h.scroll, h.call_model, h.refine,
+                                 "the Rarely checkbox", cfg=CFG))
+
+
+# ── parse_nav ────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text,overlay,action,cell", [
+    ('{"overlay": false, "action": "CELL", "cell": "C11"}', False, "CELL", (2, 11)),
+    ('{"overlay":true,"action":"CELL","cell":"D7"}', True, "CELL", (3, 7)),
+    ('{"overlay": false, "action": "SCROLL_UP"}', False, "SCROLL_UP", None),
+    ('chatty: I will SCROLL_DOWN now', False, "SCROLL_DOWN", None),
+    ('{"action":"NOT_VISIBLE"}', False, "NOT_VISIBLE", None),
+    ('AMBIGUOUS', False, "AMBIGUOUS", None),
+    ('just C5 then', False, "CELL", (2, 5)),          # bare cell -> CELL
+])
+def test_parse_nav_variants(text, overlay, action, cell):
+    nav = gg.parse_nav(text, 12, 1, 20)
+    assert nav is not None
+    assert nav.overlay is overlay
+    assert nav.action == action
+    assert nav.cell == cell
+
+
+def test_parse_nav_junk_is_none():
+    assert gg.parse_nav("zzz nonsense", 12, 1, 20) is None
+    assert gg.parse_nav("", 12, 1, 20) is None
+
+
+def test_parse_nav_chain_of_thought_cell_beats_scroll_mention():
+    # Prose reasoning that MENTIONS a scroll but CHOOSES a cell must
+    # ground the cell, not scroll. (No JSON -> prose fallback, cell wins.)
+    nav = gg.parse_nav("I considered SCROLL_DOWN but the target is at C5", 12, 1, 20)
+    assert nav.action == "CELL" and nav.cell == (2, 5)
+
+
+def test_parse_nav_json_scroll_action_not_misread_as_cell():
+    # A JSON SCROLL decision with an incidental number in prose must stay SCROLL.
+    nav = gg.parse_nav('{"action":"SCROLL_DOWN"} (about 3 rows)', 12, 1, 20)
+    assert nav.action == "SCROLL_DOWN" and nav.cell is None
+
+
+def test_parse_nav_out_of_range_cell_degrades_to_ambiguous():
+    # row 99 is outside the shown 1-20 range -> cell rejected -> CELL claim degrades
+    nav = gg.parse_nav('{"action":"CELL","cell":"C99"}', 12, 1, 20)
+    assert nav.action == "AMBIGUOUS"
+    assert nav.cell is None
+
+
+def test_parse_nav_prose_modal_keyword_guards_scroll():
+    # A chatty (no-JSON) reply that names a modal AND suggests scrolling
+    # must set overlay so the loop treats it as the overlay-guard case (fail loud)
+    # instead of scrolling the background behind the modal.
+    nav = gg.parse_nav("There's a modal dialog; I think I should SCROLL_DOWN", 12, 1, 20)
+    assert nav is not None and nav.overlay is True and nav.action == "SCROLL_DOWN"
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (123, 123), (123.0, 123), ("00123", 123), (None, None),
+    ("123.0", None), ("abc", None), ({}, None),
+])
+def test_coerce_scroll_y(raw, expected):
+    # The orchestrator's scrollY coercion, unit-tested here (orchestrator
+    # module isn't collectable in CI).
+    assert gg.coerce_scroll_y(raw) == expected
+
+
+# ── _grid_tile anchoring (floor) ─────────────────────────────────────────────
+
+def test_grid_tile_floor_anchors_labels_to_scrollY():
+    # Use scroll_y=270 so floor and round DIFFER and the test actually
+    # locks the mechanic: 270/20 = 13.5 -> floor=13 (top label 14), round=14 (which
+    # would give top label 15). Asserting 14 fails if anyone reverts floor->round.
+    g, top, bottom = gg._grid_tile(_png(), 12, 13, 20.0, 270, 1568, 1_150_000)
+    assert top == 14              # floor(270/20)=13 -> +1; round() would give 15
+    assert bottom == 14 + 13      # frac>0 -> offset path paints one extra partial band
+
+
+def test_offset_grid_grounds_correct_row_when_offset_over_half_cell():
+    # a tile starting mid-cell (frac=11 > cell_h/2=10) must still ground the
+    # row the model picked — no off-by-one between the painted label and ground_target's
+    # absolute mapping. refine returns the crop CENTER, so the final pixel maps back to
+    # the chosen cell's center; assert sy + pixel_y == the absolute center of that row.
+    sy = 11   # cell_h=20 -> base_row=0, frac=11 (> half a cell)
 
     async def capture():
-        return sh.pop(0)
+        return _png(), sy
+
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=sy + 130)
+
+    async def call_model(_m):
+        return '{"overlay":false,"action":"CELL","cell":"C5"}'
+
+    async def refine(crop_png, _t):
+        im = Image.open(io.BytesIO(crop_png))
+        return (im.width // 2, im.height // 2)        # crop center
+
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert res.ok
+    assert abs((sy + res.pixel[1]) - (5 - 0.5) * 20) <= 2    # row 5 center = abs-Y 90
+
+
+def test_reposition_bottom_boundary_scrolls_down_not_up():
+    # target exactly at cur+vh must scroll DOWN (the `>=` branch), not yo-yo
+    # up. Direct _reposition_to check at the boundary.
+    state = {"sy": 0}
+    dirs = []
+
+    async def capture():
+        return _png(), state["sy"]
+
+    async def scroll(d):
+        dirs.append(d)
+        state["sy"] += 130 if d == "down" else -130
+        return ScrollOutcome(method="window", dx=0,
+                             dy=(130 if d == "down" else -130), scroll_y=state["sy"])
+
+    reached, cur, frame, budget = _run(
+        gg._reposition_to(scroll, capture, 260.0, 260, 0, 8, 4, []))
+    assert reached and dirs and dirs[0] == "down"
+
+
+def test_grid_tile_bottom_label_matches_painted_bands():
+    # bottom_label must equal the LAST band render_grid paints.
+    # frac==0 -> default path paints exactly crows bands (labels 1..13).
+    _, top0, bot0 = gg._grid_tile(_png(), 12, 13, 20.0, 0, 1568, 1_150_000)
+    assert (top0, bot0) == (1, 13)
+    # frac>0 -> offset path paints one extra partial bottom band (labels 1..14).
+    _, topn, botn = gg._grid_tile(_png(), 12, 13, 20.0, 10, 1568, 1_150_000)
+    assert (topn, botn) == (1, 14)
+
+
+# ── ground_target: in-view / no scroll (modal & visible case) ────────────────
+
+def test_ground_in_current_view_does_not_scroll():
+    # cell C13 -> abs_y=(13-0.5)*20=250 < 260 -> already in the current view
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'])
+    res = _ground(h)
+    assert res.ok and res.pixel is not None
+    assert h.scroll_calls == 0          # NEVER scrolled — the modal/visible win
+    assert h.refine_calls == 1
+
+
+def test_overlay_grounds_current_view_without_scrolling():
+    h = _Harness(['{"overlay":true,"action":"CELL","cell":"C13"}'])
+    res = _ground(h)
+    assert res.ok
+    assert h.scroll_calls == 0          # overlay suppresses page scroll
+
+
+def test_overlay_with_scroll_request_fails_loud():
+    # overlay active but target below the modal fold -> must NOT scroll the page
+    h = _Harness(['{"overlay":true,"action":"SCROLL_DOWN"}'])
+    res = _ground(h)
+    assert not res.ok and res.fail and "internal-modal" in res.fail
+    assert h.scroll_calls == 0
+
+
+# ── ground_target: scroll then ground (reposition) ───────────────────────────
+
+def test_scroll_down_then_cell_repositions_and_grounds():
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"CELL","cell":"C20"}'])
+    res = _ground(h)
+    assert res.ok and res.pixel is not None
+    assert "down" in h.directions
+
+
+def test_reposition_keys_off_current_live_not_tile0():
+    # Scroll DOWN (live view moves to 130; tile@0 becomes stale), then the
+    # model picks a cell from the STALE upper tile (row 2). Reposition must scroll UP
+    # from the CURRENT live position (130) to reach it — proving it keys off
+    # current_live_scrollY, NOT tile 0 / a reset-to-top.
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"CELL","cell":"C2"}'])
+    res = _ground(h)
+    assert res.ok
+    assert h.directions == ["down", "up"]      # up is only correct from current_live=130
+
+
+def test_extract_json_prefers_decision_over_example():
+    # An example dict before the real decision must not hijack parsing.
+    reply = 'The format is {"example":"C5"}. My decision: {"action":"CELL","cell":"D7"}'
+    nav = gg.parse_nav(reply, 12, 1, 20)
+    assert nav.action == "CELL" and nav.cell == (3, 7)
+
+
+def test_scroll_up_then_cell_grounds_matrix_header_case():
+    # start mid-page (sy=260); model scrolls UP to sy=130, then grounds a cell that
+    # is now in view. After the up-scroll the shown rows are 7..27, so C8 is valid.
+    h = _Harness(['{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"CELL","cell":"C8"}'], sy0=260)
+    res = _ground(h)
+    assert res.ok
+    assert h.directions and h.directions[0] == "up"
+
+
+# ── fail-loud paths (no silent truncation) ───────────────────────────────────
+
+def test_scroll_no_change_circuit_breaks():
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}'], no_move=True)
+    res = _ground(h)
+    assert not res.ok and res.fail and "did not change scrollY" in res.fail
+
+
+def test_not_visible_abstains():
+    h = _Harness(['{"action":"NOT_VISIBLE"}'])
+    res = _ground(h)
+    assert res.abstain == "NOT_VISIBLE" and not res.ok
+
+
+def test_overlay_not_visible_fails_loud():
+    # Modal active + target not in it -> below the modal fold -> fail loud,
+    # NOT a plain abstain (must not page-scroll behind the modal).
+    h = _Harness(['{"overlay":true,"action":"NOT_VISIBLE"}'])
+    res = _ground(h)
+    assert not res.ok and res.abstain is None
+    assert res.fail and "modal" in res.fail
+    assert h.scroll_calls == 0
+
+
+def test_bottom_of_page_start_scrolls_up_to_ground():
+    # Explicit bottom-of-page start. sy=520; model scrolls UP twice to
+    # bring an upper cell into view, then grounds it.
+    h = _Harness(['{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"CELL","cell":"C14"}'], sy0=520)
+    res = _ground(h)
+    assert res.ok
+    assert h.directions[:2] == ["up", "up"]
+
+
+def test_ambiguous_fails_loud():
+    h = _Harness(['{"action":"AMBIGUOUS"}'])
+    res = _ground(h)
+    assert not res.ok and res.fail and "AMBIGUOUS" in res.fail
+
+
+def test_unparseable_nav_fails_loud_after_retries():
+    # REQ-549 mechanic 7: junk on EVERY attempt -> re-ask/clarify exhausted -> fail loud.
+    h = _Harness(['total nonsense zzz'])
+    res = _ground(h)
+    assert not res.ok and res.fail and "unparseable" in res.fail
+    assert h.model_calls == CFG.get("max_parse_retries", 2) + 1   # initial + retries
+
+
+def test_ask_nav_plain_retry_before_clarify():
+    # Attempt 0 = initial, attempt 1 = PLAIN retry (same prompt), attempt 2 =
+    # clarify (echoes the bad reply). Junk twice then valid exercises all three.
+    seen = []
+    replies = iter(['junk0', 'junk1', '{"overlay":false,"action":"CELL","cell":"C13"}'])
+
+    async def capture():
+        return _png(), 0
+
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=130)
+
+    async def call_model(msgs):
+        seen.append(msgs)
+        return next(replies)
+
+    async def refine(_c, _t):
+        return (5, 5)
+
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert res.ok
+    assert "not in the required format" not in str(seen[0])     # initial
+    assert "not in the required format" not in str(seen[1])     # PLAIN retry
+    assert "not in the required format" in str(seen[2])         # clarify
+
+
+def test_unparseable_reply_retries_then_succeeds():
+    # REQ-549 mechanic 7: first reply is junk, the clarify retry returns valid JSON ->
+    # grounds instead of failing loud on the first junk.
+    h = _Harness(['I am confused, no JSON here',
+                  '{"overlay":false,"action":"CELL","cell":"C13"}'])
+    res = _ground(h)
+    assert res.ok and res.pixel is not None
+    assert h.model_calls == 2                       # junk -> clarify -> valid
+
+
+def test_discovery_scroll_budget_fails_loud():
+    # always-scroll-down never grounds -> spends the whole shared budget -> fail loud
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}'])
+    res = _ground(h)
+    assert not res.ok and res.fail and "exhausted" in res.fail
+    assert h.scroll_calls == CFG["max_nav"]      # exactly max_nav scrolls, no more
+
+
+def test_shared_scroll_budget_spans_discovery_and_reposition():
+    # max_nav is a SHARED TOTAL. With max_nav=1, discovery spends
+    # the one scroll, so reposition has 0 left and fails loud — under a per-phase
+    # budget reposition would still have 1 and could reach the target.
+    cfg = {**CFG, "max_nav": 1}
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"CELL","cell":"C20"}'])
+    res = _run(gg.ground_target(h.capture, h.scroll, h.call_model, h.refine, "x", cfg=cfg))
+    assert not res.ok and res.fail and "budget" in res.fail
+    assert h.scroll_calls == 1                   # the single shared scroll spent in discovery
+
+
+def test_refine_miss_fails():
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], refine_xy=None)
+    res = _ground(h)
+    assert not res.ok and res.fail and "REQ-542" in res.fail
+
+
+def test_refine_out_of_bounds_fails_loud():
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], refine_xy=(9999, 9999))
+    res = _ground(h)
+    assert not res.ok and res.fail and "out of crop bounds" in res.fail
+
+
+# ── yo-yo dedup + scrollY-None fallback ──────────────────────────────────────
+
+def test_yoyo_scroll_dedup_still_grounds():
+    # down (0->130), up (130->0 == existing tile, dedup), then ground
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"SCROLL_UP"}',
+                  '{"overlay":false,"action":"CELL","cell":"C5"}'])
+    res = _ground(h)
+    assert res.ok
+    assert h.directions == ["down", "up"]
+
+
+def test_missing_first_scrollY_fails_loud():
+    # No scrollY on the FIRST capture -> can't anchor the absolute grid ->
+    # fail loud (defaulting to 0 would mis-anchor every label = silent wrong clicks).
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], sy_none=True)
+    res = _ground(h)
+    assert not res.ok and res.fail and "anchor" in res.fail
+
+
+def test_parse_nav_string_false_overlay_is_false():
+    # LLMs emit stringly-typed booleans; "false" must not arm the guard.
+    nav = gg.parse_nav('{"overlay":"false","action":"SCROLL_DOWN"}', 12, 1, 20)
+    assert nav is not None and nav.overlay is False
+    nav2 = gg.parse_nav('{"overlay":"true","action":"SCROLL_DOWN"}', 12, 1, 20)
+    assert nav2.overlay is True
+
+
+def test_mid_nav_missing_scrollY_warns_drift():
+    # scrollY present at start but ABSENT on a later scroll capture ->
+    # dy-delta fallback must emit the loud drift warning.
+    state = {"sy": 0, "n": 0}
+
+    async def capture():
+        state["n"] += 1
+        return _png(), (state["sy"] if state["n"] == 1 else None)   # first ok, later None
 
     async def scroll(direction):
-        return sc.pop(0)
+        state["sy"] += 130
+        return ScrollOutcome(method="window", dx=0, dy=130, scroll_y=state["sy"])
 
-    async def call_model(messages):
-        return an.pop(0)
+    replies = iter(['{"action":"SCROLL_DOWN"}', '{"action":"CELL","cell":"C20"}'])
 
-    return capture, scroll, call_model
+    async def call_model(_msgs):
+        return next(replies)
 
+    async def refine(_crop, _t):
+        return (5, 5)
 
-# ── parse_edge_answer ────────────────────────────────────────────────────────
+    res = _run(gg.ground_target(capture, scroll, call_model, refine, "x", cfg=CFG))
+    assert any("drift" in t for t in res.trace)
 
-@pytest.mark.parametrize("text,expect", [
-    ('{"reached_end": true}', True),
-    ('{"reached_end": false}', False),
-    ("reached_end=false", False),
-    ("yes", True), ("no", False),
-    # chatty/ambiguous prose now returns None (fail loud), no phrase guess
-    ("It reached the end of the page.", None),
-    ("The page scrolled and revealed new content.", None),
-    ("", None), ("banana", None),
-])
-def test_parse_edge_answer(text, expect):
-    assert gg.parse_edge_answer(text) == expect
 
+# ── scroll_outcome_from_result (retained) ────────────────────────────────────
 
-# ── single viewport (page fits) ──────────────────────────────────────────────
+def test_scroll_outcome_from_result_window():
+    o = gg.scroll_outcome_from_result({"method": "window", "deltaY": 120, "scrollY": 120})
+    assert o.window_moved and o.dy == 120 and o.scroll_y == 120
 
-def test_single_viewport_one_tile():
-    # First scroll attempt: window static -> ask model -> reached_end => stop.
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png()],
-        scrolls=[ScrollOutcome(method="wheel_dispatched")],
-        answers=['{"reached_end": true}'],
-    )
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is None
-    assert len(tiles) == 1
-    assert tiles[0].page_y == 0 and _img_size(tiles[0].png) == (800, 1000)
 
+def test_scroll_outcome_from_result_none_is_static():
+    o = gg.scroll_outcome_from_result(None)
+    assert o.method == "none" and not o.window_moved and o.scroll_y is None
 
-# ── document scroll: exact overlap cropping ──────────────────────────────────
 
-def test_document_scroll_tiles_and_overlap():
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png(), _png(), _png()],
-        scrolls=[ScrollOutcome("wheel", dy=600),
-                 ScrollOutcome("wheel", dy=600),
-                 ScrollOutcome("wheel_dispatched")],
-        answers=['{"reached_end": true}'],   # only consulted on the static scroll
-    )
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is None
-    assert len(tiles) == 3
-    # fresh strips start at the PREVIOUS viewport bottom (cum+viewport),
-    # not the scroll offset — tile1 top=0+1000=1000, tile2 top=600+1000=1600.
-    assert [t.page_y for t in tiles] == [0, 1000, 1600]
-    # tile0 = full viewport (1000); strips = delta = 600 (1000 - overlap(1000,600)=400)
-    assert [_img_size(t.png)[1] for t in tiles] == [1000, 600, 600]
-    assert [_img_size(t.png)[0] for t in tiles] == [800, 800, 800]
-
-
-def test_no_model_call_when_window_moves():
-    # Every scroll moves the window (exact geometry) then ends; the edge model
-    # is consulted ONCE, only on the final window-static scroll.
-    calls = {"n": 0}
-
-    async def cap():
-        return _png()
-
-    outs = [ScrollOutcome("wheel", dy=600), ScrollOutcome("wheel_dispatched")]
-
-    async def scr(direction):
-        return outs.pop(0)
-
-    async def cm(messages):
-        calls["n"] += 1
-        return '{"reached_end": true}'
-
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is None and len(tiles) == 2
-    assert calls["n"] == 1  # geometry-first: no model call for the moving scroll
-
-
-# ── inner container (window static, but content scrolled) ────────────────────
-
-def test_inner_container_scroll_fails_loud():
-    # REQ-548 #3: window static (scroll_y!=0) but the model says content scrolled
-    # = inner-container/native scroll whose delta we CANNOT measure. We must FAIL
-    # LOUD (not fake delta=nominal and build a corrupted mosaic).
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png()],
-        scrolls=[ScrollOutcome("wheel_dispatched", scroll_y=300)],  # static, not at top
-        answers=['{"reached_end": false}'],                          # content scrolled
-    )
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is not None and "inner-container" in fail
-
-
-def test_single_viewport_short_circuits_no_model_call():
-    # REQ-548 #6: first scroll window-static at scroll_y==0 -> page fits -> single
-    # tile, NO AI edge-check (model must not be called).
-    called = {"n": 0}
-
-    async def cap():
-        return _png()
-
-    async def scr(direction):
-        return ScrollOutcome("wheel_dispatched", scroll_y=0)  # at top, static
-
-    async def cm(messages):
-        called["n"] += 1
-        return '{"reached_end": true}'
-
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is None and len(tiles) == 1 and called["n"] == 0  # short-circuit, no model call
-
-
-# ── fail-loud caps ───────────────────────────────────────────────────────────
-
-def test_scroll_cap_fails_loud():
-    # Window keeps moving forever -> never ends -> cap hit -> loud fail.
-    async def cap():
-        return _png()
-
-    async def scr(direction):
-        return ScrollOutcome("wheel", dy=600)
-
-    async def cm(messages):
-        return '{"reached_end": false}'
-
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y", {"max_v_scrolls": 3}))
-    assert fail is not None and "cap (3)" in fail and "fail loud" in fail
-
-
-def test_capture_strip_rejects_bad_axis():
-    cap, scr, cm = _fakes([_png()], [], [])
-    with pytest.raises(ValueError):
-        asyncio.run(gg.capture_strip(cap, scr, cm, "z"))
-
-
-def test_capture_strip_unparseable_edge_fails_loud():
-    # window static -> model asked -> unparseable answer must FAIL LOUD,
-    # never silently truncate the mosaic by guessing "end".
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png()],
-        scrolls=[ScrollOutcome(method="wheel_dispatched")],
-        answers=["uhh, hard to say"],
-    )
-    tiles, fail, trace = asyncio.run(gg.capture_strip(cap, scr, cm, "y"))
-    assert fail is not None and "unparseable" in fail
-
-
-def test_locate_in_mosaic_pixel_is_scale_invariant():
-    # cell_w/cell_h derive from the ORIGINAL tile dims, and the
-    # model picks a cell by INDEX, so the page pixel is independent of any
-    # fit_no_resize downscale. A tall tile (long edge > 1568 -> downscaled on the
-    # wire) must map 'C11' to the SAME page pixel as the un-downscaled case.
-    tall = gg.Mosaic(tiles=[
-        gg.Tile(png=_png(800, 2000), page_x=0, page_y=0, width=800, height=2000)])
-    res = asyncio.run(gg.locate_in_mosaic(tall, "x", _const_model("C11")))
-    # cell_w=800/12=66.67, cell_h=2000/13=153.8 -> C11 = ((2.5)*66.67,(10.5)*153.8)
-    assert res.ok and res.page_pixel == (166, 1615)
-
-
-# ── build_mosaic + payload budget ────────────────────────────────────────────
-
-def test_build_mosaic_ok():
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png()],
-        scrolls=[ScrollOutcome("wheel_dispatched")],
-        answers=['{"reached_end": true}'],
-    )
-    m = asyncio.run(gg.build_mosaic(cap, scr, cm))
-    assert m.ok and len(m.tiles) == 1
-
-
-def test_build_mosaic_payload_budget_floored_to_scroll_cap():
-    # an explicit small max_images is FLOORED to max_v_scrolls+4, so the
-    # SCROLL cap governs (vertical tiles <= 1+max_v_scrolls can never exceed it).
-    # 3 vertical tiles with max_images=2 must NOT trip the payload backstop.
-    cap, scr, cm = _fakes(
-        shots=[_png(), _png(), _png(), _png()],
-        scrolls=[ScrollOutcome("wheel", dy=600),
-                 ScrollOutcome("wheel", dy=600),
-                 ScrollOutcome("wheel_dispatched")],
-        answers=['{"reached_end": true}'],
-    )
-    m = asyncio.run(gg.build_mosaic(cap, scr, cm, {"max_images": 2}))
-    assert m.ok and len(m.tiles) == 3  # floored budget (>=24) pre-empts the payload cap
-
-
-# ── locate_in_mosaic (Phase 2a) ──────────────────────────────────────────────
-
-def _mosaic_2tiles() -> gg.Mosaic:
-    return gg.Mosaic(tiles=[
-        gg.Tile(png=_png(800, 1000), page_x=0, page_y=0, width=800, height=1000),
-        gg.Tile(png=_png(800, 600), page_x=0, page_y=600, width=800, height=600),
-    ])
-
-
-def _const_model(reply: str):
-    async def cm(messages):
-        return reply
-    return cm
-
-
-def test_locate_in_mosaic_maps_cell_to_page_pixel():
-    # 12x13 grid over an 800x1000 viewport -> cell_w=66.67, cell_h=76.92.
-    # 'C11' => col 2, row 10 => ((2.5)*66.67, (10.5)*76.92) = (166, 807) page-space.
-    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "the Rarely checkbox",
-                                          _const_model("C11")))
-    assert res.ok and res.page_pixel == (166, 807) and res.calls == 1
-
-
-def test_locate_in_mosaic_not_visible_abstains():
-    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("NOT_VISIBLE")))
-    assert res.abstain == "NOT_VISIBLE" and res.page_pixel is None
-
-
-def test_locate_in_mosaic_ambiguous_fails():
-    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("AMBIGUOUS")))
-    assert res.fail and not res.ok and res.abstain is None
-
-
-def test_locate_in_mosaic_unparseable_fails():
-    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("um, dunno")))
-    assert res.fail and "unparseable" in res.fail
-
-
-def test_locate_in_mosaic_empty_fails():
-    res = asyncio.run(gg.locate_in_mosaic(gg.Mosaic(), "x", _const_model("C11")))
-    assert res.fail == "empty mosaic"
-
-
-# ── scroll_outcome_from_result adapter + window_moved ────────────────────────
-
-@pytest.mark.parametrize("method,moved", [
-    ("window", True), ("window-snap", True), ("wheel", True),
-    ("container", False), ("wheel_dispatched", False), ("none", False),
-])
-def test_window_moved_recognizes_window_scroll_methods(method, moved):
-    assert gg.ScrollOutcome(method=method).window_moved is moved
-
-
-def test_scroll_outcome_from_result_window_move():
-    out = gg.scroll_outcome_from_result(
-        {"data": {"method": "wheel", "deltaY": 600, "deltaX": 0}})
-    assert out.method == "wheel" and out.dy == 600 and out.window_moved
-
-
-def test_scroll_outcome_from_result_container_static():
-    out = gg.scroll_outcome_from_result({"data": {"method": "wheel_dispatched"}})
-    assert not out.window_moved and out.dy == 0
-
-
-def test_scroll_outcome_from_result_timeout_is_none_method():
-    out = gg.scroll_outcome_from_result(None)
-    assert out.method == "none" and not out.window_moved
-
-
-def test_scroll_outcome_from_result_tolerates_bad_delta():
-    out = gg.scroll_outcome_from_result({"data": {"method": "wheel", "deltaY": "x"}})
-    assert out.dy == 0  # non-numeric delta -> 0, no crash
-
-
-def test_scroll_outcome_from_result_unwrapped_shape():
-    # _wait_for_message returns the UNWRAPPED data dict (method at top level).
-    out = gg.scroll_outcome_from_result({"method": "wheel", "deltaY": 600})
-    assert out.method == "wheel" and out.dy == 600 and out.window_moved
-
-
-def test_scroll_outcome_from_result_reads_scroll_y():
-    out = gg.scroll_outcome_from_result({"method": "wheel", "deltaY": -600, "scrollY": 0})
-    assert out.scroll_y == 0
-    assert gg.scroll_outcome_from_result({"method": "none"}).scroll_y is None
-
-
-def test_scroll_to_top_stops_at_scroll_y_zero():
-    # scroll up until window.scrollY == 0 (authoritative), even while the
-    # window is still moving (window_moved True).
-    seq = [ScrollOutcome(method="wheel", dy=-600, scroll_y=400),
-           ScrollOutcome(method="wheel", dy=-400, scroll_y=0),
-           ScrollOutcome(method="wheel", dy=-600, scroll_y=0)]  # extra, must NOT be used
-
-    async def scr(direction):
-        return seq.pop(0)
-
-    asyncio.run(gg._scroll_to_top(scr, None))
-    assert len(seq) == 1  # stopped right after scroll_y reached 0 (consumed 2 of 3)
-
-
-def test_locate_in_mosaic_sets_tile_index():
-    res = asyncio.run(gg.locate_in_mosaic(_mosaic_2tiles(), "x", _const_model("C11")))
-    assert res.tile_index == 0  # row 10 falls in tile 0's row range
-
-
-# ── ground_target end-to-end (REQ-548: hands off to the injected REQ-542 refine) ─
-
-def _lenient(model_answers: list[str], refine_result):
-    """Static-scroll fakes + an injected `refine` (the REQ-542 grounder stand-in).
-    scroll never moves the window (loops terminate), capture returns a fixed
-    frame, model answers come from the queue (edge-check -> mosaic cell), and
-    `refine(crop_png, target)` returns `refine_result` (a (x,y) in crop space, or
-    None)."""
-    answers = list(model_answers)
-    png = _png(800, 1000)
-
-    async def cap():
-        return png
-
-    async def scr(direction):
-        return ScrollOutcome(method="wheel_dispatched")  # window static
-
-    async def cm(messages):
-        return answers.pop(0) if answers else "AMBIGUOUS"
-
-    async def refine(crop_png, target):
-        return refine_result
-
-    return cap, scr, cm, refine
-
-
-def test_ground_target_end_to_end_ok():
-    # REQ-548: the precise pixel comes from the injected refine (REQ-542), mapped
-    # back from crop space to frame space; the result is in bounds.
-    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=(10, 20))
-    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "the Rarely checkbox"))
-    assert res.ok and res.pixel is not None and res.frame_png is not None
-    assert 0 <= res.pixel[0] < 800 and 0 <= res.pixel[1] < 1000
-
-
-def test_ground_target_not_visible_abstains():
-    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "NOT_VISIBLE"], refine_result=(1, 1))
-    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
-    assert res.abstain == "NOT_VISIBLE" and res.pixel is None
-
-
-def test_ground_target_refine_miss_fails():
-    # mosaic + locate succeed, but the REQ-542 refine returns None on the crop.
-    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=None)
-    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
-    assert res.fail and "refine" in res.fail and not res.ok
-
-
-def test_ground_target_refine_out_of_bounds_fails_loud():
-    # a crop-space pixel outside the crop must FAIL LOUD, not map to an
-    # off-target frame pixel.
-    cap, scr, cm, refine = _lenient(['{"reached_end": true}', "C11"], refine_result=(-5, 10))
-    res = asyncio.run(gg.ground_target(cap, scr, cm, refine, "x"))
-    assert res.fail and "out of crop bounds" in res.fail and not res.ok
-
-
-# ── _reposition reached/not-reached ───────────────────────────────
-
-def test_reposition_reached_when_target_in_first_view():
-    async def scr(direction):
-        return ScrollOutcome(method="wheel_dispatched")  # window static
-    acc, reached = asyncio.run(gg._reposition(scr, target_y=500, viewport_h=1000, cfg=None))
-    assert acc == 0 and reached is True  # target already visible from the top
-
-
-def test_reposition_not_reached_when_window_static_and_target_deep():
-    async def scr(direction):
-        return ScrollOutcome(method="wheel_dispatched")  # window can't scroll
-    acc, reached = asyncio.run(gg._reposition(scr, target_y=5000, viewport_h=1000, cfg=None))
-    assert acc == 0 and reached is False  # deep target unreachable -> caller fails loud
-
-
-def test_reposition_reached_via_window_scroll():
-    calls = {"n": 0}
-
-    async def scr(direction):
-        calls["n"] += 1
-        return ScrollOutcome(method="wheel", dy=600)  # window moves 600/scroll
-
-    acc, reached = asyncio.run(gg._reposition(scr, target_y=1500, viewport_h=1000, cfg=None))
-    # need target 1500 within ~90% of view: scroll once -> acc 600, 1500 <= 600+900 -> stop
-    assert reached is True and acc == 600
+def test_scroll_outcome_unwraps_data_envelope():
+    o = gg.scroll_outcome_from_result({"data": {"method": "container", "deltaY": 5}})
+    assert o.method == "container" and o.dy == 5 and not o.window_moved

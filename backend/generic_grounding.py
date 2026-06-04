@@ -1,30 +1,44 @@
-"""REQ-545 Phase 1: continuous-grid mosaic CAPTURE engine (isolated).
+"""REQ-549: AI-driven incremental continuous-grid grounder.
 
-Builds the tile mosaic the generic grounder reasons over; Phase 2 does the
-grounding (continuous-grid prompt + zoom + live-verify) and routing.
+Replaces REQ-545/548's MECHANICAL build (scroll-to-top + tile-the-whole-document
++ page_y reposition), which over-scrolled visible targets and broke modals (it
+scrolled the BACKGROUND behind a fixed overlay). This grounder works like a human
+searching a page:
 
-Design (the architecture notes, "UI Grounding"):
-  - Scrolling uses the most generic mechanism — wheel input via the injected
-    `scroll` callback (the extension's `_trScrollCascade`/`_trDoCdpWheel`), so
-    it works for document scroll, inner overflow containers, and eventually
-    native surfaces. We never detect the scroll container.
-  - Edge detection is geometry-first, AI-second: a window-scroll move
-    (`method == "wheel"`) reports an exact delta, so no model call is needed;
-    only when the window did NOT move (`wheel_dispatched`/`none` — an inner
-    container may have scrolled, or we hit the end) do we ASK the model
-    "did it scroll or reach the end?" (a pixel diff would be fooled by a
-    carousel/cursor — see REQ-546 for the consensus-robustness follow-up).
-  - Caps fail LOUD (no silent truncation); payload over the model's image
-    limit fails loud pending the coarsen mechanism (Phase 1 gap, demo pages
-    stay well under).
+  - Start from the CURRENT view (no reflexive scroll-to-top). The single
+    screenshot is just the 1-tile sub-case.
+  - AI-driven loop: each turn the model looks at the accumulated tiles (rendered
+    with ONE continuous grid) and returns exactly one of CELL / SCROLL_UP /
+    SCROLL_DOWN / NOT_VISIBLE / AMBIGUOUS, plus an `overlay` flag. CELL -> ground;
+    SCROLL_* -> scroll, capture, store the new tile, re-ask.
+  - Tiles are stored in a dict keyed by ABSOLUTE window.scrollY (carried on every
+    screenshot_result). This auto-dedupes yo-yo scrolls and decouples the live
+    view from any list index. Each tile is a FULL viewport screenshot: because the
+    grid is anchored to absolute document-Y, an overlapping row carries the SAME
+    label in every tile that shows it, so there is no strip-crop / seam math.
+  - Continuous row labels are anchored to absolute scrollY via FLOOR + a sub-cell
+    pixel offset (NOT round() — a ~half-cell skew could push the column-constrained
+    crop into the adjacent row, which the REQ-542 refine pass can't recover from).
+  - Modal/overlay VISION GUARD: when the model flags an overlay, page scrolling is
+    SUPPRESSED (the extension cascade tries window-scroll first, which is exactly
+    what scrolled the background behind the modal); we ground in the current view.
+    A target below a modal's own fold fails loud (internal-modal scroll needs an
+    extension cascade-variant, deferred).
+  - Precise pixel via the PROVEN REQ-542 grounder (injected `refine`) on a
+    column-constrained crop — not reimplemented here (REQ-548).
 
-All I/O is injected (capture / scroll / call_model) so the engine is
-unit-testable with fakes and wires to the extension + Platform in Phase 2.
+All I/O is injected (capture / scroll / call_model / refine) so the engine is
+unit-testable with fakes and wires to the extension + Platform in the orchestrator.
+
+CONTRACT CHANGE (REQ-549): `capture()` now returns (png_bytes, scroll_y|None) —
+the absolute window.scrollY of the captured frame (from screenshot_result). The
+orchestrator's `_generic_capture` surfaces it.
 """
 from __future__ import annotations
 
-import base64
 import io
+import json
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
@@ -32,32 +46,31 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, cell_center_px, crop_fresh_strip, fit_no_resize, index_to_col_label,
-    overlap_px, parse_answer, pick_contrasting_color, render_grid,
+    b64_png, col_label_to_index, fit_no_resize, index_to_col_label,
+    pick_contrasting_color, render_grid,
 )
 
 DEFAULTS: dict = {
-    "max_v_scrolls": 20,        # fail loud past this many downward scrolls/step
-    "max_h_scrolls": 10,        # fail loud past this many rightward scrolls/step
-    # model per-request image budget (whole mosaic). MUST exceed the max tile
-    # count from the scroll cap (1 initial + max_v_scrolls = 21) so the intended
-    # SCROLL cap fails loud first, not this payload backstop. Well
-    # under Anthropic's ~100-images/request ceiling.
-    "max_images": 24,
-    "coarse_cols": 12,          # continuous-grid columns across the page width
-    "coarse_rows": 13,          # grid rows per viewport-height (sets global cell_h)
-    # the column-constrained crop handed to REQ-542 is ±crop_cols_half x
-    # ±crop_rows_half coarse cells around the resolved point.
+    "max_nav": 8,               # navigation turns (scrolls) before fail loud
+    "coarse_cols": 12,          # continuous-grid columns across the viewport width
+    "coarse_rows": 13,          # grid rows per viewport height (sets the global cell_h)
+    "dedup_epsilon_px": 8,      # two captures within this scrollY = the same tile
+    "max_parse_retries": 2,     # re-ask the model this many times when a reply won't parse
+    # (no max_images: max_nav+1 bounds the tile/image count directly — REQ-549)
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
+    # the column-constrained crop handed to REQ-542: ±crop_cols_half cols (narrow in
+    # x = the column constraint) x ±crop_rows_half rows (taller for context).
+    "crop_cols_half": 1.5,
+    "crop_rows_half": 3.0,
 }
 
-CaptureFn = Callable[[], Awaitable[bytes]]
+# Capture returns (png, absolute scrollY|None). Scroll takes a direction and returns
+# a ScrollOutcome. call_model takes chat messages -> text. refine resolves the exact
+# pixel via REQ-542 on a column-constrained crop (returns (x,y) in CROP space or None).
+CaptureFn = Callable[[], Awaitable["tuple[bytes, int | None]"]]
 ScrollFn = Callable[[str], Awaitable["ScrollOutcome"]]
 ModelFn = Callable[[list[dict]], Awaitable[str]]
-# REQ-548: the precise-pixel resolver — the orchestrator wires this to the proven
-# REQ-542 grid_grounding.locate_click_target (run in a thread). Takes a
-# COLUMN-CONSTRAINED crop + the target, returns (x,y) in CROP space, or None.
 RefineFn = Callable[[bytes, str], Awaitable["tuple[int, int] | None"]]
 
 
@@ -65,19 +78,15 @@ def _cfg(cfg: dict | None, key: str):
     return cfg[key] if cfg and key in cfg else DEFAULTS[key]
 
 
-# Extension scroll methods (REQ-475 cascade) where the WINDOW moved by a
-# measurable delta — geometry is reliable, no AI edge-check needed. The rest
-# (container / wheel_dispatched / none) left the window static: an inner
-# container may have scrolled or we hit the end, so the model must decide.
+# Extension scroll methods (REQ-475 cascade) where the WINDOW moved by a measurable
+# delta. The rest (container / wheel_dispatched / none) left the window static.
 WINDOW_SCROLL_METHODS = frozenset({"window", "window-snap", "wheel"})
 
 
 @dataclass
 class ScrollOutcome:
-    """Normalized result of one scroll (Phase 2b maps the extension's
-    `scroll_result` onto this via `scroll_outcome_from_result`). `method`
-    mirrors the extension cascade; a window-moving method carries an exact
-    (dx,dy); container/wheel_dispatched/none left the window static."""
+    """Normalized result of one scroll (the orchestrator maps the extension's
+    `scroll_result` onto this via `scroll_outcome_from_result`)."""
     method: str = "wheel"
     dx: int = 0
     dy: int = 0
@@ -89,14 +98,9 @@ class ScrollOutcome:
 
 
 def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
-    """Map the extension's `scroll_result` payload (REQ-475 cascade) onto a
-    ScrollOutcome. `None`/empty (timeout / no-progress) -> method 'none'
-    (window static -> the loop asks the model). Window-moving methods carry the
-    exact deltaX/deltaY; container/wheel_dispatched are window-static.
-
-    Shape-robust: `_wait_for_message` returns the UNWRAPPED data dict (it has
-    'method' directly), but a caller may also pass the full {'data': {...}}
-    envelope — accept either."""
+    """Map the extension's `scroll_result` payload onto a ScrollOutcome. `None`/empty
+    (timeout / no-progress) -> method 'none'. Shape-robust: accepts the unwrapped data
+    dict (has 'method' directly) or the full {'data': {...}} envelope."""
     d = result or {}
     if "method" not in d and isinstance(d.get("data"), dict):
         d = d["data"]
@@ -115,278 +119,35 @@ def scroll_outcome_from_result(result: dict | None) -> ScrollOutcome:
     return ScrollOutcome(method=method, dx=dx, dy=dy, scroll_y=scroll_y)
 
 
+def coerce_scroll_y(value) -> int | None:
+    """Coerce a raw scrollY (from the extension's screenshot_result) to int, or None if
+    absent/malformed. The extension sends Math.round(window.scrollY) — normally already
+    an int — but this is the defensive coercion the orchestrator applies before handing
+    it to the grounder. Pure + testable here (the orchestrator module isn't
+    collectable in CI, so the parsing logic lives where it can be unit-tested)."""
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @dataclass
 class Tile:
-    """A captured (overlap-cropped) tile and its PAGE-space offset. Phase 2
-    overlays the continuous grid using these offsets + a global cell size."""
+    """A FULL viewport screenshot and the ABSOLUTE window.scrollY of its top. The
+    continuous grid is anchored to absolute document-Y, so tiles need no overlap
+    crop — an overlapping row gets the same label in every tile that shows it."""
     png: bytes
-    page_x: int
-    page_y: int
+    scroll_y: int
     width: int
     height: int
 
 
 @dataclass
-class Mosaic:
-    tiles: list[Tile] = field(default_factory=list)
-    fail: str | None = None
-    trace: list[str] = field(default_factory=list)
-
-    @property
-    def ok(self) -> bool:
-        return self.fail is None and bool(self.tiles)
-
-
-def edge_messages(prev_png: bytes, new_png: bytes, axis: str) -> list[dict]:
-    """Structured edge-check prompt. Returns a yes/no on whether the scroll
-    revealed new content or hit the end — robust to looping animations."""
-    move = "downward" if axis == "y" else "rightward"
-
-    def part(b: bytes) -> dict:
-        return {"type": "image_url",
-                "image_url": {"url": f"data:image/png;base64,{base64.b64encode(b).decode()}",
-                              "detail": "high"}}
-
-    q = ("Two screenshots of the SAME UI: BEFORE and AFTER a "
-         f"{move} scroll attempt. Did the content actually scroll to reveal NEW "
-         "material, or did we reach the end (the frames show the same content, "
-         "ignoring any looping animation / video / blinking cursor)? "
-         'Reply with ONLY JSON: {"reached_end": true} or {"reached_end": false}.')
-    return [{"role": "user", "content": [
-        {"type": "text", "text": q},
-        {"type": "text", "text": "BEFORE:"}, part(prev_png),
-        {"type": "text", "text": "AFTER:"}, part(new_png),
-    ]}]
-
-
-def parse_edge_answer(text: str) -> bool | None:
-    """Parse an edge-check reply into reached_end (bool), or None if junk.
-    Tolerant of JSON, chatty prose, and bare yes/no."""
-    if not text:
-        return None
-    m = re.search(r'"?reached_end"?\s*[:=]\s*(true|false)', text, re.I)
-    if m:
-        return m.group(1).lower() == "true"
-    low = text.strip().lower()
-    if low in ("true", "yes"):
-        return True
-    if low in ("false", "no"):
-        return False
-    # NO loose phrase-matching — a chatty/ambiguous reply returns None
-    # so the caller fails loud rather than risking a false-positive "end" that
-    # silently truncates the mosaic. The prompt mandates JSON; REQ-546 hardens it.
-    return None
-
-
-async def _ai_reached_end(call_model: ModelFn, prev: bytes, new: bytes,
-                          axis: str, trace: list[str]) -> bool | None:
-    raw = await call_model(edge_messages(prev, new, axis))
-    val = parse_edge_answer(raw)
-    trace.append(f"{axis}: edge-check {raw!r} -> {val}")
-    if val is None:
-        # No silent truncation (REQ-545 mandate): an unparseable
-        # edge answer must NOT be guessed as "end" — that could drop un-captured
-        # content holding the target. Signal a loud failure to the caller (None);
-        # REQ-546's light-model consensus hardens this so a genuine page doesn't
-        # trip on a rare parse miss.
-        trace.append(f"{axis}: edge-check UNPARSEABLE -> fail loud (no truncation)")
-        return None
-    return val
-
-
-async def capture_strip(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
-                        axis: str, cfg: dict | None = None) -> tuple[list[Tile], str | None, list[str]]:
-    """Capture a 1-D tile strip along `axis` ('y'=down, 'x'=right). tiles[0] is
-    the current viewport; each later tile is the fresh (overlap-cropped) strip a
-    scroll revealed. Returns (tiles, fail, trace). fail is set (loud) if the
-    scroll cap is hit while content is still scrolling."""
-    if axis not in ("x", "y"):
-        raise ValueError(f"axis must be 'x' or 'y', got {axis!r}")
-    direction = "down" if axis == "y" else "right"
-    max_scrolls = _cfg(cfg, "max_v_scrolls" if axis == "y" else "max_h_scrolls")
-    trace: list[str] = []
-
-    first = await capture()
-    im0 = Image.open(io.BytesIO(first))
-    vw, vh = im0.size
-    viewport = vh if axis == "y" else vw
-    tiles = [Tile(png=first, page_x=0, page_y=0, width=vw, height=vh)]
-    cum = 0   # cumulative scroll BEFORE the current iteration (page-space, S_{n-1})
-
-    for n in range(max_scrolls):
-        prev = tiles[-1].png
-        out = await scroll(direction)
-        new_png = await capture()
-        moved = abs(out.dy if axis == "y" else out.dx)
-        if out.window_moved and moved > 0:
-            delta = moved                       # exact window-scroll geometry
-        else:
-            # Window static. REQ-548 #6 short-circuit: at the very top with
-            # nothing to scroll (scroll_y == 0 on the first probe), the page fits
-            # the viewport -> single-tile mosaic, no AI edge-check needed.
-            if n == 0 and out.scroll_y == 0:
-                trace.append(f"{axis}: single viewport (scroll_y==0, window static)")
-                return tiles, None, trace
-            # Otherwise ask the model whether we reached the end.
-            ended = await _ai_reached_end(call_model, prev, new_png, axis, trace)
-            if ended is None:                    # unparseable -> fail loud
-                return tiles, (f"{axis}-axis edge check unparseable — fail loud "
-                               "(no silent mosaic truncation; REQ-546 hardens it)"), trace
-            if ended:
-                trace.append(f"{axis}: end at scroll {n + 1}")
-                return tiles, None, trace
-            # REQ-548 #3: window static but the model says content scrolled = an
-            # inner-container / native scroll whose delta we CANNOT measure.
-            # Do NOT fake `delta = nominal` (that built a corrupted mosaic and
-            # crashed later). Fail loud — this layout is the documented Phase-2
-            # deferred case.
-            return tiles, (f"{axis}-axis: content scrolled but the window did not move "
-                           "(inner-container/native scroll) — unmeasurable, fail loud "
-                           "(deferred to the 2D/inner-scroll phase)"), trace
-        ov = overlap_px(viewport, delta)
-        strip = crop_fresh_strip(Image.open(io.BytesIO(new_png)), ov, axis)
-        # the fresh strip (top `overlap` px cropped off) starts at the
-        # PREVIOUS viewport's bottom = cum + viewport, NOT the cumulative scroll
-        # `cum + delta`. Using the scroll offset corrupted the continuous row
-        # numbering (tiles overlapping by `overlap` -> duplicate row labels).
-        top = cum + viewport
-        cum += delta
-        buf = io.BytesIO()
-        strip.convert("RGB").save(buf, format="PNG")
-        px, py = (0, top) if axis == "y" else (top, 0)
-        tiles.append(Tile(png=buf.getvalue(), page_x=px, page_y=py,
-                          width=strip.width, height=strip.height))
-        trace.append(f"{axis}: tile {len(tiles)} top={top} delta={delta} "
-                     f"method={out.method}")
-    # cap exhausted without reaching the end -> fail loud (never truncate silently)
-    return tiles, (f"{axis}-axis scroll cap ({max_scrolls}) hit before the end "
-                   "(content still scrolling) — fail loud"), trace
-
-
-async def build_mosaic(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
-                       cfg: dict | None = None) -> Mosaic:
-    """Build the page mosaic. Phase 1 captures the VERTICAL strip (the common +
-    demo case: headers scroll off the top). 2-D horizontal composition reuses
-    `capture_strip(axis='x')` and is the next increment (documented loudly; the
-    near-term targets are document-scroll vertical)."""
-    tiles, fail, trace = await capture_strip(capture, scroll, call_model, "y", cfg)
-    m = Mosaic(tiles=tiles, fail=fail, trace=trace)
-    if fail:
-        return m
-    # derive the budget so it ALWAYS exceeds the scroll-cap tile count
-    # (1 + max_v_scrolls), keeping the SCROLL cap the first-firing bound even if
-    # max_v_scrolls is later raised.
-    max_images = max(_cfg(cfg, "max_images"), _cfg(cfg, "max_v_scrolls") + 4)
-    if len(m.tiles) > max_images:
-        # Never silently drop tiles. Coarsening (REQ-545: merge+downscale groups
-        # to fit the image budget) is a Phase-1 gap — fail loud until built.
-        m.fail = (f"mosaic has {len(m.tiles)} tiles > max_images {max_images}; "
-                  "coarsening not yet implemented — fail loud (no tile dropped)")
-    return m
-
-
-# ── Phase 2a: grounding over the mosaic (coarse page location) ───────────────
-# The L1 pass finds WHICH global cell holds the target -> a PAGE-space pixel.
-# Phase 2b scrolls that into the live viewport and re-grounds with the proven
-# REQ-542 grid_grounding for the exact pixel (that IS the live-verify pass), so
-# there is no separate L2 zoom here.
-
-@dataclass
-class GenericGroundResult:
-    """Coarse grounding outcome. `page_pixel` is in PAGE space (top-left of the
-    full scrollable page = origin) — Phase 2b scrolls it into view to act."""
-    page_pixel: tuple[int, int] | None = None
-    tile_index: int | None = None  # which tile holds the target (for reposition)
-    abstain: str | None = None     # NOT_VISIBLE (nowhere in the mosaic)
-    fail: str | None = None        # AMBIGUOUS / unparseable / empty
-    calls: int = 0
-    trace: list[str] = field(default_factory=list)
-
-    @property
-    def ok(self) -> bool:
-        return self.page_pixel is not None and self.fail is None and self.abstain is None
-
-
-def _mosaic_messages(parts: list[tuple], ccols: int, total_rows: int, target: str) -> list[dict]:
-    last = index_to_col_label(ccols - 1)
-    q = (f"These {len(parts)} images are TOP-TO-BOTTOM slices of ONE web page that "
-         f"share a SINGLE continuous grid: columns A-{last} left-to-right, rows "
-         f"numbered 1-{total_rows} continuously DOWN the whole page. A slice's row "
-         "numbers CONTINUE from the slice above — they do NOT restart per image. "
-         f"Find the target: {target}. Reply with ONLY the single global cell whose "
-         "center is on the target (e.g. 'C11'). If the target is in none of the "
-         "slices, reply NOT_VISIBLE. If you cannot tell which cell, reply AMBIGUOUS.")
-    content: list[dict] = [{"type": "text", "text": q}]
-    for i, (img, rs, re_) in enumerate(parts):
-        content.append({"type": "text", "text": f"SLICE {i + 1} (rows {rs + 1}-{re_}):"})
-        content.append({"type": "image_url",
-                        "image_url": {"url": f"data:image/png;base64,{b64_png(img)}",
-                                      "detail": "high"}})
-    return [{"role": "user", "content": content}]
-
-
-async def locate_in_mosaic(mosaic: Mosaic, target: str, call_model: ModelFn,
-                           cfg: dict | None = None) -> GenericGroundResult:
-    """L1: render the continuous grid across the mosaic's tiles, ask the model
-    for the single GLOBAL cell on the target, and map it to a PAGE-space pixel.
-    One model call; precision comes from the Phase-2b live re-grounding."""
-    res = GenericGroundResult(trace=list(mosaic.trace))
-    if not mosaic.tiles:
-        res.fail = "empty mosaic"
-        return res
-    t0 = mosaic.tiles[0]
-    ccols, crows = _cfg(cfg, "coarse_cols"), _cfg(cfg, "coarse_rows")
-    cell_w = t0.width / ccols          # global cell size (page space, from viewport)
-    cell_h = t0.height / crows
-    max_long, max_mp = _cfg(cfg, "no_resize_long_edge"), _cfg(cfg, "no_resize_megapixels")
-
-    parts: list[tuple] = []
-    total_rows = 0
-    for t in mosaic.tiles:
-        im = Image.open(io.BytesIO(t.png)).convert("RGB")
-        im, _ = fit_no_resize(im, max_long, max_mp)   # keep tiles API-sharp
-        row_start = round(t.page_y / cell_h)
-        rows = max(1, round(t.height / cell_h))
-        color, outline = pick_contrasting_color(im)
-        gridded, _, _ = render_grid(im, ccols, rows, color, outline,
-                                    col_start=0, row_start=row_start)
-        parts.append((gridded, row_start, row_start + rows))
-        total_rows = max(total_rows, row_start + rows)
-
-    res.calls += 1
-    reply = await call_model(_mosaic_messages(parts, ccols, total_rows, target))
-    ans = parse_answer(reply, ccols, total_rows)
-    res.trace.append(f"mosaic L1 reply={reply!r} -> {ans}")
-    if ans is None:
-        res.fail = "mosaic: unparseable reply"
-        return res
-    if "abstain" in ans:
-        res.abstain = "NOT_VISIBLE" if ans["abstain"] == "NOT_VISIBLE" else None
-        if res.abstain is None:
-            res.fail = f"mosaic: {ans['abstain']}"
-        return res
-    c, r = ans["cell"]
-    x, y = cell_center_px(c, r, cell_w, cell_h)   # global cell -> PAGE-space pixel
-    res.page_pixel = (int(x), int(y))
-    res.tile_index = next((i for i, (_, rs, re_) in enumerate(parts) if rs <= r < re_),
-                          len(parts) - 1)
-    res.trace.append(f"mosaic cell=({c},{r}) tile={res.tile_index} "
-                     f"-> page=({int(x)},{int(y)})")
-    return res
-
-
-# ── reposition + end-to-end ground_target ───────────────────────────────────
-# (REQ-548: refine_in_frame retired — the precise pixel is resolved by the
-#  injected RefineFn, which the orchestrator wires to the proven REQ-542
-#  grid_grounding.locate_click_target. The generic path no longer reimplements
-#  the fine-grounding state machine.)
-
-
-@dataclass
 class GroundedClick:
-    """Final outcome of ground_target. `pixel` is in the FRESH FRAME's screenshot
-    space (same space the orchestrator's _to_css expects). `frame_png` is that
-    frame (for the marker + evidence)."""
+    """Final outcome. `pixel` is in the FRESH FRAME's screenshot space (the space
+    the orchestrator's _to_css expects). `frame_png` is that frame (marker/evidence)."""
     pixel: tuple[int, int] | None = None
     frame_png: bytes | None = None
     abstain: str | None = None
@@ -399,89 +160,434 @@ class GroundedClick:
         return self.pixel is not None and self.fail is None and self.abstain is None
 
 
-async def _scroll_to_top(scroll: ScrollFn, cfg: dict | None) -> None:
-    # prefer the authoritative signal — window.scrollY == 0 means
-    # definitively at the document top. Fall back to "window didn't move" when
-    # scrollY is unknown (the window-static fallback can be fooled by an inner
-    # container, the deferred case).
-    for _ in range(_cfg(cfg, "max_v_scrolls")):
-        out = await scroll("up")
-        if out.scroll_y == 0:
-            break
-        if not out.window_moved:
-            break
+# ── navigation decision (the model's per-turn answer) ────────────────────────
+
+_NAV_ACTIONS = ("CELL", "SCROLL_UP", "SCROLL_DOWN", "NOT_VISIBLE", "AMBIGUOUS")
 
 
-async def _reposition(scroll: ScrollFn, target_y: int, viewport_h: int,
-                      cfg: dict | None) -> tuple[int, bool]:
-    """Scroll the target page-Y into the live viewport (replay-to-tile via
-    window-scroll accumulation). Returns (scroll_offset, reached). reached is
-    True iff the target ended up inside the viewport; reached=False means the
-    window could not scroll far enough — document end, or an inner-container /
-    native scroll we don't yet drive — so the caller FAILS LOUD
-    instead of refining a mispositioned frame."""
-    await _scroll_to_top(scroll, cfg)
-    acc = 0
-    comfort = int(viewport_h * 0.9)   # pull the target up to within ~90% of the view
-    for _ in range(_cfg(cfg, "max_v_scrolls")):
-        if target_y <= acc + comfort:
-            break
-        out = await scroll("down")
-        if not out.window_moved:
-            break                                     # window can't scroll further
-        acc += abs(out.dy)
-    reached = acc <= target_y < acc + viewport_h
-    return acc, reached
+@dataclass
+class NavDecision:
+    overlay: bool = False
+    action: str = ""
+    cell: tuple[int, int] | None = None   # (col_idx 0-based, global_row 1-based)
 
+
+def _nav_messages(parts: list[tuple], ccols: int, row_lo: int, row_hi: int,
+                  target: str) -> list[dict]:
+    """Build the per-turn navigation prompt over the accumulated tiles. `parts` is a
+    list of (gridded_png, top_row_label, bottom_row_label) ordered TOP-TO-BOTTOM."""
+    last_col = index_to_col_label(ccols - 1)
+    q = (
+        f"These {len(parts)} image(s) are slices of ONE web page, ordered TOP-TO-BOTTOM. "
+        f"They share ONE continuous grid: columns A-{last_col} left-to-right, and rows "
+        f"numbered continuously DOWN the whole page (currently rows {row_lo}-{row_hi} are "
+        "shown). A row number means the SAME physical row in every slice — slices may "
+        "OVERLAP, and an overlapping row shows the SAME number in both. Use the grid to "
+        "correlate a column HEADER in one slice with a cell in another by SHARED COLUMN.\n\n"
+        f"TARGET to locate: {target}\n\n"
+        "First decide: is a modal / dialog / popup / cookie-or-consent OVERLAY currently "
+        "BLOCKING the page? Then choose ONE action:\n"
+        "  - CELL: you can SEE the target now -> give the single global cell whose CENTER "
+        "is on it, e.g. \"C11\".\n"
+        "  - SCROLL_UP: the target (or the column header you need to identify it) is ABOVE "
+        "what is shown.\n"
+        "  - SCROLL_DOWN: the target is BELOW what is shown.\n"
+        "  - NOT_VISIBLE: the target is not on this page at all.\n"
+        "  - AMBIGUOUS: you can see it but cannot determine the exact cell.\n"
+        "If an overlay IS active, ground the target WITHIN the overlay using CELL and do "
+        "NOT request scrolling (scrolling would move the page behind the modal).\n\n"
+        'Reply with ONLY JSON: {"overlay": true|false, "action": "CELL"|"SCROLL_UP"|'
+        '"SCROLL_DOWN"|"NOT_VISIBLE"|"AMBIGUOUS", "cell": "C11"}. Omit "cell" unless '
+        "action is CELL."
+    )
+    content: list[dict] = [{"type": "text", "text": q}]
+    for i, (img, lo, hi) in enumerate(parts):
+        content.append({"type": "text", "text": f"SLICE {i + 1} (rows {lo}-{hi}):"})
+        content.append({"type": "image_url",
+                        "image_url": {"url": f"data:image/png;base64,{b64_png(img)}",
+                                      "detail": "high"}})
+    return [{"role": "user", "content": content}]
+
+
+def _extract_json(text: str) -> dict | None:
+    """Pull the model's JSON object out of the reply (the prompt mandates JSON).
+    Tries the whole string, then each minimal/greedy {...} block. A chatty
+    model may emit an EXAMPLE dict before its real answer (e.g. 'the format is
+    {"example":"C5"} ... my decision: {"action":"CELL","cell":"C5"}'), so don't just
+    take the first match — collect all valid dicts, PREFER one carrying an "action"
+    key (the decision), and among those take the LAST (the final answer)."""
+    candidates = [text]
+    candidates += re.findall(r"\{.*?\}", text, re.S)   # minimal objects, in order
+    candidates += re.findall(r"\{.*\}", text, re.S)    # greedy (nested / whole)
+    valid: list[dict] = []
+    for c in candidates:
+        try:
+            v = json.loads(c)
+        except Exception:
+            continue
+        if isinstance(v, dict):
+            valid.append(v)
+    if not valid:
+        return None
+    with_action = [v for v in valid if any(str(k).lower() == "action" for k in v)]
+    return with_action[-1] if with_action else valid[-1]
+
+
+def _as_bool(v) -> bool:
+    """Truthiness that handles LLM stringly-typed JSON: the string "false" is FALSE,
+    not Python-truthy (bool("false") is True, which would falsely arm the
+    overlay guard and suppress legitimate scrolls)."""
+    if isinstance(v, bool):
+        return v
+    return str(v).strip().lower() in ("true", "1", "yes")
+
+
+def _parse_cell(s: str, ccols: int, row_lo: int, row_hi: int) -> tuple[int, int] | None:
+    """A "C11"-style token -> (col_idx 0-based, global_row 1-based), validated against
+    the shown grid. None if absent or out of range."""
+    m = re.search(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", s.upper())
+    if not m:
+        return None
+    try:
+        col = col_label_to_index(m.group(1))           # reuse grid_render (A=0, Z=25, AA=26)
+    except ValueError:
+        return None
+    grow = int(m.group(2))
+    if 0 <= col < ccols and row_lo <= grow <= row_hi:
+        return (col, grow)
+    return None
+
+
+def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | None:
+    """Parse the model's nav reply into a NavDecision, or None for junk.
+
+    JSON-FIRST: the prompt mandates a JSON object, so we json.loads it and
+    read overlay/action/cell as STRUCTURED fields. Only when there is no JSON at all
+    do we fall back to scanning prose — and even then a concrete in-range CELL wins
+    over a bare scroll token, so chain-of-thought like "I considered SCROLL_DOWN but
+    chose C5" grounds C5 instead of scrolling. A CELL action with no valid cell
+    degrades to AMBIGUOUS (fail loud upstream)."""
+    if not text:
+        return None
+    data = _extract_json(text)
+    up = text.strip().upper()
+
+    if data is not None:
+        overlay = _as_bool(data.get("overlay"))      # "false" string -> False
+        action = str(data.get("action") or "").strip().upper()
+        if action not in _NAV_ACTIONS:
+            action = ""
+        cell_str = str(data.get("cell") or "")
+        cell = _parse_cell(cell_str, ccols, row_lo, row_hi) if cell_str else None
+        if not action:
+            action = "CELL" if cell else ""
+        if not action:
+            return None
+    else:
+        # No JSON — prose fallback. Cell first (a concrete answer beats a scroll
+        # mention buried in reasoning), then bare action tokens.
+        # A chatty reply won't say OVERLAY:TRUE, so also treat natural-
+        # language overlay words as an overlay. Over-triggering is the SAFE
+        # direction — it suppresses a page scroll (the background-scroll bug) rather
+        # than risking it; the worst case is grounding the current view / fail-loud.
+        overlay = bool(re.search(r'"?OVERLAY"?\s*[:=]\s*TRUE', up)
+                       or re.search(r"\b(OVERLAY|MODAL|DIALOG|POPUP)\b", up))
+        cell = _parse_cell(up, ccols, row_lo, row_hi)
+        if cell:
+            action = "CELL"
+        else:
+            action = ""
+            for tok in ("NOT_VISIBLE", "AMBIGUOUS", "SCROLL_UP", "SCROLL_DOWN", "CELL"):
+                if re.search(rf"\b{tok}\b", up):
+                    action = tok
+                    break
+            if not action:
+                return None
+
+    if action == "CELL" and cell is None:
+        action = "AMBIGUOUS"            # claimed a cell we couldn't validate -> fail loud upstream
+    return NavDecision(overlay=overlay, action=action, cell=cell)
+
+
+def _clarify_messages(base: list[dict], last_reply: str, ccols: int,
+                      row_lo: int, row_hi: int) -> list[dict]:
+    """Follow-up turn when the model's reply didn't parse: echo the bad reply back and
+    restate the EXACT required format (REQ-549 mechanic 7 — showing the model its own
+    off-format output is more productive than a blind re-request). The row range is the
+    ACTUALLY VISIBLE row_lo-row_hi (not 1-row_hi, which invited out-of-range
+    picks)."""
+    last_col = index_to_col_label(ccols - 1)
+    return base + [
+        {"role": "assistant", "content": last_reply or "(empty)"},
+        {"role": "user", "content": [{"type": "text", "text": (
+            "Your previous reply was not in the required format. Reply with ONLY a JSON "
+            'object: {"overlay": true|false, "action": "CELL"|"SCROLL_UP"|"SCROLL_DOWN"|'
+            '"NOT_VISIBLE"|"AMBIGUOUS", "cell": "C11"}. Include "cell" only for CELL; it '
+            f"is a grid cell, column A-{last_col}, row {row_lo}-{row_hi}. No prose — just "
+            "the JSON.")}]},
+    ]
+
+
+async def _ask_nav(call_model: ModelFn, parts: list[tuple], ccols: int, row_lo: int,
+                   row_hi: int, target: str, retries: int, trace: list[str],
+                   cur: int) -> "tuple[NavDecision | None, int]":
+    """Ask the model for the nav decision, FORGIVINGLY (REQ-549 mechanic 7): on an
+    unparseable reply, RE-ASK rather than fail loud — first a PLAIN retry (re-send the
+    same prompt), THEN clarify turns that echo the bad reply + restate the format,
+    up to `retries`. Returns (NavDecision or None after all attempts, calls_used)."""
+    base = _nav_messages(parts, ccols, row_lo, row_hi, target)
+    last_reply = ""
+    calls = 0
+    for attempt in range(retries + 1):
+        # attempt 0 = initial, attempt 1 = plain retry (same prompt), attempt >=2 = clarify.
+        if attempt <= 1:
+            msgs = base
+        else:
+            msgs = _clarify_messages(base, last_reply, ccols, row_lo, row_hi)
+        reply = await call_model(msgs)
+        calls += 1
+        nav = parse_nav(reply, ccols, row_lo, row_hi)
+        trace.append(f"nav cur={cur} rows={row_lo}-{row_hi} attempt={attempt} "
+                     f"reply={reply!r} -> {nav}")
+        if nav is not None:
+            return nav, calls
+        last_reply = reply
+    return None, calls
+
+
+# ── continuous-grid tile rendering (floor + sub-cell offset) ─────────────────
+
+def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
+               max_long: int, max_mp: int) -> tuple[Image.Image, int, int]:
+    """Render the continuous grid on a full-viewport tile whose top is at absolute
+    `scroll_y`. Rows are anchored to absolute document-Y: the tile top sits
+    `frac = scroll_y % cell_h` into row `base_row = floor(scroll_y/cell_h)`, so the
+    grid is drawn shifted up by `frac` (mechanic 2 — FLOOR + sub-cell offset, not
+    round()). `cell_h` is in ORIGINAL viewport pixels; `fit_no_resize` may downscale
+    the tile for API sharpness, so the pixel offset is scaled by the resize factor so
+    the drawn grid still lines up. Returns (gridded, top_row_label, bottom_row_label)
+    (labels 1-based — what the model sees)."""
+    im = Image.open(io.BytesIO(png)).convert("RGB")
+    h_orig = im.height
+    base_row = int(math.floor(scroll_y / cell_h))      # 0-based row at the tile top
+    frac = scroll_y - base_row * cell_h                # sub-cell offset (original px) [0, cell_h)
+    im, _ = fit_no_resize(im, max_long, max_mp)        # keep tiles API-sharp (may downscale)
+    f = (im.height / h_orig) if h_orig else 1.0        # resize factor (1.0 if unchanged)
+    color, outline = pick_contrasting_color(im)
+    # rows = crows full-viewport bands; render_grid's +2 sweep covers the partial
+    # top/bottom bands the offset introduces. ch = H_scaled/crows == f*cell_h.
+    gridded, _, _ = render_grid(im, ccols, crows, color, outline,
+                                col_start=0, row_start=base_row, y_offset_px=frac * f)
+    top_label = base_row + 1
+    # bottom_label must equal the LAST label render_grid actually paints, so parse_nav's
+    # row_hi never advertises a row the model can't see. When frac>0 the
+    # offset path paints crows+1 bands (one extra partial); when frac==0 render_grid
+    # takes the default path and paints exactly crows bands. Match both.
+    bottom_label = base_row + crows + (1 if frac > 0 else 0)
+    return gridded, top_label, bottom_label
+
+
+# ── the AI-driven grounding loop ─────────────────────────────────────────────
 
 async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
                         refine: "RefineFn", target: str,
                         cfg: dict | None = None) -> GroundedClick:
-    """End-to-end generic grounding (REQ-545/548): scroll to top -> build the
-    mosaic -> locate the global cell (column from header context) -> reposition
-    the target into the live viewport -> hand a COLUMN-CONSTRAINED crop of the
-    fresh frame to the injected `refine` (the PROVEN REQ-542 grounder) for the
-    exact pixel. `refine(crop_png, target) -> (x,y) in CROP space or None`.
-    REQ-548: the generic path solves the GLOBAL-context problem; REQ-542 solves
-    the precise-pixel problem (its circuit breaker / WRONG_REGION redo /
-    convergence) — we do NOT reimplement it. Returns the pixel in FRAME space."""
+    """End-to-end generic grounding (REQ-549). AI-driven incremental mosaic: start
+    from the current view, let the model scroll toward the target, ground the global
+    cell on the continuous grid, then hand a column-constrained crop to the proven
+    REQ-542 grounder (`refine`) for the exact pixel. Returns the pixel in the final
+    live FRAME's space. Same signature as REQ-548 so the orchestrator is unchanged."""
     res = GroundedClick()
-    await _scroll_to_top(scroll, cfg)
-    mosaic = await build_mosaic(capture, scroll, call_model, cfg)
-    res.trace += mosaic.trace
-    if not mosaic.ok:
-        res.fail = mosaic.fail or "mosaic build failed"
+    ccols, crows = _cfg(cfg, "coarse_cols"), _cfg(cfg, "coarse_rows")
+    max_nav = _cfg(cfg, "max_nav")
+    eps = _cfg(cfg, "dedup_epsilon_px")
+    max_long, max_mp = _cfg(cfg, "no_resize_long_edge"), _cfg(cfg, "no_resize_megapixels")
+
+    png, sy = await capture()
+    im0 = Image.open(io.BytesIO(png))
+    vw, vh = im0.size
+    cell_w, cell_h = vw / ccols, vh / crows
+    if sy is None:
+        # The FIRST capture is the anchor for the absolute-scrollY continuous
+        # grid. Defaulting to 0 when the page is actually mid-scroll would mis-anchor
+        # EVERY floor-based row label -> silently wrong clicks. Fail loud (No Silent
+        # Defaults). Mid-navigation None is still absorbed by dy-delta (we have an
+        # anchor by then); only the first frame is unrecoverable.
+        res.fail = ("first capture returned no scrollY — cannot anchor the continuous grid "
+                    "to absolute document-Y (would risk silently wrong clicks); fail loud")
         return res
-    loc = await locate_in_mosaic(mosaic, target, call_model, cfg)
-    res.trace += loc.trace
-    res.calls += loc.calls
-    if loc.abstain:
-        res.abstain = loc.abstain
+    cur = int(sy)                                # current_live_scrollY
+    tiles: dict[int, Tile] = {}
+
+    def _store(p: bytes, s: int) -> int:
+        im = Image.open(io.BytesIO(p))
+        for k in tiles:                          # yo-yo dedup: same scrollY (±eps) = same tile
+            if abs(k - s) <= eps:
+                # Refresh the cached frame so the nav loop reasons on the
+                # LATEST content (lazy-load/animation may have changed this scrollY).
+                tiles[k] = Tile(png=p, scroll_y=k, width=im.width, height=im.height)
+                return k
+        tiles[s] = Tile(png=p, scroll_y=s, width=im.width, height=im.height)
+        return s
+
+    cur = _store(png, cur)
+    # REQ-549 mechanic: max_nav is a SHARED TOTAL scroll budget
+    # across BOTH discovery and reposition, not per-phase — so a single step can
+    # never scroll more than max_nav times even in the worst case.
+    scrolls_left = max_nav
+
+    for turn in range(max_nav + 1):
+        ordered = sorted(tiles.values(), key=lambda t: t.scroll_y)
+        parts: list[tuple] = []
+        row_lo, row_hi = math.inf, -math.inf
+        for t in ordered:
+            g, lo, hi = _grid_tile(t.png, ccols, crows, cell_h, t.scroll_y, max_long, max_mp)
+            parts.append((g, lo, hi))
+            row_lo, row_hi = min(row_lo, lo), max(row_hi, hi)
+
+        # REQ-549 mechanic 7: forgiving parse + bounded re-ask/clarify before fail-loud.
+        nav, used = await _ask_nav(call_model, parts, ccols, int(row_lo), int(row_hi),
+                                   target, _cfg(cfg, "max_parse_retries"), res.trace, cur)
+        res.calls += used
+        if nav is None:
+            res.fail = ("navigation reply unparseable after retries + clarify — fail loud "
+                        "(no silent guess)")
+            return res
+
+        if nav.action == "NOT_VISIBLE":
+            if nav.overlay:
+                # REQ-549 mechanic 5: a modal is active and the target
+                # isn't in it -> it's below the modal's own fold. We must NOT page-
+                # scroll (would move the background); internal-modal scroll is the
+                # deferred extension work. Fail loud, do not abstain.
+                res.fail = ("overlay/modal active and target NOT_VISIBLE within it — likely "
+                            "below the modal's own fold; internal-modal scroll needs the "
+                            "extension cascade-variant (deferred), fail loud")
+                return res
+            res.abstain = "NOT_VISIBLE"
+            return res
+        if nav.action == "AMBIGUOUS":
+            res.fail = "navigation AMBIGUOUS — model saw the target but could not pick a cell"
+            return res
+
+        if nav.action in ("SCROLL_UP", "SCROLL_DOWN"):
+            if nav.overlay:
+                # Overlay active but the target is off the current view -> below the
+                # modal's own fold. Page scroll would move the background (the bug);
+                # internal-modal scroll needs the extension cascade-variant (deferred).
+                res.fail = ("overlay/modal active but target below its fold — internal-modal "
+                            "scroll needs the extension cascade-variant (deferred)")
+                return res
+            if scrolls_left <= 0:
+                res.fail = (f"scroll budget (max_nav={max_nav}) exhausted during discovery "
+                            "— fail loud (no runaway scrolling)")
+                return res
+            direction = "up" if nav.action == "SCROLL_UP" else "down"
+            out = await scroll(direction)
+            scrolls_left -= 1
+            npng, nsy = await capture()
+            if nsy is None:
+                # No scrollY from the capture — fall back to the scroll
+                # delta. This accumulates rounding drift if scrollY is PERSISTENTLY
+                # missing, so make it loud (the demo path always has scrollY).
+                nsy = cur + int(out.dy or 0)
+                res.trace.append("WARN: scroll capture had no scrollY; using dy-delta "
+                                 "fallback (drift risk if persistent)")
+            else:
+                nsy = int(nsy)
+            if abs(nsy - cur) <= eps:
+                # The requested scroll did not move the window: page end, or an
+                # inner-container/native scroll we don't drive. Circuit-break (no
+                # silent spin, no background scroll).
+                res.fail = (f"requested {direction}-scroll did not change scrollY "
+                            f"({cur}->{nsy}) — page end or inner-container scroll (fail loud)")
+                return res
+            cur = _store(npng, nsy)
+            continue
+
+        if nav.action == "CELL" and nav.cell is not None:
+            col, grow = nav.cell                       # grow is 1-based global row
+            abs_y = (grow - 0.5) * cell_h              # absolute document-Y of the cell center
+            abs_x = (col + 0.5) * cell_w               # x has no scroll offset (vertical mosaic)
+            in_view = cur <= abs_y < cur + vh
+            if not in_view:
+                if nav.overlay:
+                    res.fail = ("overlay active but the chosen cell is outside the current "
+                                "view (below the modal fold) — deferred")
+                    return res
+                reached, cur, frame, scrolls_left = await _reposition_to(
+                    scroll, capture, abs_y, vh, cur, eps, scrolls_left, res.trace)
+                if not reached:
+                    res.fail = ("could not bring the target into view (shared scroll budget "
+                                "exhausted, document end, or inner-container scroll)")
+                    return res
+                fpng, fsy = frame
+                fsy = int(fsy) if fsy is not None else cur
+            else:
+                fpng, fsy = await capture()
+                fsy = int(fsy) if fsy is not None else cur
+                cur = fsy
+
+            # Stale-cur drift: vy is recomputed against the FRESH capture's
+            # scrollY (fsy), not the stale `cur` used for the in_view decision — so a
+            # scroll shift between the decision and the capture is reflected here. If
+            # the target left the frame entirely -> fail loud below; a sub-band shift
+            # is absorbed by _refine_pixel's ±crop_rows_half-tall crop handed to REQ-542.
+            vy = abs_y - fsy
+            vx = abs_x
+            if not (0 <= vy < vh):
+                res.fail = f"target row not in frame after positioning (vy={vy:.0f}, vh={vh})"
+                return res
+            return await _refine_pixel(refine, fpng, vx, vy, cell_w, cell_h, target, res, cfg)
+
+        res.fail = f"unknown navigation action {nav.action!r}"
         return res
-    if not loc.ok:
-        res.fail = loc.fail or "mosaic locate failed"
-        return res
-    page_x, page_y = loc.page_pixel
-    viewport_h = mosaic.tiles[0].height
-    scroll_y, reached = await _reposition(scroll, page_y, viewport_h, cfg)
-    if not reached:
-        res.fail = ("could not scroll the target into the viewport (window scroll "
-                    "exhausted — likely an inner-container/native scroll, deferred "
-                    "to the 2D phase)")
-        res.trace.append(f"reposition scroll_y={scroll_y} target_y={page_y} NOT reached")
-        return res
-    frame = await capture()
-    res.frame_png = frame
-    vx, vy = page_x, page_y - scroll_y
-    res.trace.append(f"reposition scroll_y={scroll_y} -> coarse viewport=({vx},{vy})")
-    # Column-constrained crop around the coarse point (narrow in x = the column
-    # constraint, so REQ-542 can't re-decide the column; taller in y for context),
-    # then hand it to the proven grounder for the precise pixel (REQ-548).
+
+    res.fail = f"navigation cap ({max_nav}) reached without grounding — fail loud"
+    return res
+
+
+async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
+                         vh: int, cur: int, eps: int, budget: int,
+                         trace: list[str]) -> tuple[bool, int, tuple[bytes, int | None], int]:
+    """Scroll from the CURRENT position toward `target_y` (absolute doc-Y) until it is
+    inside the viewport — directional, never reset-to-top (mechanic 3; there is no
+    absolute scrollTo in the extension). `budget` is the SHARED remaining scroll budget
+ — reposition spends from it and returns what's left, so discovery +
+    reposition together never exceed max_nav scrolls. Returns
+    (reached, scroll_y, (png, scroll_y), budget_left)."""
+    last: tuple[bytes, int | None] | None = None
+    while budget > 0:
+        if cur <= target_y < cur + vh:
+            if last is None:
+                last = await capture()
+                ls = last[1]
+                cur = int(ls) if ls is not None else cur
+            return True, cur, last, budget
+        direction = "down" if target_y >= cur + vh else "up"
+        out = await scroll(direction)
+        budget -= 1
+        npng, nsy = await capture()
+        nsy = int(nsy) if nsy is not None else cur + int(out.dy or 0)
+        trace.append(f"reposition {direction}: {cur}->{nsy} (target_y={target_y:.0f}, "
+                     f"budget_left={budget})")
+        if abs(nsy - cur) <= eps:
+            return (cur <= target_y < cur + vh), cur, (npng, nsy), budget
+        cur = nsy
+        last = (npng, nsy)
+    return (cur <= target_y < cur + vh), cur, (last or await capture()), budget
+
+
+async def _refine_pixel(refine: "RefineFn", frame: bytes, vx: float, vy: float,
+                        cell_w: float, cell_h: float, target: str,
+                        res: GroundedClick, cfg: dict | None) -> GroundedClick:
+    """Hand a COLUMN-CONSTRAINED crop of `frame` (narrow in x = the column lock, taller
+    in y for context) around the coarse point to the proven REQ-542 grounder for the
+    exact pixel, then map it back to frame space (REQ-548 hand-off)."""
     im = Image.open(io.BytesIO(frame)).convert("RGB")
     W, H = im.size
-    cw = W / _cfg(cfg, "coarse_cols")
-    ch = H / _cfg(cfg, "coarse_rows")
-    hw, hh = cw * 1.5, ch * 3
+    hw = cell_w * _cfg(cfg, "crop_cols_half")
+    hh = cell_h * _cfg(cfg, "crop_rows_half")
     cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((cx0, cy0, cx1, cy1))
@@ -491,15 +597,14 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
     buf = io.BytesIO()
     crop.save(buf, format="PNG")
     res.calls += 1
-    cell = await refine(buf.getvalue(), target)   # (x,y) in CROP space via REQ-542
+    cell = await refine(buf.getvalue(), target)       # (x,y) in CROP space via REQ-542
     if cell is None:
         res.fail = "refine: REQ-542 grounder did not resolve a pixel in the crop"
         return res
-    # bounds-check the crop-space pixel before mapping to the frame, so
-    # a bogus coordinate can't translate into an off-target frame pixel.
     if not (0 <= cell[0] < crop.width and 0 <= cell[1] < crop.height):
         res.fail = f"refine: pixel {tuple(cell)} out of crop bounds {crop.width}x{crop.height}"
         return res
     res.pixel = (cx0 + int(cell[0]), cy0 + int(cell[1]))   # crop -> frame
+    res.frame_png = frame
     res.trace.append(f"refine(REQ-542) crop=({cx0},{cy0},{cx1},{cy1}) cell={cell} -> pixel={res.pixel}")
     return res
