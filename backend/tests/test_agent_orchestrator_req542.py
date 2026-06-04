@@ -15,7 +15,10 @@ def test_req551_act_tools_exclude_done():
     # decline to act when the target is already in the desired state (REQ-551).
     names = {t["function"]["name"] for t in ao.ACT_TOOLS}
     assert "done" not in names
-    assert {"click", "type_text", "scroll", "wait", "navigate", "skip", "stuck"} <= names
+    # ACT_TOOLS is an explicit ALLOW-LIST (not all-but-done), so verdict tools can
+    # never leak into ACT even if a future tool is appended to TOOLS. Lock the exact set.
+    assert names == ao._ACT_TOOL_NAMES | {"skip"}
+    assert names.isdisjoint({"done_pass", "done_fail", "retry", "done"})
     # skip is NON-mutating, but NOT retryable: it leaves the screen unchanged,
     # so a skip<->retry disagreement would deadlock — an unconfirmed skip just fails.
     assert "skip" not in ao._MUTATING_TOOLS and "skip" not in ao._RETRYABLE_TOOLS

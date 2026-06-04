@@ -430,7 +430,11 @@ def _verify_outcome(verdict: str, action_tool: str) -> str:
     return "retry" if action_tool in _RETRYABLE_TOOLS else "fail"
 
 
-ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] != "done"] + [
+# Build ACT_TOOLS from an explicit ALLOW-LIST (not an "all-but-done" denylist) so a
+# tool later added to TOOLS — especially a verdict tool — can never silently leak into the ACT
+# phase and break the prompt contract. These names are exactly what ACT_PROMPT advertises.
+_ACT_TOOL_NAMES = frozenset({"click", "type_text", "scroll", "wait", "navigate", "stuck"})
+ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] in _ACT_TOOL_NAMES] + [
     {"type": "function", "function": {
         "name": "skip",
         "description": "The step's target is ALREADY in the required state (e.g. the checkbox you were told to check is ALREADY checked) — take NO action. Use ONLY when the desired state already holds and acting would UNDO it.",
