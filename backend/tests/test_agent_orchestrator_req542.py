@@ -10,6 +10,35 @@ from backend import agent_orchestrator as ao
 from backend.grid_grounding import GroundResult
 
 
+def test_req551_act_tools_exclude_done():
+    # ACT phase: the model can act but NOT end the step (no `done`).
+    names = {t["function"]["name"] for t in ao.ACT_TOOLS}
+    assert "done" not in names
+    assert {"click", "type_text", "scroll", "wait", "navigate", "stuck"} <= names
+
+
+def test_req551_verify_tools_are_verdict_only():
+    # VERIFY phase: verdict tools ONLY — NO action tools, so the model physically
+    # cannot re-click and toggle off its own correct action (the structural fix).
+    names = {t["function"]["name"] for t in ao.VERIFY_TOOLS}
+    assert names == {"done_pass", "done_fail", "retry"}
+    assert names.isdisjoint({"click", "type_text", "scroll", "wait", "navigate"})
+
+
+def test_req551_mutating_tools_never_retry():
+    # A `retry` verdict force-fails a mutating action (no destructive re-click);
+    # only scroll/wait may loop back to ACT.
+    assert ao._MUTATING_TOOLS == frozenset({"click", "type_text", "navigate"})
+    assert "scroll" not in ao._MUTATING_TOOLS and "wait" not in ao._MUTATING_TOOLS
+
+
+def test_req551_prompts_format_cleanly():
+    a = ao.ACT_PROMPT.format(step_text="Click the Rarely checkbox")
+    assert "Click the Rarely checkbox" in a and "ONE action" in a
+    v = ao.VERIFY_PROMPT.format(step_text="Click the Rarely checkbox", action="click")
+    assert "Click the Rarely checkbox" in v and "done_pass" in v and "END-STATE" in v
+
+
 def test_flag_defaults_off_legacy_path_pristine():
     # With the flag off, click keeps the legacy REQ-052 path (prod unchanged).
     assert ao.GRID_GROUNDING_ENABLED is False
