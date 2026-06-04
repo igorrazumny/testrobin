@@ -37,7 +37,8 @@ CFG = {"coarse_cols": 12, "coarse_rows": 13, "max_nav": 4, "dedup_epsilon_px": 8
 
 
 class _Harness:
-    """Scriptable capture/scroll/model/refine fakes sharing a scrollY."""
+    """Scriptable capture/scroll/model fakes sharing a scrollY (mechanic 8: the model
+    call serves both the Level-1 nav and the Level-2 zoom; no separate refiner)."""
     def __init__(self, replies, *, sy0=0, sy_none=False, step_px=130,
                  zoom_reply="F6", no_move=False):
         self.sy = sy0
@@ -396,11 +397,26 @@ def test_zoom_cannot_see_target_fails_loud():
     assert not res.ok and res.fail and "fine cell" in res.fail
 
 
-def test_zoom_out_of_range_cell_fails_loud():
-    # zoom names a cell outside the fine grid -> parse rejects -> fail loud (no pixels).
-    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], zoom_reply="Z99")
+@pytest.mark.parametrize("bad", ["Z99", "C99"])     # Z99 = col out of range; C99 = ROW out
+def test_zoom_out_of_range_cell_fails_loud(bad):
+    # zoom names a cell outside the fine grid -> parse_answer rejects BOTH
+    # out-of-range columns AND rows -> fail loud (never a pixel outside the crop).
+    h = _Harness(['{"overlay":false,"action":"CELL","cell":"C13"}'], zoom_reply=bad)
     res = _ground(h)
     assert not res.ok and res.fail and "fine cell" in res.fail
+
+
+def test_zoom_edge_clamped_crop_maps_correctly():
+    # a target near the LEFT edge clamps the crop to x=0 (asymmetric). Verify
+    # the fine-cell pixel still maps correctly and stays in-frame. vx=5, half=1.5*20=30 ->
+    # cx0=0, cx1=35 (35x60 crop, 12x12 grid); A1 center -> frame (1, 102).
+    res = gg.GroundedClick()
+    async def call_model(_m):
+        return "A1"
+    out = _run(gg._zoom_refine(call_model, _png(240, 260), 5, 130, 20.0, 20.0,
+                               "x", res, CFG))
+    assert out.ok and out.pixel == (1, 102)
+    assert 0 <= out.pixel[0] < 240 and 0 <= out.pixel[1] < 260
 
 
 # ── yo-yo dedup + scrollY-None fallback ──────────────────────────────────────

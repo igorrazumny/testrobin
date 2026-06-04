@@ -630,14 +630,21 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((cx0, cy0, cx1, cy1))
-    if crop.width < 4 or crop.height < 4:
-        res.fail = "zoom: empty crop region"
-        return res
     zc, zr = _cfg(cfg, "zoom_cols"), _cfg(cfg, "zoom_rows")
+    # the crop must be big enough for the fine grid to be renderable/legible
+    # (>= ~2px per fine cell), else fail loud — a sub-grid crop (e.g. a pathological edge
+    # clamp) can't carry a usable zoom. The normal crop is ~3 cells (~hundreds of px).
+    if crop.width < 2 * zc or crop.height < 2 * zr:
+        res.fail = (f"zoom: crop {crop.width}x{crop.height} too small for a {zc}x{zr} fine "
+                    "grid (edge-clamped/degenerate) — fail loud")
+        return res
     color, outline = pick_contrasting_color(crop)
     gridded, zcw, zch = render_grid(crop, zc, zr, color, outline)   # local A1.. fine grid
-    # don't fail loud on the first
-    # un-parseable zoom reply — bounded re-ask. parse_answer is already tolerant of chatty
+    # don't fail loud on the
+    # first un-parseable zoom reply — bounded PLAIN retry (NOT the nav's clarify turn).
+    # A "NONE" reply means "the target isn't in this close-up" — a legitimate miss, not a
+    # format error — so echoing "your format was wrong" (a clarify turn) would mis-message
+    # it; and parse_answer already tolerates chatty
     # text ("it's F6"); the retry covers a transient NONE / no-cell reply.
     msgs = _zoom_messages(gridded, zc, zr, target)
     retries = _cfg(cfg, "max_parse_retries")
