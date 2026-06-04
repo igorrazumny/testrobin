@@ -55,6 +55,7 @@ DEFAULTS: dict = {
     "coarse_cols": 12,          # continuous-grid columns across the viewport width
     "coarse_rows": 13,          # grid rows per viewport height (sets the global cell_h)
     "dedup_epsilon_px": 8,      # two captures within this scrollY = the same tile
+    "max_parse_retries": 2,     # re-ask the model this many times when a reply won't parse
     # (no max_images: max_nav+1 bounds the tile/image count directly — REQ-549)
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
@@ -299,6 +300,44 @@ def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | 
     return NavDecision(overlay=overlay, action=action, cell=cell)
 
 
+def _clarify_messages(base: list[dict], last_reply: str, ccols: int, row_hi: int) -> list[dict]:
+    """Follow-up turn when the model's reply didn't parse: echo the bad reply back and
+    restate the EXACT required format (REQ-549 mechanic 7 — showing the model its own
+    off-format output is more productive than a blind re-request)."""
+    last_col = index_to_col_label(ccols - 1)
+    return base + [
+        {"role": "assistant", "content": last_reply or "(empty)"},
+        {"role": "user", "content": [{"type": "text", "text": (
+            "Your previous reply was not in the required format. Reply with ONLY a JSON "
+            'object: {"overlay": true|false, "action": "CELL"|"SCROLL_UP"|"SCROLL_DOWN"|'
+            '"NOT_VISIBLE"|"AMBIGUOUS", "cell": "C11"}. Include "cell" only for CELL; it '
+            f"is a grid cell, column A-{last_col}, row 1-{row_hi}. No prose — just the JSON.")}]},
+    ]
+
+
+async def _ask_nav(call_model: ModelFn, parts: list[tuple], ccols: int, row_lo: int,
+                   row_hi: int, target: str, retries: int, trace: list[str],
+                   cur: int) -> "tuple[NavDecision | None, int]":
+    """Ask the model for the nav decision, FORGIVINGLY (REQ-549 mechanic 7): on an
+    unparseable reply, RE-ASK rather than fail loud — a plain retry then a clarify turn
+    that echoes the bad reply + restates the format, up to `retries`. Returns
+    (NavDecision or None after all attempts, model_calls_used)."""
+    base = _nav_messages(parts, ccols, row_lo, row_hi, target)
+    last_reply = ""
+    calls = 0
+    for attempt in range(retries + 1):
+        msgs = base if attempt == 0 else _clarify_messages(base, last_reply, ccols, row_hi)
+        reply = await call_model(msgs)
+        calls += 1
+        nav = parse_nav(reply, ccols, row_lo, row_hi)
+        trace.append(f"nav cur={cur} rows={row_lo}-{row_hi} attempt={attempt} "
+                     f"reply={reply!r} -> {nav}")
+        if nav is not None:
+            return nav, calls
+        last_reply = reply
+    return None, calls
+
+
 # ── continuous-grid tile rendering (floor + sub-cell offset) ─────────────────
 
 def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
@@ -385,13 +424,13 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
             parts.append((g, lo, hi))
             row_lo, row_hi = min(row_lo, lo), max(row_hi, hi)
 
-        res.calls += 1
-        reply = await call_model(_nav_messages(parts, ccols, int(row_lo), int(row_hi), target))
-        nav = parse_nav(reply, ccols, int(row_lo), int(row_hi))
-        res.trace.append(f"turn {turn}: cur={cur} rows={int(row_lo)}-{int(row_hi)} "
-                         f"reply={reply!r} -> {nav}")
+        # REQ-549 mechanic 7: forgiving parse + bounded re-ask/clarify before fail-loud.
+        nav, used = await _ask_nav(call_model, parts, ccols, int(row_lo), int(row_hi),
+                                   target, _cfg(cfg, "max_parse_retries"), res.trace, cur)
+        res.calls += used
         if nav is None:
-            res.fail = "navigation reply unparseable — fail loud (no silent guess)"
+            res.fail = ("navigation reply unparseable after retries + clarify — fail loud "
+                        "(no silent guess)")
             return res
 
         if nav.action == "NOT_VISIBLE":

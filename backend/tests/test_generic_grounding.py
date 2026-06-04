@@ -261,10 +261,22 @@ def test_ambiguous_fails_loud():
     assert not res.ok and res.fail and "AMBIGUOUS" in res.fail
 
 
-def test_unparseable_nav_fails_loud():
+def test_unparseable_nav_fails_loud_after_retries():
+    # REQ-549 mechanic 7: junk on EVERY attempt -> re-ask/clarify exhausted -> fail loud.
     h = _Harness(['total nonsense zzz'])
     res = _ground(h)
     assert not res.ok and res.fail and "unparseable" in res.fail
+    assert h.model_calls == CFG.get("max_parse_retries", 2) + 1   # initial + retries
+
+
+def test_unparseable_reply_retries_then_succeeds():
+    # REQ-549 mechanic 7: first reply is junk, the clarify retry returns valid JSON ->
+    # grounds instead of failing loud on the first junk.
+    h = _Harness(['I am confused, no JSON here',
+                  '{"overlay":false,"action":"CELL","cell":"C13"}'])
+    res = _ground(h)
+    assert res.ok and res.pixel is not None
+    assert h.model_calls == 2                       # junk -> clarify -> valid
 
 
 def test_discovery_scroll_budget_fails_loud():
