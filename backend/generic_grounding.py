@@ -632,7 +632,10 @@ def rewrite_target(target: str) -> str:
         if m:
             row, col = m.group("row").strip(), m.group("col").strip()
             if row and col and row.lower() != col.lower():
-                return (f"Find the checkbox at the row labeled '{row}' (match it in the LEFT "
+                # Do NOT hardcode "checkbox" — the match may be an option/radio/cell.
+                # Generic "the target" keeps the original semantics; the original step is
+                # appended verbatim so the element type is never lost.
+                return (f"Find the target at the row labeled '{row}' (match it in the LEFT "
                         f"gutter) and the column labeled '{col}' (match it in the TOP gutter). "
                         f"Original step: {target}")
     return target
@@ -709,21 +712,24 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     if cx0 > 0:
         ls = im.crop((0, cy0, cx0, cy1))
         bb = content_bbox(ls)
-        if bb:
+        if bb and (bb[2] - bb[0]) <= 0.9 * ls.width:
             ls = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
         elif ls.width > 80:
-            # content_bbox found nothing on a wide strip → likely a dark theme
-            # (bg=235 assumes dark-on-light). NOT a "safe" no-op: the untrimmed wide strip
-            # can dominate the image. Trace it loudly so a dark-theme regression is visible.
-            res.trace.append(f"WARN: left-gutter content_bbox empty on a {ls.width}px strip "
-                             "(dark theme?) — using untrimmed strip")
+            # No USEFUL trim — bb is None (blank) OR spans ~the whole strip
+            # (dark theme: bg=235 assumes dark-on-light, so light-on-dark masks everything).
+            # NOT a safe no-op — the untrimmed wide strip can dominate the image. Trace loudly
+            # so the degradation is observable rather than silent.
+            res.trace.append(f"WARN: left-gutter content_bbox gave no useful trim (bb={bb}, "
+                             f"{ls.width}px strip) — dark theme or blank; using untrimmed strip")
         left_strip = ls
     if cy0 > 0:
         th = min(cy0, max(40, int(crop.height * 0.45)))
         ts = im.crop((cx0, cy0 - th, cx1, cy0))
         bb = content_bbox(ts)
         if bb:
-            ts = ts.crop((0, bb[1], ts.width, ts.height))
+            # Trim BOTH the top blank AND the bottom blank (symmetric) so tall
+            # whitespace below the header band can't pad/distort the gutter on resize.
+            ts = ts.crop((0, bb[1], ts.width, min(ts.height, bb[3] + 6)))
         top_strip = ts
     # Align the gutters to the GRID (inset by _pad inside the body), not the
     # padded body, so headers sit over their real columns and aren't stretched.

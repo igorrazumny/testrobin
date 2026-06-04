@@ -530,10 +530,10 @@ def test_zoom_carries_gutters_into_model_image():
     sizes = {}
 
     async def call_model(msgs):
-        # decode the image the model actually sees
+        # Traverse the message dict (don't regex a stringified dict).
         import base64
-        data = re.search(r"base64,([A-Za-z0-9+/=]+)", str(msgs)).group(1)
-        img = Image.open(io.BytesIO(base64.b64decode(data)))
+        url = msgs[0]["content"][1]["image_url"]["url"]
+        img = Image.open(io.BytesIO(base64.b64decode(url.split(",", 1)[1])))
         sizes["w"], sizes["h"] = img.size
         return "X22Y62"                                          # valid for the center crop
 
@@ -543,6 +543,26 @@ def test_zoom_carries_gutters_into_model_image():
     # crop 60x60 -> gridded padded 112x112; left gutter (w=20) + top gutter (h=100) added.
     assert out.ok
     assert sizes["w"] > 112 and sizes["h"] > 112
+
+
+def test_zoom_dark_theme_left_gutter_warns():
+    # When the left strip has no useful trim (here: all dark, simulating a dark
+    # theme where bg=235 masks everything), the fallback must TRACE a loud WARN rather than
+    # silently degrading to the unbounded-gutter bug.
+    frame = Image.new("RGB", (240, 260), "white")
+    for x in range(0, 100):                                      # left region all dark
+        for y in range(0, 260):
+            frame.putpixel((x, y), (10, 10, 10))
+    b = io.BytesIO(); frame.save(b, "PNG")
+
+    async def call_model(_m):
+        return "X60Y60"                                         # valid for the center crop
+
+    res = gg.GroundedClick()
+    out = _run(gg._zoom_refine(call_model, b.getvalue(), 130, 130, 20.0, 20.0,
+                               "x", res, CFG, fsy=0))
+    assert out.ok
+    assert any("no useful trim" in t for t in res.trace)
 
 
 def test_zoom_out_of_range_reply_fails_loud():
