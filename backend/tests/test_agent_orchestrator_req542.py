@@ -10,6 +10,71 @@ from backend import agent_orchestrator as ao
 from backend.grid_grounding import GroundResult
 
 
+def test_req551_act_tools_exclude_done():
+    # ACT phase: the model can act but NOT end the step (no `done`). `skip` lets it
+    # decline to act when the target is already in the desired state (REQ-551).
+    names = {t["function"]["name"] for t in ao.ACT_TOOLS}
+    assert "done" not in names
+    # ACT_TOOLS is an explicit ALLOW-LIST (not all-but-done), so verdict tools can
+    # never leak into ACT even if a future tool is appended to TOOLS. Lock the exact set.
+    assert names == ao._ACT_TOOL_NAMES | {"skip"}
+    assert names.isdisjoint({"done_pass", "done_fail", "retry", "done"})
+    # skip is NON-mutating, but NOT retryable: it leaves the screen unchanged,
+    # so a skip<->retry disagreement would deadlock — an unconfirmed skip just fails.
+    assert "skip" not in ao._MUTATING_TOOLS and "skip" not in ao._RETRYABLE_TOOLS
+
+
+def test_req551_verify_tools_are_verdict_only():
+    # VERIFY phase: verdict tools ONLY — NO action tools, so the model physically
+    # cannot re-click and toggle off its own correct action (the structural fix).
+    names = {t["function"]["name"] for t in ao.VERIFY_TOOLS}
+    assert names == {"done_pass", "done_fail", "retry"}
+    assert names.isdisjoint({"click", "type_text", "scroll", "wait", "navigate"})
+
+
+def test_req551_mutating_tools_never_retry():
+    # A `retry` verdict force-fails a mutating action (no destructive re-click);
+    # only scroll/wait may loop back to ACT.
+    assert ao._MUTATING_TOOLS == frozenset({"click", "type_text", "navigate"})
+    assert "scroll" not in ao._MUTATING_TOOLS and "wait" not in ao._MUTATING_TOOLS
+
+
+def test_req551_verify_outcome_retry_policy():
+    # the core safety state machine, as a pure function.
+    assert ao._verify_outcome("done_pass", "click") == "pass"
+    assert ao._verify_outcome("done_fail", "click") == "fail"
+    # retry verdict on a MUTATING action -> NEVER retry (would toggle/double-submit) -> fail
+    for m in ("click", "type_text", "navigate"):
+        assert ao._verify_outcome("retry", m) == "fail"
+    # retry verdict on a non-destructive scroll/wait -> loop back to ACT
+    assert ao._verify_outcome("retry", "scroll") == "retry"
+    assert ao._verify_outcome("retry", "wait") == "retry"
+    # a FAILED verify (verdict "" because the call/capture errored) is NOT a
+    # free re-act — a mutating action force-fails; only scroll/wait may retry.
+    assert ao._verify_outcome("", "click") == "fail"
+    assert ao._verify_outcome("", "scroll") == "retry"
+    assert ao._verify_outcome("garbage", "type_text") == "fail"
+    # Skip is NOT retryable (would deadlock on the unchanged screen) -> a skip
+    # VERIFY won't confirm just fails.
+    assert ao._verify_outcome("retry", "skip") == "fail"
+
+
+def test_req551_execute_tool_skip_is_noop():
+    # The skip ACT tool is a pure no-op that returns "done" (then VERIFY judges
+    # the unchanged end-state). Locks that skip never dispatches a browser action.
+    import asyncio
+    out = asyncio.new_event_loop().run_until_complete(
+        ao._execute_tool("skip", {"reason": "already checked"}, None, None, None, 1))
+    assert out == "done"
+
+
+def test_req551_prompts_format_cleanly():
+    a = ao.ACT_PROMPT.format(step_text="Click the Rarely checkbox")
+    assert "Click the Rarely checkbox" in a and "ONE action" in a
+    v = ao.VERIFY_PROMPT.format(step_text="Click the Rarely checkbox", action="click")
+    assert "Click the Rarely checkbox" in v and "done_pass" in v and "END-STATE" in v
+
+
 def test_flag_defaults_off_legacy_path_pristine():
     # With the flag off, click keeps the legacy REQ-052 path (prod unchanged).
     assert ao.GRID_GROUNDING_ENABLED is False

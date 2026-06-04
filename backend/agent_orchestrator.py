@@ -401,6 +401,98 @@ TOOLS = [
     # be inferred from the screenshot like every other property.
 ]
 
+# ── REQ-551: two-phase step loop (ACT → VERIFY) ──────────────────────────────
+# ACT phase: the model takes exactly ONE action. NO `done` tool — the model
+# cannot end the step here, only act. VERIFY phase: a SEPARATE call with NO
+# action tools — the model can only render a verdict, so it physically cannot
+# re-click and toggle off its own correct action (the structural fix).
+_MUTATING_TOOLS = frozenset({"click", "type_text", "navigate"})
+# Only these may loop back to ACT on a `retry` verdict (positive allow-list):
+# a mutating action (or any unexpected tool) is NEVER retried — a second click toggles a
+# checkbox OFF / double-submits. ONLY scroll/wait are retryable: each changes what's on
+# screen, so a re-ACT sees a DIFFERENT state. `skip` is deliberately NOT here:
+# a skip leaves the screenshot UNCHANGED, so a skip↔retry disagreement would deadlock on
+# the identical state and burn the budget — a skip VERIFY won't confirm just FAILS.
+_RETRYABLE_TOOLS = frozenset({"scroll", "wait"})
+
+
+def _verify_outcome(verdict: str, action_tool: str) -> str:
+    """REQ-551 retry policy as a PURE, testable function. Given the VERIFY verdict and the
+    ACT tool just executed, return 'pass' | 'fail' | 'retry'. done_pass→pass, done_fail→
+    fail; anything else (retry, OR an unparseable/missing verdict because the verify call
+    or capture FAILED) → 'retry' ONLY for a non-destructive scroll/wait, else 'fail'. So a
+    failed verify on a mutating action force-FAILS — it never silently re-acts on an
+    already-mutated state."""
+    if verdict == "done_pass":
+        return "pass"
+    if verdict == "done_fail":
+        return "fail"
+    return "retry" if action_tool in _RETRYABLE_TOOLS else "fail"
+
+
+# Build ACT_TOOLS from an explicit ALLOW-LIST (not an "all-but-done" denylist) so a
+# tool later added to TOOLS — especially a verdict tool — can never silently leak into the ACT
+# phase and break the prompt contract. These names are exactly what ACT_PROMPT advertises.
+_ACT_TOOL_NAMES = frozenset({"click", "type_text", "scroll", "wait", "navigate", "stuck"})
+ACT_TOOLS = [t for t in TOOLS if t["function"]["name"] in _ACT_TOOL_NAMES] + [
+    {"type": "function", "function": {
+        "name": "skip",
+        "description": "The step's target is ALREADY in the required state (e.g. the checkbox you were told to check is ALREADY checked) — take NO action. Use ONLY when the desired state already holds and acting would UNDO it.",
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "What you see that shows the desired state already holds"}},
+            "required": ["reason"]}}},
+]
+VERIFY_TOOLS = [
+    {"type": "function", "function": {
+        "name": "done_pass",
+        "description": "The step is satisfied — the screenshot shows the required end-state.",
+        "parameters": {"type": "object", "properties": {
+            "summary": {"type": "string", "description": "What you see that confirms the step is done"}},
+            "required": ["summary"]}}},
+    {"type": "function", "function": {
+        "name": "done_fail",
+        "description": "The step is NOT satisfied and cannot be — the screenshot shows the wrong outcome (e.g. a different control was affected).",
+        "parameters": {"type": "object", "properties": {
+            "summary": {"type": "string", "description": "What is wrong"}},
+            "required": ["summary"]}}},
+    {"type": "function", "function": {
+        "name": "retry",
+        "description": "The action did not land yet and another non-mutating attempt could help (e.g. the target was still off-screen and needs another scroll, or the page is still loading).",
+        "parameters": {"type": "object", "properties": {
+            "reason": {"type": "string", "description": "Why a retry is warranted"}},
+            "required": ["reason"]}}},
+]
+
+ACT_PROMPT = """You are a test execution agent. You see a screenshot of a web page. Take ONE action toward the CURRENT STEP.
+
+CURRENT STEP:
+{step_text}
+
+RULES:
+- Take exactly ONE action toward this step, then stop. Do not try to verify it — that happens separately.
+- To click something, call click(description="<the thing>"). Your click is GRID-RESOLVED to the exact pixel from your description — you do NOT need pixel-perfect coordinates; describe the target clearly (include its row/column/label for a matrix or list).
+- To type, call type_text(text="<exact text>", description="<the field>"). Type the EXACT text; do not substitute.
+- If the target is not visible in the screenshot, call scroll(direction). Do not guess at off-screen elements.
+- If the page is loading, call wait(seconds).
+- If the step's target is ALREADY in the required state (e.g. the checkbox is already checked), call skip(reason) — do NOT click it, because clicking would UNDO it (toggle it off).
+- If you genuinely cannot proceed, call stuck(reason).
+You have these tools only: click, type_text, scroll, wait, navigate, skip, stuck. There is NO "done" tool here — you only act."""
+
+VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
+
+CURRENT STEP:
+{step_text}
+
+ACTION JUST TAKEN: {action}
+
+Judge the END-STATE: does this screenshot show what the step required?
+- If yes → call done_pass(summary) — describe what confirms it.
+- A checkbox/radio/toggle you just clicked is CORRECT if it now shows selected; a small or subtle checkmark still counts — TRUST a precise grid click, do NOT fail on a faint mark.
+- If the step's action was meant to DISMISS a dialog/modal/popup, the step is DONE once the dialog is GONE — verify the dialog is no longer visible, NOT whether the button still exists.
+- If you can POSITIVELY see the wrong outcome (a DIFFERENT control/row/column was affected, the wrong text) → call done_fail(summary).
+- ONLY if the action plainly hasn't landed yet AND another non-mutating attempt (scroll to bring the target on-screen, or wait for loading) could help → call retry(reason). Do NOT call retry just because a result is subtle.
+You have these tools only: done_pass, done_fail, retry. You CANNOT click or act here — only render the verdict."""
+
 STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
 
 DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW. EXCEPTION: any tool calls in the conversation history above ARE YOUR OWN prior actions for this step — their effects on the page are NOT dirty environment, they are the result of what you just did.
@@ -868,7 +960,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
-            for attempt in range(10):  # REQ-452 bumped 5 → 10
+            for attempt in range(3):  # REQ-551: max 3 ACT→VERIFY cycles per step
                 if run.abort_requested:
                     _pad_remaining_steps(
                         run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
@@ -948,37 +1040,24 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-436 per-step-type minimal prompt. _step_prompt_for
                 # handles the switch + the history block.
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
-                history_text = ("\n".join(completed_history[-5:]) if completed_history
-                                else "Nothing yet — this is the first step.")
-                # REQ-435 fix (a): STEP_PROMPT no longer has {step_actions} —
-                # per-step action history is now structured tool-message pairs.
-                system = _step_prompt_for(safe_step, image_width, image_height,
-                                          history_text=history_text)
-
-                # REQ-435 fix (a): tool history goes BETWEEN the user-with-image
-                # turn and the model's next response, as assistant+tool-result
-                # message pairs. Open Qwen-VL was trained for this format;
-                # GPT-5.4 also handles it correctly (strict OpenAI shape).
-                tool_history = _build_tool_history_messages(step_actions)
-
+                # REQ-551 ACT phase: simple ACT prompt (take ONE action, no `done`)
+                # + the act-only tool subset. NO history block (deleted) and NO
+                # tool-history — the model judges the LIVE screenshot. Verification
+                # is a SEPARATE call (no action tools), so the model cannot re-click
+                # and toggle off its own correct action.
+                system = ACT_PROMPT.format(step_text=safe_step)
                 messages = [
                     {"role": "system", "content": system},
                     {"role": "user", "content": [
-                        {"type": "text", "text": f"Execute this step now: {safe_step}"},
-                        # REQ-048: detail:"high" prevents OpenAI's default
-                        # downsample-to-512x512 — the model gets the full
-                        # source resolution, preserving small-target precision.
+                        {"type": "text", "text": f"Take ONE action toward this step: {safe_step}"},
+                        # REQ-048: detail:"high" preserves small-target precision.
                         {"type": "image_url", "image_url": {
                             "url": f"data:image/png;base64,{screenshot_b64}",
                             "detail": "high",
                         }},
                     ]},
-                    *tool_history,
                 ]
-
-                # REQ-435 fix (b): pass a per-step minimal tool subset to
-                # reduce open-model lexical bias toward first-matching tool.
-                step_tools = _tools_for_step(step_text)
+                step_tools = ACT_TOOLS
 
                 # 3. Call AI — REQ-434 routes through provider dispatch.
                 # Provider/model picked by AGENT_PROVIDER + AGENT_MODEL env
@@ -1067,83 +1146,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.info("Step %d attempt %d REASONING: %s",
                                 step_idx + 1, attempt + 1, reasoning[:600])
 
-                # 5. Handle done/stuck from agent
-                if tool_name == "done":
-                    result = tool_args.get("result", "pass")
-                    summary = tool_args.get("summary", "")
-                    # REQ-445: a click-step cannot legitimately complete via
-                    # done(pass) unless the agent actually called click_at
-                    # (or type_text which is click+type) at some point this
-                    # step. Caught 2026-05-26: GPT-5.4 on step 6 (BCSQLS
-                    # Rarely) emitted scroll(down) → done(pass, "Scrolled
-                    # down to continue toward...") — the scroll counted as
-                    # done, no click ever happened.
-                    leading_verb = re.sub(r"^[\d\W]+", "", (step_text or "").strip().lower()).split(None, 1)
-                    leading_verb = leading_verb[0] if leading_verb else ""
-                    click_required = leading_verb in ("click", "type")
-                    has_click_or_type = any(
-                        a[0] in ("click", "type_text") for a in step_actions
-                    )
-                    # REQ-448: allow done(pass)
-                    # without a click IF the model explicitly claims the UI
-                    # was already in the target state (e.g., radio already
-                    # selected, checkbox already checked). Detect via the
-                    # summary text — model says "already selected" /
-                    # "already checked" / "already in correct state" /
-                    # "no action needed" → accept. Otherwise reject as
-                    # REQ-445 originally did. This prevents an infinite-
-                    # loop on pre-satisfied steps without re-opening the
-                    # scroll-then-done(pass) false-positive that REQ-445
-                    # was patching.
-                    summary_lower = (summary or "").lower()
-                    already_satisfied = any(
-                        marker in summary_lower for marker in (
-                            "already selected", "already checked",
-                            "already in", "no action needed",
-                            "was already", "is already",
-                        )
-                    )
-                    if result == "pass" and click_required and not has_click_or_type and not already_satisfied:
-                        logger.warning(
-                            "Step %d REQ-445 reject done(pass): step is '%s' but no click/type_text fired this step "
-                            "and summary doesn't claim already-satisfied. "
-                            "step_actions=%s summary=%r — forcing retry.",
-                            step_idx + 1, leading_verb,
-                            [a[0] for a in step_actions], (summary or "")[:80],
-                        )
-                        # Don't break — fall through to next attempt loop iteration,
-                        # let agent see "WHAT YOU TRIED" history and pick click.
-                        step_actions.append((tool_name, tool_args,
-                                             "REQUIRES_CLICK_FIRST — done(pass) rejected per REQ-445. "
-                                             "If the target is ALREADY in the correct state, call done(pass) "
-                                             "with summary explicitly saying 'already selected' / 'already checked' / 'was already'."))
-                        continue
-                    if result == "pass" and click_required and not has_click_or_type and already_satisfied:
-                        logger.info(
-                            "Step %d REQ-448 accept done(pass) without click — model claims already-satisfied: %r",
-                            step_idx + 1, (summary or "")[:80],
-                        )
-                    if result == "pass":
-                        # Step completed successfully
-                        _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning,
-                                     verification_method="agent_done_pass",
-                                     marker_screenshot_b64=last_marker_b64)
-                        completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
-                        step_done = True
-                        break
-                    else:
-                        # Step failed
-                        _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
-                                     verification_method="agent_done_fail",
-                                     marker_screenshot_b64=last_marker_b64)
-                        _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                        run.status = RunStatus.ABORTED
-                        run.status_message = f"Step {step_idx + 1} failed: {summary}"
-                        step_done = True
-                        break
-
+                # 5. REQ-551: handle `stuck` — the only step-ending tool the ACT phase
+                # has (`done` is now the separate VERIFY phase).
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
@@ -1610,41 +1614,107 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 step_actions.append((tool_name, tool_args,
                                      _record_click_result(grid_clicked, grid_click_xy, tool_result)))
 
-                # REQ-035: optimistic focus pass for non-mergeable click-on-input
-                # steps. If REQ-034 didn't merge this step (no following type),
-                # the agent would otherwise loop trying to verify focus visually.
-                # After ONE successful click on a step whose text matches the
-                # click-on-input pattern, auto-mark PASSED with audit metadata.
-                if (
-                    attempt == 0
-                    and tool_name == "click"
-                    and tool_result == "done"
-                    and _is_click_on_input(step_text)
-                ):
-                    _record_step(
-                        run, step_idx, step_text[:40], tool_args,
-                        StepStatus.PASSED, on_step_complete, screenshot_b64,
-                        reasoning="REQ-035: focus state not visually verifiable; passing after successful click",
-                        extra={"click_x": tool_args.get("x"), "click_y": tool_args.get("y")},
-                        verification_method="optimistic_focus",
-                    )
-                    completed_history.append(
-                        f"Step {step_idx + 1}: {step_text} → PASS (optimistic_focus)"
-                    )
-                    logger.info(
-                        "Step %d optimistic focus pass at (%s, %s)",
-                        step_idx + 1, tool_args.get("x"), tool_args.get("y"),
-                    )
+                # REQ-551: do NOT `continue` on a transport error. A click may
+                # have ALREADY mutated the DOM even though its result timed out, and a blind
+                # re-ACT (same screenshot, no new frame) would re-click = a double-click,
+                # defeating the whole invariant. ALWAYS fall through to VERIFY, which judges
+                # the ACTUAL end-state — and the mutating-no-retry policy fails safely if the
+                # action truly did not dispatch (VERIFY sees no change → mutating → fail).
+                if tool_result in ("timeout", "failed"):
+                    logger.warning("Step %d cycle %d: %s transport result=%s — verifying actual state",
+                                   step_idx + 1, attempt + 1, tool_name, tool_result)
+
+                # ── REQ-551 VERIFY phase ── a SEPARATE model call with NO action tools
+                # (done_pass/done_fail/retry only) → the model PHYSICALLY cannot re-click
+                # and toggle off its own correct action. Judges the FRESH END-STATE.
+                _vc = [0]
+
+                def _vnext():
+                    _vc[0] += 1
+                    return iteration * 1000 + _vc[0]
+
+                verify_b64 = None
+                try:
+                    _vbytes, _ = await _generic_capture(
+                        ws_send, ws_receive_queue, _vnext, run,
+                        label=f"verify step {step_idx + 1}")
+                    verify_b64 = base64.b64encode(_vbytes).decode()
+                    last_screenshot_b64 = verify_b64
+                except Exception as exc:
+                    # Do NOT fall back to the STALE pre-action frame — VERIFY
+                    # exists to judge the FRESH end-state. Leave it None; the policy below
+                    # then force-fails a mutating action (never re-acts on a mutated state).
+                    logger.warning("Step %d VERIFY capture failed: %s", step_idx + 1, exc)
+
+                verdict, vsummary = "", ""
+                if verify_b64 is not None:
+                    vmessages = [
+                        {"role": "system",
+                         "content": VERIFY_PROMPT.format(step_text=safe_step, action=tool_name)},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": f"Did this action satisfy the step? Step: {safe_step}"},
+                            {"type": "image_url", "image_url": {
+                                "url": f"data:image/png;base64,{verify_b64}", "detail": "high"}},
+                        ]},
+                    ]
+                    def _call_verify():
+                        # 500 (match ACT) — a reasoning model (Opus) can spend
+                        # tokens thinking before the tool call; 300 risked truncating the
+                        # verdict to empty → a spurious force-fail on the strict policy.
+                        r = _provider_call_chat("agent", vmessages, tools=VERIFY_TOOLS,
+                                                max_completion_tokens=500, timeout=60)
+                        r.raise_for_status()
+                        return r.json()
+                    # re-calling VERIFY is NON-mutating (the action already
+                    # happened), so retry the verify CALL on a transient API error instead
+                    # of letting one 502 kill the run. We NEVER re-ACT — only re-verify.
+                    # If all attempts fail, verdict stays "" → the policy force-fails a
+                    # mutating action.
+                    for _vatt in range(3):
+                        try:
+                            vdata = await asyncio.to_thread(_call_verify)
+                            vchoice = vdata.get("choices", [{}])[0].get("message", {})
+                            vcalls = vchoice.get("tool_calls", [])
+                            verdict = (vcalls[0].get("function", {}).get("name", "") if vcalls else "")
+                            vargs = (_parse_tool_args_tolerant(
+                                vcalls[0].get("function", {}).get("arguments", "")) if vcalls else {}) or {}
+                            vsummary = vargs.get("summary") or vargs.get("reason") or (vchoice.get("content") or "")
+                            break
+                        except Exception as exc:
+                            logger.warning("Step %d VERIFY call attempt %d/3 failed: %s",
+                                           step_idx + 1, _vatt + 1, exc)
+                            vsummary = f"VERIFY call failed after retries: {exc}"
+                            await asyncio.sleep(0.5)
+                else:
+                    vsummary = "VERIFY screenshot capture failed"
+                logger.info("Step %d VERIFY -> %s: %s",
+                            step_idx + 1, verdict or "(none)", str(vsummary)[:120])
+
+                outcome = _verify_outcome(verdict, tool_name)   # pure policy
+                # Evidence is the FRESH verify frame, or None if the capture
+                # failed — do NOT poison the audit log with the stale pre-action frame.
+                _evidence_b64 = verify_b64
+                if outcome == "pass":
+                    _record_step(run, step_idx, step_text[:40], tool_args,
+                                 StepStatus.PASSED, on_step_complete, _evidence_b64, vsummary,
+                                 verification_method="agent_done_pass",
+                                 marker_screenshot_b64=last_marker_b64)
+                    completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
                     step_done = True
                     break
-
-                if tool_result in ("timeout", "failed"):
-                    logger.warning("Step %d attempt %d: %s transport error: %s",
-                                   step_idx + 1, attempt + 1, tool_name, tool_result)
-                    continue
-
-                # Action executed — agent will see result in next screenshot
-                # Don't mark step done yet — agent needs to call done(pass)
+                if outcome == "fail":
+                    _record_step(run, step_idx, step_text[:40], tool_args,
+                                 StepStatus.FAILED, on_step_complete, _evidence_b64, vsummary,
+                                 verification_method="agent_done_fail",
+                                 marker_screenshot_b64=last_marker_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = (f"Step {step_idx + 1} not verified ({tool_name}): "
+                                          f"{vsummary}")
+                    step_done = True
+                    break
+                # outcome == "retry" — only a non-destructive scroll/wait reaches here.
+                continue
 
             else:
                 # Max attempts for this step — fail it
@@ -2952,6 +3022,12 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
             image_width, image_height, viewport_width, viewport_height,
             viewport_dpr, "unknown",  # REQ-539 will plumb actual visualViewport.scale
         )
+
+    if name == "skip":
+        # REQ-551: the ACT model asserts the step's target is ALREADY in the required
+        # state — there is nothing to do. Non-mutating no-op; the VERIFY phase then
+        # confirms the end-state on a fresh screenshot (catches a wrong skip).
+        return "done"
 
     if name == "click":
         # NOTE: click ALWAYS has x,y in the schema (both required), so
