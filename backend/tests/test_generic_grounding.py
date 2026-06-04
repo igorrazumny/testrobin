@@ -191,6 +191,25 @@ def test_scroll_down_then_cell_repositions_and_grounds():
     assert "down" in h.directions
 
 
+def test_reposition_keys_off_current_live_not_tile0():
+    # Scroll DOWN (live view moves to 130; tile@0 becomes stale), then the
+    # model picks a cell from the STALE upper tile (row 2). Reposition must scroll UP
+    # from the CURRENT live position (130) to reach it — proving it keys off
+    # current_live_scrollY, NOT tile 0 / a reset-to-top.
+    h = _Harness(['{"overlay":false,"action":"SCROLL_DOWN"}',
+                  '{"overlay":false,"action":"CELL","cell":"C2"}'])
+    res = _ground(h)
+    assert res.ok
+    assert h.directions == ["down", "up"]      # up is only correct from current_live=130
+
+
+def test_extract_json_prefers_decision_over_example():
+    # An example dict before the real decision must not hijack parsing.
+    reply = 'The format is {"example":"C5"}. My decision: {"action":"CELL","cell":"D7"}'
+    nav = gg.parse_nav(reply, 12, 1, 20)
+    assert nav.action == "CELL" and nav.cell == (3, 7)
+
+
 def test_scroll_up_then_cell_grounds_matrix_header_case():
     # start mid-page (sy=260); model scrolls UP to sy=130, then grounds a cell that
     # is now in view. After the up-scroll the shown rows are 7..27, so C8 is valid.

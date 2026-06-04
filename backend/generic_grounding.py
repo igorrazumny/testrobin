@@ -210,19 +210,26 @@ def _nav_messages(parts: list[tuple], ccols: int, row_lo: int, row_hi: int,
 
 def _extract_json(text: str) -> dict | None:
     """Pull the model's JSON object out of the reply (the prompt mandates JSON).
-    Tries the whole string, then the first balanced/greedy {...} block. None if no
-    JSON dict is present (caller then uses the prose fallback)."""
+    Tries the whole string, then each minimal/greedy {...} block. A chatty
+    model may emit an EXAMPLE dict before its real answer (e.g. 'the format is
+    {"example":"C5"} ... my decision: {"action":"CELL","cell":"C5"}'), so don't just
+    take the first match — collect all valid dicts, PREFER one carrying an "action"
+    key (the decision), and among those take the LAST (the final answer)."""
     candidates = [text]
-    candidates += re.findall(r"\{.*?\}", text, re.S)   # first minimal object
+    candidates += re.findall(r"\{.*?\}", text, re.S)   # minimal objects, in order
     candidates += re.findall(r"\{.*\}", text, re.S)    # greedy (nested / whole)
+    valid: list[dict] = []
     for c in candidates:
         try:
             v = json.loads(c)
         except Exception:
             continue
         if isinstance(v, dict):
-            return v
-    return None
+            valid.append(v)
+    if not valid:
+        return None
+    with_action = [v for v in valid if any(str(k).lower() == "action" for k in v)]
+    return with_action[-1] if with_action else valid[-1]
 
 
 def _parse_cell(s: str, ccols: int, row_lo: int, row_hi: int) -> tuple[int, int] | None:
