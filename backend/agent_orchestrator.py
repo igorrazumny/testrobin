@@ -423,7 +423,7 @@ _NAV_TOOLS = frozenset({"scroll", "wait"})
 # Per-step loop budget. With scroll/wait skipping VERIFY and a mutating action being terminal
 # (one VERIFY → pass/fail, never a destructive retry), this is effectively a NAVIGATION
 # budget bounding runaway scrolling before the step's single mutating action (REQ-553).
-_STEP_MAX_CYCLES = int(os.getenv("STEP_MAX_CYCLES", "8"))
+_STEP_MAX_CYCLES = max(1, int(os.getenv("STEP_MAX_CYCLES", "8")))  # >=1 (a 0/-1 override would empty the loop)
 
 
 def _verify_outcome(verdict: str, action_tool: str) -> str:
@@ -1641,6 +1641,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # scroll-to-reveal aborted the step) and restores the pre-two-phase flow. The
                 # loop is bounded by _STEP_MAX_CYCLES so runaway scrolling still fails loud.
                 if tool_name in _NAV_TOOLS:
+                    # A transport timeout/failure on a nav tool is NOT force-failed
+                    # here — a scroll/wait is idempotent, so we re-ACT (the next ACT sees the
+                    # same/updated frame and proceeds), and the _STEP_MAX_CYCLES budget bounds a
+                    # persistently-broken extension to a loud max-attempts fail. Deliberate
+                    # (keep-simple): no special transport-abort path for navigation.
                     logger.info("Step %d cycle %d: %s is navigation — skip VERIFY, re-ACT",
                                 step_idx + 1, attempt + 1, tool_name)
                     continue

@@ -183,7 +183,10 @@ def test_req553_loop_skips_verify_on_navigation():
     import inspect
     src = inspect.getsource(ao.agent_execute_run)
     assert "for attempt in range(_STEP_MAX_CYCLES)" in src
+    exec_tool = src.index("tool_result = await _execute_tool(")
     nav_skip = src.index("if tool_name in _NAV_TOOLS:")
     verify_phase = src.index("REQ-551 VERIFY phase")
-    assert nav_skip < verify_phase            # the skip-and-continue precedes the VERIFY phase
+    # order: execute the tool -> THEN the nav-skip continue -> THEN (mutating only) VERIFY.
+    # So a nav tool IS executed (the scroll happens) but is NOT verified.
+    assert exec_tool < nav_skip < verify_phase
     assert "continue" in src[nav_skip:verify_phase]
