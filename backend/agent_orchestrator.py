@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import struct
+import typing
 import time
 from io import BytesIO
 
@@ -32,7 +33,7 @@ from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
     DEFAULTS as GG_DEFAULTS, GroundedClick, _grid_tile, ground_target,
-    scroll_outcome_from_result, scroll_y_from_capture,
+    scroll_outcome_from_result, scroll_x_from_capture, scroll_y_from_capture,
 )
 from backend.grid_render import b64_png  # REQ-554 mosaic tile encode
 from backend.step_patterns import (
@@ -491,18 +492,52 @@ RULES:
 You have these tools only: click, type_text, scroll, wait, navigate, skip, stuck. There is NO "done" tool here — you only act."""
 
 
-def _grid_act_tile(b64: str, scroll_y: int, image_height: int) -> str:
+# REQ-554: each accumulated view is stored with the data needed to grid it correctly on
+# its OWN terms — its scroll position AND the size it was captured at — so the shared grid
+# stays right even if the viewport changes between moves.
+class _ActTile(typing.NamedTuple):
+    b64: str
+    scroll_x: int
+    scroll_y: int
+    img_w: int
+    img_h: int
+
+
+def _grid_act_tile(tile: "_ActTile") -> str:
     """REQ-554: render the CONTINUOUS grid (REQ-549 `_grid_tile`) on one accumulated ACT
-    screenshot whose viewport top is at absolute `scroll_y`. Row labels are anchored to
-    absolute document-Y, so a row number means the same place in every tile of the per-step
-    mosaic (the model can correlate a header in one tile with a row in another). Returns the
-    gridded tile as base64 PNG. `cell_h` is constant across tiles (same viewport height)."""
-    crows = GG_DEFAULTS["coarse_rows"]
-    ccols = GG_DEFAULTS["coarse_cols"]
-    cell_h = image_height / crows
-    gridded, _, _ = _grid_tile(base64.b64decode(b64), ccols, crows, cell_h, int(scroll_y),
-                               GG_DEFAULTS["no_resize_long_edge"], GG_DEFAULTS["no_resize_megapixels"])
+    view, anchored to its absolute (scroll_x, scroll_y) so row AND column labels mean the
+    same place in every tile of the per-step mosaic (the model can correlate e.g. a header
+    in one tile with a target row in another). cell_h/cell_w use THIS tile's own captured
+    size, so a mid-step viewport change cannot misalign the shared grid. Returns base64 PNG."""
+    crows, ccols = GG_DEFAULTS["coarse_rows"], GG_DEFAULTS["coarse_cols"]
+    cell_h = tile.img_h / crows
+    gridded, _, _ = _grid_tile(base64.b64decode(tile.b64), ccols, crows, cell_h,
+                               int(tile.scroll_y), GG_DEFAULTS["no_resize_long_edge"],
+                               GG_DEFAULTS["no_resize_megapixels"], scroll_x=int(tile.scroll_x))
     return b64_png(gridded)
+
+
+def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
+    """REQ-554: build the ACT user-message content from ALL accumulated views for the step.
+    Every gathered view is included (sorted top→bottom, left→right) on the shared continuous
+    grid, so the model holds everything it has explored in ONE call. Pure + behavioral-test-
+    able: N accumulated views -> N image parts."""
+    ordered = sorted(tiles.items())                    # key=(scroll_y, scroll_x) -> _ActTile
+    content = [{"type": "text", "text": (
+        f"Take ONE action toward this step: {safe_step}\n"
+        f"Below are the {len(ordered)} screenshot(s) you have gathered so far for this step, "
+        f"placed on one shared grid (row AND column labels continue across them).")}]
+    for (_sy, _sx), _tile in ordered:
+        try:
+            _img = _grid_act_tile(_tile)
+        except Exception as _exc:                       # never fail the step on a render glitch
+            logger.warning("REQ-554 tile render failed (x=%s y=%s): %s", _sx, _sy, _exc)
+            _img = _tile.b64                            # fall back to the raw screenshot
+        content.append({"type": "text", "text": f"— screenshot at scroll position X={_sx}, Y={_sy}:"})
+        # REQ-048: detail:"high" preserves small-target precision.
+        content.append({"type": "image_url", "image_url": {
+            "url": f"data:image/png;base64,{_img}", "detail": "high"}})
+    return content
 
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
@@ -983,11 +1018,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             # REQ-032: per-step action log — resets at each step start.
             step_actions = []
             grid_nv_count = 0  # REQ-542: consecutive grid NOT_VISIBLE this step
-            # REQ-554: per-step screenshot accumulation — absolute scrollY -> raw screenshot
-            # b64. Grows as the model scrolls; ALL tiles are shown to the model each ACT turn
-            # so it can correlate a target's row and column header across screenshots. RESET
-            # here (per step) — nothing accumulates across steps.
-            act_tiles: dict[int, str] = {}
+            # REQ-554: per-step view accumulation — key (scroll_y, scroll_x) -> _ActTile. Grows
+            # as the model moves the view in ANY direction; NO view is overwritten or lost; ALL
+            # are shown each ACT turn so the model can correlate a target's row and column header
+            # across views. RESET here (per step) — nothing accumulates across steps.
+            act_tiles: dict[tuple[int, int], _ActTile] = {}
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
@@ -1054,19 +1089,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     screenshot_b64 = screenshot_b64.split(",", 1)[1]
                 last_screenshot_b64 = screenshot_b64
 
-                # REQ-554: add this view to the per-step mosaic, keyed by absolute scrollY
-                # (dedup within an epsilon so a yo-yo scroll back to the same place reuses the
-                # tile). The model is shown ALL accumulated tiles below, so it never loses a
-                # prior view.
-                _cur_sy = scroll_y_from_capture(ss_data)
-                _cur_sy = int(_cur_sy) if _cur_sy is not None else 0
-                _tile_key = _cur_sy
-                for _k in act_tiles:
-                    if abs(_k - _cur_sy) <= 8:
-                        _tile_key = _k
-                        break
-                act_tiles[_tile_key] = screenshot_b64
-
                 # REQ-048: read ACTUAL image dimensions from the PNG bytes so
                 # the prompt and the model agree on the coordinate space.
                 # Fall back to viewport dims if the PNG header parse fails
@@ -1078,38 +1100,41 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
                     image_width, image_height = viewport_width, viewport_height
 
+                # REQ-554: add this view to the per-step mosaic, keyed by absolute
+                # (scroll_y, scroll_x), storing the view's OWN size so it grids correctly even
+                # if the viewport changes mid-step. Dedup within an epsilon (a move back to ~the
+                # same place reuses the slot) — and UPDATE the key to the EXACT new position so
+                # the grid stays aligned to the real scroll offset. No view is ever lost.
+                _cur_sy = scroll_y_from_capture(ss_data)
+                _cur_sy = int(_cur_sy) if _cur_sy is not None else 0
+                _cur_sx = scroll_x_from_capture(ss_data)
+                _dup = next((k for k in act_tiles
+                             if abs(k[0] - _cur_sy) <= 8 and abs(k[1] - _cur_sx) <= 8), None)
+                if _dup is not None:
+                    del act_tiles[_dup]
+                act_tiles[(_cur_sy, _cur_sx)] = _ActTile(
+                    screenshot_b64, _cur_sx, _cur_sy, image_width, image_height)
+                # Bounded by the step's exploration budget; defensive cap on the worst case so
+                # the payload can never explode (drop the oldest-gathered view).
+                while len(act_tiles) > _STEP_MAX_CYCLES + 2:
+                    del act_tiles[next(iter(act_tiles))]
+
                 # 2. Build prompt for THIS step only — REQ-447 per-provider
                 # selection: AGENT_PROVIDER=openai gets full STEP_PROMPT
                 # (yesterday's known-good baseline), open models get the
                 # REQ-436 per-step-type minimal prompt. _step_prompt_for
                 # handles the switch + the history block.
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
-                # REQ-554 ACT phase: the model judges the per-step MOSAIC — ALL screenshots
-                # accumulated so far this step, each gridded on ONE shared continuous grid
-                # (row labels anchored to absolute scrollY), sorted top→bottom. So the model
-                # holds every view it has scrolled through (e.g. a column header in one tile
+                # REQ-554 ACT phase: the model judges the per-step MOSAIC — ALL views accumulated
+                # so far this step, each gridded on ONE shared continuous grid (row AND column
+                # labels anchored to absolute scroll position), sorted top→bottom / left→right.
+                # So the model holds every view it has explored (e.g. a column header in one tile
                 # and the target row in another) in a SINGLE call and can correlate them.
                 # Verification is a SEPARATE call (no action tools).
                 system = ACT_PROMPT.format(step_text=safe_step)
-                _ordered = sorted(act_tiles.items())          # (scrollY, b64) top→bottom
-                _content = [{"type": "text", "text": (
-                    f"Take ONE action toward this step: {safe_step}\n"
-                    f"Below are the {len(_ordered)} screenshot(s) you have gathered so far for "
-                    f"this step, stacked top→bottom on one shared grid (row numbers continue "
-                    f"across them).")}]
-                for _sy, _b64 in _ordered:
-                    try:
-                        _tile_b64 = _grid_act_tile(_b64, _sy, image_height)
-                    except Exception as _exc:                 # never fail the step on a render glitch
-                        logger.warning("REQ-554 tile render failed (scrollY=%s): %s", _sy, _exc)
-                        _tile_b64 = _b64                      # fall back to the raw screenshot
-                    _content.append({"type": "text", "text": f"— screenshot at scroll position Y={_sy}:"})
-                    # REQ-048: detail:"high" preserves small-target precision.
-                    _content.append({"type": "image_url", "image_url": {
-                        "url": f"data:image/png;base64,{_tile_b64}", "detail": "high"}})
                 messages = [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": _content},
+                    {"role": "user", "content": _act_user_content(act_tiles, safe_step)},
                 ]
                 step_tools = ACT_TOOLS
 

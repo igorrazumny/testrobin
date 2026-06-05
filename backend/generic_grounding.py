@@ -154,6 +154,20 @@ def scroll_y_from_capture(payload: dict | None) -> int | None:
     return coerce_scroll_y(d.get("scrollY"))      # defensive top-level fallback
 
 
+def scroll_x_from_capture(payload: dict | None) -> int:
+    """REQ-554: absolute scrollX from a screenshot_result payload (viewport.scrollX),
+    mirror of scroll_y_from_capture. Returns 0 when absent — most pages do not scroll
+    horizontally, and 0 is the correct anchor for a full-width capture (so the columns
+    line up with no x-offset). Never None: a missing scrollX is unambiguously 0, unlike
+    scrollY whose first-frame None must fail loud to anchor the vertical grid."""
+    d = payload or {}
+    vp = d.get("viewport")
+    raw = vp.get("scrollX") if isinstance(vp, dict) else None
+    if raw is None:
+        raw = d.get("scrollX")
+    return coerce_scroll_y(raw) or 0              # reuse the tolerant int coercion
+
+
 @dataclass
 class Tile:
     """A FULL viewport screenshot and the ABSOLUTE window.scrollY of its top. The
@@ -379,7 +393,7 @@ async def _ask_nav(call_model: ModelFn, parts: list[tuple], ccols: int, row_lo: 
 # ── continuous-grid tile rendering (floor + sub-cell offset) ─────────────────
 
 def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
-               max_long: int, max_mp: int) -> tuple[Image.Image, int, int]:
+               max_long: int, max_mp: int, scroll_x: int = 0) -> tuple[Image.Image, int, int]:
     """Render the continuous grid on a full-viewport tile whose top is at absolute
     `scroll_y`. Rows are anchored to absolute document-Y: the tile top sits
     `frac = scroll_y % cell_h` into row `base_row = floor(scroll_y/cell_h)`, so the
@@ -390,15 +404,23 @@ def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
     (labels 1-based — what the model sees)."""
     im = Image.open(io.BytesIO(png)).convert("RGB")
     h_orig = im.height
+    w_orig = im.width
+    cell_w = w_orig / ccols                            # original-pixel column width
     base_row = int(math.floor(scroll_y / cell_h))      # 0-based row at the tile top
     frac = scroll_y - base_row * cell_h                # sub-cell offset (original px) [0, cell_h)
+    base_col = int(math.floor(scroll_x / cell_w))      # REQ-554: 0-based col at the tile left
+    frac_x = scroll_x - base_col * cell_w              # sub-cell x offset (original px)
     im, _ = fit_no_resize(im, max_long, max_mp)        # keep tiles API-sharp (may downscale)
     f = (im.height / h_orig) if h_orig else 1.0        # resize factor (1.0 if unchanged)
+    fx = (im.width / w_orig) if w_orig else 1.0
     color, outline = pick_contrasting_color(im)
     # rows = crows full-viewport bands; render_grid's +2 sweep covers the partial
-    # top/bottom bands the offset introduces. ch = H_scaled/crows == f*cell_h.
+    # top/bottom bands the offset introduces. ch = H_scaled/crows == f*cell_h. REQ-554:
+    # x_offset anchors COLUMNS to absolute doc-X so they continue across horizontal moves
+    # (frac_x/base_col are 0 for the common full-width capture → byte-identical column grid).
     gridded, _, _ = render_grid(im, ccols, crows, color, outline,
-                                col_start=0, row_start=base_row, y_offset_px=frac * f)
+                                col_start=base_col, row_start=base_row,
+                                y_offset_px=frac * f, x_offset_px=frac_x * fx)
     top_label = base_row + 1
     # bottom_label must equal the LAST label render_grid actually paints, so parse_nav's
     # row_hi never advertises a row the model can't see. When frac>0 the

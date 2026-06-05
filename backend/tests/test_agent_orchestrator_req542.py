@@ -201,9 +201,10 @@ def test_req554_act_prompt_describes_mosaic_accumulation():
     assert "previous screenshots are KEPT" in p
 
 
-def test_req554_grid_act_tile_continuous_rows():
-    # REQ-554: tiles at different scrollY share ONE coordinate space — a tile lower on the
-    # page gets HIGHER row labels (continuity), so the model can correlate across tiles.
+def test_req554_grid_act_tile_continuous_both_axes():
+    # REQ-554: tiles at different scroll positions share ONE coordinate space — a tile lower
+    # on the page gets HIGHER row labels and a tile further right gets later column labels
+    # (continuity in both axes), so the model can correlate across tiles.
     import base64 as _b64, io as _io
     from PIL import Image
     from backend.generic_grounding import _grid_tile, DEFAULTS as G
@@ -214,20 +215,53 @@ def test_req554_grid_act_tile_continuous_rows():
     _, topN, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 2000,
                             G["no_resize_long_edge"], G["no_resize_megapixels"])
     assert top0 == 1 and topN > top0            # lower tile -> higher (continuous) row labels
-    # the helper returns a valid base64 PNG and grids the image (output differs from input)
-    out = ao._grid_act_tile(_b64.b64encode(raw).decode(), 2000, 260)
-    assert out and out != _b64.b64encode(raw).decode()
+    # the helper takes an _ActTile and returns a valid gridded base64 PNG
+    tile = ao._ActTile(_b64.b64encode(raw).decode(), 0, 2000, 240, 260)
+    out = ao._grid_act_tile(tile)
+    assert out and out != tile.b64
     Image.open(_io.BytesIO(_b64.b64decode(out)))   # decodes as an image
 
 
-def test_req554_loop_accumulates_and_sends_all_tiles():
-    # Lock the control flow: per-step tile store reset, each capture added, and the ACT
-    # message built from ALL accumulated tiles (not just the latest).
+def test_req554_render_grid_x_offset_shifts_columns_byte_identical_default():
+    # REQ-554: x_offset_px=0.0 (default) is byte-identical to the prior column grid; a
+    # positive x_offset shifts the column labels (columns continue across horizontal moves).
+    import io as _io
+    from PIL import Image, ImageChops
+    from backend import grid_render as gr
+    im = Image.new("RGB", (240, 260), (250, 250, 250))
+    a, _, _ = gr.render_grid(im, 12, 13, (0, 90, 255), (255, 255, 255))
+    b, _, _ = gr.render_grid(im, 12, 13, (0, 90, 255), (255, 255, 255), x_offset_px=0.0)
+    assert ImageChops.difference(a, b).getbbox() is None            # default unchanged
+    c, _, _ = gr.render_grid(im, 12, 13, (0, 90, 255), (255, 255, 255), col_start=3, x_offset_px=7.0)
+    assert ImageChops.difference(a, c).getbbox() is not None        # offset changes the grid
+
+
+def test_req554_act_user_content_holds_all_gathered_views():
+    # REQ-554 behavioral testable: after N moves, the payload built for the next turn contains
+    # ALL N gathered views (one image part each), not just the latest.
+    import base64 as _b64, io as _io
+    from PIL import Image
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = _b64.b64encode(buf.getvalue()).decode()
+    tiles = {                                                       # 3 distinct (y,x) views
+        (0, 0):    ao._ActTile(raw, 0, 0, 240, 260),
+        (500, 0):  ao._ActTile(raw, 0, 500, 240, 260),
+        (1000, 0): ao._ActTile(raw, 0, 1000, 240, 260),
+    }
+    content = ao._act_user_content(tiles, "click the Rarely checkbox in the BCSQLS row")
+    images = [c for c in content if c.get("type") == "image_url"]
+    assert len(images) == 3                                         # ALL gathered views present
+    assert content[0]["type"] == "text" and "3 screenshot" in content[0]["text"]
+
+
+def test_req554_loop_accumulates_no_view_lost_and_resets():
+    # Lock the control flow: per-step (y,x)-keyed store reset, each capture stored as an
+    # _ActTile, dedup updates the key, and the message is built from ALL accumulated views.
     import inspect
     src = inspect.getsource(ao.agent_execute_run)
-    assert "act_tiles: dict[int, str] = {}" in src                 # reset per step
-    assert "act_tiles[_tile_key] = screenshot_b64" in src          # accumulate each capture
-    assert "_ordered = sorted(act_tiles.items())" in src           # send all, sorted top->bottom
-    assert "_grid_act_tile(" in src                                # gridded on the shared grid
-    # the single-screenshot-only build is gone (no lone screenshot_b64 image in the message)
-    assert 'f"data:image/png;base64,{screenshot_b64}"' not in src
+    assert "act_tiles: dict[tuple[int, int], _ActTile] = {}" in src     # reset per step, 2D key
+    assert "scroll_x_from_capture(ss_data)" in src                      # tracks X too
+    assert "act_tiles[(_cur_sy, _cur_sx)] = _ActTile(" in src           # store full view
+    assert "del act_tiles[_dup]" in src                                 # dedup updates the key
+    assert "_act_user_content(act_tiles, safe_step)" in src             # send ALL views
+    assert 'f"data:image/png;base64,{screenshot_b64}"' not in src       # no single-screenshot build

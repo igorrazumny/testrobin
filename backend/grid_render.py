@@ -160,7 +160,8 @@ def _font(size: int):
 
 def render_grid(im: Image.Image, cols: int, rows: int,
                 color: tuple[int, int, int], outline: tuple[int, int, int],
-                col_start: int = 0, row_start: int = 0, y_offset_px: float = 0.0):
+                col_start: int = 0, row_start: int = 0, y_offset_px: float = 0.0,
+                x_offset_px: float = 0.0):
     """Draw a two-tone labeled grid on a COPY of `im`. Returns (gridded,
     cell_w, cell_h). Two-tone = outline underlay + color overlay so it stays
     visible over any background (REQ-542).
@@ -201,14 +202,36 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         d.text((x, y), t, fill=outline, font=f)
         d.text((x - 1, y - 1), t, fill=color, font=f)
 
-    for c in range(cols + 1):
-        x = int(c * cw)
-        line((x, 0), (x, H))
-    for c in range(cols):
-        t = index_to_col_label(col_start + c)
-        f = _col_font(t)
-        tw = d.textlength(t, font=f)
-        label(int((c + 0.5) * cw - tw / 2), 3, t, f)
+    if x_offset_px == 0.0:
+        # REQ-542 column path — unchanged (byte-identical at the default).
+        for c in range(cols + 1):
+            x = int(c * cw)
+            line((x, 0), (x, H))
+        for c in range(cols):
+            t = index_to_col_label(col_start + c)
+            f = _col_font(t)
+            tw = d.textlength(t, font=f)
+            label(int((c + 0.5) * cw - tw / 2), 3, t, f)
+    else:
+        # REQ-554 continuous-column path: interior vertical lines anchored to absolute
+        # doc-X (shifted left by x_offset_px), plus the image-edge borders at x=0 and x=W.
+        # Mirror of the y_offset row path so columns continue across horizontal moves.
+        line((0, 0), (0, H))
+        line((W - 1, 0), (W - 1, H))
+        for b in range(cols + 1):
+            x = int(b * cw - x_offset_px)
+            if 0 < x < W:
+                line((x, 0), (x, H))
+        for b in range(cols + 1):
+            band_l = b * cw - x_offset_px
+            band_r = (b + 1) * cw - x_offset_px
+            if band_r > 0 and band_l < W:                  # column visible at all
+                t = index_to_col_label(col_start + b)
+                f = _col_font(t)
+                tw = d.textlength(t, font=f)
+                cx = (b + 0.5) * cw - x_offset_px
+                lx = min(max(2, int(cx - tw / 2)), W - int(tw) - 2)
+                label(lx, 3, t, f)
 
     if y_offset_px == 0.0:
         # REQ-542 path — unchanged.
