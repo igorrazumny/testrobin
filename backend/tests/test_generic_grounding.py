@@ -16,7 +16,7 @@ from backend import generic_grounding as gg
 from backend.generic_grounding import ScrollOutcome
 from backend.grid_render import col_label_to_index, format_skip_cell
 
-_FPC = 4   # generic_grounding DEFAULTS["fine_per_coarse"] — harness builds zoom replies to match
+_FPC = gg.DEFAULTS["fine_per_coarse"]   # Import (not hardcode) so harness tracks the config
 
 
 def _png(w=240, h=260, color="white") -> bytes:
