@@ -427,6 +427,11 @@ _NAV_TOOLS = frozenset({"scroll", "wait"})
 # (one VERIFY → pass/fail, never a destructive retry), this is effectively a NAVIGATION
 # budget bounding runaway scrolling before the step's single mutating action (REQ-553).
 _STEP_MAX_CYCLES = max(1, int(os.getenv("STEP_MAX_CYCLES", "8")))  # >=1 (a 0/-1 override would empty the loop)
+# px tolerance for treating two captures as the SAME accumulated view (REQ-554). Kept
+# SMALL — it only absorbs sub-pixel/rounding/devicePixelRatio noise at one scroll position; a
+# real scroll moves far more, so this can never swallow an intentional (even a few-px) move. NOT
+# a row-height, which would discard a deliberate nudge that reveals a clipped header.
+_ACT_DEDUP_EPS = 2
 
 
 def _verify_outcome(verdict: str, action_tool: str) -> str:
@@ -476,7 +481,7 @@ VERIFY_TOOLS = [
             "required": ["reason"]}}},
 ]
 
-ACT_PROMPT = """You are a test execution agent. You see ONE OR MORE screenshots of a web page, stacked as a vertical MOSAIC on a SHARED continuous grid. Each screenshot is labeled with its scroll position, and the GRID ROW NUMBERS CONTINUE ACROSS the screenshots — a given row number means the SAME place on the page in every screenshot, and columns (A, B, C…) line up too. As you scroll, more screenshots are ADDED and you KEEP all of them, so you can read information from one screenshot and the target from another (e.g. a table's COLUMN HEADER in one screenshot and the target ROW in another). Take ONE action toward the CURRENT STEP.
+ACT_PROMPT = """You are a test execution agent. You see ONE OR MORE screenshots of a web page, arranged as a MOSAIC on a SHARED continuous grid. Each screenshot is labeled with its scroll position, and the GRID LABELS CONTINUE ACROSS the screenshots in BOTH directions — a given ROW number and COLUMN letter mean the SAME place on the page in every screenshot. As you scroll (up, down, left, or right), more screenshots are ADDED and you KEEP all of them, so you can read information from one screenshot and the target from another (e.g. a table's COLUMN HEADER in one screenshot and the target ROW in another). Take ONE action toward the CURRENT STEP.
 
 CURRENT STEP:
 {step_text}
@@ -528,11 +533,10 @@ def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
         f"Below are the {len(ordered)} screenshot(s) you have gathered so far for this step, "
         f"placed on one shared grid (row AND column labels continue across them).")}]
     for (_sy, _sx), _tile in ordered:
-        try:
-            _img = _grid_act_tile(_tile)
-        except Exception as _exc:                       # never fail the step on a render glitch
-            logger.warning("REQ-554 tile render failed (x=%s y=%s): %s", _sx, _sy, _exc)
-            _img = _tile.b64                            # fall back to the raw screenshot
+        # No Silent Defaults: do NOT fall back to an UN-gridded screenshot on a
+        # render failure — an image with no coordinate grid would make the model hallucinate a
+        # click. A tile that cannot be gridded is a real fault; let it raise (fail loud).
+        _img = _grid_act_tile(_tile)
         content.append({"type": "text", "text": f"— screenshot at scroll position X={_sx}, Y={_sy}:"})
         # REQ-048: detail:"high" preserves small-target precision.
         content.append({"type": "image_url", "image_url": {
@@ -1109,15 +1113,18 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 _cur_sy = int(_cur_sy) if _cur_sy is not None else 0
                 _cur_sx = scroll_x_from_capture(ss_data)
                 _dup = next((k for k in act_tiles
-                             if abs(k[0] - _cur_sy) <= 8 and abs(k[1] - _cur_sx) <= 8), None)
+                             if abs(k[0] - _cur_sy) <= _ACT_DEDUP_EPS
+                             and abs(k[1] - _cur_sx) <= _ACT_DEDUP_EPS), None)
                 if _dup is not None:
                     del act_tiles[_dup]
                 act_tiles[(_cur_sy, _cur_sx)] = _ActTile(
                     screenshot_b64, _cur_sx, _cur_sy, image_width, image_height)
                 # Bounded by the step's exploration budget; defensive cap on the worst case so
-                # the payload can never explode (drop the oldest-gathered view).
+                # the payload can never explode. NEVER evict the FIRST-gathered view —
+                # it is usually the page top / column headers, the anchor the mosaic exists to
+                # preserve. Drop the SECOND-oldest instead (keep the anchor + the recent views).
                 while len(act_tiles) > _STEP_MAX_CYCLES + 2:
-                    del act_tiles[next(iter(act_tiles))]
+                    del act_tiles[list(act_tiles)[1]]
 
                 # 2. Build prompt for THIS step only — REQ-447 per-provider
                 # selection: AGENT_PROVIDER=openai gets full STEP_PROMPT

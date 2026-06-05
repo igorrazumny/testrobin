@@ -215,11 +215,35 @@ def test_req554_grid_act_tile_continuous_both_axes():
     _, topN, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 2000,
                             G["no_resize_long_edge"], G["no_resize_megapixels"])
     assert top0 == 1 and topN > top0            # lower tile -> higher (continuous) row labels
+    # X-axis continuity — a tile scrolled RIGHT renders a DIFFERENT grid (later column
+    # labels) than the same tile at x=0. _grid_tile only returns row labels, so compare the
+    # gridded pixels: x=0 vs x=2000 must differ.
+    from PIL import ImageChops
+    gx0, _, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 0,
+                           G["no_resize_long_edge"], G["no_resize_megapixels"], scroll_x=0)
+    gxN, _, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 0,
+                           G["no_resize_long_edge"], G["no_resize_megapixels"], scroll_x=2000)
+    assert ImageChops.difference(gx0, gxN).getbbox() is not None
     # the helper takes an _ActTile and returns a valid gridded base64 PNG
     tile = ao._ActTile(_b64.b64encode(raw).decode(), 0, 2000, 240, 260)
     out = ao._grid_act_tile(tile)
     assert out and out != tile.b64
     Image.open(_io.BytesIO(_b64.b64decode(out)))   # decodes as an image
+
+
+def test_req554_grid_act_tile_uses_each_tiles_own_height():
+    # Per-view sizing: a view's grid uses ITS OWN captured height, so a mid-step
+    # viewport change can't misalign the mosaic. Same pixels, two declared heights -> the grid
+    # row scale differs -> the rendered tiles differ.
+    import base64 as _b64, io as _io
+    from PIL import Image, ImageChops
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = _b64.b64encode(buf.getvalue()).decode()
+    a = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 260))   # cell_h=20 -> base_row=5
+    b = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 520))   # cell_h=40 -> base_row=2 (own height)
+    assert ImageChops.difference(
+        Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
+        Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is not None
 
 
 def test_req554_render_grid_x_offset_shifts_columns_byte_identical_default():
@@ -263,5 +287,17 @@ def test_req554_loop_accumulates_no_view_lost_and_resets():
     assert "scroll_x_from_capture(ss_data)" in src                      # tracks X too
     assert "act_tiles[(_cur_sy, _cur_sx)] = _ActTile(" in src           # store full view
     assert "del act_tiles[_dup]" in src                                 # dedup updates the key
+    assert "del act_tiles[list(act_tiles)[1]]" in src                   # Keep the anchor (1st)
     assert "_act_user_content(act_tiles, safe_step)" in src             # send ALL views
     assert 'f"data:image/png;base64,{screenshot_b64}"' not in src       # no single-screenshot build
+
+
+def test_req554_scroll_x_from_capture_zero_missing_loud_garbage():
+    # No Silent Defaults: a genuinely-absent scrollX -> 0 (no horizontal scroll);
+    # a PRESENT but unparseable scrollX -> fail loud (never a silent 0 that misaligns columns).
+    import pytest
+    from backend.generic_grounding import scroll_x_from_capture as sx
+    assert sx({"viewport": {"scrollX": 640}}) == 640
+    assert sx({"viewport": {}}) == 0 and sx(None) == 0 and sx({}) == 0
+    with pytest.raises(ValueError):
+        sx({"viewport": {"scrollX": "garbage"}})

@@ -165,7 +165,12 @@ def scroll_x_from_capture(payload: dict | None) -> int:
     raw = vp.get("scrollX") if isinstance(vp, dict) else None
     if raw is None:
         raw = d.get("scrollX")
-    return coerce_scroll_y(raw) or 0              # reuse the tolerant int coercion
+    if raw is None:
+        return 0                                  # genuinely absent -> 0 (no horizontal scroll)
+    val = coerce_scroll_y(raw)                     # reuse the tolerant int coercion
+    if val is None:                               # present but unparseable garbage -> fail loud
+        raise ValueError(f"unparseable scrollX in capture payload: {raw!r}")
+    return val
 
 
 @dataclass
