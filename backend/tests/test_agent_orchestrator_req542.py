@@ -224,26 +224,43 @@ def test_req554_grid_act_tile_continuous_both_axes():
     gxN, _, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 0,
                            G["no_resize_long_edge"], G["no_resize_megapixels"], scroll_x=2000)
     assert ImageChops.difference(gx0, gxN).getbbox() is not None
-    # the helper takes an _ActTile and returns a valid gridded base64 PNG
+    # the helper takes an _ActTile + a shared reference height and returns a valid gridded PNG
     tile = ao._ActTile(_b64.b64encode(raw).decode(), 0, 2000, 240, 260)
-    out = ao._grid_act_tile(tile)
+    out = ao._grid_act_tile(tile, 260)
     assert out and out != tile.b64
     Image.open(_io.BytesIO(_b64.b64decode(out)))   # decodes as an image
 
 
-def test_req554_grid_act_tile_uses_each_tiles_own_height():
-    # Per-view sizing: a view's grid uses ITS OWN captured height, so a mid-step
-    # viewport change can't misalign the mosaic. Same pixels, two declared heights -> the grid
-    # row scale differs -> the rendered tiles differ.
+def test_req554_grid_labels_continuous_across_adjacent_tiles():
+    # Behavioral: row labels CONTINUE across tiles — a tile scrolled down exactly
+    # one viewport picks up where the previous tile's labels ended. With cell_h=20, vh=260,
+    # crows=13: tile@0 spans rows 1..13; tile@260 starts at row 14 (= prev bottom 13 + 1).
+    from backend.generic_grounding import _grid_tile, DEFAULTS as G
+    import io as _io
+    from PIL import Image
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = buf.getvalue(); cell_h = 260 / G["coarse_rows"]      # 20.0
+    _, top0, bot0 = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 0,
+                               G["no_resize_long_edge"], G["no_resize_megapixels"])
+    _, top1, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 260,
+                            G["no_resize_long_edge"], G["no_resize_megapixels"])
+    assert top0 == 1 and bot0 == 13
+    assert top1 == bot0 + 1                       # row 14 immediately follows row 13 — continuous
+
+
+def test_req554_grid_act_tile_uses_shared_reference_height_not_own():
+    # The helper anchors cell_h to the SHARED ref height, NOT each tile's own img_h —
+    # so two tiles with the same pixels + scroll but DIFFERENT declared img_h render IDENTICALLY
+    # when gridded against the same reference (label continuity preserved across a viewport change).
     import base64 as _b64, io as _io
     from PIL import Image, ImageChops
     buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
     raw = _b64.b64encode(buf.getvalue()).decode()
-    a = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 260))   # cell_h=20 -> base_row=5
-    b = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 520))   # cell_h=40 -> base_row=2 (own height)
+    a = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 260), 260)
+    b = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 999), 260)   # own img_h differs; ref is shared
     assert ImageChops.difference(
         Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
-        Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is not None
+        Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is None
 
 
 def test_req554_render_grid_x_offset_shifts_columns_byte_identical_default():
@@ -287,7 +304,10 @@ def test_req554_loop_accumulates_no_view_lost_and_resets():
     assert "scroll_x_from_capture(ss_data)" in src                      # tracks X too
     assert "act_tiles[(_cur_sy, _cur_sx)] = _ActTile(" in src           # store full view
     assert "del act_tiles[_dup]" in src                                 # dedup updates the key
-    assert "del act_tiles[list(act_tiles)[1]]" in src                   # Keep the anchor (1st)
+    # NO eviction cap (naturally bounded by the loop) — anchor can never be dropped.
+    assert "while len(act_tiles)" not in src and "list(act_tiles)[1]" not in src
+    # scrollY fail-loud (no silent 0) anchors the grid.
+    assert "cannot anchor the mosaic grid" in src and "if _cur_sy is None:" in src
     assert "_act_user_content(act_tiles, safe_step)" in src             # send ALL views
     assert 'f"data:image/png;base64,{screenshot_b64}"' not in src       # no single-screenshot build
 

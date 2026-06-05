@@ -508,14 +508,18 @@ class _ActTile(typing.NamedTuple):
     img_h: int
 
 
-def _grid_act_tile(tile: "_ActTile") -> str:
+def _grid_act_tile(tile: "_ActTile", ref_img_h: int) -> str:
     """REQ-554: render the CONTINUOUS grid (REQ-549 `_grid_tile`) on one accumulated ACT
     view, anchored to its absolute (scroll_x, scroll_y) so row AND column labels mean the
     same place in every tile of the per-step mosaic (the model can correlate e.g. a header
-    in one tile with a target row in another). cell_h/cell_w use THIS tile's own captured
-    size, so a mid-step viewport change cannot misalign the shared grid. Returns base64 PNG."""
+    in one tile with a target row in another). `cell_h` is derived from a SHARED
+    reference height (`ref_img_h` = the step's FIRST/anchor view), NOT each tile's own — so the
+    same absolute scroll_y maps to the SAME row label on EVERY tile and labels stay continuous
+    across the mosaic even if the viewport changes mid-step. Views in a step share the viewport
+    size in practice, so ref == own in the common case. (cell_w uses the tile's own width, which
+    is likewise the shared viewport width.) Returns base64 PNG."""
     crows, ccols = GG_DEFAULTS["coarse_rows"], GG_DEFAULTS["coarse_cols"]
-    cell_h = tile.img_h / crows
+    cell_h = ref_img_h / crows
     gridded, _, _ = _grid_tile(base64.b64decode(tile.b64), ccols, crows, cell_h,
                                int(tile.scroll_y), GG_DEFAULTS["no_resize_long_edge"],
                                GG_DEFAULTS["no_resize_megapixels"], scroll_x=int(tile.scroll_x))
@@ -528,6 +532,9 @@ def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
     grid, so the model holds everything it has explored in ONE call. Pure + behavioral-test-
     able: N accumulated views -> N image parts."""
     ordered = sorted(tiles.items())                    # key=(scroll_y, scroll_x) -> _ActTile
+    # The SHARED cell-height reference is the first/anchor view's height, so every
+    # tile's row labels are anchored to the SAME document-Y scale and stay continuous.
+    ref_h = ordered[0][1].img_h if ordered else 1
     content = [{"type": "text", "text": (
         f"Take ONE action toward this step: {safe_step}\n"
         f"Below are the {len(ordered)} screenshot(s) you have gathered so far for this step, "
@@ -536,7 +543,7 @@ def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
         # No Silent Defaults: do NOT fall back to an UN-gridded screenshot on a
         # render failure — an image with no coordinate grid would make the model hallucinate a
         # click. A tile that cannot be gridded is a real fault; let it raise (fail loud).
-        _img = _grid_act_tile(_tile)
+        _img = _grid_act_tile(_tile, ref_h)
         content.append({"type": "text", "text": f"— screenshot at scroll position X={_sx}, Y={_sy}:"})
         # REQ-048: detail:"high" preserves small-target precision.
         content.append({"type": "image_url", "image_url": {
@@ -1105,12 +1112,20 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     image_width, image_height = viewport_width, viewport_height
 
                 # REQ-554: add this view to the per-step mosaic, keyed by absolute
-                # (scroll_y, scroll_x), storing the view's OWN size so it grids correctly even
-                # if the viewport changes mid-step. Dedup within an epsilon (a move back to ~the
-                # same place reuses the slot) — and UPDATE the key to the EXACT new position so
-                # the grid stays aligned to the real scroll offset. No view is ever lost.
+                # (scroll_y, scroll_x). Dedup within a small epsilon (a move back to ~the same
+                # place reuses the slot) — UPDATE the key to the EXACT new position so the grid
+                # stays aligned to the real scroll offset. No view is ever lost or evicted:
+                # act_tiles is naturally bounded by the per-step loop (≤ _STEP_MAX_CYCLES views,
+                # one added per cycle, dedup only removes) — so NO separate cap is needed and the
+                # anchor/headers view can never be dropped.
+                # No Silent Defaults: scrollY ANCHORS the mosaic grid — a genuinely-
+                # missing scrollY cannot be silently treated as 0 (that mis-anchors every row
+                # label). Fail loud, consistent with scroll_y_from_capture's documented contract.
                 _cur_sy = scroll_y_from_capture(ss_data)
-                _cur_sy = int(_cur_sy) if _cur_sy is not None else 0
+                if _cur_sy is None:
+                    raise RuntimeError(
+                        f"step {step_idx + 1}: capture missing scrollY — cannot anchor the mosaic grid")
+                _cur_sy = int(_cur_sy)
                 _cur_sx = scroll_x_from_capture(ss_data)
                 _dup = next((k for k in act_tiles
                              if abs(k[0] - _cur_sy) <= _ACT_DEDUP_EPS
@@ -1119,12 +1134,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     del act_tiles[_dup]
                 act_tiles[(_cur_sy, _cur_sx)] = _ActTile(
                     screenshot_b64, _cur_sx, _cur_sy, image_width, image_height)
-                # Bounded by the step's exploration budget; defensive cap on the worst case so
-                # the payload can never explode. NEVER evict the FIRST-gathered view —
-                # it is usually the page top / column headers, the anchor the mosaic exists to
-                # preserve. Drop the SECOND-oldest instead (keep the anchor + the recent views).
-                while len(act_tiles) > _STEP_MAX_CYCLES + 2:
-                    del act_tiles[list(act_tiles)[1]]
 
                 # 2. Build prompt for THIS step only — REQ-447 per-provider
                 # selection: AGENT_PROVIDER=openai gets full STEP_PROMPT
