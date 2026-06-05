@@ -190,3 +190,44 @@ def test_req553_loop_skips_verify_on_navigation():
     # So a nav tool IS executed (the scroll happens) but is NOT verified.
     assert exec_tool < nav_skip < verify_phase
     assert "continue" in src[nav_skip:verify_phase]
+
+
+def test_req554_act_prompt_describes_mosaic_accumulation():
+    # REQ-554: the ACT prompt must tell the model it sees a MOSAIC of accumulated screenshots
+    # on one shared grid (kept across scrolls), not a single screenshot.
+    p = ao.ACT_PROMPT
+    assert "MOSAIC" in p and "KEEP" in p
+    assert "CONTINUE ACROSS" in p.upper() and "scroll position" in p
+    assert "previous screenshots are KEPT" in p
+
+
+def test_req554_grid_act_tile_continuous_rows():
+    # REQ-554: tiles at different scrollY share ONE coordinate space — a tile lower on the
+    # page gets HIGHER row labels (continuity), so the model can correlate across tiles.
+    import base64 as _b64, io as _io
+    from PIL import Image
+    from backend.generic_grounding import _grid_tile, DEFAULTS as G
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = buf.getvalue(); cell_h = 260 / G["coarse_rows"]
+    _, top0, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 0,
+                            G["no_resize_long_edge"], G["no_resize_megapixels"])
+    _, topN, _ = _grid_tile(raw, G["coarse_cols"], G["coarse_rows"], cell_h, 2000,
+                            G["no_resize_long_edge"], G["no_resize_megapixels"])
+    assert top0 == 1 and topN > top0            # lower tile -> higher (continuous) row labels
+    # the helper returns a valid base64 PNG and grids the image (output differs from input)
+    out = ao._grid_act_tile(_b64.b64encode(raw).decode(), 2000, 260)
+    assert out and out != _b64.b64encode(raw).decode()
+    Image.open(_io.BytesIO(_b64.b64decode(out)))   # decodes as an image
+
+
+def test_req554_loop_accumulates_and_sends_all_tiles():
+    # Lock the control flow: per-step tile store reset, each capture added, and the ACT
+    # message built from ALL accumulated tiles (not just the latest).
+    import inspect
+    src = inspect.getsource(ao.agent_execute_run)
+    assert "act_tiles: dict[int, str] = {}" in src                 # reset per step
+    assert "act_tiles[_tile_key] = screenshot_b64" in src          # accumulate each capture
+    assert "_ordered = sorted(act_tiles.items())" in src           # send all, sorted top->bottom
+    assert "_grid_act_tile(" in src                                # gridded on the shared grid
+    # the single-screenshot-only build is gone (no lone screenshot_b64 image in the message)
+    assert 'f"data:image/png;base64,{screenshot_b64}"' not in src

@@ -31,8 +31,10 @@ from backend.orchestrator import (
 from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
-    GroundedClick, ground_target, scroll_outcome_from_result, scroll_y_from_capture,
+    DEFAULTS as GG_DEFAULTS, GroundedClick, _grid_tile, ground_target,
+    scroll_outcome_from_result, scroll_y_from_capture,
 )
+from backend.grid_render import b64_png  # REQ-554 mosaic tile encode
 from backend.step_patterns import (
     is_click_on_input as _is_click_on_input,
     is_type_step as _is_type_step,
@@ -473,20 +475,34 @@ VERIFY_TOOLS = [
             "required": ["reason"]}}},
 ]
 
-ACT_PROMPT = """You are a test execution agent. You see a screenshot of a web page. Take ONE action toward the CURRENT STEP.
+ACT_PROMPT = """You are a test execution agent. You see ONE OR MORE screenshots of a web page, stacked as a vertical MOSAIC on a SHARED continuous grid. Each screenshot is labeled with its scroll position, and the GRID ROW NUMBERS CONTINUE ACROSS the screenshots — a given row number means the SAME place on the page in every screenshot, and columns (A, B, C…) line up too. As you scroll, more screenshots are ADDED and you KEEP all of them, so you can read information from one screenshot and the target from another (e.g. a table's COLUMN HEADER in one screenshot and the target ROW in another). Take ONE action toward the CURRENT STEP.
 
 CURRENT STEP:
 {step_text}
 
 RULES:
 - Take exactly ONE action toward this step, then stop. Do not try to verify it — that happens separately.
-- To click something, call click(description="<the thing>"). Your click is GRID-RESOLVED to the exact pixel from your description — you do NOT need pixel-perfect coordinates; describe the target clearly (include its row/column/label for a matrix or list).
+- To click something, call click(description="<the thing>"). Your click is GRID-RESOLVED to the exact pixel from your description — you do NOT need pixel-perfect coordinates; describe the target clearly (include its row + column/label for a matrix or table).
 - To type, call type_text(text="<exact text>", description="<the field>"). Type the EXACT text; do not substitute.
-- If the target is not visible in the screenshot, call scroll(direction). Do not guess at off-screen elements.
+- If you cannot YET see everything you need to identify the target, call scroll(direction) to ADD another screenshot to the mosaic — your previous screenshots are KEPT, so scrolling never loses what you already saw. Use it to bring the missing part (the column header, or the target row) into the mosaic; then click once you can identify the cell. Do NOT scroll back and forth — each new view is added to what you already have.
 - If the page is loading, call wait(seconds).
 - If the step's target is ALREADY in the required state (e.g. the checkbox is already checked), call skip(reason) — do NOT click it, because clicking would UNDO it (toggle it off).
 - If you genuinely cannot proceed, call stuck(reason).
 You have these tools only: click, type_text, scroll, wait, navigate, skip, stuck. There is NO "done" tool here — you only act."""
+
+
+def _grid_act_tile(b64: str, scroll_y: int, image_height: int) -> str:
+    """REQ-554: render the CONTINUOUS grid (REQ-549 `_grid_tile`) on one accumulated ACT
+    screenshot whose viewport top is at absolute `scroll_y`. Row labels are anchored to
+    absolute document-Y, so a row number means the same place in every tile of the per-step
+    mosaic (the model can correlate a header in one tile with a row in another). Returns the
+    gridded tile as base64 PNG. `cell_h` is constant across tiles (same viewport height)."""
+    crows = GG_DEFAULTS["coarse_rows"]
+    ccols = GG_DEFAULTS["coarse_cols"]
+    cell_h = image_height / crows
+    gridded, _, _ = _grid_tile(base64.b64decode(b64), ccols, crows, cell_h, int(scroll_y),
+                               GG_DEFAULTS["no_resize_long_edge"], GG_DEFAULTS["no_resize_megapixels"])
+    return b64_png(gridded)
 
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
@@ -967,6 +983,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             # REQ-032: per-step action log — resets at each step start.
             step_actions = []
             grid_nv_count = 0  # REQ-542: consecutive grid NOT_VISIBLE this step
+            # REQ-554: per-step screenshot accumulation — absolute scrollY -> raw screenshot
+            # b64. Grows as the model scrolls; ALL tiles are shown to the model each ACT turn
+            # so it can correlate a target's row and column header across screenshots. RESET
+            # here (per step) — nothing accumulates across steps.
+            act_tiles: dict[int, str] = {}
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
@@ -1033,6 +1054,19 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     screenshot_b64 = screenshot_b64.split(",", 1)[1]
                 last_screenshot_b64 = screenshot_b64
 
+                # REQ-554: add this view to the per-step mosaic, keyed by absolute scrollY
+                # (dedup within an epsilon so a yo-yo scroll back to the same place reuses the
+                # tile). The model is shown ALL accumulated tiles below, so it never loses a
+                # prior view.
+                _cur_sy = scroll_y_from_capture(ss_data)
+                _cur_sy = int(_cur_sy) if _cur_sy is not None else 0
+                _tile_key = _cur_sy
+                for _k in act_tiles:
+                    if abs(_k - _cur_sy) <= 8:
+                        _tile_key = _k
+                        break
+                act_tiles[_tile_key] = screenshot_b64
+
                 # REQ-048: read ACTUAL image dimensions from the PNG bytes so
                 # the prompt and the model agree on the coordinate space.
                 # Fall back to viewport dims if the PNG header parse fails
@@ -1050,22 +1084,32 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-436 per-step-type minimal prompt. _step_prompt_for
                 # handles the switch + the history block.
                 safe_step = step_text.replace("{", "{{").replace("}", "}}")
-                # REQ-551 ACT phase: simple ACT prompt (take ONE action, no `done`)
-                # + the act-only tool subset. NO history block (deleted) and NO
-                # tool-history — the model judges the LIVE screenshot. Verification
-                # is a SEPARATE call (no action tools), so the model cannot re-click
-                # and toggle off its own correct action.
+                # REQ-554 ACT phase: the model judges the per-step MOSAIC — ALL screenshots
+                # accumulated so far this step, each gridded on ONE shared continuous grid
+                # (row labels anchored to absolute scrollY), sorted top→bottom. So the model
+                # holds every view it has scrolled through (e.g. a column header in one tile
+                # and the target row in another) in a SINGLE call and can correlate them.
+                # Verification is a SEPARATE call (no action tools).
                 system = ACT_PROMPT.format(step_text=safe_step)
+                _ordered = sorted(act_tiles.items())          # (scrollY, b64) top→bottom
+                _content = [{"type": "text", "text": (
+                    f"Take ONE action toward this step: {safe_step}\n"
+                    f"Below are the {len(_ordered)} screenshot(s) you have gathered so far for "
+                    f"this step, stacked top→bottom on one shared grid (row numbers continue "
+                    f"across them).")}]
+                for _sy, _b64 in _ordered:
+                    try:
+                        _tile_b64 = _grid_act_tile(_b64, _sy, image_height)
+                    except Exception as _exc:                 # never fail the step on a render glitch
+                        logger.warning("REQ-554 tile render failed (scrollY=%s): %s", _sy, _exc)
+                        _tile_b64 = _b64                      # fall back to the raw screenshot
+                    _content.append({"type": "text", "text": f"— screenshot at scroll position Y={_sy}:"})
+                    # REQ-048: detail:"high" preserves small-target precision.
+                    _content.append({"type": "image_url", "image_url": {
+                        "url": f"data:image/png;base64,{_tile_b64}", "detail": "high"}})
                 messages = [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": f"Take ONE action toward this step: {safe_step}"},
-                        # REQ-048: detail:"high" preserves small-target precision.
-                        {"type": "image_url", "image_url": {
-                            "url": f"data:image/png;base64,{screenshot_b64}",
-                            "detail": "high",
-                        }},
-                    ]},
+                    {"role": "user", "content": _content},
                 ]
                 step_tools = ACT_TOOLS
 
