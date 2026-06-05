@@ -260,6 +260,10 @@ def render_grid(im: Image.Image, cols: int, rows: int,
 # sub-digit never carries into the tens (the coarse index).
 # ---------------------------------------------------------------------------
 _SKIP_CELL_RE = re.compile(r"X\s*([0-9]{1,4})\s*Y\s*([0-9]{1,4})", re.IGNORECASE)
+# Accept a reversed `Y<row>X<col>` too — natural-language order is arbitrary and
+# a VLM may emit Y before X. Range validation still rejects a genuinely wrong pair, so this
+# only rescues a correctly-valued reply in the other order (never loosens the bounds check).
+_SKIP_CELL_RE_REV = re.compile(r"Y\s*([0-9]{1,4})\s*X\s*([0-9]{1,4})", re.IGNORECASE)
 
 
 def skip_label(coarse_idx: int, fine_sub: int) -> int:
@@ -292,19 +296,28 @@ def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
     HERE (one place) — do not loosen the range validation."""
     if not text:
         return None
-    matches = list(_SKIP_CELL_RE.finditer(text))
-    if not matches:
-        return None
-    m = matches[-1]                      # last-wins (an example token can't hijack)
-    cx, cy = int(m.group(1)), int(m.group(2))
-    col_coarse, col_sub = divmod(cx, 10)
-    row_coarse, row_sub = divmod(cy, 10)
-    if not (col_coarse_lo <= col_coarse < col_coarse_lo + n_cols_coarse
-            and row_coarse_lo <= row_coarse < row_coarse_lo + n_rows_coarse
-            and 0 <= col_sub < fine_per_coarse and 0 <= row_sub < fine_per_coarse):
-        return None
-    return {"col_coarse": col_coarse, "col_sub": col_sub,
-            "row_coarse": row_coarse, "row_sub": row_sub}
+
+    def _validate(cx: int, cy: int) -> dict | None:
+        col_coarse, col_sub = divmod(cx, 10)
+        row_coarse, row_sub = divmod(cy, 10)
+        if not (col_coarse_lo <= col_coarse < col_coarse_lo + n_cols_coarse
+                and row_coarse_lo <= row_coarse < row_coarse_lo + n_rows_coarse
+                and 0 <= col_sub < fine_per_coarse and 0 <= row_sub < fine_per_coarse):
+            return None
+        return {"col_coarse": col_coarse, "col_sub": col_sub,
+                "row_coarse": row_coarse, "row_sub": row_sub}
+
+    # Prefer the canonical X..Y.. order (last-wins so an example token can't hijack); fall
+    # back to a reversed Y..X.. reply. Both go through the SAME range validation.
+    m = list(_SKIP_CELL_RE.finditer(text))
+    if m:
+        got = _validate(int(m[-1].group(1)), int(m[-1].group(2)))
+        if got:
+            return got
+    mr = list(_SKIP_CELL_RE_REV.finditer(text))
+    if mr:
+        return _validate(int(mr[-1].group(2)), int(mr[-1].group(1)))   # (col=X, row=Y)
+    return None
 
 
 def skip_cell_to_crop_px(col_coarse: int, col_sub: int, row_coarse: int, row_sub: int,
@@ -384,6 +397,18 @@ def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | 
     is the follow-up when dark-theme forms enter scope."""
     mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
     return mask.getbbox()
+
+
+def dark_ratio(im: Image.Image, bg: int = 235) -> float:
+    """Fraction (0..1) of pixels darker than `bg`. Distinguishes a dark THEME (most
+    pixels dark → bbox spans the whole strip and is meaningless) from a long text
+    LABEL on a light background (few dark pixels, just a wide bbox). The gutter
+    fallback uses this to DROP the former but KEEP/trim the latter (a 90%-
+    width bbox heuristic wrongly dropped verbose row labels — the very case we fix)."""
+    mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
+    dark = mask.histogram()[255]
+    total = im.width * im.height
+    return dark / total if total else 0.0
 
 
 def compose_gutters(body: Image.Image, left_strip: Image.Image | None,

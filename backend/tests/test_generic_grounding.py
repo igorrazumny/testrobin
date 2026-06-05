@@ -562,7 +562,7 @@ def test_zoom_dark_theme_left_gutter_warns():
     out = _run(gg._zoom_refine(call_model, b.getvalue(), 130, 130, 20.0, 20.0,
                                "x", res, CFG, fsy=0))
     assert out.ok
-    assert any("no useful trim" in t for t in res.trace)
+    assert any("dark theme" in t for t in res.trace)
 
 
 def test_zoom_out_of_range_reply_fails_loud():
@@ -625,3 +625,21 @@ def test_zoom_prompt_omits_gutter_text_for_lone_targets():
                              has_gutters=False))
     assert "gutter" not in txt.lower()
     assert "X<n>" in txt and "X72Y113" in txt          # grid instructions still present
+
+
+def test_zoom_keeps_long_row_label_gutter():
+    # A verbose row label (wide bbox, LOW dark ratio) must NOT be dropped.
+    frame = Image.new("RGB", (240, 260), "white")
+    for x in range(5, 95):                                       # a long thin label line, left region
+        frame.putpixel((x, 130), (0, 0, 0))
+    b = io.BytesIO(); frame.save(b, "PNG")
+    captured = {}
+
+    async def call_model(msgs):
+        captured["url"] = msgs[0]["content"][1]["image_url"]["url"]
+        return "X60Y60"
+
+    res = gg.GroundedClick()
+    out = _run(gg._zoom_refine(call_model, b.getvalue(), 130, 130, 20.0, 20.0, "x", res, CFG, fsy=0))
+    assert out.ok
+    assert not any("DROPPING" in t for t in res.trace)          # label kept, not dropped

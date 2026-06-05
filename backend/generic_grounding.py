@@ -46,7 +46,7 @@ from typing import Awaitable, Callable
 from PIL import Image
 
 from backend.grid_render import (
-    b64_png, col_label_to_index, compose_gutters, content_bbox, fit_no_resize,
+    b64_png, col_label_to_index, compose_gutters, content_bbox, dark_ratio, fit_no_resize,
     index_to_col_label, parse_skip_cell, pick_contrasting_color, render_grid,
     render_skip_zoom_grid, skip_cell_to_crop_px,
 )
@@ -723,16 +723,19 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     if cx0 > 0:
         ls = im.crop((0, cy0, cx0, cy1))
         bb = content_bbox(ls)
-        if bb and (bb[2] - bb[0]) <= 0.9 * ls.width:
+        if ls.width > 80 and dark_ratio(ls) > 0.5:
+            # MOST of the strip is dark -> a dark THEME (bg=235 assumes
+            # dark-on-light), so the bbox is meaningless. DROP rather than squash a huge
+            # strip into the zoom. A long row LABEL on white has a LOW dark ratio, so it is
+            # NOT caught here and is kept/trimmed below (the verbose-label case we fix).
+            res.trace.append(f"WARN: left-gutter is {dark_ratio(ls):.0%} dark ({ls.width}px) — "
+                             "dark theme; DROPPING the left gutter")
+        elif bb:
             left_strip = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
         elif ls.width <= 80:
             left_strip = ls                          # already narrow — keep as the gutter
         else:
-            # No USEFUL trim on a WIDE strip — bb None (blank) OR spans ~the whole
-            # strip (dark theme: bg=235 assumes dark-on-light). DROP the gutter rather than
-            # squashing a huge strip into the zoom (a squashed image is worse than no gutter).
-            res.trace.append(f"WARN: left-gutter no useful trim (bb={bb}, {ls.width}px) — "
-                             "dark theme or blank; DROPPING the left gutter")
+            res.trace.append(f"WARN: left-gutter blank ({ls.width}px) — no row labels; dropping")
     if cy0 > 0:
         th = min(cy0, max(40, int(crop.height * 0.45)))
         ts = im.crop((cx0, cy0 - th, cx1, cy0))

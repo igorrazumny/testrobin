@@ -203,3 +203,20 @@ def test_compose_gutters_row_alignment_to_inner():
     # left resized to (40, 60) pasted at (0, 26) -> blue at y=26+30=56; body red at y=56.
     assert out.getpixel((20, 56)) == (0, 0, 255)          # row label in gutter at y=56
     assert out.getpixel((75, 56))[0] > 200                # grid row in body at the SAME y=56
+
+
+def test_dark_ratio_distinguishes_theme_from_long_label():
+    dark = Image.new("RGB", (200, 80), (12, 12, 12))
+    assert gr.dark_ratio(dark) > 0.9
+    label = Image.new("RGB", (200, 80), (255, 255, 255))         # long thin text on white
+    for x in range(5, 190):
+        label.putpixel((x, 40), (0, 0, 0))
+    assert gr.dark_ratio(label) < 0.1                            # low -> NOT a dark theme
+
+
+def test_parse_skip_cell_reversed_order():
+    # A reversed Y..X.. reply still grounds (range-validated).
+    got = gr.parse_skip_cell("Y113X72", 6, 3, 10, 3, 4)
+    assert got == {"col_coarse": 7, "col_sub": 2, "row_coarse": 11, "row_sub": 3}
+    # but a reversed pair that is out of range is still rejected
+    assert gr.parse_skip_cell("Y110X90", 6, 3, 10, 3, 4) is None
