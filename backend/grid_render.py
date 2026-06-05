@@ -280,7 +280,7 @@ def format_skip_cell(col_coarse: int, col_sub: int, row_coarse: int, row_sub: in
 
 def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
                     row_coarse_lo: int, n_rows_coarse: int,
-                    fine_per_coarse: int) -> dict | None:
+                    fine_per_coarse: int, trace: list | None = None) -> dict | None:
     """Parse a reply into {'col_coarse','col_sub','row_coarse','row_sub'} (global
     coarse indices + sub-offset) or None. Forgiving: finds the LAST `X..Y..` token
     in chatty text. Validates the coarse index is within the rendered crop and the
@@ -296,6 +296,11 @@ def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
     HERE (one place) — do not loosen the range validation."""
     if not text:
         return None
+    # The skip label packs sub-offset into the units place (coarse*10+sub), so the
+    # divmod-10 decode below REQUIRES fine_per_coarse <= 9. Assert it here (decoupled from the
+    # renderer's own check) so a bad config fails loud rather than colliding indices silently.
+    if not 1 <= fine_per_coarse <= 9:
+        raise ValueError(f"parse_skip_cell needs fine_per_coarse in 1..9, got {fine_per_coarse}")
 
     def _validate(cx: int, cy: int) -> dict | None:
         col_coarse, col_sub = divmod(cx, 10)
@@ -316,7 +321,12 @@ def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
             return got
     mr = list(_SKIP_CELL_RE_REV.finditer(text))
     if mr:
-        return _validate(int(mr[-1].group(2)), int(mr[-1].group(1)))   # (col=X, row=Y)
+        got = _validate(int(mr[-1].group(2)), int(mr[-1].group(1)))    # (col=X, row=Y)
+        if got and trace is not None:
+            # The model ignored the canonical X..Y.. example — rescued, but trace
+            # it so persistent order-reversal (model degradation) is observable.
+            trace.append(f"WARN: zoom reply used reversed Y..X.. order ({text!r}) — rescued")
+        return got
     return None
 
 

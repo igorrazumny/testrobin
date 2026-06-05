@@ -220,3 +220,18 @@ def test_parse_skip_cell_reversed_order():
     assert got == {"col_coarse": 7, "col_sub": 2, "row_coarse": 11, "row_sub": 3}
     # but a reversed pair that is out of range is still rejected
     assert gr.parse_skip_cell("Y110X90", 6, 3, 10, 3, 4) is None
+
+
+def test_parse_skip_cell_reversed_out_of_range_row_rejected():
+    # A reversed reply whose ROW is out of range is still rejected.
+    assert gr.parse_skip_cell("Y200X70", 6, 3, 10, 3, 4) is None
+    # and the WARN trace fires when the reversed fallback rescues a valid pair
+    tr = []
+    assert gr.parse_skip_cell("Y113X72", 6, 3, 10, 3, 4, trace=tr) is not None
+    assert any("reversed" in t for t in tr)
+
+
+def test_parse_skip_cell_rejects_bad_fine_per_coarse():
+    import pytest
+    with pytest.raises(ValueError):
+        gr.parse_skip_cell("X70Y110", 6, 3, 10, 3, 10)

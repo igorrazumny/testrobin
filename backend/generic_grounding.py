@@ -637,6 +637,11 @@ def rewrite_target(target: str) -> str:
         m = pat.match(t)
         if m:
             row, col = m.group("row").strip(), m.group("col").strip()
+            # A UI-container word as the "row" (e.g. "Cancel option in the modal")
+            # is NOT a matrix row — don't prime a bogus row label. Reject those.
+            if re.search(r"\b(modal|dialog|popup|menu|panel|page|screen|window|sidebar|toolbar)\b",
+                         row, re.I):
+                continue
             if row and col and row.lower() != col.lower():
                 # Do NOT hardcode "checkbox" — the match may be an option/radio/cell.
                 # Generic "the target" keeps the original semantics; the original step is
@@ -739,13 +744,19 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     if cy0 > 0:
         th = min(cy0, max(40, int(crop.height * 0.45)))
         ts = im.crop((cx0, cy0 - th, cx1, cy0))
-        bb = content_bbox(ts)
-        if bb:
-            # Asymmetric trim (top blank only) — preserves the BOTTOM-most band
-            # (the column headers, nearest the crop) at natural aspect; a symmetric trim
-            # would union a banner+headers and squash both on resize.
-            ts = ts.crop((0, bb[1], ts.width, ts.height))
-        top_strip = ts
+        if ts.height > 30 and dark_ratio(ts) > 0.5:
+            # Symmetry with the left gutter — a dark THEME makes the top strip all
+            # dark too; dropping it avoids vertical squashing of the zoom.
+            res.trace.append(f"WARN: top-gutter is {dark_ratio(ts):.0%} dark — dark theme; "
+                             "DROPPING the top gutter")
+        else:
+            bb = content_bbox(ts)
+            if bb:
+                # Asymmetric trim (top blank only) — preserves the BOTTOM-most band
+                # (the column headers, nearest the crop) at natural aspect; a symmetric trim
+                # would union a banner+headers and squash both on resize.
+                ts = ts.crop((0, bb[1], ts.width, ts.height))
+            top_strip = ts
     has_gutters = left_strip is not None or top_strip is not None
     # Align the gutters to the GRID (inset by _pad inside the body), not the
     # padded body, so headers sit over their real columns and aren't stretched.
@@ -761,7 +772,7 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
     for attempt in range(retries + 1):
         res.calls += 1
         reply = await call_model(msgs)
-        ans = parse_skip_cell(reply, col_lo, ncc, row_lo, nrc, fpc)
+        ans = parse_skip_cell(reply, col_lo, ncc, row_lo, nrc, fpc, trace=res.trace)
         res.trace.append(f"zoom attempt={attempt} crop=({cx0},{cy0},{cx1},{cy1}) "
                          f"coarse=col{col_lo}+{ncc} row{row_lo}+{nrc} fpc={fpc} "
                          f"reply={reply!r} -> {ans}")
@@ -773,7 +784,9 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
         return res
     px, py = skip_cell_to_crop_px(ans["col_coarse"], ans["col_sub"], ans["row_coarse"],
                                   ans["row_sub"], col_lo, row_lo, zcw, zch, fpc)
-    res.pixel = (cx0 + int(px), cy0 + int(py))             # crop -> frame
+    # Clamp into the frame — on a non-divisible edge-clamped crop the last cell's
+    # center can round up to exactly the crop width, which would click 1px out of bounds.
+    res.pixel = (min(W - 1, cx0 + int(px)), min(H - 1, cy0 + int(py)))   # crop -> frame
     res.frame_png = frame
     res.trace.append(f"zoom cell={ans} -> pixel={res.pixel}")
     return res

@@ -594,7 +594,8 @@ def test_rewrite_target_passes_through_lone_targets():
     # A plain "<x> for <y>" with NO matrix anchor must NOT be hijacked.
     for t in ("the Submit button", "Navigate to the homepage", "the search field",
               "Submit for review", "Search for products", "the Submit button for review",
-              "wait for the page to load"):
+              "wait for the page to load", "Click DRA Rarely",        # anchorless -> passthrough
+              "the Cancel option in the modal", "the OK option in the dialog"):
         assert gg.rewrite_target(t) == t
 
 
@@ -643,3 +644,6 @@ def test_zoom_keeps_long_row_label_gutter():
     out = _run(gg._zoom_refine(call_model, b.getvalue(), 130, 130, 20.0, 20.0, "x", res, CFG, fsy=0))
     assert out.ok
     assert not any("DROPPING" in t for t in res.trace)          # label kept, not dropped
+    import base64
+    img = Image.open(io.BytesIO(base64.b64decode(captured["url"].split(",", 1)[1])))
+    assert img.size[0] > 112                                     # gutter IS in the image (positive)
