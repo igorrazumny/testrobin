@@ -398,7 +398,8 @@ async def _ask_nav(call_model: ModelFn, parts: list[tuple], ccols: int, row_lo: 
 # ── continuous-grid tile rendering (floor + sub-cell offset) ─────────────────
 
 def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
-               max_long: int, max_mp: int, scroll_x: int = 0) -> tuple[Image.Image, int, int]:
+               max_long: int, max_mp: int, scroll_x: int = 0,
+               cell_w: float | None = None) -> tuple[Image.Image, int, int]:
     """Render the continuous grid on a full-viewport tile whose top is at absolute
     `scroll_y`. Rows are anchored to absolute document-Y: the tile top sits
     `frac = scroll_y % cell_h` into row `base_row = floor(scroll_y/cell_h)`, so the
@@ -410,7 +411,10 @@ def _grid_tile(png: bytes, ccols: int, crows: int, cell_h: float, scroll_y: int,
     im = Image.open(io.BytesIO(png)).convert("RGB")
     h_orig = im.height
     w_orig = im.width
-    cell_w = w_orig / ccols                            # original-pixel column width
+    # REQ-554: cell_w from a SHARED reference (when passed) so columns stay continuous even
+    # if viewport WIDTH changes mid-step — symmetric with the shared cell_h. None -> own width.
+    if cell_w is None:
+        cell_w = w_orig / ccols                        # original-pixel column width
     base_row = int(math.floor(scroll_y / cell_h))      # 0-based row at the tile top
     frac = scroll_y - base_row * cell_h                # sub-cell offset (original px) [0, cell_h)
     base_col = int(math.floor(scroll_x / cell_w))      # REQ-554: 0-based col at the tile left

@@ -226,7 +226,7 @@ def test_req554_grid_act_tile_continuous_both_axes():
     assert ImageChops.difference(gx0, gxN).getbbox() is not None
     # the helper takes an _ActTile + a shared reference height and returns a valid gridded PNG
     tile = ao._ActTile(_b64.b64encode(raw).decode(), 0, 2000, 240, 260)
-    out = ao._grid_act_tile(tile, 260)
+    out = ao._grid_act_tile(tile, 260, 240)
     assert out and out != tile.b64
     Image.open(_io.BytesIO(_b64.b64decode(out)))   # decodes as an image
 
@@ -256,8 +256,8 @@ def test_req554_grid_act_tile_uses_shared_reference_height_not_own():
     from PIL import Image, ImageChops
     buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
     raw = _b64.b64encode(buf.getvalue()).decode()
-    a = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 260), 260)
-    b = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 999), 260)   # own img_h differs; ref is shared
+    a = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 260), 260, 240)
+    b = ao._grid_act_tile(ao._ActTile(raw, 0, 100, 240, 999), 260, 240)   # own img_h differs; ref is shared
     assert ImageChops.difference(
         Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
         Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is None
@@ -303,7 +303,7 @@ def test_req554_loop_accumulates_no_view_lost_and_resets():
     assert "act_tiles: dict[tuple[int, int], _ActTile] = {}" in src     # reset per step, 2D key
     assert "scroll_x_from_capture(ss_data)" in src                      # tracks X too
     assert "act_tiles[(_cur_sy, _cur_sx)] = _ActTile(" in src           # store full view
-    assert "del act_tiles[_dup]" in src                                 # dedup updates the key
+    assert "del act_tiles[_k]" in src                                   # Collapse ALL near-dups
     # NO eviction cap (naturally bounded by the loop) — anchor can never be dropped.
     assert "while len(act_tiles)" not in src and "list(act_tiles)[1]" not in src
     # scrollY fail-loud (no silent 0) anchors the grid.
@@ -321,3 +321,19 @@ def test_req554_scroll_x_from_capture_zero_missing_loud_garbage():
     assert sx({"viewport": {}}) == 0 and sx(None) == 0 and sx({}) == 0
     with pytest.raises(ValueError):
         sx({"viewport": {"scrollX": "garbage"}})
+
+
+def test_req554_grid_act_tile_uses_shared_reference_width_not_own():
+    # Criterion 3, X-axis symmetric: the helper anchors cell_w to the SHARED ref width,
+    # NOT each tile's own — so two tiles with the same pixels + horizontal scroll but DIFFERENT
+    # declared img_w render IDENTICALLY against the same reference (column continuity under a
+    # viewport WIDTH change).
+    import base64 as _b64, io as _io
+    from PIL import Image, ImageChops
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = _b64.b64encode(buf.getvalue()).decode()
+    a = ao._grid_act_tile(ao._ActTile(raw, 100, 0, 240, 260), 260, 240)
+    b = ao._grid_act_tile(ao._ActTile(raw, 100, 0, 999, 260), 260, 240)   # own img_w differs; ref shared
+    assert ImageChops.difference(
+        Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
+        Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is None

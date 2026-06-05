@@ -508,7 +508,7 @@ class _ActTile(typing.NamedTuple):
     img_h: int
 
 
-def _grid_act_tile(tile: "_ActTile", ref_img_h: int) -> str:
+def _grid_act_tile(tile: "_ActTile", ref_img_h: int, ref_img_w: int) -> str:
     """REQ-554: render the CONTINUOUS grid (REQ-549 `_grid_tile`) on one accumulated ACT
     view, anchored to its absolute (scroll_x, scroll_y) so row AND column labels mean the
     same place in every tile of the per-step mosaic (the model can correlate e.g. a header
@@ -520,9 +520,11 @@ def _grid_act_tile(tile: "_ActTile", ref_img_h: int) -> str:
     is likewise the shared viewport width.) Returns base64 PNG."""
     crows, ccols = GG_DEFAULTS["coarse_rows"], GG_DEFAULTS["coarse_cols"]
     cell_h = ref_img_h / crows
+    cell_w = ref_img_w / ccols                          # Shared X scale, symmetric with Y
     gridded, _, _ = _grid_tile(base64.b64decode(tile.b64), ccols, crows, cell_h,
                                int(tile.scroll_y), GG_DEFAULTS["no_resize_long_edge"],
-                               GG_DEFAULTS["no_resize_megapixels"], scroll_x=int(tile.scroll_x))
+                               GG_DEFAULTS["no_resize_megapixels"], scroll_x=int(tile.scroll_x),
+                               cell_w=cell_w)
     return b64_png(gridded)
 
 
@@ -532,9 +534,11 @@ def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
     grid, so the model holds everything it has explored in ONE call. Pure + behavioral-test-
     able: N accumulated views -> N image parts."""
     ordered = sorted(tiles.items())                    # key=(scroll_y, scroll_x) -> _ActTile
-    # The SHARED cell-height reference is the first/anchor view's height, so every
-    # tile's row labels are anchored to the SAME document-Y scale and stay continuous.
+    # the SHARED cell-scale reference is the first/anchor view's size, so every
+    # tile's row AND column labels are anchored to the SAME document scale and stay continuous
+    # even if the viewport height OR width changes mid-step (criterion 3, both axes).
     ref_h = ordered[0][1].img_h if ordered else 1
+    ref_w = ordered[0][1].img_w if ordered else 1
     content = [{"type": "text", "text": (
         f"Take ONE action toward this step: {safe_step}\n"
         f"Below are the {len(ordered)} screenshot(s) you have gathered so far for this step, "
@@ -543,7 +547,7 @@ def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
         # No Silent Defaults: do NOT fall back to an UN-gridded screenshot on a
         # render failure — an image with no coordinate grid would make the model hallucinate a
         # click. A tile that cannot be gridded is a real fault; let it raise (fail loud).
-        _img = _grid_act_tile(_tile, ref_h)
+        _img = _grid_act_tile(_tile, ref_h, ref_w)
         content.append({"type": "text", "text": f"— screenshot at scroll position X={_sx}, Y={_sy}:"})
         # REQ-048: detail:"high" preserves small-target precision.
         content.append({"type": "image_url", "image_url": {
@@ -1127,11 +1131,12 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         f"step {step_idx + 1}: capture missing scrollY — cannot anchor the mosaic grid")
                 _cur_sy = int(_cur_sy)
                 _cur_sx = scroll_x_from_capture(ss_data)
-                _dup = next((k for k in act_tiles
-                             if abs(k[0] - _cur_sy) <= _ACT_DEDUP_EPS
-                             and abs(k[1] - _cur_sx) <= _ACT_DEDUP_EPS), None)
-                if _dup is not None:
-                    del act_tiles[_dup]
+                # Collapse ALL near-duplicate positions (not just the first match), so
+                # no stale near-dup is left behind; the fresh capture replaces them at its exact key.
+                for _k in [k for k in act_tiles
+                           if abs(k[0] - _cur_sy) <= _ACT_DEDUP_EPS
+                           and abs(k[1] - _cur_sx) <= _ACT_DEDUP_EPS]:
+                    del act_tiles[_k]
                 act_tiles[(_cur_sy, _cur_sx)] = _ActTile(
                     screenshot_b64, _cur_sx, _cur_sy, image_width, image_height)
 
