@@ -33,6 +33,7 @@ from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
     DEFAULTS as GG_DEFAULTS, GroundedClick, _grid_tile, ground_target,
+    ground_at_cell, parse_grid_cell,  # REQ-555: ground at the agent-located mosaic cell
     scroll_outcome_from_result, scroll_x_from_capture, scroll_y_from_capture,
 )
 from backend.grid_render import b64_png  # REQ-554 mosaic tile encode
@@ -309,6 +310,7 @@ TOOLS = [
                     "x": {"type": "integer", "description": "X coordinate in SCREENSHOT pixel space (REQ-048 — coordinates match the image you are looking at, not browser viewport)"},
                     "y": {"type": "integer", "description": "Y coordinate in SCREENSHOT pixel space (REQ-048)"},
                     "description": {"type": "string", "description": "What you're clicking"},
+                    "cell": {"type": "string", "description": "REQ-555: for a target in a MATRIX or TABLE, the grid CELL you read for it on the mosaic — column letter + global row number, e.g. \"H15\". Grounding then refines AT the cell you already located instead of re-searching the page. Omit for a simple, fully-visible target."},
                 },
                 "required": ["x", "y", "description"],
             },
@@ -491,6 +493,7 @@ CURRENT STEP:
 RULES:
 - Take exactly ONE action toward this step, then stop. Do not try to verify it — that happens separately.
 - To click something, call click(description="<the thing>"). Your click is GRID-RESOLVED to the exact pixel from your description — you do NOT need pixel-perfect coordinates; describe the target clearly (include its row + column/label for a matrix or table).
+- For a target in a MATRIX or TABLE (identified by BOTH a row AND a column), ALSO pass cell="<column letter><global row number>" — the grid cell you read for that target on the mosaic (e.g. if the BCSQLS row × the Rarely column meet at column H, row 15, pass cell="H15"). You read the column letter from the header and the row number from the grid; naming the cell makes the click land EXACTLY where you located it. You already did the correlation — commit to it with the cell.
 - To type, call type_text(text="<exact text>", description="<the field>"). Type the EXACT text; do not substitute.
 - If you cannot YET see everything you need to identify the target, call scroll(direction) to ADD another screenshot to the mosaic — your previous screenshots are KEPT, so scrolling never loses what you already saw. Use it to bring the missing part (the column header, or the target row) into the mosaic; then click once you can identify the cell. Do NOT scroll back and forth — each new view is added to what you already have.
 - If the page is loading, call wait(seconds).
@@ -1390,8 +1393,33 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # hand-off (`_grefine`/locate_click_target) is GONE. Precision now
                     # comes from the Level-2 grid ZOOM inside ground_target, which uses
                     # the same `_gcall` model — no separate pixel grounder.
+                    #
+                    # REQ-555: if the agent NAMED the target's CELL on its accumulated mosaic
+                    # grid (column letter + global row), ground AT that cell — the agent already
+                    # navigated + correlated the row and column header across views (REQ-554), so
+                    # grounding only REFINES (a Level-2 zoom at the located cell) and never re-
+                    # explores/re-derives the row. That re-derivation is exactly the step-9 bug
+                    # (the grounder scrolled back to the headers and grounded the header's own
+                    # cell, not the target row). The cell maps to a document position on the SAME
+                    # SHARED grid the mosaic used: cell_h/cell_w from the chronological anchor view
+                    # (REQ-554 math). A click WITHOUT a cell (a simple, single-view target) keeps
+                    # the legacy ground_target navigation (criterion 6).
+                    _g555 = (parse_grid_cell(tool_args.get("cell"), GG_DEFAULTS["coarse_cols"])
+                             if act_anchor is not None else None)
                     try:
-                        gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
+                        if _g555 is not None:
+                            _g555_col, _g555_row = _g555
+                            _anchor_h, _anchor_w = act_anchor
+                            _g555_ch = _anchor_h / GG_DEFAULTS["coarse_rows"]
+                            _g555_cw = _anchor_w / GG_DEFAULTS["coarse_cols"]
+                            logger.info("REQ-555 step %d ground AT agent-located cell "
+                                        "col=%d row=%d (cell_wh=%.1f,%.1f) — no re-exploration",
+                                        step_idx + 1, _g555_col, _g555_row, _g555_cw, _g555_ch)
+                            gclick = await ground_at_cell(
+                                _gcap, _gscroll, _gcall, generic_target,
+                                _g555_col, _g555_row, _g555_cw, _g555_ch)
+                        else:
+                            gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
                     except asyncio.CancelledError:
                         raise
                     except asyncio.TimeoutError:
