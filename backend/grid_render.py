@@ -217,7 +217,7 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         # doc-X (shifted left by x_offset_px), plus the image-edge borders at x=0 and x=W.
         # Mirror of the y_offset row path so columns continue across horizontal moves.
         line((0, 0), (0, H))
-        line((W - 1, 0), (W - 1, H))
+        line((W - 1, 0), (W - 1, H))   # x=W is off-image (valid cols 0..W-1), mirror of y
         for b in range(cols + 1):
             x = int(b * cw - x_offset_px)
             if 0 < x < W:
@@ -225,7 +225,9 @@ def render_grid(im: Image.Image, cols: int, rows: int,
         for b in range(cols + 1):
             band_l = b * cw - x_offset_px
             band_r = (b + 1) * cw - x_offset_px
-            if band_r > 0 and band_l < W:                  # column visible at all
+            # Only label a column whose VISIBLE width is at least half a cell — skip a
+            # thin edge sliver, whose label would clutter/confuse without a usable click region.
+            if min(W, band_r) - max(0, band_l) >= cw * 0.5:
                 t = index_to_col_label(col_start + b)
                 f = _col_font(t)
                 tw = d.textlength(t, font=f)

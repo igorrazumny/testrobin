@@ -289,26 +289,58 @@ def test_req554_act_user_content_holds_all_gathered_views():
         (500, 0):  ao._ActTile(raw, 0, 500, 240, 260),
         (1000, 0): ao._ActTile(raw, 0, 1000, 240, 260),
     }
-    content = ao._act_user_content(tiles, "click the Rarely checkbox in the BCSQLS row")
+    content = ao._act_user_content(tiles, "click the Rarely checkbox in the BCSQLS row", (260, 240))
     images = [c for c in content if c.get("type") == "image_url"]
     assert len(images) == 3                                         # ALL gathered views present
     assert content[0]["type"] == "text" and "3 screenshot" in content[0]["text"]
 
 
-def test_req554_loop_accumulates_no_view_lost_and_resets():
-    # Lock the control flow: per-step (y,x)-keyed store reset, each capture stored as an
-    # _ActTile, dedup updates the key, and the message is built from ALL accumulated views.
+def _cap(sy=0, sx=0):
+    return {"viewport": {"scrollY": sy, "scrollX": sx}} if sy is not None else {"viewport": {}}
+
+
+def test_req554_accumulate_fails_loud_on_missing_scrolly():
+    # criterion 6 (behavioral): a capture with no scrollY raises (fail loud), never a silent 0.
+    import pytest
+    with pytest.raises(ValueError):
+        ao._accumulate_act_tile({}, None, _cap(sy=None), "b64", 240, 260, 2)
+
+
+def test_req554_accumulate_collapses_near_dups_and_keeps_anchor():
+    # criterion 4 + 3 (behavioral): two captures within the epsilon collapse to ONE; the anchor
+    # dims stay the CHRONOLOGICALLY-FIRST view even after scrolling UP (smaller scroll_y).
+    tiles = {}
+    anchor = ao._accumulate_act_tile(tiles, None, _cap(sy=1000), "first", 240, 260, 2)
+    assert anchor == (260, 240) and len(tiles) == 1
+    # scroll UP to the page top (different size view) — anchor must NOT change to this view
+    anchor = ao._accumulate_act_tile(tiles, anchor, _cap(sy=0), "top", 999, 888, 2)
+    assert anchor == (260, 240) and len(tiles) == 2          # anchor preserved; both kept
+    # a near-duplicate of the first (within 2px) collapses it, not adds a 3rd
+    anchor = ao._accumulate_act_tile(tiles, anchor, _cap(sy=1001), "first-again", 240, 260, 2)
+    assert anchor == (260, 240) and len(tiles) == 2
+
+
+def test_req554_act_user_content_orders_top_to_bottom():
+    # criterion 2 (behavioral): the payload presents views ordered top→bottom (by scroll_y).
+    import base64 as _b64, io as _io
+    from PIL import Image
+    buf = _io.BytesIO(); Image.new("RGB", (240, 260), "white").save(buf, "PNG")
+    raw = _b64.b64encode(buf.getvalue()).decode()
+    tiles = {(1000, 0): ao._ActTile(raw, 0, 1000, 240, 260),
+             (0, 0): ao._ActTile(raw, 0, 0, 240, 260)}        # inserted out of order
+    content = ao._act_user_content(tiles, "x", (260, 240))
+    texts = [c["text"] for c in content if c.get("type") == "text" and "scroll position" in c["text"]]
+    assert texts[0].endswith("Y=0:") and texts[1].endswith("Y=1000:")   # top first
+
+
+def test_req554_loop_wires_helper_and_resets():
+    # the loop resets per step, calls the extracted accumulator, and builds from ALL views.
     import inspect
     src = inspect.getsource(ao.agent_execute_run)
-    assert "act_tiles: dict[tuple[int, int], _ActTile] = {}" in src     # reset per step, 2D key
-    assert "scroll_x_from_capture(ss_data)" in src                      # tracks X too
-    assert "act_tiles[(_cur_sy, _cur_sx)] = _ActTile(" in src           # store full view
-    assert "del act_tiles[_k]" in src                                   # Collapse ALL near-dups
-    # NO eviction cap (naturally bounded by the loop) — anchor can never be dropped.
-    assert "while len(act_tiles)" not in src and "list(act_tiles)[1]" not in src
-    # scrollY fail-loud (no silent 0) anchors the grid.
-    assert "cannot anchor the mosaic grid" in src and "if _cur_sy is None:" in src
-    assert "_act_user_content(act_tiles, safe_step)" in src             # send ALL views
+    assert "act_tiles: dict[tuple[int, int], _ActTile] = {}" in src     # reset per step
+    assert "act_anchor: tuple | None = None" in src                     # chronological anchor reset
+    assert "_accumulate_act_tile(" in src                               # extracted accumulator
+    assert "_act_user_content(act_tiles, safe_step, act_anchor)" in src # send ALL views + anchor
     assert 'f"data:image/png;base64,{screenshot_b64}"' not in src       # no single-screenshot build
 
 

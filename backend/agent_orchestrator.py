@@ -516,8 +516,8 @@ def _grid_act_tile(tile: "_ActTile", ref_img_h: int, ref_img_w: int) -> str:
     reference height (`ref_img_h` = the step's FIRST/anchor view), NOT each tile's own — so the
     same absolute scroll_y maps to the SAME row label on EVERY tile and labels stay continuous
     across the mosaic even if the viewport changes mid-step. Views in a step share the viewport
-    size in practice, so ref == own in the common case. (cell_w uses the tile's own width, which
-    is likewise the shared viewport width.) Returns base64 PNG."""
+    size in practice, so ref == own in the common case. BOTH axes use the shared reference:
+    cell_h = ref_img_h/crows and cell_w = ref_img_w/ccols (symmetric). Returns base64 PNG."""
     crows, ccols = GG_DEFAULTS["coarse_rows"], GG_DEFAULTS["coarse_cols"]
     cell_h = ref_img_h / crows
     cell_w = ref_img_w / ccols                          # Shared X scale, symmetric with Y
@@ -528,17 +528,35 @@ def _grid_act_tile(tile: "_ActTile", ref_img_h: int, ref_img_w: int) -> str:
     return b64_png(gridded)
 
 
-def _act_user_content(tiles: dict, safe_step: str) -> list[dict]:
+def _accumulate_act_tile(act_tiles: dict, anchor: tuple | None, ss_data: dict, b64: str,
+                         img_w: int, img_h: int, eps: int) -> tuple:
+    """REQ-554: add this captured view to the per-step mosaic and return the step's ANCHOR
+    dimensions (img_h, img_w). The anchor is the CHRONOLOGICALLY-FIRST view (criterion
+    3 — the shared grid scale is the first view, NOT whichever ends up top-left after a scroll up
+    or left). FAILS LOUD on a genuinely-missing scrollY (it anchors the grid — criterion 6).
+    Collapses ALL near-duplicate positions within `eps` (criterion 4). No eviction (bounded by
+    the loop). Pure + behaviorally testable."""
+    sy = scroll_y_from_capture(ss_data)
+    if sy is None:
+        raise ValueError("capture missing scrollY — cannot anchor the mosaic grid")
+    sy, sx = int(sy), scroll_x_from_capture(ss_data)
+    for k in [k for k in act_tiles
+              if abs(k[0] - sy) <= eps and abs(k[1] - sx) <= eps]:
+        del act_tiles[k]
+    act_tiles[(sy, sx)] = _ActTile(b64, sx, sy, img_w, img_h)
+    return anchor if anchor is not None else (img_h, img_w)
+
+
+def _act_user_content(tiles: dict, safe_step: str, anchor: tuple) -> list[dict]:
     """REQ-554: build the ACT user-message content from ALL accumulated views for the step.
     Every gathered view is included (sorted top→bottom, left→right) on the shared continuous
     grid, so the model holds everything it has explored in ONE call. Pure + behavioral-test-
     able: N accumulated views -> N image parts."""
     ordered = sorted(tiles.items())                    # key=(scroll_y, scroll_x) -> _ActTile
-    # the SHARED cell-scale reference is the first/anchor view's size, so every
-    # tile's row AND column labels are anchored to the SAME document scale and stay continuous
-    # even if the viewport height OR width changes mid-step (criterion 3, both axes).
-    ref_h = ordered[0][1].img_h if ordered else 1
-    ref_w = ordered[0][1].img_w if ordered else 1
+    # The SHARED cell-scale reference is the CHRONOLOGICAL anchor view's size (passed
+    # in), so labels stay continuous even if the agent scrolls up/left (which would change the
+    # top-left view). Both axes anchored to the same document scale (criterion 3).
+    ref_h, ref_w = anchor if anchor else (1, 1)
     content = [{"type": "text", "text": (
         f"Take ONE action toward this step: {safe_step}\n"
         f"Below are the {len(ordered)} screenshot(s) you have gathered so far for this step, "
@@ -1038,6 +1056,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             # are shown each ACT turn so the model can correlate a target's row and column header
             # across views. RESET here (per step) — nothing accumulates across steps.
             act_tiles: dict[tuple[int, int], _ActTile] = {}
+            act_anchor: tuple | None = None             # (img_h, img_w) of the chronological 1st view
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
@@ -1115,30 +1134,26 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
                     image_width, image_height = viewport_width, viewport_height
 
-                # REQ-554: add this view to the per-step mosaic, keyed by absolute
-                # (scroll_y, scroll_x). Dedup within a small epsilon (a move back to ~the same
-                # place reuses the slot) — UPDATE the key to the EXACT new position so the grid
-                # stays aligned to the real scroll offset. No view is ever lost or evicted:
-                # act_tiles is naturally bounded by the per-step loop (≤ _STEP_MAX_CYCLES views,
-                # one added per cycle, dedup only removes) — so NO separate cap is needed and the
-                # anchor/headers view can never be dropped.
-                # No Silent Defaults: scrollY ANCHORS the mosaic grid — a genuinely-
-                # missing scrollY cannot be silently treated as 0 (that mis-anchors every row
-                # label). Fail loud, consistent with scroll_y_from_capture's documented contract.
-                _cur_sy = scroll_y_from_capture(ss_data)
-                if _cur_sy is None:
-                    raise RuntimeError(
-                        f"step {step_idx + 1}: capture missing scrollY — cannot anchor the mosaic grid")
-                _cur_sy = int(_cur_sy)
-                _cur_sx = scroll_x_from_capture(ss_data)
-                # Collapse ALL near-duplicate positions (not just the first match), so
-                # no stale near-dup is left behind; the fresh capture replaces them at its exact key.
-                for _k in [k for k in act_tiles
-                           if abs(k[0] - _cur_sy) <= _ACT_DEDUP_EPS
-                           and abs(k[1] - _cur_sx) <= _ACT_DEDUP_EPS]:
-                    del act_tiles[_k]
-                act_tiles[(_cur_sy, _cur_sx)] = _ActTile(
-                    screenshot_b64, _cur_sx, _cur_sy, image_width, image_height)
+                # REQ-554: add this view to the per-step mosaic (keep all, collapse near-dups,
+                # anchor the shared grid scale to the chronological 1st view). No eviction —
+                # act_tiles is naturally bounded by the loop budget.
+                try:
+                    act_anchor = _accumulate_act_tile(
+                        act_tiles, act_anchor, ss_data, screenshot_b64,
+                        image_width, image_height, _ACT_DEDUP_EPS)
+                except ValueError as exc:
+                    # criterion 6: a genuinely-missing scrollY anchors nothing — FAIL LOUD, but
+                    # abort the step cleanly with a clear reason (not a silent 0 mis-anchor, and
+                    # not an uncaught crash of the whole run).
+                    logger.error("Step %d: %s", step_idx + 1, exc)
+                    _record_step(run, step_idx, "no_scrollY", {}, StepStatus.FAILED,
+                                 on_step_complete, last_screenshot_b64,
+                                 verification_method="screenshot_timeout")
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"Step {step_idx + 1}: {exc}"
+                    step_done = True
+                    break
 
                 # 2. Build prompt for THIS step only — REQ-447 per-provider
                 # selection: AGENT_PROVIDER=openai gets full STEP_PROMPT
@@ -1155,7 +1170,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 system = ACT_PROMPT.format(step_text=safe_step)
                 messages = [
                     {"role": "system", "content": system},
-                    {"role": "user", "content": _act_user_content(act_tiles, safe_step)},
+                    {"role": "user", "content": _act_user_content(act_tiles, safe_step, act_anchor)},
                 ]
                 step_tools = ACT_TOOLS
 
