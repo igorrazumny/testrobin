@@ -615,3 +615,13 @@ def test_zoom_uses_global_rows_with_scroll_offset():
         return "X60Y50"            # row 5 — only in range if fsy were 0
     out2 = _run(gg._zoom_refine(cm_stale, _png(240, 260), 130, 130, 20.0, 20.0, "x", res2, CFG, fsy=200))
     assert not out2.ok
+
+
+def test_zoom_prompt_omits_gutter_text_for_lone_targets():
+    # With no gutters attached (lone target / edge crop), the prompt must NOT
+    # claim LEFT/TOP gutters exist — that would confuse the model and regress coarse grounding.
+    from backend.generic_grounding import _zoom_messages
+    txt = str(_zoom_messages(Image.new("RGB", (80, 80), "white"), "the Submit button",
+                             has_gutters=False))
+    assert "gutter" not in txt.lower()
+    assert "X<n>" in txt and "X72Y113" in txt          # grid instructions still present

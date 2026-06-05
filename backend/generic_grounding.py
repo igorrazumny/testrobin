@@ -60,13 +60,11 @@ DEFAULTS: dict = {
     # (no max_images: max_nav+1 bounds the tile/image count directly — REQ-549)
     "no_resize_long_edge": 1568,
     "no_resize_megapixels": 1_150_000,
-    # mechanic 8 Level-2 grid zoom: crop a ±zoom_cells_half-cell neighborhood around the
-    # located Level-1 cell (tolerates a ±1-cell Level-1 error + gives context), overlay a
-    # FINER zoom_cols x zoom_rows grid, ask the SAME model for the precise cell. NEVER
-    # pixels — the model only names grid cells; we click the fine cell's center.
+    # REQ-552 Level-2 grid zoom: crop a ±zoom_cells_half-cell neighborhood around the
+    # located Level-1 cell (tolerates a ±1-cell Level-1 error + gives context), overlay the
+    # SKIP-NUMBERED fine grid (fine_per_coarse below), ask the SAME model for the precise
+    # cell. NEVER pixels — the model only names grid cells; we click the fine cell's center.
     "zoom_cells_half": 1.5,
-    "zoom_cols": 12,
-    "zoom_rows": 12,
     # REQ-552: each coarse Level-1 cell owns this many fine sub-cells per axis in
     # the zoom (cell_w/cell_h ≈ 171px coarse → ~43px fine ≈ a matrix checkbox).
     # Must be <= 9 (the sub-digit stays under the tens place of the skip label).
@@ -625,7 +623,15 @@ _MATRIX_TARGET_PATTERNS = [
 def rewrite_target(target: str) -> str:
     """REQ-552: if `target` names a matrix ROW + COLUMN, restate it explicitly so the
     model matches the carried left/top gutters directly. Falls back to the original
-    target unchanged (lone, non-matrix targets have no row/column)."""
+    target unchanged (lone, non-matrix targets have no row/column).
+
+    Deliberate trade-off: the patterns are CONSERVATIVE — they require a
+    matrix anchor, so a plain "Submit for review" is never hijacked (over-matching is
+    DANGEROUS: it injects false row/column framing). The cost is that an anchorless phrasing
+    like "Click DRA Rarely" is NOT rewritten — but that is HARMLESS: the rewrite is only
+    PRIMING; the carried gutters (the real step-7 fix) still show the labels, and the zoom
+    prompt mentions them whenever they're attached. So we never loosen these to catch
+    anchorless intersections — under-match degrades gracefully, over-match regresses."""
     t = (target or "").strip()
     for pat in _MATRIX_TARGET_PATTERNS:
         m = pat.match(t)
@@ -641,23 +647,28 @@ def rewrite_target(target: str) -> str:
     return target
 
 
-def _zoom_messages(model_img: Image.Image, target: str) -> list[dict]:
+def _zoom_messages(model_img: Image.Image, target: str, has_gutters: bool = True) -> list[dict]:
     """REQ-552 Level-2 zoom prompt. ONE continuous skip-numbered plane: columns
     labeled `X<n>` along the TOP and BOTTOM, rows `Y<n>` along the LEFT and RIGHT
     (bold lines = coarse anchors, thin lines = finer subdivisions of the SAME
-    numbering). The form's ROW labels sit in the LEFT gutter and COLUMN headers in
-    the TOP gutter — so the model grounds the cell by NAME (the step-7 fix), then
-    names ONE cell. NEVER pixels; do NOT assert the target is centered (an
-    edge-clamped crop can push it off-center)."""
+    numbering). The model grounds ONE cell. NEVER pixels; do NOT assert the target is
+    centered (an edge-clamped crop can push it off-center).
+
+    The gutter instruction is CONDITIONAL on `has_gutters` — for a lone
+    target (no rewrite) or an edge crop with no strips attached, claiming gutters that
+    aren't there would confuse the model and could regress coarse-only grounding."""
+    gutter_hint = ""
+    if has_gutters:
+        gutter_hint = (" When the image has a LEFT gutter (the form's ROW labels) and/or a TOP "
+                       "gutter (its COLUMN headers), first match the target's ROW to the LEFT-gutter "
+                       "label and its COLUMN to the TOP-gutter header.")
     q = (f"This is a ZOOMED close-up around a target you already located, with a FINE grid. "
          f"Columns are labeled X<n> along the TOP and BOTTOM edges; rows Y<n> along the LEFT "
          f"and RIGHT edges (BOLD lines are coarse anchors, THIN lines are finer subdivisions "
-         f"of the SAME numbering). The form's ROW labels are shown in the LEFT gutter and its "
-         f"COLUMN headers in the TOP gutter.\n"
+         f"of the SAME numbering).{gutter_hint}\n"
          f"Target: {target}\n"
-         f"First match the target's ROW to the matching LEFT-gutter label and its COLUMN to the "
-         f"matching TOP-gutter header; then reply with ONLY the single grid cell sitting on the "
-         f"target's center, e.g. 'X72Y113'. If you genuinely cannot see the target here, reply NONE.")
+         f"Reply with ONLY the single grid cell sitting on the target's center, e.g. 'X72Y113'. "
+         f"If you genuinely cannot see the target here, reply NONE.")
     return [{"role": "user", "content": [
         {"type": "text", "text": q},
         {"type": "image_url",
@@ -713,32 +724,35 @@ async def _zoom_refine(call_model: ModelFn, frame: bytes, vx: float, vy: float,
         ls = im.crop((0, cy0, cx0, cy1))
         bb = content_bbox(ls)
         if bb and (bb[2] - bb[0]) <= 0.9 * ls.width:
-            ls = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
-        elif ls.width > 80:
-            # No USEFUL trim — bb is None (blank) OR spans ~the whole strip
-            # (dark theme: bg=235 assumes dark-on-light, so light-on-dark masks everything).
-            # NOT a safe no-op — the untrimmed wide strip can dominate the image. Trace loudly
-            # so the degradation is observable rather than silent.
-            res.trace.append(f"WARN: left-gutter content_bbox gave no useful trim (bb={bb}, "
-                             f"{ls.width}px strip) — dark theme or blank; using untrimmed strip")
-        left_strip = ls
+            left_strip = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
+        elif ls.width <= 80:
+            left_strip = ls                          # already narrow — keep as the gutter
+        else:
+            # No USEFUL trim on a WIDE strip — bb None (blank) OR spans ~the whole
+            # strip (dark theme: bg=235 assumes dark-on-light). DROP the gutter rather than
+            # squashing a huge strip into the zoom (a squashed image is worse than no gutter).
+            res.trace.append(f"WARN: left-gutter no useful trim (bb={bb}, {ls.width}px) — "
+                             "dark theme or blank; DROPPING the left gutter")
     if cy0 > 0:
         th = min(cy0, max(40, int(crop.height * 0.45)))
         ts = im.crop((cx0, cy0 - th, cx1, cy0))
         bb = content_bbox(ts)
         if bb:
-            # Trim BOTH the top blank AND the bottom blank (symmetric) so tall
-            # whitespace below the header band can't pad/distort the gutter on resize.
-            ts = ts.crop((0, bb[1], ts.width, min(ts.height, bb[3] + 6)))
+            # Asymmetric trim (top blank only) — preserves the BOTTOM-most band
+            # (the column headers, nearest the crop) at natural aspect; a symmetric trim
+            # would union a banner+headers and squash both on resize.
+            ts = ts.crop((0, bb[1], ts.width, ts.height))
         top_strip = ts
+    has_gutters = left_strip is not None or top_strip is not None
     # Align the gutters to the GRID (inset by _pad inside the body), not the
     # padded body, so headers sit over their real columns and aren't stretched.
     model_img = compose_gutters(gridded, left_strip, top_strip,
                                 inner=(_pad, _pad, crop.width, crop.height))
     # Forgiving parse + bounded PLAIN retry:
     # a NONE reply is a legitimate "not in this close-up" miss, not a format error.
-    # Rewrite the target into an explicit row/column instruction first.
-    msgs = _zoom_messages(model_img, rewrite_target(target))
+    # Rewrite the target into an explicit row/column instruction first;
+    # Tell the model about gutters ONLY when some were actually attached.
+    msgs = _zoom_messages(model_img, rewrite_target(target), has_gutters)
     retries = _cfg(cfg, "max_parse_retries")
     ans, reply = None, ""
     for attempt in range(retries + 1):
