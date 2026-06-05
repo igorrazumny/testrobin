@@ -247,6 +247,206 @@ def render_grid(im: Image.Image, cols: int, rows: int,
     return im, cw, ch
 
 
+# ---------------------------------------------------------------------------
+# REQ-552: skip-numbered named-cell ZOOM grid (supersedes REQ-549 mechanic-8).
+# One continuous plane: each COARSE Level-1 cell owns a block of `fine_per_coarse`
+# fine sub-cells. The label of a fine cell is `coarse_index*10 + fine_sub` ("skip
+# by ten, use the first few"), so the coarse lines a Level-1 grid shows (..70, 80,
+# 90..) and the fine lines a zoom reveals (..70, 71, 72.. 80..) are the SAME plane
+# at two densities — the zoom is inherently relatable to the mosaic. The model
+# emits ONE cell token like `X72Y113`; coarse lines render BOLD, revealed fine
+# lines THIN (one colour, one system). 4-side axis labels (X top+bottom, Y
+# left+right) keep the visual trace short. fine_per_coarse must be <= 9 so the
+# sub-digit never carries into the tens (the coarse index).
+# ---------------------------------------------------------------------------
+_SKIP_CELL_RE = re.compile(r"X\s*([0-9]{1,4})\s*Y\s*([0-9]{1,4})", re.IGNORECASE)
+# Accept a reversed `Y<row>X<col>` too — natural-language order is arbitrary and
+# a VLM may emit Y before X. Range validation still rejects a genuinely wrong pair, so this
+# only rescues a correctly-valued reply in the other order (never loosens the bounds check).
+_SKIP_CELL_RE_REV = re.compile(r"Y\s*([0-9]{1,4})\s*X\s*([0-9]{1,4})", re.IGNORECASE)
+
+
+def skip_label(coarse_idx: int, fine_sub: int) -> int:
+    """Global skip-number label for a fine sub-cell: coarse*10 + sub."""
+    if not 0 <= fine_sub <= 9:
+        raise ValueError(f"fine_sub must be 0..9 (one digit), got {fine_sub}")
+    return coarse_idx * 10 + fine_sub
+
+
+def format_skip_cell(col_coarse: int, col_sub: int, row_coarse: int, row_sub: int) -> str:
+    """The single token the model emits, e.g. 'X72Y113'."""
+    return f"X{skip_label(col_coarse, col_sub)}Y{skip_label(row_coarse, row_sub)}"
+
+
+def parse_skip_cell(text: str, col_coarse_lo: int, n_cols_coarse: int,
+                    row_coarse_lo: int, n_rows_coarse: int,
+                    fine_per_coarse: int, trace: list | None = None) -> dict | None:
+    """Parse a reply into {'col_coarse','col_sub','row_coarse','row_sub'} (global
+    coarse indices + sub-offset) or None. Forgiving: finds the LAST `X..Y..` token
+    in chatty text. Validates the coarse index is within the rendered crop and the
+    sub-offset is within [0, fine_per_coarse) so an out-of-grid hallucination is a
+    clean miss, not a wrong click.
+
+    Deliberate strictness (REQ-552): we REQUIRE the `X<col>Y<row>` order and
+    REJECT (None) anything malformed or out-of-range rather than guessing, because a
+    mis-grounded click is worse than a re-ask. The caller's bounded retry (then the
+    nav-level fail-loud) handles a transient bad reply. `last-wins` mirrors the nav
+    parser so an example token inside chain-of-thought reasoning can't hijack the final
+    answer. If a specific VLM is observed reversing the order, add a `Y..X..` fallback
+    HERE (one place) — do not loosen the range validation."""
+    if not text:
+        return None
+    # The skip label packs sub-offset into the units place (coarse*10+sub), so the
+    # divmod-10 decode below REQUIRES fine_per_coarse <= 9. Assert it here (decoupled from the
+    # renderer's own check) so a bad config fails loud rather than colliding indices silently.
+    if not 1 <= fine_per_coarse <= 9:
+        raise ValueError(f"parse_skip_cell needs fine_per_coarse in 1..9, got {fine_per_coarse}")
+
+    def _validate(cx: int, cy: int) -> dict | None:
+        col_coarse, col_sub = divmod(cx, 10)
+        row_coarse, row_sub = divmod(cy, 10)
+        if not (col_coarse_lo <= col_coarse < col_coarse_lo + n_cols_coarse
+                and row_coarse_lo <= row_coarse < row_coarse_lo + n_rows_coarse
+                and 0 <= col_sub < fine_per_coarse and 0 <= row_sub < fine_per_coarse):
+            return None
+        return {"col_coarse": col_coarse, "col_sub": col_sub,
+                "row_coarse": row_coarse, "row_sub": row_sub}
+
+    # Prefer the canonical X..Y.. order (last-wins so an example token can't hijack); fall
+    # back to a reversed Y..X.. reply. Both go through the SAME range validation.
+    m = list(_SKIP_CELL_RE.finditer(text))
+    if m:
+        got = _validate(int(m[-1].group(1)), int(m[-1].group(2)))
+        if got:
+            return got
+    mr = list(_SKIP_CELL_RE_REV.finditer(text))
+    if mr:
+        got = _validate(int(mr[-1].group(2)), int(mr[-1].group(1)))    # (col=X, row=Y)
+        if got and trace is not None:
+            # The model ignored the canonical X..Y.. example — rescued, but trace
+            # it so persistent order-reversal (model degradation) is observable.
+            trace.append(f"WARN: zoom reply used reversed Y..X.. order ({text!r}) — rescued")
+        return got
+    return None
+
+
+def skip_cell_to_crop_px(col_coarse: int, col_sub: int, row_coarse: int, row_sub: int,
+                         col_coarse_lo: int, row_coarse_lo: int,
+                         cell_w: float, cell_h: float, fine_per_coarse: int) -> tuple[float, float]:
+    """Center pixel (in the CROP's own space — gutters/padding are display-only) of
+    the named fine cell. `cell_w/h` are FINE-cell dims."""
+    fcol = (col_coarse - col_coarse_lo) * fine_per_coarse + col_sub
+    frow = (row_coarse - row_coarse_lo) * fine_per_coarse + row_sub
+    return ((fcol + 0.5) * cell_w, (frow + 0.5) * cell_h)
+
+
+def render_skip_zoom_grid(crop: Image.Image, col_coarse_lo: int, n_cols_coarse: int,
+                          row_coarse_lo: int, n_rows_coarse: int, fine_per_coarse: int,
+                          color: tuple[int, int, int], outline: tuple[int, int, int],
+                          pad: int = 26):
+    """Draw the skip-numbered fine grid on `crop` with 4-side axis labels in a
+    `pad`-px margin. Returns (image, cell_w, cell_h, pad) where cell_w/h are FINE
+    cell dims in CROP space (the pad is display-only; click mapping uses crop
+    coords). Coarse lines (sub==0) are bold, revealed fine lines thin — one colour."""
+    if fine_per_coarse < 1 or fine_per_coarse > 9:
+        raise ValueError(f"fine_per_coarse must be 1..9, got {fine_per_coarse}")
+    crop = crop.convert("RGB")
+    W, H = crop.size
+    n_fc, n_fr = n_cols_coarse * fine_per_coarse, n_rows_coarse * fine_per_coarse
+    cw, ch = W / n_fc, H / n_fr
+    canvas = Image.new("RGB", (W + 2 * pad, H + 2 * pad), (255, 255, 255))
+    canvas.paste(crop, (pad, pad))
+    d = ImageDraw.Draw(canvas)
+    f = _font(13)
+
+    def line(p0, p1, bold):
+        d.line([(p0[0] - 1, p0[1] - 1), (p1[0] - 1, p1[1] - 1)], fill=outline,
+               width=5 if bold else 3)
+        d.line([p0, p1], fill=color, width=3 if bold else 1)
+
+    def label(x, y, t):
+        d.text((x, y), t, fill=outline, font=f)
+        d.text((x - 1, y - 1), t, fill=color, font=f)
+
+    # vertical lines + X labels (top & bottom margins)
+    for fc in range(n_fc + 1):
+        x = pad + int(fc * cw)
+        bold = (fc % fine_per_coarse == 0)
+        line((x, pad), (x, pad + H), bold)
+        if fc < n_fc:
+            t = str(skip_label(col_coarse_lo + fc // fine_per_coarse, fc % fine_per_coarse))
+            lx = pad + int((fc + 0.5) * cw) - int(d.textlength(t, font=f) / 2)
+            label(lx, max(0, pad - 16), t)
+            label(lx, pad + H + 3, t)
+    # horizontal lines + Y labels (left & right margins)
+    for fr in range(n_fr + 1):
+        y = pad + int(fr * ch)
+        bold = (fr % fine_per_coarse == 0)
+        line((pad, y), (pad + W, y), bold)
+        if fr < n_fr:
+            t = str(skip_label(row_coarse_lo + fr // fine_per_coarse, fr % fine_per_coarse))
+            ly = pad + int((fr + 0.5) * ch) - 7
+            label(2, ly, t)
+            label(pad + W + 3, ly, t)
+    return canvas, cw, ch, pad
+
+
+def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | None:
+    """Bounding box (x0,y0,x1,y1) of non-background (darker than `bg`) content in
+    `im`, or None if blank. Used to tightly bound a label gutter to the actual text
+    (vision-only: the form's label column is the only dark content left of a matrix,
+    so this crops away the empty margin without knowing the layout).
+
+    LIMITATION (REQ-552 / r2 #4): `bg=235` assumes DARK text on a LIGHT
+    background (the common web-form case the demo targets). On a DARK theme (light text
+    on dark) every pixel is darker than `bg`, so the mask is all-on and the bbox is the
+    WHOLE frame → no trimming. This is NOT a safe no-op: the caller's untrimmed strip can
+    then dominate the zoom image (the very bug commit edf40f0 fixed), so the caller
+    traces a loud WARN when it falls back. Labels are still PRESENT (never a wrong click),
+    but the layout degrades. A theme-adaptive threshold (sample the page/modal background)
+    is the follow-up when dark-theme forms enter scope."""
+    mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
+    return mask.getbbox()
+
+
+def dark_ratio(im: Image.Image, bg: int = 235) -> float:
+    """Fraction (0..1) of pixels darker than `bg`. Distinguishes a dark THEME (most
+    pixels dark → bbox spans the whole strip and is meaningless) from a long text
+    LABEL on a light background (few dark pixels, just a wide bbox). The gutter
+    fallback uses this to DROP the former but KEEP/trim the latter (a 90%-
+    width bbox heuristic wrongly dropped verbose row labels — the very case we fix)."""
+    mask = im.convert("L").point(lambda p: 255 if p < bg else 0)
+    dark = mask.histogram()[255]
+    total = im.width * im.height
+    return dark / total if total else 0.0
+
+
+def compose_gutters(body: Image.Image, left_strip: Image.Image | None,
+                    top_strip: Image.Image | None,
+                    inner: tuple[int, int, int, int] | None = None) -> Image.Image:
+    """REQ-552 matrix fix: paste the form's ROW-label column (left) and
+    COLUMN-header row (top) — cropped from the ORIGINAL frame at the SAME Y/X range
+    as the zoom — as gutters so the model grounds the cell by NAME. Strips are
+    display-only context; click coordinates are unaffected.
+
+    `inner` = (x, y, w, h) of the GRID-content rect WITHIN `body` (the body is padded
+    by render_skip_zoom_grid). The row labels are aligned to the grid rows and the
+    column headers to the grid columns by pasting each strip over `inner`'s span —
+    NOT stretched across the padding (stretching the top strip over the
+    pad shifted headers off their columns). With each strip cropped at the grid's
+    own Y/X range, the resize is a near-no-op, so text isn't distorted either."""
+    ix, iy, iw, ih = inner if inner else (0, 0, body.width, body.height)
+    gw = left_strip.width if left_strip else 0
+    gh = top_strip.height if top_strip else 0
+    canvas = Image.new("RGB", (body.width + gw, body.height + gh), (255, 255, 255))
+    if top_strip is not None:                       # align over the grid COLUMNS (x: ix..ix+iw)
+        canvas.paste(top_strip.resize((iw, gh)), (gw + ix, 0))
+    if left_strip is not None:                      # align over the grid ROWS (y: iy..iy+ih)
+        canvas.paste(left_strip.resize((gw, ih)), (0, gh + iy))
+    canvas.paste(body, (gw, gh))
+    return canvas
+
+
 def b64_png(im: Image.Image) -> str:
     buf = io.BytesIO()
     im.convert("RGB").save(buf, format="PNG")
