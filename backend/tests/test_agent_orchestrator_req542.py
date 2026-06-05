@@ -167,3 +167,26 @@ def test_grid_decision_fail_on_failure_or_none():
 def test_grid_decision_fail_when_pixel_but_also_failed():
     # provisional-pixel-leak guard: a pixel set alongside fail is NOT a click.
     assert ao._grid_decision(GroundResult(pixel=(1, 2), fail="exhausted")) == "fail"
+
+
+def test_req553_nav_tools_skip_verify_set():
+    # REQ-553: scroll/wait are pure navigation — they skip VERIFY and re-ACT. They must NOT
+    # be mutating (a mutating action is terminal), and the loop budget gives scroll headroom.
+    assert ao._NAV_TOOLS == frozenset({"scroll", "wait"})
+    assert ao._NAV_TOOLS.isdisjoint(ao._MUTATING_TOOLS)
+    assert ao._STEP_MAX_CYCLES >= 5            # room to scroll to off-screen rows
+
+
+def test_req553_loop_skips_verify_on_navigation():
+    # Lock the control flow: the per-step loop must `continue` (skip VERIFY) on a nav tool
+    # BEFORE the VERIFY phase, and use the nav budget for the loop bound.
+    import inspect
+    src = inspect.getsource(ao.agent_execute_run)
+    assert "for attempt in range(_STEP_MAX_CYCLES)" in src
+    exec_tool = src.index("tool_result = await _execute_tool(")
+    nav_skip = src.index("if tool_name in _NAV_TOOLS:")
+    verify_phase = src.index("REQ-551 VERIFY phase")
+    # order: execute the tool -> THEN the nav-skip continue -> THEN (mutating only) VERIFY.
+    # So a nav tool IS executed (the scroll happens) but is NOT verified.
+    assert exec_tool < nav_skip < verify_phase
+    assert "continue" in src[nav_skip:verify_phase]

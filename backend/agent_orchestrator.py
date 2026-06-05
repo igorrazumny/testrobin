@@ -415,6 +415,16 @@ _MUTATING_TOOLS = frozenset({"click", "type_text", "navigate"})
 # the identical state and burn the budget — a skip VERIFY won't confirm just FAILS.
 _RETRYABLE_TOOLS = frozenset({"scroll", "wait"})
 
+# REQ-553: pure-NAVIGATION actions only REPOSITION the view — they can never complete or
+# fail a click/type step, so they SKIP the VERIFY phase and loop straight back to ACT (the
+# next ACT acts on the now-revealed target). This restores the pre-two-phase scroll-then-
+# click flow and removes the unreliable VERIFY-after-scroll that aborted step 9 in prod.
+_NAV_TOOLS = frozenset({"scroll", "wait"})
+# Per-step loop budget. With scroll/wait skipping VERIFY and a mutating action being terminal
+# (one VERIFY → pass/fail, never a destructive retry), this is effectively a NAVIGATION
+# budget bounding runaway scrolling before the step's single mutating action (REQ-553).
+_STEP_MAX_CYCLES = max(1, int(os.getenv("STEP_MAX_CYCLES", "8")))  # >=1 (a 0/-1 override would empty the loop)
+
 
 def _verify_outcome(verdict: str, action_tool: str) -> str:
     """REQ-551 retry policy as a PURE, testable function. Given the VERIFY verdict and the
@@ -960,7 +970,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
             # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
-            for attempt in range(3):  # REQ-551: max 3 ACT→VERIFY cycles per step
+            for attempt in range(_STEP_MAX_CYCLES):  # REQ-553: nav budget (scroll/wait skip VERIFY)
                 if run.abort_requested:
                     _pad_remaining_steps(
                         run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
@@ -1623,6 +1633,22 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if tool_result in ("timeout", "failed"):
                     logger.warning("Step %d cycle %d: %s transport result=%s — verifying actual state",
                                    step_idx + 1, attempt + 1, tool_name, tool_result)
+
+                # REQ-553: a pure-navigation action (scroll/wait) only REPOSITIONS the view —
+                # it can never complete or fail a click/type step. SKIP the VERIFY phase and
+                # loop straight back to ACT (the next ACT acts on the now-revealed target).
+                # This removes the unreliable VERIFY-after-scroll (prod step-9: done_fail on a
+                # scroll-to-reveal aborted the step) and restores the pre-two-phase flow. The
+                # loop is bounded by _STEP_MAX_CYCLES so runaway scrolling still fails loud.
+                if tool_name in _NAV_TOOLS:
+                    # A transport timeout/failure on a nav tool is NOT force-failed
+                    # here — a scroll/wait is idempotent, so we re-ACT (the next ACT sees the
+                    # same/updated frame and proceeds), and the _STEP_MAX_CYCLES budget bounds a
+                    # persistently-broken extension to a loud max-attempts fail. Deliberate
+                    # (keep-simple): no special transport-abort path for navigation.
+                    logger.info("Step %d cycle %d: %s is navigation — skip VERIFY, re-ACT",
+                                step_idx + 1, attempt + 1, tool_name)
+                    continue
 
                 # ── REQ-551 VERIFY phase ── a SEPARATE model call with NO action tools
                 # (done_pass/done_fail/retry only) → the model PHYSICALLY cannot re-click
