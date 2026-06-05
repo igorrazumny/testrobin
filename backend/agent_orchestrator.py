@@ -285,6 +285,8 @@ VERIFICATION_METHODS = {
                                # lands on the intended target. We did NOT click.
     "grid_unverified",         # REQ-542 — grid-select grounding failed (AMBIGUOUS,
                                # circuit breaker, or error). We did NOT click.
+    "capture_invalid",         # REQ-554 — a capture lacked the scrollY needed to anchor the
+                               # mosaic grid (data-contract failure, NOT a transport timeout).
 }
 
 # REQ-052: maximum pre-click confirmation rounds (initial + N adjusts).
@@ -1148,7 +1150,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.error("Step %d: %s", step_idx + 1, exc)
                     _record_step(run, step_idx, "no_scrollY", {}, StepStatus.FAILED,
                                  on_step_complete, last_screenshot_b64,
-                                 verification_method="screenshot_timeout")
+                                 verification_method="capture_invalid")  # Not a timeout
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1}: {exc}"
@@ -1173,6 +1175,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     {"role": "user", "content": _act_user_content(act_tiles, safe_step, act_anchor)},
                 ]
                 step_tools = ACT_TOOLS
+                if len(act_tiles) > 2:                       # Telemetry on heavy mosaics
+                    logger.info("Step %d: ACT mosaic = %d accumulated views (token-heavy)",
+                                step_idx + 1, len(act_tiles))
 
                 # 3. Call AI — REQ-434 routes through provider dispatch.
                 # Provider/model picked by AGENT_PROVIDER + AGENT_MODEL env
