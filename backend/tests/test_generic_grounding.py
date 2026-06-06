@@ -30,10 +30,12 @@ def _run(coro):
 
 
 def _is_zoom(msgs) -> bool:
-    # The model is called for BOTH the Level-1 nav and the Level-2 zoom. Fakes route on
-    # this STABLE prompt marker (a deliberate test contract — if the zoom prompt wording
-    # changes, update here only). REQ-552: the zoom prompt opens "This is a ZOOMED close-up".
-    return "ZOOMED close-up" in str(msgs)
+    # The model is called for BOTH the Level-1 nav and the Level-2 refine. Fakes route on these
+    # STABLE prompt markers (match the SPECIFIC opening phrases, not a bare "ZOOMED", so
+    # a future nav prompt mentioning "zoom" can't be misrouted). REQ-552 zoom opens "This is a
+    # ZOOMED close-up"; REQ-556 refine opens "This is a ZOOMED, finer view".
+    s = str(msgs)
+    return "ZOOMED close-up" in s or "ZOOMED, finer view" in s
 
 
 def _skip_reply_for(cell_str: str) -> str:
@@ -682,19 +684,21 @@ def test_ground_at_cell_in_frame_zooms_without_navigating():
     # criteria 1-3: the agent's row is already in the live frame -> NO scroll, NO _ask_nav
     # re-discovery, just the Level-2 ZOOM for the pixel. cell (col2,row13): abs_y=(13-0.5)*20=250
     # < 260 = in the current view.
-    h = _Harness([], zoom_reply=_skip_reply_for("C13"))
+    # REQ-556: ground_at_cell now refines via the PARENT-ANCHORED grid (cell "C13" + fine sub),
+    # so the reply is a refine cell "C13.<fcol><frow>", not a skip cell.
+    h = _Harness([], zoom_reply="C13.11")
     res = _ground_cell(h, 2, 13)
     assert res.ok and res.pixel is not None
     assert h.scroll_calls == 0          # criterion 1: grounding did NOT re-navigate
     assert h.nav_calls == 0             # criterion 2: NO _ask_nav re-discovery
-    assert h.zoom_calls == 1            # criterion 3: exactly one Level-2 zoom refine
+    assert h.zoom_calls == 1            # criterion 3: exactly one Level-2 refine call
 
 
 def test_ground_at_cell_far_row_repositions_then_zooms():
     # criterion 4 (header far from row): the agent's row is well BELOW the current frame ->
     # reposition DOWN to the located row (reusing the agent's location — directional, never
     # _ask_nav), then zoom. cell (col2,row40): abs_y=(40-0.5)*20=790; frame 0..260.
-    h = _Harness([], sy0=0, step_px=260, zoom_reply=_skip_reply_for("C40"))
+    h = _Harness([], sy0=0, step_px=260, zoom_reply="C40.11")
     res = _ground_cell(h, 2, 40)
     assert res.ok and res.pixel is not None
     assert h.scroll_calls > 0           # brought the located row into view
@@ -732,3 +736,90 @@ def test_ground_at_cell_column_out_of_frame_fails_loud():
     assert not res.ok and res.fail and "column not in frame" in res.fail
     assert res.pixel is None
     assert h.zoom_calls == 0
+
+
+# ── REQ-556: _refine_at_cell — parent-anchored refine, no column-header re-matching ──
+
+def test_parse_refine_cell_roundtrip_and_bounds():
+    # '<COL><ROW>.<fcol><frow>' -> {col 0-based, row 0-based coarse idx, fcol, frow}. crop spans
+    # cols 6..8 (G,H,I), rows 6..8 (labels 7,8,9), fine=4.
+    assert gg.parse_refine_cell("H8.21", 6, 3, 6, 3, 4) == {"col": 7, "row": 7, "fcol": 2, "frow": 1}
+    assert gg.parse_refine_cell("i think H8.30", 6, 3, 6, 3, 4) == {"col": 7, "row": 7, "fcol": 3, "frow": 0}
+    assert gg.parse_refine_cell("H8.99", 6, 3, 6, 3, 4) is None      # fine 9 out of [0,4)
+    assert gg.parse_refine_cell("Z9.11", 6, 3, 6, 3, 4) is None      # coarse out of crop span
+    assert gg.parse_refine_cell("NONE", 6, 3, 6, 3, 4) is None
+    assert gg.parse_refine_cell("", 6, 3, 6, 3, 4) is None
+    # A 3rd fine digit must FAIL the parse (no silent truncation to a wrong sub-cell).
+    assert gg.parse_refine_cell("H8.213", 6, 3, 6, 3, 4) is None
+    # Multiple DISTINCT valid cells are ambiguous -> None (matches parse_grid_cell policy);
+    # the same cell repeated collapses to one.
+    assert gg.parse_refine_cell("between H8.21 and H8.22", 6, 3, 6, 3, 4) is None
+    assert gg.parse_refine_cell("H8.21 H8.21", 6, 3, 6, 3, 4) == {"col": 7, "row": 7, "fcol": 2, "frow": 1}
+
+
+def test_refine_at_cell_attaches_in_frame_row_gutter():
+    # REQ-556 criterion 5: a dark row-label in the left margin is carried as the LEFT
+    # gutter (not dropped), and the click pixel still maps into the CROP (the gutter is display-only,
+    # never shifts the coordinate).
+    from PIL import Image as _I, ImageDraw as _D
+    im = _I.new("RGB", (260, 260), "white")
+    _D.Draw(im).rectangle([10, 100, 60, 160], fill=(20, 20, 20))   # a dark "row label" left of the crop
+    buf = io.BytesIO(); im.save(buf, "PNG")
+
+    async def model(msgs):
+        return "K7.21"                                              # col idx 10 = 'K', row 7
+    res = gg.GroundedClick()
+    out = _run(gg._refine_at_cell(model, buf.getvalue(), 200, 130, 20.0, 20.0, 10, 7, "x", res, CFG, fsy=0))
+    assert out.ok and out.pixel is not None
+    assert not any("left-gutter" in t for t in res.trace)          # gutter attached, NOT dropped
+    px, _py = out.pixel
+    assert 175 <= px <= 225                                        # pixel in the crop span (cx0..cx1)
+
+
+def _refine(model, frame, vx, vy, col, grow, target="the Rarely checkbox in BCSQLS row", fsy=0):
+    res = gg.GroundedClick()
+    out = _run(gg._refine_at_cell(model, frame, vx, vy, 20.0, 20.0, col, grow, target, res, CFG, fsy=fsy))
+    return out, res
+
+
+def test_refine_at_cell_parent_anchored_no_header_rematch():
+    # the refine prompt names the PARENT cell (G7), tells the model NOT to re-identify the
+    # column/row, and does NOT instruct matching a column header in a TOP gutter (criterion 3).
+    seen = {}
+
+    async def model(msgs):
+        seen["text"] = msgs[0]["content"][0]["text"]
+        return "G7.21"
+    out, res = _refine(model, _png(240, 260), 130, 130, 6, 7)
+    assert out.ok and out.pixel is not None
+    assert "G7" in seen["text"]                          # parent identity visible/stated
+    assert "do NOT need to re-identify" in seen["text"]  # refine, not re-find
+    assert "TOP gutter" not in seen["text"]              # no column-header dependence
+
+
+def test_refine_at_cell_none_fails_not_crashes():
+    async def model(msgs):
+        return "NONE"
+    out, res = _refine(model, _png(240, 260), 130, 130, 6, 7)
+    assert not out.ok and out.fail and "refine" in out.fail
+    assert out.pixel is None
+
+
+def test_ground_at_cell_prompt_carries_parent_label_from_col_grow():
+    # Integration: ground_at_cell -> _refine_at_cell must emit the parent label derived
+    # from (col, grow). A col/grow swap at the call site would surface here as a wrong label.
+    seen = {}
+
+    async def capture():
+        return _png(240, 260), 0
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=0, scroll_y=0)
+    async def call_model(msgs):
+        if _is_zoom(msgs):
+            seen["text"] = msgs[0]["content"][0]["text"]
+            return "C13.11"
+        return "{}"
+    res = _run(gg.ground_at_cell(capture, scroll, call_model, "the target", 2, 13, 20.0, 20.0, cfg=CFG))
+    assert res.ok and res.pixel is not None
+    assert "C13" in seen.get("text", "")          # col idx 2 -> 'C', grow 13 -> parent 'C13'
+    assert "M2" not in seen.get("text", "")        # a (col,grow)->(grow,col) swap would say 'M2'
