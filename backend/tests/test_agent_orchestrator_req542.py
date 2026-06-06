@@ -399,3 +399,57 @@ def test_req555_locate_unusable_cell_or_no_anchor_returns_none():
     assert ao._req555_locate({"cell": "ZZ9"}, (260, 240)) is None      # col out of [0,12)
     assert ao._req555_locate({"cell": "H15"}, None) is None            # no anchor
     assert ao._req555_locate({}, (260, 240)) is None
+
+
+# ── REQ-555: bounded re-ask on an unusable cell (2026-06-06 — re-ask then fail loud) ──
+# When the agent names a matrix cell that doesn't parse, the orchestrator re-asks the ACT model
+# ONCE for a valid cell (never falls back to ground_target's re-exploration) and fails loud if
+# the re-ask still yields nothing usable.
+
+import asyncio as _asyncio
+
+
+def _provider_reply(arguments: str):
+    class _R:
+        status_code = 200
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"choices": [{"message": {"tool_calls": [
+                {"function": {"name": "click", "arguments": arguments}}]}}]}
+    return _R()
+
+
+def test_req555_reask_maps_corrected_cell(monkeypatch):
+    # the re-ask model returns a corrected click(cell="H15") -> mapped to the located tuple.
+    monkeypatch.setattr(ao, "_provider_call_chat",
+                        lambda *a, **k: _provider_reply('{"cell":"H15","description":"x"}'))
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out == (7, 15, 240 / ao.GG_DEFAULTS["coarse_cols"], 260 / ao.GG_DEFAULTS["coarse_rows"])
+
+
+def test_req555_reask_still_bad_returns_none(monkeypatch):
+    # re-ask STILL returns an unusable cell -> None -> caller fails loud (no ground_target fallback).
+    monkeypatch.setattr(ao, "_provider_call_chat",
+                        lambda *a, **k: _provider_reply('{"cell":"nope","description":"x"}'))
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None
+
+
+def test_req555_reask_no_tool_call_returns_none(monkeypatch):
+    # re-ask returns no tool call (model emitted prose) -> None -> fail loud.
+    class _R:
+        status_code = 200
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"choices": [{"message": {"content": "I am not sure", "tool_calls": []}}]}
+    monkeypatch.setattr(ao, "_provider_call_chat", lambda *a, **k: _R())
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None

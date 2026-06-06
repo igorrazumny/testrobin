@@ -600,6 +600,40 @@ def _req555_locate(tool_args, act_anchor: tuple | None) -> tuple | None:
             anchor_h / GG_DEFAULTS["coarse_rows"])
 
 
+async def _reask_act_cell(messages: list, step_tools, bad_cell, act_anchor: tuple | None,
+                          step_label: str) -> tuple | None:
+    """REQ-555 (2026-06-06): the agent named a matrix CELL but it was unusable. Re-ask the
+    ACT model ONCE for a valid grid cell (a forgiving
+    re-ask, NOT a hard fail on the first bad reply, and NOT a silent fallback to ground_target's
+    re-exploration which is the exact bug REQ-555 fixes), then map it via _req555_locate. Returns
+    the located (col, grow, cell_w, cell_h) tuple on success, or None — in which case the caller
+    fails loud (criterion 5: no silent wrong-cell click). Reuses the same provider dispatch +
+    tolerant arg parser as the main ACT call so the re-ask behaves identically."""
+    clarify = messages + [{"role": "user", "content": (
+        f"Your click named cell={bad_cell!r}, which is not a valid grid cell. Name the cell as a "
+        f"column LETTER followed by the GLOBAL ROW NUMBER you read on the grid (for example "
+        f"\"H15\"): the column letter from the header, the row number from the target row. Re-issue "
+        f"the SAME click with a valid cell.")}]
+
+    def _call():
+        r = _provider_call_chat("agent", clarify, tools=step_tools,
+                                max_completion_tokens=500, timeout=60)
+        r.raise_for_status()
+        return r.json()
+    try:
+        data = await asyncio.to_thread(_call)
+    except Exception as exc:
+        logger.warning("%s REQ-555 cell re-ask call failed: %s", step_label, exc)
+        return None
+    tcs = (data.get("choices", [{}])[0].get("message", {}) or {}).get("tool_calls", []) or []
+    if not tcs:
+        logger.info("%s REQ-555 cell re-ask returned no tool call", step_label)
+        return None
+    args = _parse_tool_args_tolerant(
+        tcs[0].get("function", {}).get("arguments", "") or "") or {}
+    return _req555_locate(args, act_anchor)
+
+
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
 CURRENT STEP:
@@ -1431,14 +1465,32 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     _cell_arg = (tool_args.get("cell")
                                  if isinstance(tool_args, dict) else None)
                     if _cell_arg and _g555 is None:
-                        # No Silent Defaults: the agent TRIED to name a cell but it is unusable
-                        # (unparseable / out of range, or no mosaic anchor yet). Falling back to
-                        # ground_target re-runs the navigation that can re-ground the header (the
-                        # exact REQ-555 bug), so make the degrade LOUD — never a silent fallback.
-                        logger.warning("REQ-555 step %d: agent supplied cell=%r but it is "
-                                       "unusable (unparseable/out-of-range or no mosaic anchor) — "
-                                       "falling back to ground_target navigation (may re-explore)",
+                        # REQ-555 (2026-06-06): the agent TRIED to name a matrix cell but it
+                        # is unusable (unparseable / out of range). Do NOT fall back to
+                        # ground_target — its re-exploration can re-ground the column header
+                        # instead of the row (the exact step-9 bug REQ-555 fixes). Re-ask the ACT
+                        # model ONCE for a valid cell; if it
+                        # is STILL unusable, FAIL LOUD (criterion 5: no silent wrong-cell click).
+                        logger.warning("REQ-555 step %d: agent cell=%r unusable — re-asking once",
                                        step_idx + 1, _cell_arg)
+                        _g555 = await _reask_act_cell(messages, step_tools, _cell_arg,
+                                                      act_anchor, f"step {step_idx + 1}")
+                        if _g555 is None:
+                            logger.info("REQ-555 step %d: cell still unusable after re-ask "
+                                        "-> fail loud", step_idx + 1)
+                            _record_step(
+                                run, step_idx, step_text[:40], tool_args,
+                                StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                verification_method="grid_unverified",
+                                marker_screenshot_b64=last_marker_b64)
+                            _pad_remaining_steps(run, StepStatus.FAILED,
+                                                 on_step_complete, last_screenshot_b64)
+                            run.status = RunStatus.ABORTED
+                            run.status_message = (
+                                f"Step {step_idx + 1}: REQ-555 agent named an invalid grid cell "
+                                f"({_cell_arg!r}) and the re-ask did not yield a valid one")
+                            step_done = True
+                            break
                     try:
                         if _g555 is not None:
                             _g555_col, _g555_row, _g555_cw, _g555_ch = _g555

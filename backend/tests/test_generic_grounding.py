@@ -715,3 +715,15 @@ def test_ground_at_cell_unreachable_row_fails_loud():
     assert not res.ok and res.fail
     assert res.pixel is None
     assert h.zoom_calls == 0
+
+
+def test_ground_at_cell_column_out_of_frame_fails_loud():
+    # The vx in-frame check (symmetric with the vy check) must fail loud when the
+    # located column is OUTSIDE the viewport (a horizontally-scrolled layout this vertical-mosaic
+    # path does not support) rather than zoom an empty edge region. col20*cw20 = abs_x=410 > vw=240;
+    # row 1 keeps the row in-frame so the vx branch is the one that trips.
+    h = _Harness([], zoom_reply="X22Y42")
+    res = _ground_cell(h, 20, 1)
+    assert not res.ok and res.fail and "column not in frame" in res.fail
+    assert res.pixel is None
+    assert h.zoom_calls == 0
