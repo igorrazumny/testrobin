@@ -235,3 +235,32 @@ def test_parse_skip_cell_rejects_bad_fine_per_coarse():
     import pytest
     with pytest.raises(ValueError):
         gr.parse_skip_cell("X70Y110", 6, 3, 10, 3, 10)
+
+
+# --- REQ-556 parent-anchored refine grid ---------------------------------
+
+def test_render_refine_grid_pads_and_fine_dims():
+    # crop 240x260, 3 coarse cols x 3 coarse rows, fine=4 -> 12x12 fine cells; canvas grows by 2*pad.
+    crop = Image.new("RGB", (240, 260), "white")
+    canvas, fcw, fch, pad = gr.render_refine_grid(crop, 6, 3, 6, 3, 4, (0, 180, 0), (0, 0, 0))
+    assert canvas.size == (240 + 2 * pad, 260 + 2 * pad)
+    assert abs(fcw - 240 / 12) < 1e-6 and abs(fch - 260 / 12) < 1e-6
+
+
+def test_refine_cell_to_crop_px_maps_center():
+    # cell H8 (col 7, coarse-row idx 7) fine (2,1), crop spanning col_lo=6,row_lo=6, fine=4.
+    cell = {"col": 7, "row": 7, "fcol": 2, "frow": 1}
+    fcw, fch = 20.0, 20.0
+    px, py = gr.refine_cell_to_crop_px(cell, 6, 6, fcw, fch, 4)
+    # global fine col = (7-6)*4+2 = 6 -> center (6+0.5)*20 = 130; fine row = (7-6)*4+1 = 5 -> 110
+    assert px == 130.0 and py == 110.0
+
+
+def test_render_refine_grid_rejects_bad_fine():
+    crop = Image.new("RGB", (40, 40), "white")
+    for bad in (0, 10):
+        try:
+            gr.render_refine_grid(crop, 0, 1, 0, 1, bad, (0, 180, 0), (0, 0, 0))
+            assert False, "expected ValueError"
+        except ValueError:
+            pass

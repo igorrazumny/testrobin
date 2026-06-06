@@ -416,6 +416,117 @@ def render_skip_zoom_grid(crop: Image.Image, col_coarse_lo: int, n_cols_coarse: 
     return canvas, cw, ch, pad
 
 
+# ---------------------------------------------------------------------------
+# REQ-556: PARENT-ANCHORED refine grid. Unlike the skip-numbered zoom (X70..),
+# this labels the coarse cells with the SAME mosaic identity the agent named —
+# column LETTER on the X axis, row NUMBER on the Y axis (e.g. "H8") — and adds a
+# fine sub-grid inside each coarse cell. A fine cell reply is the parent cell plus
+# an appended precision suffix: "<COL><ROW>.<fcol><frow>" e.g. "H8.21". This keeps
+# the parent identity visible/dominant (Amnesia Test: you can name "H8" from the
+# zoom image alone) with no cryptic re-coding — satisfying REQ-556 criteria 1, 2, 5.
+# ---------------------------------------------------------------------------
+_REFINE_CELL_RE = re.compile(
+    r"([A-Z]{1,3})\s*([0-9]{1,4})\s*[._\-: ]\s*([0-9])\s*[._\-,: ]?\s*([0-9])", re.IGNORECASE)
+
+
+def parse_refine_cell(text: str, col_lo: int, n_cols: int, row_lo: int, n_rows: int,
+                      fine: int, trace: list | None = None) -> dict | None:
+    """Parse a parent-anchored refine reply '<COL><ROW>.<fcol><frow>' (e.g. 'H8.21')
+    -> {'col' (0-based col idx), 'row' (0-based coarse row idx), 'fcol', 'frow'} or None.
+    Forgiving + last-wins; validates the coarse
+    cell is within the rendered crop span and the fine offsets are in [0, fine), so an
+    out-of-grid hallucination is a clean miss, not a wrong click. `row` is returned as a
+    0-based coarse index (the model types the 1-based mosaic label; we subtract 1)."""
+    if not text:
+        return None
+    matches = list(_REFINE_CELL_RE.finditer(text))
+    for m in reversed(matches):
+        try:
+            col_idx = col_label_to_index(m.group(1).upper())
+        except ValueError:
+            continue
+        row_idx = int(m.group(2)) - 1                 # mosaic row labels are 1-based
+        fcol, frow = int(m.group(3)), int(m.group(4))
+        if (col_lo <= col_idx < col_lo + n_cols and row_lo <= row_idx < row_lo + n_rows
+                and 0 <= fcol < fine and 0 <= frow < fine):
+            if trace is not None and m is not matches[-1]:
+                trace.append(f"refine: used non-last token {m.group(0)!r}")
+            return {"col": col_idx, "row": row_idx, "fcol": fcol, "frow": frow}
+    return None
+
+
+def refine_cell_to_crop_px(cell: dict, col_lo: int, row_lo: int,
+                           fine_cw: float, fine_ch: float, fine: int) -> tuple[float, float]:
+    """Center pixel (CROP space; pad is display-only) of the named fine sub-cell."""
+    fcol = (cell["col"] - col_lo) * fine + cell["fcol"]
+    frow = (cell["row"] - row_lo) * fine + cell["frow"]
+    return ((fcol + 0.5) * fine_cw, (frow + 0.5) * fine_ch)
+
+
+def render_refine_grid(crop: Image.Image, col_lo: int, n_cols: int, row_lo: int, n_rows: int,
+                       fine: int, color: tuple[int, int, int], outline: tuple[int, int, int],
+                       pad: int = 30):
+    """Draw the parent-anchored refine grid on `crop` with 4-side axis labels in a `pad`-px
+    margin. Coarse columns are labeled with the mosaic LETTER (A,B,..), coarse rows with the
+    mosaic NUMBER (1-based) — BOLD lines; fine subdivisions are THIN with small 0..fine-1
+    sub-indices, so a fine cell reads as e.g. 'H8.21'. Returns (image, fine_cw, fine_ch, pad)
+    where fine_cw/ch are FINE cell dims in CROP space."""
+    if fine < 1 or fine > 9:
+        raise ValueError(f"fine must be 1..9, got {fine}")
+    crop = crop.convert("RGB")
+    W, H = crop.size
+    n_fc, n_fr = n_cols * fine, n_rows * fine
+    cw, ch = W / n_fc, H / n_fr
+    canvas = Image.new("RGB", (W + 2 * pad, H + 2 * pad), (255, 255, 255))
+    canvas.paste(crop, (pad, pad))
+    d = ImageDraw.Draw(canvas)
+    f_coarse = _font(17)
+    f_fine = _font(10)
+
+    def line(p0, p1, bold):
+        d.line([(p0[0] - 1, p0[1] - 1), (p1[0] - 1, p1[1] - 1)], fill=outline,
+               width=5 if bold else 3)
+        d.line([p0, p1], fill=color, width=3 if bold else 1)
+
+    def label(x, y, t, fnt):
+        d.text((x, y), t, fill=outline, font=fnt)
+        d.text((x - 1, y - 1), t, fill=color, font=fnt)
+
+    # vertical lines + X labels: coarse=LETTER (mosaic), fine=sub-index
+    for fc in range(n_fc + 1):
+        x = pad + int(fc * cw)
+        bold = (fc % fine == 0)
+        line((x, pad), (x, pad + H), bold)
+        if fc < n_fc:
+            sub = fc % fine
+            if sub == 0:                              # coarse cell start: big column letter
+                t = index_to_col_label(col_lo + fc // fine)
+                cx = pad + int((fc + fine / 2.0) * cw) - int(d.textlength(t, font=f_coarse) / 2)
+                label(cx, 2, t, f_coarse)
+                label(cx, pad + H + pad - 20, t, f_coarse)
+            t2 = str(sub)                             # fine sub-index under every fine column
+            lx = pad + int((fc + 0.5) * cw) - int(d.textlength(t2, font=f_fine) / 2)
+            label(lx, pad - 13, t2, f_fine)
+            label(lx, pad + H + 3, t2, f_fine)
+    # horizontal lines + Y labels: coarse=NUMBER (mosaic, 1-based), fine=sub-index
+    for fr in range(n_fr + 1):
+        y = pad + int(fr * ch)
+        bold = (fr % fine == 0)
+        line((pad, y), (pad + W, y), bold)
+        if fr < n_fr:
+            sub = fr % fine
+            if sub == 0:                              # coarse cell start: big row number
+                t = str(row_lo + fr // fine + 1)      # +1: mosaic row labels are 1-based
+                cy = pad + int((fr + fine / 2.0) * ch) - 9
+                label(2, cy, t, f_coarse)
+                label(pad + W + pad - 18, cy, t, f_coarse)
+            t2 = str(sub)
+            ly = pad + int((fr + 0.5) * ch) - 6
+            label(pad - 11, ly, t2, f_fine)
+            label(pad + W + 3, ly, t2, f_fine)
+    return canvas, cw, ch, pad
+
+
 def content_bbox(im: Image.Image, bg: int = 235) -> tuple[int, int, int, int] | None:
     """Bounding box (x0,y0,x1,y1) of non-background (darker than `bg`) content in
     `im`, or None if blank. Used to tightly bound a label gutter to the actual text

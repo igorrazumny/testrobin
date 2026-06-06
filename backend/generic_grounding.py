@@ -47,8 +47,8 @@ from PIL import Image
 
 from backend.grid_render import (
     b64_png, col_label_to_index, compose_gutters, content_bbox, dark_ratio, fit_no_resize,
-    index_to_col_label, parse_skip_cell, pick_contrasting_color, render_grid,
-    render_skip_zoom_grid, skip_cell_to_crop_px,
+    index_to_col_label, parse_refine_cell, parse_skip_cell, pick_contrasting_color, render_grid,
+    render_refine_grid, render_skip_zoom_grid, refine_cell_to_crop_px, skip_cell_to_crop_px,
 )
 
 DEFAULTS: dict = {
@@ -696,8 +696,11 @@ async def ground_at_cell(capture: CaptureFn, scroll: ScrollFn, call_model: Model
         res.fail = (f"REQ-555: agent-located column not in frame (vx={vx:.0f}, vw={vw}) — fail "
                     f"loud (vertical-mosaic assumption; horizontal scroll unsupported on this path)")
         return res
-    return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg,
-                              fsy=int(fsy))
+    # REQ-556: refine within the agent's ALREADY-established cell using a finer view of the SAME
+    # mosaic grid (parent identity 'H8' visible; no column-header re-matching) — NOT the legacy
+    # skip-numbered zoom (which re-identifies the column from a gutter that can be off-frame).
+    return await _refine_at_cell(call_model, fpng, vx, vy, cell_w, cell_h, col, grow, target, res,
+                                 cfg, fsy=int(fsy))
 
 
 async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,
@@ -781,6 +784,109 @@ def rewrite_target(target: str) -> str:
                         f"gutter) and the column labeled '{col}' (match it in the TOP gutter). "
                         f"Original step: {target}")
     return target
+
+
+def _refine_messages(model_img: Image.Image, parent: str, target: str, fine: int,
+                     has_row_gutter: bool = False) -> list[dict]:
+    """REQ-556 PARENT-ANCHORED refine prompt. The zoom carries the SAME mosaic grid (column
+    LETTERS along top/bottom, row NUMBERS along left/right) so the model can SEE this is cell
+    `parent` (e.g. 'H8') and its neighbours; each cell is divided into a fine sub-grid. The model
+    REFINES within the already-established cell — it is NOT asked to re-identify the column/row
+    (REQ-556 criterion 3), and abstains ONLY if the target element is genuinely absent from the
+    region (a coarse-level error), never because a distant header is off-frame."""
+    row_hint = (" A LEFT gutter shows the form's ROW labels for these rows — use it to confirm you "
+                "are on the right row." if has_row_gutter else "")
+    q = (f"This is a ZOOMED, finer view of the SAME grid around cell {parent}, which has already "
+         f"been located as the target's cell. The grid continues unchanged: columns are still "
+         f"labeled by LETTER (A, B, C, ...) along the TOP and BOTTOM, rows by NUMBER along the LEFT "
+         f"and RIGHT — so you can see this is cell {parent} (with its neighbours around it). Each "
+         f"cell is now divided into a {fine}x{fine} fine sub-grid; the small digits 0..{fine - 1} "
+         f"along the edges index the fine sub-columns and sub-rows WITHIN a cell.{row_hint}\n"
+         f"Target: {target}\n"
+         f"You do NOT need to re-identify the column or row — the cell is already {parent}. Only "
+         f"refine WHERE inside it the target sits. Reply with ONLY the fine cell on the target's "
+         f"CENTER as <CELL>.<fine-col><fine-row>, e.g. {parent}.21 (fine-column 2, fine-row 1 inside "
+         f"{parent}). Reply NONE only if the target element is genuinely not present in this region "
+         f"at all.")
+    return [{"role": "user", "content": [
+        {"type": "text", "text": q},
+        {"type": "image_url",
+         "image_url": {"url": f"data:image/png;base64,{b64_png(model_img)}", "detail": "high"}},
+    ]}]
+
+
+async def _refine_at_cell(call_model: ModelFn, frame: bytes, vx: float, vy: float,
+                          cell_w: float, cell_h: float, col: int, grow: int, target: str,
+                          res: GroundedClick, cfg: dict | None, fsy: int = 0) -> GroundedClick:
+    """REQ-556 refinement on the agent-located-cell path: a finer view of the SAME mosaic grid
+    that visibly preserves the parent cell's identity (column LETTER + row NUMBER, e.g. 'H8') and
+    adds a fine sub-grid, so the model REFINES within the established cell without re-identifying
+    the column from a header that may be off-frame (the step-9 bug). No carried column-header
+    gutter. `col` is 0-based; `grow` is the 1-based mosaic row label of the agent's cell."""
+    im = Image.open(io.BytesIO(frame)).convert("RGB")
+    W, H = im.size
+    half = _cfg(cfg, "zoom_cells_half")
+    fine = _cfg(cfg, "fine_per_coarse")
+    hw, hh = cell_w * half, cell_h * half
+    cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
+    cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
+    crop = im.crop((cx0, cy0, cx1, cy1))
+    col_lo = int(cx0 // cell_w)
+    n_cols = max(1, math.ceil(cx1 / cell_w) - col_lo)
+    row_lo = int((fsy + cy0) // cell_h)               # 0-based global coarse row index
+    n_rows = max(1, math.ceil((fsy + cy1) / cell_h) - row_lo)
+    # Renderable fine grid (>= ~2px/fine cell) else fail loud (No Silent Defaults).
+    if crop.width < 2 * n_cols * fine or crop.height < 2 * n_rows * fine:
+        res.fail = (f"refine: crop {crop.width}x{crop.height} too small for a "
+                    f"{n_cols * fine}x{n_rows * fine} fine grid (edge-clamped) — fail loud")
+        return res
+    color, outline = pick_contrasting_color(crop)
+    gridded, fcw, fch, _pad = render_refine_grid(
+        crop, col_lo, n_cols, row_lo, n_rows, fine, color, outline)
+    # REQ-556: KEEP the LEFT (row-label) gutter — the row label is IN the target frame (the agent
+    # scrolled to the row), so it has none of the off-frame problem of the column-header (TOP)
+    # gutter, which is DROPPED. The row label (e.g. "BCSQLS") disambiguates adjacent matrix rows
+    # the narrow column crop would otherwise lose. Same bounded crop + dark-theme guard as _zoom_refine.
+    left_strip = None
+    if cx0 > 0:
+        ls = im.crop((0, cy0, cx0, cy1))
+        bb = content_bbox(ls)
+        if ls.width > 80 and dark_ratio(ls) > 0.5:
+            res.trace.append(f"WARN: refine left-gutter {dark_ratio(ls):.0%} dark — dark theme; dropping")
+        elif bb:
+            left_strip = ls.crop((bb[0], 0, min(ls.width, bb[2] + 6), ls.height))
+        elif ls.width <= 80:
+            left_strip = ls
+        else:
+            res.trace.append(f"WARN: refine left-gutter blank ({ls.width}px) — no row labels; dropping")
+    if left_strip is not None:
+        gridded = compose_gutters(gridded, left_strip, None,
+                                  inner=(_pad, _pad, crop.width, crop.height))
+    parent = f"{index_to_col_label(col)}{grow}"
+    # No rewrite_target / NO top column-header gutter here: those inject the "match the column in the
+    # TOP gutter" header dependence REQ-556 removes on this path. The raw target + the visible parent
+    # label + the in-frame row-label gutter suffice.
+    msgs = _refine_messages(gridded, parent, target, fine, has_row_gutter=left_strip is not None)
+    retries = _cfg(cfg, "max_parse_retries")
+    ans, reply = None, ""
+    for attempt in range(retries + 1):
+        res.calls += 1
+        reply = await call_model(msgs)
+        ans = parse_refine_cell(reply, col_lo, n_cols, row_lo, n_rows, fine, trace=res.trace)
+        res.trace.append(f"refine attempt={attempt} parent={parent} crop=({cx0},{cy0},{cx1},{cy1}) "
+                         f"coarse=col{col_lo}+{n_cols} row{row_lo}+{n_rows} fine={fine} "
+                         f"reply={reply!r} -> {ans}")
+        if ans:
+            break
+    if not ans:
+        res.fail = (f"refine: model did not name a valid fine cell inside {parent} after "
+                    f"{retries + 1} tries (last reply={reply!r})")
+        return res
+    px, py = refine_cell_to_crop_px(ans, col_lo, row_lo, fcw, fch, fine)
+    res.pixel = (min(W - 1, cx0 + int(px)), min(H - 1, cy0 + int(py)))   # crop -> frame
+    res.frame_png = frame
+    res.trace.append(f"refine cell={ans} -> pixel={res.pixel}")
+    return res
 
 
 def _zoom_messages(model_img: Image.Image, target: str, has_gutters: bool = True) -> list[dict]:
