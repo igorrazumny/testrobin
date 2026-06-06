@@ -542,86 +542,33 @@ def test_req036_pad_rejects_unknown_method():
 # --- REQ-037: DOM-state sensor tool ---------------------------------------
 
 
-def test_req037_get_focused_element_tool_defined():
-    """REQ-037: TOOLS array MUST contain get_focused_element with no required params."""
-    tool = _get_tool("get_focused_element")
-    assert tool["description"]
-    assert tool["parameters"]["properties"] == {}
-    assert tool["parameters"].get("required", []) == []
+# REQ-559: REQ-037 get_focused_element tests removed — the DOM-query tool was
+# deleted (vision-only, REQ-528; the extension no longer answers it).
 
 
-def test_req037_get_focused_element_routes_to_query_message(mock_wait):
-    """REQ-037: _execute_tool('get_focused_element') sends query_focused_element WS message."""
-    sends = _SendRecorder()
-
-    async def fake(_msg_type, _step, _queue, timeout=10, run=None):  # noqa: ARG001
-        return {"data": {"tag": "INPUT", "id": "search"}}
-
-    import backend.agent_orchestrator as ao
-    original = ao._wait_for_message
-    ao._wait_for_message = fake
-    try:
-        result = asyncio.run(_execute_tool(
-            "get_focused_element", {},
-            sends, asyncio.Queue(), object(), 1,
-        ))
-    finally:
-        ao._wait_for_message = original
-
-    assert len(sends.messages) == 1
-    assert sends.messages[0]["type"] == "query_focused_element"
-    assert result == {"tag": "INPUT", "id": "search"}
-
-
-def test_req037_get_focused_element_returns_denied_on_timeout():
-    """REQ-037: when extension doesn't respond, agent gets {denied: True, reason}."""
-    sends = _SendRecorder()
-
-    async def fake_timeout(_msg_type, _step, _queue, timeout=10, run=None):  # noqa: ARG001
-        return None
-
-    import backend.agent_orchestrator as ao
-    original = ao._wait_for_message
-    ao._wait_for_message = fake_timeout
-    try:
-        result = asyncio.run(_execute_tool(
-            "get_focused_element", {},
-            sends, asyncio.Queue(), object(), 1,
-        ))
-    finally:
-        ao._wait_for_message = original
-
-    assert result == {"denied": True, "reason": "timeout"}
-
-
-def test_req037_get_focused_element_no_data_path():
-    """REQ-037: extension result with no data field still produces a denied dict."""
-    sends = _SendRecorder()
-
-    async def fake_empty(_msg_type, _step, _queue, timeout=10, run=None):  # noqa: ARG001
-        return {}  # no 'data' key
-
-    import backend.agent_orchestrator as ao
-    original = ao._wait_for_message
-    ao._wait_for_message = fake_empty
-    try:
-        result = asyncio.run(_execute_tool(
-            "get_focused_element", {},
-            sends, asyncio.Queue(), object(), 1,
-        ))
-    finally:
-        ao._wait_for_message = original
-
-    assert result.get("denied") is True
-    assert "reason" in result
-
-
-def test_req037_step_prompt_mentions_focus_query():
-    """REQ-037: STEP_PROMPT must guide the agent to use get_focused_element for focus questions."""
-    rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
+def test_req559_agent_loop_routes_model_calls_through_platform():
+    """REQ-559: the agent loop and _confirm_click_position must call inference via
+    inference_provider.call_chat (Platform/Opus), NOT a direct provider URL. Asserted
+    via source inspection — no api.openai.com, and _provider_call_chat is used."""
+    import inspect, backend.agent_orchestrator as ao
+    src = inspect.getsource(ao)
+    assert "api.openai.com" not in src, (
+        "REQ-559: orchestrator must not call a provider API directly "
+        ""
     )
-    assert "get_focused_element" in rendered
+    assert "_provider_call_chat(" in src, (
+        "REQ-559: model calls must route through inference_provider.call_chat"
+    )
+    # The import alias must come from inference_provider.
+    assert "from backend.inference_provider import call_chat" in src
+
+
+def test_req559_get_focused_element_tool_removed():
+    """REQ-559: the DOM get_focused_element tool must be gone (vision-only)."""
+    import backend.agent_orchestrator as ao
+    names = {t["function"]["name"] for t in ao.TOOLS}
+    assert "get_focused_element" not in names
+    assert names == {"click", "type_text", "navigate", "scroll", "wait", "done", "stuck"}
 
 
 def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
