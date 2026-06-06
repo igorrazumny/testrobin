@@ -609,7 +609,13 @@ async def _reask_act_cell(messages: list, step_tools, bad_cell, act_anchor: tupl
     the located (col, grow, cell_w, cell_h) tuple on success, or None — in which case the caller
     fails loud (criterion 5: no silent wrong-cell click). Reuses the same provider dispatch +
     tolerant arg parser as the main ACT call so the re-ask behaves identically."""
-    clarify = messages + [{"role": "user", "content": (
+    # OpenAI message-sequence safety: build the re-ask from ONLY the system + user
+    # turns (the step text + the mosaic images), dropping any assistant/tool turns. Appending a
+    # user message right after an assistant `tool_calls` turn WITHOUT an intervening tool result
+    # is an HTTP 400. The ACT loop currently passes [system, user] (no assistant turn), but
+    # filtering makes this robust if that ever changes.
+    clarify = [m for m in messages if m.get("role") in ("system", "user")]
+    clarify = clarify + [{"role": "user", "content": (
         f"Your click named cell={bad_cell!r}, which is not a valid grid cell. Name the cell as a "
         f"column LETTER followed by the GLOBAL ROW NUMBER you read on the grid (for example "
         f"\"H15\"): the column letter from the header, the row number from the target row. Re-issue "
@@ -629,8 +635,15 @@ async def _reask_act_cell(messages: list, step_tools, bad_cell, act_anchor: tupl
     if not tcs:
         logger.info("%s REQ-555 cell re-ask returned no tool call", step_label)
         return None
+    tc = tcs[0]
+    if tc.get("function", {}).get("name") != "click":
+        # A re-ask that returns a non-click tool (e.g. scroll) carries no cell — don't
+        # try to map it; fail loud upstream.
+        logger.info("%s REQ-555 cell re-ask returned %r, not click", step_label,
+                    tc.get("function", {}).get("name"))
+        return None
     args = _parse_tool_args_tolerant(
-        tcs[0].get("function", {}).get("arguments", "") or "") or {}
+        tc.get("function", {}).get("arguments", "") or "") or {}
     return _req555_locate(args, act_anchor)
 
 

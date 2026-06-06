@@ -307,17 +307,23 @@ def parse_grid_cell(s: str | None, ccols: int) -> tuple[int, int] | None:
     None on junk/out-of-range (caller falls back to the legacy navigation path)."""
     if not s:
         return None
-    m = re.search(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", str(s).upper())
-    if not m:
+    matches = re.findall(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", str(s).upper())
+    if not matches:
         return None
-    try:
-        col = col_label_to_index(m.group(1))
-    except ValueError:
-        return None
-    grow = int(m.group(2))
-    if 0 <= col < ccols and grow >= 1:
-        return (col, grow)
-    return None
+    # Collect every in-range cell-like token. "First match wins" is a classic LLM
+    # failure mode — a chatty `cell="see A1, click H15"` would otherwise ground the WRONG token.
+    # Require exactly ONE distinct in-range cell; multiple distinct tokens are AMBIGUOUS -> None
+    # so the caller re-asks rather than guessing. (A single answer repeated is still one.)
+    cells = set()
+    for col_s, row_s in matches:
+        try:
+            col = col_label_to_index(col_s)
+        except ValueError:
+            continue
+        grow = int(row_s)
+        if 0 <= col < ccols and grow >= 1:
+            cells.add((col, grow))
+    return next(iter(cells)) if len(cells) == 1 else None
 
 
 def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | None:
@@ -665,6 +671,11 @@ async def ground_at_cell(capture: CaptureFn, scroll: ScrollFn, call_model: Model
             return res
         fpng, _fsy = frame
         fsy = int(_fsy) if _fsy is not None else cur
+    # Stale-dim: the bounds checks AND the zoom run on the FINAL frame (fpng), which
+    # after a reposition may differ in size from the initial capture (sticky-header collapse,
+    # resize). Re-derive vw/vh from fpng so the checks aren't against stale dimensions (REQ-554
+    # per-tile dimension discipline). In the in-view case fpng == png, so this is a no-op.
+    vw, vh = Image.open(io.BytesIO(fpng)).size
     # Stale-cur drift: vy is against the FRAME's scrollY, so a shift between
     # the in-view decision and the capture is reflected; a row that left the frame -> fail loud.
     vy = abs_y - fsy

@@ -671,6 +671,11 @@ def test_parse_grid_cell_roundtrip_and_bounds():
     assert gg.parse_grid_cell("", 12) is None
     assert gg.parse_grid_cell("Z5", 12) is None                 # col 25 out of [0,12)
     assert gg.parse_grid_cell("H0", 12) is None                 # row must be >= 1
+    # Multiple DISTINCT cell tokens are ambiguous -> None (caller re-asks), never
+    # "first match wins". A single answer that happens to repeat collapses to one.
+    assert gg.parse_grid_cell("see A1, click H15", 12) is None  # two distinct cells -> ambiguous
+    assert gg.parse_grid_cell("H15 H15", 12) == (7, 15)         # same cell twice -> one
+    assert gg.parse_grid_cell("A1 then ZZ9", 12) == (0, 1)      # ZZ9 out of range dropped -> one valid
 
 
 def test_ground_at_cell_in_frame_zooms_without_navigating():

@@ -453,3 +453,47 @@ def test_req555_reask_no_tool_call_returns_none(monkeypatch):
         ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
                            "garbage", (260, 240), "step 9"))
     assert out is None
+
+
+def test_req555_reask_non_click_tool_returns_none(monkeypatch):
+    # A re-ask that returns a non-click tool (e.g. scroll) carries no cell -> None.
+    def _scroll_reply(*a, **k):
+        class _R:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"choices": [{"message": {"tool_calls": [
+                    {"function": {"name": "scroll", "arguments": '{"direction":"down"}'}}]}}]}
+        return _R()
+    monkeypatch.setattr(ao, "_provider_call_chat", _scroll_reply)
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None
+
+
+def test_req555_reask_drops_assistant_turns_for_openai_safety(monkeypatch):
+    # The re-ask must not forward an assistant tool_calls turn (orphan -> HTTP 400).
+    seen = {}
+
+    def _capture(*a, **k):
+        seen["messages"] = a[1] if len(a) > 1 else k.get("messages")
+        class _R:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"choices": [{"message": {"tool_calls": [
+                    {"function": {"name": "click", "arguments": '{"cell":"H15"}'}}]}}]}
+        return _R()
+    monkeypatch.setattr(ao, "_provider_call_chat", _capture)
+    msgs = [{"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"function": {"name": "click", "arguments": "{}"}}]}]
+    _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell(msgs, ao.ACT_TOOLS, "garbage", (260, 240), "step 9"))
+    roles = [m["role"] for m in seen["messages"]]
+    assert "assistant" not in roles            # orphan tool_calls turn dropped
+    assert roles[-1] == "user"                 # ends on the clarification (no HTTP 400)
