@@ -431,6 +431,11 @@ _NAV_TOOLS = frozenset({"scroll", "wait"})
 # (one VERIFY → pass/fail, never a destructive retry), this is effectively a NAVIGATION
 # budget bounding runaway scrolling before the step's single mutating action (REQ-553).
 _STEP_MAX_CYCLES = max(1, int(os.getenv("STEP_MAX_CYCLES", "8")))  # >=1 (a 0/-1 override would empty the loop)
+# REQ-557: seconds to keep the live click marker on screen after a click before control
+# returns and the next (marker-clearing) capture fires — so a human watching the run actually SEES
+# where each click landed (the verify capture would otherwise erase it in a sub-second flash). Env-
+# tunable; set to 0 to disable the dwell (the marker still shows, just isn't held).
+_LIVE_MARKER_DWELL_S = max(0.0, float(os.getenv("LIVE_MARKER_DWELL_S", "1.0")))
 # px tolerance for treating two captures as the SAME accumulated view (REQ-554). Kept
 # SMALL — it only absorbs sub-pixel/rounding/devicePixelRatio noise at one scroll position; a
 # real scroll moves far more, so this can never swallow an intentional (even a few-px) move. NOT
@@ -1567,15 +1572,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             gclick.frame_png, gclick.pixel[0], gclick.pixel[1])).decode()
                     except Exception:
                         last_marker_b64 = None
-                    # REQ-544 Phase 2 (EVIDENCE-ONLY marker): do NOT send a LIVE
-                    # show_marker/hide_marker to the browser on the grid path. The grid
-                    # resolves the pixel deterministically (no REQ-052 confirm loop needs
-                    # it), so the live marker is purely cosmetic — and when its hide can't
-                    # resolve a generationId it PERSISTS, polluting the agent's next fresh
-                    # screenshot with a reticle the agent then reads as "stale/pre-click",
-                    # making it wander after a successful (e.g. modal-dismissing) click.
-                    # The where-we-clicked evidence is preserved by the `last_marker_b64`
-                    # overlay (_overlay_target_dot) above, shown on the saved report image.
+                    # REQ-544 Phase 2 left the grid path EVIDENCE-ONLY (no live marker) because a
+                    # hide that couldn't resolve a generationId PERSISTED into the next screenshot
+                    # and the agent read the stale reticle as pre-click and wandered. REQ-557
+                    # RE-ENABLES the live marker — but safely: the marker is sent in _execute_tool
+                    # for EVERY click (so a human watching sees where it lands), and content.js
+                    # UNCONDITIONALLY clears any marker at the start of every take_screenshot, so the
+                    # model's screenshots are guaranteed marker-free regardless of any hide race —
+                    # the REQ-544 failure mode cannot recur. `last_marker_b64` (_overlay_target_dot)
+                    # still annotates the saved report image for the evidence trail.
 
                     if tool_name == "type_text":
                         # REQ-548 #5: focus-verify before typing. Click the
@@ -2732,8 +2737,10 @@ async def _confirm_click_position(
             # 3. Brief pause for the page to actually render the marker before
             # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
             await asyncio.sleep(0.3)
-            # 4. Take a fresh screenshot showing the marker.
-            await ws_send({"type": "take_screenshot", "step": sub_step})
+            # 4. Take a fresh screenshot showing the marker. REQ-557: keep_marker=True opts this
+            # capture OUT of the unconditional marker-clear — the REQ-052 confirm loop DELIBERATELY
+            # screenshots its own marker for the model to confirm, so it must NOT be cleared here.
+            await ws_send({"type": "take_screenshot", "step": sub_step, "keep_marker": True})
             ss_data = await _wait_for_message(
                 "screenshot_result", sub_step, ws_receive_queue, timeout=15, run=run)
             if ss_data is None:
@@ -3310,6 +3317,39 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
         await asyncio.sleep(0.5)
+        # REQ-557: show a LIVE marker at the click point so a human watching the run sees exactly
+        # where every click landed — including the grid/generic/refine path (which REQ-544 had left
+        # evidence-only). NO hide is sent: content.js unconditionally clears any marker at the start
+        # of the NEXT take_screenshot, so the model's screenshots stay marker-free (REQ-557 invariant)
+        # and the persisting-reticle failure mode cannot recur. Drain the marker_result so the ack
+        # never lingers in the queue; never let a marker hiccup affect the click status.
+        try:
+            # _build_show_marker_msg(sub_step, css_x, css_y, step_intent, round_idx): step_intent is
+            # unused (REQ-518), round_idx 0 selects the v0 marker (red ring + crosshair).
+            await ws_send(_build_show_marker_msg(iteration, x, y, "", 0))
+            # `iteration` is a unique monotonic counter, so this only ever drains THIS click's ack
+            # (never a prior step's) — no cross-iteration stale consumption. Short 1s
+            # timeout: the ack normally returns in <100ms; bound the wasted wait to ~1s
+            # (not 3s) if the extension never acks (page transition / ws drop).
+            _mk = await _wait_for_message("marker_result", iteration, ws_receive_queue,
+                                          timeout=1, run=run)
+            if _mk is None:
+                # Surface a missing ack at WARNING, not silently — a systemic marker
+                # failure would otherwise be invisible and defeat this visibility feature.
+                logger.warning("REQ-557 iter %d: live-marker ack missing (extension may not have "
+                               "rendered the marker)", iteration)
+            # Hold the marker on screen long enough for a human to see it before the next
+            # capture (e.g. the VERIFY screenshot) unconditionally clears it.
+            if _LIVE_MARKER_DWELL_S > 0:
+                await asyncio.sleep(_LIVE_MARKER_DWELL_S)
+        except asyncio.CancelledError:
+            # NEVER swallow cancellation in async code — re-raise so run abort / shutdown
+            # propagates cleanly. Only genuine marker errors are downgraded to non-fatal below.
+            raise
+        except Exception as exc:
+            # Non-fatal (never affect the click status) but LOUD: a marker failure is a
+            # real signal, not debug noise.
+            logger.warning("REQ-557 iter %d: live-marker send failed (non-fatal): %s", iteration, exc)
         status = result.get("data", {}).get("status", "unknown") if result else "timeout"
         return status
 
