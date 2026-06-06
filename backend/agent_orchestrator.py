@@ -1567,15 +1567,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                             gclick.frame_png, gclick.pixel[0], gclick.pixel[1])).decode()
                     except Exception:
                         last_marker_b64 = None
-                    # REQ-544 Phase 2 (EVIDENCE-ONLY marker): do NOT send a LIVE
-                    # show_marker/hide_marker to the browser on the grid path. The grid
-                    # resolves the pixel deterministically (no REQ-052 confirm loop needs
-                    # it), so the live marker is purely cosmetic — and when its hide can't
-                    # resolve a generationId it PERSISTS, polluting the agent's next fresh
-                    # screenshot with a reticle the agent then reads as "stale/pre-click",
-                    # making it wander after a successful (e.g. modal-dismissing) click.
-                    # The where-we-clicked evidence is preserved by the `last_marker_b64`
-                    # overlay (_overlay_target_dot) above, shown on the saved report image.
+                    # REQ-544 Phase 2 left the grid path EVIDENCE-ONLY (no live marker) because a
+                    # hide that couldn't resolve a generationId PERSISTED into the next screenshot
+                    # and the agent read the stale reticle as pre-click and wandered. REQ-557
+                    # RE-ENABLES the live marker — but safely: the marker is sent in _execute_tool
+                    # for EVERY click (so a human watching sees where it lands), and content.js
+                    # UNCONDITIONALLY clears any marker at the start of every take_screenshot, so the
+                    # model's screenshots are guaranteed marker-free regardless of any hide race —
+                    # the REQ-544 failure mode cannot recur. `last_marker_b64` (_overlay_target_dot)
+                    # still annotates the saved report image for the evidence trail.
 
                     if tool_name == "type_text":
                         # REQ-548 #5: focus-verify before typing. Click the
@@ -3310,6 +3310,17 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
         await asyncio.sleep(0.5)
+        # REQ-557: show a LIVE marker at the click point so a human watching the run sees exactly
+        # where every click landed — including the grid/generic/refine path (which REQ-544 had left
+        # evidence-only). NO hide is sent: content.js unconditionally clears any marker at the start
+        # of the NEXT take_screenshot, so the model's screenshots stay marker-free (REQ-557 invariant)
+        # and the persisting-reticle failure mode cannot recur. Drain the marker_result so the ack
+        # never lingers in the queue; never let a marker hiccup affect the click status.
+        try:
+            await ws_send(_build_show_marker_msg(iteration, x, y, "", 0))
+            await _wait_for_message("marker_result", iteration, ws_receive_queue, timeout=3, run=run)
+        except Exception as exc:
+            logger.debug("REQ-557 live marker send failed (non-fatal): %s", exc)
         status = result.get("data", {}).get("status", "unknown") if result else "timeout"
         return status
 

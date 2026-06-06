@@ -721,12 +721,29 @@ def test_req048_click_translates_image_to_css(mock_wait):
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
     ))
-    assert len(sends.messages) == 1
+    # REQ-557 adds a trailing show_marker after the click_at; the click_at is the FIRST message.
     msg = sends.messages[0]
     assert msg["type"] == "click_at"
     # Image-space (1580, 1080) → CSS-space (790, 540)
     assert msg["x"] == 790
     assert msg["y"] == 540
+
+
+def test_req557_click_emits_live_marker_at_click_point(mock_wait):
+    """REQ-557: after dispatching a click, _execute_tool sends a LIVE show_marker at the click's
+    CSS coords (so a human watching sees where it landed) and sends NO hide_marker — content.js
+    clears any marker before the next capture, so the model's screenshots stay marker-free."""
+    sends = _SendRecorder()
+    asyncio.run(_execute_tool(
+        "click", {"x": 1580, "y": 1080, "description": "Rarely DCA"},
+        sends, asyncio.Queue(), object(), 1,
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+    ))
+    types = [m["type"] for m in sends.messages]
+    assert types == ["click_at", "show_marker"]          # click first, marker after, NO hide_marker
+    marker = sends.messages[1]
+    assert (marker["x"], marker["y"]) == (790, 540)      # marker at the SAME CSS pixel as the click
 
 
 def test_req538_click_fails_loud_when_dims_missing(mock_wait):

@@ -86,21 +86,30 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // --- Vision-based coordinate actions (V2) ---
 
   if (msg.type === "take_screenshot") {
-    requestScreenshot().then((screenshot) => {
-      const viewport = {
-        width: window.innerWidth,
-        height: window.innerHeight,
-        scrollX: Math.round(window.scrollX),
-        scrollY: Math.round(window.scrollY),
-        pageWidth: document.documentElement.scrollWidth,
-        pageHeight: document.documentElement.scrollHeight,
-        devicePixelRatio: window.devicePixelRatio || 1,
-      };
-      chrome.runtime.sendMessage({
-        source: "content", type: "screenshot_result",
-        step: msg.step || 0, data: { screenshot, viewport },
+    // REQ-557: GUARANTEED CLEAR. Unconditionally remove any live click marker BEFORE capturing,
+    // and wait for a repaint (double requestAnimationFrame) so the removal is in the captured
+    // frame. This is what makes the live marker (REQ-557) safe to re-enable: the model's
+    // screenshot can NEVER contain a marker regardless of whether a hide_marker was sent or raced
+    // — closing the REQ-544 persisting-reticle failure mode at the capture, not via a matched hide.
+    _trRemoveMarkerHard();
+    const _doCapture = () => {
+      requestScreenshot().then((screenshot) => {
+        const viewport = {
+          width: window.innerWidth,
+          height: window.innerHeight,
+          scrollX: Math.round(window.scrollX),
+          scrollY: Math.round(window.scrollY),
+          pageWidth: document.documentElement.scrollWidth,
+          pageHeight: document.documentElement.scrollHeight,
+          devicePixelRatio: window.devicePixelRatio || 1,
+        };
+        chrome.runtime.sendMessage({
+          source: "content", type: "screenshot_result",
+          step: msg.step || 0, data: { screenshot, viewport },
+        });
       });
-    });
+    };
+    requestAnimationFrame(() => requestAnimationFrame(_doCapture));
     sendResponse({ source: "content", type: "screenshot_ack" });
     return true;
   }
@@ -493,6 +502,22 @@ function _trHideMarker() {
   _trMarkerCurrent = null;
   if (_trMarkerHost && _trMarkerHost.isConnected) {
     _trMarkerHost.remove();
+  }
+  _trMarkerHost = null;
+  _trMarkerShadow = null;
+}
+
+// REQ-557: UNCONDITIONAL marker clear, used before every capture. Unlike _trHideMarker (which
+// relies on the tracked _trMarkerHost ref and a generationId-matched hide), this removes the
+// marker host BY ID — catching any stray/duplicate host even if the ref went stale — and nulls
+// _trMarkerCurrent FIRST so the MutationObserver does not re-inject the marker after removal. This
+// is the guarantee that the model's screenshots are marker-free regardless of hide races.
+function _trRemoveMarkerHard() {
+  _trMarkerCurrent = null;
+  let host = document.getElementById(TR_MARKER_HOST_ID);
+  while (host) {                       // remove any duplicates defensively
+    host.remove();
+    host = document.getElementById(TR_MARKER_HOST_ID);
   }
   _trMarkerHost = null;
   _trMarkerShadow = null;
