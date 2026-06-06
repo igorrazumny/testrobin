@@ -30,10 +30,12 @@ def _run(coro):
 
 
 def _is_zoom(msgs) -> bool:
-    # The model is called for BOTH the Level-1 nav and the Level-2 refine. Fakes route on
-    # this STABLE prompt marker. REQ-552 zoom opens "This is a ZOOMED close-up"; REQ-556 refine
-    # opens "This is a ZOOMED, finer view" — both contain "ZOOMED", so route either to zoom_reply.
-    return "ZOOMED" in str(msgs)
+    # The model is called for BOTH the Level-1 nav and the Level-2 refine. Fakes route on these
+    # STABLE prompt markers (match the SPECIFIC opening phrases, not a bare "ZOOMED", so
+    # a future nav prompt mentioning "zoom" can't be misrouted). REQ-552 zoom opens "This is a
+    # ZOOMED close-up"; REQ-556 refine opens "This is a ZOOMED, finer view".
+    s = str(msgs)
+    return "ZOOMED close-up" in s or "ZOOMED, finer view" in s
 
 
 def _skip_reply_for(cell_str: str) -> str:
@@ -747,6 +749,27 @@ def test_parse_refine_cell_roundtrip_and_bounds():
     assert gg.parse_refine_cell("Z9.11", 6, 3, 6, 3, 4) is None      # coarse out of crop span
     assert gg.parse_refine_cell("NONE", 6, 3, 6, 3, 4) is None
     assert gg.parse_refine_cell("", 6, 3, 6, 3, 4) is None
+    # A 3rd fine digit must FAIL the parse (no silent truncation to a wrong sub-cell).
+    assert gg.parse_refine_cell("H8.213", 6, 3, 6, 3, 4) is None
+
+
+def test_refine_at_cell_attaches_in_frame_row_gutter():
+    # REQ-556 criterion 5: a dark row-label in the left margin is carried as the LEFT
+    # gutter (not dropped), and the click pixel still maps into the CROP (the gutter is display-only,
+    # never shifts the coordinate).
+    from PIL import Image as _I, ImageDraw as _D
+    im = _I.new("RGB", (260, 260), "white")
+    _D.Draw(im).rectangle([10, 100, 60, 160], fill=(20, 20, 20))   # a dark "row label" left of the crop
+    buf = io.BytesIO(); im.save(buf, "PNG")
+
+    async def model(msgs):
+        return "K7.21"                                              # col idx 10 = 'K', row 7
+    res = gg.GroundedClick()
+    out = _run(gg._refine_at_cell(model, buf.getvalue(), 200, 130, 20.0, 20.0, 10, 7, "x", res, CFG, fsy=0))
+    assert out.ok and out.pixel is not None
+    assert not any("left-gutter" in t for t in res.trace)          # gutter attached, NOT dropped
+    px, _py = out.pixel
+    assert 175 <= px <= 225                                        # pixel in the crop span (cx0..cx1)
 
 
 def _refine(model, frame, vx, vy, col, grow, target="the Rarely checkbox in BCSQLS row", fsy=0):

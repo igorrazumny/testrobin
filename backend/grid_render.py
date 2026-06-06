@@ -425,8 +425,13 @@ def render_skip_zoom_grid(crop: Image.Image, col_coarse_lo: int, n_cols_coarse: 
 # the parent identity visible/dominant (Amnesia Test: you can name "H8" from the
 # zoom image alone) with no cryptic re-coding — satisfying REQ-556 criteria 1, 2, 5.
 # ---------------------------------------------------------------------------
+# REQ-556: the trailing `(?!\s*[0-9])` rejects a 3rd fine digit so a reply like
+# "H8.213" FAILS the parse (clean miss -> re-ask/fail-loud) instead of silently truncating to
+# fcol=2,frow=1 and clicking the wrong sub-cell. Fine offsets are single digits by construction
+# (fine <= 9), so two fine digits is the only valid form.
 _REFINE_CELL_RE = re.compile(
-    r"([A-Z]{1,3})\s*([0-9]{1,4})\s*[._\-: ]\s*([0-9])\s*[._\-,: ]?\s*([0-9])", re.IGNORECASE)
+    r"([A-Z]{1,3})\s*([0-9]{1,4})\s*[._\-: ]\s*([0-9])\s*[._\-,: ]?\s*([0-9])(?!\s*[0-9])",
+    re.IGNORECASE)
 
 
 def parse_refine_cell(text: str, col_lo: int, n_cols: int, row_lo: int, n_rows: int,
