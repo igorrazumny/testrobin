@@ -751,6 +751,10 @@ def test_parse_refine_cell_roundtrip_and_bounds():
     assert gg.parse_refine_cell("", 6, 3, 6, 3, 4) is None
     # A 3rd fine digit must FAIL the parse (no silent truncation to a wrong sub-cell).
     assert gg.parse_refine_cell("H8.213", 6, 3, 6, 3, 4) is None
+    # Multiple DISTINCT valid cells are ambiguous -> None (matches parse_grid_cell policy);
+    # the same cell repeated collapses to one.
+    assert gg.parse_refine_cell("between H8.21 and H8.22", 6, 3, 6, 3, 4) is None
+    assert gg.parse_refine_cell("H8.21 H8.21", 6, 3, 6, 3, 4) == {"col": 7, "row": 7, "fcol": 2, "frow": 1}
 
 
 def test_refine_at_cell_attaches_in_frame_row_gutter():
@@ -799,3 +803,23 @@ def test_refine_at_cell_none_fails_not_crashes():
     out, res = _refine(model, _png(240, 260), 130, 130, 6, 7)
     assert not out.ok and out.fail and "refine" in out.fail
     assert out.pixel is None
+
+
+def test_ground_at_cell_prompt_carries_parent_label_from_col_grow():
+    # Integration: ground_at_cell -> _refine_at_cell must emit the parent label derived
+    # from (col, grow). A col/grow swap at the call site would surface here as a wrong label.
+    seen = {}
+
+    async def capture():
+        return _png(240, 260), 0
+    async def scroll(_d):
+        return ScrollOutcome(method="window", dx=0, dy=0, scroll_y=0)
+    async def call_model(msgs):
+        if _is_zoom(msgs):
+            seen["text"] = msgs[0]["content"][0]["text"]
+            return "C13.11"
+        return "{}"
+    res = _run(gg.ground_at_cell(capture, scroll, call_model, "the target", 2, 13, 20.0, 20.0, cfg=CFG))
+    assert res.ok and res.pixel is not None
+    assert "C13" in seen.get("text", "")          # col idx 2 -> 'C', grow 13 -> parent 'C13'
+    assert "M2" not in seen.get("text", "")        # a (col,grow)->(grow,col) swap would say 'M2'

@@ -444,8 +444,8 @@ def parse_refine_cell(text: str, col_lo: int, n_cols: int, row_lo: int, n_rows: 
     0-based coarse index (the model types the 1-based mosaic label; we subtract 1)."""
     if not text:
         return None
-    matches = list(_REFINE_CELL_RE.finditer(text))
-    for m in reversed(matches):
+    cells: dict = {}
+    for m in _REFINE_CELL_RE.finditer(text):
         try:
             col_idx = col_label_to_index(m.group(1).upper())
         except ValueError:
@@ -454,10 +454,14 @@ def parse_refine_cell(text: str, col_lo: int, n_cols: int, row_lo: int, n_rows: 
         fcol, frow = int(m.group(3)), int(m.group(4))
         if (col_lo <= col_idx < col_lo + n_cols and row_lo <= row_idx < row_lo + n_rows
                 and 0 <= fcol < fine and 0 <= frow < fine):
-            if trace is not None and m is not matches[-1]:
-                trace.append(f"refine: used non-last token {m.group(0)!r}")
-            return {"col": col_idx, "row": row_idx, "fcol": fcol, "frow": frow}
-    return None
+            cells[(col_idx, row_idx, fcol, frow)] = {
+                "col": col_idx, "row": row_idx, "fcol": fcol, "frow": frow}
+    # REQ-556: align with parse_grid_cell (REQ-555) — require EXACTLY ONE distinct valid
+    # cell. Multiple distinct cells (e.g. "between H8.21 and H8.22") are AMBIGUOUS -> None (fail
+    # loud / re-ask), never last-wins. A single answer repeated collapses to one.
+    if len(cells) != 1 and trace is not None and len(cells) > 1:
+        trace.append(f"refine: {len(cells)} distinct cells -> ambiguous, None")
+    return next(iter(cells.values())) if len(cells) == 1 else None
 
 
 def refine_cell_to_crop_px(cell: dict, col_lo: int, row_lo: int,
