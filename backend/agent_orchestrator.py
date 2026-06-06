@@ -431,6 +431,11 @@ _NAV_TOOLS = frozenset({"scroll", "wait"})
 # (one VERIFY → pass/fail, never a destructive retry), this is effectively a NAVIGATION
 # budget bounding runaway scrolling before the step's single mutating action (REQ-553).
 _STEP_MAX_CYCLES = max(1, int(os.getenv("STEP_MAX_CYCLES", "8")))  # >=1 (a 0/-1 override would empty the loop)
+# REQ-557: seconds to keep the live click marker on screen after a click before control
+# returns and the next (marker-clearing) capture fires — so a human watching the run actually SEES
+# where each click landed (the verify capture would otherwise erase it in a sub-second flash). Env-
+# tunable; set to 0 to disable the dwell (the marker still shows, just isn't held).
+_LIVE_MARKER_DWELL_S = max(0.0, float(os.getenv("LIVE_MARKER_DWELL_S", "1.0")))
 # px tolerance for treating two captures as the SAME accumulated view (REQ-554). Kept
 # SMALL — it only absorbs sub-pixel/rounding/devicePixelRatio noise at one scroll position; a
 # real scroll moves far more, so this can never swallow an intentional (even a few-px) move. NOT
@@ -2732,8 +2737,10 @@ async def _confirm_click_position(
             # 3. Brief pause for the page to actually render the marker before
             # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
             await asyncio.sleep(0.3)
-            # 4. Take a fresh screenshot showing the marker.
-            await ws_send({"type": "take_screenshot", "step": sub_step})
+            # 4. Take a fresh screenshot showing the marker. REQ-557: keep_marker=True opts this
+            # capture OUT of the unconditional marker-clear — the REQ-052 confirm loop DELIBERATELY
+            # screenshots its own marker for the model to confirm, so it must NOT be cleared here.
+            await ws_send({"type": "take_screenshot", "step": sub_step, "keep_marker": True})
             ss_data = await _wait_for_message(
                 "screenshot_result", sub_step, ws_receive_queue, timeout=15, run=run)
             if ss_data is None:
@@ -3317,10 +3324,32 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # and the persisting-reticle failure mode cannot recur. Drain the marker_result so the ack
         # never lingers in the queue; never let a marker hiccup affect the click status.
         try:
+            # _build_show_marker_msg(sub_step, css_x, css_y, step_intent, round_idx): step_intent is
+            # unused (REQ-518), round_idx 0 selects the v0 marker (red ring + crosshair).
             await ws_send(_build_show_marker_msg(iteration, x, y, "", 0))
-            await _wait_for_message("marker_result", iteration, ws_receive_queue, timeout=3, run=run)
+            # `iteration` is a unique monotonic counter, so this only ever drains THIS click's ack
+            # (never a prior step's) — no cross-iteration stale consumption. Short 1s
+            # timeout: the ack normally returns in <100ms; bound the wasted wait to ~1s
+            # (not 3s) if the extension never acks (page transition / ws drop).
+            _mk = await _wait_for_message("marker_result", iteration, ws_receive_queue,
+                                          timeout=1, run=run)
+            if _mk is None:
+                # Surface a missing ack at WARNING, not silently — a systemic marker
+                # failure would otherwise be invisible and defeat this visibility feature.
+                logger.warning("REQ-557 iter %d: live-marker ack missing (extension may not have "
+                               "rendered the marker)", iteration)
+            # Hold the marker on screen long enough for a human to see it before the next
+            # capture (e.g. the VERIFY screenshot) unconditionally clears it.
+            if _LIVE_MARKER_DWELL_S > 0:
+                await asyncio.sleep(_LIVE_MARKER_DWELL_S)
+        except asyncio.CancelledError:
+            # NEVER swallow cancellation in async code — re-raise so run abort / shutdown
+            # propagates cleanly. Only genuine marker errors are downgraded to non-fatal below.
+            raise
         except Exception as exc:
-            logger.debug("REQ-557 live marker send failed (non-fatal): %s", exc)
+            # Non-fatal (never affect the click status) but LOUD: a marker failure is a
+            # real signal, not debug noise.
+            logger.warning("REQ-557 iter %d: live-marker send failed (non-fatal): %s", iteration, exc)
         status = result.get("data", {}).get("status", "unknown") if result else "timeout"
         return status
 

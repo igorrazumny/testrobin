@@ -86,12 +86,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   // --- Vision-based coordinate actions (V2) ---
 
   if (msg.type === "take_screenshot") {
-    // REQ-557: GUARANTEED CLEAR. Unconditionally remove any live click marker BEFORE capturing,
-    // and wait for a repaint (double requestAnimationFrame) so the removal is in the captured
-    // frame. This is what makes the live marker (REQ-557) safe to re-enable: the model's
-    // screenshot can NEVER contain a marker regardless of whether a hide_marker was sent or raced
-    // — closing the REQ-544 persisting-reticle failure mode at the capture, not via a matched hide.
-    _trRemoveMarkerHard();
+    // REQ-557: GUARANTEED CLEAR. By default, unconditionally remove any live click marker BEFORE
+    // capturing, and wait for a repaint (double requestAnimationFrame) so the removal is in the
+    // captured frame. This makes the live marker safe to re-enable: a model-facing screenshot can
+    // NEVER contain a marker regardless of whether a hide_marker was sent or raced — closing the
+    // REQ-544 persisting-reticle failure mode at the capture, not via a matched hide.
+    //
+    // EXCEPTION (REQ-557): a capture that sets `keep_marker: true` is left untouched. The
+    // REQ-052 confirm loop DELIBERATELY screenshots its own marker for the model to confirm, so
+    // clearing it there would break that path (REQ-557 criterion 4 — no confirm-path regression).
+    const _keep = (msg.keep_marker === true);
+    if (!_keep) _trRemoveMarkerHard();
     const _doCapture = () => {
       requestScreenshot().then((screenshot) => {
         const viewport = {
@@ -109,7 +114,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         });
       });
     };
-    requestAnimationFrame(() => requestAnimationFrame(_doCapture));
+    // Double-rAF only when we cleared (so the removal is painted before capture); keep-marker
+    // captures snapshot immediately.
+    if (_keep) _doCapture();
+    else requestAnimationFrame(() => requestAnimationFrame(_doCapture));
     sendResponse({ source: "content", type: "screenshot_ack" });
     return true;
   }
