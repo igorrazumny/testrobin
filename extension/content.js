@@ -115,9 +115,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       });
     };
     // Double-rAF only when we cleared (so the removal is painted before capture); keep-marker
-    // captures snapshot immediately.
-    if (_keep) _doCapture();
-    else requestAnimationFrame(() => requestAnimationFrame(_doCapture));
+    // captures snapshot immediately. REQ-557: rAF is PAUSED in a backgrounded tab, so guard
+    // the cleared path with a setTimeout fallback (fires _doCapture exactly once) — the capture
+    // must never hang waiting for a paint that won't come.
+    if (_keep) {
+      _doCapture();
+    } else {
+      let _fired = false;
+      const _go = () => { if (!_fired) { _fired = true; _doCapture(); } };
+      requestAnimationFrame(() => requestAnimationFrame(_go));
+      setTimeout(_go, 250);
+    }
     sendResponse({ source: "content", type: "screenshot_ack" });
     return true;
   }

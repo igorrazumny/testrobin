@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TestRobin",
-  "version": "0.1.0.30",
+  "version": "0.1.0.31",
   "update_url": "https://storage.googleapis.com/xrobin-extension-updates/updates.xml",
   "description": "Purpose-built AI test runner for a pharma manufacturing demo.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA1reiojvw6M8Jax071G2gJrTVegkDmddKPLq0lgiVox4yrZYZLrZiuOMQd7zL7zvAtInGfXbSwwpt2gvhy3CZowP8Jvhmapnu/UuaEA3csql3Hv9+F0irP5Y1GaA4bMwhTHblOG1S66XxG3JkMaF8U4pKfZYCotcXbgUbBwnzd/EXchB1mvTJ2mmYnAlhISJm8fuifCHXKLBO47meSnxdtG6Sy4SVurHKCcz1KhTBy3w/NWj2gaSRnoGqeSyE8cvOCJY2xRJHyQn96gjHQYIZ0IofY7NBO/TmuA2z9WQQgSUs8kGiBhW1pPAsEBbSe+csMVpiLDwnfkSU4gEduYf29QIDAQAB",

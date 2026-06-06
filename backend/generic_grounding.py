@@ -65,6 +65,13 @@ DEFAULTS: dict = {
     # SKIP-NUMBERED fine grid (fine_per_coarse below), ask the SAME model for the precise
     # cell. NEVER pixels — the model only names grid cells; we click the fine cell's center.
     "zoom_cells_half": 1.5,
+    # REQ-556 (agent-located-cell refine, _refine_at_cell): a TIGHTER, ASYMMETRIC crop than the
+    # legacy zoom_cells_half. The agent already located the cell, so the refine doesn't need a wide
+    # ±1.5-cell search window — that just gives the model ~12x12 fine cells to miscount (the step-3
+    # "Clear form" sub-row mispick). Vertically tight (target row dominates → sub-row unambiguous);
+    # horizontally a bit wider (a target can straddle a neighbor column, e.g. "Clear form" over I/J).
+    "refine_cells_half_x": 1.0,
+    "refine_cells_half_y": 0.65,
     # REQ-552: each coarse Level-1 cell owns this many fine sub-cells per axis in
     # the zoom (cell_w/cell_h ≈ 171px coarse → ~43px fine ≈ a matrix checkbox).
     # Must be <= 9 (the sub-digit stays under the tens place of the skip label).
@@ -825,9 +832,17 @@ async def _refine_at_cell(call_model: ModelFn, frame: bytes, vx: float, vy: floa
     gutter. `col` is 0-based; `grow` is the 1-based mosaic row label of the agent's cell."""
     im = Image.open(io.BytesIO(frame)).convert("RGB")
     W, H = im.size
-    half = _cfg(cfg, "zoom_cells_half")
     fine = _cfg(cfg, "fine_per_coarse")
-    hw, hh = cell_w * half, cell_h * half
+    # REQ-556 precision fix (step-3 "Clear form" clicked ~140px low: the model picked fine sub-row 3
+    # when the target was at sub-row 1). The agent ALREADY located the cell, so the refine only needs
+    # a TIGHT neighborhood — a wide ±1.5-cell crop (the legacy _zoom_refine value) shows ~3x3 coarse
+    # cells = ~12x12 fine cells, and the model miscounts which sub-row the target is in. Use a TIGHTER,
+    # ASYMMETRIC neighborhood: the target row dominates vertically (so the sub-row is unambiguous)
+    # while keeping enough horizontal width for a target that spans into a neighbor column (e.g.
+    # "Clear form" straddles I/J). Separate from _zoom_refine's zoom_cells_half (legacy path unchanged).
+    half_x = _cfg(cfg, "refine_cells_half_x")
+    half_y = _cfg(cfg, "refine_cells_half_y")
+    hw, hh = cell_w * half_x, cell_h * half_y
     cx0, cy0 = max(0, int(vx - hw)), max(0, int(vy - hh))
     cx1, cy1 = min(W, int(vx + hw)), min(H, int(vy + hh))
     crop = im.crop((cx0, cy0, cx1, cy1))
