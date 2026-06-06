@@ -369,3 +369,33 @@ def test_req554_grid_act_tile_uses_shared_reference_width_not_own():
     assert ImageChops.difference(
         Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
         Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is None
+
+
+# ── REQ-555: orchestrator routing — ground AT the agent-located cell vs legacy path ──
+# Covers the wiring branch (`_g555 = _req555_locate(...)`) that the unit tests for
+# ground_at_cell in test_generic_grounding.py cannot reach: parse the tool arg, require a
+# mosaic anchor, and map the cell to the shared-grid (col, grow, cell_w, cell_h).
+
+def test_req555_locate_routes_named_cell_to_ground_at_cell():
+    # anchor view 240w x 260h, 12 cols x 13 rows -> cell_w=20, cell_h=20. cell "H15": H=7.
+    anchor = (260, 240)                                   # (img_h, img_w) — chronological 1st view
+    out = ao._req555_locate({"cell": "H15", "description": "Rarely in BCSQLS"}, anchor)
+    assert out is not None
+    col, grow, cw, ch = out
+    assert (col, grow) == (7, 15)
+    assert cw == 240 / ao.GG_DEFAULTS["coarse_cols"]      # shared anchor grid scale
+    assert ch == 260 / ao.GG_DEFAULTS["coarse_rows"]
+
+
+def test_req555_locate_no_cell_uses_legacy_path():
+    # criterion 6: a click WITHOUT a named cell -> None -> caller runs legacy ground_target.
+    assert ao._req555_locate({"description": "Submit"}, (260, 240)) is None
+
+
+def test_req555_locate_unusable_cell_or_no_anchor_returns_none():
+    # an unparseable / out-of-range cell, or no mosaic anchor yet, -> None (caller logs loudly
+    # and falls back — never silently routes a malformed cell into ground_at_cell).
+    assert ao._req555_locate({"cell": "garbage"}, (260, 240)) is None
+    assert ao._req555_locate({"cell": "ZZ9"}, (260, 240)) is None      # col out of [0,12)
+    assert ao._req555_locate({"cell": "H15"}, None) is None            # no anchor
+    assert ao._req555_locate({}, (260, 240)) is None

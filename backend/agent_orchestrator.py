@@ -577,6 +577,29 @@ def _act_user_content(tiles: dict, safe_step: str, anchor: tuple) -> list[dict]:
             "url": f"data:image/png;base64,{_img}", "detail": "high"}})
     return content
 
+
+def _req555_locate(tool_args, act_anchor: tuple | None) -> tuple | None:
+    """REQ-555: if a click carries an agent-located mosaic CELL (column letter + global row, e.g.
+    "H15"), map it to (col, grow, cell_w, cell_h) on the SHARED anchor grid so the orchestrator
+    can ground AT that cell (no re-exploration) instead of running ground_target's navigation.
+    Returns None when there is NO usable cell — no `cell` arg, an unparseable/out-of-range cell,
+    or no mosaic anchor yet — in which case the caller uses the legacy path (and logs loudly when
+    a cell WAS supplied but is unusable, so a malformed cell never SILENTLY degrades to the re-
+    exploring path). cell_w/cell_h come from the chronological anchor view (REQ-554 grid scale).
+    Pure + unit-testable (covers the orchestrator routing branch)."""
+    if act_anchor is None:
+        return None
+    cell = parse_grid_cell(tool_args.get("cell") if isinstance(tool_args, dict) else None,
+                           GG_DEFAULTS["coarse_cols"])
+    if cell is None:
+        return None
+    col, grow = cell
+    anchor_h, anchor_w = act_anchor
+    return (col, grow,
+            anchor_w / GG_DEFAULTS["coarse_cols"],
+            anchor_h / GG_DEFAULTS["coarse_rows"])
+
+
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
 CURRENT STEP:
@@ -1404,14 +1427,21 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # SHARED grid the mosaic used: cell_h/cell_w from the chronological anchor view
                     # (REQ-554 math). A click WITHOUT a cell (a simple, single-view target) keeps
                     # the legacy ground_target navigation (criterion 6).
-                    _g555 = (parse_grid_cell(tool_args.get("cell"), GG_DEFAULTS["coarse_cols"])
-                             if act_anchor is not None else None)
+                    _g555 = _req555_locate(tool_args, act_anchor)
+                    _cell_arg = (tool_args.get("cell")
+                                 if isinstance(tool_args, dict) else None)
+                    if _cell_arg and _g555 is None:
+                        # No Silent Defaults: the agent TRIED to name a cell but it is unusable
+                        # (unparseable / out of range, or no mosaic anchor yet). Falling back to
+                        # ground_target re-runs the navigation that can re-ground the header (the
+                        # exact REQ-555 bug), so make the degrade LOUD — never a silent fallback.
+                        logger.warning("REQ-555 step %d: agent supplied cell=%r but it is "
+                                       "unusable (unparseable/out-of-range or no mosaic anchor) — "
+                                       "falling back to ground_target navigation (may re-explore)",
+                                       step_idx + 1, _cell_arg)
                     try:
                         if _g555 is not None:
-                            _g555_col, _g555_row = _g555
-                            _anchor_h, _anchor_w = act_anchor
-                            _g555_ch = _anchor_h / GG_DEFAULTS["coarse_rows"]
-                            _g555_cw = _anchor_w / GG_DEFAULTS["coarse_cols"]
+                            _g555_col, _g555_row, _g555_cw, _g555_ch = _g555
                             logger.info("REQ-555 step %d ground AT agent-located cell "
                                         "col=%d row=%d (cell_wh=%.1f,%.1f) — no re-exploration",
                                         step_idx + 1, _g555_col, _g555_row, _g555_cw, _g555_ch)

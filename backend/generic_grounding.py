@@ -668,10 +668,22 @@ async def ground_at_cell(capture: CaptureFn, scroll: ScrollFn, call_model: Model
     # Stale-cur drift: vy is against the FRAME's scrollY, so a shift between
     # the in-view decision and the capture is reflected; a row that left the frame -> fail loud.
     vy = abs_y - fsy
+    # scrollX is intentionally omitted: this is a VERTICAL mosaic (document scroll is vertical;
+    # the continuous grid's columns carry no scroll offset) — vx == abs_x EXACTLY mirrors
+    # ground_target (line: `abs_x = (col + 0.5) * cell_w; vx = abs_x`). The capture contract
+    # returns (png, scrollY) only — there is no scrollX to subtract here or in ground_target.
     vx = abs_x
     if not (0 <= vy < vh):
         res.fail = (f"REQ-555: agent-located row not in frame after positioning "
                     f"(vy={vy:.0f}, vh={vh}) — fail loud")
+        return res
+    # Symmetry with the vy check: a vx outside the frame means the column is not in
+    # this viewport — under the vertical-mosaic assumption it should always be in range (col <
+    # ccols and cell_w == anchor_w/ccols), so out-of-range signals a horizontal-scroll layout
+    # this path does not support. Fail loud rather than zoom an empty/edge region.
+    if not (0 <= vx < vw):
+        res.fail = (f"REQ-555: agent-located column not in frame (vx={vx:.0f}, vw={vw}) — fail "
+                    f"loud (vertical-mosaic assumption; horizontal scroll unsupported on this path)")
         return res
     return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg,
                               fsy=int(fsy))
