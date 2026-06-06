@@ -33,6 +33,7 @@ from backend.inference_provider import call_chat as _provider_call_chat
 from backend.grid_grounding import locate_click_target  # REQ-542 grid-select grounding
 from backend.generic_grounding import (  # REQ-545 continuous-grid generic grounder
     DEFAULTS as GG_DEFAULTS, GroundedClick, _grid_tile, ground_target,
+    ground_at_cell, parse_grid_cell,  # REQ-555: ground at the agent-located mosaic cell
     scroll_outcome_from_result, scroll_x_from_capture, scroll_y_from_capture,
 )
 from backend.grid_render import b64_png  # REQ-554 mosaic tile encode
@@ -309,6 +310,7 @@ TOOLS = [
                     "x": {"type": "integer", "description": "X coordinate in SCREENSHOT pixel space (REQ-048 — coordinates match the image you are looking at, not browser viewport)"},
                     "y": {"type": "integer", "description": "Y coordinate in SCREENSHOT pixel space (REQ-048)"},
                     "description": {"type": "string", "description": "What you're clicking"},
+                    "cell": {"type": "string", "description": "REQ-555: for a target in a MATRIX or TABLE, the grid CELL you read for it on the mosaic — column letter + global row number, e.g. \"H15\". Grounding then refines AT the cell you already located instead of re-searching the page. Omit for a simple, fully-visible target."},
                 },
                 "required": ["x", "y", "description"],
             },
@@ -491,6 +493,7 @@ CURRENT STEP:
 RULES:
 - Take exactly ONE action toward this step, then stop. Do not try to verify it — that happens separately.
 - To click something, call click(description="<the thing>"). Your click is GRID-RESOLVED to the exact pixel from your description — you do NOT need pixel-perfect coordinates; describe the target clearly (include its row + column/label for a matrix or table).
+- For a target in a MATRIX or TABLE (identified by BOTH a row AND a column), ALSO pass cell="<column letter><global row number>" — the grid cell you read for that target on the mosaic (e.g. if the BCSQLS row × the Rarely column meet at column H, row 15, pass cell="H15"). You read the column letter from the header and the row number from the grid; naming the cell makes the click land EXACTLY where you located it. You already did the correlation — commit to it with the cell.
 - To type, call type_text(text="<exact text>", description="<the field>"). Type the EXACT text; do not substitute.
 - If you cannot YET see everything you need to identify the target, call scroll(direction) to ADD another screenshot to the mosaic — your previous screenshots are KEPT, so scrolling never loses what you already saw. Use it to bring the missing part (the column header, or the target row) into the mosaic; then click once you can identify the cell. Do NOT scroll back and forth — each new view is added to what you already have.
 - If the page is loading, call wait(seconds).
@@ -573,6 +576,76 @@ def _act_user_content(tiles: dict, safe_step: str, anchor: tuple) -> list[dict]:
         content.append({"type": "image_url", "image_url": {
             "url": f"data:image/png;base64,{_img}", "detail": "high"}})
     return content
+
+
+def _req555_locate(tool_args, act_anchor: tuple | None) -> tuple | None:
+    """REQ-555: if a click carries an agent-located mosaic CELL (column letter + global row, e.g.
+    "H15"), map it to (col, grow, cell_w, cell_h) on the SHARED anchor grid so the orchestrator
+    can ground AT that cell (no re-exploration) instead of running ground_target's navigation.
+    Returns None when there is NO usable cell — no `cell` arg, an unparseable/out-of-range cell,
+    or no mosaic anchor yet — in which case the caller uses the legacy path (and logs loudly when
+    a cell WAS supplied but is unusable, so a malformed cell never SILENTLY degrades to the re-
+    exploring path). cell_w/cell_h come from the chronological anchor view (REQ-554 grid scale).
+    Pure + unit-testable (covers the orchestrator routing branch)."""
+    if act_anchor is None:
+        return None
+    cell = parse_grid_cell(tool_args.get("cell") if isinstance(tool_args, dict) else None,
+                           GG_DEFAULTS["coarse_cols"])
+    if cell is None:
+        return None
+    col, grow = cell
+    anchor_h, anchor_w = act_anchor
+    return (col, grow,
+            anchor_w / GG_DEFAULTS["coarse_cols"],
+            anchor_h / GG_DEFAULTS["coarse_rows"])
+
+
+async def _reask_act_cell(messages: list, step_tools, bad_cell, act_anchor: tuple | None,
+                          step_label: str) -> tuple | None:
+    """REQ-555 (2026-06-06): the agent named a matrix CELL but it was unusable. Re-ask the
+    ACT model ONCE for a valid grid cell (a forgiving
+    re-ask, NOT a hard fail on the first bad reply, and NOT a silent fallback to ground_target's
+    re-exploration which is the exact bug REQ-555 fixes), then map it via _req555_locate. Returns
+    the located (col, grow, cell_w, cell_h) tuple on success, or None — in which case the caller
+    fails loud (criterion 5: no silent wrong-cell click). Reuses the same provider dispatch +
+    tolerant arg parser as the main ACT call so the re-ask behaves identically."""
+    # OpenAI message-sequence safety: build the re-ask from ONLY the system + user
+    # turns (the step text + the mosaic images), dropping any assistant/tool turns. Appending a
+    # user message right after an assistant `tool_calls` turn WITHOUT an intervening tool result
+    # is an HTTP 400. The ACT loop currently passes [system, user] (no assistant turn), but
+    # filtering makes this robust if that ever changes.
+    clarify = [m for m in messages if m.get("role") in ("system", "user")]
+    clarify = clarify + [{"role": "user", "content": (
+        f"Your click named cell={bad_cell!r}, which is not a valid grid cell. Name the cell as a "
+        f"column LETTER followed by the GLOBAL ROW NUMBER you read on the grid (for example "
+        f"\"H15\"): the column letter from the header, the row number from the target row. Re-issue "
+        f"the SAME click with a valid cell.")}]
+
+    def _call():
+        r = _provider_call_chat("agent", clarify, tools=step_tools,
+                                max_completion_tokens=500, timeout=60)
+        r.raise_for_status()
+        return r.json()
+    try:
+        data = await asyncio.to_thread(_call)
+    except Exception as exc:
+        logger.warning("%s REQ-555 cell re-ask call failed: %s", step_label, exc)
+        return None
+    tcs = (data.get("choices", [{}])[0].get("message", {}) or {}).get("tool_calls", []) or []
+    if not tcs:
+        logger.info("%s REQ-555 cell re-ask returned no tool call", step_label)
+        return None
+    tc = tcs[0]
+    if tc.get("function", {}).get("name") != "click":
+        # A re-ask that returns a non-click tool (e.g. scroll) carries no cell — don't
+        # try to map it; fail loud upstream.
+        logger.info("%s REQ-555 cell re-ask returned %r, not click", step_label,
+                    tc.get("function", {}).get("name"))
+        return None
+    args = _parse_tool_args_tolerant(
+        tc.get("function", {}).get("arguments", "") or "") or {}
+    return _req555_locate(args, act_anchor)
+
 
 VERIFY_PROMPT = """You are verifying ONE test step. You see the screenshot AFTER the action was taken.
 
@@ -1390,8 +1463,58 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # hand-off (`_grefine`/locate_click_target) is GONE. Precision now
                     # comes from the Level-2 grid ZOOM inside ground_target, which uses
                     # the same `_gcall` model — no separate pixel grounder.
+                    #
+                    # REQ-555: if the agent NAMED the target's CELL on its accumulated mosaic
+                    # grid (column letter + global row), ground AT that cell — the agent already
+                    # navigated + correlated the row and column header across views (REQ-554), so
+                    # grounding only REFINES (a Level-2 zoom at the located cell) and never re-
+                    # explores/re-derives the row. That re-derivation is exactly the step-9 bug
+                    # (the grounder scrolled back to the headers and grounded the header's own
+                    # cell, not the target row). The cell maps to a document position on the SAME
+                    # SHARED grid the mosaic used: cell_h/cell_w from the chronological anchor view
+                    # (REQ-554 math). A click WITHOUT a cell (a simple, single-view target) keeps
+                    # the legacy ground_target navigation (criterion 6).
+                    _g555 = _req555_locate(tool_args, act_anchor)
+                    _cell_arg = (tool_args.get("cell")
+                                 if isinstance(tool_args, dict) else None)
+                    if _cell_arg and _g555 is None:
+                        # REQ-555 (2026-06-06): the agent TRIED to name a matrix cell but it
+                        # is unusable (unparseable / out of range). Do NOT fall back to
+                        # ground_target — its re-exploration can re-ground the column header
+                        # instead of the row (the exact step-9 bug REQ-555 fixes). Re-ask the ACT
+                        # model ONCE for a valid cell; if it
+                        # is STILL unusable, FAIL LOUD (criterion 5: no silent wrong-cell click).
+                        logger.warning("REQ-555 step %d: agent cell=%r unusable — re-asking once",
+                                       step_idx + 1, _cell_arg)
+                        _g555 = await _reask_act_cell(messages, step_tools, _cell_arg,
+                                                      act_anchor, f"step {step_idx + 1}")
+                        if _g555 is None:
+                            logger.info("REQ-555 step %d: cell still unusable after re-ask "
+                                        "-> fail loud", step_idx + 1)
+                            _record_step(
+                                run, step_idx, step_text[:40], tool_args,
+                                StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                verification_method="grid_unverified",
+                                marker_screenshot_b64=last_marker_b64)
+                            _pad_remaining_steps(run, StepStatus.FAILED,
+                                                 on_step_complete, last_screenshot_b64)
+                            run.status = RunStatus.ABORTED
+                            run.status_message = (
+                                f"Step {step_idx + 1}: REQ-555 agent named an invalid grid cell "
+                                f"({_cell_arg!r}) and the re-ask did not yield a valid one")
+                            step_done = True
+                            break
                     try:
-                        gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
+                        if _g555 is not None:
+                            _g555_col, _g555_row, _g555_cw, _g555_ch = _g555
+                            logger.info("REQ-555 step %d ground AT agent-located cell "
+                                        "col=%d row=%d (cell_wh=%.1f,%.1f) — no re-exploration",
+                                        step_idx + 1, _g555_col, _g555_row, _g555_cw, _g555_ch)
+                            gclick = await ground_at_cell(
+                                _gcap, _gscroll, _gcall, generic_target,
+                                _g555_col, _g555_row, _g555_cw, _g555_ch)
+                        else:
+                            gclick = await ground_target(_gcap, _gscroll, _gcall, generic_target)
                     except asyncio.CancelledError:
                         raise
                     except asyncio.TimeoutError:

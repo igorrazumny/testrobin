@@ -369,3 +369,131 @@ def test_req554_grid_act_tile_uses_shared_reference_width_not_own():
     assert ImageChops.difference(
         Image.open(_io.BytesIO(_b64.b64decode(a))).convert("RGB"),
         Image.open(_io.BytesIO(_b64.b64decode(b))).convert("RGB")).getbbox() is None
+
+
+# ── REQ-555: orchestrator routing — ground AT the agent-located cell vs legacy path ──
+# Covers the wiring branch (`_g555 = _req555_locate(...)`) that the unit tests for
+# ground_at_cell in test_generic_grounding.py cannot reach: parse the tool arg, require a
+# mosaic anchor, and map the cell to the shared-grid (col, grow, cell_w, cell_h).
+
+def test_req555_locate_routes_named_cell_to_ground_at_cell():
+    # anchor view 240w x 260h, 12 cols x 13 rows -> cell_w=20, cell_h=20. cell "H15": H=7.
+    anchor = (260, 240)                                   # (img_h, img_w) — chronological 1st view
+    out = ao._req555_locate({"cell": "H15", "description": "Rarely in BCSQLS"}, anchor)
+    assert out is not None
+    col, grow, cw, ch = out
+    assert (col, grow) == (7, 15)
+    assert cw == 240 / ao.GG_DEFAULTS["coarse_cols"]      # shared anchor grid scale
+    assert ch == 260 / ao.GG_DEFAULTS["coarse_rows"]
+
+
+def test_req555_locate_no_cell_uses_legacy_path():
+    # criterion 6: a click WITHOUT a named cell -> None -> caller runs legacy ground_target.
+    assert ao._req555_locate({"description": "Submit"}, (260, 240)) is None
+
+
+def test_req555_locate_unusable_cell_or_no_anchor_returns_none():
+    # an unparseable / out-of-range cell, or no mosaic anchor yet, -> None (caller logs loudly
+    # and falls back — never silently routes a malformed cell into ground_at_cell).
+    assert ao._req555_locate({"cell": "garbage"}, (260, 240)) is None
+    assert ao._req555_locate({"cell": "ZZ9"}, (260, 240)) is None      # col out of [0,12)
+    assert ao._req555_locate({"cell": "H15"}, None) is None            # no anchor
+    assert ao._req555_locate({}, (260, 240)) is None
+
+
+# ── REQ-555: bounded re-ask on an unusable cell (2026-06-06 — re-ask then fail loud) ──
+# When the agent names a matrix cell that doesn't parse, the orchestrator re-asks the ACT model
+# ONCE for a valid cell (never falls back to ground_target's re-exploration) and fails loud if
+# the re-ask still yields nothing usable.
+
+import asyncio as _asyncio
+
+
+def _provider_reply(arguments: str):
+    class _R:
+        status_code = 200
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"choices": [{"message": {"tool_calls": [
+                {"function": {"name": "click", "arguments": arguments}}]}}]}
+    return _R()
+
+
+def test_req555_reask_maps_corrected_cell(monkeypatch):
+    # the re-ask model returns a corrected click(cell="H15") -> mapped to the located tuple.
+    monkeypatch.setattr(ao, "_provider_call_chat",
+                        lambda *a, **k: _provider_reply('{"cell":"H15","description":"x"}'))
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out == (7, 15, 240 / ao.GG_DEFAULTS["coarse_cols"], 260 / ao.GG_DEFAULTS["coarse_rows"])
+
+
+def test_req555_reask_still_bad_returns_none(monkeypatch):
+    # re-ask STILL returns an unusable cell -> None -> caller fails loud (no ground_target fallback).
+    monkeypatch.setattr(ao, "_provider_call_chat",
+                        lambda *a, **k: _provider_reply('{"cell":"nope","description":"x"}'))
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None
+
+
+def test_req555_reask_no_tool_call_returns_none(monkeypatch):
+    # re-ask returns no tool call (model emitted prose) -> None -> fail loud.
+    class _R:
+        status_code = 200
+        def raise_for_status(self):
+            pass
+        def json(self):
+            return {"choices": [{"message": {"content": "I am not sure", "tool_calls": []}}]}
+    monkeypatch.setattr(ao, "_provider_call_chat", lambda *a, **k: _R())
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None
+
+
+def test_req555_reask_non_click_tool_returns_none(monkeypatch):
+    # A re-ask that returns a non-click tool (e.g. scroll) carries no cell -> None.
+    def _scroll_reply(*a, **k):
+        class _R:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"choices": [{"message": {"tool_calls": [
+                    {"function": {"name": "scroll", "arguments": '{"direction":"down"}'}}]}}]}
+        return _R()
+    monkeypatch.setattr(ao, "_provider_call_chat", _scroll_reply)
+    out = _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell([{"role": "user", "content": "x"}], ao.ACT_TOOLS,
+                           "garbage", (260, 240), "step 9"))
+    assert out is None
+
+
+def test_req555_reask_drops_assistant_turns_for_openai_safety(monkeypatch):
+    # The re-ask must not forward an assistant tool_calls turn (orphan -> HTTP 400).
+    seen = {}
+
+    def _capture(*a, **k):
+        seen["messages"] = a[1] if len(a) > 1 else k.get("messages")
+        class _R:
+            status_code = 200
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return {"choices": [{"message": {"tool_calls": [
+                    {"function": {"name": "click", "arguments": '{"cell":"H15"}'}}]}}]}
+        return _R()
+    monkeypatch.setattr(ao, "_provider_call_chat", _capture)
+    msgs = [{"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": None,
+             "tool_calls": [{"function": {"name": "click", "arguments": "{}"}}]}]
+    _asyncio.new_event_loop().run_until_complete(
+        ao._reask_act_cell(msgs, ao.ACT_TOOLS, "garbage", (260, 240), "step 9"))
+    roles = [m["role"] for m in seen["messages"]]
+    assert "assistant" not in roles            # orphan tool_calls turn dropped
+    assert roles[-1] == "user"                 # ends on the clarification (no HTTP 400)

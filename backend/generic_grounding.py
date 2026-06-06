@@ -298,6 +298,34 @@ def _parse_cell(s: str, ccols: int, row_lo: int, row_hi: int) -> tuple[int, int]
     return None
 
 
+def parse_grid_cell(s: str | None, ccols: int) -> tuple[int, int] | None:
+    """REQ-555: parse the cell the AGENT names on its accumulated mosaic continuous grid —
+    a column-letter + global-row token like "H15" -> (col_idx 0-based, global_row 1-based).
+    Unlike `_parse_cell` there is NO row_lo/row_hi window: the agent may name any global row
+    it saw ACROSS the mosaic (a row that is not in the single current frame), so we validate
+    only col in [0, ccols) and row >= 1 and let the reposition fail loud if the row is bogus.
+    None on junk/out-of-range (caller falls back to the legacy navigation path)."""
+    if not s:
+        return None
+    matches = re.findall(r"\b([A-Z]{1,3})\s*([0-9]{1,4})\b", str(s).upper())
+    if not matches:
+        return None
+    # Collect every in-range cell-like token. "First match wins" is a classic LLM
+    # failure mode — a chatty `cell="see A1, click H15"` would otherwise ground the WRONG token.
+    # Require exactly ONE distinct in-range cell; multiple distinct tokens are AMBIGUOUS -> None
+    # so the caller re-asks rather than guessing. (A single answer repeated is still one.)
+    cells = set()
+    for col_s, row_s in matches:
+        try:
+            col = col_label_to_index(col_s)
+        except ValueError:
+            continue
+        grow = int(row_s)
+        if 0 <= col < ccols and grow >= 1:
+            cells.add((col, grow))
+    return next(iter(cells)) if len(cells) == 1 else None
+
+
 def parse_nav(text: str, ccols: int, row_lo: int, row_hi: int) -> NavDecision | None:
     """Parse the model's nav reply into a NavDecision, or None for junk.
 
@@ -598,6 +626,78 @@ async def ground_target(capture: CaptureFn, scroll: ScrollFn, call_model: ModelF
 
     res.fail = f"navigation cap ({max_nav}) reached without grounding — fail loud"
     return res
+
+
+async def ground_at_cell(capture: CaptureFn, scroll: ScrollFn, call_model: ModelFn,
+                         target: str, col: int, grow: int, cell_w: float, cell_h: float,
+                         cfg: dict | None = None) -> GroundedClick:
+    """REQ-555: ground a click at the cell the AGENT already located on its accumulated
+    mosaic (REQ-554) — grounding REFINES, it does NOT re-discover. The agent did the hard
+    correlation (read a column header in one view, the target row in another) and named the
+    single global CELL; this path USES that and never re-derives the row/column (which is
+    exactly where the two halves get separated and one is lost — the step-9 header-not-row
+    bug). `col` is 0-based, `grow` 1-based global row; `cell_w`/`cell_h` are the mosaic's
+    SHARED grid scale (the anchor view size / coarse cols|rows), so the cell maps to the SAME
+    absolute document position the agent read off the grid. We map cell -> document (vx,vy),
+    bring the row into the live frame if needed (directional reposition — REUSING the agent's
+    location, not searching), then run the REQ-552 Level-2 ZOOM for the precise pixel. The
+    `_ask_nav` multi-tile re-discovery of `ground_target` is NOT in this path (criteria 1-2);
+    grounding only adds pixel precision (criterion 3). Fails loud on a missing scrollY, a
+    row that cannot be brought into frame, or a row off-frame after positioning (criterion 5)."""
+    res = GroundedClick()
+    eps = _cfg(cfg, "dedup_epsilon_px")
+    budget = _cfg(cfg, "max_nav")
+    png, sy = await capture()
+    vw, vh = Image.open(io.BytesIO(png)).size
+    if sy is None:
+        # No Silent Defaults: the agent's row is a GLOBAL (absolute-document) row; without the
+        # live frame's scrollY we cannot tell whether it is in view or place the zoom. Fail loud.
+        res.fail = ("REQ-555: first capture returned no scrollY — cannot place the agent's "
+                    "located cell on absolute document-Y (fail loud, no silent default)")
+        return res
+    cur = int(sy)
+    abs_y = (grow - 0.5) * cell_h               # document-Y center of the agent's cell
+    abs_x = (col + 0.5) * cell_w                # document-X center (vertical mosaic: no x scroll)
+    res.trace.append(f"REQ-555 cell=(col{col},row{grow}) -> abs=({abs_x:.0f},{abs_y:.0f}) "
+                     f"cell_wh=({cell_w:.1f},{cell_h:.1f}) cur={cur} vh={vh}")
+    if cur <= abs_y < cur + vh:
+        fpng, fsy = png, cur                    # the row is already in the just-captured live frame
+    else:
+        reached, cur, frame, _left = await _reposition_to(
+            scroll, capture, abs_y, vh, cur, eps, budget, res.trace)
+        if not reached:
+            res.fail = ("REQ-555: could not bring the agent-located cell into view "
+                        "(scroll budget exhausted, document end, or inner-container scroll)")
+            return res
+        fpng, _fsy = frame
+        fsy = int(_fsy) if _fsy is not None else cur
+    # Stale-dim: the bounds checks AND the zoom run on the FINAL frame (fpng), which
+    # after a reposition may differ in size from the initial capture (sticky-header collapse,
+    # resize). Re-derive vw/vh from fpng so the checks aren't against stale dimensions (REQ-554
+    # per-tile dimension discipline). In the in-view case fpng == png, so this is a no-op.
+    vw, vh = Image.open(io.BytesIO(fpng)).size
+    # Stale-cur drift: vy is against the FRAME's scrollY, so a shift between
+    # the in-view decision and the capture is reflected; a row that left the frame -> fail loud.
+    vy = abs_y - fsy
+    # scrollX is intentionally omitted: this is a VERTICAL mosaic (document scroll is vertical;
+    # the continuous grid's columns carry no scroll offset) — vx == abs_x EXACTLY mirrors
+    # ground_target (line: `abs_x = (col + 0.5) * cell_w; vx = abs_x`). The capture contract
+    # returns (png, scrollY) only — there is no scrollX to subtract here or in ground_target.
+    vx = abs_x
+    if not (0 <= vy < vh):
+        res.fail = (f"REQ-555: agent-located row not in frame after positioning "
+                    f"(vy={vy:.0f}, vh={vh}) — fail loud")
+        return res
+    # Symmetry with the vy check: a vx outside the frame means the column is not in
+    # this viewport — under the vertical-mosaic assumption it should always be in range (col <
+    # ccols and cell_w == anchor_w/ccols), so out-of-range signals a horizontal-scroll layout
+    # this path does not support. Fail loud rather than zoom an empty/edge region.
+    if not (0 <= vx < vw):
+        res.fail = (f"REQ-555: agent-located column not in frame (vx={vx:.0f}, vw={vw}) — fail "
+                    f"loud (vertical-mosaic assumption; horizontal scroll unsupported on this path)")
+        return res
+    return await _zoom_refine(call_model, fpng, vx, vy, cell_w, cell_h, target, res, cfg,
+                              fsy=int(fsy))
 
 
 async def _reposition_to(scroll: ScrollFn, capture: CaptureFn, target_y: float,

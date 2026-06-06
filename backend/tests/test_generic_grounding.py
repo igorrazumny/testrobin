@@ -647,3 +647,88 @@ def test_zoom_keeps_long_row_label_gutter():
     import base64
     img = Image.open(io.BytesIO(base64.b64decode(captured["url"].split(",", 1)[1])))
     assert img.size[0] > 112                                     # gutter IS in the image (positive)
+
+
+# ── REQ-555: ground_at_cell — grounding REFINES at the agent's located cell, no re-discovery ──
+# The agent (REQ-554 mosaic) already correlated the target's row + column header across views
+# and NAMED the global cell; ground_at_cell USES that and never re-navigates/re-derives the row
+# (the step-9 bug where the grounder scrolled back to the headers and grounded the header cell).
+# Geometry mirrors the harness: 240x260 png, 12 cols x 13 rows -> 20px cells (cell_w=cell_h=20).
+
+def _ground_cell(h, col, grow, *, cw=20.0, ch=20.0, target="the Rarely checkbox in the BCSQLS row"):
+    return _run(gg.ground_at_cell(h.capture, h.scroll, h.call_model, target, col, grow, cw, ch,
+                                  cfg=CFG))
+
+
+def test_parse_grid_cell_roundtrip_and_bounds():
+    # the agent names a column-letter + GLOBAL row; no row_lo/row_hi window (it may name a row
+    # not in the current frame). Validates col in [0,ccols) and row >= 1 only.
+    assert gg.parse_grid_cell("H15", 12) == (7, 15)              # H=7, global row 15
+    assert gg.parse_grid_cell("the cell is C11 i think", 12) == (2, 11)   # embedded in prose
+    assert gg.parse_grid_cell("A1", 12) == (0, 1)
+    assert gg.parse_grid_cell("hello", 12) is None              # junk
+    assert gg.parse_grid_cell(None, 12) is None                 # no cell -> caller uses legacy path
+    assert gg.parse_grid_cell("", 12) is None
+    assert gg.parse_grid_cell("Z5", 12) is None                 # col 25 out of [0,12)
+    assert gg.parse_grid_cell("H0", 12) is None                 # row must be >= 1
+    # Multiple DISTINCT cell tokens are ambiguous -> None (caller re-asks), never
+    # "first match wins". A single answer that happens to repeat collapses to one.
+    assert gg.parse_grid_cell("see A1, click H15", 12) is None  # two distinct cells -> ambiguous
+    assert gg.parse_grid_cell("H15 H15", 12) == (7, 15)         # same cell twice -> one
+    assert gg.parse_grid_cell("A1 then ZZ9", 12) == (0, 1)      # ZZ9 out of range dropped -> one valid
+
+
+def test_ground_at_cell_in_frame_zooms_without_navigating():
+    # criteria 1-3: the agent's row is already in the live frame -> NO scroll, NO _ask_nav
+    # re-discovery, just the Level-2 ZOOM for the pixel. cell (col2,row13): abs_y=(13-0.5)*20=250
+    # < 260 = in the current view.
+    h = _Harness([], zoom_reply=_skip_reply_for("C13"))
+    res = _ground_cell(h, 2, 13)
+    assert res.ok and res.pixel is not None
+    assert h.scroll_calls == 0          # criterion 1: grounding did NOT re-navigate
+    assert h.nav_calls == 0             # criterion 2: NO _ask_nav re-discovery
+    assert h.zoom_calls == 1            # criterion 3: exactly one Level-2 zoom refine
+
+
+def test_ground_at_cell_far_row_repositions_then_zooms():
+    # criterion 4 (header far from row): the agent's row is well BELOW the current frame ->
+    # reposition DOWN to the located row (reusing the agent's location — directional, never
+    # _ask_nav), then zoom. cell (col2,row40): abs_y=(40-0.5)*20=790; frame 0..260.
+    h = _Harness([], sy0=0, step_px=260, zoom_reply=_skip_reply_for("C40"))
+    res = _ground_cell(h, 2, 40)
+    assert res.ok and res.pixel is not None
+    assert h.scroll_calls > 0           # brought the located row into view
+    assert h.nav_calls == 0             # criterion 2: still NO navigation re-discovery
+    assert all(d == "down" for d in h.directions)   # only moved toward the row, never yo-yo'd up
+
+
+def test_ground_at_cell_missing_scrollY_fails_loud():
+    # criterion 5 / No Silent Defaults: a GLOBAL row needs the frame's absolute scrollY to be
+    # placed; a missing scrollY must fail loud (never guess), and never reach the zoom.
+    h = _Harness([], sy_none=True, zoom_reply="X22Y42")
+    res = _ground_cell(h, 2, 13)
+    assert not res.ok and res.fail and "scrollY" in res.fail
+    assert res.pixel is None
+    assert h.zoom_calls == 0
+
+
+def test_ground_at_cell_unreachable_row_fails_loud():
+    # criterion 5: the located row cannot be brought into view (page won't scroll) -> fail loud,
+    # no guessed pixel, no zoom.
+    h = _Harness([], no_move=True, zoom_reply="X22Y42")
+    res = _ground_cell(h, 2, 100)       # abs_y far below; scroll is a no-op
+    assert not res.ok and res.fail
+    assert res.pixel is None
+    assert h.zoom_calls == 0
+
+
+def test_ground_at_cell_column_out_of_frame_fails_loud():
+    # The vx in-frame check (symmetric with the vy check) must fail loud when the
+    # located column is OUTSIDE the viewport (a horizontally-scrolled layout this vertical-mosaic
+    # path does not support) rather than zoom an empty edge region. col20*cw20 = abs_x=410 > vw=240;
+    # row 1 keeps the row in-frame so the vx branch is the one that trips.
+    h = _Harness([], zoom_reply="X22Y42")
+    res = _ground_cell(h, 20, 1)
+    assert not res.ok and res.fail and "column not in frame" in res.fail
+    assert res.pixel is None
+    assert h.zoom_calls == 0
