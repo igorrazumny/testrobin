@@ -55,6 +55,18 @@ class _SendRecorder:
         self.messages.append(msg)
 
 
+@pytest.fixture(autouse=True)
+def _no_real_sleep(monkeypatch):
+    """Keep tests fast: several paths call asyncio.sleep — POINTER_DWELL_S (REQ-562),
+    POST_SCROLL_SETTLE_S (REQ-566), and _execute_tool's click/navigate waits. No test
+    needs to actually wait. The REQ-566 tests re-patch asyncio.sleep in their own body to
+    RECORD durations, which overrides this no-op for the duration of that test."""
+    real_sleep = asyncio.sleep  # captured BEFORE patch to avoid recursion
+    async def _instant(_s):
+        await real_sleep(0)  # yield to the event loop without the wall-clock wait
+    monkeypatch.setattr(asyncio, "sleep", _instant)
+
+
 @pytest.fixture
 def mock_wait(monkeypatch):
     """Patch _wait_for_message so _execute_tool returns synchronously."""
@@ -808,6 +820,100 @@ def test_req561_loop_accumulates_conversation_with_images_behavioral(monkeypatch
     assert tools and tools[0].get("tool_call_id") == "c1", "tool-result turn keyed by tool_call id"
 
 
+def _drive_loop_recording_sleeps(monkeypatch, tool_calls, exec_results, step_desc):
+    """Run agent_execute_run over a fixed (tool_name, json_args) sequence with all I/O
+    mocked, and return the list of asyncio.sleep durations the loop incurred. Shared by the
+    REQ-566 settle tests. exec_results maps tool_name -> _execute_tool return (default 'done').
+    rec_sleep keeps the event-loop yield (await real sleep(0)) so async scheduling is honest."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    sleeps = []
+    real_sleep = asyncio.sleep  # captured before patch (avoids recursion)
+
+    async def rec_sleep(s):
+        sleeps.append(s)
+        await real_sleep(0)  # preserve the event-loop yield point
+
+    cap = {"b64": "IMG", "image_width": 1000, "image_height": 900,
+           "viewport_width": 1000, "viewport_height": 900, "scroll_x": 0, "scroll_y": 0}
+
+    async def fake_capture(*a, **k):
+        return dict(cap)
+
+    async def fake_exec(name, *a, **k):
+        return exec_results.get(name, "done")
+
+    async def fake_wait(*a, **k):  # marker_result etc.
+        return {"status": "done"}
+
+    resp_iter = iter([
+        {"choices": [{"message": {"content": name, "tool_calls": [
+            {"id": f"c{i}", "function": {"name": name, "arguments": args}}]}}]}
+        for i, (name, args) in enumerate(tool_calls)
+    ])
+
+    def fake_call(role, messages, **k):
+        r = MagicMock()
+        r.status_code = 200
+        r.json.return_value = next(resp_iter)
+        return r
+
+    monkeypatch.setattr(ao.asyncio, "sleep", rec_sleep)
+    monkeypatch.setattr(ao, "_capture_screenshot", fake_capture)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+
+    run = ExecutionRun(run_id="t", session_id="s",
+                       steps=[{"step_number": 1, "description": step_desc}])
+
+    async def ws_send(_msg):
+        return None
+
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    return sleeps
+
+
+_DONE_CALL = ("done", '{"result": "pass", "summary": "ok"}')
+
+
+def test_req566_successful_scroll_waits_post_scroll_settle(monkeypatch):
+    """REQ-566 (TC-REQ-566-01): a SUCCESSFUL scroll sleeps POST_SCROLL_SETTLE_S exactly
+    once, BEFORE the frame the model acts on is captured (layout-settle)."""
+    import backend.agent_orchestrator as ao
+    monkeypatch.setattr(ao, "POST_SCROLL_SETTLE_S", 1.0)
+    sleeps = _drive_loop_recording_sleeps(
+        monkeypatch, [("scroll", '{"direction": "down"}'), _DONE_CALL],
+        {"scroll": "scrolled"}, "Scroll then finish")
+    assert sleeps.count(1.0) == 1, f"expected one post-scroll settle of 1.0s, got {sleeps}"
+
+
+def test_req566_failed_scroll_skips_settle(monkeypatch):
+    """REQ-566 (TC-REQ-566-02): a timed-out / failed scroll must NOT incur the settle."""
+    import backend.agent_orchestrator as ao
+    monkeypatch.setattr(ao, "POST_SCROLL_SETTLE_S", 1.0)
+    sleeps = _drive_loop_recording_sleeps(
+        monkeypatch, [("scroll", '{"direction": "down"}'), _DONE_CALL],
+        {"scroll": "timeout"}, "Scroll then finish")
+    assert 1.0 not in sleeps, f"failed scroll must skip the settle, got {sleeps}"
+
+
+def test_req566_non_scroll_tool_skips_settle(monkeypatch):
+    """REQ-566 (TC-REQ-566-03): a non-scroll continuation tool (click) REACHES the
+    post-action capture path but must NOT incur the settle — only scroll does. (done() can't
+    prove this: it exits the loop before the capture/settle; click flows through it.)"""
+    import backend.agent_orchestrator as ao
+    monkeypatch.setattr(ao, "POST_SCROLL_SETTLE_S", 1.0)
+    monkeypatch.setattr(ao, "POINTER_DWELL_S", 0.0)  # no pointer-dwell sleep to disambiguate
+    sleeps = _drive_loop_recording_sleeps(
+        monkeypatch,
+        [("click", '{"x": 100, "y": 100, "description": "the X button"}'), _DONE_CALL],
+        {"click": "done"}, "Press the X button")  # non-input step → no REQ-035 early break
+    assert 1.0 not in sleeps, f"non-scroll click must not incur the post-scroll settle, got {sleeps}"
+
+
 def test_req561_navigate_resets_visual_context(monkeypatch):
     """REQ-561 #7: after a successful navigate the conversation is rebuilt to
     system + the new page screenshot (no stale prior-page frames)."""
@@ -1309,6 +1415,22 @@ def test_req563_max_step_iters_default_18(monkeypatch):
     try:
         assert ao.MAX_STEP_ITERS == 18
     finally:
+        importlib.reload(ao)  # restore module for the rest of the suite
+
+
+def test_req566_post_scroll_settle_env_parsing(monkeypatch):
+    """REQ-566 TC-REQ-566-04: AGENT_POST_SCROLL_SETTLE_S defaults to 1.0, is configurable,
+    0 disables (loop guards on >0), and invalid values fall back to 1.0 (ValueError-guarded)."""
+    import importlib, backend.agent_orchestrator as ao
+    try:
+        for env, expected in [(None, 1.0), ("0.5", 0.5), ("0", 0.0), ("abc", 1.0)]:
+            monkeypatch.delenv("AGENT_POST_SCROLL_SETTLE_S", raising=False)
+            if env is not None:
+                monkeypatch.setenv("AGENT_POST_SCROLL_SETTLE_S", env)
+            importlib.reload(ao)
+            assert ao.POST_SCROLL_SETTLE_S == expected, f"env={env!r}"
+    finally:
+        monkeypatch.delenv("AGENT_POST_SCROLL_SETTLE_S", raising=False)
         importlib.reload(ao)  # restore module for the rest of the suite
 
 
