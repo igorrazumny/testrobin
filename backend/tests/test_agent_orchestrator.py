@@ -571,6 +571,30 @@ def test_req559_get_focused_element_tool_removed():
     assert names == {"click", "type_text", "navigate", "scroll", "wait", "done", "stuck"}
 
 
+def test_req559_confirm_calls_call_chat_with_agent_role(monkeypatch):
+    """REQ-559 (behavioral): _confirm_click_position routes its model
+    call through _provider_call_chat with role='agent' (Platform/Opus) — verified
+    by recording the actual call, not source-grep."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["row: DCA\ncolumn: Rarely\nconfirm"])
+    recorder = MagicMock(side_effect=h["fake_post"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr(ao, "_provider_call_chat", recorder)
+    asyncio.run(ao._confirm_click_position(
+        ai_x=1336, ai_y=656, target_desc="Rarely DCA",
+        step_text="Click Rarely DCA",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert recorder.called, "REQ-559: _confirm_click_position must call call_chat"
+    assert recorder.call_args.args[0] == "agent", (
+        "REQ-559: model call must pass role='agent' so inference_provider routes "
+        "to AGENT_PROVIDER/AGENT_MODEL (platform/anthropic-opus)"
+    )
+
+
 def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
     """REQ-044: STEP_PROMPT must instruct the agent to require visible state-change
     on checkbox/radio/star clicks before declaring pass — the extension's 'done'

@@ -1014,8 +1014,12 @@ async def _confirm_click_position(
             # 3. Brief pause for the page to actually render the marker before
             # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
             await asyncio.sleep(0.3)
-            # 4. Take a fresh screenshot showing the marker.
-            await ws_send({"type": "take_screenshot", "step": sub_step})
+            # 4. Take a fresh screenshot showing the marker. REQ-559: the current
+            # extension clears the marker on take_screenshot unless keep_marker is
+            # set (REQ-557 content.js:98). The confirm loop NEEDS the marker visible
+            # so the model can judge whether it's on the target — keep it.
+            await ws_send({"type": "take_screenshot", "step": sub_step,
+                           "keep_marker": True})
             ss_data = await _wait_for_message(
                 "screenshot_result", sub_step, ws_receive_queue, timeout=15, run=run)
             if ss_data is None:
