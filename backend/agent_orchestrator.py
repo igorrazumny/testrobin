@@ -256,6 +256,7 @@ RULES:
 - Execute THIS STEP only. Type the EXACT text specified; do NOT substitute.
 - To type into an input field, call type_text(x, y, text) ONCE (clicks at x,y to focus then types atomically). Do NOT call click() first.
 - If the page is loading, use wait(). If you can't find an element, scroll to it.
+- CLICK MARKER (REQ-562): after you click, the resulting screenshot shows a dashed ring at WHERE your click actually landed. Compare the ring to the element you intended to hit. If the ring is OFF the target and the target's state did not change, click AGAIN with corrected coordinates — make a real correction toward the target (not a 1-2 pixel nudge). Do NOT re-click the same spot.
 - REQ-044 (state-change check): for checkboxes/radios/toggles/stars, only call done(result="pass") if the LATEST screenshot shows the visible state change at the click location (checkmark inside the box / filled-highlighted dot / color change / highlighted star). The tool result only confirms the click was dispatched, NOT that it landed. If the control still looks unchanged, the click MISSED — retry the click aiming nearer the control's CENTER, or done(result="fail") after reasonable retries.
 - When the step's goal is visible in the latest screenshot, call done(result="pass", summary="what happened").
 - If the step failed or can't be done, call done(result="fail", summary="what went wrong"). If you tried and cannot proceed, call stuck(reason="...").
@@ -284,11 +285,13 @@ def _screenshot_label(ss_id: int, cap: dict, what: str) -> str:
     )
 
 
-async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num):
+async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_marker=False):
     """REQ-561: take one screenshot and return its bytes-b64 + image/viewport dims
     + scroll offset, or None on timeout / no-active-tab. Shared by the initial
-    capture and the per-action result capture in the accumulating loop."""
-    await ws_send({"type": "take_screenshot", "step": step_num})
+    capture and the per-action result capture in the accumulating loop.
+    REQ-562: keep_marker=True leaves the click-position marker visible in the capture
+    (the extension otherwise clears it on take_screenshot, REQ-557)."""
+    await ws_send({"type": "take_screenshot", "step": step_num, "keep_marker": keep_marker})
     ss = await _wait_for_message(
         "screenshot_result", step_num, ws_receive_queue, timeout=15, run=run)
     if ss is None:
@@ -586,8 +589,29 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                  "content": f"{tool_name} -> {tool_result}"})
 
+                # REQ-562: for a positional action, show a NON-OBSCURING marker at the
+                # point that was actually clicked so the post-action frame reveals WHERE
+                # the click landed — the precision feedback the model needs to self-correct
+                # a near-miss. No gating; pure feedback. Cleared by the next non-marker capture.
+                marker_shown = False
+                if (tool_name in ("click", "type_text") and tool_result == "done"
+                        and isinstance(tool_args, dict)):
+                    mx, my = tool_args.get("x"), tool_args.get("y")
+                    is_sentinel = (tool_name == "type_text"
+                                   and (mx in (None, 0)) and (my in (None, 0)))
+                    if mx is not None and my is not None and not is_sentinel:
+                        css_x, css_y = _to_css(int(mx), int(my),
+                                               cur["image_width"], cur["image_height"],
+                                               cur["viewport_width"], cur["viewport_height"])
+                        await ws_send({"type": "show_marker", "step": iteration,
+                                       "x": css_x, "y": css_y})
+                        await _wait_for_message("marker_result", iteration,
+                                                ws_receive_queue, timeout=3, run=run)
+                        marker_shown = True
+
                 iteration += 1
-                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration,
+                                                keep_marker=marker_shown)
                 if cap is None:
                     logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
                     _record_step(run, step_idx, "no_screenshot", {},
@@ -608,8 +632,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     ss_id = 1
                     messages = [messages[0], _image_user_msg(ss_id, cap, "after navigate (new page)")]
                     continue
-                _what = (f"after {tool_name} (transport {tool_result}; retry or adjust)"
-                         if tool_result in ("timeout", "failed") else f"after {tool_name}")
+                if tool_result in ("timeout", "failed"):
+                    _what = f"after {tool_name} (transport {tool_result}; retry or adjust)"
+                elif marker_shown:
+                    _what = (f"after {tool_name} — the dashed ring marks WHERE your click "
+                             f"landed; if it is off the intended target and the target did "
+                             f"not change, click again with corrected coordinates")
+                else:
+                    _what = f"after {tool_name}"
                 messages.append(_image_user_msg(ss_id, cap, _what))
 
             else:
