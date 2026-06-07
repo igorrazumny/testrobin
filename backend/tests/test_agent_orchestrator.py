@@ -1330,3 +1330,17 @@ def test_req563_prompt_has_anchoring_heuristic():
     assert "anchor" in s
     assert "landmark" in s or "relative to" in s
     assert "scrolled too far" in s or "too far" in s
+
+
+def test_req565_prompt_requires_outcome_verification_with_scroll():
+    """REQ-565: prompt must require verifying the step's Expected OUTCOME (not just the
+    dispatched action), scrolling the scrollable area for outcomes that span >1 view, and
+    clear/reset only passing once the form is verified empty (not 'dialog gone')."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "verify the outcome" in s or "expected outcome" in s
+    assert "dispatched" in s  # not just because the action was dispatched
+    assert "scroll" in s and "scrollable" in s
+    # clear/reset must verify empty form, not closed dialog
+    assert ("cleared" in s or "reset to empty" in s)
+    assert "closed dialog is not proof" in s or "a closed dialog is not proof" in s
