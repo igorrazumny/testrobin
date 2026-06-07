@@ -29,31 +29,14 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # Each swap is two-line YAML edit + `make deploy`. Extension never changes.
 # To revert to GPT-5.4 (current rollback target): `make rollback-openai`.
 #
-# REQ-541 (2026-05-31): swap the vision/agent model to Claude Opus, routed
-# through ColdVault Platform (products
-# never call provider APIs directly). `platform` provider is defined in
-# backend/inference_provider.py; AGENT_MODEL is a Platform capability alias.
-# `anthropic-opus` currently resolves to Claude Opus 4.7 server-side; the 4.8
-# bump is platform-side and needs NO change here. Auth reuses the existing
-# COLDVAULT_API_KEY secret already mounted on this service.
-AGENT_PROVIDER: platform
-AGENT_MODEL: anthropic-opus
-# REQ-542 (2026-06-01): enable grid-select coarse->fine click grounding for the
-# demo. Clicks now resolve via grid-cell SELECTION + zoom (model picks a cell,
-# backend maps to a pixel) instead of raw-pixel emission. type_text keeps the
-# legacy REQ-052 path. Flip back to "false" to instantly revert (then redeploy).
-GRID_GROUNDING_ENABLED: "true"
-
-# REQ-545 (2026-06-02): enable the generic continuous-grid tiled grounder for
-# the live retest. Routes type_text + matrix/row-column clicks through the mosaic
-# grounder (header context survives scroll); simple CTA clicks still use
-# GRID_GROUNDING_ENABLED above. Checked BEFORE the grid path. Document-scroll
-# vertical for this phase (2D-horizontal + payload coarsening deferred, fail
-# loud). Flip back to "false" to instantly revert (then redeploy).
-# Re-ENABLED "true" 2026-06-02 after REQ-547 (live-integration contract) fix
-# (PR #151): _gcap now awaits "screenshot_result" (the type the
-# extension actually sends), with a harnessed regression test. The earlier
-# rollback was because _gcap awaited "screenshot" -> crashed every matrix step.
-# REQ-542 grid path still handles simple CTA clicks. Rollback = flip "false" +
-# redeploy, or make rollback-openai.
-GENERIC_GROUNDING_ENABLED: "true"
+# REQ-561 (2026-06-07): retest the restored direct-pixel grounding + visual-memory
+# tool-calling loop on GPT-5.4 — the model that grounded matrix ROWS correctly in the
+# 2026-06-07 diagnosis (Opus mis-located step 3). The 2-week version ran GPT-5.4 via the openai provider.
+# NOTE (temporary): this routes OpenAI directly, an exception to all-via-Platform
+# (REQ-541); the destination remains Opus-via-Platform once grounding is proven.
+# To return to Opus: AGENT_PROVIDER=platform, AGENT_MODEL=anthropic-opus.
+AGENT_PROVIDER: openai
+AGENT_MODEL: gpt-5.4
+# REQ-559: grid/generic grounding flags removed — the grid/zoom/mosaic code they gated
+# was deleted (the agent now uses direct-pixel + the REQ-561 accumulating tool-calling
+# loop). Flags left as no-ops would only mislead; they are gone.
