@@ -111,6 +111,13 @@ except ValueError:
 
 logger.info("REQ-560: SCREENSHOT_MAX_EDGE=%d (0=disabled)", SCREENSHOT_MAX_EDGE)
 
+# REQ-562: seconds to hold the user-facing pointer BEFORE dispatching the click, so a
+# watching human sees where the agent is about to act. 0 = no dwell (fast/headless).
+try:
+    POINTER_DWELL_S = max(0.0, float(os.getenv("POINTER_DWELL_S", "0.5")))
+except ValueError:
+    POINTER_DWELL_S = 0.5
+
 
 def _downscale_for_model(png_bytes, max_edge=None):
     """REQ-560: shrink a screenshot so its long edge <= max_edge (default
@@ -297,7 +304,7 @@ RULES:
 - Execute THIS STEP only. Type the EXACT text specified; do NOT substitute.
 - To type into an input field, call type_text(x, y, text) ONCE (clicks at x,y to focus then types atomically). Do NOT call click() first.
 - If the page is loading, use wait(). If you can't find an element, scroll to it.
-- CLICK MARKER (REQ-562): after you click, the resulting screenshot shows a dashed ring at WHERE your click actually landed. Compare the ring to the element you intended to hit. If the ring is OFF the target and the target's state did not change, click AGAIN with corrected coordinates — make a real correction toward the target (not a 1-2 pixel nudge). Do NOT re-click the same spot.
+- After a click, judge success from the LATEST screenshot's STATE (e.g. the checkbox is now checked). If the target did not change, your click missed — click again with corrected coordinates (a real correction toward the target, not a 1-2 pixel nudge); do NOT re-click the same spot.
 - REQ-044 (state-change check): for checkboxes/radios/toggles/stars, only call done(result="pass") if the LATEST screenshot shows the visible state change at the click location (checkmark inside the box / filled-highlighted dot / color change / highlighted star). The tool result only confirms the click was dispatched, NOT that it landed. If the control still looks unchanged, the click MISSED — retry the click aiming nearer the control's CENTER, or done(result="fail") after reasonable retries.
 - When the step's goal is visible in the latest screenshot, call done(result="pass", summary="what happened").
 - If the step failed or can't be done, call done(result="fail", summary="what went wrong"). If you tried and cannot proceed, call stuck(reason="...").
@@ -600,10 +607,29 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                # REQ-559/048: execute the action. The model emitted coords in the
-                # LATEST screenshot's pixel space; _execute_tool translates to CSS for
-                # CDP dispatch. REQ-561 Option A: NO pre-click confirm loop — click
-                # directly; the next screenshot + REQ-044 state-change check verify.
+                # REQ-562: draw a NON-OBSCURING pointer at the target BEFORE the click so a
+                # watching user sees where the agent is about to act (human-like). The pointer
+                # is for the USER only; AI screenshots stay clean (the capture below drops
+                # keep_marker). No extra AI call — the coords are already in the model response.
+                if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+                    mx, my = tool_args.get("x"), tool_args.get("y")
+                    is_sentinel = (tool_name == "type_text"
+                                   and (mx in (None, 0)) and (my in (None, 0)))
+                    if mx is not None and my is not None and not is_sentinel:
+                        iteration += 1
+                        css_x, css_y = _to_css(int(mx), int(my),
+                                               cur["image_width"], cur["image_height"],
+                                               cur["viewport_width"], cur["viewport_height"])
+                        await ws_send({"type": "show_marker", "step": iteration,
+                                       "x": css_x, "y": css_y})
+                        await _wait_for_message("marker_result", iteration,
+                                                ws_receive_queue, timeout=3, run=run)
+                        if POINTER_DWELL_S > 0:
+                            await asyncio.sleep(POINTER_DWELL_S)  # user sees the pointer first
+
+                # REQ-559/048: execute the action; _execute_tool translates coords to CSS.
+                # REQ-561 Option A: NO pre-click confirm/gating — the next (clean) screenshot
+                # + REQ-044 state-change check verify.
                 iteration += 1
                 try:
                     tool_result = await _execute_tool(
@@ -631,39 +657,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                # Append the tool result, then the resulting screenshot as a new
-                # labeled image turn — the visual memory that lets the model
-                # correlate across scrolls (REQ-561).
+                # Append the tool result, then the resulting screenshot as a new image turn
+                # (REQ-561 visual memory). REQ-562: capture WITHOUT keep_marker so the AI
+                # frame is CLEAN — the pre-click pointer is cleared by this take_screenshot.
                 messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                  "content": f"{tool_name} -> {tool_result}"})
 
-                # REQ-562: for a positional action, show a NON-OBSCURING marker at the
-                # point that was actually clicked so the post-action frame reveals WHERE
-                # the click landed — the precision feedback the model needs to self-correct
-                # a near-miss. No gating; pure feedback. Cleared by the next non-marker capture.
-                marker_shown = False
-                if (tool_name in ("click", "type_text") and tool_result not in ("timeout", "failed")
-                        and isinstance(tool_args, dict)):
-                    mx, my = tool_args.get("x"), tool_args.get("y")
-                    is_sentinel = (tool_name == "type_text"
-                                   and (mx in (None, 0)) and (my in (None, 0)))
-                    if mx is not None and my is not None and not is_sentinel:
-                        css_x, css_y = _to_css(int(mx), int(my),
-                                               cur["image_width"], cur["image_height"],
-                                               cur["viewport_width"], cur["viewport_height"])
-                        await ws_send({"type": "show_marker", "step": iteration,
-                                       "x": css_x, "y": css_y})
-                        mr = await _wait_for_message("marker_result", iteration,
-                                                     ws_receive_queue, timeout=3, run=run)
-                        # REQ-562: only claim the marker (keep_marker + "ring" label)
-                        # if the extension actually rendered it. On timeout/failure, fall
-                        # back to a plain capture so we don't tell the model to look for a
-                        # ring that isn't there.
-                        marker_shown = isinstance(mr, dict) and bool(mr) and mr.get("ok") is not False
-
                 iteration += 1
-                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration,
-                                                keep_marker=marker_shown)
+                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
                 if cap is None:
                     logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
                     _record_step(run, step_idx, "no_screenshot", {},
@@ -686,10 +687,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     continue
                 if tool_result in ("timeout", "failed"):
                     _what = f"after {tool_name} (transport {tool_result}; retry or adjust)"
-                elif marker_shown:
-                    _what = (f"after {tool_name} — the dashed ring marks WHERE your click "
-                             f"landed; if it is off the intended target and the target did "
-                             f"not change, click again with corrected coordinates")
                 else:
                     _what = f"after {tool_name}"
                 messages.append(_image_user_msg(ss_id, cap, _what))

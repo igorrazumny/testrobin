@@ -957,13 +957,14 @@ def test_req561_multiple_tool_calls_sliced_to_first(monkeypatch):
     assert tool_msgs[0]["tool_call_id"] == "a"
 
 
-def test_req562_click_triggers_show_marker_and_keep_marker_capture(monkeypatch):
-    """REQ-562: a positional click shows a marker at the clicked point and the
-    post-action capture keeps it (keep_marker=True); a scroll does not."""
+def test_req562_click_shows_pointer_before_click_clean_ai_frame(monkeypatch):
+    """REQ-562 (reworked): a click shows a USER pointer (show_marker) at the click point,
+    but the AI's post-action capture stays CLEAN (no keep_marker)."""
     from unittest.mock import MagicMock
     import backend.agent_orchestrator as ao
     from backend.orchestrator import ExecutionRun
 
+    monkeypatch.setattr(ao, "POINTER_DWELL_S", 0.0)  # keep the test fast
     sent = []
     png_b64 = _make_b64_png(800, 600)
 
@@ -993,18 +994,17 @@ def test_req562_click_triggers_show_marker_and_keep_marker_capture(monkeypatch):
         return r
 
     monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_execute_tool", lambda *a, **k: fake_exec())
     monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
     run = ExecutionRun(run_id="t", session_id="s",
                        steps=[{"step_number": 1, "description": "Press the X button"}])
-
     asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
 
     markers = [m for m in sent if m.get("type") == "show_marker"]
-    assert markers, "a click must trigger show_marker at the click point"
-    assert markers[0]["x"] == 400 and markers[0]["y"] == 300, "marker at translated CSS point (DPR 1 here)"
-    keep_caps = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
-    assert keep_caps, "post-click capture must keep the marker visible"
+    assert markers, "a click must show a user pointer (show_marker) at the click point"
+    assert markers[0]["x"] == 400 and markers[0]["y"] == 300, "pointer at the translated CSS point"
+    keep = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
+    assert keep == [], "the AI capture must stay clean (no keep_marker)"
 
 
 def test_req562_scroll_does_not_show_marker(monkeypatch):
