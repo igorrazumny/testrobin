@@ -1283,3 +1283,16 @@ def test_req562_dwell_invoked_when_positive(monkeypatch):
     run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "Press X button"}])
     asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
     assert 0.3 in slept, f"dwell of 0.3s must be invoked; got {slept}"
+
+
+def test_req563_prompt_requires_typed_text_visible_before_pass():
+    """REQ-563: the system prompt must require a type step to verify the typed text is
+    visibly present in the field before pass (no blind type-pass)."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "req-563" in s or "typed-text check" in s, "prompt must carry the type-verification rule"
+    assert "type_text" in s
+    assert "visibly present" in s or "visible" in s
+    # must tell the model an empty/unchanged field means the type missed → retry/fail, not pass
+    assert "empty" in s and ("missed" in s)
+    assert "do not call done(pass)" in s or "never report a type as passed" in s
