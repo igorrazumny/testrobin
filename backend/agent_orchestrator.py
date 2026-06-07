@@ -605,9 +605,13 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                                                cur["viewport_width"], cur["viewport_height"])
                         await ws_send({"type": "show_marker", "step": iteration,
                                        "x": css_x, "y": css_y})
-                        await _wait_for_message("marker_result", iteration,
-                                                ws_receive_queue, timeout=3, run=run)
-                        marker_shown = True
+                        mr = await _wait_for_message("marker_result", iteration,
+                                                     ws_receive_queue, timeout=3, run=run)
+                        # REQ-562: only claim the marker (keep_marker + "ring" label)
+                        # if the extension actually rendered it. On timeout/failure, fall
+                        # back to a plain capture so we don't tell the model to look for a
+                        # ring that isn't there.
+                        marker_shown = isinstance(mr, dict) and bool(mr) and mr.get("ok") is not False
 
                 iteration += 1
                 cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration,

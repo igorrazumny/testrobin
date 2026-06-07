@@ -1003,3 +1003,81 @@ def test_req562_click_triggers_show_marker_and_keep_marker_capture(monkeypatch):
     assert markers[0]["x"] == 400 and markers[0]["y"] == 300, "marker at translated CSS point (DPR 1 here)"
     keep_caps = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
     assert keep_caps, "post-click capture must keep the marker visible"
+
+
+def test_req562_scroll_does_not_show_marker(monkeypatch):
+    """REQ-562: a non-positional action (scroll) must NOT trigger show_marker."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    sent = []
+    png_b64 = _make_b64_png(800, 600)
+
+    async def ws_send(m):
+        sent.append(m)
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "screenshot_result":
+            return {"screenshot": png_b64, "viewport": {"width": 800, "height": 600}}
+        return None
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "scroll", "tool_calls": [
+            {"id": "s", "function": {"name": "scroll", "arguments": '{"direction": "down"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "d", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr(ao, "_execute_tool", lambda *a, **k: fake_exec())
+    def fake_call(role, messages, **k):
+        r = MagicMock(); r.status_code = 200; r.json.return_value = next(resp_iter); return r
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "scroll down"}])
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    assert [m for m in sent if m.get("type") == "show_marker"] == [], "scroll must not show a marker"
+
+
+def test_req562_marker_timeout_no_keep_marker_capture(monkeypatch):
+    """REQ-562: if show_marker times out, do NOT claim the marker — the
+    post-action capture must NOT set keep_marker (no lying about a ring)."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    sent = []
+    png_b64 = _make_b64_png(800, 600)
+
+    async def ws_send(m):
+        sent.append(m)
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "screenshot_result":
+            return {"screenshot": png_b64, "viewport": {"width": 800, "height": 600}}
+        if msg_type == "marker_result":
+            return None  # timeout
+        return None
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "click", "tool_calls": [
+            {"id": "c1", "function": {"name": "click", "arguments": '{"x": 100, "y": 100, "description": "X"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "c2", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr(ao, "_execute_tool", lambda *a, **k: fake_exec())
+    def fake_call(role, messages, **k):
+        r = MagicMock(); r.status_code = 200; r.json.return_value = next(resp_iter); return r
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "Press the X button"}])
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    keep = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
+    assert keep == [], "marker timeout must not produce a keep_marker capture"
