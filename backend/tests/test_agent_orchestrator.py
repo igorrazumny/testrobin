@@ -1100,3 +1100,93 @@ def test_req562_execute_tool_returns_status_not_unknown(mock_wait, name, args):
         image_width=1000, image_height=1000, viewport_width=1000, viewport_height=1000,
     ))
     assert result == "done", f"{name} must return 'done', got {result!r}"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-560 — downscale model-facing screenshots
+# ────────────────────────────────────────────────────────────────────────
+
+def _pil_png(w, h):
+    import pytest as _pt
+    _pt.importorskip("PIL")  # REQ-560: skip (don't crash) in PIL-less envs
+    from io import BytesIO
+    from PIL import Image
+    b = BytesIO(); Image.new("RGB", (w, h), (120, 180, 60)).save(b, format="PNG")
+    return b.getvalue()
+
+
+def test_req560_downscale_shrinks_long_edge_to_cap():
+    from backend.agent_orchestrator import _downscale_for_model
+    out, w, h = _downscale_for_model(_pil_png(2056, 2226), max_edge=1280)
+    assert max(w, h) == 1280, f"long edge must be capped at 1280, got {w}x{h}"
+    assert (w, h) == (1182, 1280), f"aspect preserved, got {w}x{h}"
+
+
+def test_req560_downscale_never_upscales():
+    from backend.agent_orchestrator import _downscale_for_model
+    src = _pil_png(800, 600)
+    out, w, h = _downscale_for_model(src, max_edge=1280)
+    assert (w, h) == (800, 600) and out is src, "image within cap must be unchanged (no upscale)"
+
+
+def test_req560_downscale_disabled_passthrough():
+    from backend.agent_orchestrator import _downscale_for_model
+    src = _pil_png(2000, 1500)
+    out, w, h = _downscale_for_model(src, max_edge=0)
+    assert (w, h) == (2000, 1500) and out is src, "max_edge=0 disables downscaling"
+
+
+def test_req560_to_css_consistent_between_full_and_downscaled():
+    """REQ-560 #4: a click maps to the SAME CSS point whether grounded at full-res
+    or downscaled. Uses the REAL dims _downscale_for_model produces (not hardcoded),
+    so it actually exercises the downscale->coordinate pipeline."""
+    from backend.agent_orchestrator import _to_css, _downscale_for_model
+    vw, vh = 1028, 1113            # real CSS viewport
+    full_w, full_h = 2056, 2226    # native (DPR ~2)
+    _, ds_w, ds_h = _downscale_for_model(_pil_png(full_w, full_h), max_edge=1280)
+    assert (ds_w, ds_h) != (full_w, full_h), "precondition: image was actually downscaled"
+    # same physical point at ~60% across / 50% down, expressed in each image's space
+    css_from_full = _to_css(round(0.6 * full_w), round(0.5 * full_h), full_w, full_h, vw, vh)
+    css_from_ds = _to_css(round(0.6 * ds_w), round(0.5 * ds_h), ds_w, ds_h, vw, vh)
+    assert abs(css_from_full[0] - css_from_ds[0]) <= 2
+    assert abs(css_from_full[1] - css_from_ds[1]) <= 2
+
+
+def test_req560_downscale_graceful_on_pil_failure(monkeypatch):
+    """REQ-560 #5: if PIL resize fails, return the ORIGINAL bytes + true dims (no crash)."""
+    import pytest as _pt
+    _pt.importorskip("PIL")
+    import backend.agent_orchestrator as ao
+    src = _pil_png(2000, 1500)
+    import PIL.Image
+    def boom(*a, **k):
+        raise RuntimeError("simulated PIL failure")
+    monkeypatch.setattr(PIL.Image, "open", boom)
+    out, w, h = ao._downscale_for_model(src, max_edge=1280)
+    assert out is src, "must return the original bytes on PIL failure"
+    assert (w, h) == (2000, 1500), "must report true dims (no downscale) on failure"
+
+
+def test_req560_capture_screenshot_downscales_and_keeps_viewport(monkeypatch):
+    """REQ-560 #3/#4 (integration): _capture_screenshot downscales the b64 + dims to the
+    cap while leaving viewport dims as the real CSS values; b64 matches the downscaled dims."""
+    import pytest as _pt
+    _pt.importorskip("PIL")
+    import base64
+    import backend.agent_orchestrator as ao
+    b64 = base64.b64encode(_pil_png(2056, 2226)).decode("ascii")
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "screenshot_result":
+            return {"screenshot": b64, "viewport": {"width": 1028, "height": 1113}}
+        return None
+
+    async def fake_send(_m):
+        return None
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    cap = asyncio.run(ao._capture_screenshot(fake_send, asyncio.Queue(), object(), 1))
+    assert max(cap["image_width"], cap["image_height"]) == 1280, "must downscale to the cap"
+    assert (cap["viewport_width"], cap["viewport_height"]) == (1028, 1113), "viewport stays real CSS"
+    dw, dh = ao._png_dimensions(base64.b64decode(cap["b64"]))
+    assert (dw, dh) == (cap["image_width"], cap["image_height"]), "b64 matches the reported dims"
