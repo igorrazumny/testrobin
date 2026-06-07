@@ -1085,14 +1085,18 @@ def test_req562_marker_timeout_no_keep_marker_capture(monkeypatch):
     assert keep == [], "marker timeout must not produce a keep_marker capture"
 
 
-def test_req562_execute_tool_click_returns_status_not_unknown(mock_wait):
+@pytest.mark.parametrize("name,args", [
+    ("click", {"x": 100, "y": 100, "description": "x"}),
+    ("type_text", {"x": 100, "y": 100, "text": "hi"}),
+    ("navigate", {"url": "https://example.com"}),
+])
+def test_req562_execute_tool_returns_status_not_unknown(mock_wait, name, args):
     """REQ-562 fix: _execute_tool must read status directly (no double .get), so a
-    successful click returns 'done' — not 'unknown'. The 'unknown' bug (inherited from
-    the 5e6f8f0 restore) made the marker gate + REQ-035 optimistic focus dead."""
-    sends = _SendRecorder()
+    successful action returns 'done' — not 'unknown'. The 'unknown' bug (inherited from
+    the 5e6f8f0 restore) made the marker gate + REQ-035 optimistic focus dead. Guard all
+    three fixed call sites (click / type_text / navigate)."""
     result = asyncio.run(_execute_tool(
-        "click", {"x": 100, "y": 100, "description": "x"},
-        sends, asyncio.Queue(), object(), 1,
+        name, args, _SendRecorder(), asyncio.Queue(), object(), 1,
         image_width=1000, image_height=1000, viewport_width=1000, viewport_height=1000,
     ))
-    assert result == "done", f"click must return 'done', got {result!r}"
+    assert result == "done", f"{name} must return 'done', got {result!r}"
