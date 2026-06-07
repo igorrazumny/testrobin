@@ -1320,3 +1320,13 @@ def test_req563_prompt_has_scroll_discipline():
     assert "back and forth" in s or "up/down/up/down" in s
     # must NOT forbid purposeful scroll-up-to-read-header (REQ-561) — only aimless oscillation
     assert "purpose" in s
+
+
+def test_req563_prompt_has_anchoring_heuristic():
+    """REQ-563: prompt must teach anchoring — locate a target relative to a known
+    landmark, and if the 'after' element (Y) is visible you scrolled too far → re-anchor."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "anchor" in s
+    assert "landmark" in s or "relative to" in s
+    assert "scrolled too far" in s or "too far" in s
