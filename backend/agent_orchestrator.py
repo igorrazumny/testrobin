@@ -109,6 +109,8 @@ except ValueError:
                    os.getenv("SCREENSHOT_MAX_EDGE"))
     SCREENSHOT_MAX_EDGE = 1280
 
+logger.info("REQ-560: SCREENSHOT_MAX_EDGE=%d (0=disabled)", SCREENSHOT_MAX_EDGE)
+
 
 def _downscale_for_model(png_bytes, max_edge=None):
     """REQ-560: shrink a screenshot so its long edge <= max_edge (default

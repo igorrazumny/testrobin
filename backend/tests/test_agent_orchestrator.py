@@ -1165,3 +1165,28 @@ def test_req560_downscale_graceful_on_pil_failure(monkeypatch):
     out, w, h = ao._downscale_for_model(src, max_edge=1280)
     assert out is src, "must return the original bytes on PIL failure"
     assert (w, h) == (2000, 1500), "must report true dims (no downscale) on failure"
+
+
+def test_req560_capture_screenshot_downscales_and_keeps_viewport(monkeypatch):
+    """REQ-560 #3/#4 (integration): _capture_screenshot downscales the b64 + dims to the
+    cap while leaving viewport dims as the real CSS values; b64 matches the downscaled dims."""
+    import pytest as _pt
+    _pt.importorskip("PIL")
+    import base64
+    import backend.agent_orchestrator as ao
+    b64 = base64.b64encode(_pil_png(2056, 2226)).decode("ascii")
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "screenshot_result":
+            return {"screenshot": b64, "viewport": {"width": 1028, "height": 1113}}
+        return None
+
+    async def fake_send(_m):
+        return None
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    cap = asyncio.run(ao._capture_screenshot(fake_send, asyncio.Queue(), object(), 1))
+    assert max(cap["image_width"], cap["image_height"]) == 1280, "must downscale to the cap"
+    assert (cap["viewport_width"], cap["viewport_height"]) == (1028, 1113), "viewport stays real CSS"
+    dw, dh = ao._png_dimensions(base64.b64decode(cap["b64"]))
+    assert (dw, dh) == (cap["image_width"], cap["image_height"]), "b64 matches the reported dims"
