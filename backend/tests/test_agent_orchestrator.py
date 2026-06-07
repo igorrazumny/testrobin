@@ -1300,10 +1300,16 @@ def test_req563_prompt_requires_typed_text_visible_before_pass():
     assert "re-aim" in s and ("2-3" in s or "2–3" in s or "at least 2" in s)
 
 
-def test_req563_max_step_iters_default_18():
-    """REQ-563: per-step budget bumped to 18 so re-aim retries aren't starved by scrolling."""
+def test_req563_max_step_iters_default_18(monkeypatch):
+    """REQ-563: per-step budget default is 18 (bumped from 12) so re-aim retries aren't
+    starved. Strictly validate the code default regardless of CI env state."""
+    monkeypatch.delenv("AGENT_MAX_STEP_ITERS", raising=False)
     import importlib, backend.agent_orchestrator as ao
-    assert ao.MAX_STEP_ITERS >= 18 or ao.MAX_STEP_ITERS == int(__import__("os").getenv("AGENT_MAX_STEP_ITERS", "18"))
+    importlib.reload(ao)
+    try:
+        assert ao.MAX_STEP_ITERS == 18
+    finally:
+        importlib.reload(ao)  # restore module for the rest of the suite
 
 
 def test_req563_prompt_has_scroll_discipline():
@@ -1312,3 +1318,5 @@ def test_req563_prompt_has_scroll_discipline():
     s = AGENT_SYSTEM.lower()
     assert "scroll discipline" in s
     assert "back and forth" in s or "up/down/up/down" in s
+    # must NOT forbid purposeful scroll-up-to-read-header (REQ-561) — only aimless oscillation
+    assert "purpose" in s
