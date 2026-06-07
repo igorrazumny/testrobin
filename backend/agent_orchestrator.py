@@ -335,27 +335,6 @@ def _truncate(value, limit=_MAX_ARG_VALUE_LEN):
     return s[:limit] + "…(truncated)"
 
 
-def _format_step_actions(actions):
-    """Format per-step action log for the agent prompt (REQ-032).
-
-    actions: list of (tool_name, tool_args_dict, result_str) tuples.
-    Returns a bulleted string, one line per attempted action. Long arg values
-    are truncated to keep prompt bloat bounded. Defensive against malformed
-    tool_args (non-dict values are coerced to {}).
-    """
-    if not actions:
-        return "Nothing yet — this is your first attempt at this step."
-    lines = []
-    for tool_name, tool_args, result in actions:
-        if not isinstance(tool_args, dict):
-            tool_args = {}
-        args_str = ", ".join(
-            f"{k}={_truncate(v)}" for k, v in tool_args.items() if k != "description"
-        )
-        lines.append(f"- {tool_name}({args_str}) → {result}")
-    return "\n".join(lines)
-
-
 # REQ-034: merge_click_type_pairs / _is_click_on_input / _is_type_step are
 # imported from backend.step_patterns (single source of truth, shared with
 # compiler.py).
@@ -405,7 +384,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     # dashboard's "Marker" thumbnail shows where the AI was targeting on
     # every coord-action step, not just on confirmation_unverified failure.
     # Cleared at the start of each step so stale markers don't leak across.
-    last_marker_b64 = None
     iteration = 0  # global iteration counter for CDP step numbers
 
     await ws_send({"type": "start_run", "run_id": run.run_id})
@@ -426,7 +404,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
 
-            last_marker_b64 = None
             step_done = False
 
             # REQ-561: per-step accumulating tool-calling conversation. Context is
@@ -540,14 +517,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         _record_step(run, step_idx, step_text[:40], tool_args,
                                      StepStatus.PASSED, on_step_complete, last_screenshot_b64, reasoning,
                                      verification_method="agent_done_pass",
-                                     marker_screenshot_b64=last_marker_b64)
+                                     marker_screenshot_b64=None)
                         completed_history.append(f"Step {step_idx + 1}: {step_text} -> PASS")
                         step_done = True
                         break
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
                                  verification_method="agent_done_fail",
-                                 marker_screenshot_b64=last_marker_b64)
+                                 marker_screenshot_b64=None)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} failed: {summary}"
@@ -558,7 +535,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
                                  verification_method="agent_stuck",
-                                 marker_screenshot_b64=last_marker_b64)
+                                 marker_screenshot_b64=None)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Stuck at step {step_idx + 1}: {tool_args.get('reason', '')}"
@@ -633,7 +610,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     _record_step(run, step_idx, step_text[:40], {},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
                                  verification_method="max_attempts",
-                                 marker_screenshot_b64=last_marker_b64)
+                                 marker_screenshot_b64=None)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} exceeded max attempts"
