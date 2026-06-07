@@ -1100,3 +1100,49 @@ def test_req562_execute_tool_returns_status_not_unknown(mock_wait, name, args):
         image_width=1000, image_height=1000, viewport_width=1000, viewport_height=1000,
     ))
     assert result == "done", f"{name} must return 'done', got {result!r}"
+
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-560 — downscale model-facing screenshots
+# ────────────────────────────────────────────────────────────────────────
+
+def _pil_png(w, h):
+    from io import BytesIO
+    from PIL import Image
+    b = BytesIO(); Image.new("RGB", (w, h), (120, 180, 60)).save(b, format="PNG")
+    return b.getvalue()
+
+
+def test_req560_downscale_shrinks_long_edge_to_cap():
+    from backend.agent_orchestrator import _downscale_for_model
+    out, w, h = _downscale_for_model(_pil_png(2056, 2226), max_edge=1280)
+    assert max(w, h) == 1280, f"long edge must be capped at 1280, got {w}x{h}"
+    assert (w, h) == (1182, 1280), f"aspect preserved, got {w}x{h}"
+
+
+def test_req560_downscale_never_upscales():
+    from backend.agent_orchestrator import _downscale_for_model
+    src = _pil_png(800, 600)
+    out, w, h = _downscale_for_model(src, max_edge=1280)
+    assert (w, h) == (800, 600) and out is src, "image within cap must be unchanged (no upscale)"
+
+
+def test_req560_downscale_disabled_passthrough():
+    from backend.agent_orchestrator import _downscale_for_model
+    src = _pil_png(2000, 1500)
+    out, w, h = _downscale_for_model(src, max_edge=0)
+    assert (w, h) == (2000, 1500) and out is src, "max_edge=0 disables downscaling"
+
+
+def test_req560_to_css_consistent_between_full_and_downscaled():
+    """REQ-560 #4: a click maps to the SAME CSS point whether grounded at full-res
+    or downscaled, because _to_css uses the (downscaled) image dims + real viewport."""
+    from backend.agent_orchestrator import _to_css
+    vw, vh = 1028, 1113            # real CSS viewport
+    full_w, full_h = 2056, 2226    # native (DPR ~2)
+    ds_w, ds_h = 1182, 1280        # downscaled (cap 1280)
+    # same physical point at ~60% across / 50% down
+    css_from_full = _to_css(round(0.6 * full_w), round(0.5 * full_h), full_w, full_h, vw, vh)
+    css_from_ds = _to_css(round(0.6 * ds_w), round(0.5 * ds_h), ds_w, ds_h, vw, vh)
+    assert abs(css_from_full[0] - css_from_ds[0]) <= 1
+    assert abs(css_from_full[1] - css_from_ds[1]) <= 1

@@ -99,6 +99,38 @@ def _overlay_target_dot(png_bytes: bytes, x: int, y: int) -> bytes:
 AGENT_MODEL = os.getenv("AGENT_MODEL", "anthropic-opus")
 MAX_ITERATIONS = 50
 
+# REQ-560: cap the long edge of the screenshot SENT TO THE MODEL. High-resolution
+# (e.g. 2056x2226 Retina) screenshots make small targets unresolvable for the VLM;
+# downscaling to a moderate resolution is the highest-impact precision lever. 0 disables.
+SCREENSHOT_MAX_EDGE = int(os.getenv("SCREENSHOT_MAX_EDGE", "1280"))
+
+
+def _downscale_for_model(png_bytes, max_edge=None):
+    """REQ-560: shrink a screenshot so its long edge <= max_edge (default
+    SCREENSHOT_MAX_EDGE; 0 disables). Aspect-preserving, NEVER upscales. Returns
+    (png_bytes, width, height). Graceful: returns the original bytes on any failure
+    (dims (0,0) signals an unparseable image so the caller can fall back to viewport)."""
+    cap_edge = SCREENSHOT_MAX_EDGE if max_edge is None else max_edge
+    try:
+        w0, h0 = _png_dimensions(png_bytes)
+    except Exception:
+        return png_bytes, 0, 0
+    if cap_edge <= 0 or max(w0, h0) <= cap_edge:
+        return png_bytes, w0, h0  # disabled or already within cap — never upscale
+    try:
+        from PIL import Image
+        scale = cap_edge / max(w0, h0)
+        nw, nh = max(1, round(w0 * scale)), max(1, round(h0 * scale))
+        img = Image.open(BytesIO(png_bytes)).convert("RGB").resize((nw, nh), Image.LANCZOS)
+        out = BytesIO()
+        img.save(out, format="PNG")
+        logger.info("REQ-560 downscaled screenshot %dx%d -> %dx%d (max_edge=%d)",
+                    w0, h0, nw, nh, cap_edge)
+        return out.getvalue(), nw, nh
+    except Exception as exc:
+        logger.warning("REQ-560 downscale failed (%s); sending full-res %dx%d", exc, w0, h0)
+        return png_bytes, w0, h0
+
 # REQ-036: closed enumeration of verification_method values. Every step
 # result MUST carry one of these so ALCOA+ auditors can distinguish how a
 # given PASS / FAIL / SKIPPED was reached.
@@ -307,8 +339,15 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
     vh = vp.get("height", 768)
     sx = vp.get("scrollX", vp.get("scrollLeft"))
     sy = vp.get("scrollY", vp.get("scrollTop"))
+    # REQ-560: downscale the model-facing copy to a moderate resolution so small
+    # targets are resolvable; coords come back in THIS (downscaled) image space and
+    # _to_css maps them with the downscaled dims + the real CSS viewport.
     try:
-        iw, ih = _png_dimensions(base64.b64decode(b64))
+        ds_bytes, iw, ih = _downscale_for_model(base64.b64decode(b64))
+        if not iw or not ih:        # unparseable PNG
+            iw, ih = vw, vh
+        else:
+            b64 = base64.b64encode(ds_bytes).decode("ascii")
     except Exception:
         iw, ih = vw, vh
     return {
