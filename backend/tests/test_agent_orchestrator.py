@@ -805,7 +805,7 @@ def test_req561_loop_appends_assistant_and_tool_turns_not_fresh_rebuild():
     prompt. Asserted via source inspection of agent_execute_run."""
     import inspect, backend.agent_orchestrator as ao
     src = inspect.getsource(ao.agent_execute_run)
-    assert "messages.append(choice)" in src, "must append the assistant turn"
+    assert "messages.append(assistant_msg)" in src, "must append a normalized assistant turn"
     assert '"role": "tool"' in src, "must append a tool-result turn"
     assert "_image_user_msg(" in src, "must append the resulting screenshot as an image turn"
     # The confirm loop must be gone.
@@ -817,3 +817,120 @@ def test_req561_no_confirm_loop_in_module():
     import backend.agent_orchestrator as ao
     assert not hasattr(ao, "_confirm_click_position")
     assert not hasattr(ao, "MAX_CONFIRMATION_ROUNDS")
+
+
+def test_req561_loop_accumulates_conversation_with_images_behavioral(monkeypatch):
+    """REQ-561 (behavioral): running the agent loop builds a GROWING
+    multi-turn conversation — the 2nd model call sees BOTH screenshots, a NORMALIZED
+    assistant tool_call turn, and a tool-result turn keyed by the tool_call id."""
+    import copy
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    captured = []
+    caps = [
+        {"b64": "IMG1", "image_width": 1000, "image_height": 900,
+         "viewport_width": 1000, "viewport_height": 900, "scroll_x": 0, "scroll_y": 0},
+        {"b64": "IMG2", "image_width": 1000, "image_height": 900,
+         "viewport_width": 1000, "viewport_height": 900, "scroll_x": 0, "scroll_y": 500},
+        {"b64": "IMG3", "image_width": 1000, "image_height": 900,
+         "viewport_width": 1000, "viewport_height": 900, "scroll_x": 0, "scroll_y": 500},
+    ]
+    cap_iter = iter(caps)
+
+    async def fake_capture(*a, **k):
+        return next(cap_iter, caps[-1])
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "scrolling", "tool_calls": [
+            {"id": "c1", "function": {"name": "scroll", "arguments": '{"direction": "down"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "c2", "function": {"name": "done", "arguments": '{"result": "pass", "summary": "ok"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+
+    def fake_call(role, messages, **k):
+        captured.append(copy.deepcopy(messages))
+        r = MagicMock()
+        r.status_code = 200
+        r.json.return_value = next(resp_iter)
+        return r
+
+    monkeypatch.setattr(ao, "_capture_screenshot", fake_capture)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+
+    run = ExecutionRun(run_id="t", session_id="s",
+                       steps=[{"step_number": 1, "description": "Press the X button"}])
+
+    async def ws_send(_msg):
+        return None
+
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+
+    assert len(captured) == 2, "loop should make 2 model calls (scroll, then done)"
+    second = captured[1]
+    imgs = [c for m in second if isinstance(m.get("content"), list)
+            for c in m["content"] if c.get("type") == "image_url"]
+    assert len(imgs) == 2, "2nd call must see BOTH screenshots (visual memory across turns)"
+    asst = [m for m in second if m.get("role") == "assistant"]
+    assert asst and asst[0].get("tool_calls"), "assistant tool_call turn must accumulate"
+    assert set(asst[0].keys()) <= {"role", "content", "tool_calls"}, "assistant msg must be normalized"
+    tools = [m for m in second if m.get("role") == "tool"]
+    assert tools and tools[0].get("tool_call_id") == "c1", "tool-result turn keyed by tool_call id"
+
+
+def test_req561_navigate_resets_visual_context(monkeypatch):
+    """REQ-561 #7: after a successful navigate the conversation is rebuilt to
+    system + the new page screenshot (no stale prior-page frames)."""
+    import copy
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    captured = []
+    cap_iter = iter([
+        {"b64": f"IMG{i}", "image_width": 800, "image_height": 600,
+         "viewport_width": 800, "viewport_height": 600, "scroll_x": 0, "scroll_y": 0}
+        for i in range(1, 6)
+    ])
+
+    async def fake_capture(*a, **k):
+        return next(cap_iter)
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "go", "tool_calls": [
+            {"id": "n1", "function": {"name": "navigate", "arguments": '{"url": "https://x"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "d1", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+
+    def fake_call(role, messages, **k):
+        captured.append(copy.deepcopy(messages))
+        r = MagicMock(); r.status_code = 200; r.json.return_value = next(resp_iter)
+        return r
+
+    monkeypatch.setattr(ao, "_capture_screenshot", fake_capture)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s",
+                       steps=[{"step_number": 1, "description": "Go to site"}])
+
+    async def ws_send(_msg):
+        return None
+
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    # 2nd call (after navigate) must have exactly ONE screenshot — the new page,
+    # not the pre-navigate frame.
+    second = captured[1]
+    imgs = [c for m in second if isinstance(m.get("content"), list)
+            for c in m["content"] if c.get("type") == "image_url"]
+    assert len(imgs) == 1, "navigate must reset visual context to the new page only"

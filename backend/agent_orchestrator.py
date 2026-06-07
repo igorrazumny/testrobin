@@ -425,7 +425,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
 
             last_marker_b64 = None
-            step_actions = []
             step_done = False
 
             # REQ-561: per-step accumulating tool-calling conversation. Context is
@@ -500,8 +499,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 choice = data.get("choices", [{}])[0].get("message", {}) or {}
                 tool_calls = choice.get("tool_calls", []) or []
                 reasoning = choice.get("content", "") or ""
-                # Append the assistant turn (with its tool_calls) to the conversation.
-                messages.append(choice)
+                # REQ-561: append a NORMALIZED assistant turn (canonical
+                # OpenAI-wire fields only). Appending the raw provider dict can carry
+                # extraneous fields (refusal/stop_reason/etc.) that the Platform's
+                # Anthropic shim rejects — breaking the multi-turn, model-agnostic path.
+                assistant_msg = {"role": "assistant", "content": choice.get("content")}
+                if tool_calls:
+                    assistant_msg["tool_calls"] = tool_calls
+                messages.append(assistant_msg)
 
                 if not tool_calls:
                     logger.info("Step %d iter %d: no tool call — nudging (%s)",
@@ -574,8 +579,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
 
-                step_actions.append((tool_name, tool_args, tool_result))
-
                 # REQ-035: optimistic focus pass for non-mergeable click-on-input.
                 if (attempt == 0 and tool_name == "click" and tool_result == "done"
                         and _is_click_on_input(step_text)):
@@ -612,6 +615,13 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 last_screenshot_b64 = cap["b64"]
                 cur = cap
                 ss_id += 1
+                # REQ-561 #7: on a hard page navigation, RESET the visual
+                # context — the prior page's screenshots/coordinates are stale and
+                # must not poison grounding on the new page. Keep the system turn.
+                if tool_name == "navigate" and tool_result not in ("timeout", "failed"):
+                    ss_id = 1
+                    messages = [messages[0], _image_user_msg(ss_id, cap, "after navigate (new page)")]
+                    continue
                 _what = (f"after {tool_name} (transport {tool_result}; retry or adjust)"
                          if tool_result in ("timeout", "failed") else f"after {tool_name}")
                 messages.append(_image_user_msg(ss_id, cap, _what))
