@@ -121,6 +121,8 @@ def _downscale_for_model(png_bytes, max_edge=None):
     except Exception:
         return png_bytes, 0, 0
     if cap_edge <= 0 or max(w0, h0) <= cap_edge:
+        # REQ-560 #6: log the resolution even on passthrough so the active size is visible.
+        logger.debug("REQ-560 no downscale: %dx%d (cap=%d)", w0, h0, cap_edge)
         return png_bytes, w0, h0  # disabled or already within cap — never upscale
     try:
         from PIL import Image

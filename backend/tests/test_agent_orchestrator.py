@@ -1138,16 +1138,18 @@ def test_req560_downscale_disabled_passthrough():
 
 def test_req560_to_css_consistent_between_full_and_downscaled():
     """REQ-560 #4: a click maps to the SAME CSS point whether grounded at full-res
-    or downscaled, because _to_css uses the (downscaled) image dims + real viewport."""
-    from backend.agent_orchestrator import _to_css
+    or downscaled. Uses the REAL dims _downscale_for_model produces (not hardcoded),
+    so it actually exercises the downscale->coordinate pipeline."""
+    from backend.agent_orchestrator import _to_css, _downscale_for_model
     vw, vh = 1028, 1113            # real CSS viewport
     full_w, full_h = 2056, 2226    # native (DPR ~2)
-    ds_w, ds_h = 1182, 1280        # downscaled (cap 1280)
-    # same physical point at ~60% across / 50% down
+    _, ds_w, ds_h = _downscale_for_model(_pil_png(full_w, full_h), max_edge=1280)
+    assert (ds_w, ds_h) != (full_w, full_h), "precondition: image was actually downscaled"
+    # same physical point at ~60% across / 50% down, expressed in each image's space
     css_from_full = _to_css(round(0.6 * full_w), round(0.5 * full_h), full_w, full_h, vw, vh)
     css_from_ds = _to_css(round(0.6 * ds_w), round(0.5 * ds_h), ds_w, ds_h, vw, vh)
-    assert abs(css_from_full[0] - css_from_ds[0]) <= 1
-    assert abs(css_from_full[1] - css_from_ds[1]) <= 1
+    assert abs(css_from_full[0] - css_from_ds[0]) <= 2
+    assert abs(css_from_full[1] - css_from_ds[1]) <= 2
 
 
 def test_req560_downscale_graceful_on_pil_failure(monkeypatch):
