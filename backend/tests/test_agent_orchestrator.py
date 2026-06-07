@@ -1194,3 +1194,92 @@ def test_req560_capture_screenshot_downscales_and_keeps_viewport(monkeypatch):
     assert (cap["viewport_width"], cap["viewport_height"]) == (1028, 1113), "viewport stays real CSS"
     dw, dh = ao._png_dimensions(base64.b64decode(cap["b64"]))
     assert (dw, dh) == (cap["image_width"], cap["image_height"]), "b64 matches the reported dims"
+
+
+def test_req562_pointer_failure_still_clicks(monkeypatch):
+    """REQ-562: if the pre-click pointer fails (marker_result raises), the click
+    must still execute (cosmetic failure does not orphan the run)."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    monkeypatch.setattr(ao, "POINTER_DWELL_S", 0.0)
+    sent = []
+    png_b64 = _make_b64_png(800, 600)
+
+    async def ws_send(m):
+        sent.append(m)
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "marker_result":
+            raise RuntimeError("simulated marker failure")
+        if msg_type == "screenshot_result":
+            return {"screenshot": png_b64, "viewport": {"width": 800, "height": 600}}
+        return None
+
+    async def fake_exec(name, args, *a, **k):
+        sent.append({"type": "__execute__", "tool": name})
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "click", "tool_calls": [
+            {"id": "c1", "function": {"name": "click", "arguments": '{"x": 100, "y": 100, "description": "X"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "c2", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat",
+                        lambda role, m, **k: (lambda r: (setattr(r, "status_code", 200),
+                                                         setattr(r, "json", lambda: next(resp_iter)), r)[-1])(MagicMock()))
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "Press X button"}])
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    assert any(m.get("type") == "__execute__" for m in sent), "click must run despite pointer failure"
+
+
+def test_req562_dwell_invoked_when_positive(monkeypatch):
+    """REQ-562: with POINTER_DWELL_S > 0, the dwell sleep is actually invoked for a click."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    monkeypatch.setattr(ao, "POINTER_DWELL_S", 0.3)
+    slept = []
+    png_b64 = _make_b64_png(800, 600)
+
+    async def fake_sleep(s):
+        slept.append(s)
+
+    monkeypatch.setattr(ao.asyncio, "sleep", fake_sleep)
+
+    async def ws_send(_m):
+        return None
+
+    async def fake_wait(msg_type, step, queue, timeout=None, run=None):  # noqa: ARG001
+        if msg_type == "marker_result":
+            return {"ok": True}
+        if msg_type == "screenshot_result":
+            return {"screenshot": png_b64, "viewport": {"width": 800, "height": 600}}
+        return None
+
+    async def fake_exec(name, args, *a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "click", "tool_calls": [
+            {"id": "c1", "function": {"name": "click", "arguments": '{"x": 100, "y": 100, "description": "X"}'}}]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "c2", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+
+    def fake_call(role, m, **k):
+        r = MagicMock(); r.status_code = 200; r.json.return_value = next(resp_iter); return r
+
+    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "Press X button"}])
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    assert 0.3 in slept, f"dwell of 0.3s must be invoked; got {slept}"
