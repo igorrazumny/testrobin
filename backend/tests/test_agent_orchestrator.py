@@ -1107,6 +1107,8 @@ def test_req562_execute_tool_returns_status_not_unknown(mock_wait, name, args):
 # ────────────────────────────────────────────────────────────────────────
 
 def _pil_png(w, h):
+    import pytest as _pt
+    _pt.importorskip("PIL")  # REQ-560: skip (don't crash) in PIL-less envs
     from io import BytesIO
     from PIL import Image
     b = BytesIO(); Image.new("RGB", (w, h), (120, 180, 60)).save(b, format="PNG")
@@ -1146,3 +1148,18 @@ def test_req560_to_css_consistent_between_full_and_downscaled():
     css_from_ds = _to_css(round(0.6 * ds_w), round(0.5 * ds_h), ds_w, ds_h, vw, vh)
     assert abs(css_from_full[0] - css_from_ds[0]) <= 1
     assert abs(css_from_full[1] - css_from_ds[1]) <= 1
+
+
+def test_req560_downscale_graceful_on_pil_failure(monkeypatch):
+    """REQ-560 #5: if PIL resize fails, return the ORIGINAL bytes + true dims (no crash)."""
+    import pytest as _pt
+    _pt.importorskip("PIL")
+    import backend.agent_orchestrator as ao
+    src = _pil_png(2000, 1500)
+    import PIL.Image
+    def boom(*a, **k):
+        raise RuntimeError("simulated PIL failure")
+    monkeypatch.setattr(PIL.Image, "open", boom)
+    out, w, h = ao._downscale_for_model(src, max_edge=1280)
+    assert out is src, "must return the original bytes on PIL failure"
+    assert (w, h) == (2000, 1500), "must report true dims (no downscale) on failure"

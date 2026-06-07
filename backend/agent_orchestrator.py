@@ -102,7 +102,12 @@ MAX_ITERATIONS = 50
 # REQ-560: cap the long edge of the screenshot SENT TO THE MODEL. High-resolution
 # (e.g. 2056x2226 Retina) screenshots make small targets unresolvable for the VLM;
 # downscaling to a moderate resolution is the highest-impact precision lever. 0 disables.
-SCREENSHOT_MAX_EDGE = int(os.getenv("SCREENSHOT_MAX_EDGE", "1280"))
+try:
+    SCREENSHOT_MAX_EDGE = int(os.getenv("SCREENSHOT_MAX_EDGE", "1280"))
+except ValueError:
+    logger.warning("REQ-560: invalid SCREENSHOT_MAX_EDGE=%r; defaulting to 1280",
+                   os.getenv("SCREENSHOT_MAX_EDGE"))
+    SCREENSHOT_MAX_EDGE = 1280
 
 
 def _downscale_for_model(png_bytes, max_edge=None):
