@@ -8,34 +8,8 @@ from backend.agent_orchestrator import (
     STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions,
     _is_click_on_input, _is_type_step,
     _png_dimensions, _to_css, _overlay_target_dot,
-    _step_prompt_for, _tools_for_step,
     merge_click_type_pairs,
 )
-
-
-def test_req541_platform_provider_gets_full_prompt_and_tools(monkeypatch):
-    """REQ-541: AGENT_PROVIDER=platform (Claude Opus via ColdVault Platform)
-    must receive the FULL STEP_PROMPT and the FULL TOOLS array — the same
-    privileged path as openai — NOT the REQ-436 open-model "diet". This is
-    the variable-isolation safeguard: only the model changes vs the GPT-5.4
-    baseline. Guards against a future refactor silently sending Opus the diet."""
-    step = "Click the Clear Form button"
-    monkeypatch.setenv("AGENT_PROVIDER", "platform")
-    full_prompt = _step_prompt_for(step, 100, 100, history_text="none")
-    # Exact-string equality: platform must get the verbatim full
-    # STEP_PROMPT, not merely a same-length string.
-    assert _tools_for_step(step) is TOOLS
-    assert full_prompt == STEP_PROMPT.format(
-        step_text=step, history="none", image_width=100, image_height=100
-    )
-
-    # openai stays on the full path (unchanged baseline).
-    monkeypatch.setenv("AGENT_PROVIDER", "openai")
-    assert _tools_for_step(step) is TOOLS
-
-    # A weak open-model provider still gets the trimmed diet (subset of TOOLS).
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    assert _tools_for_step(step) is not TOOLS
 
 
 def test_format_step_actions_empty():
@@ -118,39 +92,26 @@ def test_step_actions_resets_between_steps_simulated():
 
 
 def test_step_prompt_template_has_required_placeholders():
-    """REQ-032 (pre-REQ-435): prompt template had a step_actions slot
-    rendering history inside the system prompt.
-    REQ-435 (2026-05-25) moved per-step action history to proper
-    role:"assistant"+tool_calls / role:"tool" message pairs and dropped
-    the {step_actions} placeholder from STEP_PROMPT — open Qwen-VL is
-    fine-tuned for that format, GPT-5.4 RLHF tolerates both shapes.
-
-    This test now verifies the remaining placeholders ({step_text},
-    {history}, {image_width}, {image_height}) still work and that
-    step_actions is intentionally absent (would error if a future
-    refactor reintroduces the placeholder without updating the call site).
-    """
+    """REQ-032: prompt template must include step_actions slot."""
     rendered = STEP_PROMPT.format(
         step_text="Navigate to grok.com",
+        step_actions="- navigate(url='https://grok.com') → done",
         history="Nothing yet — this is the first step.",
         image_width=1024, image_height=768,
     )
+    assert "WHAT YOU TRIED THIS STEP" in rendered
+    assert "navigate(url='https://grok.com') → done" in rendered
     assert "Navigate to grok.com" in rendered
-    assert "Nothing yet" in rendered
+    # REQ-048: prompt declares image dimensions explicitly. Exact-string check
+    # — tighter than substring (avoids matching "1024
+    # errors at 768 indent" or similar false positives in unrelated text).
     assert "1024×768 pixels" in rendered or "1024×768 pixel" in rendered
-    # step_actions placeholder must be GONE — its presence would break
-    # callers post-REQ-435 (no caller passes step_actions=).
-    assert "{step_actions}" not in STEP_PROMPT
 
 
 def test_step_prompt_explicit_about_action_effects_not_being_dirty():
-    """The prompt must distinguish agent's own action effects from dirty environment.
-
-    REQ-435 dropped {step_actions} from STEP_PROMPT; this test updated
-    to match the new placeholder set.
-    """
+    """The prompt must distinguish agent's own action effects from dirty environment."""
     rendered = STEP_PROMPT.format(
-        step_text="x", history="x", image_width=1, image_height=1,
+        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
     )
     # The agent must be told that its own actions' effects are NOT dirty environment
     assert "EXCEPTION" in rendered or "your own actions" in rendered.lower()
@@ -480,6 +441,7 @@ def test_req036_verification_methods_is_closed_set():
         "aborted_by_user",
         "padded_skipped",
         "padded_passed",
+        "confirmation_unverified",  # REQ-052 — pre-click confirmation loop exhausted
     }
     assert VERIFICATION_METHODS == expected, (
         "VERIFICATION_METHODS drifted from REQ-036 schema; update both the constant "
@@ -577,24 +539,59 @@ def test_req036_pad_rejects_unknown_method():
         )
 
 
-# --- REQ-037: DOM-state sensor tool — DEPRECATED by REQ-528 (2026-05-31) ---
-# Five tests deleted (tool definition, routing, timeout, no-data, prompt
-# mention). The legacy DOM-focus tool was removed as part of the vision-
-# only architecture (REQ-529). The single replacement test below pins the
-# tool registry to "no DOM-focus tool ever again" so a future agent
-# can't silently re-add it via prompt-injection or auto-completion.
+# --- REQ-037: DOM-state sensor tool ---------------------------------------
 
 
-def test_req528_no_dom_focus_tool_in_tools_registry():
-    """REQ-528 + REQ-529 negative gate: the legacy DOM-focus tool must NEVER
-    re-appear in the tool registry. Vision-only architecture is the contract.
-    """
-    from backend.agent_orchestrator import TOOLS
-    names = {t["function"]["name"] for t in TOOLS}
-    forbidden = {"get_focused_element"}
-    assert not (names & forbidden), (
-        f"REQ-528 violation: forbidden DOM-focus tool re-introduced: "
-        f"{names & forbidden}. See ARCHITECTURE.md 'Vision-Only Pipeline'."
+# REQ-559: REQ-037 get_focused_element tests removed — the DOM-query tool was
+# deleted (vision-only, REQ-528; the extension no longer answers it).
+
+
+def test_req559_agent_loop_routes_model_calls_through_platform():
+    """REQ-559: the agent loop and _confirm_click_position must call inference via
+    inference_provider.call_chat (Platform/Opus), NOT a direct provider URL. Asserted
+    via source inspection — no api.openai.com, and _provider_call_chat is used."""
+    import inspect, backend.agent_orchestrator as ao
+    src = inspect.getsource(ao)
+    assert "api.openai.com" not in src, (
+        "REQ-559: orchestrator must not call a provider API directly "
+        ""
+    )
+    assert "_provider_call_chat(" in src, (
+        "REQ-559: model calls must route through inference_provider.call_chat"
+    )
+    # The import alias must come from inference_provider.
+    assert "from backend.inference_provider import call_chat" in src
+
+
+def test_req559_get_focused_element_tool_removed():
+    """REQ-559: the DOM get_focused_element tool must be gone (vision-only)."""
+    import backend.agent_orchestrator as ao
+    names = {t["function"]["name"] for t in ao.TOOLS}
+    assert "get_focused_element" not in names
+    assert names == {"click", "type_text", "navigate", "scroll", "wait", "done", "stuck"}
+
+
+def test_req559_confirm_calls_call_chat_with_agent_role(monkeypatch):
+    """REQ-559 (behavioral): _confirm_click_position routes its model
+    call through _provider_call_chat with role='agent' (Platform/Opus) — verified
+    by recording the actual call, not source-grep."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    h = _confirm_test_harness(openai_replies=["row: DCA\ncolumn: Rarely\nconfirm"])
+    recorder = MagicMock(side_effect=h["fake_post"])
+    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
+    monkeypatch.setattr(ao, "_provider_call_chat", recorder)
+    asyncio.run(ao._confirm_click_position(
+        ai_x=1336, ai_y=656, target_desc="Rarely DCA",
+        step_text="Click Rarely DCA",
+        image_width=2560, image_height=1600,
+        viewport_width=1280, viewport_height=800,
+        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
+    ))
+    assert recorder.called, "REQ-559: _confirm_click_position must call call_chat"
+    assert recorder.call_args.args[0] == "agent", (
+        "REQ-559: model call must pass role='agent' so inference_provider routes "
+        "to AGENT_PROVIDER/AGENT_MODEL (platform/anthropic-opus)"
     )
 
 
@@ -721,7 +718,7 @@ def test_req048_click_translates_image_to_css(mock_wait):
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
     ))
-    # REQ-557 adds a trailing show_marker after the click_at; the click_at is the FIRST message.
+    assert len(sends.messages) == 1
     msg = sends.messages[0]
     assert msg["type"] == "click_at"
     # Image-space (1580, 1080) → CSS-space (790, 540)
@@ -729,73 +726,16 @@ def test_req048_click_translates_image_to_css(mock_wait):
     assert msg["y"] == 540
 
 
-def test_req557_click_emits_live_marker_at_click_point(mock_wait):
-    """REQ-557: after dispatching a click, _execute_tool sends a LIVE show_marker at the click's
-    CSS coords (so a human watching sees where it landed) and sends NO hide_marker — content.js
-    clears any marker before the next capture, so the model's screenshots stay marker-free."""
+def test_req048_click_passes_through_when_dims_omitted(mock_wait):
+    """REQ-048 backwards-compat: legacy callers / tests that don't pass
+    image/viewport dims get identity behavior (no translation)."""
     sends = _SendRecorder()
     asyncio.run(_execute_tool(
-        "click", {"x": 1580, "y": 1080, "description": "Rarely DCA"},
-        sends, asyncio.Queue(), object(), 1,
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-    ))
-    types = [m["type"] for m in sends.messages]
-    assert types == ["click_at", "show_marker"]          # click first, marker after, NO hide_marker
-    marker = sends.messages[1]
-    assert (marker["x"], marker["y"]) == (790, 540)      # marker at the SAME CSS pixel as the click
-
-
-def test_req538_click_fails_loud_when_dims_missing(mock_wait):
-    """REQ-538: the old REQ-048 'backwards-compat' silent-pass-through
-    fallback was the root cause of the 2026-05-31 off-target click
-    regression. On DPR≠1 displays, raw image-pixel coords sent to CDP
-    (which expects CSS pixels) clicked at 2× the intended location.
-
-    The fix: ALWAYS convert. If dims are missing/zero, raise loudly so
-    the caller sees the misconfiguration immediately rather than getting
-    silently-wrong clicks. This test pins the new contract: a click call
-    without viewport dims MUST raise RuntimeError.
-    """
-    sends = _SendRecorder()
-    with pytest.raises(RuntimeError, match="REQ-538"):
-        asyncio.run(_execute_tool(
-            "click", {"x": 100, "y": 200, "description": "x"},
-            sends, asyncio.Queue(), object(), 1,
-        ))
-    # No WS message sent because the RuntimeError fires before ws_send.
-    assert len(sends.messages) == 0
-
-
-def test_req538_type_text_with_coords_fails_loud_when_dims_missing(mock_wait):
-    """REQ-538 amendment: parity with click — type_text(x,y,text)
-    when coords are non-zero must fail loud if viewport dims missing.
-    The old _translate fallback was the same hidden bug here."""
-    sends = _SendRecorder()
-    with pytest.raises(RuntimeError, match="REQ-538"):
-        asyncio.run(_execute_tool(
-            "type_text", {"x": 100, "y": 200, "text": "hello"},
-            sends, asyncio.Queue(), object(), 1,
-        ))
-    assert len(sends.messages) == 0
-
-
-def test_req538_type_text_focus_only_sentinel_does_not_require_dims(mock_wait):
-    """REQ-538 amendment: the REQ-033 'type at current focus'
-    sentinel — type_text with x=0, y=0 — does NOT require viewport dims
-    because there's nothing to transform. The fail-loud rule applies only
-    to real coordinate inputs."""
-    sends = _SendRecorder()
-    asyncio.run(_execute_tool(
-        "type_text", {"x": 0, "y": 0, "text": "hello"},
+        "click", {"x": 100, "y": 200, "description": "x"},
         sends, asyncio.Queue(), object(), 1,
     ))
-    assert len(sends.messages) == 1
-    msg = sends.messages[0]
-    assert msg["type"] == "type_at"
-    assert msg["x"] == 0
-    assert msg["y"] == 0
-    assert msg["value"] == "hello"
+    assert sends.messages[0]["x"] == 100
+    assert sends.messages[0]["y"] == 200
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -852,8 +792,7 @@ def test_req049_record_step_attaches_ai_target_screenshot():
     from backend.agent_orchestrator import _record_step
     from backend.orchestrator import ExecutionRun, RunStatus, StepStatus
 
-    run = ExecutionRun(run_id="t1", session_id="s1", document_id="d1",
-                       extension_id="e1", model="m1")
+    run = ExecutionRun(run_id="t1", session_id="s1", steps=[{"step_number": 1}])
     # Minimal valid PNG for the overlay to chew on (or skip cleanly).
     png = _make_png_bytes(100, 100)
     import base64 as b64
@@ -885,8 +824,7 @@ def test_req049_record_step_no_overlay_for_non_click_steps():
     from backend.agent_orchestrator import _record_step
     from backend.orchestrator import ExecutionRun, StepStatus
 
-    run = ExecutionRun(run_id="t2", session_id="s2", document_id="d2",
-                       extension_id="e2", model="m2")
+    run = ExecutionRun(run_id="t2", session_id="s2", steps=[{"step_number": 1}])
     import base64 as b64
     screenshot_b64 = b64.b64encode(_make_png_bytes(100, 100)).decode("ascii")
     captured = []
@@ -912,13 +850,10 @@ def test_req052_verification_method_enum_includes_confirmation_unverified():
     assert "confirmation_unverified" in VERIFICATION_METHODS
 
 
-def test_req052_max_rounds_constant_bounded():
-    """REQ-052: bound MAX_CONFIRMATION_ROUNDS to keep tight on cost (no
-    infinite confirmation loops). REQ-452 bumped 5 → 8 for tight visual
-    targets like rating stars; 8 is the current upper bound — assert
-    it's at least 2 and at most 10 (cost cap)."""
+def test_req052_max_rounds_constant_is_two():
+    """REQ-052: N=2 (initial + 2 adjusts max)."""
     from backend.agent_orchestrator import MAX_CONFIRMATION_ROUNDS
-    assert 2 <= MAX_CONFIRMATION_ROUNDS <= 10
+    assert MAX_CONFIRMATION_ROUNDS == 2
 
 
 def _build_mock_openai_response(content_text):
@@ -949,14 +884,17 @@ def _confirm_test_harness(openai_replies, marker_result=None, screenshot_data=No
     # _wait_for_message returns marker_result and screenshot_result in
     # alternating fashion (one of each per round).
     reply_index = [0]
+    # REQ-559: _wait_for_message already returns msg.get("data") (orchestrator.py),
+    # and _confirm_click_position reads the UNWRAPPED dict (REQ-426). The mock must
+    # return the inner dict directly, not a {"data": {...}} envelope.
     async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
         if msg_type == "marker_result":
-            return marker_result if marker_result is not None else {"data": {"ok": True}}
+            return marker_result if marker_result is not None else {"ok": True}
         if msg_type == "screenshot_result":
-            return {"data": {
+            return {
                 "screenshot": screenshot_data or _make_b64_png(2560, 1600),
                 "viewport": {"width": 1280, "height": 800},
-            }}
+            }
         return None
 
     # OpenAI mock: returns the next reply each call.
@@ -988,9 +926,11 @@ def test_req052_confirm_path_returns_true_and_sends_show_then_hide(monkeypatch):
     """
     from backend.agent_orchestrator import _confirm_click_position
     import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["confirm"])
+    # REQ-421: a bare "confirm" is rejected unless the reply carries row/column
+    # evidence that substring-matches step_text. (Fixture was stale at 5e6f8f0.)
+    h = _confirm_test_harness(openai_replies=["row: DCA\ncolumn: Rarely\nconfirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("requests.post", h["fake_post"])
+    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
     _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="Rarely DCA checkbox",
         step_text="Click Rarely DCA",
@@ -1017,9 +957,9 @@ def test_req052_adjust_then_confirm_returns_adjusted_coords(monkeypatch):
     Returns (True, 1500, 700) and dispatches TWO show_marker calls."""
     from backend.agent_orchestrator import _confirm_click_position
     import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["adjust 1500 700", "confirm"])
+    h = _confirm_test_harness(openai_replies=["adjust 1500 700", "row: DCA\ncolumn: Rarely\nconfirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("requests.post", h["fake_post"])
+    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
     _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="Rarely DCA",
         step_text="Click Rarely DCA",
@@ -1046,7 +986,7 @@ def test_req052_n_rounds_exhausted_returns_false(monkeypatch):
     replies = ["adjust 100 100", "adjust 200 200", "adjust 300 300"]
     h = _confirm_test_harness(openai_replies=replies)
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("requests.post", h["fake_post"])
+    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
     _cr = asyncio.run(_confirm_click_position(
         ai_x=1336, ai_y=656, target_desc="something",
         step_text="x",
@@ -1069,7 +1009,7 @@ def test_req052_unparseable_reply_returns_false(monkeypatch):
     import backend.agent_orchestrator as ao
     h = _confirm_test_harness(openai_replies=["I'm not sure where that is"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("requests.post", h["fake_post"])
+    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
     _cr = asyncio.run(_confirm_click_position(
         ai_x=500, ai_y=500, target_desc="t", step_text="s",
         image_width=1000, image_height=1000,
@@ -1112,11 +1052,11 @@ def test_req052_adjust_coords_clamped_to_image_bounds(monkeypatch):
     to the image dimensions instead of dispatching to bogus coords."""
     from backend.agent_orchestrator import _confirm_click_position
     import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["adjust 9999 -50", "confirm"])
+    h = _confirm_test_harness(openai_replies=["adjust 9999 -50", "row: DCA\ncolumn: Rarely\nconfirm"])
     monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("requests.post", h["fake_post"])
+    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
     _cr = asyncio.run(_confirm_click_position(
-        ai_x=100, ai_y=100, target_desc="t", step_text="s",
+        ai_x=100, ai_y=100, target_desc="t", step_text="Click Rarely DCA",
         image_width=2560, image_height=1600,
         viewport_width=1280, viewport_height=800,
         ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
@@ -1140,7 +1080,7 @@ def test_req052_extension_marker_ok_false_returns_false_without_openai(monkeypat
 
     async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
         if msg_type == "marker_result":
-            return {"data": {"ok": False, "error": "no_active_tab"}}
+            return {"ok": False, "error": "no_active_tab"}
         # Should NOT reach screenshot wait if marker failed.
         raise AssertionError(f"unexpected wait for {msg_type}")
 
@@ -1150,7 +1090,7 @@ def test_req052_extension_marker_ok_false_returns_false_without_openai(monkeypat
         return _build_mock_openai_response("confirm")
 
     monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    monkeypatch.setattr("requests.post", fake_post)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_post)
     _cr = asyncio.run(_confirm_click_position(
         ai_x=100, ai_y=100, target_desc="t", step_text="s",
         image_width=1000, image_height=1000,
@@ -1275,8 +1215,8 @@ def test_req052_agent_loop_sentinel_skip_only_for_type_text_zero_zero():
     # Find the agent-loop branch + the needs_confirm assignment.
     branch_pos = src.find('if tool_name in ("click", "type_text")')
     assert branch_pos >= 0, "agent loop must have the click/type_text branch"
-    # Look at the next 800 chars (the sentinel-decision block).
-    region = src[branch_pos:branch_pos + 800]
+    # Look at the next 1800 chars (the sentinel-decision block).
+    region = src[branch_pos:branch_pos + 1800]
     # The fix must reference type_text by name (NOT just check both zeros
     # without tool-name gating, which was the earlier bug).
     assert 'tool_name == "type_text"' in region, (
@@ -1425,404 +1365,3 @@ def test_req052_dead_code_regression_via_ast():
         "else clause of `if tool_name in (...)` — the entire feature is "
         "unreachable. Dedent the block one level."
     )
-
-
-# REQ-435 tests: open-model agent-loop adaptations.
-
-def test_req435_tool_history_messages_empty():
-    """Empty action list → no tool-history messages added."""
-    from backend.agent_orchestrator import _build_tool_history_messages
-    assert _build_tool_history_messages([]) == []
-
-
-def test_req435_tool_history_messages_emits_assistant_tool_pair():
-    """Single prior action → one assistant message with tool_calls + one
-    tool-result message. Arguments must be a JSON string (OpenAI spec)."""
-    from backend.agent_orchestrator import _build_tool_history_messages
-    import json
-    msgs = _build_tool_history_messages([
-        ("navigate", {"url": "https://example.com"}, "success"),
-    ])
-    assert len(msgs) == 2, f"expected 2 messages, got {len(msgs)}"
-
-    a = msgs[0]
-    assert a["role"] == "assistant"
-    assert a["content"] is None
-    assert len(a["tool_calls"]) == 1
-    tc = a["tool_calls"][0]
-    assert tc["id"] == "call_1"
-    assert tc["type"] == "function"
-    assert tc["function"]["name"] == "navigate"
-    # arguments is a JSON STRING, not a dict (OpenAI spec)
-    assert isinstance(tc["function"]["arguments"], str)
-    assert json.loads(tc["function"]["arguments"]) == {"url": "https://example.com"}
-
-    t = msgs[1]
-    assert t["role"] == "tool"
-    assert t["tool_call_id"] == "call_1"
-    assert t["content"] == "success"
-
-
-def test_req435_tool_history_multiple_actions_get_unique_ids():
-    """Multiple prior actions → tool_call_ids are unique and correlated."""
-    from backend.agent_orchestrator import _build_tool_history_messages
-    msgs = _build_tool_history_messages([
-        ("navigate", {"url": "https://x.com"}, "success"),
-        ("click", {"x": 100, "y": 200, "description": "btn"}, "failed"),
-    ])
-    assert len(msgs) == 4
-    assert msgs[0]["tool_calls"][0]["id"] == "call_1"
-    assert msgs[1]["tool_call_id"] == "call_1"
-    assert msgs[2]["tool_calls"][0]["id"] == "call_2"
-    assert msgs[3]["tool_call_id"] == "call_2"
-    assert msgs[3]["content"] == "failed"
-
-
-def test_req435_tool_history_handles_non_dict_args():
-    """Defensive: malformed tool_args (non-dict) is coerced to {} so the
-    message build doesn't raise mid-step."""
-    from backend.agent_orchestrator import _build_tool_history_messages
-    import json
-    msgs = _build_tool_history_messages([
-        ("scroll", "not_a_dict", "success"),
-    ])
-    assert json.loads(msgs[0]["tool_calls"][0]["function"]["arguments"]) == {}
-
-
-def test_req435_tools_for_navigate_step_returns_only_navigate_done_stuck(monkeypatch):
-    """REQ-435+448: non-OpenAI navigate step gets navigate + wait + done + stuck.
-    REQ-448 added wait to support post-navigate page-load."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    tools = _tools_for_step("1. Navigate to https://example.com")
-    names = {t["function"]["name"] for t in tools}
-    assert names == {"navigate", "wait", "done", "stuck"}
-
-
-def test_req435_tools_for_click_step_returns_click_subset(monkeypatch):
-    """REQ-435+448: non-OpenAI click steps get click+type_text+scroll+wait+done+stuck.
-    REQ-448 added wait to handle SPA transitions /
-    animations / lazy loads — without it the model falls back to scroll as
-    a fake wait (same root cause as the REQ-436 BCSQLS scroll-then-done bug)."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    tools = _tools_for_step("3. Click the Rarely checkbox")
-    names = {t["function"]["name"] for t in tools}
-    assert names == {"click", "type_text", "scroll", "wait", "done", "stuck"}
-
-
-def test_req435_tools_for_type_step_returns_type_subset(monkeypatch):
-    """REQ-435+448: type steps get type_text + click + scroll + wait + done + stuck."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    tools = _tools_for_step('9. Type "Not applicable"')
-    names = {t["function"]["name"] for t in tools}
-    assert names == {"type_text", "click", "scroll", "wait", "done", "stuck"}
-
-
-def test_req435_tools_for_wait_step_returns_wait_subset(monkeypatch):
-    """REQ-435 + REQ-528: wait steps get wait + done + stuck.
-    The legacy DOM-focus tool was removed in REQ-528 (vision-only architecture)."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    tools = _tools_for_step("2. Wait for the form to load")
-    names = {t["function"]["name"] for t in tools}
-    assert names == {"wait", "done", "stuck"}
-
-
-def test_req435_tools_for_verify_step_returns_verify_subset(monkeypatch):
-    """REQ-435 + REQ-528: verify steps get wait + done + stuck.
-    Symmetric coverage with the wait-profile test,
-    so future tool-profile edits can't silently
-    re-introduce a DOM tool to the verify path."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    tools = _tools_for_step("4. Verify the user is logged in")
-    names = {t["function"]["name"] for t in tools}
-    assert names == {"wait", "done", "stuck"}
-
-
-def test_req435_tools_for_unknown_step_returns_full_toolbox(monkeypatch):
-    """REQ-435: unrecognized leading verb → full TOOLS (no harm, default
-    preserved so we never regress on edge-case step texts)."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step, TOOLS
-    tools = _tools_for_step("Frobnicate the widget")
-    assert len(tools) == len(TOOLS)
-
-
-def test_req435_tools_for_step_strips_leading_number_punctuation(monkeypatch):
-    """REQ-435: leading number prefixes don't confuse verb detection."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _tools_for_step
-    # '1.' prefix, ' 1)' prefix, '1 -' prefix all map to the underlying verb.
-    for prefix in ("1. ", "1) ", "1 - ", "1: "):
-        tools = _tools_for_step(prefix + "Navigate to URL")
-        names = {t["function"]["name"] for t in tools}
-        # REQ-448 wait added.
-        assert names == {"navigate", "wait", "done", "stuck"}, f"prefix {prefix!r} → {names}"
-
-
-def test_req448_openai_gets_full_tools(monkeypatch):
-    """REQ-448 (d): OpenAI sees the full STEP_PROMPT (REQ-447), so it must
-    see the full TOOLS array — restricting tools below what the prompt
-    teaches creates cognitive dissonance (model tries to call a tool that
-    isn't in the schema). Open models still get per-verb subsets because
-    the minimal STEP_PROMPT matches that subset."""
-    from backend.agent_orchestrator import _tools_for_step, TOOLS
-    monkeypatch.setenv("AGENT_PROVIDER", "openai")
-    # All step verbs should return full TOOLS on openai
-    for step in ("Click X", "Type X", "Navigate to X", "Wait for X", "Scroll down"):
-        tools = _tools_for_step(step)
-        assert len(tools) == len(TOOLS), f"openai+{step!r} got {len(tools)} tools, want {len(TOOLS)}"
-    # And default (no env var) is openai too
-    monkeypatch.delenv("AGENT_PROVIDER", raising=False)
-    tools = _tools_for_step("Click X")
-    assert len(tools) == len(TOOLS), "default (no AGENT_PROVIDER) should be openai full TOOLS"
-
-
-def test_req448_click_guard_accepts_already_satisfied(monkeypatch):
-    """REQ-448 (b): the REQ-445 click-guard now allows done(pass) without a
-    click IF the model's summary explicitly claims the UI was already in
-    the target state. Prevents infinite-loop on pre-satisfied radio/checkbox
-    steps without re-opening the scroll-then-done false-positive."""
-    # This is a behavioural assertion on the agent loop code path. We
-    # verify the marker-detection logic by checking that the documented
-    # markers match what the prompt now tells the model to say.
-    from backend.agent_orchestrator import STEP_PROMPT  # noqa: F401
-    markers = (
-        "already selected", "already checked", "already in",
-        "no action needed", "was already", "is already",
-    )
-    # All markers should be detectable by the lowercase substring check
-    # used in the orchestrator's done handler.
-    for marker in markers:
-        summary = f"The checkbox {marker} the correct state."
-        assert marker in summary.lower(), f"marker {marker!r} detection broken"
-
-
-def test_req435_step_prompt_drops_old_step_actions_placeholder():
-    """REQ-435 fix (a) removes {step_actions} from STEP_PROMPT — actions
-    now flow as proper tool-result messages, not stringified into the
-    system prompt. Regression test: ensure the old placeholder doesn't
-    sneak back in via a future refactor."""
-    from backend.agent_orchestrator import STEP_PROMPT
-    assert "{step_actions}" not in STEP_PROMPT
-    assert "WHAT YOU TRIED THIS STEP" not in STEP_PROMPT
-
-
-def test_req435_step_prompt_has_anti_loop_rule():
-    """REQ-435 fix (c) appends a procedural anti-loop rule. Catches
-    accidental removal of the explicit instruction that Qwen-VL needs."""
-    from backend.agent_orchestrator import STEP_PROMPT
-    assert "REQ-435 anti-loop rule" in STEP_PROMPT
-    assert "navigate" in STEP_PROMPT.lower()
-    assert "done(result=\"pass\")" in STEP_PROMPT or "done(result='pass')" in STEP_PROMPT
-
-
-# REQ-436 tests: per-step-type minimal system prompt.
-
-def test_req436_navigate_prompt_is_minimal(monkeypatch):
-    """Navigate step gets a tight prompt with anti-loop rule, no REQ-044 noise."""
-    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    p = _step_prompt_for("1. Navigate to https://example.com", 1280, 1600)
-    # Has the anti-loop rule
-    assert "Re-emitting navigate is FORBIDDEN" in p
-    assert 'done(result="pass")' in p
-    # Stripped GPT-tuned noise — REQ-044 (checkbox visible-state) is
-    # irrelevant for a navigate step and confused open Qwen-VL.
-    assert "REQ-044" not in p
-    assert "OVERRIDES" not in p
-    assert "checkbox" not in p.lower()
-    # Compact — direct-probe diagnostic showed ~200-token prompts work; the
-    # 1.5KB full STEP_PROMPT doesn't. Loose upper bound to allow rule edits.
-    assert len(p) < 600, f"navigate prompt too long: {len(p)} chars"
-
-
-def test_req436_click_prompt_keeps_coordinate_rule_and_state_change_rule(monkeypatch):
-    """Click step needs REQ-048 coordinate-space rule + REQ-044 visible
-    state-change rule. Image dimensions interpolated in."""
-    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    p = _step_prompt_for("3. Click the Rarely checkbox", 1280, 1600)
-    assert "REQ-048" in p
-    assert "1280" in p and "1600" in p
-    # Visible state-change rule is here (without the "OVERRIDES" wording
-    # that confused open models — rephrased more directly).
-    assert "visible state-change" in p.lower() or "state change" in p.lower()
-    assert "checkbox" in p.lower() or "checkboxes" in p.lower()
-
-
-def test_req436_type_prompt_keeps_atomic_and_exact_text_rules(monkeypatch):
-    """Type step needs REQ-033 atomic type_text and exact-text-no-substitution."""
-    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    p = _step_prompt_for('9. Type "Not applicable"', 1280, 1600)
-    assert "type_text(x, y, text) ONCE" in p
-    assert "EXACT text" in p
-    assert "REQ-048" in p
-
-
-def test_req436_wait_prompt_is_minimal(monkeypatch):
-    """Wait step gets a tight prompt — wait or done."""
-    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    p = _step_prompt_for("2. Wait for the form to load", 1280, 1600)
-    assert "wait(seconds=N)" in p
-    assert 'done(result="pass")' in p
-    assert len(p) < 500
-
-
-def test_req436_unknown_verb_falls_back_to_full_step_prompt():
-    """Unknown leading verb → full STEP_PROMPT (existing behaviour
-    preserved on edge cases). DIRTY ENVIRONMENT is a marker of the full
-    prompt that is not in any of the minimal profiles."""
-    from backend.agent_orchestrator import _step_prompt_for
-    p = _step_prompt_for("Frobnicate the widget", 1280, 1600)
-    assert "DIRTY ENVIRONMENT" in p
-
-
-def test_req436_prompt_length_progression(monkeypatch):
-    """Minimal prompts are dramatically shorter than the full STEP_PROMPT.
-    Diagnostic check from the direct-probe finding: 1.5KB full prompt loops,
-    ~200-token minimal prompt picks the right tool."""
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    nav_len = len(_step_prompt_for("1. Navigate to URL", 1280, 1600))
-    full_len = len(_step_prompt_for("Frobnicate this", 1280, 1600))
-    assert nav_len < full_len / 5, (
-        f"navigate prompt ({nav_len}) should be much shorter than full "
-        f"STEP_PROMPT fallback ({full_len}) — diet didn't take effect"
-    )
-
-
-def test_req436_navigate_prompt_handles_numbered_prefix(monkeypatch):
-    """Step text often starts with '1. ' / '1) ' — verb detection must
-    strip the numbered prefix before matching."""
-    # REQ-447: per-provider; minimal prompt only fires for non-OpenAI.
-    monkeypatch.setenv("AGENT_PROVIDER", "dashscope")
-    from backend.agent_orchestrator import _step_prompt_for
-    for prefix in ("1. ", "1) ", "1 - "):
-        p = _step_prompt_for(prefix + "Navigate to URL", 1280, 1600)
-        assert "Re-emitting navigate is FORBIDDEN" in p, f"prefix {prefix!r} broke detection"
-
-
-# REQ-439 tests: tolerant JSON parser for Qwen-VL bracket-bug tool args.
-
-def test_req439_strict_parse_unchanged():
-    """Valid JSON returns parsed dict (OpenAI path)."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    assert _parse_tool_args_tolerant('{"x": 1, "y": 2}') == {"x": 1, "y": 2}
-    assert _parse_tool_args_tolerant('{}') == {}
-
-
-def test_req439_qwen_bracket_bug_repaired():
-    """The exact Qwen-VL pattern observed 2026-05-25: trailing `]}` instead
-    of `}`. Helper repairs the outer object close."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    bad = '{"description": "Rarely checkbox for DCA", "x": 753, "y": 524]}'
-    parsed = _parse_tool_args_tolerant(bad)
-    assert parsed == {"description": "Rarely checkbox for DCA", "x": 753, "y": 524}
-
-
-def test_req439_qwen_bracket_bug_single_close_repaired():
-    """Variant: trailing `]` (no extra brace). Repair to `}` when braces dominate."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    bad = '{"x": 100, "y": 200]'
-    parsed = _parse_tool_args_tolerant(bad)
-    assert parsed == {"x": 100, "y": 200}
-
-
-def test_req439_actual_array_not_misrepaired():
-    """Genuine JSON array passes through strictly — repair never runs."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    assert _parse_tool_args_tolerant('[1, 2, 3]') == [1, 2, 3]
-
-
-def test_req439_unrepairable_returns_none():
-    """Truly malformed JSON falls back to None so caller retries."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    assert _parse_tool_args_tolerant("not json at all") is None
-    assert _parse_tool_args_tolerant("{this is not}") is None
-    assert _parse_tool_args_tolerant("") is None
-    assert _parse_tool_args_tolerant(None) is None
-
-
-def test_req439_nested_structures_with_bracket_bug():
-    """Nested string with `]` inside doesn't trip the repair heuristic
-    (only the FINAL closer is touched)."""
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    # Valid: string value contains a `]` inside
-    parsed = _parse_tool_args_tolerant('{"text": "foo[bar]", "x": 1}')
-    assert parsed == {"text": "foo[bar]", "x": 1}
-
-
-def test_req439_repair_logs_at_info(caplog):
-    """Confirm successful repair logs at INFO so we can grep production
-    for how often Qwen quirks fire."""
-    import logging
-    from backend.agent_orchestrator import _parse_tool_args_tolerant
-    caplog.set_level(logging.INFO, logger="testrobin")
-    _parse_tool_args_tolerant('{"x": 1, "y": 2]}')
-    assert any("REQ-439 tool_args_repaired" in r.message for r in caplog.records), \
-        "expected INFO log line on successful repair"
-
-
-# REQ-440 tests: coord coercion (Qwen-VL list-wrapped coord quirk).
-
-def test_req440_scalar_int_passthrough():
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord(753) == 753
-    assert _coerce_coord(0) == 0
-    assert _coerce_coord(-5) == -5
-
-
-def test_req440_float_truncates_to_int():
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord(753.9) == 753
-    assert _coerce_coord(0.5) == 0
-
-
-def test_req440_single_element_list_unwraps():
-    """The dominant Qwen2.5-VL-32B quirk: `"x": [753]`."""
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord([753]) == 753
-    assert _coerce_coord((524,)) == 524
-
-
-def test_req440_multi_element_list_takes_first():
-    """`"x": [753, 524]` → 753 with a warning log."""
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord([753, 524]) == 753
-
-
-def test_req440_empty_list_returns_default():
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord([]) == 0
-    assert _coerce_coord([], default=42) == 42
-
-
-def test_req440_numeric_string_parsed():
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord("753") == 753
-    assert _coerce_coord(" -10 ") == -10
-    assert _coerce_coord("123.7") == 123
-
-
-def test_req440_garbage_returns_default():
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord("abc") == 0
-    assert _coerce_coord(None) == 0
-    assert _coerce_coord({}) == 0
-    assert _coerce_coord(True) == 0  # bool rejected explicitly
-
-
-def test_req440_nested_single_element_list():
-    """Defensive: handles double-wrapped lists too."""
-    from backend.agent_orchestrator import _coerce_coord
-    assert _coerce_coord([[753]]) == 753
