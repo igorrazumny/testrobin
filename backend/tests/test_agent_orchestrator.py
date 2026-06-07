@@ -978,7 +978,8 @@ def test_req562_click_shows_pointer_before_click_clean_ai_frame(monkeypatch):
             return {"screenshot": png_b64, "viewport": {"width": 800, "height": 600}}
         return None
 
-    async def fake_exec(*a, **k):
+    async def fake_exec(name, args, *a, **k):
+        sent.append({"type": "__execute__", "tool": name})  # record order vs show_marker
         return "done"
 
     responses = [
@@ -994,7 +995,7 @@ def test_req562_click_shows_pointer_before_click_clean_ai_frame(monkeypatch):
         return r
 
     monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    monkeypatch.setattr(ao, "_execute_tool", lambda *a, **k: fake_exec())
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
     monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
     run = ExecutionRun(run_id="t", session_id="s",
                        steps=[{"step_number": 1, "description": "Press the X button"}])
@@ -1005,6 +1006,9 @@ def test_req562_click_shows_pointer_before_click_clean_ai_frame(monkeypatch):
     assert markers[0]["x"] == 400 and markers[0]["y"] == 300, "pointer at the translated CSS point"
     keep = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
     assert keep == [], "the AI capture must stay clean (no keep_marker)"
+    # pointer must be shown BEFORE the click executes
+    types = [m.get("type") for m in sent]
+    assert types.index("show_marker") < types.index("__execute__"), "pointer must precede the click"
 
 
 def test_req562_scroll_does_not_show_marker(monkeypatch):

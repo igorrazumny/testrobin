@@ -116,7 +116,11 @@ logger.info("REQ-560: SCREENSHOT_MAX_EDGE=%d (0=disabled)", SCREENSHOT_MAX_EDGE)
 try:
     POINTER_DWELL_S = max(0.0, float(os.getenv("POINTER_DWELL_S", "0.5")))
 except ValueError:
+    logger.warning("REQ-562: invalid POINTER_DWELL_S=%r; defaulting to 0.5",
+                   os.getenv("POINTER_DWELL_S"))
     POINTER_DWELL_S = 0.5
+
+logger.info("REQ-562: POINTER_DWELL_S=%.2fs (0=fast/headless)", POINTER_DWELL_S)
 
 
 def _downscale_for_model(png_bytes, max_edge=None):
@@ -616,16 +620,23 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     is_sentinel = (tool_name == "type_text"
                                    and (mx in (None, 0)) and (my in (None, 0)))
                     if mx is not None and my is not None and not is_sentinel:
-                        iteration += 1
-                        css_x, css_y = _to_css(int(mx), int(my),
-                                               cur["image_width"], cur["image_height"],
-                                               cur["viewport_width"], cur["viewport_height"])
-                        await ws_send({"type": "show_marker", "step": iteration,
-                                       "x": css_x, "y": css_y})
-                        await _wait_for_message("marker_result", iteration,
-                                                ws_receive_queue, timeout=3, run=run)
-                        if POINTER_DWELL_S > 0:
-                            await asyncio.sleep(POINTER_DWELL_S)  # user sees the pointer first
+                        # REQ-562: the pointer is cosmetic — a failure here must NOT
+                        # break the run / orphan the tool call. Try/except, then click anyway.
+                        try:
+                            iteration += 1
+                            css_x, css_y = _to_css(int(mx), int(my),
+                                                   cur["image_width"], cur["image_height"],
+                                                   cur["viewport_width"], cur["viewport_height"])
+                            await ws_send({"type": "show_marker", "step": iteration,
+                                           "x": css_x, "y": css_y})
+                            await _wait_for_message("marker_result", iteration,
+                                                    ws_receive_queue, timeout=3, run=run)
+                            if POINTER_DWELL_S > 0:
+                                await asyncio.sleep(POINTER_DWELL_S)  # user sees the pointer first
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            logger.warning("REQ-562 pointer failed (%s); proceeding to click", exc)
 
                 # REQ-559/048: execute the action; _execute_tool translates coords to CSS.
                 # REQ-561 Option A: NO pre-click confirm/gating — the next (clean) screenshot
