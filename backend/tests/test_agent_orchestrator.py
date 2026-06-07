@@ -59,7 +59,9 @@ class _SendRecorder:
 def mock_wait(monkeypatch):
     """Patch _wait_for_message so _execute_tool returns synchronously."""
     async def fake(_msg_type, _step, _queue, timeout=10, run=None):  # noqa: ARG001
-        return {"data": {"status": "done"}}
+        # REQ-562 fix: _wait_for_message returns the UNWRAPPED data dict (orchestrator
+        # does msg.get("data")), so the mock must too — matching production.
+        return {"status": "done"}
     monkeypatch.setattr("backend.agent_orchestrator._wait_for_message", fake)
 
 
@@ -1081,3 +1083,16 @@ def test_req562_marker_timeout_no_keep_marker_capture(monkeypatch):
     asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
     keep = [m for m in sent if m.get("type") == "take_screenshot" and m.get("keep_marker")]
     assert keep == [], "marker timeout must not produce a keep_marker capture"
+
+
+def test_req562_execute_tool_click_returns_status_not_unknown(mock_wait):
+    """REQ-562 fix: _execute_tool must read status directly (no double .get), so a
+    successful click returns 'done' — not 'unknown'. The 'unknown' bug (inherited from
+    the 5e6f8f0 restore) made the marker gate + REQ-035 optimistic focus dead."""
+    sends = _SendRecorder()
+    result = asyncio.run(_execute_tool(
+        "click", {"x": 100, "y": 100, "description": "x"},
+        sends, asyncio.Queue(), object(), 1,
+        image_width=1000, image_height=1000, viewport_width=1000, viewport_height=1000,
+    ))
+    assert result == "done", f"click must return 'done', got {result!r}"

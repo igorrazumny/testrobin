@@ -594,7 +594,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # the click landed — the precision feedback the model needs to self-correct
                 # a near-miss. No gating; pure feedback. Cleared by the next non-marker capture.
                 marker_shown = False
-                if (tool_name in ("click", "type_text") and tool_result == "done"
+                if (tool_name in ("click", "type_text") and tool_result not in ("timeout", "failed")
                         and isinstance(tool_args, dict)):
                     mx, my = tool_args.get("x"), tool_args.get("y")
                     is_sentinel = (tool_name == "type_text"
@@ -845,7 +845,7 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
         await asyncio.sleep(0.5)
-        status = result.get("data", {}).get("status", "unknown") if result else "timeout"
+        status = result.get("status", "unknown") if result else "timeout"
         return status
 
     if name == "type_text":
@@ -867,7 +867,7 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                        "x": x, "y": y, "value": text})
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
-        return result.get("data", {}).get("status", "unknown") if result else "timeout"
+        return result.get("status", "unknown") if result else "timeout"
 
     if name == "navigate":
         url = args.get("url", "")
@@ -876,7 +876,7 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=30, run=run)
         await asyncio.sleep(2)
-        return result.get("data", {}).get("status", "unknown") if result else "timeout"
+        return result.get("status", "unknown") if result else "timeout"
 
     if name == "scroll":
         direction = args.get("direction", "down")
