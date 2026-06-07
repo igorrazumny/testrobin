@@ -118,11 +118,6 @@ VERIFICATION_METHODS = {
                                # lands on the intended target. We did NOT click.
 }
 
-# REQ-052: maximum pre-click confirmation rounds (initial + N adjusts).
-# N=2 (initial proposal + 2 corrections). Anything
-# beyond this indicates fundamental UI-recognition failure; more rounds
-# waste tokens without helping.
-MAX_CONFIRMATION_ROUNDS = 2
 
 TOOLS = [
     {
@@ -234,33 +229,97 @@ TOOLS = [
 # so the tool would send a message nothing answers and the orchestrator would hang
 # waiting for query_focused_element_result. Vision-only: 7-tool loop only.
 
-STEP_PROMPT = """You are an intelligent test execution agent. You see a screenshot of a web page. Execute the CURRENT STEP below.
+# REQ-561: system prompt for the accumulating tool-calling loop. The conversation
+# now carries every screenshot the model's tool calls produced (as image blocks),
+# so the prompt teaches the model to USE that visual history: remember off-screen
+# info it scrolled past, apply the scroll-physics rules, and act on the latest view.
+AGENT_SYSTEM = """You are a vision UI test agent. You complete ONE step by calling tools. After each tool call you receive a NEW screenshot showing the result, and you keep acting until the step is done.
 
-DIRTY ENVIRONMENT: The page may contain content from previous sessions. Ignore it. Only act on what YOU are told to do NOW. EXCEPTION: actions listed in "WHAT YOU TRIED THIS STEP" below are YOUR OWN actions this step — their effects on the page are NOT dirty environment, they are the result of what you just did.
+DIRTY ENVIRONMENT: The page may contain content from previous sessions — ignore it. Only do what THIS step says. The effects of your OWN actions this step are not dirty; they are your results.
 
 CURRENT STEP:
 {step_text}
 
-WHAT YOU TRIED THIS STEP (your own actions — page reflects these):
-{step_actions}
-
 WHAT YOU DID IN PREVIOUS STEPS (for context):
 {history}
 
-RULES:
-- Execute THIS STEP only. You don't know what comes next.
-- Type the EXACT text specified. Do NOT substitute.
-- To type into an input field, call type_text(x, y, text) ONCE — this clicks at (x,y) to focus then types in one atomic action. Do NOT call click() first; that creates a sequence the system can't reliably verify (focus state is invisible in screenshots).
-- If the page is loading, use wait().
-- If you can't find an element, try scrolling.
-- Actions listed in "WHAT YOU TRIED THIS STEP" HAVE happened. If the page now reflects the requested state, call done(result="pass") — do not retry the same action with slightly different coordinates.
-- REQ-044: For clicks on checkboxes, radio buttons, toggles, or star ratings, the post-click screenshot MUST show a visible state-change indicator at the click location (checkmark inside the box, filled/highlighted radio dot, color change, highlighted star). The extension's "done" response only confirms the click was dispatched — it does NOT confirm the click landed on the target. If the screenshot at the target location looks visually identical to the pre-click state (empty checkbox, unfilled radio, unhighlighted star), the click MISSED. Do NOT call done(result="pass"). Retry click_at with adjusted coordinates (typically aim closer to the center of the small control, not the surrounding label/padding), or call done(result="fail") if you've exhausted reasonable retries. **This rule OVERRIDES the preceding "do not retry the same action with slightly different coordinates" rule whenever a checkbox/radio/toggle/star click produced no visible state change** — in that specific case retrying with adjusted coords IS the correct response. The "do not retry" rule applies only when the requested state IS already reflected in the screenshot. This rule does NOT apply to text-input focus clicks (which are merged into type_text per REQ-033) — only to controls whose selected state IS visually verifiable.
-- When done with this step, call done(result="pass", summary="what happened").
-- If this step failed or you can't do it, call done(result="fail", summary="what went wrong").
-- Call stuck(reason="...") if you tried and can't proceed.
+HOW THIS CONVERSATION WORKS:
+- Each screenshot is labeled with a screenshot_id, its pixel size (viewport=W x H), and scroll_offset.
+- Older screenshots in this conversation are MEMORY — use them to remember things that have scrolled out of view (e.g. a table column header you scrolled up to read).
+- CURRENT-VIEW AUTHORITY: every coordinate you emit MUST target an element visible in the LATEST screenshot. Never click something only visible in an older screenshot — scroll it back into view first.
+- SCROLL PHYSICS: vertical scroll preserves X-coordinates; horizontal scroll preserves Y-coordinates. So an X you read for a column in one screenshot stays valid for any row after a vertical scroll.
 
-COORDINATES (REQ-048): The screenshot you see is exactly {image_width}×{image_height} pixels. Return click coordinates IN THIS SCREENSHOT'S PIXEL SPACE — same coordinate system as the image you are looking at. Do not convert to CSS pixels or browser viewport pixels; the backend handles that conversion. Aim for the center of target elements.
-"""
+FINDING OFF-SCREEN INFO (important):
+- If you need information that isn't on screen (e.g. the column header for a row far down a matrix), scroll to read it, then scroll back to your target. The earlier screenshot stays in this conversation, so remember the coordinate you need (e.g. the "Rarely" column's X) and apply it to the current row in the latest screenshot.
+
+RULES:
+- Execute THIS STEP only. Type the EXACT text specified; do NOT substitute.
+- To type into an input field, call type_text(x, y, text) ONCE (clicks at x,y to focus then types atomically). Do NOT call click() first.
+- If the page is loading, use wait(). If you can't find an element, scroll to it.
+- REQ-044 (state-change check): for checkboxes/radios/toggles/stars, only call done(result="pass") if the LATEST screenshot shows the visible state change at the click location (checkmark inside the box / filled-highlighted dot / color change / highlighted star). The tool result only confirms the click was dispatched, NOT that it landed. If the control still looks unchanged, the click MISSED — retry the click aiming nearer the control's CENTER, or done(result="fail") after reasonable retries.
+- When the step's goal is visible in the latest screenshot, call done(result="pass", summary="what happened").
+- If the step failed or can't be done, call done(result="fail", summary="what went wrong"). If you tried and cannot proceed, call stuck(reason="...").
+
+COORDINATES (REQ-048): emit click/type coordinates IN THE LATEST SCREENSHOT'S PIXEL SPACE (the size in its label) — not CSS or browser-viewport pixels; the backend converts. Aim for the CENTER of the target element."""
+
+# REQ-561: per-step loop bound. The conversation is reset at the start of each step
+# (context reset on step boundary) and capped at this many tool-call iterations, which
+# bounds the retained image history WITHOUT ever dropping an earlier in-step screenshot
+# (e.g. a scrolled-up header) mid-step — that naive oldest-first drop would recreate the
+# very bug REQ-561 fixes. Steps need only a handful of actions (scroll/scroll/click/done).
+MAX_STEP_ITERS = int(os.getenv("AGENT_MAX_STEP_ITERS", "12"))
+
+
+def _screenshot_label(ss_id: int, cap: dict, what: str) -> str:
+    """REQ-561 #2: text metadata accompanying each screenshot image block so the
+    model can keep coordinate planes straight across frames (id + size + scroll)."""
+    return (
+        f"Screenshot #{ss_id} ({what}). screenshot_id={ss_id}, "
+        f"viewport={cap['image_width']}x{cap['image_height']}px, "
+        f"scroll_offset=(x={cap.get('scroll_x')}, y={cap.get('scroll_y')}). "
+        f"This is the LATEST view — emit any coordinates in THIS image's pixel space, "
+        f"targeting an element visible here."
+    )
+
+
+async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num):
+    """REQ-561: take one screenshot and return its bytes-b64 + image/viewport dims
+    + scroll offset, or None on timeout / no-active-tab. Shared by the initial
+    capture and the per-action result capture in the accumulating loop."""
+    await ws_send({"type": "take_screenshot", "step": step_num})
+    ss = await _wait_for_message(
+        "screenshot_result", step_num, ws_receive_queue, timeout=15, run=run)
+    if ss is None:
+        return None
+    ss = ss or {}
+    b64 = ss.get("screenshot") or ""
+    if not b64:
+        return None
+    if "," in b64:
+        b64 = b64.split(",", 1)[1]
+    vp = ss.get("viewport", {}) or {}
+    vw = vp.get("width", 1024)
+    vh = vp.get("height", 768)
+    sx = vp.get("scrollX", vp.get("scrollLeft"))
+    sy = vp.get("scrollY", vp.get("scrollTop"))
+    try:
+        iw, ih = _png_dimensions(base64.b64decode(b64))
+    except Exception:
+        iw, ih = vw, vh
+    return {
+        "b64": b64, "image_width": iw, "image_height": ih,
+        "viewport_width": vw, "viewport_height": vh,
+        "scroll_x": sx, "scroll_y": sy,
+    }
+
+
+def _image_user_msg(ss_id: int, cap: dict, what: str) -> dict:
+    """REQ-561: a user turn carrying the screenshot image block + its metadata label."""
+    return {"role": "user", "content": [
+        {"type": "text", "text": _screenshot_label(ss_id, cap, what)},
+        {"type": "image_url", "image_url": {
+            "url": f"data:image/png;base64,{cap['b64']}", "detail": "high"}},
+    ]}
 
 
 _MAX_ARG_VALUE_LEN = 200  # cap per-arg-value length in prompt to bound bloat
@@ -365,15 +424,41 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
 
-            # REQ-420: clear stale marker from previous step.
             last_marker_b64 = None
-
-            # REQ-032: per-step action log — resets at each step start.
             step_actions = []
-
-            # Agent gets max 5 iterations per step (tool calls to complete one step)
             step_done = False
-            for attempt in range(5):
+
+            # REQ-561: per-step accumulating tool-calling conversation. Context is
+            # RESET here (criterion 7) so a prior step's/page's layout can't poison
+            # this step. The conversation then GROWS: each tool call + the screenshot
+            # it produced persist as turns, giving the model visual memory across
+            # scrolls (the fix for the off-screen-header / step-9 failure).
+            safe_step = step_text.replace("{", "{{").replace("}", "}}")
+            history_text = ("\n".join(completed_history[-5:]) if completed_history
+                            else "Nothing yet — this is the first step.")
+
+            iteration += 1
+            cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+            if cap is None:
+                logger.warning("Step %d: initial screenshot failed", step_idx + 1)
+                _record_step(run, step_idx, "no_screenshot", {},
+                             StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                             None, verification_method="screenshot_timeout")
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                run.status = RunStatus.ABORTED
+                run.status_message = f"Step {step_idx + 1}: no screenshot from extension"
+                break
+            last_screenshot_b64 = cap["b64"]
+            cur = cap
+            ss_id = 1
+
+            system = AGENT_SYSTEM.format(step_text=safe_step, history=history_text)
+            messages = [
+                {"role": "system", "content": system},
+                _image_user_msg(ss_id, cap, "initial view"),
+            ]
+
+            for attempt in range(MAX_STEP_ITERS):
                 if run.abort_requested:
                     _pad_remaining_steps(
                         run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
@@ -384,92 +469,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                iteration += 1
-
-                # 1. Take screenshot
-                await ws_send({"type": "take_screenshot", "step": iteration})
-                ss_data = await _wait_for_message(
-                    "screenshot_result", iteration, ws_receive_queue, timeout=15, run=run)
-
-                if ss_data is None:
-                    logger.warning("Step %d: screenshot timeout", step_idx + 1)
-                    _record_step(run, step_idx, "screenshot_timeout", {},
-                                 StepStatus.FAILED, on_step_complete,
-                                 verification_method="screenshot_timeout")
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                    run.status = RunStatus.ABORTED
-                    run.status_message = "Screenshot timeout"
-                    step_done = True
-                    break
-
-                # REQ-057: extension sends screenshot=None on no_active_tab
-                # (per extension/background.js REQ-038 path). dict.get default
-                # only triggers when key is MISSING, not when value is None,
-                # so guard with `or ""` to coerce None -> empty string.
-                # Without this, `"," in None` raised TypeError mid-run.
-                screenshot_b64 = ss_data.get("screenshot") or ""
-                viewport = ss_data.get("viewport", {}) or {}
-                viewport_width = viewport.get("width", 1024)
-                viewport_height = viewport.get("height", 768)
-                if not screenshot_b64:
-                    logger.warning(
-                        "Step %d: no screenshot returned by extension "
-                        "(no_active_tab or capture failure) — aborting step",
-                        step_idx + 1)
-                    _record_step(run, step_idx, "no_screenshot", {},
-                                 StepStatus.FAILED, on_step_complete,
-                                 None, None,
-                                 verification_method="screenshot_timeout")
-                    _pad_remaining_steps(run, StepStatus.FAILED,
-                                         on_step_complete, last_screenshot_b64)
-                    run.status = RunStatus.ABORTED
-                    run.status_message = (
-                        f"Step {step_idx + 1}: extension did not return a screenshot "
-                        f"(active tab likely gone)")
-                    step_done = True
-                    break
-                if "," in screenshot_b64:
-                    screenshot_b64 = screenshot_b64.split(",", 1)[1]
-                last_screenshot_b64 = screenshot_b64
-
-                # REQ-048: read ACTUAL image dimensions from the PNG bytes so
-                # the prompt and the model agree on the coordinate space.
-                # Fall back to viewport dims if the PNG header parse fails
-                # (corrupt screenshot — rare, logged).
-                try:
-                    img_bytes = base64.b64decode(screenshot_b64)
-                    image_width, image_height = _png_dimensions(img_bytes)
-                except Exception as exc:
-                    logger.warning("REQ-048 PNG dim parse failed; falling back to viewport: %s", exc)
-                    image_width, image_height = viewport_width, viewport_height
-
-                # 2. Build prompt for THIS step only
-                safe_step = step_text.replace("{", "{{").replace("}", "}}")
-                history_text = "\n".join(completed_history[-5:]) if completed_history else "Nothing yet — this is the first step."
-                step_actions_text = _format_step_actions(step_actions)
-                system = STEP_PROMPT.format(
-                    step_text=safe_step, history=history_text,
-                    step_actions=step_actions_text,
-                    image_width=image_width, image_height=image_height)
-
-                messages = [
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": [
-                        {"type": "text", "text": f"Execute this step now: {safe_step}"},
-                        # REQ-048: detail:"high" prevents OpenAI's default
-                        # downsample-to-512x512 — the model gets the full
-                        # source resolution, preserving small-target precision.
-                        {"type": "image_url", "image_url": {
-                            "url": f"data:image/png;base64,{screenshot_b64}",
-                            "detail": "high",
-                        }},
-                    ]},
-                ]
-
-                # 3. Call AI
+                # Call the model on the FULL accumulated conversation.
                 try:
                     def _call_ai():
-                        # REQ-559: Platform/Opus via call_chat (returns requests.Response).
                         r = _provider_call_chat(
                             "agent", messages, tools=TOOLS,
                             max_completion_tokens=500, timeout=60,
@@ -482,7 +484,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 except Exception as exc:
                     logger.error("Step %d AI call failed: %s", step_idx + 1, exc)
                     _record_step(run, step_idx, "ai_error", {"error": str(exc)},
-                                 StepStatus.FAILED, on_step_complete, screenshot_b64,
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
                                  verification_method="ai_error")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
@@ -490,62 +492,64 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                # Log consumption
                 usage = data.get("usage", {})
                 from backend.audit import log_consumption
                 log_consumption("agent_step", data.get("model", AGENT_MODEL),
                                 usage.get("total_tokens", 0))
 
-                # 4. Parse tool call
-                choice = data.get("choices", [{}])[0].get("message", {})
-                tool_calls = choice.get("tool_calls", [])
-                reasoning = choice.get("content", "")
+                choice = data.get("choices", [{}])[0].get("message", {}) or {}
+                tool_calls = choice.get("tool_calls", []) or []
+                reasoning = choice.get("content", "") or ""
+                # Append the assistant turn (with its tool_calls) to the conversation.
+                messages.append(choice)
 
                 if not tool_calls:
-                    logger.info("Step %d attempt %d: thinking — %s",
-                                step_idx + 1, attempt + 1, (reasoning or "")[:60])
+                    logger.info("Step %d iter %d: no tool call — nudging (%s)",
+                                step_idx + 1, attempt + 1, reasoning[:60])
+                    messages.append({"role": "user", "content":
+                        "You did not call a tool. Call exactly ONE tool now "
+                        "(an action, or done/stuck)."})
                     continue
 
                 tool = tool_calls[0]
+                tcid = tool.get("id")
                 func = tool.get("function", {})
                 tool_name = func.get("name", "unknown")
                 raw_args = func.get("arguments", "")
                 try:
                     tool_args = json.loads(raw_args) if raw_args else {}
                 except (json.JSONDecodeError, TypeError):
-                    continue  # bad args, retry
+                    messages.append({"role": "tool", "tool_call_id": tcid,
+                                     "content": "error: could not parse arguments; retry"})
+                    continue
 
-                logger.info("Step %d attempt %d: %s(%s)",
-                            step_idx + 1, attempt + 1, tool_name, json.dumps(tool_args)[:60])
+                logger.info("Step %d iter %d: %s(%s)",
+                            step_idx + 1, attempt + 1, tool_name, json.dumps(tool_args)[:80])
 
-                # 5. Handle done/stuck from agent
                 if tool_name == "done":
                     result = tool_args.get("result", "pass")
                     summary = tool_args.get("summary", "")
                     if result == "pass":
-                        # Step completed successfully
                         _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.PASSED, on_step_complete, screenshot_b64, reasoning,
+                                     StepStatus.PASSED, on_step_complete, last_screenshot_b64, reasoning,
                                      verification_method="agent_done_pass",
                                      marker_screenshot_b64=last_marker_b64)
-                        completed_history.append(f"Step {step_idx + 1}: {step_text} → PASS")
+                        completed_history.append(f"Step {step_idx + 1}: {step_text} -> PASS")
                         step_done = True
                         break
-                    else:
-                        # Step failed
-                        _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
-                                     verification_method="agent_done_fail",
-                                     marker_screenshot_b64=last_marker_b64)
-                        _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
-                        run.status = RunStatus.ABORTED
-                        run.status_message = f"Step {step_idx + 1} failed: {summary}"
-                        step_done = True
-                        break
+                    _record_step(run, step_idx, step_text[:40], tool_args,
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
+                                 verification_method="agent_done_fail",
+                                 marker_screenshot_b64=last_marker_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"Step {step_idx + 1} failed: {summary}"
+                    step_done = True
+                    break
 
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, screenshot_b64, reasoning,
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
                                  verification_method="agent_stuck",
                                  marker_screenshot_b64=last_marker_b64)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
@@ -554,178 +558,65 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     step_done = True
                     break
 
-                # 6. Execute action tool
-                # REQ-048: the agent emits coordinates in SCREENSHOT-pixel space
-                # (what it sees in the image). Pass the image/viewport ratio to
-                # _execute_tool so click_at/type_text scale to CSS-pixel space
-                # before CDP dispatch. This is the deterministic protocol adapter
-                # — vision happens in AI, arithmetic happens in code.
-                #
-                # REQ-052: for click/type_text with non-zero coords, run the
-                # pre-click confirmation loop first. Marker is shown on the
-                # page; the AI is asked to confirm or adjust before the actual
-                # CDP click is dispatched. On exhausted-unconfirmed, record the
-                # step FAILED with verification_method=confirmation_unverified
-                # and skip _execute_tool entirely (we do NOT click unsure).
-                if tool_name in ("click", "type_text") and isinstance(tool_args, dict):
-                    proposed_x = tool_args.get("x", 0)
-                    proposed_y = tool_args.get("y", 0)
-                    # Skip confirmation ONLY for the type_text(0,0) sentinel —
-                    # REQ-033's "no coord, focus only" mode where the (0,0)
-                    # value is explicitly a marker meaning "type at current
-                    # focus, no positional argument."
-                    #
-                    # A literal click at (0,0) on a real page IS a valid
-                    # coordinate (top-left of viewport) and MUST be confirmed.
-                    # the previous check
-                    # `not (proposed_x == 0 and proposed_y == 0)` wrongly
-                    # skipped click(0,0) too — fixed by gating on tool_name.
-                    is_type_text_sentinel = (
-                        tool_name == "type_text"
-                        and proposed_x == 0
-                        and proposed_y == 0
-                    )
-                    needs_confirm = not is_type_text_sentinel
-                else:
-                    needs_confirm = False
-                # Dead code: the `if needs_confirm:`
-                # block below must sit at the SAME indentation as the
-                # `if/else needs_confirm` above — NOT inside the `else:`
-                # branch where it would be unreachable. This is the
-                # confirmation entry point for click + type_text-with-coords.
-                if needs_confirm:
-                    target_desc = (tool_args.get("description")
-                                   or tool_args.get("text")
-                                   or step_text[:60])
-                    # wrap the helper call in
-                    # try/except so a WebSocket disconnect or OpenAI
-                    # crash inside the confirmation loop becomes a
-                    # graceful step-fail instead of a run-ending
-                    # unhandled exception.
-                    try:
-                        cr = await _confirm_click_position(
-                            proposed_x, proposed_y, target_desc, step_text,
-                            image_width, image_height, viewport_width, viewport_height,
-                            ws_send, ws_receive_queue, run, iteration,
-                        )
-                    except asyncio.CancelledError:
-                        # NEVER swallow task cancellation.
-                        # Re-raise so the orchestrator can propagate the stop
-                        # cleanly through the agent loop.
-                        raise
-                    except Exception as exc:
-                        # use logger.exception so the
-                        # full traceback (TypeError, JSONDecodeError, etc.)
-                        # is captured in production logs instead of just the
-                        # str(exc) summary.
-                        logger.exception(
-                            "REQ-052 step %d attempt %d: confirm helper raised: %s",
-                            step_idx + 1, attempt + 1, exc)
-                        cr = {"confirmed": False, "x": proposed_x, "y": proposed_y,
-                              "image_width": image_width, "image_height": image_height,
-                              "viewport_width": viewport_width,
-                              "viewport_height": viewport_height,
-                              "last_screenshot_b64": None}
-                    if not cr["confirmed"]:
-                        logger.info(
-                            "REQ-052 step %d attempt %d: confirmation_unverified (last (%d,%d))",
-                            step_idx + 1, attempt + 1, cr["x"], cr["y"])
-                        # record with the FRESH
-                        # marker-visible screenshot from the confirmation
-                        # loop so failure evidence shows WHY the AI
-                        # rejected the position. REQ-420: also pass the
-                        # marker-visible screenshot under its own field
-                        # so the dashboard's "Marker" thumbnail renders.
-                        marker_b64 = cr.get("last_screenshot_b64")
-                        # Pre-loop screenshot is the cleanest "before" state.
-                        # If no marker capture happened, fall back to using
-                        # the pre-loop screenshot for both.
-                        evidence_b64 = screenshot_b64
-                        _record_step(
-                            run, step_idx, step_text[:40], tool_args,
-                            StepStatus.FAILED, on_step_complete,
-                            evidence_b64, reasoning,
-                            extra={"x": cr["x"], "y": cr["y"]},
-                            verification_method="confirmation_unverified",
-                            marker_screenshot_b64=marker_b64,
-                        )
-                        _pad_remaining_steps(run, StepStatus.FAILED,
-                                             on_step_complete, last_screenshot_b64)
-                        run.status = RunStatus.ABORTED
-                        run.status_message = (
-                            f"Step {step_idx + 1}: REQ-052 confirmation exhausted; "
-                            f"agent could not verify click position lands on target")
-                        step_done = True
-                        break
-                    # Confirmation succeeded — write back the confirmed
-                    # coords AND propagate possibly-updated image/viewport
-                    # dims to _execute_tool so the final CDP translation
-                    # uses the latest values
-                    # (stale viewport math).
-                    tool_args["x"] = cr["x"]
-                    tool_args["y"] = cr["y"]
-                    # REQ-420: capture the live marker-visible screenshot so
-                    # the upcoming done(pass)/done(fail) _record_step call
-                    # can persist it as evidence for the dashboard's Marker
-                    # thumbnail. The marker is currently HIDDEN on the page
-                    # (_confirm_click_position's try/finally), but the
-                    # captured screenshot from the last confirmation round
-                    # IS the one with the marker visible.
-                    last_marker_b64 = cr.get("last_screenshot_b64")
-                    image_width = cr["image_width"]
-                    image_height = cr["image_height"]
-                    viewport_width = cr["viewport_width"]
-                    viewport_height = cr["viewport_height"]
+                # REQ-559/048: execute the action. The model emitted coords in the
+                # LATEST screenshot's pixel space; _execute_tool translates to CSS for
+                # CDP dispatch. REQ-561 Option A: NO pre-click confirm loop — click
+                # directly; the next screenshot + REQ-044 state-change check verify.
+                iteration += 1
                 try:
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
-                        image_width=image_width, image_height=image_height,
-                        viewport_width=viewport_width, viewport_height=viewport_height)
+                        image_width=cur["image_width"], image_height=cur["image_height"],
+                        viewport_width=cur["viewport_width"], viewport_height=cur["viewport_height"])
+                except asyncio.CancelledError:
+                    raise
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
 
-                # REQ-032: record this attempt so the next attempt sees it.
                 step_actions.append((tool_name, tool_args, tool_result))
 
-                # REQ-035: optimistic focus pass for non-mergeable click-on-input
-                # steps. If REQ-034 didn't merge this step (no following type),
-                # the agent would otherwise loop trying to verify focus visually.
-                # After ONE successful click on a step whose text matches the
-                # click-on-input pattern, auto-mark PASSED with audit metadata.
-                if (
-                    attempt == 0
-                    and tool_name == "click"
-                    and tool_result == "done"
-                    and _is_click_on_input(step_text)
-                ):
+                # REQ-035: optimistic focus pass for non-mergeable click-on-input.
+                if (attempt == 0 and tool_name == "click" and tool_result == "done"
+                        and _is_click_on_input(step_text)):
                     _record_step(
                         run, step_idx, step_text[:40], tool_args,
-                        StepStatus.PASSED, on_step_complete, screenshot_b64,
+                        StepStatus.PASSED, on_step_complete, last_screenshot_b64,
                         reasoning="REQ-035: focus state not visually verifiable; passing after successful click",
                         extra={"click_x": tool_args.get("x"), "click_y": tool_args.get("y")},
                         verification_method="optimistic_focus",
                     )
                     completed_history.append(
-                        f"Step {step_idx + 1}: {step_text} → PASS (optimistic_focus)"
-                    )
-                    logger.info(
-                        "Step %d optimistic focus pass at (%s, %s)",
-                        step_idx + 1, tool_args.get("x"), tool_args.get("y"),
-                    )
+                        f"Step {step_idx + 1}: {step_text} -> PASS (optimistic_focus)")
                     step_done = True
                     break
 
-                if tool_result in ("timeout", "failed"):
-                    logger.warning("Step %d attempt %d: %s transport error: %s",
-                                   step_idx + 1, attempt + 1, tool_name, tool_result)
-                    continue
+                # Append the tool result, then the resulting screenshot as a new
+                # labeled image turn — the visual memory that lets the model
+                # correlate across scrolls (REQ-561).
+                messages.append({"role": "tool", "tool_call_id": tcid,
+                                 "content": f"{tool_name} -> {tool_result}"})
 
-                # Action executed — agent will see result in next screenshot
-                # Don't mark step done yet — agent needs to call done(pass)
+                iteration += 1
+                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+                if cap is None:
+                    logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
+                    _record_step(run, step_idx, "no_screenshot", {},
+                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                                 None, verification_method="screenshot_timeout")
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = f"Step {step_idx + 1}: no screenshot after {tool_name}"
+                    step_done = True
+                    break
+                last_screenshot_b64 = cap["b64"]
+                cur = cap
+                ss_id += 1
+                _what = (f"after {tool_name} (transport {tool_result}; retry or adjust)"
+                         if tool_result in ("timeout", "failed") else f"after {tool_name}")
+                messages.append(_image_user_msg(ss_id, cap, _what))
 
             else:
-                # Max attempts for this step — fail it
                 if not step_done:
                     _record_step(run, step_idx, step_text[:40], {},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
@@ -740,7 +631,6 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 break
 
         else:
-            # All steps completed successfully
             run.status = RunStatus.COMPLETED
             run.status_message = f"All {len(step_texts)} steps passed"
 
@@ -892,318 +782,9 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     return css_x, css_y
 
 
-_ADJUST_RE = re.compile(r"adjust[:\s]+(-?\d+)[,\s]+(-?\d+)")
-
-
-def _extract_label(reply: str, key_regex: str) -> str:
-    """REQ-421: extract the value following 'row:' or 'col(umn):' from the
-    AI's confirmation reply. Case-insensitive; tolerant of leading/trailing
-    whitespace and asterisks/dashes the AI sometimes adds for emphasis.
-
-    Returns the label stripped, or empty string if not found.
-    """
-    pattern = re.compile(
-        rf"^\s*[\*\-]*\s*{key_regex}\s*[:\-]\s*(.+?)\s*$",
-        re.IGNORECASE | re.MULTILINE,
-    )
-    m = pattern.search(reply)
-    if not m:
-        return ""
-    # Strip wrapping quotes/asterisks the AI may add ("Rarely" or **Rarely**)
-    val = m.group(1).strip()
-    return val.strip("'\"*` ").strip()
-
-
-def _extract_verdict(reply_lower: str) -> str:
-    """REQ-421: extract the verdict line from the AI's confirmation reply.
-
-    Looks for a standalone 'confirm' (not as part of e.g. 'confirmed' inside
-    another word) or 'adjust X Y'. Returns 'confirm', 'adjust', or '' if
-    neither pattern is clearly present.
-    """
-    # Look at each line; the verdict is typically the last non-empty line
-    # after row: and column: lines.
-    for line in reversed([ln.strip() for ln in reply_lower.split("\n")]):
-        if not line:
-            continue
-        # Strip leading bullet/dash punctuation
-        bare = line.lstrip("*-•").strip()
-        if bare.startswith("confirm"):
-            return "confirm"
-        if bare.startswith("adjust"):
-            return "adjust"
-    return ""
-
-
-async def _confirm_click_position(
-    ai_x, ai_y, target_desc, step_text,
-    image_width, image_height, viewport_width, viewport_height,
-    ws_send, ws_receive_queue, run, iteration,
-):
-    """REQ-052: pre-click confirmation loop.
-
-    For up to MAX_CONFIRMATION_ROUNDS rounds: show marker → take screenshot
-    → ask AI to confirm or adjust → repeat.
-
-    Returns a dict with: confirmed (bool), x (int), y (int),
-    image_width, image_height, viewport_width, viewport_height,
-    last_screenshot_b64. The image/viewport dims are updated per round
-    so the caller's subsequent CDP translation uses the latest values
-    (handles mid-loop window resizes).
-
-    The marker-visible screenshot from the last confirmation round is
-    returned so failure evidence shows WHY the AI rejected the position
-    (observability regression).
-
-    Marker cleanup is guaranteed via try/finally — even on cancellation,
-    exception, or any early-return path, hide_marker is sent before
-    propagating up.
-
-    Each round uses a unique sub-step number (iteration*1000 + round_idx)
-    for WS message keying, so stale messages from one round can't pop on
-    a later round's await (WS race condition).
-    """
-    # defensive clamp of the AI's INITIAL proposal
-    # to the known image bounds, in case it hallucinated wildly out-of-frame
-    # coordinates. Subsequent rounds clamp adjusts the same way; this
-    # protects round 0 from rendering an off-screen marker that wastes
-    # an OpenAI call and confuses the visual confirmation.
-    if image_width > 0 and image_height > 0:
-        current_x = max(0, min(int(ai_x), image_width - 1))
-        current_y = max(0, min(int(ai_y), image_height - 1))
-    else:
-        current_x, current_y = int(ai_x), int(ai_y)
-    cur_img_w, cur_img_h = image_width, image_height
-    cur_vp_w, cur_vp_h = viewport_width, viewport_height
-    last_screenshot_b64 = None
-    try:
-        for round_idx in range(MAX_CONFIRMATION_ROUNDS + 1):
-            # unique sub-step per round so a late
-            # WS reply from round N doesn't satisfy round N+1's await.
-            sub_step = iteration * 1000 + round_idx
-            # 1. Translate image-pixel -> CSS-pixel using CURRENT dims (may
-            # have updated last round if user resized window mid-loop).
-            css_x, css_y = _to_css(current_x, current_y, cur_img_w, cur_img_h,
-                                   cur_vp_w, cur_vp_h)
-            # 2. Show marker. Extension replies {ok:bool, ...}.
-            await ws_send({"type": "show_marker", "step": sub_step,
-                           "x": css_x, "y": css_y})
-            marker_result = await _wait_for_message(
-                "marker_result", sub_step, ws_receive_queue, timeout=3, run=run)
-            if marker_result is None:
-                logger.warning("REQ-052 round %d: show_marker timed out", round_idx)
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            # REQ-426 fix: _wait_for_message returns msg.get("data") already
-            # (orchestrator.py:309) — calling .get("data") a SECOND time here
-            # always returned {} because there's no nested "data" key inside the
-            # data dict. Bug silently false-passed every marker_result (mr_data
-            # was {}, mr_data.get("ok") was None, `None is False` was False, so
-            # the "extension show_marker failed" check never fired). marker_result
-            # IS the data dict; use it directly.
-            mr_data = marker_result if isinstance(marker_result, dict) else {}
-            if mr_data.get("ok") is False:
-                logger.warning("REQ-052 round %d: extension show_marker failed: %s",
-                               round_idx, mr_data.get("error", "no_active_tab"))
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            # 3. Brief pause for the page to actually render the marker before
-            # we snapshot it; fast SPAs sometimes snapshot pre-paint otherwise.
-            await asyncio.sleep(0.3)
-            # 4. Take a fresh screenshot showing the marker. REQ-559: the current
-            # extension clears the marker on take_screenshot unless keep_marker is
-            # set (REQ-557 content.js:98). The confirm loop NEEDS the marker visible
-            # so the model can judge whether it's on the target — keep it.
-            await ws_send({"type": "take_screenshot", "step": sub_step,
-                           "keep_marker": True})
-            ss_data = await _wait_for_message(
-                "screenshot_result", sub_step, ws_receive_queue, timeout=15, run=run)
-            if ss_data is None:
-                logger.warning("REQ-052 round %d: screenshot timeout", round_idx)
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            # REQ-426 fix: _wait_for_message returns msg.get("data") already
-            # (orchestrator.py:309) — the previous `ss_result.get("data", {})`
-            # was discarding the real screenshot because there's no nested
-            # "data" key INSIDE the data dict. Caused every REQ-052 confirmation
-            # loop screenshot to be treated as null, aborting every coord-action
-            # step with confirmation_unverified for ~20 test rounds (2026-05-22
-            # through 2026-05-24). Use the value directly.
-            ss_data = ss_data or {}
-            # REQ-057: extension sends screenshot=None on no_active_tab —
-            # dict.get default doesn't catch that, so coerce with `or ""`.
-            screenshot_b64 = ss_data.get("screenshot") or ""
-            if not screenshot_b64:
-                logger.warning(
-                    "REQ-052 round %d: extension returned no screenshot "
-                    "(no_active_tab?) — bailing out", round_idx)
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            if "," in screenshot_b64:
-                screenshot_b64 = screenshot_b64.split(",", 1)[1]
-            last_screenshot_b64 = screenshot_b64
-            # Re-read BOTH image dims AND viewport dims from this fresh
-            # screenshot (stale viewport math).
-            try:
-                img_bytes = base64.b64decode(screenshot_b64)
-                cur_img_w, cur_img_h = _png_dimensions(img_bytes)
-            except Exception:
-                pass  # keep previous values
-            vp = ss_data.get("viewport", {})
-            cur_vp_w = vp.get("width", cur_vp_w)
-            cur_vp_h = vp.get("height", cur_vp_h)
-            # 5. Ask AI to confirm or adjust.
-            confirm_system = (
-                "You are TestRobin's pre-click confirmation reviewer.\n"
-                f"The screenshot shows a dashed red ring at the proposed click location.\n"
-                f"Image size: {cur_img_w}×{cur_img_h} screenshot pixels.\n"
-            )
-            # REQ-421 phase 1: evidence-based confirmation. The previous prompt
-            # ("does the ring land on the target?") let the AI pattern-match
-            # "confirm" without actually reading the surrounding labels —
-            # verified by the 2026-05-23 matrix test where the ring was on
-            # the Monthly column when asked for Rarely and the AI confirmed
-            # anyway. The new prompt requires the AI to FIRST state the row
-            # label and column header (the falsifiable intermediate evidence)
-            # BEFORE issuing the verdict, then the backend substring-checks
-            # both against the target description. The AI cannot produce
-            # "confirm" without putting checkable claims on record first.
-            confirm_user = (
-                f"For step: {step_text}\n\n"
-                f"You proposed clicking at the position now marked with a dashed "
-                f"red ring (target: {target_desc!r}).\n\n"
-                f"Reply in EXACTLY this format (three lines, no other text):\n"
-                f"  row: <the row label nearest the red ring>\n"
-                f"  column: <the column header directly above the red ring, "
-                f"or 'n/a' if this UI has no columns>\n"
-                f"  <verdict>\n\n"
-                f"where <verdict> is EITHER:\n"
-                f"  confirm        — if and only if BOTH the row and column "
-                f"you just stated match what the step asks for\n"
-                f"  adjust X Y     — X and Y are integers in SCREENSHOT pixel "
-                f"space; e.g. \"adjust 1180 540\" moves the ring there\n\n"
-                f"DO NOT issue \"confirm\" unless the row AND column you wrote "
-                f"above exactly match what the step requires. If they don't "
-                f"match, write \"adjust X Y\" pointing to the correct cell."
-            )
-            messages = [
-                {"role": "system", "content": confirm_system},
-                {"role": "user", "content": [
-                    {"type": "text", "text": confirm_user},
-                    {"type": "image_url", "image_url": {
-                        "url": f"data:image/png;base64,{screenshot_b64}",
-                        "detail": "high",
-                    }},
-                ]},
-            ]
-            # asyncio.get_event_loop() is deprecated
-            # inside coroutines on 3.10+; get_running_loop() is the modern API.
-            loop = asyncio.get_running_loop()
-            try:
-                # REQ-559: Platform/Opus via call_chat (returns requests.Response).
-                resp = await loop.run_in_executor(None, lambda: _provider_call_chat(
-                    "agent", messages, max_completion_tokens=200, timeout=60,
-                ))
-            except Exception as exc:
-                logger.warning("REQ-052 round %d: confirm call failed: %s", round_idx, exc)
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            if resp.status_code != 200:
-                logger.warning("REQ-052 round %d: confirm HTTP %d", round_idx, resp.status_code)
-                return {"confirmed": False, "x": current_x, "y": current_y,
-                        "image_width": cur_img_w, "image_height": cur_img_h,
-                        "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                        "last_screenshot_b64": last_screenshot_b64}
-            reply = (resp.json().get("choices", [{}])[0]
-                     .get("message", {}).get("content", "") or "").strip()
-            reply_lower = reply.lower()
-            logger.info("REQ-052 round %d at (%d,%d): %r",
-                        round_idx, current_x, current_y, reply[:200])
-
-            # REQ-421 phase 1: parse evidence-based reply. Expected three-line
-            # format: "row: X", "column: Y", verdict (confirm | adjust X Y).
-            # Backend substring-checks the AI's stated row + column against
-            # step_text (case-insensitive); if the AI issued "confirm" but
-            # the evidence doesn't match the step, REJECT the confirm and
-            # treat as adjust-without-coords (continue with current coords;
-            # next round gives the AI another chance with the same marker).
-            ai_row = _extract_label(reply, "row")
-            ai_col = _extract_label(reply, "col(?:umn)?")
-            verdict = _extract_verdict(reply_lower)
-
-            step_lower = (step_text or "").lower()
-            row_match = bool(ai_row) and ai_row.lower() in step_lower
-            col_match = bool(ai_col) and (
-                ai_col.lower() == "n/a" or ai_col.lower() in step_lower
-            )
-
-            if verdict == "confirm":
-                if row_match and col_match:
-                    logger.info(
-                        "REQ-421 round %d: confirm accepted (row=%r col=%r)",
-                        round_idx, ai_row, ai_col)
-                    return {"confirmed": True, "x": current_x, "y": current_y,
-                            "image_width": cur_img_w, "image_height": cur_img_h,
-                            "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                            "last_screenshot_b64": last_screenshot_b64}
-                # REQ-421: AI confirmed but evidence doesn't substring-match
-                # step_text. Reject and continue the loop (gives AI another
-                # round to actually look). This is the case that catches the
-                # 2026-05-23 Monthly-vs-Rarely off-by-one.
-                logger.warning(
-                    "REQ-421 round %d: REJECTED confirm — evidence mismatch "
-                    "(ai_row=%r row_in_step=%s, ai_col=%r col_in_step=%s); "
-                    "treating as adjust, retrying same position",
-                    round_idx, ai_row, row_match, ai_col, col_match)
-                # Continue loop with current coords; AI may correct itself
-                # next round, or we exhaust MAX_CONFIRMATION_ROUNDS and
-                # abort with confirmation_unverified.
-                continue
-
-            m = _ADJUST_RE.search(reply_lower)
-            if m:
-                new_x, new_y = int(m.group(1)), int(m.group(2))
-                # Clamp to current image bounds.
-                # Guard against cur_img_w == 0 (would produce a -1 upper
-                # bound and silently push the click to (0,0)).
-                if cur_img_w > 0:
-                    new_x = max(0, min(new_x, cur_img_w - 1))
-                if cur_img_h > 0:
-                    new_y = max(0, min(new_y, cur_img_h - 1))
-                current_x, current_y = new_x, new_y
-                continue
-            # Unparseable — give up.
-            logger.warning("REQ-052 round %d: unparseable reply: %r", round_idx, reply[:60])
-            return {"confirmed": False, "x": current_x, "y": current_y,
-                    "image_width": cur_img_w, "image_height": cur_img_h,
-                    "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                    "last_screenshot_b64": last_screenshot_b64}
-        # Loop fell through (all rounds said adjust but none confirmed).
-        return {"confirmed": False, "x": current_x, "y": current_y,
-                "image_width": cur_img_w, "image_height": cur_img_h,
-                "viewport_width": cur_vp_w, "viewport_height": cur_vp_h,
-                "last_screenshot_b64": last_screenshot_b64}
-    finally:
-        # Cleanup guarantee: marker MUST come down on every exit path —
-        # confirm, fail, exception, asyncio.CancelledError.
-        # Use the original iteration (not sub_step) so the hide message
-        # always matches; extension's marker-host is per-tab, not per-step.
-        try:
-            await ws_send({"type": "hide_marker", "step": iteration})
-        except Exception:
-            pass  # never let cleanup mask the real return value
-
-
+# REQ-561: _ADJUST_RE / _extract_label / _extract_verdict / _confirm_click_position
+# (the REQ-052/REQ-421 pre-click confirm loop) REMOVED — superseded by the accumulating
+# tool-calling loop + post-click REQ-044 check (Option A, 2026-06-07).
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                         image_width=None, image_height=None,
                         viewport_width=None, viewport_height=None):

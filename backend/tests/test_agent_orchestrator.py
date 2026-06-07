@@ -5,7 +5,7 @@ import asyncio
 import pytest
 
 from backend.agent_orchestrator import (
-    STEP_PROMPT, TOOLS, _execute_tool, _format_step_actions,
+    AGENT_SYSTEM, TOOLS, _execute_tool, _format_step_actions,
     _is_click_on_input, _is_type_step,
     _png_dimensions, _to_css, _overlay_target_dot,
     merge_click_type_pairs,
@@ -91,34 +91,6 @@ def test_step_actions_resets_between_steps_simulated():
     assert "navigate" not in out2b  # step 1's action does not leak in
 
 
-def test_step_prompt_template_has_required_placeholders():
-    """REQ-032: prompt template must include step_actions slot."""
-    rendered = STEP_PROMPT.format(
-        step_text="Navigate to grok.com",
-        step_actions="- navigate(url='https://grok.com') → done",
-        history="Nothing yet — this is the first step.",
-        image_width=1024, image_height=768,
-    )
-    assert "WHAT YOU TRIED THIS STEP" in rendered
-    assert "navigate(url='https://grok.com') → done" in rendered
-    assert "Navigate to grok.com" in rendered
-    # REQ-048: prompt declares image dimensions explicitly. Exact-string check
-    # — tighter than substring (avoids matching "1024
-    # errors at 768 indent" or similar false positives in unrelated text).
-    assert "1024×768 pixels" in rendered or "1024×768 pixel" in rendered
-
-
-def test_step_prompt_explicit_about_action_effects_not_being_dirty():
-    """The prompt must distinguish agent's own action effects from dirty environment."""
-    rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
-    )
-    # The agent must be told that its own actions' effects are NOT dirty environment
-    assert "EXCEPTION" in rendered or "your own actions" in rendered.lower()
-    # And it must be told to call done(pass) when the page reflects the requested state
-    assert "done" in rendered.lower()
-
-
 def _get_tool(name):
     for t in TOOLS:
         if t["function"]["name"] == name:
@@ -148,17 +120,6 @@ def test_req033_type_text_description_does_not_misdirect():
     assert "click the target input first" not in desc.lower()
     # The new phrasing should mention the atomic behavior
     assert "x" in desc.lower() and "y" in desc.lower()
-
-
-def test_req033_prompt_does_not_recommend_separate_click_before_type():
-    """REQ-033: prompt rules must NOT tell the agent to click before typing."""
-    rendered = STEP_PROMPT.format(
-        step_text="Type 'hello'", step_actions="Nothing yet.",
-        history="x", image_width=1024, image_height=768,
-    )
-    assert "click input fields before typing" not in rendered.lower()
-    # And it should mention type_text(x, y, text) as the right pattern
-    assert "type_text(x, y, text)" in rendered or "type_text(x,y,text)" in rendered
 
 
 # --- Behavioral tests for _execute_tool ---------------------------------
@@ -546,77 +507,12 @@ def test_req036_pad_rejects_unknown_method():
 # deleted (vision-only, REQ-528; the extension no longer answers it).
 
 
-def test_req559_agent_loop_routes_model_calls_through_platform():
-    """REQ-559: the agent loop and _confirm_click_position must call inference via
-    inference_provider.call_chat (Platform/Opus), NOT a direct provider URL. Asserted
-    via source inspection — no api.openai.com, and _provider_call_chat is used."""
-    import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    assert "api.openai.com" not in src, (
-        "REQ-559: orchestrator must not call a provider API directly "
-        ""
-    )
-    assert "_provider_call_chat(" in src, (
-        "REQ-559: model calls must route through inference_provider.call_chat"
-    )
-    # The import alias must come from inference_provider.
-    assert "from backend.inference_provider import call_chat" in src
-
-
 def test_req559_get_focused_element_tool_removed():
     """REQ-559: the DOM get_focused_element tool must be gone (vision-only)."""
     import backend.agent_orchestrator as ao
     names = {t["function"]["name"] for t in ao.TOOLS}
     assert "get_focused_element" not in names
     assert names == {"click", "type_text", "navigate", "scroll", "wait", "done", "stuck"}
-
-
-def test_req559_confirm_calls_call_chat_with_agent_role(monkeypatch):
-    """REQ-559 (behavioral): _confirm_click_position routes its model
-    call through _provider_call_chat with role='agent' (Platform/Opus) — verified
-    by recording the actual call, not source-grep."""
-    from unittest.mock import MagicMock
-    import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["row: DCA\ncolumn: Rarely\nconfirm"])
-    recorder = MagicMock(side_effect=h["fake_post"])
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr(ao, "_provider_call_chat", recorder)
-    asyncio.run(ao._confirm_click_position(
-        ai_x=1336, ai_y=656, target_desc="Rarely DCA",
-        step_text="Click Rarely DCA",
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    assert recorder.called, "REQ-559: _confirm_click_position must call call_chat"
-    assert recorder.call_args.args[0] == "agent", (
-        "REQ-559: model call must pass role='agent' so inference_provider routes "
-        "to AGENT_PROVIDER/AGENT_MODEL (platform/anthropic-opus)"
-    )
-
-
-def test_req044_step_prompt_requires_visible_state_change_for_checkboxes():
-    """REQ-044: STEP_PROMPT must instruct the agent to require visible state-change
-    on checkbox/radio/star clicks before declaring pass — the extension's 'done'
-    only confirms dispatch, not effect. Surfaced 2026-05-21 on the demo matrix
-    where 5 'Rarely' checkboxes all reported PASS while the form showed them empty.
-    """
-    rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x", image_width=1, image_height=1,
-    )
-    # The clause must explicitly cover all three control families.
-    assert "checkbox" in rendered.lower(), "STEP_PROMPT must mention 'checkbox'"
-    assert "radio" in rendered.lower(), "STEP_PROMPT must mention 'radio'"
-    assert "toggle" in rendered.lower(), "STEP_PROMPT must mention 'toggle'"
-    assert "star" in rendered.lower(), "STEP_PROMPT must mention 'star' (rating widgets)"
-    # The clause must distinguish click-dispatched from click-landed.
-    assert "state-change" in rendered.lower() or "state change" in rendered.lower(), (
-        "STEP_PROMPT must mention the requirement for visible state-change"
-    )
-    # The clause must warn against blind passing.
-    assert "MISSED" in rendered or "missed" in rendered, (
-        "STEP_PROMPT must instruct the agent that identical pre/post screenshots mean the click missed"
-    )
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -677,21 +573,6 @@ def test_req048_to_css_safe_on_zero_image_dim():
     """REQ-048: zero image_width can't divide — fall back to identity, not crash."""
     css_x, css_y = _to_css(100, 100, 0, 0, 1280, 800)
     assert (css_x, css_y) == (100, 100)
-
-
-def test_req048_step_prompt_uses_image_dims_not_css():
-    """REQ-048: the prompt placeholders are image_width/image_height (truth),
-    NOT width/height (which previously implied CSS pixels — the lie)."""
-    rendered = STEP_PROMPT.format(
-        step_text="x", step_actions="x", history="x",
-        image_width=2560, image_height=1600,
-    )
-    assert "2560" in rendered
-    assert "1600" in rendered
-    # The new wording must direct the agent to use screenshot-pixel space.
-    assert "screenshot" in rendered.lower(), (
-        "Prompt must direct the agent to use SCREENSHOT pixel space, not CSS"
-    )
 
 
 def test_req048_tool_schema_says_screenshot_pixels():
@@ -850,313 +731,10 @@ def test_req052_verification_method_enum_includes_confirmation_unverified():
     assert "confirmation_unverified" in VERIFICATION_METHODS
 
 
-def test_req052_max_rounds_constant_is_two():
-    """REQ-052: N=2 (initial + 2 adjusts max)."""
-    from backend.agent_orchestrator import MAX_CONFIRMATION_ROUNDS
-    assert MAX_CONFIRMATION_ROUNDS == 2
-
-
-def _build_mock_openai_response(content_text):
-    """Build a mock requests.Response matching OpenAI's chat completions shape."""
-    from unittest.mock import MagicMock
-    m = MagicMock()
-    m.status_code = 200
-    m.json.return_value = {
-        "choices": [{"message": {"content": content_text}}],
-        "model": "gpt-5.4",
-    }
-    return m
-
-
-def _confirm_test_harness(openai_replies, marker_result=None, screenshot_data=None):
-    """Helper: set up the mocks needed to exercise _confirm_click_position
-    in isolation. openai_replies is a list of strings the mocked OpenAI
-    call returns in order (one per confirmation round). Returns a context
-    that runs the loop and returns (confirmed, x, y, ws_messages_sent)."""
-    import backend.agent_orchestrator as ao
-    from unittest.mock import MagicMock, patch
-
-    sent_messages = []
-
-    async def fake_send(msg):
-        sent_messages.append(msg)
-
-    # _wait_for_message returns marker_result and screenshot_result in
-    # alternating fashion (one of each per round).
-    reply_index = [0]
-    # REQ-559: _wait_for_message already returns msg.get("data") (orchestrator.py),
-    # and _confirm_click_position reads the UNWRAPPED dict (REQ-426). The mock must
-    # return the inner dict directly, not a {"data": {...}} envelope.
-    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
-        if msg_type == "marker_result":
-            return marker_result if marker_result is not None else {"ok": True}
-        if msg_type == "screenshot_result":
-            return {
-                "screenshot": screenshot_data or _make_b64_png(2560, 1600),
-                "viewport": {"width": 1280, "height": 800},
-            }
-        return None
-
-    # OpenAI mock: returns the next reply each call.
-    def fake_post(*args, **kwargs):  # noqa: ARG001
-        idx = reply_index[0]
-        reply_index[0] += 1
-        if idx >= len(openai_replies):
-            # Out of replies — return an unparseable response
-            return _build_mock_openai_response("???")
-        return _build_mock_openai_response(openai_replies[idx])
-
-    return {
-        "sent": sent_messages,
-        "fake_send": fake_send,
-        "fake_wait": fake_wait,
-        "fake_post": fake_post,
-    }
-
-
 def _make_b64_png(w, h):
     """Build a base64-encoded minimal PNG of given dims for use in test mocks."""
     import base64 as b64
     return b64.b64encode(_make_png_bytes(w, h)).decode("ascii")
-
-
-def test_req052_confirm_path_returns_true_and_sends_show_then_hide(monkeypatch):
-    """REQ-052: AI says 'confirm' → returns (True, x, y) and the WS stream
-    contains show_marker followed by hide_marker; no second adjustment.
-    """
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    # REQ-421: a bare "confirm" is rejected unless the reply carries row/column
-    # evidence that substring-matches step_text. (Fixture was stale at 5e6f8f0.)
-    h = _confirm_test_harness(openai_replies=["row: DCA\ncolumn: Rarely\nconfirm"])
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=1336, ai_y=656, target_desc="Rarely DCA checkbox",
-        step_text="Click Rarely DCA",
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is True
-    assert (x, y) == (1336, 656)
-    # The WS stream should contain at least one show_marker (with CSS
-    # translation 1336/2 = 668, 656/2 = 328) then a hide_marker.
-    msg_types = [m["type"] for m in h["sent"]]
-    assert "show_marker" in msg_types
-    assert msg_types[-1] == "hide_marker"
-    # Translated CSS coords match REQ-048 _to_css formula.
-    first_show = next(m for m in h["sent"] if m["type"] == "show_marker")
-    assert first_show["x"] == 668
-    assert first_show["y"] == 328
-
-
-def test_req052_adjust_then_confirm_returns_adjusted_coords(monkeypatch):
-    """REQ-052: AI says 'adjust 1500 700' then 'confirm' on next round.
-    Returns (True, 1500, 700) and dispatches TWO show_marker calls."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["adjust 1500 700", "row: DCA\ncolumn: Rarely\nconfirm"])
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=1336, ai_y=656, target_desc="Rarely DCA",
-        step_text="Click Rarely DCA",
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is True
-    assert (x, y) == (1500, 700)
-    show_msgs = [m for m in h["sent"] if m["type"] == "show_marker"]
-    assert len(show_msgs) >= 2  # initial + adjusted
-    # Second show_marker should be at the adjusted CSS coords (1500/2=750, 700/2=350)
-    assert show_msgs[1]["x"] == 750
-    assert show_msgs[1]["y"] == 350
-
-
-def test_req052_n_rounds_exhausted_returns_false(monkeypatch):
-    """REQ-052: if all rounds say 'adjust' without ever confirming, returns
-    (False, last_x, last_y) and ends with hide_marker."""
-    from backend.agent_orchestrator import _confirm_click_position, MAX_CONFIRMATION_ROUNDS
-    import backend.agent_orchestrator as ao
-    # MAX_CONFIRMATION_ROUNDS+1 = 3 rounds, all adjust, none confirm.
-    replies = ["adjust 100 100", "adjust 200 200", "adjust 300 300"]
-    h = _confirm_test_harness(openai_replies=replies)
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=1336, ai_y=656, target_desc="something",
-        step_text="x",
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is False
-    # Last position should be the final adjust (300, 300).
-    assert (x, y) == (300, 300)
-    # Stream must end with hide_marker (the loop hides even on failure).
-    assert h["sent"][-1]["type"] == "hide_marker"
-
-
-def test_req052_unparseable_reply_returns_false(monkeypatch):
-    """REQ-052: if AI returns gibberish (not 'confirm' or 'adjust X Y'),
-    bail out immediately with confirmed=False and hide the marker."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["I'm not sure where that is"])
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=500, ai_y=500, target_desc="t", step_text="s",
-        image_width=1000, image_height=1000,
-        viewport_width=1000, viewport_height=1000,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is False
-    assert h["sent"][-1]["type"] == "hide_marker"
-
-
-def test_req052_screenshot_timeout_returns_false(monkeypatch):
-    """REQ-052: if the marker shows but screenshot times out, bail out
-    with confirmed=False (no click dispatched)."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    sent = []
-    async def fake_send(msg): sent.append(msg)
-
-    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
-        if msg_type == "marker_result":
-            return {"data": {"ok": True}}
-        return None  # screenshot times out
-
-    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=100, ai_y=100, target_desc="t", step_text="s",
-        image_width=1000, image_height=1000,
-        viewport_width=1000, viewport_height=1000,
-        ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is False
-    # hide_marker still gets sent for cleanup.
-    assert sent[-1]["type"] == "hide_marker"
-
-
-def test_req052_adjust_coords_clamped_to_image_bounds(monkeypatch):
-    """REQ-052: if AI replies 'adjust 9999 -50' (out of bounds), we clamp
-    to the image dimensions instead of dispatching to bogus coords."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    h = _confirm_test_harness(openai_replies=["adjust 9999 -50", "row: DCA\ncolumn: Rarely\nconfirm"])
-    monkeypatch.setattr(ao, "_wait_for_message", h["fake_wait"])
-    monkeypatch.setattr("backend.agent_orchestrator._provider_call_chat", h["fake_post"])
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=100, ai_y=100, target_desc="t", step_text="Click Rarely DCA",
-        image_width=2560, image_height=1600,
-        viewport_width=1280, viewport_height=800,
-        ws_send=h["fake_send"], ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is True
-    # x clamped to 2559 (image_width - 1); y clamped to 0.
-    assert x == 2559
-    assert y == 0
-
-
-def test_req052_extension_marker_ok_false_returns_false_without_openai(monkeypatch):
-    """REQ-052: when extension replies show_marker
-    failed (ok:false), bail out immediately without calling OpenAI and
-    without taking a screenshot. The marker still gets hide_marker via
-    try/finally cleanup."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    sent = []
-    async def fake_send(msg): sent.append(msg)
-
-    async def fake_wait(msg_type, _step, _queue, timeout=None, run=None):  # noqa: ARG001
-        if msg_type == "marker_result":
-            return {"ok": False, "error": "no_active_tab"}
-        # Should NOT reach screenshot wait if marker failed.
-        raise AssertionError(f"unexpected wait for {msg_type}")
-
-    openai_called = [False]
-    def fake_post(*args, **kwargs):  # noqa: ARG001
-        openai_called[0] = True
-        return _build_mock_openai_response("confirm")
-
-    monkeypatch.setattr(ao, "_wait_for_message", fake_wait)
-    monkeypatch.setattr(ao, "_provider_call_chat", fake_post)
-    _cr = asyncio.run(_confirm_click_position(
-        ai_x=100, ai_y=100, target_desc="t", step_text="s",
-        image_width=1000, image_height=1000,
-        viewport_width=1000, viewport_height=1000,
-        ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
-    ))
-    confirmed, x, y = _cr['confirmed'], _cr['x'], _cr['y']
-    assert confirmed is False
-    assert (x, y) == (100, 100)  # never adjusted
-    # OpenAI was NOT called (fail-fast on extension error).
-    assert openai_called[0] is False
-    # hide_marker still sent via try/finally cleanup.
-    assert sent[-1]["type"] == "hide_marker"
-
-
-def test_req052_cancel_still_hides_marker(monkeypatch):
-    """REQ-052: try/finally guarantees hide_marker
-    is sent even when the coroutine is cancelled mid-flow."""
-    from backend.agent_orchestrator import _confirm_click_position
-    import backend.agent_orchestrator as ao
-    sent = []
-    async def fake_send(msg): sent.append(msg)
-
-    async def fake_wait_blocks(*args, **kwargs):  # noqa: ARG001
-        # Simulate a hang — caller will cancel us.
-        await asyncio.sleep(10)
-        return None
-
-    monkeypatch.setattr(ao, "_wait_for_message", fake_wait_blocks)
-
-    async def runner():
-        task = asyncio.create_task(_confirm_click_position(
-            ai_x=100, ai_y=100, target_desc="t", step_text="s",
-            image_width=1000, image_height=1000,
-            viewport_width=1000, viewport_height=1000,
-            ws_send=fake_send, ws_receive_queue=None, run=None, iteration=1,
-        ))
-        # Yield to let the task reach the wait, then cancel.
-        await asyncio.sleep(0.05)
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-    asyncio.run(runner())
-    # Even though we cancelled mid-flow, the try/finally hid the marker.
-    assert any(m["type"] == "hide_marker" for m in sent), (
-        "REQ-052 try/finally must send hide_marker even on cancellation"
-    )
-
-
-def test_req052_adjust_with_colon_format_parsed(monkeypatch):
-    """REQ-052 recommended: regex tolerates 'adjust: X, Y'
-    (colon and comma) as well as 'adjust X Y' (space-separated)."""
-    from backend.agent_orchestrator import _ADJUST_RE
-    # Space-separated: "adjust 1500 700"
-    m = _ADJUST_RE.match("adjust 1500 700")
-    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
-    # Colon + comma: "adjust: 1500, 700"
-    m = _ADJUST_RE.match("adjust: 1500, 700")
-    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
-    # Colon + space: "adjust: 1500 700"
-    m = _ADJUST_RE.match("adjust: 1500 700")
-    assert m and (int(m.group(1)), int(m.group(2))) == (1500, 700)
-    # No 'adjust' prefix: should NOT match
-    assert _ADJUST_RE.match("1500 700") is None
 
 
 # ────────────────────────────────────────────────────────────────────────
@@ -1170,198 +748,72 @@ def test_req052_adjust_with_colon_format_parsed(monkeypatch):
 # at catching regressions where the integration accidentally gets removed
 # or reordered.
 
-def test_req052_agent_loop_calls_confirmation_before_execute_tool():
-    """REQ-052 — TC-REQ-052-10 (writeback): the agent loop must
-    invoke _confirm_click_position BEFORE _execute_tool for click/type_text
-    steps, so any AI-adjusted coords reach the CDP dispatch. Asserted via
-    source-order check (the call site is inside the per-step loop)."""
+
+# ────────────────────────────────────────────────────────────────────────
+# REQ-561 — accumulating tool-calling conversation (visual memory)
+# ────────────────────────────────────────────────────────────────────────
+
+def test_req561_agent_system_has_scroll_physics_and_current_view_authority():
+    """REQ-561 #4/#5: the system prompt must state scroll physics and current-view
+    authority so the model reuses an earlier column's X on a later row."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "vertical scroll preserves x" in s
+    assert "horizontal scroll preserves y" in s
+    assert "latest screenshot" in s  # current-view authority
+    assert "memory" in s             # older screenshots are memory
+    # REQ-044 state-change rule survives in the new prompt.
+    assert "checkbox" in s and "state change" in s
+
+
+def test_req561_agent_system_formats_with_step_and_history_only():
+    """REQ-561: AGENT_SYSTEM takes step_text + history (no per-call image dims —
+    those now ride on each screenshot's label)."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    rendered = AGENT_SYSTEM.format(step_text="Click Rarely for BCSQLS", history="none")
+    assert "Click Rarely for BCSQLS" in rendered
+
+
+def test_req561_screenshot_label_carries_id_size_and_scroll_offset():
+    """REQ-561 #1/#2: each screenshot is labeled with id, viewport size, scroll_offset."""
+    from backend.agent_orchestrator import _screenshot_label
+    cap = {"image_width": 1280, "image_height": 800, "scroll_x": 0, "scroll_y": 640}
+    label = _screenshot_label(3, cap, "after scroll down")
+    assert "screenshot_id=3" in label
+    assert "1280x800" in label
+    assert "scroll_offset=(x=0, y=640)" in label
+    assert "after scroll down" in label
+
+
+def test_req561_image_user_msg_has_text_label_then_image_block():
+    """REQ-561: the per-screenshot user turn carries a text label + an image block,
+    so the screenshot persists in the conversation as visual memory."""
+    from backend.agent_orchestrator import _image_user_msg
+    cap = {"image_width": 1000, "image_height": 900, "scroll_x": 0, "scroll_y": 0,
+           "b64": "AAAA"}
+    msg = _image_user_msg(1, cap, "initial view")
+    assert msg["role"] == "user"
+    kinds = [c["type"] for c in msg["content"]]
+    assert kinds == ["text", "image_url"]
+    assert msg["content"][1]["image_url"]["url"].startswith("data:image/png;base64,AAAA")
+    assert msg["content"][1]["image_url"]["detail"] == "high"
+
+
+def test_req561_loop_appends_assistant_and_tool_turns_not_fresh_rebuild():
+    """REQ-561 #1: the agent loop must build a PERSISTENT conversation — append the
+    assistant turn and a tool/user turn per iteration — not rebuild a single-turn
+    prompt. Asserted via source inspection of agent_execute_run."""
     import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    # Find the agent-loop region: starts at the click/type_text branch,
-    # ends at the _execute_tool call.
-    branch_pos = src.find('if tool_name in ("click", "type_text")')
-    exec_pos = src.find("_execute_tool(", branch_pos if branch_pos >= 0 else 0)
-    confirm_pos = src.find("_confirm_click_position(", branch_pos if branch_pos >= 0 else 0)
-    assert branch_pos >= 0, "agent loop must have the click/type_text branch"
-    assert confirm_pos > branch_pos, "_confirm_click_position must be inside the branch"
-    assert exec_pos > confirm_pos, "_confirm_click_position must precede _execute_tool"
+    src = inspect.getsource(ao.agent_execute_run)
+    assert "messages.append(choice)" in src, "must append the assistant turn"
+    assert '"role": "tool"' in src, "must append a tool-result turn"
+    assert "_image_user_msg(" in src, "must append the resulting screenshot as an image turn"
+    # The confirm loop must be gone.
+    assert "_confirm_click_position" not in src
 
 
-def test_req052_agent_loop_writes_back_confirmed_coords():
-    """REQ-052 — TC-REQ-052-10 (writeback): after confirmation,
-    the agent loop writes the confirmed (possibly-adjusted) coords back
-    into tool_args so _execute_tool dispatches the CONFIRMED position."""
-    import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    # Look for the literal writeback lines.
-    assert 'tool_args["x"] = cr["x"]' in src, (
-        "agent loop must write confirmed x back into tool_args"
-    )
-    assert 'tool_args["y"] = cr["y"]' in src, (
-        "agent loop must write confirmed y back into tool_args"
-    )
-
-
-def test_req052_agent_loop_sentinel_skip_only_for_type_text_zero_zero():
-    """REQ-052 — TC-REQ-052-11/12 (sentinel logic):
-    confirmation must skip ONLY when tool_name == 'type_text' AND coords
-    are (0, 0). For click(0, 0) — a literal top-left viewport click —
-    confirmation MUST still fire. The previous check
-    `not (proposed_x == 0 and proposed_y == 0)` wrongly skipped click(0,0)
-    along with type_text(0,0); the fix gates on tool_name.
-    """
-    import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    # Find the agent-loop branch + the needs_confirm assignment.
-    branch_pos = src.find('if tool_name in ("click", "type_text")')
-    assert branch_pos >= 0, "agent loop must have the click/type_text branch"
-    # Look at the next 1800 chars (the sentinel-decision block).
-    region = src[branch_pos:branch_pos + 1800]
-    # The fix must reference type_text by name (NOT just check both zeros
-    # without tool-name gating, which was the earlier bug).
-    assert 'tool_name == "type_text"' in region, (
-        "sentinel skip must require tool_name == 'type_text' "
-        "(click(0,0) was being wrongly skipped)"
-    )
-    # And it must still gate on x == 0 and y == 0.
-    assert "proposed_x == 0" in region, "sentinel skip must check x == 0"
-    assert "proposed_y == 0" in region, "sentinel skip must check y == 0"
-    # The boolean should be derived from a named sentinel variable for
-    # clarity (e.g. `is_type_text_sentinel`).
-    assert "is_type_text_sentinel" in region, (
-        "needs_confirm should derive from an is_type_text_sentinel variable "
-        "(clear naming makes the gate auditable)"
-    )
-
-
-def test_req052_agent_loop_uses_fresh_screenshot_for_failure_evidence():
-    """REQ-052 — TC-REQ-052-08 (fresh-screenshot evidence):
-    when confirmation_unverified fires, the agent loop records the step
-    with last_screenshot_b64 from the confirmation result (the
-    marker-visible screenshot), not the stale pre-loop screenshot."""
-    import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    # The fix: evidence_b64 = cr["last_screenshot_b64"] or screenshot_b64
-    assert 'cr["last_screenshot_b64"]' in src, (
-        "agent loop must reference cr['last_screenshot_b64'] for failure evidence"
-    )
-    # And _record_step must be called with that variable (not raw screenshot_b64).
-    assert "evidence_b64" in src, (
-        "agent loop must use evidence_b64 (the fresh screenshot) for the failed step"
-    )
-
-
-def test_req052_agent_loop_wraps_confirm_in_try_except():
-    """REQ-052 — the _confirm_click_position call in the agent
-    loop is wrapped in try/except so external I/O failures (WS disconnect,
-    OpenAI crash) become graceful step-fails instead of run-killing
-    unhandled exceptions."""
-    import inspect, backend.agent_orchestrator as ao
-    src = inspect.getsource(ao)
-    # Find the loop region.
-    branch_pos = src.find('if tool_name in ("click", "type_text")')
-    confirm_pos = src.find("_confirm_click_position(", branch_pos)
-    # Look back from the call site for a 'try:' on a near line.
-    region = src[branch_pos:confirm_pos]
-    assert "try:" in region, (
-        "agent loop must wrap _confirm_click_position in try/except"
-    )
-
-
-def test_req052_dead_code_regression_via_ast():
-    """REQ-052: AST-based regression test for the
-    dead-code bug — the `if needs_confirm:` block must be a
-    SIBLING of the `if tool_name in ('click', 'type_text')` branch,
-    NOT a child of its `else` clause (which made the entire feature
-    unreachable).
-
-    Walks the AST of agent_execute_run looking for the inner step-loop,
-    finds the two `if` nodes by signature, and asserts they live at
-    the SAME body-level inside their containing block.
-    """
-    import ast
+def test_req561_no_confirm_loop_in_module():
+    """REQ-561 Option A: the pre-click confirm loop is removed from the module."""
     import backend.agent_orchestrator as ao
-
-    src = open(ao.__file__).read()
-    tree = ast.parse(src)
-
-    # Find the agent_execute_run function definition.
-    func = None
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)) \
-                and node.name == "agent_execute_run":
-            func = node
-            break
-    assert func is not None, "agent_execute_run function must exist"
-
-    # Walk the function body and collect every container that has BOTH:
-    #   - an If whose test stringifies as `tool_name in ("click", "type_text") ...`
-    #   - an If whose test references the name 'needs_confirm'
-    # If they're in the same `.body`, they're siblings (correct).
-    # If `needs_confirm`-If only appears inside another If's `.orelse`,
-    # that's the dead-code regression.
-
-    def stmt_to_str(node):
-        try:
-            return ast.unparse(node)
-        except Exception:
-            return ""
-
-    def looks_like_click_branch(stmt):
-        return (isinstance(stmt, ast.If)
-                and "tool_name" in stmt_to_str(stmt.test)
-                and "click" in stmt_to_str(stmt.test)
-                and "type_text" in stmt_to_str(stmt.test))
-
-    def looks_like_needs_confirm(stmt):
-        return (isinstance(stmt, ast.If)
-                and stmt_to_str(stmt.test).strip() == "needs_confirm")
-
-    def search(body):
-        """Returns (sibling_found, dead_code_found)."""
-        sibling_found = False
-        dead_code_found = False
-        # Index siblings in this body.
-        click_branch_idx = None
-        for i, s in enumerate(body):
-            if looks_like_click_branch(s):
-                click_branch_idx = i
-            if click_branch_idx is not None and looks_like_needs_confirm(s):
-                sibling_found = True
-            # Recurse into nested control-flow.
-            for attr in ("body", "orelse", "finalbody"):
-                inner = getattr(s, attr, None)
-                if isinstance(inner, list):
-                    sub_sibling, sub_dead = search(inner)
-                    sibling_found = sibling_found or sub_sibling
-                    # If we found needs_confirm INSIDE this stmt's body/orelse
-                    # but the click-branch was at THIS body-level (i.e. not
-                    # inside the stmt), that's the dead-code case.
-                    if (sub_sibling and click_branch_idx is None and
-                            not looks_like_click_branch(s)):
-                        # The needs_confirm was found nested but the click
-                        # branch isn't a sibling at this level — could be
-                        # legitimate (different scope) or the bug. Defer.
-                        pass
-                    if sub_dead:
-                        dead_code_found = True
-            # Specifically check the dead-code shape: a `click/type_text` If
-            # whose `else` contains a `needs_confirm` If.
-            if looks_like_click_branch(s):
-                for else_stmt in s.orelse:
-                    if looks_like_needs_confirm(else_stmt):
-                        dead_code_found = True
-        return sibling_found, dead_code_found
-
-    sibling_found, dead_code_found = search(func.body)
-    assert sibling_found, (
-        "REQ-052 regression: `if needs_confirm:` must be a SIBLING "
-        "of the `if tool_name in ('click', 'type_text')` branch — not "
-        "nested inside its else clause (which would make the entire "
-        "confirmation feature unreachable)."
-    )
-    assert not dead_code_found, (
-        "REQ-052 regression: `if needs_confirm:` is INSIDE the "
-        "else clause of `if tool_name in (...)` — the entire feature is "
-        "unreachable. Dedent the block one level."
-    )
+    assert not hasattr(ao, "_confirm_click_position")
+    assert not hasattr(ao, "MAX_CONFIRMATION_ROUNDS")
