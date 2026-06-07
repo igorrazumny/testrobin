@@ -934,3 +934,49 @@ def test_req561_navigate_resets_visual_context(monkeypatch):
     imgs = [c for m in second if isinstance(m.get("content"), list)
             for c in m["content"] if c.get("type") == "image_url"]
     assert len(imgs) == 1, "navigate must reset visual context to the new page only"
+
+
+def test_req561_loop_fails_loud_on_max_iters(monkeypatch):
+    """REQ-561 #6/#8: when the model never finishes, the step fails loud
+    with max_attempts after MAX_STEP_ITERS — no silent truncation, no hang."""
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun, RunStatus
+
+    monkeypatch.setattr(ao, "MAX_STEP_ITERS", 2)
+    cap = {"b64": "IMG", "image_width": 800, "image_height": 600,
+           "viewport_width": 800, "viewport_height": 600, "scroll_x": 0, "scroll_y": 0}
+
+    async def fake_capture(*a, **k):
+        return dict(cap)
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    def fake_call(role, messages, **k):
+        r = MagicMock(); r.status_code = 200
+        r.json.return_value = {"choices": [{"message": {"content": "scroll", "tool_calls": [
+            {"id": "s", "function": {"name": "scroll", "arguments": '{"direction": "down"}'}}]}}]}
+        return r
+
+    monkeypatch.setattr(ao, "_capture_screenshot", fake_capture)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s",
+                       steps=[{"step_number": 1, "description": "do thing"}])
+
+    async def ws_send(_m):
+        return None
+
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    assert run.status == RunStatus.ABORTED
+    assert "max attempts" in (run.status_message or "").lower()
+
+
+def test_req561_loop_routes_through_platform_not_openai():
+    """REQ-561 #9: the agent loop routes inference via inference_provider.call_chat,
+    never a direct provider URL."""
+    import inspect, backend.agent_orchestrator as ao
+    src = inspect.getsource(ao.agent_execute_run)
+    assert "_provider_call_chat(" in src
+    assert "api.openai.com" not in inspect.getsource(ao)

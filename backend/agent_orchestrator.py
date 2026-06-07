@@ -273,12 +273,14 @@ MAX_STEP_ITERS = int(os.getenv("AGENT_MAX_STEP_ITERS", "12"))
 def _screenshot_label(ss_id: int, cap: dict, what: str) -> str:
     """REQ-561 #2: text metadata accompanying each screenshot image block so the
     model can keep coordinate planes straight across frames (id + size + scroll)."""
+    # REQ-561: neutral per-frame label — do NOT claim "LATEST view" here,
+    # because this label persists in history and would be contradictory on older
+    # frames. The system prompt's current-view-authority rule designates the latest.
     return (
         f"Screenshot #{ss_id} ({what}). screenshot_id={ss_id}, "
         f"viewport={cap['image_width']}x{cap['image_height']}px, "
         f"scroll_offset=(x={cap.get('scroll_x')}, y={cap.get('scroll_y')}). "
-        f"This is the LATEST view — emit any coordinates in THIS image's pixel space, "
-        f"targeting an element visible here."
+        f"Coordinates measured on THIS frame are in this image's pixel space."
     )
 
 
@@ -503,7 +505,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # OpenAI-wire fields only). Appending the raw provider dict can carry
                 # extraneous fields (refusal/stop_reason/etc.) that the Platform's
                 # Anthropic shim rejects — breaking the multi-turn, model-agnostic path.
-                assistant_msg = {"role": "assistant", "content": choice.get("content")}
+                assistant_msg = {"role": "assistant", "content": choice.get("content") or ""}
                 if tool_calls:
                     assistant_msg["tool_calls"] = tool_calls
                 messages.append(assistant_msg)
@@ -524,7 +526,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 try:
                     tool_args = json.loads(raw_args) if raw_args else {}
                 except (json.JSONDecodeError, TypeError):
-                    messages.append({"role": "tool", "tool_call_id": tcid,
+                    messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                      "content": "error: could not parse arguments; retry"})
                     continue
 
@@ -597,7 +599,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # Append the tool result, then the resulting screenshot as a new
                 # labeled image turn — the visual memory that lets the model
                 # correlate across scrolls (REQ-561).
-                messages.append({"role": "tool", "tool_call_id": tcid,
+                messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                  "content": f"{tool_name} -> {tool_result}"})
 
                 iteration += 1
