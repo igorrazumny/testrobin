@@ -902,3 +902,54 @@ def test_req561_loop_routes_through_platform_not_openai():
     src = inspect.getsource(ao.agent_execute_run)
     assert "_provider_call_chat(" in src
     assert "api.openai.com" not in inspect.getsource(ao)
+
+
+def test_req561_multiple_tool_calls_sliced_to_first(monkeypatch):
+    """REQ-561: if the model emits multiple tool_calls, the appended
+    assistant turn carries ONLY the first, matched by exactly one tool result — so the
+    next request is schema-valid (no orphan tool_calls -> 400)."""
+    import copy
+    from unittest.mock import MagicMock
+    import backend.agent_orchestrator as ao
+    from backend.orchestrator import ExecutionRun
+
+    captured = []
+    cap = {"b64": "IMG", "image_width": 800, "image_height": 600,
+           "viewport_width": 800, "viewport_height": 600, "scroll_x": 0, "scroll_y": 0}
+
+    async def fake_capture(*a, **k):
+        return dict(cap)
+
+    async def fake_exec(*a, **k):
+        return "done"
+
+    responses = [
+        {"choices": [{"message": {"content": "multi", "tool_calls": [
+            {"id": "a", "function": {"name": "scroll", "arguments": '{"direction": "down"}'}},
+            {"id": "b", "function": {"name": "click", "arguments": '{"x": 1, "y": 2, "description": "x"}'}},
+        ]}}]},
+        {"choices": [{"message": {"content": "done", "tool_calls": [
+            {"id": "d", "function": {"name": "done", "arguments": '{"result": "pass"}'}}]}}]},
+    ]
+    resp_iter = iter(responses)
+
+    def fake_call(role, messages, **k):
+        captured.append(copy.deepcopy(messages))
+        r = MagicMock(); r.status_code = 200; r.json.return_value = next(resp_iter)
+        return r
+
+    monkeypatch.setattr(ao, "_capture_screenshot", fake_capture)
+    monkeypatch.setattr(ao, "_execute_tool", fake_exec)
+    monkeypatch.setattr(ao, "_provider_call_chat", fake_call)
+    run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1, "description": "do"}])
+
+    async def ws_send(_m):
+        return None
+
+    asyncio.run(ao.agent_execute_run(run, ws_send, asyncio.Queue(), None))
+    second = captured[1]
+    asst = [m for m in second if m.get("role") == "assistant"][0]
+    assert len(asst["tool_calls"]) == 1, "assistant turn must carry only the executed tool call"
+    tool_msgs = [m for m in second if m.get("role") == "tool"]
+    assert len(tool_msgs) == 1, "exactly one tool result (schema-valid)"
+    assert tool_msgs[0]["tool_call_id"] == "a"

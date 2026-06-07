@@ -484,7 +484,14 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # Anthropic shim rejects — breaking the multi-turn, model-agnostic path.
                 assistant_msg = {"role": "assistant", "content": choice.get("content") or ""}
                 if tool_calls:
-                    assistant_msg["tool_calls"] = tool_calls
+                    # REQ-561: we honor only the FIRST tool call, so the
+                    # appended assistant turn must carry ONLY that one — otherwise the extra
+                    # tool_calls get no matching tool result and the NEXT request 400s
+                    # (every tool_call requires a tool response). Slice to [0].
+                    if len(tool_calls) > 1:
+                        logger.info("Step %d iter %d: model emitted %d tool calls; honoring the first",
+                                    step_idx + 1, attempt + 1, len(tool_calls))
+                    assistant_msg["tool_calls"] = [tool_calls[0]]
                 messages.append(assistant_msg)
 
                 if not tool_calls:
