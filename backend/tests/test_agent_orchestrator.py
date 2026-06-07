@@ -1297,4 +1297,4 @@ def test_req563_prompt_requires_typed_text_visible_before_pass():
     assert "empty" in s and ("missed" in s)
     assert "never report a type as passed" in s
     # REQ-563: must require re-aimed retries before failing (recover from mislocation)
-    assert "re-aim" in s and ("2" in s or "do not give up after one" in s)
+    assert "re-aim" in s and ("2-3" in s or "2–3" in s or "at least 2" in s)
