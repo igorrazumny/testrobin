@@ -122,6 +122,22 @@ except ValueError:
 
 logger.info("REQ-562: POINTER_DWELL_S=%.2fs (0=fast/headless)", POINTER_DWELL_S)
 
+# REQ-566: seconds to wait AFTER a successful scroll, BEFORE capturing the frame the
+# model reasons on, so the page is layout-settled (not just scroll-position-settled).
+# content.js settles the scroll POSITION; Google Forms keeps re-laying-out for a moment
+# after, so the model was shown a frame whose target shifts up before the (AI-latency +
+# pointer-dwell later) click fires -> the first click after a scroll landed just BELOW
+# the target. A flat 1s settle is negligible against a multi-minute run and only applies
+# to scrolls. 0 = disabled.
+try:
+    POST_SCROLL_SETTLE_S = max(0.0, float(os.getenv("AGENT_POST_SCROLL_SETTLE_S", "1.0")))
+except ValueError:
+    logger.warning("REQ-566: invalid AGENT_POST_SCROLL_SETTLE_S=%r; defaulting to 1.0",
+                   os.getenv("AGENT_POST_SCROLL_SETTLE_S"))
+    POST_SCROLL_SETTLE_S = 1.0
+
+logger.info("REQ-566: POST_SCROLL_SETTLE_S=%.2fs (0=disabled)", POST_SCROLL_SETTLE_S)
+
 
 def _downscale_for_model(png_bytes, max_edge=None):
     """REQ-560: shrink a screenshot so its long edge <= max_edge (default
@@ -678,6 +694,16 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # frame is CLEAN — the pre-click pointer is cleared by this take_screenshot.
                 messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                  "content": f"{tool_name} -> {tool_result}"})
+
+                # REQ-566: after a successful scroll, wait for the page to LAYOUT-settle
+                # before capturing the frame the model acts on. content.js only settles the
+                # scroll POSITION; Google Forms keeps re-laying-out briefly after, so the
+                # first post-scroll click landed just below its target. Flat settle, scroll-only.
+                if (tool_name == "scroll" and tool_result == "scrolled"
+                        and POST_SCROLL_SETTLE_S > 0):
+                    logger.info("REQ-566: post-scroll settle %.2fs before capture (step %d)",
+                                POST_SCROLL_SETTLE_S, step_idx + 1)
+                    await asyncio.sleep(POST_SCROLL_SETTLE_S)
 
                 iteration += 1
                 cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
