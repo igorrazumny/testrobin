@@ -41,6 +41,9 @@ AGENT_MODEL: gpt-5.4
 # resolvable (the 2056x2226 Retina capture made the Clear-form link unhittable).
 # Long edge cap; tune (e.g. 1024 / 1568) or set 0 to disable, then redeploy.
 SCREENSHOT_MAX_EDGE: "1280"
+# REQ-563 (2026-06-07): per-step tool-call budget. Bumped 12->18 so re-aim retries on a
+# hard field aren't starved (run 252584ea exhausted 12 on step-25 scroll thrashing).
+AGENT_MAX_STEP_ITERS: "18"
 # REQ-559: grid/generic grounding flags removed — the grid/zoom/mosaic code they gated
 # was deleted (the agent now uses direct-pixel + the REQ-561 accumulating tool-calling
 # loop). Flags left as no-ops would only mislead; they are gone.

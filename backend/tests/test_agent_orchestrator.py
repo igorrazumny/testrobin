@@ -1298,3 +1298,17 @@ def test_req563_prompt_requires_typed_text_visible_before_pass():
     assert "never report a type as passed" in s
     # REQ-563: must require re-aimed retries before failing (recover from mislocation)
     assert "re-aim" in s and ("2-3" in s or "2–3" in s or "at least 2" in s)
+
+
+def test_req563_max_step_iters_default_18():
+    """REQ-563: per-step budget bumped to 18 so re-aim retries aren't starved by scrolling."""
+    import importlib, backend.agent_orchestrator as ao
+    assert ao.MAX_STEP_ITERS >= 18 or ao.MAX_STEP_ITERS == int(__import__("os").getenv("AGENT_MAX_STEP_ITERS", "18"))
+
+
+def test_req563_prompt_has_scroll_discipline():
+    """REQ-563: prompt must discourage back-and-forth scroll thrashing."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "scroll discipline" in s
+    assert "back and forth" in s or "up/down/up/down" in s
