@@ -144,13 +144,17 @@ def _row(pdf, col_w, label, value, bold_val=False, wrap=False):
 
 def _meta_table(pdf, record):
     cw = [45, 120]
-    for label, value in [
-        ("Test Case", record.title), ("Source File", record.source_file),
-        ("Run ID", record.run_id), ("Executed By", record.executed_by),
-        ("Started", _fmt_ts(record.created_at)),
-        ("Completed", _fmt_ts(record.finished_at)),
+    # REQ-576 v2: "Test Case" (title) and "Source File" (the form URL) can be long single-line
+    # strings; a non-wrapping cell() does NOT clip in fpdf, so they used to run off the right
+    # edge of page 1 (the form URL spilled ~241pt over). WRAP those two; the short rows
+    # (Run ID, Executed By, timestamps) stay single-line.
+    for label, value, wrap in [
+        ("Test Case", record.title, True), ("Source File", record.source_file, True),
+        ("Run ID", record.run_id, False), ("Executed By", record.executed_by, False),
+        ("Started", _fmt_ts(record.created_at), False),
+        ("Completed", _fmt_ts(record.finished_at), False),
     ]:
-        _row(pdf, cw, label, value if value else "N/A")
+        _row(pdf, cw, label, value if value else "N/A", wrap=wrap)
 
 
 def _step_section(pdf, step):

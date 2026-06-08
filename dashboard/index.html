@@ -10,7 +10,7 @@
   <style>
     * { margin:0; padding:0; box-sizing:border-box; }
     body { font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; background:#f5f5f5; color:#333; }
-    .app { max-width:960px; margin:0 auto; padding:24px; }
+    .app { max-width:960px; margin:0 auto; padding:24px; overflow-x:hidden; }
 
     /* REQ-515 — dashboard embed mode for Google Sites iframe.
        Triggered by `?embed=1` query param (see <script> at end of file).
@@ -21,7 +21,7 @@
        normal-tab tall-content scrolling stays exactly as it was pre-REQ-515. */
     html.embed, body.embed { height:100%; }
     body.embed { overflow:hidden; background:#fff; }
-    body.embed .app { height:100vh; overflow-y:auto; max-width:100%; padding:16px; background:#fff; }
+    body.embed .app { height:100vh; overflow-y:auto; overflow-x:hidden; max-width:100%; padding:16px; background:#fff; }
 
     /* REQ-517 Step 1 — responsive embed top-bar layout. Scoped to body.embed
        so normal-tab UX is untouched. Tester runs Google Sites embed in a
@@ -54,11 +54,21 @@
        "Apps / Demo Towards an AI path..." breadcrumb + right group overflowed (icon/right side
        clipped, horizontal scrollbar). Un-scope from body.embed and raise the breakpoint so the
        top bar fits a half-screen whether or not embed mode is on. */
-    /* Layout-invariant: min-width:0 + app-name ellipsis ready at every width (no-op when wide;
-       only engage under pressure). */
-    .topbar-left { min-width:0; }
+    /* REQ-577 v2 (BREAKPOINT-FREE): v1 gated the shrink behind @media (max-width:1024px),
+       but the work-laptop half-screen is WIDER than 1024 CSS px (hi-res display) so it
+       never fired -> the bar overflowed (logo + Sign Out clipped). Make the bar fit at ANY
+       width with no breakpoint: the left group absorbs the remaining width and its long
+       breadcrumb app-name ellipsizes FIRST; the right group (session/version/Sign Out)
+       keeps its intrinsic size and is never the clipped element; flex-wrap is the last
+       resort if even the right group can't fit. .app overflow-x:hidden (above) guarantees
+       no horizontal page scrollbar regardless. */
+    .topbar { flex-wrap:wrap; gap:8px; }
+    .topbar-left { flex:1 1 auto; min-width:0; overflow:hidden; }
+    .topbar-right { flex:0 0 auto; }
     .topbar-breadcrumb { min-width:0; }
     .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
+    /* The chrome-hiding below is now a narrow-width nicety, NOT load-bearing (the bar fits
+       with or without it firing). */
     @media (max-width: 1024px) {
       /* flex-wrap + shrink kept INSIDE the media query so a wide
          viewport keeps the original single-line layout. */

@@ -73,6 +73,30 @@ def test_req576_nothing_overflows_the_page():
             assert not over, f"{len(over)} char(s) past the printable area: {over[:3]}"
 
 
+def test_req576_meta_table_long_title_and_source_no_overflow():
+    """REQ-576 v2 regression: the PAGE-1 meta table ("Test Case" = a long title,
+    "Source File" = a long form URL) must NOT overflow. v1 wrapped only the per-step rows;
+    the meta table used a non-wrapping cell() and fpdf doesn't clip, so the form URL ran
+    ~241pt off the right edge of page 1. Long title AND long source_file here so the bug
+    would reproduce without the _meta_table wrap fix."""
+    long_title = ("Demo Towards an AI-driven Path to Automated Regulatory Survey "
+                  "Completion for Demo Pharma QA Validation")
+    long_source = ("https://docs.google.com/forms/d/e/1FAIpQLSd-VeryLongFormIdentifier"
+                   "ThatGoesOnAndOnAndOn1234567890/viewform?usp=sf_link&entry=foobar")
+    rec = EvidenceRecord("07151560", long_title, long_source)
+    rec.add_step_evidence(
+        {"step_number": 1, "intent": "navigate(...)", "user_text": "Open the form",
+         "action_type": "navigate", "target": "", "expected_result": ""},
+        {"status": "done", "evidence": {}})
+    rec.finalize()
+    _, doc = _pdf_and_pages(rec)
+    with doc as p:
+        first = p.pages[0]  # the title/meta page
+        printable_right = first.width - 28
+        over = [(round(c["x1"], 1), c["text"]) for c in first.chars if c["x1"] > printable_right]
+        assert not over, f"page-1 meta table overflow: {len(over)} char(s) past margin: {over[:5]}"
+
+
 def test_req576_empty_rows_omitted_no_na_filler():
     """TC-REQ-576-04: a step with no target/value/expected omits those rows entirely — no
     'N/A' filler in the appendix, and those row labels are absent."""
