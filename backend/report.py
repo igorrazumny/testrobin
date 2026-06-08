@@ -100,15 +100,46 @@ def generate_report(record: EvidenceRecord) -> bytes:
     return bytes(pdf.output())
 
 
-def _row(pdf, col_w, label, value, bold_val=False):
-    """Render a single table row (label | value)."""
-    pdf.set_font(_F, "B", 9 if col_w[0] < 45 else 10)
+def _fit(pdf, text, max_w):
+    """REQ-576: truncate text with an ellipsis so it fits within max_w at the current font —
+    titles/labels must NEVER overflow the page (a long URL used to spill off the right edge)."""
+    text = _s(text)
+    if pdf.get_string_width(text) <= max_w:
+        return text
+    ell = "..."
+    while text and pdf.get_string_width(text + ell) > max_w:
+        text = text[:-1]
+    return text.rstrip() + ell
+
+
+def _row(pdf, col_w, label, value, bold_val=False, wrap=False):
+    """Render a single table row (label | value). REQ-576: wrap=True wraps a long value
+    (e.g. a URL) across lines via multi_cell instead of letting it overflow/clip, and the
+    label cell is drawn to the full wrapped height so the borders line up."""
+    fs = 9 if col_w[0] < 45 else 10
+    lh = 7 if col_w[0] < 45 else 8
+    value = _s(value)
+    if not wrap:
+        pdf.set_font(_F, "B", fs)
+        pdf.set_fill_color(240, 240, 240)
+        pdf.set_text_color(0, 0, 0)
+        pdf.cell(col_w[0], lh, label, border=1, fill=True)
+        pdf.set_font(_F, "B" if bold_val else "", fs)
+        pdf.cell(col_w[1], lh, value, border=1, new_x="LMARGIN", new_y="NEXT")
+        return
+    x0, y0 = pdf.get_x(), pdf.get_y()
+    pdf.set_font(_F, "", fs)
+    lines = pdf.multi_cell(col_w[1], lh, value, border=0, dry_run=True, output="LINES")
+    n = max(1, len(lines))
+    pdf.set_font(_F, "B", fs)
     pdf.set_fill_color(240, 240, 240)
     pdf.set_text_color(0, 0, 0)
-    pdf.cell(col_w[0], 7 if col_w[0] < 45 else 8, label, border=1, fill=True)
-    pdf.set_font(_F, "B" if bold_val else "", 9 if col_w[0] < 45 else 10)
-    pdf.cell(col_w[1], 7 if col_w[0] < 45 else 8, _s(value),
-             border=1, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_xy(x0, y0)
+    pdf.cell(col_w[0], lh * n, label, border=1, fill=True)
+    pdf.set_font(_F, "", fs)
+    pdf.set_xy(x0 + col_w[0], y0)
+    pdf.multi_cell(col_w[1], lh, value, border=1, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_xy(x0, y0 + lh * n)
 
 
 def _meta_table(pdf, record):
@@ -127,20 +158,23 @@ def _step_section(pdf, step):
         pdf.add_page()
     pdf.set_font(_F, "B", 12)
     pdf.set_text_color(0, 0, 0)
-    # REQ-573: label the step with the user's ORIGINAL text (user_text), not the compiled
-    # intent / synthesized tool-call. Falls back to intent for older evidence without user_text.
+    # REQ-573: title = the user's ORIGINAL text (user_text), falling back to the compiled
+    # intent. REQ-576: ellipsize to the printable width so a long URL never overflows the page.
     _label = getattr(step, "user_text", "") or step.intent or "Unknown"
-    pdf.cell(0, 8, _s(f"Step {step.step_number}: {_label[:80]}"),
+    pdf.cell(0, 8, _fit(pdf, f"Step {step.step_number}: {_label}", pdf.epw),
              new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 
     cw = [40, 125]
-    for label, value in [
-        ("Action", f"{step.action_type} -> {step.target}"),
-        ("Value", str(step.value) if step.value else "N/A"),
-        ("Expected", (step.expected_result or "N/A")[:100]),
-    ]:
-        _row(pdf, cw, label, value)
+    # REQ-576: short fields in the table; long fields (target/URL, expected) WRAP so they
+    # never truncate mid-URL or overflow. Skip rows that have no real value (no "N/A" noise).
+    _row(pdf, cw, "Action", step.action_type or "-")
+    if step.target:
+        _row(pdf, cw, "Target", step.target, wrap=True)
+    if step.value:
+        _row(pdf, cw, "Value", str(step.value), wrap=True)
+    if step.expected_result:
+        _row(pdf, cw, "Expected", step.expected_result, wrap=True)
 
     # Status row with color
     pdf.set_font(_F, "B", 9)
