@@ -10,7 +10,7 @@ import pytest
 pytest.importorskip("fpdf")          # report generation needs fpdf
 pdfplumber = pytest.importorskip("pdfplumber")  # text extraction for the assertions
 
-from backend.evidence import EvidenceRecord
+from backend.evidence import EvidenceRecord, StepEvidence
 from backend.report import generate_report
 
 
@@ -95,6 +95,45 @@ def test_req576_meta_table_long_title_and_source_no_overflow():
         printable_right = first.width - 28
         over = [(round(c["x1"], 1), c["text"]) for c in first.chars if c["x1"] > printable_right]
         assert not over, f"page-1 meta table overflow: {len(over)} char(s) past margin: {over[:5]}"
+
+
+def test_req576_v3_everything_fits_all_fields_maxed():
+    """REQ-576 v3: NOTHING overflows the page on ANY page, with EVERY field pathologically
+    long across multiple steps — a failed step with a long error (the error row used a
+    non-wrapping cell() and ran ~1320pt off-page), a HITL step (same non-wrapping bug), and
+    long title/target/value/expected/URLs incl. an unbreakable token. This is the
+    'just make sure everything fits in the PDF' guarantee."""
+    import time
+    LONG = ("ClickTheRarelyRadioButtonForTheDEMOQuestionAboutHowOftenYouReference"
+            "ArchitectureDocumentationDuringYourDailyWorkAtAlphaPharmaQualityAssurance")
+    URL = ("https://docs.google.com/forms/d/e/1FAIpQLSexampleformid0000000000000000"
+           "0000000000000000000/viewform?usp=sf_link&entry.123456789=foobarbaz")
+    rec = EvidenceRecord("f07f223b", "Demo Towards an AI-driven Path to Automated Regulatory "
+                         "Survey Completion for Demo Pharma QA Validation Project 2026", URL)
+    cases = [("failed", "navigate failed: " + LONG + " timeout 15000ms at " + URL + " " + "x" * 150, None),
+             ("done", None, "user took over: " + LONG),
+             ("done", None, None)]
+    for i, (st, err, hitl) in enumerate(cases, 1):
+        s = StepEvidence(i)
+        s.user_text = f"{i}. " + LONG + " " + URL
+        s.action_type = "click"
+        s.target = URL + "#" + LONG
+        s.value = LONG + " " + URL
+        s.expected_result = "Expected " + LONG + " " + URL
+        s.actual_status = st
+        s.error = err
+        s.hitl_intervention = hitl
+        s.started_at = time.time()
+        s.finished_at = time.time() + 3.4
+        s.screenshot_hashes = {"before": "a" * 64, "after": "b" * 64}
+        rec.steps.append(s)
+    rec.finalize()
+    _, doc = _pdf_and_pages(rec)
+    with doc as p:
+        for pi, page in enumerate(p.pages, 1):
+            printable_right = page.width - 28
+            over = [(round(c["x1"], 1), c["text"]) for c in page.chars if c["x1"] > printable_right + 1]
+            assert not over, f"page {pi}: {len(over)} char(s) past the margin: {over[:5]}"
 
 
 def test_req576_empty_rows_omitted_no_na_filler():

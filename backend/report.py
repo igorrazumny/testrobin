@@ -102,8 +102,11 @@ def generate_report(record: EvidenceRecord) -> bytes:
 
 def _fit(pdf, text, max_w):
     """REQ-576: truncate text with an ellipsis so it fits within max_w at the current font —
-    titles/labels must NEVER overflow the page (a long URL used to spill off the right edge)."""
+    titles/labels must NEVER overflow the page (a long URL used to spill off the right edge).
+    REQ-576 v3: subtract a 2mm safety margin — get_string_width can under-measure a glyph's
+    rendered box by ~1-2pt, which let the trailing ellipsis bleed just past the margin."""
     text = _s(text)
+    max_w = max(0, max_w - 2)
     if pdf.get_string_width(text) <= max_w:
         return text
     ell = "..."
@@ -195,7 +198,9 @@ def _step_section(pdf, step):
     if step.error:
         pdf.set_font(_F, "", 8)
         pdf.set_text_color(220, 53, 69)
-        pdf.cell(0, 6, _s(f"Error: {step.error}"), new_x="LMARGIN", new_y="NEXT")
+        # REQ-576 v3: WRAP — a failed-step error message (often a long URL/timeout string) used
+        # to run off the right edge with a non-wrapping cell(). multi_cell wraps to the margin.
+        pdf.multi_cell(0, 6, _s(f"Error: {step.error}"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
 
     for label, shot, key in [("Before:", step.before_screenshot, "before"),
@@ -209,7 +214,8 @@ def _step_section(pdf, step):
     if step.hitl_intervention:
         pdf.set_font(_F, "", 8)
         pdf.set_text_color(102, 77, 3)
-        pdf.cell(0, 6, _s(f"HITL: {step.hitl_intervention}"), new_x="LMARGIN", new_y="NEXT")
+        # REQ-576 v3: WRAP (same reason as the error row above).
+        pdf.multi_cell(0, 6, _s(f"HITL: {step.hitl_intervention}"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
     pdf.ln(6)
 
