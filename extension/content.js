@@ -210,10 +210,15 @@ const TR_SCROLL_SETTLE_POLL_MS = 50;
 // exit only happens for an instant / no-op scroll. The ceiling below is just a safety cap
 // for a page that never stabilizes; it is set well above a normal smooth-scroll duration
 // (Chrome's is ~time-based, a few hundred ms, not proportional to device speed). Even if
-// this ceiling ever fired mid-animation on a very slow page, the REQ-566 backend settle
-// (POST_SCROLL_SETTLE_S, 1s after scroll_result, before the model-facing capture) is a
-// second backstop, so a mid-animation frame is not what the model acts on.
+// this ceiling ever fired mid-animation on a very slow page, the REQ-570 backend
+// frame-stability gate (the orchestrator captures until two consecutive frames are
+// pixel-identical before the model acts) is the authoritative backstop, so a mid-animation
+// frame is not what the model acts on.
 const TR_SCROLL_SETTLE_MAX_MS = 2000;
+// REQ-568: how long to wait for a SMOOTH (async) scroll to START moving before treating it
+// as a no-op (already at the end). Generous so a slow page's animation-start latency isn't
+// mistaken for "no scroll".
+const TR_SCROLL_START_MAX_MS = 600;
 // REQ-568: viewport fraction per scroll for the smooth animation (matches _trDeltaFor).
 const TR_SCROLL_BEHAVIOR = "smooth";
 
@@ -289,14 +294,34 @@ function _trFindScrollContainer(direction) {
   return null;
 }
 
-// Polling settle (replace blind 300ms sleep with
-// 50ms poll, max 300ms, stop on two stable consecutive checks).  Returns
-// when the scroll position has stopped changing OR max is reached.
+// Two-phase settle (REQ-568). With behavior:"smooth" the scroll is ASYNC — it starts a
+// frame or two AFTER scrollBy() returns. A naive "two stable checks" can therefore fire
+// BEFORE the animation moves (position still == start) and return prematurely, which makes
+// the window-scroll branch see windowChanged=false and fall through to ALSO scroll a
+// container → double-scroll (a race). So:
+//   Phase 1 — wait for movement to BEGIN (cap TR_SCROLL_START_MAX_MS). If it never moves,
+//             it's a genuine no-op (already at the end) → return; the caller's >4px delta
+//             check then correctly reports changed=false.
+//   Phase 2 — wait for the animation to LAND (two consecutive <=1px checks), cap
+//             TR_SCROLL_SETTLE_MAX_MS.
+// The backend REQ-570 frame-stability gate is the authoritative "page is static" signal
+// before the model acts; this just makes the extension's own success/route detection honest.
 async function _trWaitForScrollSettle(getPos) {
+  const p0 = getPos();
+  // Phase 1: wait for the smooth animation to actually start moving.
+  let moved = false;
+  const startDeadline = Date.now() + TR_SCROLL_START_MAX_MS;
+  while (Date.now() < startDeadline) {
+    await new Promise(r => setTimeout(r, TR_SCROLL_SETTLE_POLL_MS));
+    const c = getPos();
+    if (Math.abs(c.x - p0.x) > 1 || Math.abs(c.y - p0.y) > 1) { moved = true; break; }
+  }
+  if (!moved) return;  // no-op scroll — let the delta check decide
+  // Phase 2: wait for it to stop.
   let prev = getPos();
   let stable = 0;
-  const start = Date.now();
-  while (Date.now() - start < TR_SCROLL_SETTLE_MAX_MS) {
+  const settleDeadline = Date.now() + TR_SCROLL_SETTLE_MAX_MS;
+  while (Date.now() < settleDeadline) {
     await new Promise(r => setTimeout(r, TR_SCROLL_SETTLE_POLL_MS));
     const cur = getPos();
     if (Math.abs(cur.x - prev.x) <= 1 && Math.abs(cur.y - prev.y) <= 1) {

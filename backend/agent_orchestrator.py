@@ -122,21 +122,27 @@ except ValueError:
 
 logger.info("REQ-562: POINTER_DWELL_S=%.2fs (0=fast/headless)", POINTER_DWELL_S)
 
-# REQ-566: seconds to wait AFTER a successful scroll, BEFORE capturing the frame the
-# model reasons on, so the page is layout-settled (not just scroll-position-settled).
-# content.js settles the scroll POSITION; Google Forms keeps re-laying-out for a moment
-# after, so the model was shown a frame whose target shifts up before the (AI-latency +
-# pointer-dwell later) click fires -> the first click after a scroll landed just BELOW
-# the target. A flat 1s settle is negligible against a multi-minute run and only applies
-# to scrolls. 0 = disabled.
+# REQ-570: post-scroll frame-stability gate (SUPERSEDES the REQ-566 flat 1s sleep). After a scroll we capture repeatedly until two consecutive
+# downscaled frames are BYTE-IDENTICAL (the page has stopped moving), then act on that
+# frame. SCROLL_STABLE_MAX_FRAMES bounds it so an animated page (blinking cursor) can't
+# hang — it returns the last frame at the cap. SCROLL_STABLE_INTERVAL_S is the gap between
+# probe captures. Env-overridable + ValueError-guarded.
 try:
-    POST_SCROLL_SETTLE_S = max(0.0, float(os.getenv("AGENT_POST_SCROLL_SETTLE_S", "1.0")))
+    SCROLL_STABLE_MAX_FRAMES = max(1, int(os.getenv("AGENT_SCROLL_STABLE_MAX_FRAMES", "8")))
 except ValueError:
-    logger.warning("REQ-566: invalid AGENT_POST_SCROLL_SETTLE_S=%r; defaulting to 1.0",
-                   os.getenv("AGENT_POST_SCROLL_SETTLE_S"))
-    POST_SCROLL_SETTLE_S = 1.0
+    logger.warning("REQ-570: invalid AGENT_SCROLL_STABLE_MAX_FRAMES=%r; defaulting to 8",
+                   os.getenv("AGENT_SCROLL_STABLE_MAX_FRAMES"))
+    SCROLL_STABLE_MAX_FRAMES = 8
 
-logger.info("REQ-566: POST_SCROLL_SETTLE_S=%.2fs (0=disabled)", POST_SCROLL_SETTLE_S)
+try:
+    SCROLL_STABLE_INTERVAL_S = max(0.0, float(os.getenv("AGENT_SCROLL_STABLE_INTERVAL_S", "0.2")))
+except ValueError:
+    logger.warning("REQ-570: invalid AGENT_SCROLL_STABLE_INTERVAL_S=%r; defaulting to 0.2",
+                   os.getenv("AGENT_SCROLL_STABLE_INTERVAL_S"))
+    SCROLL_STABLE_INTERVAL_S = 0.2
+
+logger.info("REQ-570: frame-stability gate max_frames=%d interval=%.2fs",
+            SCROLL_STABLE_MAX_FRAMES, SCROLL_STABLE_INTERVAL_S)
 
 
 def _downscale_for_model(png_bytes, max_edge=None):
@@ -328,7 +334,7 @@ RULES:
 - ANCHORING (how to find a hard-to-locate target): don't just guess at coordinates. Find a recognizable LANDMARK you CAN see — the question/label the step names, or a known neighbour — and locate your target RELATIVE to it (a question's answer field is directly below that question). If the step says the target comes "after X and before Y", use X and Y as anchors. If you can see Y (the element that should come AFTER your target) but not the target, you've likely scrolled TOO FAR — scroll back up, re-anchor on X (the element BEFORE the target), and move from X to the target. When unsure, anchor on the previous known element and step forward to find the next one.
 - After a click, judge success from the LATEST screenshot's STATE (e.g. the checkbox is now checked). If the target did not change, your click missed — click again with corrected coordinates (a real correction toward the target, not a 1-2 pixel nudge); do NOT re-click the same spot.
 - REQ-044 (state-change check): for checkboxes/radios/toggles/stars, only call done(result="pass") if the LATEST screenshot shows the visible state change at the click location (checkmark inside the box / filled-highlighted dot / color change / highlighted star). The tool result only confirms the click was dispatched, NOT that it landed. If the control still looks unchanged, the click MISSED — retry the click aiming nearer the control's CENTER, or done(result="fail") after reasonable retries.
-- REQ-569 (recover a missed select — and NEVER false-pass it): if the checkbox/radio/star is NOT visibly set in the latest screenshot, your click MISSED — RE-AIM and retry 2–3 times before any fail, exactly like a missed type. A missed click tends to land slightly LOW (a small, consistent tendency to click a bit BELOW small targets), so aim a real distance HIGHER — at the TOP half of the control, not the same spot — each retry. NEVER call done(result="pass") for a select-control step unless the set state (checkmark / filled-highlighted dot / highlighted star) is VISIBLE in the latest screenshot: not because the click was dispatched, not because you "clicked it", and — critically — NEVER because you ran out of attempts or were scrolling back and forth. Running low on attempts or unable to position the control means done(result="fail"), NOT pass. A gate marked passed that did not visibly happen is the worst possible outcome.
+- REQ-569 (recover a missed select — and NEVER false-pass it): if the checkbox/radio/star is NOT visibly set in the latest screenshot, your click MISSED — RE-AIM and retry 2–3 times before any fail, exactly like a missed type. Aim squarely at the CENTER of the control (the middle of the star / the box / the radio circle), a real distance from your previous spot — look again and re-locate the control, don't re-click the same pixel. NEVER call done(result="pass") for a select-control step unless the set state (checkmark / filled-highlighted dot / highlighted star) is VISIBLE in the latest screenshot: not because the click was dispatched, not because you "clicked it", and — critically — NEVER because you ran out of attempts or were scrolling back and forth. Running low on attempts or unable to position the control means done(result="fail"), NOT pass. A gate marked passed that did not visibly happen is the worst possible outcome.
 - REQ-563 (typed-text check): for a type_text step, only call done(result="pass") if the EXACT typed text is VISIBLY PRESENT in the target field in the LATEST screenshot (the field now shows your text, not its empty placeholder). type_text clicks (x,y) to focus then types — if you aimed at the wrong spot the field stays EMPTY and the keystrokes go nowhere (or toggle the wrong control). An unchanged/empty field means the type MISSED. NEVER report a type as passed without seeing the text in the field. (For a masked/password field where characters are hidden, treat the field showing masked dots / no longer empty as the visible confirmation.)
 - RECOVER from a missed type — DO NOT give up after one attempt. A first miss usually means you mis-located the field, not that it's impossible. Before ever calling done(result="fail") on a type step, RE-AIM and retry at least 2–3 times, each at a CLEARLY DIFFERENT position: look again and aim at the element that ACCEPTS TEXT (the input box/line itself), not its label or a neighboring control. (Example: a Google-Forms "Your answer" field is a thin underline directly beneath its question text and is often HIGHER on the page than a first guess — trace from the exact question wording down to the next underline.) Move your aim a real distance toward the correct field each retry — do NOT re-click the same spot. Only after several genuinely re-aimed attempts still leave the field empty may you call done(result="fail").
 - VERIFY THE OUTCOME (REQ-565): call done(result="pass") ONLY when the step's stated Expected outcome is actually VISIBLE in the page — never just because you dispatched an action (a tool result confirms the action was sent, NOT that it took effect). If the Expected outcome covers MORE than the current view (e.g. "the form is cleared / reset to empty", or several rows/sections), SCROLL through the form / scrollable area and CONFIRM the whole outcome before passing — e.g. for a Clear/Reset step, scroll the form and verify NO filled checkboxes, selected radios, or entered text remain ANYWHERE; a closed dialog is NOT proof the form cleared. If you cannot confirm the Expected outcome, retry or done(result="fail") — never pass on a dispatched action alone, and never on the current viewport alone when the outcome spans more of the page.
@@ -413,6 +419,32 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
         "viewport_width": vw, "viewport_height": vh,
         "viewport_dpr": dpr, "scroll_x": sx, "scroll_y": sy,
     }
+
+
+async def _capture_stable_screenshot(ws_send, ws_receive_queue, run, step_num):
+    """REQ-570: capture repeatedly until the page is PIXEL-STABLE — two consecutive
+    downscaled frames are byte-identical — then return that frame. The authoritative "the
+    scroll/animation is over" signal (2026-06-08), replacing the REQ-566 flat post-scroll
+    sleep: no reliance on a time estimate, it waits exactly as long as the page is still
+    moving and no longer. Bounded by SCROLL_STABLE_MAX_FRAMES so an inherently-animated page
+    (blinking text cursor, spinner) can't hang the run — it returns the last frame at the cap.
+    Two byte-identical downscaled PNGs ⇔ identical pixels (deterministic PIL re-encode)."""
+    prev_b64 = None
+    cap = None
+    for i in range(SCROLL_STABLE_MAX_FRAMES):
+        cap = await _capture_screenshot(ws_send, ws_receive_queue, run, step_num)
+        if cap is None:
+            return None
+        if cap["b64"] == prev_b64:
+            logger.info("REQ-570: frame-stable after %d frame(s) at step %s", i + 1, step_num)
+            return cap
+        prev_b64 = cap["b64"]
+        # Don't sleep after the LAST probe — we're about to return the capped frame anyway.
+        if SCROLL_STABLE_INTERVAL_S > 0 and i < SCROLL_STABLE_MAX_FRAMES - 1:
+            await asyncio.sleep(SCROLL_STABLE_INTERVAL_S)
+    logger.info("REQ-570: frame-stability cap (%d) reached at step %s; using last frame",
+                SCROLL_STABLE_MAX_FRAMES, step_num)
+    return cap
 
 
 def _image_user_msg(ss_id: int, cap: dict, what: str) -> dict:
@@ -714,18 +746,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 messages.append({"role": "tool", "tool_call_id": tcid or "unknown",
                                  "content": f"{tool_name} -> {tool_result}"})
 
-                # REQ-566: after a successful scroll, wait for the page to LAYOUT-settle
-                # before capturing the frame the model acts on. content.js only settles the
-                # scroll POSITION; Google Forms keeps re-laying-out briefly after, so the
-                # first post-scroll click landed just below its target. Flat settle, scroll-only.
-                if (tool_name == "scroll" and tool_result == "scrolled"
-                        and POST_SCROLL_SETTLE_S > 0):
-                    logger.info("REQ-566: post-scroll settle %.2fs before capture (step %d)",
-                                POST_SCROLL_SETTLE_S, step_idx + 1)
-                    await asyncio.sleep(POST_SCROLL_SETTLE_S)
-
+                # REQ-570: after a successful scroll, use the FRAME-STABILITY gate — capture
+                # until two consecutive frames are pixel-identical (the page has stopped
+                # moving) — instead of a time estimate (supersedes the REQ-566 flat sleep).
+                # Other tools act on an already-static page, so a single capture is enough.
                 iteration += 1
-                cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+                if tool_name == "scroll" and tool_result == "scrolled":
+                    cap = await _capture_stable_screenshot(ws_send, ws_receive_queue, run, iteration)
+                else:
+                    cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
                 if cap is None:
                     logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
                     _record_step(run, step_idx, "no_screenshot", {},

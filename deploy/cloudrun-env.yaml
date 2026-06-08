@@ -44,11 +44,12 @@ SCREENSHOT_MAX_EDGE: "1280"
 # REQ-563 (2026-06-07): per-step tool-call budget. Bumped 12->18 so re-aim retries on a
 # hard field aren't starved (run 252584ea exhausted 12 on step-25 scroll thrashing).
 AGENT_MAX_STEP_ITERS: "18"
-# REQ-566 (2026-06-07): wait after a successful scroll, before capturing the frame the model
-# acts on, so the page is LAYOUT-settled (not just scroll-position-settled). Fixes the
-# first-click-after-scroll landing just below its target on Google Forms. Scroll-only;
-# negligible vs a multi-minute run. Lower toward 0 to speed up if a page settles instantly.
-AGENT_POST_SCROLL_SETTLE_S: "1.0"
+# REQ-570 (2026-06-08): post-scroll FRAME-STABILITY gate (replaces the REQ-566 flat sleep).
+# After a scroll, capture until two consecutive frames are pixel-identical (the scroll is
+# provably over), bounded by max-frames. Defaults (8 frames / 0.2s) are baked in; uncomment
+# to tune. AGENT_POST_SCROLL_SETTLE_S is GONE (constant removed).
+# AGENT_SCROLL_STABLE_MAX_FRAMES: "8"
+# AGENT_SCROLL_STABLE_INTERVAL_S: "0.2"
 # REQ-559: grid/generic grounding flags removed — the grid/zoom/mosaic code they gated
 # was deleted (the agent now uses direct-pixel + the REQ-561 accumulating tool-calling
 # loop). Flags left as no-ops would only mislead; they are gone.
