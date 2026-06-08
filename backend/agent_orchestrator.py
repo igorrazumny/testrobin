@@ -144,6 +144,61 @@ except ValueError:
 logger.info("REQ-570: frame-stability gate max_frames=%d interval=%.2fs",
             SCROLL_STABLE_MAX_FRAMES, SCROLL_STABLE_INTERVAL_S)
 
+# REQ-575: the frame-stability gate must tolerate TINY diffs (a blinking text cursor, a
+# caret, a 1px spinner) instead of requiring EXACT pixel equality — otherwise a text field
+# never settles and the gate burns its full frame cap (~13s) on every scroll near an input
+# (run 41213e76 step 11). Two frames count as "settled" when the FRACTION of pixels whose
+# intensity changed by more than FRAME_DIFF_INTENSITY (0-255) is <= FRAME_DIFF_FRACTION_TOL.
+# A blinking cursor is a handful of pixels (<0.01% of a 958x854 frame); a real scroll/reflow
+# changes a large fraction, so it still keeps capturing until the page truly stops.
+try:
+    FRAME_DIFF_INTENSITY = min(255, max(0, int(os.getenv("AGENT_FRAME_DIFF_INTENSITY", "16"))))
+except ValueError:
+    logger.warning("REQ-575: invalid AGENT_FRAME_DIFF_INTENSITY=%r; defaulting to 16",
+                   os.getenv("AGENT_FRAME_DIFF_INTENSITY"))
+    FRAME_DIFF_INTENSITY = 16
+
+try:
+    FRAME_DIFF_FRACTION_TOL = min(1.0, max(0.0, float(os.getenv("AGENT_FRAME_DIFF_FRACTION_TOL", "0.002"))))
+except ValueError:
+    logger.warning("REQ-575: invalid AGENT_FRAME_DIFF_FRACTION_TOL=%r; defaulting to 0.002",
+                   os.getenv("AGENT_FRAME_DIFF_FRACTION_TOL"))
+    FRAME_DIFF_FRACTION_TOL = 0.002
+
+logger.info("REQ-575: frame-diff tolerance intensity=%d fraction<=%.4f",
+            FRAME_DIFF_INTENSITY, FRAME_DIFF_FRACTION_TOL)
+
+
+def _frames_match(b64_a, b64_b) -> bool:
+    """REQ-575: True if two downscaled frames are the same UP TO a small pixel-fraction
+    tolerance, so a blinking cursor / tiny animation doesn't prevent the gate from settling.
+    Fast path: exact byte-equal b64 -> identical. Otherwise decode both to grayscale, diff
+    them, and treat as settled when the fraction of pixels changing by > FRAME_DIFF_INTENSITY
+    is <= FRAME_DIFF_FRACTION_TOL. Graceful: on any PIL failure, fall back to exact equality
+    (the pre-REQ-575 behavior — never settle on a real difference)."""
+    if not b64_a or not b64_b:
+        return False
+    if b64_a == b64_b:
+        return True
+    try:
+        from PIL import Image, ImageChops
+        ia = Image.open(BytesIO(base64.b64decode(b64_a))).convert("L")
+        ib = Image.open(BytesIO(base64.b64decode(b64_b))).convert("L")
+        if ia.size != ib.size:
+            return False  # size changed -> definitely not settled
+        diff = ImageChops.difference(ia, ib)
+        # Threshold per-pixel: 255 where the intensity moved more than FRAME_DIFF_INTENSITY.
+        mask = diff.point(lambda p: 255 if p > FRAME_DIFF_INTENSITY else 0)
+        changed = mask.histogram()[255]
+        total = ia.size[0] * ia.size[1]
+        return total > 0 and (changed / total) <= FRAME_DIFF_FRACTION_TOL
+    except (ValueError, OSError, SyntaxError) as exc:
+        # Expected decode/parse failures (bad base64 -> binascii.Error<:ValueError; PIL
+        # UnidentifiedImageError<:OSError). Fall back to exact equality. A programming error
+        # (NameError/AttributeError) is NOT caught here — it must surface loudly in tests.
+        logger.warning("REQ-575: frame-diff failed (%r); falling back to exact equality", exc)
+        return b64_a == b64_b
+
 
 def _downscale_for_model(png_bytes, max_edge=None):
     """REQ-560: shrink a screenshot so its long edge <= max_edge (default
@@ -423,20 +478,21 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
 
 async def _capture_stable_screenshot(ws_send, ws_receive_queue, run, step_num):
     """REQ-570: capture repeatedly until the page is PIXEL-STABLE — two consecutive
-    downscaled frames are byte-identical — then return that frame. The authoritative "the
-    scroll/animation is over" signal (2026-06-08), replacing the REQ-566 flat post-scroll
-    sleep: no reliance on a time estimate, it waits exactly as long as the page is still
-    moving and no longer. Bounded by SCROLL_STABLE_MAX_FRAMES so an inherently-animated page
-    (blinking text cursor, spinner) can't hang the run — it returns the last frame at the cap.
-    Two byte-identical downscaled PNGs ⇔ identical pixels (deterministic PIL re-encode)."""
+    downscaled frames match — then return that frame. The authoritative "the scroll/animation
+    is over" signal (2026-06-08), replacing the REQ-566 flat post-scroll sleep: no
+    reliance on a time estimate, it waits exactly as long as the page is still moving and no
+    longer. REQ-575: "match" tolerates a TINY diff (blinking text cursor / caret) via
+    _frames_match instead of exact byte equality, so a text-field step settles in ~2 frames
+    instead of burning the whole cap. Bounded by SCROLL_STABLE_MAX_FRAMES so an
+    inherently-animated page can't hang — it returns the last frame at the cap."""
     prev_b64 = None
     cap = None
     for i in range(SCROLL_STABLE_MAX_FRAMES):
         cap = await _capture_screenshot(ws_send, ws_receive_queue, run, step_num)
         if cap is None:
             return None
-        if cap["b64"] == prev_b64:
-            logger.info("REQ-570: frame-stable after %d frame(s) at step %s", i + 1, step_num)
+        if _frames_match(cap["b64"], prev_b64):
+            logger.info("REQ-570/575: frame-stable after %d frame(s) at step %s", i + 1, step_num)
             return cap
         prev_b64 = cap["b64"]
         # Don't sleep after the LAST probe — we're about to return the capped frame anyway.
