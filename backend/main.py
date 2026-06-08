@@ -15,7 +15,7 @@ from pathlib import Path
 from fastapi import FastAPI, Header, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from backend.static_nocache import NoCacheStaticFiles  # REQ-572 (subclasses StaticFiles)
 from typing import Optional
 from pydantic import BaseModel, Field
 
@@ -1510,6 +1510,8 @@ def agent_version():
 
 
 # --- Dashboard static files (must be last — catches all unmatched routes) ---
+# REQ-572: NoCacheStaticFiles forces revalidation of the dashboard HTML/JS so a deploy is
+# picked up immediately in the iframed Cloud Run URL (no manual hard-refresh).
 _dashboard_dir = Path(__file__).resolve().parent.parent / "dashboard"
 if _dashboard_dir.exists():
-    app.mount("/", StaticFiles(directory=str(_dashboard_dir), html=True), name="dashboard")
+    app.mount("/", NoCacheStaticFiles(directory=str(_dashboard_dir), html=True), name="dashboard")
