@@ -6,6 +6,10 @@ width-agnostic. Browser/behavioral CSS testing needs a harness this repo doesn't
 this is a STRUCTURAL assertion (explicitly the Testable clause of REQ-577): the load-bearing
 rules must be present and NOT gated behind a media query. If someone reverts/edits them, this
 test fails instead of the regression silently shipping to a client demo.
+
+Assertions use whitespace-tolerant regexes (`flex : 1 1 auto`, `flex:1 1 auto`, etc. all
+match) so a harmless reformat doesn't false-fail AND a re-introduced rule with different
+spacing can't false-PASS the negative guard.
 """
 
 import os
@@ -16,36 +20,79 @@ _HTML = os.path.join(os.path.dirname(__file__), "..", "..", "dashboard", "index.
 
 def _css():
     with open(_HTML, encoding="utf-8") as f:
-        # collapse whitespace so the assertions don't depend on exact spacing
-        return re.sub(r"\s+", " ", f.read())
+        return f.read()
+
+
+def _decl(prop, value):
+    """Regex for a single `prop: value` declaration, tolerant of spacing around : and
+    between multi-token values (e.g. '1 1 auto')."""
+    val = r"\s+".join(re.escape(tok) for tok in value.split())
+    return re.compile(rf"{re.escape(prop)}\s*:\s*{val}")
+
+
+def _rule_body(css, selector):
+    """Return the body of the FIRST `selector { ... }` block, or None. `\\s*\\{` after the
+    escaped selector means `.topbar` matches `.topbar {` but NOT `.topbar-left {`."""
+    m = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+    return m.group(1) if m else None
+
+
+def _media_block(css):
+    """Extract the body of the `@media (max-width: 1024px) { ... }` block by brace-matching
+    (it contains nested rules, so a non-greedy `[^}]*` would stop at the first nested `}`)."""
+    at = css.find("@media (max-width: 1024px)")
+    if at == -1:
+        return None
+    brace = css.find("{", at)
+    depth = 0
+    for i in range(brace, len(css)):
+        if css[i] == "{":
+            depth += 1
+        elif css[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return css[brace + 1:i]
+    return css[brace + 1:]
 
 
 def test_topbar_left_grows_and_clips():
     """.topbar-left absorbs slack and clips/ellipsizes its breadcrumb FIRST."""
-    css = _css()
-    assert ".topbar-left { flex:1 1 auto; min-width:0; overflow:hidden; }" in css
+    body = _rule_body(_css(), ".topbar-left")
+    assert body is not None, ".topbar-left rule missing"
+    assert _decl("flex", "1 1 auto").search(body), ".topbar-left must be flex:1 1 auto"
+    assert _decl("min-width", "0").search(body), ".topbar-left must have min-width:0"
+    assert _decl("overflow", "hidden").search(body), ".topbar-left must have overflow:hidden"
 
 
 def test_topbar_right_is_fixed_size():
     """.topbar-right keeps its intrinsic size so the logo/Sign Out are never the clipped part."""
-    assert ".topbar-right { flex:0 0 auto; }" in _css()
+    body = _rule_body(_css(), ".topbar-right")
+    assert body is not None, ".topbar-right rule missing"
+    assert _decl("flex", "0 0 auto").search(body), ".topbar-right must be flex:0 0 auto"
 
 
 def test_app_has_overflow_x_hidden():
     """.app (both normal + embed) can never produce a horizontal page scrollbar."""
-    css = _css()
-    assert ".app { max-width:960px; margin:0 auto; padding:24px; overflow-x:hidden; }" in css
-    assert "overflow-x:hidden" in css  # also on body.embed .app
+    body = _rule_body(_css(), ".app")
+    assert body is not None and _decl("overflow-x", "hidden").search(body), \
+        ".app must have overflow-x:hidden"
+    # body.embed .app must also carry it
+    embed = _rule_body(_css(), "body.embed .app")
+    assert embed is not None and _decl("overflow-x", "hidden").search(embed), \
+        "body.embed .app must have overflow-x:hidden"
 
 
 def test_breakpoint_free_flex_wrap_is_global_not_media_gated():
-    """flex-wrap must be declared OUTSIDE the @media block (the v1 bug was gating it).
-    Assert the global `.topbar { ... flex-wrap:wrap ... }` appears before the media query,
-    and the media block no longer re-declares it."""
+    """flex-wrap on .topbar must be declared in the GLOBAL scope (the v1 bug gated it behind
+    @media). The negative guard checks only `.topbar` rules INSIDE the brace-matched @media
+    block — not the whole file tail (which legitimately contains `.step-item { flex-wrap }`).
+    Whitespace-tolerant so `flex-wrap: wrap` (with a space) can't slip through."""
     css = _css()
-    media_at = css.find("@media (max-width: 1024px)")
-    assert media_at != -1, "the narrow-width nicety media query should still exist"
-    pre_media = css[:media_at]
-    assert "flex-wrap:wrap" in pre_media, "flex-wrap must be global (before the media query)"
-    media_block = css[media_at:]
-    assert ".topbar { flex-wrap:wrap" not in media_block, "dead duplicate flex-wrap left in @media"
+    flex_wrap = _decl("flex-wrap", "wrap")
+    global_topbar = _rule_body(css, ".topbar")  # first .topbar block = the global one
+    assert global_topbar is not None, "global .topbar rule missing"
+    assert flex_wrap.search(global_topbar), "global .topbar must declare flex-wrap (breakpoint-free)"
+    media = _media_block(css)
+    assert media is not None, "the narrow-width nicety media query should still exist"
+    for m in re.finditer(r"\.topbar\s*\{([^}]*)\}", media):
+        assert not flex_wrap.search(m.group(1)), "dead duplicate .topbar flex-wrap left inside @media"
