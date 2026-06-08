@@ -53,7 +53,7 @@
 // `if` block is the required pattern.
 if (!window.__testrobin_loaded) {
   window.__testrobin_loaded = true;
-  window.__testrobin_version = "0.1.0.29";  // ping/pong returns this for skew detection
+  window.__testrobin_version = "0.1.0.32";  // ping/pong returns this for skew detection
 
 // Listen for commands from background (routed from backend)
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
@@ -203,26 +203,45 @@ function requestScreenshot() {
 
 const TR_SCROLL_THRESHOLD_PX = 4;
 const TR_SCROLL_SETTLE_POLL_MS = 50;
-const TR_SCROLL_SETTLE_MAX_MS = 300;
+// REQ-568: scrolls now animate SMOOTHLY (behavior:"smooth") so a watching user can
+// follow the page move instead of a jarring jump. A smooth scroll keeps changing
+// position for its whole animation, so the settle poll exits via the TWO-STABLE-CHECKS
+// path the moment the animation LANDS (position stops changing) — NOT early; the early
+// exit only happens for an instant / no-op scroll. The ceiling below is just a safety cap
+// for a page that never stabilizes; it is set well above a normal smooth-scroll duration
+// (Chrome's is ~time-based, a few hundred ms, not proportional to device speed). Even if
+// this ceiling ever fired mid-animation on a very slow page, the REQ-566 backend settle
+// (POST_SCROLL_SETTLE_S, 1s after scroll_result, before the model-facing capture) is a
+// second backstop, so a mid-animation frame is not what the model acts on.
+const TR_SCROLL_SETTLE_MAX_MS = 2000;
+// REQ-568: viewport fraction per scroll for the smooth animation (matches _trDeltaFor).
+const TR_SCROLL_BEHAVIOR = "smooth";
 
 function _trAxisFor(direction) {
   return (direction === "left" || direction === "right") ? "horizontal" : "vertical";
 }
 
+// REQ-568: scroll by a FRACTION of the viewport (overlap), not a full screen.
+// A full-viewport step (the pre-REQ-568 behavior) dumped a just-revealed control
+// at the VERY TOP edge of the new view; combined with GPT-5.4's constant ~32px-low
+// grounding bias that made small targets (stars/radios) unclickable right after a
+// scroll (proven from run 417db7eb REQ-567 traces). ~25% overlap keeps the revealed
+// control comfortably inside the viewport, off the top edge, where the bias is
+// recoverable. This is the 0.8× overlap REQ-524 tried; REQ-525 reverted it only for
+// the unrelated `usedSnap` fake-success loop (since deleted). The cascade's >4px
+// change check works fine for a partial delta, and REQ-567 gives the observability
+// the old _trDeltaFor comment said overlap needed before retrying.
+const TR_SCROLL_FRACTION = 0.75;
+
 function _trDeltaFor(direction) {
-  // REQ-525 revert: REQ-524 introduced 0.8 × viewport overshoot which,
-  // combined with the `usedSnap` short-circuit in _trScrollCascade,
-  // converted container-scrolled pages (Google Forms) into a fake-
-  // success loop on the window-scroll step. Reverted to one-viewport
-  // step. Future scroll improvements need observability (REQ-522 is
-  // currently malfunctioning on the per-request path) + a proper
-  // ratio-based success check (actual >> threshold) before re-trying.
   const vw = window.innerWidth, vh = window.innerHeight;
-  if (direction === "down") return { dx: 0, dy: vh };
-  if (direction === "up") return { dx: 0, dy: -vh };
-  if (direction === "right") return { dx: vw, dy: 0 };
-  if (direction === "left") return { dx: -vw, dy: 0 };
-  return { dx: 0, dy: vh };  // default "down"
+  const stepY = Math.max(1, Math.round(vh * TR_SCROLL_FRACTION));
+  const stepX = Math.max(1, Math.round(vw * TR_SCROLL_FRACTION));
+  if (direction === "down") return { dx: 0, dy: stepY };
+  if (direction === "up") return { dx: 0, dy: -stepY };
+  if (direction === "right") return { dx: stepX, dy: 0 };
+  if (direction === "left") return { dx: -stepX, dy: 0 };
+  return { dx: 0, dy: stepY };  // default "down"
 }
 
 // Per-axis + per-direction scroll capacity check (// separate axis from direction so the capacity branch fires on the
@@ -304,7 +323,7 @@ async function _trScrollCascade(msg) {
   // otherwise fall through to container step. Cleaner failure mode:
   // the cascade actually visits step 2 when window isn't the scroller.
   const windowBeforeX = window.scrollX, windowBeforeY = window.scrollY;
-  window.scrollBy(dx, dy);
+  window.scrollBy({ left: dx, top: dy, behavior: TR_SCROLL_BEHAVIOR });  // REQ-568: smooth
   await _trWaitForScrollSettle(() => ({ x: window.scrollX, y: window.scrollY }));
   const windowChanged = (axis === "vertical")
     ? Math.abs(window.scrollY - windowBeforeY) > TR_SCROLL_THRESHOLD_PX
@@ -332,7 +351,7 @@ async function _trScrollCascade(msg) {
   if (found) {
     const { el, probe } = found;
     const beforeTop = el.scrollTop, beforeLeft = el.scrollLeft;
-    el.scrollBy({ left: dx, top: dy, behavior: "auto" });
+    el.scrollBy({ left: dx, top: dy, behavior: TR_SCROLL_BEHAVIOR });  // REQ-568: smooth
     await _trWaitForScrollSettle(() => ({ x: el.scrollLeft, y: el.scrollTop }));
     const containerChanged = (axis === "vertical")
       ? Math.abs(el.scrollTop - beforeTop) > TR_SCROLL_THRESHOLD_PX

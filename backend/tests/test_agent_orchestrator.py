@@ -1391,6 +1391,37 @@ def test_req562_dwell_invoked_when_positive(monkeypatch):
     assert 0.3 in slept, f"dwell of 0.3s must be invoked; got {slept}"
 
 
+def test_req569_prompt_requires_visible_set_state_and_no_false_pass():
+    """REQ-569: a select-control (checkbox/radio/star) step must verify the control is
+    VISIBLY set before pass, re-aim HIGHER on a miss, and NEVER pass on exhaustion/thrash."""
+    from backend.agent_orchestrator import AGENT_SYSTEM
+    s = AGENT_SYSTEM.lower()
+    assert "req-569" in s, "prompt must carry the select-control verification/recover rule"
+    # re-aim recovery, biased HIGHER (the constant under-shoot)
+    assert "higher" in s and "re-aim" in s
+    # contiguous phrases tied to the false-pass rule (not loose independent words, which
+    # would survive an accidental deletion of the REQ-569 clause)
+    assert "running low on attempts" in s
+    assert 'never call done(result="pass") for a select-control step unless the set state' in s
+
+
+def test_req568_scroll_uses_overlap_fraction_and_smooth():
+    """REQ-568: content.js scrolls 0.75 of the viewport (overlap, not a full screen) and
+    animates smoothly. The repo has no JS unit harness, so assert the math/behavior at the
+    source level (node --check covers syntax; this covers the 0.75 contract + smooth)."""
+    from pathlib import Path
+    js = (Path(__file__).resolve().parents[2] / "extension" / "content.js").read_text()
+    assert "TR_SCROLL_FRACTION = 0.75" in js
+    # the delta is round(viewport * fraction), NOT the full viewport (the top-edge-dump bug)
+    assert "Math.round(vh * TR_SCROLL_FRACTION)" in js
+    assert "Math.round(vw * TR_SCROLL_FRACTION)" in js
+    # smooth, followable animation on BOTH the window and container scroll
+    assert 'TR_SCROLL_BEHAVIOR = "smooth"' in js
+    assert js.count("behavior: TR_SCROLL_BEHAVIOR") >= 2
+    # settle ceiling raised so the capture waits for the smooth animation to land
+    assert "TR_SCROLL_SETTLE_MAX_MS = 2000" in js
+
+
 def test_req563_prompt_requires_typed_text_visible_before_pass():
     """REQ-563: the system prompt must require a type step to verify the typed text is
     visibly present in the field before pass (no blind type-pass)."""
