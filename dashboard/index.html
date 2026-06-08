@@ -70,9 +70,8 @@
     /* The chrome-hiding below is now a narrow-width nicety, NOT load-bearing (the bar fits
        with or without it firing). */
     @media (max-width: 1024px) {
-      /* flex-wrap + shrink kept INSIDE the media query so a wide
-         viewport keeps the original single-line layout. */
-      .topbar { flex-wrap:wrap; gap:8px; }
+      /* flex-wrap is now GLOBAL (REQ-577 v2 above) — not gated to this breakpoint. This
+         block only hides non-essential chrome + shrinks the logo at narrow widths. */
       .topbar-logo { height:36px !important; }
       .topbar-breadcrumb-prefix,
       .topbar-breadcrumb-sep,
