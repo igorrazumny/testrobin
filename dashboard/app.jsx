@@ -582,7 +582,8 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
                   onClick={() => hasShots && setExpandedStep(expandedStep === i ? null : i)}>
                 <div className="step-num" style={{ background: statusColor, color: "#fff" }}>{i + 1}</div>
                 <div className="step-desc" style={{ flex: 1 }}>
-                  <span>{step.description || step.intent || "(empty)"}</span>
+                  {/* REQ-571: user's editor text (user_text — display-only, never the agent's instruction) over compiled intent; clamped to fit, full on hover */}
+                  <span className="step-label" title={step.user_text || step.title || step.description || step.intent || ""}>{step.user_text || step.title || step.description || step.intent || "(empty)"}</span>
                   {step.expected_result && <div className="file-info">Expected: {step.expected_result}</div>}
                   {result?.error && <div style={{ color: "#dc3545", fontSize: "12px" }}>{result.error}</div>}
                 </div>
@@ -758,7 +759,8 @@ function GeneratePanel({ onAccept }) {
                       <li key={j} className="step-item">
                         <div className="step-num">{step.step_number}</div>
                         <div className="step-desc">
-                          {step.description}
+                          {/* REQ-571: clamp the label to fit, full text on hover */}
+                          <span className="step-label" title={step.user_text || step.title || step.description || step.intent || ""}>{step.user_text || step.title || step.description || step.intent || "(empty)"}</span>
                           {step.expected_result && <div className="file-info">Expected: {step.expected_result}</div>}
                           {step.test_data && <div className="file-info">Data: {step.test_data}</div>}
                         </div>
