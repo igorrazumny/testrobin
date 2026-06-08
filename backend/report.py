@@ -20,6 +20,11 @@ _FONT_PATHS = {
 _HAS_UNICODE = os.path.isfile(_FONT_PATHS[""])
 _F = "DejaVu" if _HAS_UNICODE else "Helvetica"
 
+# REQ-576 v3: fpdf2 is used in its default millimetre unit throughout this module, so this
+# safety margin is in mm. get_string_width can under-measure a glyph's rendered box by ~1-2pt;
+# 2mm (~5.7pt) keeps the ellipsis comfortably inside the right margin.
+_FIT_SAFETY_MM = 2
+
 STATUS_COLORS = {
     "done": (25, 135, 84), "passed": (25, 135, 84),
     "failed": (220, 53, 69), "error": (220, 53, 69),
@@ -103,10 +108,10 @@ def generate_report(record: EvidenceRecord) -> bytes:
 def _fit(pdf, text, max_w):
     """REQ-576: truncate text with an ellipsis so it fits within max_w at the current font —
     titles/labels must NEVER overflow the page (a long URL used to spill off the right edge).
-    REQ-576 v3: subtract a 2mm safety margin — get_string_width can under-measure a glyph's
+    REQ-576 v3: subtract _FIT_SAFETY_MM — get_string_width can under-measure a glyph's
     rendered box by ~1-2pt, which let the trailing ellipsis bleed just past the margin."""
     text = _s(text)
-    max_w = max(0, max_w - 2)
+    max_w = max(0, max_w - _FIT_SAFETY_MM)
     if pdf.get_string_width(text) <= max_w:
         return text
     ell = "..."

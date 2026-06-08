@@ -130,10 +130,19 @@ def test_req576_v3_everything_fits_all_fields_maxed():
     rec.finalize()
     _, doc = _pdf_and_pages(rec)
     with doc as p:
+        all_text = []
         for pi, page in enumerate(p.pages, 1):
             printable_right = page.width - 28
-            over = [(round(c["x1"], 1), c["text"]) for c in page.chars if c["x1"] > printable_right + 1]
+            # STRICT: no slack — the _fit safety margin must keep even the ellipsis fully
+            # inside the margin, so a 1-2pt bleed (the exact bug) would FAIL this assertion.
+            over = [(round(c["x1"], 1), c["text"]) for c in page.chars if c["x1"] > printable_right]
             assert not over, f"page {pi}: {len(over)} char(s) past the margin: {over[:5]}"
+            all_text.append(page.extract_text() or "")
+    # Acceptance #2: the long step titles are ellipsized (end with "...") AND not overflowing.
+    txt = "\n".join(all_text)
+    step_titles = [l for l in txt.splitlines() if l.startswith("Step ")]
+    assert step_titles, "expected per-step titles in the appendix"
+    assert any(t.endswith("...") for t in step_titles), "long step title must be ellipsized"
 
 
 def test_req576_empty_rows_omitted_no_na_filler():
