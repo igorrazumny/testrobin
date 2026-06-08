@@ -79,22 +79,24 @@ def generate_report(record: EvidenceRecord) -> bytes:
     pdf.ln(20)
     _meta_table(pdf, record)
 
-    # Step evidence
-    pdf.add_page()
-    pdf.set_font(_F, "B", 16)
-    pdf.set_text_color(0, 0, 0)
-    pdf.cell(0, 10, "Step-by-Step Evidence", new_x="LMARGIN", new_y="NEXT")
-    pdf.ln(4)
-    for step in record.steps:
-        _step_section(pdf, step)
-
-    # Summary
+    # REQ-573: Execution Summary on page 2 (was at the end) — the reader sees the verdict
+    # up front; the detailed per-step evidence becomes an appendix below.
     pdf.add_page()
     pdf.set_font(_F, "B", 16)
     pdf.set_text_color(0, 0, 0)
     pdf.cell(0, 10, "Execution Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
     _summary_table(pdf, record)
+
+    # REQ-573: Appendix — per-step evidence (text + before/after screenshots), labeled with
+    # the user's ORIGINAL step text.
+    pdf.add_page()
+    pdf.set_font(_F, "B", 16)
+    pdf.set_text_color(0, 0, 0)
+    pdf.cell(0, 10, "Appendix: Step-by-Step Evidence", new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(4)
+    for step in record.steps:
+        _step_section(pdf, step)
     return bytes(pdf.output())
 
 
@@ -125,7 +127,10 @@ def _step_section(pdf, step):
         pdf.add_page()
     pdf.set_font(_F, "B", 12)
     pdf.set_text_color(0, 0, 0)
-    pdf.cell(0, 8, _s(f"Step {step.step_number}: {(step.intent or 'Unknown')[:80]}"),
+    # REQ-573: label the step with the user's ORIGINAL text (user_text), not the compiled
+    # intent / synthesized tool-call. Falls back to intent for older evidence without user_text.
+    _label = getattr(step, "user_text", "") or step.intent or "Unknown"
+    pdf.cell(0, 8, _s(f"Step {step.step_number}: {_label[:80]}"),
              new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 

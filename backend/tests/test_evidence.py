@@ -139,3 +139,28 @@ def test_step_evidence_to_dict():
     assert d["step_number"] == 3
     assert d["intent"] == "Click save"
     assert d["has_before_screenshot"] is False
+
+
+def test_req573_user_text_captured_for_report_label():
+    """REQ-573: the step's user_text (original editor text) is captured into the evidence so
+    the PDF report can label the step with the user's wording, not the compiled/tool intent."""
+    rec = EvidenceRecord("r1", "Test", "test.csv")
+    ev = rec.add_step_evidence(
+        {"step_number": 1, "intent": 'navigate({"url": "https://long"})',
+         "user_text": "Open the survey form", "action_type": "navigate"},
+        {"status": "done", "evidence": {}})
+    assert ev.user_text == "Open the survey form"
+    assert ev.to_dict()["user_text"] == "Open the survey form"
+
+
+def test_req573_user_text_falls_back_to_description_then_intent():
+    """REQ-573: with no user_text, fall back to description, then the compiled intent."""
+    rec = EvidenceRecord("r1", "Test", "test.csv")
+    ev_desc = rec.add_step_evidence(
+        {"step_number": 1, "intent": "click(x)", "description": "Click the box", "action_type": "click"},
+        {"status": "done", "evidence": {}})
+    assert ev_desc.user_text == "Click the box"
+    ev_intent = rec.add_step_evidence(
+        {"step_number": 2, "intent": "click(y)", "action_type": "click"},
+        {"status": "done", "evidence": {}})
+    assert ev_intent.user_text == "click(y)"

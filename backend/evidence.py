@@ -11,7 +11,7 @@ logger = logging.getLogger("testrobin")
 class StepEvidence:
     """Evidence for a single executed step."""
 
-    __slots__ = ("step_number", "intent", "action_type", "target", "value",
+    __slots__ = ("step_number", "intent", "user_text", "action_type", "target", "value",
                  "expected_result", "actual_status", "error",
                  "before_screenshot", "after_screenshot", "marker_screenshot",
                  "before_dom_summary", "after_dom_summary",
@@ -21,6 +21,10 @@ class StepEvidence:
     def __init__(self, step_number: int):
         self.step_number = step_number
         self.intent = ""
+        # REQ-573: the user's ORIGINAL step text from the script editor (carried as
+        # user_text on the compiled step). The PDF report labels each step with this, not
+        # the compiled intent / tool-call. Display-only; never the agent's instruction.
+        self.user_text = ""
         self.action_type = ""
         self.target = ""
         self.value = None
@@ -44,6 +48,7 @@ class StepEvidence:
         return {
             "step_number": self.step_number,
             "intent": self.intent,
+            "user_text": self.user_text,
             "action_type": self.action_type,
             "target": self.target,
             "value": self.value,
@@ -84,6 +89,9 @@ class EvidenceRecord:
         """
         ev = StepEvidence(step.get("step_number", len(self.steps) + 1))
         ev.intent = step.get("intent", step.get("description", ""))
+        # REQ-573: prefer the user's editor text for the report label (falls back to
+        # description, then the compiled intent).
+        ev.user_text = step.get("user_text") or step.get("description") or ev.intent
         ev.action_type = step.get("action_type", "")
         ev.target = step.get("target", "")
         ev.value = step.get("value")

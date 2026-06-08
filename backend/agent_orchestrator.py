@@ -865,10 +865,16 @@ def _record_step(run, iteration, tool_name, tool_args, status,
             f"Unknown verification_method {verification_method!r}; "
             f"must be one of {sorted(VERIFICATION_METHODS)}"
         )
+    # REQ-573: carry the user's original step text (from the compiled step's user_text /
+    # description) into the evidence so the PDF report labels the step with the user's
+    # wording, not this synthesized tool-call intent. Guarded — runs from raw script_text
+    # may have no run.steps entry.
+    _orig = run.steps[iteration] if (run.steps and iteration < len(run.steps)) else {}
     step_dict = {
         "step_number": iteration + 1,
         "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
         "action_type": tool_name,
+        "user_text": _orig.get("user_text") or _orig.get("description") or "",
     }
     step_result = StepResult(step_number=iteration + 1)
     step_result.started_at = time.time()
