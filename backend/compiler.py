@@ -167,7 +167,9 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
         # Re-validate in case the cache contains a malformed entry from a
         # bad schema migration or older code version. Validation is cheap.
         try:
-            return [_validate_compiled_step(i + 1, s) for i, s in enumerate(cached)]
+            return _attach_user_descriptions(
+                [_validate_compiled_step(i + 1, s) for i, s in enumerate(cached)],
+                parsed_steps)
         except Exception as exc:
             logger.warning("compile_cache HIT but validation failed (%s) — "
                            "ignoring cache and recompiling", exc)
@@ -179,9 +181,36 @@ def compile_steps(parsed_steps: list[dict]) -> list[dict]:
     except Exception as exc:
         raise RuntimeError(f"LLM compilation failed: {exc}") from exc
 
-    # REQ-438: store on miss. Failures here don't abort the compile.
+    # REQ-438: store on miss. Failures here don't abort the compile. Store the PURE
+    # compiled output (without the editor description) so the cache stays a function of the
+    # LLM result only; the description is re-attached at read time below.
     _cache_store(script_hash, compile_model, compiled)
-    return compiled
+    return _attach_user_descriptions(compiled, parsed_steps)
+
+
+def _attach_user_descriptions(compiled: list[dict], parsed_steps: list[dict]) -> list[dict]:
+    """REQ-571: carry the user's ORIGINAL step text (the parser `description` written in the
+    script editor) onto each compiled step BY INDEX, under the DISPLAY-ONLY key `user_text`,
+    so the run report can show the user's own wording instead of the compiled `intent` (which
+    keeps the full URL for execution).
+
+    CRITICAL — uses `user_text`, NOT `description`: the agent's step-instruction fallback
+    (agent_orchestrator.py, when there's no raw script_text) reads `s.get("description",
+    s.get("intent"))` — description FIRST. Writing the user's SHORT text to `description` on a
+    compiled step would make a navigate step execute "Open the form" WITHOUT its URL. A
+    distinct display key is invisible to that path, so execution is unchanged.
+
+    Done at read time on BOTH the cache-hit and fresh paths → no LLM/prompt change, no cache
+    bump, no recompile. Compile is 1:1 with the post-merge parsed_steps (the prompt mandates
+    one object per step); the index guard degrades gracefully if that ever drifts. Returns NEW
+    dicts — never mutates the input steps — so a cached blob held in memory stays pristine."""
+    out = []
+    for i, step in enumerate(compiled):
+        if i < len(parsed_steps):
+            out.append({**step, "user_text": parsed_steps[i].get("description", "")})
+        else:
+            out.append(step)
+    return out
 
 
 def _compile_via_llm(parsed_steps: list[dict]) -> list[dict]:

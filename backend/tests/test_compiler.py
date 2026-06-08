@@ -5,11 +5,62 @@ from unittest.mock import patch, MagicMock
 
 import pytest
 
-from backend.compiler import compile_steps, _merge_parsed_pairs, _validate_compiled_step
+from backend.compiler import (
+    compile_steps, _merge_parsed_pairs, _validate_compiled_step,
+    _attach_user_descriptions,
+)
 
 
 def _step(desc, expected="", data=None, num=1):
     return {"step_number": num, "description": desc, "expected_result": expected, "test_data": data}
+
+
+def test_req571_attach_user_text_by_index_and_guard():
+    """REQ-571: the user's editor description is attached as `user_text` (a DISPLAY-only key,
+    NOT `description` — which the agent's instruction-fallback reads first) by index; a length
+    mismatch must not crash (extra compiled steps simply get no user_text)."""
+    out = _attach_user_descriptions(
+        [{"intent": "A"}, {"intent": "B"}],
+        [{"description": "user A"}, {"description": "user B"}])
+    assert out[0]["user_text"] == "user A" and out[1]["user_text"] == "user B"
+    # NEVER write `description` onto a compiled step (would hijack the agent's navigate URL)
+    assert "description" not in out[0] and "description" not in out[1]
+    # more compiled than parsed → guarded, no crash
+    out2 = _attach_user_descriptions([{"intent": "A"}, {"intent": "B"}], [{"description": "only"}])
+    assert out2[0]["user_text"] == "only" and "user_text" not in out2[1]
+
+
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
+@patch("backend.inference_provider.requests.post")
+def test_req571_compiled_step_carries_user_description(mock_post):
+    """REQ-571: a compiled step carries the user's ORIGINAL editor `description`, distinct
+    from the compiled `intent` (which keeps the full URL for execution)."""
+    mock_post.return_value = _mock_llm_response([
+        {"step_number": 1, "intent": "Navigate to https://docs.google.com/forms/d/e/LONGURL",
+         "action_type": "navigate", "confidence": "high",
+         "target": "https://docs.google.com/forms/d/e/LONGURL", "value": None, "expected_result": ""}
+    ])
+    result = compile_steps([_step("Open the demo survey form")])
+    assert result[0]["user_text"] == "Open the demo survey form"
+    assert result[0]["intent"].startswith("Navigate to https://")  # intent stays full for execution
+    assert "description" not in result[0]  # never collide with the agent's instruction key
+    assert result[0]["user_text"] != result[0]["intent"]
+
+
+@patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=True)
+def test_req571_description_attached_on_cache_hit(monkeypatch):
+    """REQ-571 (TC-REQ-571-03): on a cache HIT the cached blob has NO description, yet the
+    user's editor description is still attached from the current parsed_steps — no LLM call,
+    no recompile. Also proves the cached object is not mutated (a fresh dict is returned)."""
+    import backend.compiler as compiler
+    cached = [{"step_number": 1, "intent": "Navigate to https://LONG", "action_type": "navigate",
+               "confidence": "high", "target": "https://LONG", "value": None, "expected_result": ""}]
+    monkeypatch.setattr(compiler, "_cache_lookup", lambda *a, **k: cached)
+    with patch("backend.inference_provider.requests.post") as mock_post:
+        result = compile_steps([_step("Open the form")])
+        mock_post.assert_not_called()  # cache hit → no LLM
+    assert result[0]["user_text"] == "Open the form"
+    assert "user_text" not in cached[0]  # cached blob left pristine (cache purity)
 
 
 def _mock_llm_response(steps):
