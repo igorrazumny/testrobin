@@ -168,6 +168,19 @@ except ValueError:
 logger.info("REQ-575: frame-diff tolerance intensity=%d fraction<=%.4f",
             FRAME_DIFF_INTENSITY, FRAME_DIFF_FRACTION_TOL)
 
+# REQ-578: how many times to RE-REQUEST a screenshot that times out before giving up. A
+# transient WS drop can lose the in-flight frame; the extension reconnects in ~3s and resends,
+# but the backend must also re-ask so the reconnected extension can fulfill it instead of the
+# run aborting on one lost frame. 3 attempts x 15s = up to 45s tolerance.
+try:
+    CAPTURE_RETRIES = max(1, int(os.getenv("AGENT_CAPTURE_RETRIES", "3")))
+except ValueError:
+    logger.warning("REQ-578: invalid AGENT_CAPTURE_RETRIES=%r; defaulting to 3",
+                   os.getenv("AGENT_CAPTURE_RETRIES"))
+    CAPTURE_RETRIES = 3
+
+logger.info("REQ-578: capture re-request attempts=%d", CAPTURE_RETRIES)
+
 
 def _frames_match(b64_a, b64_b) -> bool:
     """REQ-575: True if two downscaled frames are the same UP TO a small pixel-fraction
@@ -425,10 +438,24 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
     + scroll offset, or None on timeout / no-active-tab. Shared by the initial
     capture and the per-action result capture in the accumulating loop.
     REQ-562: keep_marker=True leaves the click-position marker visible in the capture
-    (the extension otherwise clears it on take_screenshot, REQ-557)."""
-    await ws_send({"type": "take_screenshot", "step": step_num, "keep_marker": keep_marker})
-    ss = await _wait_for_message(
-        "screenshot_result", step_num, ws_receive_queue, timeout=15, run=run)
+    (the extension otherwise clears it on take_screenshot, REQ-557).
+    REQ-578: RE-REQUEST on timeout (up to CAPTURE_RETRIES). A transient WS drop can lose the
+    in-flight frame; the extension reconnects in ~3s and resends, but the backend must also
+    not abort on the first miss — re-asking lets the reconnected extension fulfill it instead
+    of stalling the run (run f07f223b aborted at step 37 on a single lost frame)."""
+    ss = None
+    _retries = max(1, CAPTURE_RETRIES)
+    for attempt in range(_retries):
+        await ws_send({"type": "take_screenshot", "step": step_num, "keep_marker": keep_marker})
+        ss = await _wait_for_message(
+            "screenshot_result", step_num, ws_receive_queue, timeout=15, run=run)
+        if ss is not None:
+            break
+        if run is not None and getattr(run, "abort_requested", False):
+            break
+        if attempt < _retries - 1:   # only when another attempt is actually coming
+            logger.warning("REQ-578: screenshot step=%s timed out (attempt %d/%d) — re-requesting",
+                           step_num, attempt + 1, _retries)
     if ss is None:
         logger.warning("REQ-567 CAPTURE_EMPTY step=%s reason=no_screenshot_result", step_num)
         return None
