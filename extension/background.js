@@ -432,18 +432,24 @@ function sendToBackend(msg) {
     ws.send(JSON.stringify(msg));
     return;
   }
-  if (ws && ws.readyState === WebSocket.CONNECTING) {
-    // Buffer — flushed in ws.onopen below
-    if (_wsSendBuffer.length < _WS_BUFFER_MAX) {
-      _wsSendBuffer.push(msg);
-    } else {
-      _wsBufferDropCount++;
-      console.error("[TestRobin] REQ-470 WS buffer overflow (cap=" + _WS_BUFFER_MAX +
-                    ") dropping:", msg.type, "total_dropped=" + _wsBufferDropCount);
-    }
-    return;
+  // REQ-578: buffer on ANY non-OPEN state (CONNECTING / CLOSING / CLOSED / no socket) so a
+  // TRANSIENT WS drop mid-run doesn't LOSE the message — it's resent when the auto-reconnect
+  // re-opens (ws.onopen -> _flushWsBuffer). Previously CLOSING/CLOSED dropped the message, so a
+  // screenshot sent the instant the socket blipped was lost and the backend stalled waiting
+  // for it -> the run aborted (run f07f223b, step 37 captured but never delivered).
+  if (_wsSendBuffer.length < _WS_BUFFER_MAX) {
+    _wsSendBuffer.push(msg);
+  } else {
+    _wsBufferDropCount++;
+    console.error("[TestRobin] REQ-470/578 WS buffer overflow (cap=" + _WS_BUFFER_MAX +
+                  ") dropping:", msg.type, "total_dropped=" + _wsBufferDropCount);
   }
-  console.error("[TestRobin] REQ-470 Not connected, message dropped:", msg.type);
+  // Kick a reconnect now if the socket is gone (don't wait for the onclose 3s timer).
+  // connect() guards against double-connect, so this is safe whether or not a reconnect is
+  // already scheduled/in-flight. CONNECTING is left alone — onopen will flush.
+  if (!intentionalDisconnect && (!ws || ws.readyState === WebSocket.CLOSED)) {
+    connect();
+  }
 }
 
 function _flushWsBuffer() {
