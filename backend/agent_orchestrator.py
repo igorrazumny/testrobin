@@ -538,6 +538,8 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
     run.status = RunStatus.RUNNING
     run.started_at = time.time()
+    run._step_started_at = run.started_at  # REQ-576: defined before the loop so abort/padding
+    # paths (which call _record_step outside a step iteration) never read an unset attribute.
     run.abort_requested = False
     active_runs[run.run_id] = run
 
@@ -591,6 +593,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             run.current_step = step_idx + 1
             run.status_message = f"Step {step_idx + 1}/{len(step_texts)}: {step_text[:50]}"
             logger.info("=== STEP %d/%d: %s ===", step_idx + 1, len(step_texts), step_text[:60])
+            # REQ-576: stamp when this step BEGAN so the report shows a real duration
+            # (previously _record_step set started_at and finished_at back-to-back -> 0ms).
+            run._step_started_at = time.time()
 
             step_done = False
 
@@ -933,7 +938,9 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         "user_text": _orig.get("user_text") or _orig.get("description") or "",
     }
     step_result = StepResult(step_number=iteration + 1)
-    step_result.started_at = time.time()
+    # REQ-576: real per-step duration — started_at is when the step BEGAN (stamped on `run`
+    # at the loop top), not "now"; finished_at is now. Falls back to now if unset.
+    step_result.started_at = getattr(run, "_step_started_at", None) or time.time()
     step_result.finished_at = time.time()
     step_result.status = status
     step_result.action_sent = step_dict
