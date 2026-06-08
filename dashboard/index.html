@@ -48,23 +48,28 @@
        Intermediate flex container also needs
        min-width:0 or the flexbox 'auto' default keeps the child at
        intrinsic width and the ellipsis never engages. */
-    body.embed .topbar-left { min-width:0; }
-    body.embed .topbar-breadcrumb { min-width:0; }
-    body.embed .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
-    @media (max-width: 720px) {
-      /* flex-wrap + gap had leaked into global
-         body.embed .topbar, altering wrap behavior at WIDE embed
-         viewports.  REQ-517 scope is "Step 1 responsive top-bar at
-         narrow viewports" — move both rules inside the @media so
-         wide embed mode keeps its original single-line layout. */
-      body.embed .topbar { flex-wrap:wrap; gap:8px; }
-      body.embed .topbar-logo { height:36px !important; }
-      body.embed .topbar-breadcrumb-prefix,
-      body.embed .topbar-breadcrumb-sep,
-      body.embed .topbar-session-label,
-      body.embed .topbar-divider,
-      body.embed .topbar-version { display:none !important; }
-      body.embed .topbar-signout { padding:3px 8px !important; font-size:11px !important; }
+    /* REQ-577: the topbar overflowed on the work-laptop HALF-WIDTH iframe (~940px). The
+       REQ-517 responsive rules were scoped to body.embed AND @media (max-width:720px), so a
+       940px viewport (above 720px, and possibly not in ?embed mode) got NO shrink -> the long
+       "Apps / Demo Towards an AI path..." breadcrumb + right group overflowed (icon/right side
+       clipped, horizontal scrollbar). Un-scope from body.embed and raise the breakpoint so the
+       top bar fits a half-screen whether or not embed mode is on. */
+    /* Layout-invariant: min-width:0 + app-name ellipsis ready at every width (no-op when wide;
+       only engage under pressure). */
+    .topbar-left { min-width:0; }
+    .topbar-breadcrumb { min-width:0; }
+    .topbar-app-name { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; max-width:100%; }
+    @media (max-width: 1024px) {
+      /* flex-wrap + shrink kept INSIDE the media query so a wide
+         viewport keeps the original single-line layout. */
+      .topbar { flex-wrap:wrap; gap:8px; }
+      .topbar-logo { height:36px !important; }
+      .topbar-breadcrumb-prefix,
+      .topbar-breadcrumb-sep,
+      .topbar-session-label,
+      .topbar-divider,
+      .topbar-version { display:none !important; }
+      .topbar-signout { padding:3px 8px !important; font-size:11px !important; }
     }
 
     h1 { color:#0056b3; margin-bottom:24px; font-size:24px; }
