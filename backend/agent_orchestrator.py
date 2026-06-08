@@ -368,10 +368,12 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
     ss = await _wait_for_message(
         "screenshot_result", step_num, ws_receive_queue, timeout=15, run=run)
     if ss is None:
+        logger.warning("REQ-567 CAPTURE_EMPTY step=%s reason=no_screenshot_result", step_num)
         return None
     ss = ss or {}
     b64 = ss.get("screenshot") or ""
     if not b64:
+        logger.warning("REQ-567 CAPTURE_EMPTY step=%s reason=empty_b64", step_num)
         return None
     if "," in b64:
         b64 = b64.split(",", 1)[1]
@@ -380,21 +382,35 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
     vh = vp.get("height", 768)
     sx = vp.get("scrollX", vp.get("scrollLeft"))
     sy = vp.get("scrollY", vp.get("scrollTop"))
+    dpr = vp.get("devicePixelRatio")
     # REQ-560: downscale the model-facing copy to a moderate resolution so small
     # targets are resolvable; coords come back in THIS (downscaled) image space and
     # _to_css maps them with the downscaled dims + the real CSS viewport.
+    raw_w = raw_h = None
     try:
-        ds_bytes, iw, ih = _downscale_for_model(base64.b64decode(b64))
+        raw_bytes = base64.b64decode(b64)
+        raw_w, raw_h = _png_dimensions(raw_bytes)
+        ds_bytes, iw, ih = _downscale_for_model(raw_bytes)
         if not iw or not ih:        # unparseable PNG
             iw, ih = vw, vh
         else:
             b64 = base64.b64encode(ds_bytes).decode("ascii")
-    except Exception:
+    except Exception as exc:
+        # REQ-567: a parse/downscale failure must be OBSERVABLE (not a silent raw=NonexNone) —
+        # the whole point of this telemetry is diagnosing capture/coord problems per machine.
+        logger.warning("REQ-567 capture parse/downscale failed at step %s: %r", step_num, exc)
         iw, ih = vw, vh
+    # REQ-567: CAPTURE_TRACE — the raw/downscaled/viewport dims + dpr in one line so we can
+    # diagnose coord drift per machine (DPR/zoom/aspect mismatch) WITHOUT the evicting
+    # evidence store. raw should be ~ vp*dpr; if raw_h/vh != raw_w/vw the capture aspect is
+    # skewed and _to_css will land Y (or X) off. Logs survive run eviction (Cloud Logging).
+    logger.info(
+        "REQ-567 CAPTURE_TRACE step=%s raw=%sx%s downscaled=%sx%s vp(css)=%sx%s dpr=%s scroll=(%s,%s)",
+        step_num, raw_w, raw_h, iw, ih, vw, vh, dpr, sx, sy)
     return {
         "b64": b64, "image_width": iw, "image_height": ih,
         "viewport_width": vw, "viewport_height": vh,
-        "scroll_x": sx, "scroll_y": sy,
+        "viewport_dpr": dpr, "scroll_x": sx, "scroll_y": sy,
     }
 
 
@@ -667,7 +683,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
                         image_width=cur["image_width"], image_height=cur["image_height"],
-                        viewport_width=cur["viewport_width"], viewport_height=cur["viewport_height"])
+                        viewport_width=cur["viewport_width"], viewport_height=cur["viewport_height"],
+                        viewport_dpr=cur.get("viewport_dpr"),
+                        scroll_x=cur.get("scroll_x"), scroll_y=cur.get("scroll_y"))
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -899,12 +917,30 @@ def _to_css(x: int, y: int, image_width: int, image_height: int,
     return css_x, css_y
 
 
+def _coord_trace(tool, step, *, ai, css, img, vp, dpr, scroll, translated):
+    """REQ-567 COORD_TRACE: one always-on line per click/type at the canonical transform
+    point — what the model emitted (ai, in downscaled-image space), what was dispatched to
+    CDP (css), and every dimension that drives the map (img, vp, dpr, scroll). This is the
+    instrument for diagnosing per-machine coord drift (the Y-too-low report 2026-06-07):
+    if ai==css the transform is identity (img dims == vp dims); if css_y is amplified vs ai_y
+    the Y aspect is skewed. Survives evidence eviction (lands in Cloud Logging). Re-adds the
+    REQ-538 #3 telemetry dropped in the REQ-559 rewrite. Keyword-only tuple args (ai/css/img/
+    vp/scroll are 2-tuples) so the 12 values can't be transposed by a future edit. `translated`
+    MUST reflect whether _to_css ACTUALLY ran for this call (not just the global flag)."""
+    logger.info(
+        "REQ-567 COORD_TRACE step=%s tool=%s ai=(%s,%s) css=(%s,%s) img=%sx%s vp=%sx%s "
+        "dpr=%s scroll=(%s,%s) translated=%s",
+        step, tool, ai[0], ai[1], css[0], css[1], img[0], img[1], vp[0], vp[1],
+        dpr, scroll[0], scroll[1], translated)
+
+
 # REQ-561: _ADJUST_RE / _extract_label / _extract_verdict / _confirm_click_position
 # (the REQ-052/REQ-421 pre-click confirm loop) REMOVED — superseded by the accumulating
 # tool-calling loop + post-click REQ-044 check (Option A, 2026-06-07).
 async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                         image_width=None, image_height=None,
-                        viewport_width=None, viewport_height=None):
+                        viewport_width=None, viewport_height=None,
+                        viewport_dpr=None, scroll_x=None, scroll_y=None):
     """Execute a tool via the extension's CDP layer.
 
     REQ-048: when image_width/height differ from viewport_width/height (e.g.
@@ -928,6 +964,9 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
                            viewport_width, viewport_height)
         else:
             x, y = ai_x, ai_y
+        _coord_trace("click", iteration, ai=(ai_x, ai_y), css=(x, y),
+                     img=(image_width, image_height), vp=(viewport_width, viewport_height),
+                     dpr=viewport_dpr, scroll=(scroll_x, scroll_y), translated=_translate)
         await ws_send({"type": "click_at", "step": iteration, "x": x, "y": y})
         result = await _wait_for_message(
             "action_result", iteration, ws_receive_queue, timeout=10, run=run)
@@ -945,11 +984,17 @@ async def _execute_tool(name, args, ws_send, ws_receive_queue, run, iteration,
         # the `is not None` concern does NOT apply here.
         ai_x = args.get("x", 0) or 0
         ai_y = args.get("y", 0) or 0
-        if _translate and ai_x and ai_y:
+        did_translate = bool(_translate and ai_x and ai_y)
+        if did_translate:
             x, y = _to_css(ai_x, ai_y, image_width, image_height,
                            viewport_width, viewport_height)
         else:
             x, y = ai_x, ai_y
+        # translated reflects whether _to_css ACTUALLY ran — focus-only typing (x=y=0
+        # sentinel) logs translated=False even though the global dims are present.
+        _coord_trace("type_text", iteration, ai=(ai_x, ai_y), css=(x, y),
+                     img=(image_width, image_height), vp=(viewport_width, viewport_height),
+                     dpr=viewport_dpr, scroll=(scroll_x, scroll_y), translated=did_translate)
         await ws_send({"type": "type_at", "step": iteration,
                        "x": x, "y": y, "value": text})
         result = await _wait_for_message(
