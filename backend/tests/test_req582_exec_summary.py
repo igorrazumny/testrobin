@@ -243,6 +243,32 @@ def test_narrative_prompt_caps_pathological_step_text(monkeypatch):
     assert len(rec.steps[0].step_summary) == 5000
 
 
+def test_narrative_rejects_refusal_and_short_replies(monkeypatch):
+    """REQ-582: a refusal ('I'm sorry, I cannot…') or a too-short reply must NOT land in the
+    audit report — the deterministic fallback is kept instead. A normal narrative is still used."""
+    monkeypatch.setenv("TESTROBIN_GENERATE_OVERVIEW", "true")
+
+    def _make(content):
+        class _R:
+            def raise_for_status(self):
+                pass
+
+            def json(self):
+                return {"choices": [{"message": {"content": content}}]}
+        return _R()
+
+    rec = _rec([{"n": 1, "status": "done"}])
+    for junk in ("I'm sorry, I cannot help with that request.", "As an AI, I can't.", "ok", ""):
+        monkeypatch.setattr(inference_provider, "call_chat",
+                            lambda role, messages, _c=junk, **k: _make(_c))
+        assert rec.generate_execution_summary_narrative() == rec._fallback_summary(), \
+            f"junk reply {junk!r} should have fallen back"
+    # a normal narrative passes the gate and is used verbatim
+    good = "The agent completed the demo survey end to end; the single step passed cleanly."
+    monkeypatch.setattr(inference_provider, "call_chat", lambda role, messages, **k: _make(good))
+    assert rec.generate_execution_summary_narrative() == good
+
+
 def test_step_summary_plumbed_into_evidence():
     rec = EvidenceRecord("r", "T", "f")
     rec.add_step_evidence(

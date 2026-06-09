@@ -9,6 +9,26 @@ import time
 
 logger = logging.getLogger("testrobin")
 
+# REQ-582: the narrative provider-call timeout MUST stay < the outer attach wait_for
+# timeout, so the worker thread always dies (on its own call_chat timeout) before wait_for stops
+# awaiting it — no orphaned thread can later mutate the record. Keep these linked if either changes.
+_NARRATIVE_CALL_TIMEOUT_S = 15.0
+_NARRATIVE_ATTACH_TIMEOUT_S = 30.0
+
+# REQ-582: markers of a model refusal / non-answer. Such a reply must NOT land in a Pharma
+# audit report — we keep the deterministic fallback instead. Lowercased substring match.
+_REFUSAL_MARKERS = (
+    "i cannot", "i can't", "i'm sorry", "i am sorry", "i'm unable", "i am unable",
+    "as an ai", "as an language model", "cannot assist", "can't help", "unable to help",
+)
+
+
+def _looks_like_refusal(text: str) -> bool:
+    """REQ-582: True if the model returned a refusal / non-answer that should not be rendered in an
+    audit report (the deterministic fallback is used instead)."""
+    low = text.lower()
+    return any(m in low for m in _REFUSAL_MARKERS)
+
 
 class StepEvidence:
     """Evidence for a single executed step."""
@@ -251,17 +271,23 @@ class EvidenceRecord:
             resp = call_chat("agent",
                              [{"role": "system", "content": system},
                               {"role": "user", "content": user}],
-                             max_completion_tokens=200, timeout=15.0)
+                             max_completion_tokens=200, timeout=_NARRATIVE_CALL_TIMEOUT_S)
             resp.raise_for_status()
             text = (resp.json()["choices"][0]["message"]["content"] or "").strip()
-            return text or fallback
+            # Quality gate: a too-short or refusal-style reply is junk for an audit report —
+            # keep the deterministic fallback rather than render it.
+            if len(text) < 25 or _looks_like_refusal(text):
+                logger.warning("REQ-582 narrative rejected (too short / refusal), using fallback: %r",
+                               text[:80])
+                return fallback
+            return text
         except Exception as exc:
             # exc_info=True: the provider/response shape can drift (KeyError etc.) — keep the
             # traceback so a 100%-fallback regression is debuggable, not silent.
             logger.warning("REQ-582 overview generation failed, using fallback: %s", exc, exc_info=True)
             return fallback
 
-    async def attach_narrative_async(self, timeout: float = 30.0) -> None:
+    async def attach_narrative_async(self, timeout: float = _NARRATIVE_ATTACH_TIMEOUT_S) -> None:
         """REQ-582: generate the model narrative in a worker thread and store it on
         execution_summary — best-effort. NEVER raises and NEVER blocks the event loop longer than
         `timeout`: the synchronous provider call runs via asyncio.to_thread under asyncio.wait_for,
