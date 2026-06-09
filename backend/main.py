@@ -1083,17 +1083,20 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                                     on_step_complete=_on_step_complete)
         finally:
             record.finalize()
+            # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
+            # done immediately. The narrative below is a ~2-15s model call; running it before
+            # this push would stall the dashboard's "running" spinner for that whole time.
+            push_run_event(run_id)
             # REQ-582: generate the verbal execution-summary narrative in a THREAD so the
             # blocking model call never stalls the event loop. finalize() already set a
-            # deterministic fallback, so a failure here just keeps that — best-effort.
+            # deterministic fallback, so a failure here just keeps that — best-effort. It runs
+            # AFTER the SSE push: an immediate report download gets the fallback, the richer
+            # narrative overwrites record.execution_summary a few seconds later (no UI impact).
             try:
                 record.execution_summary = await asyncio.to_thread(
                     record.generate_execution_summary_narrative)
             except Exception as _exc:  # noqa: BLE001 — never let the summary break the run
                 logger.warning("REQ-582 narrative thread failed: %s", _exc)
-            # REQ-040: terminal state — notify SSE subscribers so the
-            # event_stream loop can break and close the connection.
-            push_run_event(run_id)
         save_trace(run.to_dict())
         # Update DB run status on completion
         if _db_run_id:
