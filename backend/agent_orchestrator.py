@@ -241,6 +241,9 @@ async def _call_ai_with_retries(call_fn, run, step_idx):
                 chunk = min(0.25, delay - waited)
                 await asyncio.sleep(chunk)
                 waited += chunk  # REQ-579: advance by the ACTUAL slept chunk (no drift)
+    # Defensive: every loop iteration returns above (the last iteration always hits the
+    # non-transient/exhausted branch), so this is unreachable — kept only to guarantee the
+    # function never falls off the end and returns a non-tuple if the loop body is ever edited.
     return None, last_exc
 
 
@@ -754,8 +757,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         run.status_message = "Stopped by user"
                         step_done = True
                         break
-                    logger.error("Step %d AI call failed after %d attempt(s): %s",
-                                 step_idx + 1, AI_CALL_MAX_RETRIES + 1, ai_exc)
+                    # Per-attempt retries are already logged (as warnings) inside the helper;
+                    # don't assert a fixed attempt count here (a fail-fast 4xx makes only one).
+                    logger.error("Step %d AI call failed: %s", step_idx + 1, ai_exc)
                     _record_step(run, step_idx, "ai_error", {"error": str(ai_exc)},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
                                  verification_method="ai_error")

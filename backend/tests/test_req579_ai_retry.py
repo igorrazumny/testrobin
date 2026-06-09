@@ -180,3 +180,55 @@ def test_loop_abort_during_backoff_short_circuits(monkeypatch):
     data, exc = _run(_call_ai_with_retries(fn, run, 0))
     assert data is None and exc is None       # abort, not exhausted-error
     assert calls["n"] == 1                     # did not keep retrying after the abort
+
+
+# --- Backoff loop ACTUALLY exercised (prior tests bypassed it via base=0) ---------
+
+def _mock_sleep(monkeypatch, on_sleep=None):
+    """Replace asyncio.sleep with an instant async no-op that records each chunk it was asked
+    to sleep, so the chunked-backoff loop runs for real WITHOUT wall-clock delay."""
+    chunks = []
+
+    async def fake_sleep(secs):
+        chunks.append(secs)
+        if on_sleep:
+            on_sleep()
+
+    monkeypatch.setattr(ao.asyncio, "sleep", fake_sleep)
+    return chunks
+
+
+def test_backoff_loop_chunks_the_full_delay(monkeypatch):
+    """With base=1.0 the first retry waits 1.0s in 0.25s chunks → 4 sleeps that sum to the
+    delay (exercises the chunked wait + the drift-free accounting), then the 200 succeeds."""
+    monkeypatch.setattr(ao, "AI_CALL_RETRY_BASE_S", 1.0)
+    chunks = _mock_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _HTTPError(500)
+        return {"ok": True}
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data == {"ok": True} and exc is None
+    assert len(chunks) == 4 and abs(sum(chunks) - 1.0) < 1e-9   # 0.25 * 4 == 1.0, no drift
+
+
+def test_backoff_loop_breaks_early_on_abort(monkeypatch):
+    """Abort set DURING the backoff wait → the chunked loop stops after the current chunk
+    (one sleep, not four) and the run reports an abort."""
+    monkeypatch.setattr(ao, "AI_CALL_RETRY_BASE_S", 1.0)
+    run = _FakeRun()
+    chunks = _mock_sleep(monkeypatch, on_sleep=lambda: setattr(run, "abort_requested", True))
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        raise _HTTPError(500)
+
+    data, exc = _run(_call_ai_with_retries(fn, run, 0))
+    assert data is None and exc is None        # abort
+    assert len(chunks) == 1                     # broke after the first chunk, didn't sit out 1.0s
+    assert calls["n"] == 1
