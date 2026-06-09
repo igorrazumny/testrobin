@@ -1092,11 +1092,18 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # deterministic fallback, so a failure here just keeps that — best-effort. It runs
             # AFTER the SSE push: an immediate report download gets the fallback, the richer
             # narrative overwrites record.execution_summary a few seconds later (no UI impact).
+            # Persistence: /reports/{run_id} reads this SAME live record from active_evidence, so
+            # the narrative is in the PDF with no extra save. save_trace() below persists the run
+            # trace (replay), which never carried evidence — the record is in-memory by design,
+            # exactly as long-lived as the rest of the evidence (screenshots, step statuses).
+            # wait_for(30) caps a misbehaving provider socket so a hung thread can't block
+            # save_trace / run completion (call_chat already passes timeout=15.0; this is 2x slack).
             try:
-                record.execution_summary = await asyncio.to_thread(
-                    record.generate_execution_summary_narrative)
+                record.execution_summary = await asyncio.wait_for(
+                    asyncio.to_thread(record.generate_execution_summary_narrative),
+                    timeout=30.0)
             except Exception as _exc:  # noqa: BLE001 — never let the summary break the run
-                logger.warning("REQ-582 narrative thread failed: %s", _exc)
+                logger.warning("REQ-582 narrative thread failed: %s", _exc, exc_info=True)
         save_trace(run.to_dict())
         # Update DB run status on completion
         if _db_run_id:
