@@ -202,16 +202,46 @@ logger.info("REQ-579: AI-call transient-retry attempts=%d base=%.1fs",
 
 
 def _is_transient_ai_error(exc):
-    """REQ-579: True if the model-API error is worth retrying — HTTP 5xx, or a network-layer
-    timeout / connection drop. 4xx (auth, bad request, content policy) and parse errors are
-    NOT transient (retrying can't help) → fail fast. Duck-typed (status code + exception class
-    name) so we don't hard-depend on the requests / urllib3 exception classes here."""
+    """REQ-579: True if the model-API error is worth retrying — HTTP 5xx, HTTP 429 (rate
+    limit — the canonical transient error), or a network-layer timeout / connection drop.
+    Other 4xx (auth, bad request, content policy) and parse errors are NOT transient (retrying
+    can't help) → fail fast. Duck-typed (status code + exception class name) so we don't
+    hard-depend on the requests / urllib3 exception classes here."""
     resp = getattr(exc, "response", None)
     status = getattr(resp, "status_code", None)
     if isinstance(status, int):
-        return status >= 500
+        return status >= 500 or status == 429
     name = type(exc).__name__.lower()
     return any(k in name for k in ("timeout", "connection", "connectionreset", "protocolerror"))
+
+
+async def _call_ai_with_retries(call_fn, run, step_idx):
+    """REQ-579: invoke `call_fn` (a sync provider call that returns parsed JSON or raises) with
+    bounded retries on TRANSIENT errors (see `_is_transient_ai_error`). Returns a tuple:
+      (data, None)  on success,
+      (None, None)  if the run was aborted by the user (before a call or during backoff),
+      (None, exc)   on a non-transient error or after the retries are exhausted.
+    The backoff is interruptible so a user stop is honored without sitting out the full wait."""
+    last_exc = None
+    for _ai_try in range(AI_CALL_MAX_RETRIES + 1):
+        if run.abort_requested:
+            return None, None
+        try:
+            return await asyncio.to_thread(call_fn), None
+        except Exception as exc:
+            last_exc = exc
+            if not (_is_transient_ai_error(exc) and _ai_try < AI_CALL_MAX_RETRIES):
+                return None, exc  # non-transient, or retries exhausted
+            delay = AI_CALL_RETRY_BASE_S * (2 ** _ai_try)
+            logger.warning(
+                "Step %d AI call transient error (attempt %d/%d): %s — retrying in %.1fs",
+                step_idx + 1, _ai_try + 1, AI_CALL_MAX_RETRIES + 1, exc, delay)
+            waited = 0.0
+            while waited < delay and not run.abort_requested:
+                chunk = min(0.25, delay - waited)
+                await asyncio.sleep(chunk)
+                waited += chunk  # REQ-579: advance by the ACTUAL slept chunk (no drift)
+    return None, last_exc
 
 
 def _frames_match(b64_a, b64_b) -> bool:
@@ -710,32 +740,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     r.raise_for_status()
                     return r.json()
 
-                # REQ-579: retry TRANSIENT upstream errors (5xx / timeout / connection drop)
-                # with bounded exponential backoff instead of aborting the whole run on the
-                # first blip. 4xx / parse errors still fail fast.
-                data = None
-                ai_exc = None
-                for _ai_try in range(AI_CALL_MAX_RETRIES + 1):
-                    if run.abort_requested:
-                        break
-                    try:
-                        data = await asyncio.to_thread(_call_ai)
-                        ai_exc = None
-                        break
-                    except Exception as exc:
-                        ai_exc = exc
-                        if _is_transient_ai_error(exc) and _ai_try < AI_CALL_MAX_RETRIES:
-                            delay = AI_CALL_RETRY_BASE_S * (2 ** _ai_try)
-                            logger.warning(
-                                "Step %d AI call transient error (attempt %d/%d): %s — retrying in %.1fs",
-                                step_idx + 1, _ai_try + 1, AI_CALL_MAX_RETRIES + 1, exc, delay)
-                            # Interruptible wait: poll abort so a user stop doesn't sit out the backoff.
-                            waited = 0.0
-                            while waited < delay and not run.abort_requested:
-                                await asyncio.sleep(min(0.25, delay - waited))
-                                waited += 0.25
-                            continue
-                        break  # non-transient, or retries exhausted
+                # REQ-579: retry TRANSIENT upstream errors (5xx / 429 / timeout / connection
+                # drop) with bounded exponential backoff instead of aborting the whole run on
+                # the first blip. 4xx / parse errors still fail fast.
+                data, ai_exc = await _call_ai_with_retries(_call_ai, run, step_idx)
 
                 if data is None:
                     if run.abort_requested:

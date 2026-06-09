@@ -39,8 +39,8 @@ def test_5xx_is_transient():
 
 
 def test_4xx_is_not_transient():
-    for code in (400, 401, 403, 404, 422, 429):
-        # 429 (rate limit) is debatable, but per REQ-579 we fail fast on all 4xx — only 5xx/network retry.
+    # 429 is handled separately (it IS transient) — see test_429_is_transient.
+    for code in (400, 401, 403, 404, 422):
         assert _is_transient_ai_error(_HTTPError(code)) is False, f"{code} should NOT retry"
 
 
@@ -57,7 +57,126 @@ def test_parse_and_value_errors_are_not_transient():
     assert _is_transient_ai_error(Exception("generic")) is False
 
 
+def test_429_is_transient():
+    # REQ-579: 429 rate-limit IS the canonical transient error — retry it.
+    assert _is_transient_ai_error(_HTTPError(429)) is True
+
+
 def test_constants_present_and_sane():
     from backend import agent_orchestrator as ao
     assert ao.AI_CALL_MAX_RETRIES >= 0
     assert ao.AI_CALL_RETRY_BASE_S >= 0.0
+
+
+# --- Retry LOOP behaviour (REQ-579, the explicit Testable scenarios) -----------------
+import asyncio  # noqa: E402
+
+from backend import agent_orchestrator as ao  # noqa: E402
+from backend.agent_orchestrator import _call_ai_with_retries  # noqa: E402
+
+
+class _FakeRun:
+    def __init__(self):
+        self.abort_requested = False
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _no_backoff(monkeypatch):
+    # zero backoff so the loop runs instantly (delay = base * 2**n = 0)
+    monkeypatch.setattr(ao, "AI_CALL_RETRY_BASE_S", 0.0)
+
+
+def test_loop_500_then_200_continues(monkeypatch):
+    """A transient 500 then a 200 → the run CONTINUES (data returned), call made twice."""
+    _no_backoff(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _HTTPError(500)
+        return {"ok": True}
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data == {"ok": True} and exc is None
+    assert calls["n"] == 2
+
+
+def test_loop_429_then_200_continues(monkeypatch):
+    _no_backoff(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _HTTPError(429)
+        return {"ok": True}
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data == {"ok": True} and exc is None
+    assert calls["n"] == 2
+
+
+def test_loop_persistent_5xx_exhausts_and_aborts(monkeypatch):
+    """500 on every attempt → (None, exc) after exactly MAX_RETRIES+1 calls."""
+    _no_backoff(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        raise _HTTPError(503)
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data is None
+    assert isinstance(exc, _HTTPError)
+    assert calls["n"] == ao.AI_CALL_MAX_RETRIES + 1
+
+
+def test_loop_4xx_fails_fast(monkeypatch):
+    """A 400 is non-transient → one call, no retry, (None, exc)."""
+    _no_backoff(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        raise _HTTPError(400)
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data is None and isinstance(exc, _HTTPError)
+    assert calls["n"] == 1
+
+
+def test_loop_abort_before_first_call(monkeypatch):
+    """If the user already aborted, the helper makes NO call and reports abort (None, None)."""
+    _no_backoff(monkeypatch)
+    run = _FakeRun()
+    run.abort_requested = True
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        return {"ok": True}
+
+    data, exc = _run(_call_ai_with_retries(fn, run, 0))
+    assert data is None and exc is None
+    assert calls["n"] == 0
+
+
+def test_loop_abort_during_backoff_short_circuits(monkeypatch):
+    """A user abort mid-retry stops promptly: 500 raised + abort set → next iteration returns
+    (None, None) (treated as user abort, not exhausted-failure)."""
+    _no_backoff(monkeypatch)
+    run = _FakeRun()
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        run.abort_requested = True   # user stops right after the first transient failure
+        raise _HTTPError(500)
+
+    data, exc = _run(_call_ai_with_retries(fn, run, 0))
+    assert data is None and exc is None       # abort, not exhausted-error
+    assert calls["n"] == 1                     # did not keep retrying after the abort
