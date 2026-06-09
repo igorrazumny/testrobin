@@ -138,11 +138,13 @@ def test_req576_v3_everything_fits_all_fields_maxed():
             over = [(round(c["x1"], 1), c["text"]) for c in page.chars if c["x1"] > printable_right]
             assert not over, f"page {pi}: {len(over)} char(s) past the margin: {over[:5]}"
             all_text.append(page.extract_text() or "")
-    # Acceptance #2: the long step titles are ellipsized (end with "...") AND not overflowing.
+    # REQ-581: long step headings are now WRAPPED in full (not ellipsized) — assert none end
+    # with "..." (full text shown) and the page still doesn't overflow (checked above).
     txt = "\n".join(all_text)
-    step_titles = [l for l in txt.splitlines() if l.startswith("Step ")]
-    assert step_titles, "expected per-step titles in the appendix"
-    assert any(t.endswith("...") for t in step_titles), "long step title must be ellipsized"
+    step_headings = [l for l in txt.splitlines() if l.startswith("Step ")]
+    assert step_headings, "expected per-step headings in the appendix"
+    assert not any(t.rstrip().endswith("...") for t in step_headings), \
+        "REQ-581: step headings show the full instruction wrapped, not an ellipsis"
 
 
 def test_req576_empty_rows_omitted_no_na_filler():
@@ -162,15 +164,42 @@ def test_req576_empty_rows_omitted_no_na_filler():
     assert "Target" not in appendix and "Expected" not in appendix and "Value" not in appendix
 
 
-def test_req576_title_ellipsized_and_url_wraps():
-    """REQ-576: the step title is ellipsized to fit; the full URL appears (wrapped) in body."""
-    rec, url = _long_url_record()
+def test_req581_full_instruction_wrapped_not_ellipsized():
+    """REQ-581: the step heading shows the user's FULL instruction WRAPPED (no '...'), and the
+    full URL still appears. (Was REQ-576's ellipsized one-line title.)"""
+    import re
+    rec, url = _long_url_record()  # user_text = "1. Navigate to <long url>"
     _, doc = _pdf_and_pages(rec)
     with doc as p:
         txt = "\n".join((pg.extract_text() or "") for pg in p.pages)
-    title = next(l for l in txt.splitlines() if l.startswith("Step 1:"))
-    assert title.endswith("...")                       # ellipsized
-    assert "viewform" in txt                           # full URL preserved (wrapped Target row)
+    ntxt = re.sub(r"\s+", " ", txt)
+    assert "1. Navigate to" in ntxt                    # full instruction text present
+    assert "viewform" in txt                           # full URL preserved
+    headings = [l for l in txt.splitlines() if l.startswith("Step 1")]
+    assert headings and not headings[0].rstrip().endswith("..."), "heading is full text, not ellipsized"
+
+
+def test_req581_no_action_row():
+    """REQ-581: the per-step section has NO 'Action' row (it was step_text[:40], truncated and
+    redundant), and the full instruction is shown instead."""
+    import re
+    instr = ('In the "Clear form?" modal dialog, click the "Clear form" button (the modal has '
+             'two buttons, "Cancel" and "Clear form") then verify the form resets to empty.')
+    rec = EvidenceRecord("r", "T", "f.csv")
+    rec.add_step_evidence(
+        {"step_number": 4, "intent": "click(...)", "user_text": instr,
+         "action_type": instr[:40], "target": "", "value": None, "expected_result": ""},
+        {"status": "done", "evidence": {}})
+    rec.finalize()
+    _, doc = _pdf_and_pages(rec)
+    with doc as p:
+        txt = "\n".join((pg.extract_text() or "") for pg in p.pages)
+    appendix = txt.split("Appendix", 1)[1]
+    # the truncated "Action" ROW is gone — check for the row LABEL specifically (not a bare
+    # substring, which a user instruction could legitimately contain)
+    assert not any(l.strip().startswith("Action") for l in appendix.splitlines()), \
+        "no 'Action' row label should remain"
+    assert re.sub(r"\s+", " ", instr) in re.sub(r"\s+", " ", txt)   # full instruction present
 
 
 def test_req576_real_duration_not_zero():

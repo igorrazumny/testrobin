@@ -20,11 +20,6 @@ _FONT_PATHS = {
 _HAS_UNICODE = os.path.isfile(_FONT_PATHS[""])
 _F = "DejaVu" if _HAS_UNICODE else "Helvetica"
 
-# REQ-576 v3: fpdf2 is used in its default millimetre unit throughout this module, so this
-# safety margin is in mm. get_string_width can under-measure a glyph's rendered box by ~1-2pt;
-# 2mm (~5.7pt) keeps the ellipsis comfortably inside the right margin.
-_FIT_SAFETY_MM = 2
-
 STATUS_COLORS = {
     "done": (25, 135, 84), "passed": (25, 135, 84),
     "failed": (220, 53, 69), "error": (220, 53, 69),
@@ -105,21 +100,6 @@ def generate_report(record: EvidenceRecord) -> bytes:
     return bytes(pdf.output())
 
 
-def _fit(pdf, text, max_w):
-    """REQ-576: truncate text with an ellipsis so it fits within max_w at the current font —
-    titles/labels must NEVER overflow the page (a long URL used to spill off the right edge).
-    REQ-576 v3: subtract _FIT_SAFETY_MM — get_string_width can under-measure a glyph's
-    rendered box by ~1-2pt, which let the trailing ellipsis bleed just past the margin."""
-    text = _s(text)
-    max_w = max(0, max_w - _FIT_SAFETY_MM)
-    if pdf.get_string_width(text) <= max_w:
-        return text
-    ell = "..."
-    while text and pdf.get_string_width(text + ell) > max_w:
-        text = text[:-1]
-    return text.rstrip() + ell
-
-
 def _row(pdf, col_w, label, value, bold_val=False, wrap=False):
     """Render a single table row (label | value). REQ-576: wrap=True wraps a long value
     (e.g. a URL) across lines via multi_cell instead of letting it overflow/clip, and the
@@ -166,21 +146,28 @@ def _meta_table(pdf, record):
 
 
 def _step_section(pdf, step):
-    if pdf.get_y() > 220:
-        pdf.add_page()
     pdf.set_font(_F, "B", 12)
-    pdf.set_text_color(0, 0, 0)
-    # REQ-573: title = the user's ORIGINAL text (user_text), falling back to the compiled
-    # intent. REQ-576: ellipsize to the printable width so a long URL never overflows the page.
+    # REQ-573: heading = the user's ORIGINAL text (user_text), falling back to the compiled
+    # intent. REQ-581: WRAP the FULL instruction with multi_cell (was REQ-576 _fit-ellipsized
+    # to one line, which cut a long step mid-sentence). The full text is what a Pharma auditor
+    # needs; multi_cell wraps across lines so it never overflows the page.
     _label = getattr(step, "user_text", "") or step.intent or "Unknown"
-    pdf.cell(0, 8, _fit(pdf, f"Step {step.step_number}: {_label}", pdf.epw),
-             new_x="LMARGIN", new_y="NEXT")
+    heading = _s(f"Step {step.step_number}: {_label}")
+    # REQ-581: the heading now WRAPS to multiple lines — estimate its rendered height (dry-run
+    # line count) and start a NEW page if the heading plus a little of its detail wouldn't fit,
+    # so a step isn't orphaned with its heading split awkwardly at the very bottom of a page.
+    n_lines = max(1, len(pdf.multi_cell(0, 8, heading, dry_run=True, output="LINES")))
+    if pdf.get_y() + n_lines * 8 + 30 > pdf.h - pdf.b_margin:
+        pdf.add_page()
+    pdf.set_text_color(0, 0, 0)
+    pdf.multi_cell(0, 8, heading, new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 
     cw = [40, 125]
-    # REQ-576: short fields in the table; long fields (target/URL, expected) WRAP so they
-    # never truncate mid-URL or overflow. Skip rows that have no real value (no "N/A" noise).
-    _row(pdf, cw, "Action", step.action_type or "-")
+    # REQ-576: long fields (target/URL, expected) WRAP so they never truncate mid-URL or
+    # overflow. Skip rows that have no real value (no "N/A" noise).
+    # REQ-581: the "Action" row is GONE — in agent mode action_type was step_text[:40] (the
+    # instruction cut to 40 chars), redundant with the heading and visibly cut mid-word.
     if step.target:
         _row(pdf, cw, "Target", step.target, wrap=True)
     if step.value:
