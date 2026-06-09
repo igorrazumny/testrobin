@@ -160,6 +160,22 @@ def test_narrative_prompt_conveys_failure_and_passes_kwargs(monkeypatch):
     assert "Overall result: failed" in user
 
 
+def test_sse_push_precedes_narrative_generation_in_run_finally():
+    """REQ-582 (criterion 5): the run's terminal SSE push MUST fire before the ~2-15s narrative
+    model call, or the live dashboard's 'running' spinner stalls for the model latency. The
+    _run_and_trace finally is a nested closure (not cleanly unit-invokable in isolation), so this
+    locks the ordering at the source level — a future swap breaks CI deterministically."""
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parents[1] / "main.py"
+    text = src.read_text()
+    # scope to the _run_and_trace finally region so unrelated push_run_event calls don't confuse it
+    start = text.index("async def _run_and_trace")
+    region = text[start:start + 2000]
+    i_push = region.index("push_run_event(run_id)")
+    i_narr = region.index("generate_execution_summary_narrative")
+    assert i_push < i_narr, "push_run_event(run_id) must precede the narrative generation in _run_and_trace"
+
+
 def test_step_summary_plumbed_into_evidence():
     rec = EvidenceRecord("r", "T", "f")
     rec.add_step_evidence(
