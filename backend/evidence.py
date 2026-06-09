@@ -14,12 +14,19 @@ logger = logging.getLogger("testrobin")
 # awaiting it — no orphaned thread can later mutate the record. Keep these linked if either changes.
 _NARRATIVE_CALL_TIMEOUT_S = 15.0
 _NARRATIVE_ATTACH_TIMEOUT_S = 30.0
+assert _NARRATIVE_CALL_TIMEOUT_S < _NARRATIVE_ATTACH_TIMEOUT_S, \
+    "REQ-582: the provider-call timeout must be < the attach wait_for timeout (the worker thread " \
+    "must die on its own timeout before wait_for stops awaiting it, so it can't mutate the record)"
 
-# REQ-582: markers of a model refusal / non-answer. Such a reply must NOT land in a Pharma
-# audit report — we keep the deterministic fallback instead. Lowercased substring match.
+# REQ-582: markers of a model REFUSAL / non-answer. Such a reply must NOT land in a Pharma
+# audit report — we keep the deterministic fallback instead. Lowercased substring match. Kept
+# refusal-SPECIFIC (e.g. "i cannot help", not bare "i cannot") so a legitimate failure narrative
+# — "the agent could not find the button", "the test cannot be considered passed" — is NOT rejected.
 _REFUSAL_MARKERS = (
-    "i cannot", "i can't", "i'm sorry", "i am sorry", "i'm unable", "i am unable",
-    "as an ai", "as an language model", "cannot assist", "can't help", "unable to help",
+    "i'm sorry", "i am sorry", "as an ai", "as a language model",
+    "i cannot help", "i can't help", "i cannot assist", "i can't assist",
+    "cannot assist with", "unable to assist", "unable to help",
+    "i cannot fulfill", "i cannot comply", "i cannot provide a",
 )
 
 

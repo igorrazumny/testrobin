@@ -263,10 +263,15 @@ def test_narrative_rejects_refusal_and_short_replies(monkeypatch):
                             lambda role, messages, _c=junk, **k: _make(_c))
         assert rec.generate_execution_summary_narrative() == rec._fallback_summary(), \
             f"junk reply {junk!r} should have fallen back"
-    # a normal narrative passes the gate and is used verbatim
-    good = "The agent completed the demo survey end to end; the single step passed cleanly."
-    monkeypatch.setattr(inference_provider, "call_chat", lambda role, messages, **k: _make(good))
-    assert rec.generate_execution_summary_narrative() == good
+    # a normal narrative passes the gate and is used verbatim — INCLUDING a legitimate failure
+    # narrative that says "could not"/"cannot" (must NOT trip the refusal gate)
+    for good in (
+        "The agent completed the demo survey end to end; the single step passed cleanly.",
+        "The run could not locate the submit button, so step 5 failed; the test cannot be "
+        "considered passed and the overall result is a failure.",
+    ):
+        monkeypatch.setattr(inference_provider, "call_chat", lambda role, messages, _g=good, **k: _make(_g))
+        assert rec.generate_execution_summary_narrative() == good, f"legit narrative wrongly rejected: {good!r}"
 
 
 def test_step_summary_plumbed_into_evidence():
