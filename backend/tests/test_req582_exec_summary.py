@@ -170,14 +170,20 @@ def test_sse_push_precedes_narrative_generation_in_run_finally():
     text = src.read_text()
     # scope to the _run_and_trace finally region so unrelated push_run_event calls don't confuse it
     start = text.index("async def _run_and_trace")
-    region = text[start:start + 2000]
+    # scope exactly to the function body (up to where the task is scheduled) so the window can't
+    # truncate the finally as it grows.
+    end = text.index("create_task(_run_and_trace())", start)
+    region = text[start:end]
     i_push = region.index("push_run_event(run_id)")
     i_save = region.index("save_trace(run.to_dict())")
+    i_db = region.index("if _db_run_id:")
     i_narr = region.index("attach_narrative_async")
     assert i_push < i_narr, "push_run_event(run_id) must precede attach_narrative_async in _run_and_trace"
-    # The durable trace must be persisted BEFORE the up-to-30s narrative window, so a crash
-    # during narrative generation can't lose it.
+    # All durable completion state (trace + DB status) must be persisted BEFORE the
+    # up-to-30s narrative window, so a crash/refresh during narrative generation can't lose the
+    # trace or leave a stale "running" status.
     assert i_save < i_narr, "save_trace(run.to_dict()) must precede attach_narrative_async (durability)"
+    assert i_db < i_narr, "DB status update must precede attach_narrative_async (no stale 'running' during narrative)"
 
 
 def test_attach_narrative_async_never_raises_on_gen_error():

@@ -1091,31 +1091,37 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # narrative window — so a SIGTERM/crash during narrative generation can't lose it. The
             # narrative lives on `record`, not `run`, so the trace content is identical either way.
             save_trace(run.to_dict())
+            # REQ-582: update the DB run status BEFORE the narrative window too, so a page
+            # refresh during the up-to-30s narrative sees "done", not a stale "running" (same
+            # durability rationale as save_trace). Wrapped so a status-mirror failure can never
+            # mask the run's real outcome, skip the narrative, or crash the finalize task — it was
+            # previously after the finally where an error propagated; in the finally it must not.
+            if _db_run_id:
+                try:
+                    from backend.db import use_db, get_db
+                    if use_db():
+                        from backend.db.models import Run as RunModel
+                        db = next(get_db())
+                        try:
+                            db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
+                            if db_run:
+                                db_run.status = run.status.value
+                                db_run.result_summary = run._summary()
+                                db.commit()
+                            from backend.audit import log_action
+                            log_action(db, db_run.org_id if db_run else None, None,
+                                       "complete_run", "run", _db_run_id,
+                                       detail={"status": run.status.value})
+                        finally:
+                            db.close()
+                except Exception as _db_exc:  # noqa: BLE001 — status mirror must not mask the run outcome
+                    logger.warning("REQ-582 DB status update failed: %s", _db_exc, exc_info=True)
             # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
             # raises, bounded by its own timeout. An immediate report download gets the
             # deterministic fallback finalize() set; the richer narrative overwrites it seconds
             # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
-        # Update DB run status on completion (secondary status mirror; the durable trace above is
-        # already saved — attach_narrative_async never raises, so this always runs after it).
-        if _db_run_id:
-            from backend.db import use_db, get_db
-            if use_db():
-                from backend.db.models import Run as RunModel
-                db = next(get_db())
-                try:
-                    db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
-                    if db_run:
-                        db_run.status = run.status.value
-                        db_run.result_summary = run._summary()
-                        db.commit()
-                    from backend.audit import log_action
-                    log_action(db, db_run.org_id if db_run else None, None,
-                               "complete_run", "run", _db_run_id,
-                               detail={"status": run.status.value})
-                finally:
-                    db.close()
 
     asyncio.get_event_loop().create_task(_run_and_trace())
 
