@@ -234,7 +234,7 @@ async def _call_ai_with_retries(call_fn, run, step_idx):
                 return None, exc  # non-transient, or retries exhausted
             delay = AI_CALL_RETRY_BASE_S * (2 ** _ai_try)
             logger.warning(
-                "Step %d AI call transient error (attempt %d/%d): %s — retrying in %.1fs",
+                "Step %d AI call transient error (try %d of up to %d): %s — retrying in %.1fs",
                 step_idx + 1, _ai_try + 1, AI_CALL_MAX_RETRIES + 1, exc, delay)
             waited = 0.0
             while waited < delay and not run.abort_requested:
@@ -739,7 +739,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         max_completion_tokens=500, timeout=60,
                     )
                     if r.status_code != 200:
-                        logger.error("Platform API error %d: %s", r.status_code, r.text[:500])
+                        # REQ-579: WARNING not ERROR — a non-200 here may be a TRANSIENT 5xx
+                        # that the retry loop absorbs (REQ-579). Logging ERROR would spam alerts
+                        # for calls that ultimately SUCCEED. The body is still captured; the
+                        # call site logs ERROR only when the run actually aborts.
+                        logger.warning("Platform API non-200 %d: %s", r.status_code, r.text[:500])
                     r.raise_for_status()
                     return r.json()
 

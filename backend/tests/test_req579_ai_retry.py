@@ -216,6 +216,27 @@ def test_backoff_loop_chunks_the_full_delay(monkeypatch):
     assert len(chunks) == 4 and abs(sum(chunks) - 1.0) < 1e-9   # 0.25 * 4 == 1.0, no drift
 
 
+def test_backoff_loop_fractional_base_no_drift(monkeypatch):
+    """REQ-579: prove the drift-free accounting for a NON-integer base. base=1.1 →
+    delay 1.1 must be slept as 0.25*4 + 0.1 = exactly 1.1 (a naive `waited += 0.25` would
+    stop at 1.0 after 4 chunks and never sleep the 0.1 remainder)."""
+    monkeypatch.setattr(ao, "AI_CALL_RETRY_BASE_S", 1.1)
+    chunks = _mock_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def fn():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _HTTPError(500)
+        return {"ok": True}
+
+    data, exc = _run(_call_ai_with_retries(fn, _FakeRun(), 0))
+    assert data == {"ok": True} and exc is None
+    assert len(chunks) == 5                       # 0.25,0.25,0.25,0.25,0.10
+    assert abs(sum(chunks) - 1.1) < 1e-9          # exact total, no drift
+    assert abs(chunks[-1] - 0.1) < 1e-9           # fractional remainder slept
+
+
 def test_backoff_loop_breaks_early_on_abort(monkeypatch):
     """Abort set DURING the backoff wait → the chunked loop stops after the current chunk
     (one sleep, not four) and the run reports an abort."""
