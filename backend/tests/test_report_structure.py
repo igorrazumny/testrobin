@@ -195,7 +195,10 @@ def test_req581_no_action_row():
     with doc as p:
         txt = "\n".join((pg.extract_text() or "") for pg in p.pages)
     appendix = txt.split("Appendix", 1)[1]
-    assert "Action" not in appendix                    # the truncated Action row is gone
+    # the truncated "Action" ROW is gone — check for the row LABEL specifically (not a bare
+    # substring, which a user instruction could legitimately contain)
+    assert not any(l.strip().startswith("Action") for l in appendix.splitlines()), \
+        "no 'Action' row label should remain"
     assert re.sub(r"\s+", " ", instr) in re.sub(r"\s+", " ", txt)   # full instruction present
 
 

@@ -146,17 +146,21 @@ def _meta_table(pdf, record):
 
 
 def _step_section(pdf, step):
-    if pdf.get_y() > 220:
-        pdf.add_page()
     pdf.set_font(_F, "B", 12)
-    pdf.set_text_color(0, 0, 0)
     # REQ-573: heading = the user's ORIGINAL text (user_text), falling back to the compiled
     # intent. REQ-581: WRAP the FULL instruction with multi_cell (was REQ-576 _fit-ellipsized
     # to one line, which cut a long step mid-sentence). The full text is what a Pharma auditor
     # needs; multi_cell wraps across lines so it never overflows the page.
     _label = getattr(step, "user_text", "") or step.intent or "Unknown"
-    pdf.multi_cell(0, 8, _s(f"Step {step.step_number}: {_label}"),
-                   new_x="LMARGIN", new_y="NEXT")
+    heading = _s(f"Step {step.step_number}: {_label}")
+    # REQ-581: the heading now WRAPS to multiple lines — estimate its rendered height (dry-run
+    # line count) and start a NEW page if the heading plus a little of its detail wouldn't fit,
+    # so a step isn't orphaned with its heading split awkwardly at the very bottom of a page.
+    n_lines = max(1, len(pdf.multi_cell(0, 8, heading, dry_run=True, output="LINES")))
+    if pdf.get_y() + n_lines * 8 + 30 > pdf.h - pdf.b_margin:
+        pdf.add_page()
+    pdf.set_text_color(0, 0, 0)
+    pdf.multi_cell(0, 8, heading, new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 
     cw = [40, 125]
