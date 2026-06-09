@@ -220,6 +220,10 @@ def _execution_overview(pdf, record):
     deterministic fallback inline. report.py stays a PURE renderer — it never calls a model."""
     text = (getattr(record, "execution_summary", "") or "").strip()
     if not text:
+        # NOTE: this inline fallback duplicates EvidenceRecord._fallback_summary /
+        # _status_counts (same status buckets). It exists only for old/empty records (normal
+        # records carry execution_summary from finalize). Keep the buckets here in sync with
+        # evidence.EvidenceRecord._status_counts if either changes.
         total = len(record.steps)
         passed = sum(1 for s in record.steps if s.actual_status in ("done", "passed"))
         failed = sum(1 for s in record.steps if s.actual_status in ("failed", "element_not_found"))

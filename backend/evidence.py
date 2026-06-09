@@ -245,7 +245,9 @@ class EvidenceRecord:
             text = (resp.json()["choices"][0]["message"]["content"] or "").strip()
             return text or fallback
         except Exception as exc:
-            logger.warning("REQ-582 overview generation failed, using fallback: %s", exc)
+            # exc_info=True: the provider/response shape can drift (KeyError etc.) — keep the
+            # traceback so a 100%-fallback regression is debuggable, not silent.
+            logger.warning("REQ-582 overview generation failed, using fallback: %s", exc, exc_info=True)
             return fallback
 
     def to_dict(self) -> dict:
