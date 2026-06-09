@@ -1086,11 +1086,21 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
             # this push would stall the dashboard's "running" spinner for that whole time.
-            push_run_event(run_id)
+            # Failure isolation: each side-effecting finalize step is independently guarded,
+            # so a failure in one (e.g. the SSE push) can NEVER skip the durable trace persistence,
+            # the DB-status update, or the narrative below. Losing the audit trace is the worst
+            # outcome here, so save_trace must run regardless of what came before it.
+            try:
+                push_run_event(run_id)
+            except Exception as _exc:  # noqa: BLE001 — a notify failure must not block persistence
+                logger.warning("REQ-040 push_run_event failed: %s", _exc, exc_info=True)
             # REQ-582: persist the durable run trace IMMEDIATELY — BEFORE the up-to-30s
             # narrative window — so a SIGTERM/crash during narrative generation can't lose it. The
             # narrative lives on `record`, not `run`, so the trace content is identical either way.
-            save_trace(run.to_dict())
+            try:
+                save_trace(run.to_dict())
+            except Exception as _exc:  # noqa: BLE001 — log loudly but still run the DB + narrative steps
+                logger.error("REQ-582 save_trace failed: %s", _exc, exc_info=True)
             # REQ-582: update the DB run status BEFORE the narrative window too, so a page
             # refresh during the up-to-30s narrative sees "done", not a stale "running" (same
             # durability rationale as save_trace). Wrapped so a status-mirror failure can never
