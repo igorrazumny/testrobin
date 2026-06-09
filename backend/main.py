@@ -998,6 +998,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             "error": result.error,
             "started_at": result.started_at,
             "finished_at": result.finished_at,
+            # REQ-582: route the agent's per-step done(summary) observation into the evidence.
+            "step_summary": (result.result_data or {}).get("step_summary", ""),
         }
         # Preserve extension evidence (screenshots, DOM) if available
         if result.result_data:
@@ -1081,28 +1083,55 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                                     on_step_complete=_on_step_complete)
         finally:
             record.finalize()
-            # REQ-040: terminal state — notify SSE subscribers so the
-            # event_stream loop can break and close the connection.
-            push_run_event(run_id)
-        save_trace(run.to_dict())
-        # Update DB run status on completion
-        if _db_run_id:
-            from backend.db import use_db, get_db
-            if use_db():
-                from backend.db.models import Run as RunModel
-                db = next(get_db())
+            # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
+            # done immediately. The narrative below is a ~2-15s model call; running it before
+            # this push would stall the dashboard's "running" spinner for that whole time.
+            # Failure isolation: each side-effecting finalize step is independently guarded,
+            # so a failure in one (e.g. the SSE push) can NEVER skip the durable trace persistence,
+            # the DB-status update, or the narrative below. Losing the audit trace is the worst
+            # outcome here, so save_trace must run regardless of what came before it.
+            try:
+                push_run_event(run_id)
+            except Exception as _exc:  # noqa: BLE001 — a notify failure must not block persistence
+                logger.warning("REQ-040 push_run_event failed: %s", _exc, exc_info=True)
+            # REQ-582: persist the durable run trace IMMEDIATELY — BEFORE the up-to-30s
+            # narrative window — so a SIGTERM/crash during narrative generation can't lose it. The
+            # narrative lives on `record`, not `run`, so the trace content is identical either way.
+            try:
+                save_trace(run.to_dict())
+            except Exception as _exc:  # noqa: BLE001 — log loudly but still run the DB + narrative steps
+                logger.error("REQ-582 save_trace failed: %s", _exc, exc_info=True)
+            # REQ-582: update the DB run status BEFORE the narrative window too, so a page
+            # refresh during the up-to-30s narrative sees "done", not a stale "running" (same
+            # durability rationale as save_trace). Wrapped so a status-mirror failure can never
+            # mask the run's real outcome, skip the narrative, or crash the finalize task — it was
+            # previously after the finally where an error propagated; in the finally it must not.
+            if _db_run_id:
                 try:
-                    db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
-                    if db_run:
-                        db_run.status = run.status.value
-                        db_run.result_summary = run._summary()
-                        db.commit()
-                    from backend.audit import log_action
-                    log_action(db, db_run.org_id if db_run else None, None,
-                               "complete_run", "run", _db_run_id,
-                               detail={"status": run.status.value})
-                finally:
-                    db.close()
+                    from backend.db import use_db, get_db
+                    if use_db():
+                        from backend.db.models import Run as RunModel
+                        db = next(get_db())
+                        try:
+                            db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
+                            if db_run:
+                                db_run.status = run.status.value
+                                db_run.result_summary = run._summary()
+                                db.commit()
+                            from backend.audit import log_action
+                            log_action(db, db_run.org_id if db_run else None, None,
+                                       "complete_run", "run", _db_run_id,
+                                       detail={"status": run.status.value})
+                        finally:
+                            db.close()
+                except Exception as _db_exc:  # noqa: BLE001 — status mirror must not mask the run outcome
+                    logger.warning("REQ-582 DB status update failed: %s", _db_exc, exc_info=True)
+            # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
+            # raises, bounded by its own timeout. An immediate report download gets the
+            # deterministic fallback finalize() set; the richer narrative overwrites it seconds
+            # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
+            # narrative is in the PDF with no extra save.
+            await record.attach_narrative_async()
 
     asyncio.get_event_loop().create_task(_run_and_trace())
 

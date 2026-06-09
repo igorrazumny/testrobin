@@ -86,6 +86,7 @@ def generate_report(record: EvidenceRecord) -> bytes:
     pdf.set_text_color(0, 0, 0)
     pdf.cell(0, 10, "Execution Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
+    _execution_overview(pdf, record)   # REQ-582: verbal overview of the whole test set
     _summary_table(pdf, record)
 
     # REQ-573: Appendix — per-step evidence (text + before/after screenshots), labeled with
@@ -210,6 +211,22 @@ def _step_section(pdf, step):
         pdf.multi_cell(0, 6, _s(f"HITL: {step.hitl_intervention}"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
     pdf.ln(6)
+
+
+def _execution_overview(pdf, record):
+    """REQ-582: the VERBAL OVERVIEW of the whole test set, rendered above the counts table.
+    Uses the stored record.execution_summary (set at finalize — a model-written narrative or
+    the deterministic fallback). NEVER blank: for an old/empty record it reuses the record's OWN
+    deterministic fallback (no duplicated bucketing here, so the counts can never drift from
+    EvidenceRecord._status_counts). report.py stays a PURE renderer — _fallback_summary is pure
+    string formatting on the record state, never a model call (single source of truth)."""
+    text = (getattr(record, "execution_summary", "") or "").strip()
+    if not text and hasattr(record, "_fallback_summary"):
+        text = record._fallback_summary()
+    pdf.set_font(_F, "", 10)
+    pdf.set_text_color(0, 0, 0)
+    pdf.multi_cell(0, 6, _s(text or ""), new_x="LMARGIN", new_y="NEXT")  # wraps; never overflows
+    pdf.ln(3)
 
 
 def _summary_table(pdf, record):

@@ -826,6 +826,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     if result == "pass":
                         _record_step(run, step_idx, step_text[:40], tool_args,
                                      StepStatus.PASSED, on_step_complete, last_screenshot_b64, reasoning,
+                                     extra={"step_summary": summary},  # REQ-582
                                      verification_method="agent_done_pass",
                                      marker_screenshot_b64=None)
                         completed_history.append(f"Step {step_idx + 1}: {step_text} -> PASS")
@@ -833,6 +834,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         break
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
+                                 extra={"step_summary": summary},  # REQ-582
                                  verification_method="agent_done_fail",
                                  marker_screenshot_b64=None)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
@@ -844,6 +846,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
+                                 extra={"step_summary": tool_args.get("reason", "")},  # REQ-582
                                  verification_method="agent_stuck",
                                  marker_screenshot_b64=None)
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
