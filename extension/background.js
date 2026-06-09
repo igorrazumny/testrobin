@@ -22,6 +22,7 @@ const MARKER_TIMEOUT_MS = 2000;
 let ws = null;
 let sessionId = crypto.randomUUID();
 let intentionalDisconnect = false;
+let _connecting = false;  // REQ-580: guards the async window inside connect() (see connect())
 
 // REQ-062: per-run window ownership. Both null between runs.
 let testWindowId = null;
@@ -46,10 +47,23 @@ async function getWsUrl() {
 
 async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
+  // REQ-580: a SECOND, synchronous guard. connect() `await`s getWsUrl() BEFORE it assigns
+  // `ws`, so without this two near-simultaneous callers (e.g. the REQ-578 reconnect kick
+  // firing on every send while the socket is briefly CLOSED) could both pass the readyState
+  // guard above during the await and each create a WebSocket -> duplicate competing
+  // connections. The flag is set before the await and cleared in finally once `ws` is
+  // assigned (or on failure), after which the readyState guard covers subsequent callers.
+  if (_connecting) return;
+  _connecting = true;
   intentionalDisconnect = false;
 
-  const url = await getWsUrl();
-  ws = new WebSocket(url);
+  let url;
+  try {
+    url = await getWsUrl();
+    ws = new WebSocket(url);
+  } finally {
+    _connecting = false;
+  }
 
   ws.onopen = () => {
     console.log("[TestRobin] Connected to backend");
@@ -82,7 +96,19 @@ async function connect() {
             const win = await chrome.windows.create({
               url: "about:blank",
               focused: true,
-              type: "normal",
+              // REQ-580: create the test window as a POPUP (app-style, no tab strip), NOT a
+              // normal browser window. On a MANAGED corporate Chrome, an enterprise
+              // merge/consolidate-windows policy moves a new NORMAL window's tab into the
+              // user's main window, leaving ours empty -> Chrome auto-closes it ->
+              // onRemoved -> run aborts (confirmed via chrome.windows.getAll diagnostic on
+              // the work laptop: the test tab was found sitting in the main window). A popup
+              // is treated as a separate app and is left alone by that policy. Explicit
+              // 1280x1024 (matches SCREENSHOT_MAX_EDGE=1280, desktop-class viewport so target
+              // pages don't hit responsive/mobile breakpoints) instead of Chrome's variable
+              // default popup size.
+              type: "popup",
+              width: 1280,
+              height: 1024,
             });
             testWindowId = win.id;
             const tab = (win.tabs && win.tabs[0]) || null;
