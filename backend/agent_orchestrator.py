@@ -181,6 +181,38 @@ except ValueError:
 
 logger.info("REQ-578: capture re-request attempts=%d", CAPTURE_RETRIES)
 
+# REQ-579: retry the model API call on TRANSIENT errors (5xx / timeout / connection drop)
+# instead of aborting the whole run on the first blip. A single OpenAI 500 used to kill a
+# 32-step run (run 79519592, step 9). Non-transient (4xx) still fails fast.
+try:
+    AI_CALL_MAX_RETRIES = max(0, int(os.getenv("AGENT_AI_CALL_MAX_RETRIES", "3")))
+except ValueError:
+    logger.warning("REQ-579: invalid AGENT_AI_CALL_MAX_RETRIES=%r; defaulting to 3",
+                   os.getenv("AGENT_AI_CALL_MAX_RETRIES"))
+    AI_CALL_MAX_RETRIES = 3
+try:
+    AI_CALL_RETRY_BASE_S = max(0.0, float(os.getenv("AGENT_AI_CALL_RETRY_BASE_S", "2")))
+except ValueError:
+    logger.warning("REQ-579: invalid AGENT_AI_CALL_RETRY_BASE_S=%r; defaulting to 2.0",
+                   os.getenv("AGENT_AI_CALL_RETRY_BASE_S"))
+    AI_CALL_RETRY_BASE_S = 2.0
+
+logger.info("REQ-579: AI-call transient-retry attempts=%d base=%.1fs",
+            AI_CALL_MAX_RETRIES, AI_CALL_RETRY_BASE_S)
+
+
+def _is_transient_ai_error(exc):
+    """REQ-579: True if the model-API error is worth retrying — HTTP 5xx, or a network-layer
+    timeout / connection drop. 4xx (auth, bad request, content policy) and parse errors are
+    NOT transient (retrying can't help) → fail fast. Duck-typed (status code + exception class
+    name) so we don't hard-depend on the requests / urllib3 exception classes here."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return status >= 500
+    name = type(exc).__name__.lower()
+    return any(k in name for k in ("timeout", "connection", "connectionreset", "protocolerror"))
+
 
 def _frames_match(b64_a, b64_b) -> bool:
     """REQ-575: True if two downscaled frames are the same UP TO a small pixel-fraction
@@ -668,25 +700,60 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     break
 
                 # Call the model on the FULL accumulated conversation.
-                try:
-                    def _call_ai():
-                        r = _provider_call_chat(
-                            "agent", messages, tools=TOOLS,
-                            max_completion_tokens=500, timeout=60,
-                        )
-                        if r.status_code != 200:
-                            logger.error("Platform API error %d: %s", r.status_code, r.text[:500])
-                        r.raise_for_status()
-                        return r.json()
-                    data = await asyncio.to_thread(_call_ai)
-                except Exception as exc:
-                    logger.error("Step %d AI call failed: %s", step_idx + 1, exc)
-                    _record_step(run, step_idx, "ai_error", {"error": str(exc)},
+                def _call_ai():
+                    r = _provider_call_chat(
+                        "agent", messages, tools=TOOLS,
+                        max_completion_tokens=500, timeout=60,
+                    )
+                    if r.status_code != 200:
+                        logger.error("Platform API error %d: %s", r.status_code, r.text[:500])
+                    r.raise_for_status()
+                    return r.json()
+
+                # REQ-579: retry TRANSIENT upstream errors (5xx / timeout / connection drop)
+                # with bounded exponential backoff instead of aborting the whole run on the
+                # first blip. 4xx / parse errors still fail fast.
+                data = None
+                ai_exc = None
+                for _ai_try in range(AI_CALL_MAX_RETRIES + 1):
+                    if run.abort_requested:
+                        break
+                    try:
+                        data = await asyncio.to_thread(_call_ai)
+                        ai_exc = None
+                        break
+                    except Exception as exc:
+                        ai_exc = exc
+                        if _is_transient_ai_error(exc) and _ai_try < AI_CALL_MAX_RETRIES:
+                            delay = AI_CALL_RETRY_BASE_S * (2 ** _ai_try)
+                            logger.warning(
+                                "Step %d AI call transient error (attempt %d/%d): %s — retrying in %.1fs",
+                                step_idx + 1, _ai_try + 1, AI_CALL_MAX_RETRIES + 1, exc, delay)
+                            # Interruptible wait: poll abort so a user stop doesn't sit out the backoff.
+                            waited = 0.0
+                            while waited < delay and not run.abort_requested:
+                                await asyncio.sleep(min(0.25, delay - waited))
+                                waited += 0.25
+                            continue
+                        break  # non-transient, or retries exhausted
+
+                if data is None:
+                    if run.abort_requested:
+                        _pad_remaining_steps(
+                            run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                            verification_method="aborted_by_user")
+                        run.status = RunStatus.ABORTED
+                        run.status_message = "Stopped by user"
+                        step_done = True
+                        break
+                    logger.error("Step %d AI call failed after %d attempt(s): %s",
+                                 step_idx + 1, AI_CALL_MAX_RETRIES + 1, ai_exc)
+                    _record_step(run, step_idx, "ai_error", {"error": str(ai_exc)},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
                                  verification_method="ai_error")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
-                    run.status_message = f"AI call failed: {exc}"
+                    run.status_message = f"AI call failed: {ai_exc}"
                     step_done = True
                     break
 
