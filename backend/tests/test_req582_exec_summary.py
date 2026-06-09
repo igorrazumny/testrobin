@@ -103,6 +103,38 @@ def test_narrative_uses_model_text_when_available(monkeypatch):
     assert rec.generate_execution_summary_narrative() == "The survey was completed successfully."
 
 
+def test_narrative_prompt_conveys_failure_and_passes_kwargs(monkeypatch):
+    """REQ-582: the provider is called with the bounded kwargs, and a FAILED run's prompt
+    states the failure (so the model can't be steered to claim success)."""
+    monkeypatch.setenv("TESTROBIN_GENERATE_OVERVIEW", "true")
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    def _capture(role, messages, **kwargs):
+        captured["messages"] = messages
+        captured["kwargs"] = kwargs
+        return _Resp()
+
+    monkeypatch.setattr(inference_provider, "call_chat", _capture)
+    rec = _rec([{"n": 1, "text": "Navigate", "status": "done"},
+                {"n": 2, "text": "Click submit", "status": "failed", "summary": "button not found"}],
+               overall="failed")
+    rec.generate_execution_summary_narrative()
+    # provider contract: bounded output + timeout
+    assert captured["kwargs"].get("max_completion_tokens") == 200
+    assert "timeout" in captured["kwargs"]
+    # the prompt for a FAILED run conveys the failure
+    user = captured["messages"][-1]["content"]
+    assert "failed" in user.lower()
+    assert "Overall result: failed" in user
+
+
 def test_step_summary_plumbed_into_evidence():
     rec = EvidenceRecord("r", "T", "f")
     rec.add_step_evidence(

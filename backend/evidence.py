@@ -160,8 +160,8 @@ class EvidenceRecord:
             else:
                 self.overall_status = "mixed"
 
-            logger.info("Evidence record %s finalized: %s (%d steps)",
-                        self.run_id, self.overall_status, len(self.steps))
+        logger.info("Evidence record %s finalized: %s (%d steps)",
+                    self.run_id, self.overall_status, len(self.steps))
 
         # REQ-582: always set a deterministic execution-summary fallback so the report is never
         # blank. The rich model-written narrative is generated separately (in a thread, by the
