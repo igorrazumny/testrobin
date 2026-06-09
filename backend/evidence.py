@@ -1,5 +1,6 @@
 """TestRobin Evidence Recorder — captures step-level execution evidence."""
 
+import asyncio
 import base64
 import hashlib
 import logging
@@ -259,6 +260,24 @@ class EvidenceRecord:
             # traceback so a 100%-fallback regression is debuggable, not silent.
             logger.warning("REQ-582 overview generation failed, using fallback: %s", exc, exc_info=True)
             return fallback
+
+    async def attach_narrative_async(self, timeout: float = 30.0) -> None:
+        """REQ-582: generate the model narrative in a worker thread and store it on
+        execution_summary — best-effort. NEVER raises and NEVER blocks the event loop longer than
+        `timeout`: the synchronous provider call runs via asyncio.to_thread under asyncio.wait_for,
+        and any failure/timeout leaves the deterministic fallback finalize() already set. The
+        caller (run finalize) can therefore ALWAYS proceed to persist the trace afterwards.
+
+        Note: wait_for cancels the AWAIT on timeout; the worker thread may run on to its own
+        call_chat timeout (15.0s) and is then discarded — it never mutates the record. Extracted
+        from main.py so this guard is unit-testable (backend.main isn't importable in the minimal
+        test env; this method is)."""
+        try:
+            self.execution_summary = await asyncio.wait_for(
+                asyncio.to_thread(self.generate_execution_summary_narrative),
+                timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 — narrative is best-effort, must never break finalize
+            logger.warning("REQ-582 narrative attach failed, keeping fallback: %s", exc, exc_info=True)
 
     def to_dict(self) -> dict:
         return {

@@ -1087,23 +1087,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # done immediately. The narrative below is a ~2-15s model call; running it before
             # this push would stall the dashboard's "running" spinner for that whole time.
             push_run_event(run_id)
-            # REQ-582: generate the verbal execution-summary narrative in a THREAD so the
-            # blocking model call never stalls the event loop. finalize() already set a
-            # deterministic fallback, so a failure here just keeps that — best-effort. It runs
-            # AFTER the SSE push: an immediate report download gets the fallback, the richer
-            # narrative overwrites record.execution_summary a few seconds later (no UI impact).
+            # REQ-582: attach the verbal execution-summary narrative AFTER the SSE push. The
+            # method is best-effort, never raises, and is bounded by its own timeout, so the
+            # save_trace below always runs. An immediate report download gets the deterministic
+            # fallback finalize() set; the richer narrative overwrites it seconds later.
             # Persistence: /reports/{run_id} reads this SAME live record from active_evidence, so
-            # the narrative is in the PDF with no extra save. save_trace() below persists the run
-            # trace (replay), which never carried evidence — the record is in-memory by design,
-            # exactly as long-lived as the rest of the evidence (screenshots, step statuses).
-            # wait_for(30) caps a misbehaving provider socket so a hung thread can't block
-            # save_trace / run completion (call_chat already passes timeout=15.0; this is 2x slack).
-            try:
-                record.execution_summary = await asyncio.wait_for(
-                    asyncio.to_thread(record.generate_execution_summary_narrative),
-                    timeout=30.0)
-            except Exception as _exc:  # noqa: BLE001 — never let the summary break the run
-                logger.warning("REQ-582 narrative thread failed: %s", _exc, exc_info=True)
+            # the narrative is in the PDF with no extra save. save_trace() persists the run trace
+            # (replay), which never carried evidence — the record is in-memory by design.
+            await record.attach_narrative_async()
         save_trace(run.to_dict())
         # Update DB run status on completion
         if _db_run_id:

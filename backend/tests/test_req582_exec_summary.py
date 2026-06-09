@@ -172,8 +172,38 @@ def test_sse_push_precedes_narrative_generation_in_run_finally():
     start = text.index("async def _run_and_trace")
     region = text[start:start + 2000]
     i_push = region.index("push_run_event(run_id)")
-    i_narr = region.index("generate_execution_summary_narrative")
-    assert i_push < i_narr, "push_run_event(run_id) must precede the narrative generation in _run_and_trace"
+    i_narr = region.index("attach_narrative_async")
+    assert i_push < i_narr, "push_run_event(run_id) must precede attach_narrative_async in _run_and_trace"
+
+
+def test_attach_narrative_async_never_raises_on_gen_error():
+    """REQ-582: attach_narrative_async must NOT propagate a provider error — the run finalize
+    relies on it returning so it can persist the trace. Tested directly on the record (backend.main
+    isn't importable in the minimal env; this guard is now a record method so it IS testable)."""
+    import asyncio as _aio
+    rec = _rec([{"n": 1, "status": "done"}])
+    rec.finalize()  # sets the deterministic fallback
+    fallback = rec.execution_summary
+
+    def _boom():
+        raise RuntimeError("provider exploded")
+
+    rec.generate_execution_summary_narrative = _boom
+    _aio.run(rec.attach_narrative_async(timeout=5))  # must NOT raise
+    assert rec.execution_summary == fallback  # kept the fallback, never crashed finalize
+
+
+def test_attach_narrative_async_timeout_keeps_fallback():
+    """REQ-582: a hung provider must not block the run — wait_for fires and the fallback is
+    kept (the late thread result is discarded), so the caller proceeds to save_trace."""
+    import asyncio as _aio
+    import time as _time
+    rec = _rec([{"n": 1, "status": "done"}])
+    rec.finalize()
+    fallback = rec.execution_summary
+    rec.generate_execution_summary_narrative = lambda: (_time.sleep(0.3) or "late narrative")
+    _aio.run(rec.attach_narrative_async(timeout=0.05))  # wait_for fires before the thread returns
+    assert rec.execution_summary == fallback  # the timed-out narrative did NOT overwrite it
 
 
 def test_narrative_prompt_caps_pathological_step_text(monkeypatch):

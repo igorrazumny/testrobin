@@ -216,25 +216,16 @@ def _step_section(pdf, step):
 def _execution_overview(pdf, record):
     """REQ-582: the VERBAL OVERVIEW of the whole test set, rendered above the counts table.
     Uses the stored record.execution_summary (set at finalize — a model-written narrative or
-    the deterministic fallback). NEVER blank: for an old/empty record it computes the same
-    deterministic fallback inline. report.py stays a PURE renderer — it never calls a model."""
+    the deterministic fallback). NEVER blank: for an old/empty record it reuses the record's OWN
+    deterministic fallback (no duplicated bucketing here, so the counts can never drift from
+    EvidenceRecord._status_counts). report.py stays a PURE renderer — _fallback_summary is pure
+    string formatting on the record state, never a model call (single source of truth)."""
     text = (getattr(record, "execution_summary", "") or "").strip()
-    if not text:
-        # NOTE: this inline fallback duplicates EvidenceRecord._fallback_summary /
-        # _status_counts (same status buckets). It exists only for old/empty records (normal
-        # records carry execution_summary from finalize). Keep the buckets here in sync with
-        # evidence.EvidenceRecord._status_counts if either changes.
-        total = len(record.steps)
-        passed = sum(1 for s in record.steps if s.actual_status in ("done", "passed"))
-        failed = sum(1 for s in record.steps if s.actual_status in ("failed", "element_not_found"))
-        errors = sum(1 for s in record.steps if s.actual_status == "error")
-        skipped = sum(1 for s in record.steps if s.actual_status == "skipped")
-        text = (f"Executed {total} step{'s' if total != 1 else ''}: {passed} passed, "
-                f"{failed} failed, {errors} errored, {skipped} skipped. "
-                f"Overall status: {record.overall_status}.")
+    if not text and hasattr(record, "_fallback_summary"):
+        text = record._fallback_summary()
     pdf.set_font(_F, "", 10)
     pdf.set_text_color(0, 0, 0)
-    pdf.multi_cell(0, 6, _s(text), new_x="LMARGIN", new_y="NEXT")  # wraps; never overflows
+    pdf.multi_cell(0, 6, _s(text or ""), new_x="LMARGIN", new_y="NEXT")  # wraps; never overflows
     pdf.ln(3)
 
 
