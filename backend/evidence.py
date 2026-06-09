@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import logging
+import os
 import time
 
 logger = logging.getLogger("testrobin")
@@ -16,7 +17,7 @@ class StepEvidence:
                  "before_screenshot", "after_screenshot", "marker_screenshot",
                  "before_dom_summary", "after_dom_summary",
                  "started_at", "finished_at",
-                 "screenshot_hashes", "hitl_intervention")
+                 "screenshot_hashes", "hitl_intervention", "step_summary")
 
     def __init__(self, step_number: int):
         self.step_number = step_number
@@ -43,6 +44,9 @@ class StepEvidence:
         self.finished_at = None
         self.screenshot_hashes = {}  # {"before": sha256, "after": sha256}
         self.hitl_intervention = None  # None or {"decision": "confirm"/"skip"/"take_over"}
+        # REQ-582: the agent's own per-step observation from done(summary="what happened").
+        # Audit-grade input for the run-level execution-summary narrative.
+        self.step_summary = ""
 
     def to_dict(self) -> dict:
         return {
@@ -64,6 +68,7 @@ class StepEvidence:
             "finished_at": self.finished_at,
             "screenshot_hashes": self.screenshot_hashes,
             "hitl_intervention": self.hitl_intervention,
+            "step_summary": self.step_summary,
         }
 
 
@@ -79,6 +84,10 @@ class EvidenceRecord:
         self.executed_by = "TestRobin Agent v0.1.0"
         self.steps: list[StepEvidence] = []
         self.overall_status = "pending"
+        # REQ-582: a verbal overview of the WHOLE test set for the PDF Execution Summary.
+        # Set to a deterministic fallback at finalize(); the rich model-written narrative is
+        # generated in a background thread by the caller and overwrites it (best-effort).
+        self.execution_summary = ""
 
     def add_step_evidence(self, step: dict, result_data: dict) -> StepEvidence:
         """Record evidence for a completed step.
@@ -96,6 +105,8 @@ class EvidenceRecord:
         ev.target = step.get("target", "")
         ev.value = step.get("value")
         ev.expected_result = step.get("expected_result", "")
+        # REQ-582: the agent's own per-step observation, routed via result_data (done summary).
+        ev.step_summary = result_data.get("step_summary", "")
         ev.started_at = result_data.get("started_at", time.time())
         ev.finished_at = result_data.get("finished_at", time.time())
 
@@ -134,24 +145,108 @@ class EvidenceRecord:
         self.finished_at = time.time()
         if not self.steps:
             self.overall_status = "no_steps"
-            return
-
-        statuses = [s.actual_status for s in self.steps]
-        if all(s in ("done", "passed", "skipped") for s in statuses):
-            # All done/passed, or some skipped (remaining after agent done)
-            if any(s in ("done", "passed") for s in statuses):
-                self.overall_status = "passed"
-            else:
-                self.overall_status = "no_steps"
-        elif any(s == "error" for s in statuses):
-            self.overall_status = "error"
-        elif any(s in ("failed", "element_not_found") for s in statuses):
-            self.overall_status = "failed"
         else:
-            self.overall_status = "mixed"
+            statuses = [s.actual_status for s in self.steps]
+            if all(s in ("done", "passed", "skipped") for s in statuses):
+                # All done/passed, or some skipped (remaining after agent done)
+                if any(s in ("done", "passed") for s in statuses):
+                    self.overall_status = "passed"
+                else:
+                    self.overall_status = "no_steps"
+            elif any(s == "error" for s in statuses):
+                self.overall_status = "error"
+            elif any(s in ("failed", "element_not_found") for s in statuses):
+                self.overall_status = "failed"
+            else:
+                self.overall_status = "mixed"
 
-        logger.info("Evidence record %s finalized: %s (%d steps)",
-                    self.run_id, self.overall_status, len(self.steps))
+            logger.info("Evidence record %s finalized: %s (%d steps)",
+                        self.run_id, self.overall_status, len(self.steps))
+
+        # REQ-582: always set a deterministic execution-summary fallback so the report is never
+        # blank. The rich model-written narrative is generated separately (in a thread, by the
+        # caller via generate_execution_summary_narrative) and overwrites this best-effort.
+        self.execution_summary = self._fallback_summary()
+
+    def _status_counts(self):
+        """REQ-582: status buckets IDENTICAL to report._summary_table (so the overview/fallback
+        counts match the counts table). Returns (total, passed, failed, errors, skipped)."""
+        total = len(self.steps)
+        passed = sum(1 for s in self.steps if s.actual_status in ("done", "passed"))
+        failed = sum(1 for s in self.steps if s.actual_status in ("failed", "element_not_found"))
+        errors = sum(1 for s in self.steps if s.actual_status == "error")
+        skipped = sum(1 for s in self.steps if s.actual_status == "skipped")
+        return total, passed, failed, errors, skipped
+
+    def _fallback_summary(self) -> str:
+        """REQ-582: deterministic one-line overview used when the model narrative is disabled
+        or unavailable. Never empty."""
+        total, passed, failed, errors, skipped = self._status_counts()
+        return (f"Executed {total} step{'s' if total != 1 else ''}: {passed} passed, "
+                f"{failed} failed, {errors} errored, {skipped} skipped. "
+                f"Overall status: {self.overall_status}.")
+
+    def generate_execution_summary_narrative(self) -> str:
+        """REQ-582: a ~2-4 sentence model-written overview of the WHOLE test set, grounded in the
+        actual steps + outcomes. BEST-EFFORT — returns the deterministic fallback if generation
+        is disabled (env TESTROBIN_GENERATE_OVERVIEW=false) or fails. SYNCHRONOUS (a blocking
+        provider call) — the caller MUST invoke it from a thread (asyncio.to_thread) so it never
+        blocks the event loop."""
+        fallback = self._fallback_summary()
+        if os.getenv("TESTROBIN_GENERATE_OVERVIEW", "true").lower() in ("false", "0", "no"):
+            return fallback
+        if not self.steps:
+            return fallback
+        total, passed, failed, errors, skipped = self._status_counts()
+        # Token budget: prioritize the most informative steps — failures first, then the last
+        # few (the outcome), then the rest; cap at 12; render in step order for readability.
+        def _score(idx_step):
+            i, s = idx_step
+            sc = 1
+            if s.actual_status in ("failed", "element_not_found", "error"):
+                sc += 10
+            if i >= len(self.steps) - 3:
+                sc += 2
+            return sc
+        ranked = sorted(enumerate(self.steps), key=_score, reverse=True)[:12]
+        chosen = sorted((s for _, s in ranked), key=lambda s: s.step_number)
+        lines = []
+        for s in chosen:
+            line = f"- Step {s.step_number}: {(s.user_text or s.intent or '').strip()} -> {s.actual_status}"
+            if s.step_summary:
+                line += f" (note: {s.step_summary.strip()})"
+            lines.append(line)
+        step_list = "\n".join(lines)
+        system = (
+            "You are a regulatory-compliant test-execution analyst writing for a Pharma auditor. "
+            "Given a test case title, its executed steps (instruction + outcome status + the "
+            "agent's own per-step observation), and the overall result, write a 2-4 sentence "
+            "plain-English narrative covering: (1) what the test set covered (scope/goal), "
+            "(2) how it executed (what went right, what failed), and (3) the overall outcome. "
+            "Be factual and concise. Ground every statement entirely in the provided data — never "
+            "invent steps or outcomes. If execution was mixed or failed, the narrative MUST state "
+            "the failure clearly and MUST NOT claim success. Output ONLY the narrative text — no "
+            "markdown, no headings, no preamble, no bullet points."
+        )
+        user = (
+            f"Test Case: {self.title}\n\n"
+            f"Steps executed ({total} total — {passed} passed, {failed} failed, {errors} errors, "
+            f"{skipped} skipped):\n{step_list}\n\n"
+            f"Overall result: {self.overall_status}\n\n"
+            "Write a 2-4 sentence execution summary."
+        )
+        try:
+            from backend.inference_provider import call_chat
+            resp = call_chat("agent",
+                             [{"role": "system", "content": system},
+                              {"role": "user", "content": user}],
+                             max_completion_tokens=200, timeout=15.0)
+            resp.raise_for_status()
+            text = (resp.json()["choices"][0]["message"]["content"] or "").strip()
+            return text or fallback
+        except Exception as exc:
+            logger.warning("REQ-582 overview generation failed, using fallback: %s", exc)
+            return fallback
 
     def to_dict(self) -> dict:
         return {
@@ -162,6 +257,7 @@ class EvidenceRecord:
             "created_at": self.created_at,
             "finished_at": self.finished_at,
             "overall_status": self.overall_status,
+            "execution_summary": self.execution_summary,
             "total_steps": len(self.steps),
             "steps": [s.to_dict() for s in self.steps],
         }

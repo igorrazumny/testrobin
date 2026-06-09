@@ -86,6 +86,7 @@ def generate_report(record: EvidenceRecord) -> bytes:
     pdf.set_text_color(0, 0, 0)
     pdf.cell(0, 10, "Execution Summary", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(4)
+    _execution_overview(pdf, record)   # REQ-582: verbal overview of the whole test set
     _summary_table(pdf, record)
 
     # REQ-573: Appendix — per-step evidence (text + before/after screenshots), labeled with
@@ -210,6 +211,27 @@ def _step_section(pdf, step):
         pdf.multi_cell(0, 6, _s(f"HITL: {step.hitl_intervention}"), new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
     pdf.ln(6)
+
+
+def _execution_overview(pdf, record):
+    """REQ-582: the VERBAL OVERVIEW of the whole test set, rendered above the counts table.
+    Uses the stored record.execution_summary (set at finalize — a model-written narrative or
+    the deterministic fallback). NEVER blank: for an old/empty record it computes the same
+    deterministic fallback inline. report.py stays a PURE renderer — it never calls a model."""
+    text = (getattr(record, "execution_summary", "") or "").strip()
+    if not text:
+        total = len(record.steps)
+        passed = sum(1 for s in record.steps if s.actual_status in ("done", "passed"))
+        failed = sum(1 for s in record.steps if s.actual_status in ("failed", "element_not_found"))
+        errors = sum(1 for s in record.steps if s.actual_status == "error")
+        skipped = sum(1 for s in record.steps if s.actual_status == "skipped")
+        text = (f"Executed {total} step{'s' if total != 1 else ''}: {passed} passed, "
+                f"{failed} failed, {errors} errored, {skipped} skipped. "
+                f"Overall status: {record.overall_status}.")
+    pdf.set_font(_F, "", 10)
+    pdf.set_text_color(0, 0, 0)
+    pdf.multi_cell(0, 6, _s(text), new_x="LMARGIN", new_y="NEXT")  # wraps; never overflows
+    pdf.ln(3)
 
 
 def _summary_table(pdf, record):

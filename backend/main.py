@@ -998,6 +998,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             "error": result.error,
             "started_at": result.started_at,
             "finished_at": result.finished_at,
+            # REQ-582: route the agent's per-step done(summary) observation into the evidence.
+            "step_summary": (result.result_data or {}).get("step_summary", ""),
         }
         # Preserve extension evidence (screenshots, DOM) if available
         if result.result_data:
@@ -1081,6 +1083,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                                     on_step_complete=_on_step_complete)
         finally:
             record.finalize()
+            # REQ-582: generate the verbal execution-summary narrative in a THREAD so the
+            # blocking model call never stalls the event loop. finalize() already set a
+            # deterministic fallback, so a failure here just keeps that — best-effort.
+            try:
+                record.execution_summary = await asyncio.to_thread(
+                    record.generate_execution_summary_narrative)
+            except Exception as _exc:  # noqa: BLE001 — never let the summary break the run
+                logger.warning("REQ-582 narrative thread failed: %s", _exc)
             # REQ-040: terminal state — notify SSE subscribers so the
             # event_stream loop can break and close the connection.
             push_run_event(run_id)
