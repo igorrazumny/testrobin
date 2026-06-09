@@ -7,6 +7,8 @@ StepEvidence. The narrative tests stub the provider (no real model call).
 """
 
 import io
+import logging
+import re
 
 import pytest
 
@@ -52,6 +54,29 @@ def test_fallback_when_execution_summary_empty():
     rec = _rec([{"n": 1, "status": "done"}, {"n": 2, "status": "failed"}], overall="failed", exec_summary="")
     txt = _pdf_text(rec)
     assert "Executed 2 steps" in txt and "1 passed" in txt and "1 failed" in txt
+
+
+def test_report_inline_fallback_matches_record_fallback_summary():
+    """REQ-582: when execution_summary is empty, the report must render EXACTLY the same
+    deterministic text as EvidenceRecord._fallback_summary() — so report.py's inline counts and
+    the record's counts can never silently drift apart."""
+    rec = _rec([{"n": 1, "status": "done"}, {"n": 2, "status": "failed"},
+                {"n": 3, "status": "error"}, {"n": 4, "status": "skipped"}],
+               overall="error", exec_summary="")
+    # normalize wrapping whitespace introduced by multi_cell
+    rendered = re.sub(r"\s+", " ", _pdf_text(rec))
+    expected = re.sub(r"\s+", " ", rec._fallback_summary())
+    assert expected in rendered, f"expected {expected!r} within {rendered!r}"
+
+
+def test_finalize_logs_on_zero_step_record(caplog):
+    """REQ-582: finalize() must log for ALL paths, including a 0-step run (the logger.info
+    was previously inside the else branch and skipped empty runs)."""
+    rec = _rec([])
+    with caplog.at_level(logging.INFO, logger="testrobin"):
+        rec.finalize()
+    assert any("finalized" in r.message or "finalized" in r.getMessage() for r in caplog.records), \
+        f"no finalize log emitted; saw {[r.getMessage() for r in caplog.records]}"
 
 
 def test_no_overflow_with_long_overview():
