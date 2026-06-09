@@ -181,6 +181,71 @@ except ValueError:
 
 logger.info("REQ-578: capture re-request attempts=%d", CAPTURE_RETRIES)
 
+# REQ-579: retry the model API call on TRANSIENT errors (5xx / timeout / connection drop)
+# instead of aborting the whole run on the first blip. A single OpenAI 500 used to kill a
+# 32-step run (run 79519592, step 9). Non-transient (4xx) still fails fast.
+try:
+    AI_CALL_MAX_RETRIES = max(0, int(os.getenv("AGENT_AI_CALL_MAX_RETRIES", "3")))
+except ValueError:
+    logger.warning("REQ-579: invalid AGENT_AI_CALL_MAX_RETRIES=%r; defaulting to 3",
+                   os.getenv("AGENT_AI_CALL_MAX_RETRIES"))
+    AI_CALL_MAX_RETRIES = 3
+try:
+    AI_CALL_RETRY_BASE_S = max(0.0, float(os.getenv("AGENT_AI_CALL_RETRY_BASE_S", "2")))
+except ValueError:
+    logger.warning("REQ-579: invalid AGENT_AI_CALL_RETRY_BASE_S=%r; defaulting to 2.0",
+                   os.getenv("AGENT_AI_CALL_RETRY_BASE_S"))
+    AI_CALL_RETRY_BASE_S = 2.0
+
+logger.info("REQ-579: AI-call transient-retry attempts=%d base=%.1fs",
+            AI_CALL_MAX_RETRIES, AI_CALL_RETRY_BASE_S)
+
+
+def _is_transient_ai_error(exc):
+    """REQ-579: True if the model-API error is worth retrying — HTTP 5xx, HTTP 429 (rate
+    limit — the canonical transient error), or a network-layer timeout / connection drop.
+    Other 4xx (auth, bad request, content policy) and parse errors are NOT transient (retrying
+    can't help) → fail fast. Duck-typed (status code + exception class name) so we don't
+    hard-depend on the requests / urllib3 exception classes here."""
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return status >= 500 or status == 429
+    name = type(exc).__name__.lower()
+    return any(k in name for k in ("timeout", "connection", "connectionreset", "protocolerror"))
+
+
+async def _call_ai_with_retries(call_fn, run, step_idx):
+    """REQ-579: invoke `call_fn` (a sync provider call that returns parsed JSON or raises) with
+    bounded retries on TRANSIENT errors (see `_is_transient_ai_error`). Returns a tuple:
+      (data, None)  on success,
+      (None, None)  if the run was aborted by the user (before a call or during backoff),
+      (None, exc)   on a non-transient error or after the retries are exhausted.
+    The backoff is interruptible so a user stop is honored without sitting out the full wait."""
+    last_exc = None
+    for _ai_try in range(AI_CALL_MAX_RETRIES + 1):
+        if run.abort_requested:
+            return None, None
+        try:
+            return await asyncio.to_thread(call_fn), None
+        except Exception as exc:
+            last_exc = exc
+            if not (_is_transient_ai_error(exc) and _ai_try < AI_CALL_MAX_RETRIES):
+                return None, exc  # non-transient, or retries exhausted
+            delay = AI_CALL_RETRY_BASE_S * (2 ** _ai_try)
+            logger.warning(
+                "Step %d AI call transient error (try %d of up to %d): %s — retrying in %.1fs",
+                step_idx + 1, _ai_try + 1, AI_CALL_MAX_RETRIES + 1, exc, delay)
+            waited = 0.0
+            while waited < delay and not run.abort_requested:
+                chunk = min(0.25, delay - waited)
+                await asyncio.sleep(chunk)
+                waited += chunk  # REQ-579: advance by the ACTUAL slept chunk (no drift)
+    # Defensive: every loop iteration returns above (the last iteration always hits the
+    # non-transient/exhausted branch), so this is unreachable — kept only to guarantee the
+    # function never falls off the end and returns a non-tuple if the loop body is ever edited.
+    return None, last_exc
+
 
 def _frames_match(b64_a, b64_b) -> bool:
     """REQ-575: True if two downscaled frames are the same UP TO a small pixel-fraction
@@ -668,25 +733,43 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     break
 
                 # Call the model on the FULL accumulated conversation.
-                try:
-                    def _call_ai():
-                        r = _provider_call_chat(
-                            "agent", messages, tools=TOOLS,
-                            max_completion_tokens=500, timeout=60,
-                        )
-                        if r.status_code != 200:
-                            logger.error("Platform API error %d: %s", r.status_code, r.text[:500])
-                        r.raise_for_status()
-                        return r.json()
-                    data = await asyncio.to_thread(_call_ai)
-                except Exception as exc:
-                    logger.error("Step %d AI call failed: %s", step_idx + 1, exc)
-                    _record_step(run, step_idx, "ai_error", {"error": str(exc)},
+                def _call_ai():
+                    r = _provider_call_chat(
+                        "agent", messages, tools=TOOLS,
+                        max_completion_tokens=500, timeout=60,
+                    )
+                    if r.status_code != 200:
+                        # REQ-579: WARNING not ERROR — a non-200 here may be a TRANSIENT 5xx
+                        # that the retry loop absorbs (REQ-579). Logging ERROR would spam alerts
+                        # for calls that ultimately SUCCEED. The body is still captured; the
+                        # call site logs ERROR only when the run actually aborts.
+                        logger.warning("Platform API non-200 %d: %s", r.status_code, r.text[:500])
+                    r.raise_for_status()
+                    return r.json()
+
+                # REQ-579: retry TRANSIENT upstream errors (5xx / 429 / timeout / connection
+                # drop) with bounded exponential backoff instead of aborting the whole run on
+                # the first blip. 4xx / parse errors still fail fast.
+                data, ai_exc = await _call_ai_with_retries(_call_ai, run, step_idx)
+
+                if data is None:
+                    if run.abort_requested:
+                        _pad_remaining_steps(
+                            run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                            verification_method="aborted_by_user")
+                        run.status = RunStatus.ABORTED
+                        run.status_message = "Stopped by user"
+                        step_done = True
+                        break
+                    # Per-attempt retries are already logged (as warnings) inside the helper;
+                    # don't assert a fixed attempt count here (a fail-fast 4xx makes only one).
+                    logger.error("Step %d AI call failed: %s", step_idx + 1, ai_exc)
+                    _record_step(run, step_idx, "ai_error", {"error": str(ai_exc)},
                                  StepStatus.FAILED, on_step_complete, last_screenshot_b64,
                                  verification_method="ai_error")
                     _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
                     run.status = RunStatus.ABORTED
-                    run.status_message = f"AI call failed: {exc}"
+                    run.status_message = f"AI call failed: {ai_exc}"
                     step_done = True
                     break
 
