@@ -176,6 +176,33 @@ def test_sse_push_precedes_narrative_generation_in_run_finally():
     assert i_push < i_narr, "push_run_event(run_id) must precede the narrative generation in _run_and_trace"
 
 
+def test_narrative_prompt_caps_pathological_step_text(monkeypatch):
+    """REQ-582: a huge multi-paragraph step_summary/user_text must be capped in the PROMPT so it
+    can't blow the model context window (silent degradation to fallback). The cap is prompt-only —
+    StepEvidence keeps the full text."""
+    monkeypatch.setenv("TESTROBIN_GENERATE_OVERVIEW", "true")
+    captured = {}
+
+    class _Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    monkeypatch.setattr(inference_provider, "call_chat",
+                        lambda role, messages, **k: (captured.update(messages=messages) or _Resp()))
+    huge = "x" * 5000
+    rec = _rec([{"n": 1, "text": huge, "status": "failed", "summary": huge}])
+    rec.generate_execution_summary_narrative()
+    user = captured["messages"][-1]["content"]
+    # the 5000-char fields are truncated in the prompt (200 for text, 300 for the note) + ellipsis
+    assert "…" in user
+    assert user.count("x") <= 200 + 300 + 5  # capped, nowhere near 2*5000
+    # but the stored evidence keeps the FULL text
+    assert len(rec.steps[0].step_summary) == 5000
+
+
 def test_step_summary_plumbed_into_evidence():
     rec = EvidenceRecord("r", "T", "f")
     rec.add_step_evidence(

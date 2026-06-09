@@ -210,11 +210,21 @@ class EvidenceRecord:
             return sc
         ranked = sorted(enumerate(self.steps), key=_score, reverse=True)[:12]
         chosen = sorted((s for _, s in ranked), key=lambda s: s.step_number)
+
+        # Prompt-budget guard: cap each step's text injected into the NARRATIVE PROMPT so a
+        # pathological multi-paragraph agent summary (x12 steps) can't blow the model's context
+        # window — which would silently degrade this feature to the fallback. The FULL text is
+        # untouched in StepEvidence and still shown in the per-step appendix; this bound is for
+        # the summary prompt only (forced by the API context window, not a data truncation).
+        def _cap(text: str, n: int) -> str:
+            text = (text or "").strip()
+            return text if len(text) <= n else text[:n].rstrip() + "…"
+
         lines = []
         for s in chosen:
-            line = f"- Step {s.step_number}: {(s.user_text or s.intent or '').strip()} -> {s.actual_status}"
+            line = f"- Step {s.step_number}: {_cap(s.user_text or s.intent, 200)} -> {s.actual_status}"
             if s.step_summary:
-                line += f" (note: {s.step_summary.strip()})"
+                line += f" (note: {_cap(s.step_summary, 300)})"
             lines.append(line)
         step_list = "\n".join(lines)
         system = (
