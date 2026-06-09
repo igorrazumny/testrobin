@@ -45,6 +45,13 @@ async function getWsUrl() {
 
 // --- WebSocket Connection ---
 
+// CONTRACT (REQ-580): connect() is FIRE-AND-FORGET. Concurrent callers (and a caller hitting
+// the OPEN/CONNECTING or _connecting guard) return early WITHOUT establishing/awaiting the
+// socket. Callers MUST NOT assume `ws` is ready after `connect()` — never `await connect()`
+// expecting a usable socket. Outbound messages go through sendToBackend, which BUFFERS while
+// non-OPEN and `_flushWsBuffer()` delivers them on ws.onopen. All current callers comply
+// (the onclose 3s timer, the send-path reconnect kick, and initial load all call `connect()`
+// fire-and-forget).
 async function connect() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
   // REQ-580: a SECOND, synchronous guard. connect() `await`s getWsUrl() BEFORE it assigns
