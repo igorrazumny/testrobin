@@ -172,8 +172,12 @@ def test_sse_push_precedes_narrative_generation_in_run_finally():
     start = text.index("async def _run_and_trace")
     region = text[start:start + 2000]
     i_push = region.index("push_run_event(run_id)")
+    i_save = region.index("save_trace(run.to_dict())")
     i_narr = region.index("attach_narrative_async")
     assert i_push < i_narr, "push_run_event(run_id) must precede attach_narrative_async in _run_and_trace"
+    # The durable trace must be persisted BEFORE the up-to-30s narrative window, so a crash
+    # during narrative generation can't lose it.
+    assert i_save < i_narr, "save_trace(run.to_dict()) must precede attach_narrative_async (durability)"
 
 
 def test_attach_narrative_async_never_raises_on_gen_error():

@@ -1087,16 +1087,18 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # done immediately. The narrative below is a ~2-15s model call; running it before
             # this push would stall the dashboard's "running" spinner for that whole time.
             push_run_event(run_id)
-            # REQ-582: attach the verbal execution-summary narrative AFTER the SSE push. The
-            # method is best-effort, never raises, and is bounded by its own timeout, so the
-            # save_trace below always runs. An immediate report download gets the deterministic
-            # fallback finalize() set; the richer narrative overwrites it seconds later.
-            # Persistence: /reports/{run_id} reads this SAME live record from active_evidence, so
-            # the narrative is in the PDF with no extra save. save_trace() persists the run trace
-            # (replay), which never carried evidence — the record is in-memory by design.
+            # REQ-582: persist the durable run trace IMMEDIATELY — BEFORE the up-to-30s
+            # narrative window — so a SIGTERM/crash during narrative generation can't lose it. The
+            # narrative lives on `record`, not `run`, so the trace content is identical either way.
+            save_trace(run.to_dict())
+            # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
+            # raises, bounded by its own timeout. An immediate report download gets the
+            # deterministic fallback finalize() set; the richer narrative overwrites it seconds
+            # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
+            # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
-        save_trace(run.to_dict())
-        # Update DB run status on completion
+        # Update DB run status on completion (secondary status mirror; the durable trace above is
+        # already saved — attach_narrative_async never raises, so this always runs after it).
         if _db_run_id:
             from backend.db import use_db, get_db
             if use_db():
