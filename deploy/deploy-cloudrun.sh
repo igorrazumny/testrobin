@@ -84,8 +84,8 @@ DEPLOY_ARGS=(
     --port=8080
     --min-instances=1
     --max-instances=1
-    --memory=512Mi
-    --cpu=1
+    --memory=4Gi
+    --cpu=2
     --timeout=3600
     --session-affinity
     --no-cpu-throttling

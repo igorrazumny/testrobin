@@ -38,9 +38,57 @@ Key invariants (REQ-583):
 
 import asyncio
 import base64
+import ipaddress
 import logging
+import socket
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
+
+
+# REQ-584 SSRF guard: block headless navigation to cloud-metadata / loopback /
+# link-local / private (RFC1918) targets so a headless run can't be used to
+# exfiltrate internal endpoints (e.g. the GCP metadata server's SA token) via a
+# screenshot. This is a DENY-guard, NOT the full URL allow-list that REQ-583
+# names as the production control — it removes the catastrophic targets for the
+# gated test deploy. Residual (disclosed): it does NOT resolve DNS, so a public
+# hostname that resolves to a private IP (DNS-rebinding) is not caught here.
+_BLOCKED_HOSTS = {"metadata.google.internal", "metadata", "localhost"}
+
+
+def _host_to_ip(host: str):
+    """Coerce a URL host to an ip_address INCLUDING the alternative IPv4
+    encodings a browser accepts (decimal int / hex / octal / partial-dotted)
+    that ipaddress.ip_address() rejects — so e.g. http://2852039166/ (==
+    169.254.169.254 decimal) cannot bypass the deny-guard. Returns None
+    for a real hostname (no DNS resolution is done here)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            # socket.inet_aton handles the legacy IPv4 forms (single decimal,
+            # hex 0x, octal 0, partial-dotted) Chromium also resolves.
+            ip = ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError:
+            return None
+    # Unwrap an IPv4-mapped IPv6 literal (::ffff:a.b.c.d) to its embedded v4.
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
+def is_blocked_navigation(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001 — unparseable -> block
+        return True
+    if not host:
+        return True
+    if host in _BLOCKED_HOSTS or host.endswith(".internal"):
+        return True
+    ip = _host_to_ip(host)
+    if ip is None:
+        return False  # a real public hostname -> allow (no DNS resolution here)
+    return bool(ip.is_private or ip.is_loopback or ip.is_link_local
+               or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
 
 # HARDCODED, NOT env-configurable — to strictly enforce REQ-583
 # constraint #4's deterministic viewport. A configurable geometry/scroll would
@@ -326,6 +374,11 @@ class HeadlessDriver:
         atype = action.get("action_type")
         if atype == "navigate":
             url = action.get("target", "")
+            # REQ-584 SSRF guard: refuse internal/private/metadata targets.
+            if is_blocked_navigation(url):
+                logger.warning("REQ-584 SSRF guard BLOCKED navigate to %r", url)
+                return {"status": "failed", "action_type": "navigate",
+                        "error": "navigation target blocked (internal/private/metadata address)"}
             # wait_until="domcontentloaded" (NOT "load"). "load" waits
             # for ALL sub-resources (images, 3rd-party trackers), so one slow
             # resource can blow NAVIGATE_TIMEOUT_MS and make goto() THROW — failing

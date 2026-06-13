@@ -18,6 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-co
 COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# REQ-584: provision the Chromium binary + its OS deps for headless execution.
+# The `playwright` pip package ships the API, NOT the browser; --with-deps
+# apt-installs the ~30 shared libs Chromium needs under python:3.11-slim.
+RUN playwright install --with-deps chromium
+
 COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY --from=jsx-build /build/app.compiled.js /app/dashboard/app.compiled.js

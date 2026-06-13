@@ -35,8 +35,15 @@ ALLOWED_ORIGINS: "https://testrobin.ai,https://testrobin.9robots.ai,https://runr
 # NOTE (temporary): this routes OpenAI directly, an exception to all-via-Platform
 # (REQ-541); the destination remains Opus-via-Platform once grounding is proven.
 # To return to Opus: AGENT_PROVIDER=platform, AGENT_MODEL=anthropic-opus.
-AGENT_PROVIDER: openai
-AGENT_MODEL: gpt-5.4
+# REQ-584 (2026-06-14): headless deploy runs on Opus (the REQ-583 spike's proven
+# model). This is GLOBAL — extension runs on this service also use Opus now
+# (agreed 2026-06-14: demo recorded, nobody dependent). Revert to
+# GPT-5.4 with `make rollback-openai`.
+AGENT_PROVIDER: platform
+AGENT_MODEL: anthropic-opus
+# REQ-584: enable the headless (extension-free) execution gate on THIS service
+# (off by default per REQ-583's SSRF posture). Required for `headless:true` runs.
+HEADLESS_ENABLED: "true"
 # REQ-560 (2026-06-07): downscale model-facing screenshots so small targets are
 # resolvable (the 2056x2226 Retina capture made the Clear-form link unhittable).
 # Long edge cap; tune (e.g. 1024 / 1568) or set 0 to disable, then redeploy.

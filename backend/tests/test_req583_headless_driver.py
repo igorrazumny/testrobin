@@ -197,6 +197,35 @@ def test_execute_action_unsupported_type_fails_cleanly():
     assert reply["data"]["status"] == "failed"
 
 
+def test_ssrf_guard_blocks_internal_targets():
+    # REQ-584: metadata / loopback / private / link-local / unparseable -> blocked.
+    from backend.headless_driver import is_blocked_navigation
+    for blocked in ("http://169.254.169.254/computeMetadata/v1/",
+                    "http://2852039166/computeMetadata/v1/",  # Decimal-IP bypass
+                    "http://0xA9FEA9FE/",                     # hex-IP bypass
+                    "http://2130706433/",                     # decimal for 127.0.0.1
+                    "http://[::ffff:169.254.169.254]/",       # IPv4-mapped IPv6
+                    "http://metadata.google.internal/token",
+                    "http://localhost:8080/", "http://127.0.0.1/",
+                    "http://10.0.0.5/", "http://192.168.1.1/", "http://[::1]/",
+                    "http://svc.internal/", "not a url"):
+        assert is_blocked_navigation(blocked) is True, blocked
+    for allowed in ("https://docs.google.com/forms/d/e/X/viewform",
+                    "https://forms.gle/abc"):
+        assert is_blocked_navigation(allowed) is False, allowed
+
+
+def test_ssrf_guard_blocks_navigate_in_driver():
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "execute_action", "step": 3,
+                      "action": {"action_type": "navigate",
+                                 "target": "http://169.254.169.254/computeMetadata/v1/"}})
+    assert reply["data"]["status"] == "failed"
+    assert "blocked" in reply["data"]["error"].lower()
+    assert not page.goto_calls   # goto() never reached
+
+
 def test_scroll_down_uses_075_viewport_and_reports_changed():
     page = MockPage()
     d = _driver(page)
