@@ -368,7 +368,8 @@ def test_headless_disabled_by_default_is_rejected(monkeypatch):
     monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
     req = m.StartRunRequest(session_id="x", headless=True, steps=[{"intent": "x"}])
     resp = asyncio.run(m.start_run(req, authorization=None))
-    assert "error" in resp and "disabled" in resp["error"].lower()
+    assert "error" in resp and "not permitted" in resp["error"].lower()
+    assert "HEADLESS_ENABLED" not in resp["error"]      # No env-var disclosure
 
 
 def test_stop_is_idempotent():
