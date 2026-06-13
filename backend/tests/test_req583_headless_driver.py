@@ -168,6 +168,16 @@ def test_type_special_key_token_pressed_not_typed():
     assert not any(c[0] == "type" for c in page.calls)
 
 
+def test_type_coerces_non_string_value():
+    # A numeric model value must be str()-coerced (Playwright needs a
+    # str), matching the extension's JS DOM coercion — not crash the step.
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "type_at", "step": 1, "x": 0, "y": 0, "value": 123})
+    assert ("type", "123") in page.calls
+    assert reply["data"]["status"] == "done"
+
+
 def test_navigate_via_execute_action_envelope():
     page = MockPage(url="https://docs.google.com/forms/d/e/X/viewform")
     d = _driver(page)
@@ -362,14 +372,18 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
 
 
 def test_headless_disabled_by_default_is_rejected(monkeypatch):
+    import json
+    from fastapi.responses import JSONResponse
     import backend.main as m
     fake_user = types.SimpleNamespace(id="u", org_id="o")
     monkeypatch.delenv("HEADLESS_ENABLED", raising=False)   # Not enabled
     monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
     req = m.StartRunRequest(session_id="x", headless=True, steps=[{"intent": "x"}])
     resp = asyncio.run(m.start_run(req, authorization=None))
-    assert "error" in resp and "not permitted" in resp["error"].lower()
-    assert "HEADLESS_ENABLED" not in resp["error"]      # No env-var disclosure
+    assert isinstance(resp, JSONResponse) and resp.status_code == 403   # 403 security gate
+    body = json.loads(resp.body)
+    assert "not permitted" in body["error"].lower()
+    assert "HEADLESS_ENABLED" not in body["error"]      # No env-var disclosure
 
 
 def test_stop_is_idempotent():

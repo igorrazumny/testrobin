@@ -299,11 +299,16 @@ class HeadlessDriver:
         x = message.get("x", 0)
         y = message.get("y", 0)
         value = message.get("value", "")
+        # Playwright keyboard.type() strictly requires a str; the
+        # extension's JS path coerces (element.value = 123). Coerce here for
+        # transport parity so a numeric model value doesn't fail a headless step.
+        if not isinstance(value, str):
+            value = str(value)
         # x=y=0 is the focus-only sentinel (REQ-033): type into current focus,
         # no click. Otherwise click to focus, then type.
         if x or y:
             await self.page.mouse.click(x, y)
-        key = _SPECIAL_KEYS.get(value.strip().lower()) if isinstance(value, str) else None
+        key = _SPECIAL_KEYS.get(value.strip().lower())
         if key:
             await self.page.keyboard.press(key)
         else:

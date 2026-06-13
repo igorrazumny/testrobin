@@ -955,11 +955,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # production (which does not set it) physically cannot trigger it until
     # URL allow-listing / anonymous-auth are built. Fail loudly when disabled.
     if req.headless and os.getenv("HEADLESS_ENABLED", "").strip().lower() not in ("true", "1", "yes"):
-        # Generic message — do NOT disclose the env-var name / impl
-        # detail to a prober. The 200+{error} shape matches every other
-        # start_run rejection (no-session, no-steps) for client-convention parity.
+        # A security gate returns a proper 403 (so SSRF probes show up
+        # in WAF/LB/telemetry), with a generic body (no env-var disclosure to a
+        # prober). The other start_run rejections still use 200+{error};
+        # harmonizing the whole route to 4xx is tracked as separate tech debt.
         logger.warning("REQ-583 headless run rejected: HEADLESS_ENABLED not set")
-        return {"error": "Headless execution is not permitted."}
+        return JSONResponse(status_code=403,
+                            content={"error": "Headless execution is not permitted."})
 
     # REQ-583: headless runs drive an in-process Playwright browser and need NO
     # extension WebSocket session. The extension path is otherwise unchanged.
