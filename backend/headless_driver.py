@@ -39,19 +39,18 @@ Key invariants (REQ-583):
 import asyncio
 import base64
 import logging
-import os
 
 logger = logging.getLogger(__name__)
 
-# Mirror the extension's deterministic popup geometry (extension/background.js
-# start_run -> chrome.windows.create 1280x1024) so the form layout, scroll
-# fractions and grounding behave identically to the proven extension path.
-HEADLESS_VIEWPORT_W = int(os.getenv("HEADLESS_VIEWPORT_WIDTH", "1280"))
-HEADLESS_VIEWPORT_H = int(os.getenv("HEADLESS_VIEWPORT_HEIGHT", "1024"))
-
-# Mirror content.js TR_SCROLL_FRACTION (0.75 viewport overlap) + the 4px
-# "did it actually move" threshold (TR_SCROLL_THRESHOLD_PX).
-SCROLL_FRACTION = float(os.getenv("HEADLESS_SCROLL_FRACTION", "0.75"))
+# HARDCODED, NOT env-configurable — to strictly enforce REQ-583
+# constraint #4's deterministic viewport. A configurable geometry/scroll would
+# be a silent escape hatch that alters grounding (DPR-drift immunity depends on
+# image dims == CSS viewport dims). These match the extension's popup geometry
+# (background.js chrome.windows.create 1280x1024) and content.js
+# TR_SCROLL_FRACTION (0.75 viewport overlap) / TR_SCROLL_THRESHOLD_PX (4px).
+HEADLESS_VIEWPORT_W = 1280
+HEADLESS_VIEWPORT_H = 1024
+SCROLL_FRACTION = 0.75
 SCROLL_THRESHOLD_PX = 4
 
 # Per-command timeouts kept UNDER the engine's own per-message budgets

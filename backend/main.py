@@ -47,7 +47,7 @@ from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
-from backend.orchestrator import ExecutionRun, active_runs, execute_run
+from backend.orchestrator import ExecutionRun, RunStatus, active_runs, execute_run
 from backend.agent_orchestrator import agent_execute_run
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -1114,7 +1114,18 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # Launch the headless browser INSIDE the task so the
             # finally below always tears it down (no leak if start() fails).
             if driver is not None:
-                await driver.start()
+                try:
+                    await driver.start()
+                except Exception as _start_exc:  # noqa: BLE001
+                    # start() failure is ASYNC here (start_run already
+                    # returned "started"). Mark the run ABORTED so the client/DB
+                    # don't hang in "running" forever; the finally still finalizes
+                    # the trace and tears the (partially-started) browser down.
+                    logger.error("REQ-583 headless start failed (run %s): %r",
+                                 run_id, _start_exc)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = "headless browser failed to start"
+                    return
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:

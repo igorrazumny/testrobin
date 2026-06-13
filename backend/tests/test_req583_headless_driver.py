@@ -346,6 +346,10 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
     monkeypatch.setattr(m, "agent_execute_run", fake_agent_execute_run)
     monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
     _FakeDriver.instances.clear()
+    # Patch the SOURCE module — start_run imports HeadlessDriver
+    # lazily INSIDE the function (`from backend.headless_driver import ...`), so
+    # the name resolves from backend.headless_driver at call time. If that import
+    # is ever hoisted to main.py top level, switch the patch target to backend.main.
     monkeypatch.setattr(hd, "HeadlessDriver", _FakeDriver)
     m.active_connections.pop("no-such-session", None)   # ensure NOT connected
 
@@ -369,6 +373,60 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
     drv = _FakeDriver.instances[-1]
     assert drv.started is True                           # Launched inside the task
     assert drv.stopped is True                           # and torn down by the task's finally
+
+
+def test_start_run_headless_start_failure_marks_run_aborted(monkeypatch):
+    # A start() failure in the bg task must transition the run to a
+    # terminal ABORTED state (not hang in "running") AND still tear the driver
+    # down — never invoking the engine.
+    import backend.main as m
+    import backend.headless_driver as hd
+    from backend.orchestrator import RunStatus
+
+    captured = {}
+    created = {}
+
+    async def fake_agent_execute_run(run, ws_send, queue, on_step_complete=None):
+        captured["called"] = True
+
+    class _FailingDriver(_FakeDriver):
+        async def start(self):
+            raise RuntimeError("no chromium")
+
+    real_run = m.ExecutionRun
+
+    def _recording_run(*a, **k):
+        r = real_run(*a, **k)
+        created["run"] = r
+        return r
+
+    fake_user = types.SimpleNamespace(id="u", org_id="o")
+    monkeypatch.setenv("HEADLESS_ENABLED", "true")
+    monkeypatch.setattr(m, "agent_execute_run", fake_agent_execute_run)
+    monkeypatch.setattr(m, "ExecutionRun", _recording_run)
+    monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
+    _FakeDriver.instances.clear()
+    monkeypatch.setattr(hd, "HeadlessDriver", _FailingDriver)
+    m.active_connections.pop("no-such-session", None)
+
+    req = m.StartRunRequest(session_id="no-such-session", headless=True,
+                            steps=[{"intent": "x"}], script_text="do x")
+
+    async def run_it():
+        resp = await m.start_run(req, authorization=None)
+        for _ in range(200):
+            r = created.get("run")
+            if r is not None and r.status == RunStatus.ABORTED:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.03)
+        return resp
+
+    resp = asyncio.run(run_it())
+    assert resp.get("status") == "started"               # returns before the async failure
+    assert "called" not in captured                      # engine never invoked (start failed first)
+    assert created["run"].status == RunStatus.ABORTED     # run transitioned to failed, not hung
+    assert _FakeDriver.instances[-1].stopped is True      # finally still tore the driver down
 
 
 def test_headless_disabled_by_default_is_rejected(monkeypatch):
