@@ -170,16 +170,24 @@ class HeadlessDriver:
         # Imported lazily so this module is importable (and unit-testable with a
         # mock page) in environments without Playwright installed.
         from playwright.async_api import async_playwright
-        self._pw = await async_playwright().start()
-        # --no-sandbox / --disable-dev-shm-usage: required under Cloud Run's
-        # gVisor sandbox (no user-namespaces, tiny /dev/shm). Harmless locally.
-        self._browser = await self._pw.chromium.launch(
-            headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
-        self._context = await self._browser.new_context(
-            viewport={"width": self.vw, "height": self.vh},
-            device_scale_factor=1)
-        self.page = await self._context.new_page()
-        self.page.set_default_timeout(ACTION_TIMEOUT_MS)
+        try:
+            self._pw = await async_playwright().start()
+            # --no-sandbox / --disable-dev-shm-usage: required under Cloud Run's
+            # gVisor sandbox (no user-namespaces, tiny /dev/shm). Harmless locally.
+            self._browser = await self._pw.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            self._context = await self._browser.new_context(
+                viewport={"width": self.vw, "height": self.vh},
+                device_scale_factor=1)
+            self.page = await self._context.new_page()
+            self.page.set_default_timeout(ACTION_TIMEOUT_MS)
+        except Exception:
+            # A PARTIAL start (e.g. launch succeeds but context/page
+            # creation fails) must NOT leak a zombie Chromium. Tear down whatever
+            # came up, then re-raise so start_run returns the error. stop() is
+            # None-safe and individually guarded, so it's safe on partial state.
+            await self.stop()
+            raise
         logger.info("REQ-583 headless driver started run=%s viewport=%sx%s dsf=1",
                     self.run_id, self.vw, self.vh)
         return self
@@ -267,14 +275,18 @@ class HeadlessDriver:
 
     async def _click(self, message: dict) -> dict:
         # Coords are CSS px (engine already ran _to_css); Playwright's input
-        # model is CSS px -> dispatch as-is, no re-scaling.
-        x, y = int(message.get("x", 0)), int(message.get("y", 0))
+        # model is CSS px -> dispatch as-is, no re-scaling. Do NOT
+        # int()-truncate — the wire value is already integer from _to_css's
+        # round(), but a fractional coord (future caller) is passed through
+        # faithfully (Playwright accepts floats); truncation could cost ~1px.
+        x, y = message.get("x", 0), message.get("y", 0)
         await self.page.mouse.click(x, y)
         return {"status": "done", "action_type": "click", "x": x, "y": y}
 
     async def _type(self, message: dict) -> dict:
-        x = int(message.get("x") or 0)
-        y = int(message.get("y") or 0)
+        # Numeric pass-through, no int() truncation (see _click).
+        x = message.get("x") or 0
+        y = message.get("y") or 0
         value = message.get("value", "")
         # x=y=0 is the focus-only sentinel (REQ-033): type into current focus,
         # no click. Otherwise click to focus, then type.
@@ -309,15 +321,23 @@ class HeadlessDriver:
             _SCROLL_JS, {"dx": dx, "dy": dy, "threshold": SCROLL_THRESHOLD_PX})
         if not result.get("changed"):
             # Last-resort native wheel over the viewport centre (mirrors the
-            # extension's CDP-wheel fallback). Wheel scrolls whatever scroll
-            # container is under the cursor; we can't generically confirm a
-            # nested delta, so this leg is best-effort like the extension's.
+            # extension's CDP-wheel fallback). REQ-583 constraint #5:
+            # report HONESTLY — measure the window scroll before/after and claim
+            # changed ONLY if it actually moved. A nested-container move the wheel
+            # might cause is not counted (can't confirm it generically); a false
+            # NEGATIVE is safe (the model re-reads the next frame), a false
+            # POSITIVE ("scrolled" when nothing moved) is the forbidden one.
             try:
+                _pos = "() => ({x: Math.round(window.scrollX), y: Math.round(window.scrollY)})"
+                before = await self.page.evaluate(_pos)
                 await self.page.mouse.move(self.vw / 2, self.vh / 2)
                 await self.page.mouse.wheel(dx, dy)
-                after = await self.page.evaluate(
-                    "() => ({x: Math.round(window.scrollX), y: Math.round(window.scrollY)})")
-                result = {"changed": True, "method": "wheel",
+                await self.page.wait_for_timeout(120)
+                after = await self.page.evaluate(_pos)
+                moved = (abs(after["y"] - before["y"]) > SCROLL_THRESHOLD_PX
+                         or abs(after["x"] - before["x"]) > SCROLL_THRESHOLD_PX)
+                result = {"changed": bool(moved),
+                          "method": "wheel" if moved else "none",
                           "scrollX": after["x"], "scrollY": after["y"]}
             except Exception as exc:  # noqa: BLE001
                 logger.warning("REQ-583 headless wheel fallback failed: %r", exc)

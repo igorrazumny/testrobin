@@ -1102,6 +1102,16 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
+            # REQ-583: free the headless browser FIRST — the run is
+            # over and the heavy Chromium process is needed for none of the
+            # finalize side-effects below (incl. the up-to-15s narrative model
+            # call). No-op for extension runs; guarded so a teardown error can
+            # never mask the run outcome.
+            if driver is not None:
+                try:
+                    await driver.stop()
+                except Exception as _exc:  # noqa: BLE001
+                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
@@ -1152,13 +1162,6 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
-            # REQ-583: tear down the headless browser/page (no-op for extension
-            # runs); guarded so a teardown error can't mask the run outcome.
-            if driver is not None:
-                try:
-                    await driver.stop()
-                except Exception as _exc:  # noqa: BLE001
-                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
 
     asyncio.get_event_loop().create_task(_run_and_trace())
 

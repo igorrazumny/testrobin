@@ -17,6 +17,9 @@ Contract under test (per REQ-583):
 """
 
 import asyncio
+import types
+
+import pytest
 
 from backend.headless_driver import HeadlessDriver
 
@@ -51,6 +54,7 @@ class _Keyboard:
 class MockPage:
     def __init__(self, *, screenshot_bytes=b"\x89PNG\r\n\x1a\nMOCKDATA",
                  viewport=None, scroll_result=None, screenshot_exc=None,
+                 wheel_moves=False,
                  url="https://docs.google.com/forms/d/e/X/viewform"):
         self.calls = []
         self.mouse = _Mouse(self.calls)
@@ -59,6 +63,8 @@ class MockPage:
         self.url = url
         self._png = screenshot_bytes
         self._screenshot_exc = screenshot_exc
+        self._wheel_moves = wheel_moves     # does the wheel fallback move the window?
+        self._pos_calls = 0                 # counts window-scroll-position probes
         self._viewport = viewport or {
             "width": 1280, "height": 1024, "scrollX": 0, "scrollY": 0,
             "pageWidth": 1280, "pageHeight": 4000, "devicePixelRatio": 1,
@@ -84,7 +90,12 @@ class MockPage:
             return dict(self._scroll_result)
         if "devicePixelRatio" in js:           # _VIEWPORT_JS
             return dict(self._viewport)
-        return {"x": self._viewport["scrollX"], "y": self._viewport["scrollY"]}  # wheel probe
+        # window-scroll-position probe (wheel-fallback before/after). The 2nd
+        # call (after the wheel) reflects movement only if wheel_moves=True.
+        self._pos_calls += 1
+        if self._wheel_moves and self._pos_calls >= 2:
+            return {"x": 0, "y": 800}
+        return {"x": 0, "y": 0}
 
     async def goto(self, url, **kwargs):
         self.goto_calls.append((url, kwargs))
@@ -188,13 +199,27 @@ def test_scroll_down_uses_075_viewport_and_reports_changed():
     assert cascade_args and cascade_args[0]["dy"] == 768 and cascade_args[0]["dx"] == 0
 
 
-def test_scroll_honest_false_triggers_wheel_fallback():
+def test_scroll_wheel_fallback_reports_honest_false_when_nothing_moves():
+    # window + container both fail AND the wheel doesn't move the window:
+    # constraint #5 — must report changed=False / method=none (NOT a false "scrolled").
     page = MockPage(scroll_result={"changed": False, "method": "none",
-                                   "scrollX": 0, "scrollY": 0, "deltaX": 0, "deltaY": 0})
+                                   "scrollX": 0, "scrollY": 0, "deltaX": 0, "deltaY": 0},
+                    wheel_moves=False)
     d = _driver(page)
     reply = _send(d, {"type": "scroll_viewport", "step": 2, "direction": "down"})
-    # window + container both failed -> native wheel fallback runs
+    assert any(c[0] == "wheel" for c in page.calls)   # the wheel fallback was attempted
+    assert reply["data"]["changed"] is False          # but honestly reports no movement
+    assert reply["data"]["method"] == "none"
+
+
+def test_scroll_wheel_fallback_reports_changed_when_window_moves():
+    page = MockPage(scroll_result={"changed": False, "method": "none",
+                                   "scrollX": 0, "scrollY": 0, "deltaX": 0, "deltaY": 0},
+                    wheel_moves=True)
+    d = _driver(page)
+    reply = _send(d, {"type": "scroll_viewport", "step": 2, "direction": "down"})
     assert any(c[0] == "wheel" for c in page.calls)
+    assert reply["data"]["changed"] is True
     assert reply["data"]["method"] == "wheel"
 
 
@@ -238,3 +263,90 @@ def test_reply_envelope_has_source_content_for_shape_parity():
     d = _driver(MockPage())
     reply = _send(d, {"type": "click_at", "step": 1, "x": 5, "y": 5})
     assert reply.get("source") == "content"
+
+
+# --- partial-start teardown (no zombie Chromium) --------------------------
+
+class _FakePWInstance:
+    def __init__(self):
+        self.stopped = False
+        self.chromium = self
+
+    async def launch(self, **kwargs):
+        raise RuntimeError("launch boom")   # fail AFTER playwright started
+
+    async def stop(self):
+        self.stopped = True
+
+
+class _FakeAsyncPlaywright:
+    def __init__(self):
+        self.inst = _FakePWInstance()
+
+    async def start(self):
+        return self.inst
+
+
+def test_start_failure_tears_down_and_reraises(monkeypatch):
+    import playwright.async_api as pwapi
+    fake = _FakeAsyncPlaywright()
+    monkeypatch.setattr(pwapi, "async_playwright", lambda: fake)
+    d = HeadlessDriver(run_id="t")
+    with pytest.raises(RuntimeError, match="launch boom"):
+        asyncio.run(d.start())
+    # the partially-started playwright was stopped -> no leaked Chromium
+    assert fake.inst.stopped is True
+
+
+# --- main.py start_run headless route (gate bypass + driver binding) ------
+
+class _FakeDriver:
+    def __init__(self, run_id=""):
+        self.run_id = run_id
+        self.queue = asyncio.Queue()
+        self.started = False
+        self.stopped = False
+
+    async def start(self):
+        self.started = True
+        return self
+
+    async def stop(self):
+        self.stopped = True
+
+    async def ws_send(self, message):
+        pass
+
+
+def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
+    import backend.main as m
+    import backend.headless_driver as hd
+
+    captured = {}
+
+    async def fake_agent_execute_run(run, ws_send, queue, on_step_complete=None):
+        captured["ws_send"] = ws_send
+        captured["queue"] = queue
+
+    fake_user = types.SimpleNamespace(id="u", org_id="o")
+    monkeypatch.setattr(m, "agent_execute_run", fake_agent_execute_run)
+    monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
+    monkeypatch.setattr(hd, "HeadlessDriver", _FakeDriver)
+    m.active_connections.pop("no-such-session", None)   # ensure NOT connected
+
+    req = m.StartRunRequest(session_id="no-such-session", headless=True,
+                            steps=[{"intent": "x"}], script_text="do x")
+
+    async def run_it():
+        resp = await m.start_run(req, authorization=None)
+        for _ in range(200):                            # let the bg task invoke the engine
+            if "ws_send" in captured:
+                break
+            await asyncio.sleep(0.01)
+        return resp
+
+    resp = asyncio.run(run_it())
+    assert "error" not in resp                          # gate bypassed (no "No session connected")
+    assert resp.get("status") == "started"
+    assert "ws_send" in captured                        # engine invoked with the headless transport
+    assert isinstance(captured["queue"], asyncio.Queue)  # bound to the driver's own queue

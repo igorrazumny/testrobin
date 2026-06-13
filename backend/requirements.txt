@@ -12,3 +12,9 @@ alembic==1.14.1
 psycopg2-binary==2.9.10
 bcrypt==4.2.1
 PyJWT==2.10.1
+# REQ-583: headless (extension-free) execution transport. The Python package
+# only; the browser binary is provisioned separately (`playwright install
+# chromium`) and is NOT pulled by pip. The import is lazy (backend.headless_driver
+# imports it inside start()), so a deploy that omits the browser is unaffected
+# unless a run sets headless=true (which the current UI never does).
+playwright==1.60.0
