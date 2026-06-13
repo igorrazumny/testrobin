@@ -326,7 +326,16 @@ class HeadlessDriver:
         atype = action.get("action_type")
         if atype == "navigate":
             url = action.get("target", "")
-            await self.page.goto(url, wait_until="load", timeout=NAVIGATE_TIMEOUT_MS)
+            # wait_until="domcontentloaded" (NOT "load"). "load" waits
+            # for ALL sub-resources (images, 3rd-party trackers), so one slow
+            # resource can blow NAVIGATE_TIMEOUT_MS and make goto() THROW — failing
+            # the step, which the engine's frame-stability gate cannot rescue (it
+            # only handles a captured frame, not a thrown command). DOMContentLoaded
+            # fires once the DOM is parsed; the engine's screenshot + frame-stability
+            # gate then handle visual readiness — closer to the extension's
+            # fire-and-forget chrome.tabs.update navigation.
+            await self.page.goto(url, wait_until="domcontentloaded",
+                                 timeout=NAVIGATE_TIMEOUT_MS)
             return {"status": "done", "action_type": "navigate", "url": self.page.url}
         return {"status": "failed", "action_type": atype,
                 "error": f"unsupported action_type: {atype}"}
