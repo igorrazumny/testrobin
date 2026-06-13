@@ -47,7 +47,7 @@ from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
-from backend.orchestrator import ExecutionRun, active_runs, execute_run
+from backend.orchestrator import ExecutionRun, RunStatus, active_runs, execute_run
 from backend.agent_orchestrator import agent_execute_run
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -936,6 +936,7 @@ class StartRunRequest(BaseModel):
     app_id: str = ""
     test_case_id: str = ""
     script_text: str = ""  # raw test script for agent goal
+    headless: bool = False  # REQ-583: drive a server-side Playwright browser (no extension)
 
 
 @app.post("/runs/start")
@@ -948,7 +949,23 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     from backend.auth_local import get_current_user
     user = get_current_user(authorization)
 
-    if req.session_id not in active_connections:
+    # REQ-583: headless is an SSRF primitive — it navigates arbitrary
+    # URLs server-side and returns screenshots of the response. It is OFF by
+    # default and only runs when HEADLESS_ENABLED is explicitly set, so
+    # production (which does not set it) physically cannot trigger it until
+    # URL allow-listing / anonymous-auth are built. Fail loudly when disabled.
+    if req.headless and os.getenv("HEADLESS_ENABLED", "").strip().lower() not in ("true", "1", "yes"):
+        # A security gate returns a proper 403 (so SSRF probes show up
+        # in WAF/LB/telemetry), with a generic body (no env-var disclosure to a
+        # prober). The other start_run rejections still use 200+{error};
+        # harmonizing the whole route to 4xx is tracked as separate tech debt.
+        logger.warning("REQ-583 headless run rejected: HEADLESS_ENABLED not set")
+        return JSONResponse(status_code=403,
+                            content={"error": "Headless execution is not permitted."})
+
+    # REQ-583: headless runs drive an in-process Playwright browser and need NO
+    # extension WebSocket session. The extension path is otherwise unchanged.
+    if not req.headless and req.session_id not in active_connections:
         return {"error": f"No session connected: {req.session_id}"}
 
     if not req.steps:
@@ -976,11 +993,22 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
 
-    ws = active_connections[req.session_id]
-    queue = session_queues.get(req.session_id)
-    if not queue:
-        queue = asyncio.Queue()
-        session_queues[req.session_id] = queue
+    # REQ-583: choose the execution transport. Headless = an in-process
+    # Playwright driver that owns its own queue + ws_send (a "virtual
+    # extension"); extension = the live WebSocket session (unchanged).
+    # The browser is LAUNCHED inside _run_and_trace (below), NOT here,
+    # so its teardown is ALWAYS protected by that task's finally — setup code
+    # between this point and create_task() can no longer leak a Chromium.
+    driver = None
+    if req.headless:
+        from backend.headless_driver import HeadlessDriver
+        driver = HeadlessDriver(run_id=run_id)
+        queue = driver.queue
+    else:
+        queue = session_queues.get(req.session_id)
+        if not queue:
+            queue = asyncio.Queue()
+            session_queues[req.session_id] = queue
 
     # Create evidence record so /reports/{run_id} works
     title = req.title or f"Run {run_id[:8]}"
@@ -1077,11 +1105,40 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # Launch orchestrator in background task, save trace on completion
     _db_run_id = db_run_id  # capture for closure
 
+    # REQ-583: the engine is transport-agnostic — pass the headless driver's
+    # ws_send for a headless run, else the extension _safe_send closure.
+    send_fn = driver.ws_send if driver is not None else _safe_send
+
     async def _run_and_trace():
         try:
-            await agent_execute_run(run, _safe_send, queue,
+            # Launch the headless browser INSIDE the task so the
+            # finally below always tears it down (no leak if start() fails).
+            if driver is not None:
+                try:
+                    await driver.start()
+                except Exception as _start_exc:  # noqa: BLE001
+                    # start() failure is ASYNC here (start_run already
+                    # returned "started"). Mark the run ABORTED so the client/DB
+                    # don't hang in "running" forever; the finally still finalizes
+                    # the trace and tears the (partially-started) browser down.
+                    logger.error("REQ-583 headless start failed (run %s): %r",
+                                 run_id, _start_exc)
+                    run.status = RunStatus.ABORTED
+                    run.status_message = "headless browser failed to start"
+                    return
+            await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
+            # REQ-583: free the headless browser FIRST — the run is
+            # over and the heavy Chromium process is needed for none of the
+            # finalize side-effects below (incl. the up-to-15s narrative model
+            # call). No-op for extension runs; guarded so a teardown error can
+            # never mask the run outcome.
+            if driver is not None:
+                try:
+                    await driver.stop()
+                except Exception as _exc:  # noqa: BLE001
+                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before

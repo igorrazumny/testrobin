@@ -1,0 +1,380 @@
+"""REQ-583: in-process HEADLESS execution driver (extension-free).
+
+A drop-in alternate execution transport for ``agent_execute_run``. The engine
+(``backend.agent_orchestrator.agent_execute_run``) talks to "the browser" only
+through two injected objects:
+
+  * an async ``ws_send(message: dict)`` callable, and
+  * an ``asyncio.Queue`` it drains via ``_wait_for_message((type, step) -> data)``.
+
+The Chrome extension is ONE implementation of that contract (over a real
+WebSocket). ``HeadlessDriver`` is a SECOND implementation, backed by an
+in-process Playwright Chromium page. The engine loop, grounding, ``_to_css``,
+evidence, SSE, trace and report are all UNCHANGED — they only ever see a
+(status string, screenshot b64 + viewport) pair, agnostic to how it was
+produced. So this module adds a capability without touching the reasoning loop.
+
+Contract mirrored from ``extension/background.js`` + ``extension/content.js``:
+
+    consume  take_screenshot / click_at / type_at /
+             execute_action(action_type=navigate) / scroll_viewport /
+             show_marker | hide_marker / start_run / finish_run
+    produce  screenshot_result / action_result / scroll_result / marker_result
+             — each echoing the command's ``step`` int, payload under ``data``.
+
+Key invariants (REQ-583):
+  * Coordinates arrive ALREADY in CSS pixels (the engine ran ``_to_css``) and
+    are dispatched as-is — NO re-scaling on the driver side.
+  * The page runs at ``device_scale_factor=1`` with a fixed viewport, so the
+    screenshot's pixel dims equal the reported CSS viewport dims and the
+    engine's ``_to_css`` collapses to the identity transform. This removes the
+    managed-Chrome DPR-variance class (REQ-567) by construction.
+  * Replies are enqueued SYNCHRONOUSLY inside ``ws_send`` (every command is a
+    unique-``step`` request/response), so the engine's subsequent
+    ``_wait_for_message(type, step)`` resolves immediately.
+  * ``ws_send`` NEVER raises — a dispatch failure still enqueues a failure
+    reply so the engine's wait can resolve instead of hanging.
+"""
+
+import asyncio
+import base64
+import logging
+
+logger = logging.getLogger(__name__)
+
+# HARDCODED, NOT env-configurable — to strictly enforce REQ-583
+# constraint #4's deterministic viewport. A configurable geometry/scroll would
+# be a silent escape hatch that alters grounding (DPR-drift immunity depends on
+# image dims == CSS viewport dims). These match the extension's popup geometry
+# (background.js chrome.windows.create 1280x1024) and content.js
+# TR_SCROLL_FRACTION (0.75 viewport overlap) / TR_SCROLL_THRESHOLD_PX (4px).
+HEADLESS_VIEWPORT_W = 1280
+HEADLESS_VIEWPORT_H = 1024
+SCROLL_FRACTION = 0.75
+SCROLL_THRESHOLD_PX = 4
+
+# Per-command timeouts kept UNDER the engine's own per-message budgets
+# (screenshot 15s, click/type 10s, navigate 30s, scroll 5s in
+# agent_orchestrator._execute_tool) so a hung Playwright call fails the command
+# cleanly instead of stalling the run inside ``await ws_send``.
+SCREENSHOT_TIMEOUT_S = 12
+NAVIGATE_TIMEOUT_MS = 28000
+ACTION_TIMEOUT_MS = 9000
+
+# Exact-token special keys (mirrors the extension's SPECIAL_KEYS dispatch). Only
+# a value that is EXACTLY one of these tokens is pressed as a key; everything
+# else is typed as literal text — matching the extension so a value like
+# "Not applicable" is never misread as a keypress.
+_SPECIAL_KEYS = {
+    "enter": "Enter", "tab": "Tab", "escape": "Escape", "esc": "Escape",
+    "backspace": "Backspace", "delete": "Delete", "del": "Delete",
+    "arrowup": "ArrowUp", "arrowdown": "ArrowDown",
+    "arrowleft": "ArrowLeft", "arrowright": "ArrowRight",
+}
+
+# Viewport metrics the engine consumes (agent_orchestrator._capture_screenshot
+# reads width/height/scrollX/scrollY/devicePixelRatio). pageWidth/pageHeight/
+# visualViewport are sent for shape-parity with the extension but ignored.
+_VIEWPORT_JS = """
+() => ({
+  width: window.innerWidth,
+  height: window.innerHeight,
+  scrollX: Math.round(window.scrollX),
+  scrollY: Math.round(window.scrollY),
+  pageWidth: document.documentElement.scrollWidth,
+  pageHeight: document.documentElement.scrollHeight,
+  devicePixelRatio: window.devicePixelRatio,
+  visualViewport: null
+})
+"""
+
+# Faithful port of the extension's scroll CASCADE (content.js _trScrollCascade
+# / _trFindScrollContainer / _trIsScrollable): try the WINDOW first; if it did
+# not move (>4px), find the topmost nested-overflow container under a 5-point
+# probe (center + 4 quarter points) and scroll THAT. Google Forms renders the
+# survey in a scroll container that a plain window.scrollBy may not move, which
+# is exactly why this cascade exists. Returns an honest {changed, method, ...}.
+_SCROLL_JS = """
+({dx, dy, threshold}) => {
+  const axisV = Math.abs(dy) >= Math.abs(dx);
+  const bx = window.scrollX, by = window.scrollY;
+  window.scrollBy(dx, dy);
+  const winMoved = axisV ? Math.abs(window.scrollY - by) > threshold
+                         : Math.abs(window.scrollX - bx) > threshold;
+  if (winMoved) {
+    return {changed: true, method: 'window',
+            scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+            deltaX: window.scrollX - bx, deltaY: window.scrollY - by};
+  }
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const cx = Math.floor(vw / 2), cy = Math.floor(vh / 2);
+  const probes = [[cx, cy], [cx, Math.floor(vh * 0.25)], [cx, Math.floor(vh * 0.75)],
+                  [Math.floor(vw * 0.25), cy], [Math.floor(vw * 0.75), cy]];
+  const scrollable = (el) => {
+    if (!el || el === document.documentElement || el === document.body) return false;
+    if (el.nodeType !== 1) return false;
+    const cs = getComputedStyle(el);
+    const o = axisV ? cs.overflowY : cs.overflowX;
+    if (o !== 'auto' && o !== 'scroll' && o !== 'overlay') return false;
+    if (axisV) {
+      if (el.scrollHeight - el.clientHeight <= threshold) return false;
+      return dy > 0 ? el.scrollTop + el.clientHeight + threshold < el.scrollHeight
+                    : el.scrollTop > threshold;
+    }
+    if (el.scrollWidth - el.clientWidth <= threshold) return false;
+    return dx > 0 ? el.scrollLeft + el.clientWidth + threshold < el.scrollWidth
+                  : el.scrollLeft > threshold;
+  };
+  for (const [px, py] of probes) {
+    const stack = document.elementsFromPoint(px, py) || [];
+    for (const el of stack) {
+      if (!scrollable(el)) continue;
+      const cbx = el.scrollLeft, cby = el.scrollTop;
+      el.scrollBy(dx, dy);
+      const moved = axisV ? Math.abs(el.scrollTop - cby) > threshold
+                          : Math.abs(el.scrollLeft - cbx) > threshold;
+      if (moved) {
+        return {changed: true, method: 'container',
+                scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+                deltaX: el.scrollLeft - cbx, deltaY: el.scrollTop - cby};
+      }
+    }
+  }
+  return {changed: false, method: 'none',
+          scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY),
+          deltaX: 0, deltaY: 0};
+}
+"""
+
+
+class HeadlessDriver:
+    """Server-side Playwright transport satisfying the extension's ws contract.
+
+    Lifecycle: ``await start()`` launches Chromium + a fixed-viewport page;
+    ``ws_send`` is handed to ``agent_execute_run`` as the send-callable and
+    ``queue`` as the receive queue; ``await stop()`` tears the browser down.
+    """
+
+    def __init__(self, run_id: str = ""):
+        self.run_id = run_id
+        self.queue: asyncio.Queue = asyncio.Queue()
+        # Viewport is intentionally NOT a constructor parameter — the
+        # deterministic 1280x1024 / device_scale_factor=1 geometry IS the
+        # invariant (constraint #4). A caller-supplied override would be a silent
+        # escape hatch that breaks the image-dims == CSS-viewport-dims identity
+        # the whole DPR-drift immunity rests on.
+        self.vw = HEADLESS_VIEWPORT_W
+        self.vh = HEADLESS_VIEWPORT_H
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self.page = None
+
+    async def start(self):
+        # Imported lazily so this module is importable (and unit-testable with a
+        # mock page) in environments without Playwright installed.
+        from playwright.async_api import async_playwright
+        try:
+            self._pw = await async_playwright().start()
+            # --no-sandbox / --disable-dev-shm-usage: required under Cloud Run's
+            # gVisor sandbox (no user-namespaces, tiny /dev/shm). Harmless locally.
+            self._browser = await self._pw.chromium.launch(
+                headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            self._context = await self._browser.new_context(
+                viewport={"width": self.vw, "height": self.vh},
+                device_scale_factor=1)
+            self.page = await self._context.new_page()
+            self.page.set_default_timeout(ACTION_TIMEOUT_MS)
+        except Exception:
+            # A PARTIAL start (e.g. launch succeeds but context/page
+            # creation fails) must NOT leak a zombie Chromium. Tear down whatever
+            # came up, then re-raise so start_run returns the error. stop() is
+            # None-safe and individually guarded, so it's safe on partial state.
+            await self.stop()
+            raise
+        logger.info("REQ-583 headless driver started run=%s viewport=%sx%s dsf=1",
+                    self.run_id, self.vw, self.vh)
+        return self
+
+    async def stop(self):
+        # IDEMPOTENT — null each handle after closing it, so a second
+        # call (e.g. the partial-start except path AND the run-finalize finally
+        # both calling stop()) is a clean no-op and never re-closes a closed
+        # object or spams warnings that would mask a real teardown failure.
+        for attr in ("_context", "_browser"):
+            closer = getattr(self, attr)
+            if closer is None:
+                continue
+            try:
+                await closer.close()
+            except Exception as exc:  # noqa: BLE001 — teardown must never raise
+                logger.warning("REQ-583 headless %s close failed: %r", attr, exc)
+            setattr(self, attr, None)
+        if self._pw is not None:
+            try:
+                await self._pw.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("REQ-583 headless playwright stop failed: %r", exc)
+            self._pw = None
+        self.page = None
+        logger.info("REQ-583 headless driver stopped run=%s", self.run_id)
+
+    def _reply(self, msg_type: str, step, data: dict):
+        # source:'content' mirrors the extension's reply envelope (cosmetic
+        # backend-side; main.py routes purely by type+step).
+        self.queue.put_nowait(
+            {"source": "content", "type": msg_type, "step": step, "data": data})
+
+    async def ws_send(self, message: dict):
+        """The async send-callable the engine awaits. Dispatches the command
+        against Playwright and enqueues the matching ``*_result`` (echoing the
+        same ``step``) for every message the engine awaits a reply for.
+
+        Never raises: a dispatch failure enqueues a failure reply so the
+        engine's ``_wait_for_message`` resolves instead of hanging.
+        """
+        mtype = message.get("type")
+        step = message.get("step")
+        try:
+            if mtype == "take_screenshot":
+                self._reply("screenshot_result", step, await self._screenshot())
+            elif mtype == "click_at":
+                self._reply("action_result", step, await self._click(message))
+            elif mtype == "type_at":
+                self._reply("action_result", step, await self._type(message))
+            elif mtype == "execute_action":
+                self._reply("action_result", step, await self._execute_action(message))
+            elif mtype == "scroll_viewport":
+                self._reply("scroll_result", step, await self._scroll(message))
+            elif mtype in ("show_marker", "hide_marker"):
+                # Cosmetic in the extension (a dashed ring for a watching user).
+                # Headless has no viewer; ack so the engine's 3s marker wait
+                # doesn't burn, and DON'T draw anything (AI frames stay clean).
+                self._reply("marker_result", step, {"kind": mtype, "ok": True})
+            elif mtype in ("start_run", "finish_run"):
+                # Lifecycle only — the engine awaits no reply (the page is
+                # created in start() / torn down in stop()).
+                pass
+            else:
+                logger.warning("REQ-583 headless: unhandled message type %r", mtype)
+        except Exception as exc:  # noqa: BLE001 — must reply, never propagate
+            logger.error("REQ-583 headless dispatch failed type=%s step=%s: %r",
+                         mtype, step, exc)
+            self._reply_failure(mtype, step, exc)
+
+    def _reply_failure(self, mtype, step, exc):
+        if mtype == "take_screenshot":
+            self._reply("screenshot_result", step,
+                        {"error": str(exc), "screenshot": None, "viewport": {}})
+        elif mtype in ("click_at", "type_at", "execute_action"):
+            self._reply("action_result", step, {"status": "failed", "error": str(exc)})
+        elif mtype == "scroll_viewport":
+            self._reply("scroll_result", step,
+                        {"changed": False, "method": "none", "error": str(exc)})
+        elif mtype in ("show_marker", "hide_marker"):
+            self._reply("marker_result", step, {"kind": mtype, "ok": False, "error": str(exc)})
+
+    # --- command handlers (each returns the reply `data` dict) ---
+
+    async def _screenshot(self) -> dict:
+        # caret defaults to "hide" + animations disabled => stabler frames than
+        # the extension's CDP capture (helps the REQ-570 frame-stability gate).
+        png = await asyncio.wait_for(
+            self.page.screenshot(type="png", animations="disabled"),
+            timeout=SCREENSHOT_TIMEOUT_S)
+        vp = await self.page.evaluate(_VIEWPORT_JS)
+        b64 = base64.b64encode(png).decode("ascii")
+        return {"screenshot": "data:image/png;base64," + b64, "viewport": vp}
+
+    async def _click(self, message: dict) -> dict:
+        # Coords are CSS px (engine already ran _to_css); Playwright's input
+        # model is CSS px -> dispatch as-is, no re-scaling. Do NOT
+        # int()-truncate — the wire value is already integer from _to_css's
+        # round(), but a fractional coord (future caller) is passed through
+        # faithfully (Playwright accepts floats); truncation could cost ~1px.
+        x, y = message.get("x", 0), message.get("y", 0)
+        await self.page.mouse.click(x, y)
+        return {"status": "done", "action_type": "click", "x": x, "y": y}
+
+    async def _type(self, message: dict) -> dict:
+        # Numeric pass-through, no int() truncation AND no
+        # `or 0` coercion (which would turn a falsey 0.0 into int 0) — use the
+        # same get(k, 0) default as _click for strict consistency.
+        x = message.get("x", 0)
+        y = message.get("y", 0)
+        value = message.get("value", "")
+        # Playwright keyboard.type() strictly requires a str; the
+        # extension's JS path coerces (element.value = 123). Coerce here for
+        # transport parity so a numeric model value doesn't fail a headless step.
+        if not isinstance(value, str):
+            value = str(value)
+        # x=y=0 is the focus-only sentinel (REQ-033): type into current focus,
+        # no click. Otherwise click to focus, then type.
+        if x or y:
+            await self.page.mouse.click(x, y)
+        key = _SPECIAL_KEYS.get(value.strip().lower())
+        if key:
+            await self.page.keyboard.press(key)
+        else:
+            await self.page.keyboard.type(value)
+        return {"status": "done", "action_type": "type", "x": x, "y": y, "value": value}
+
+    async def _execute_action(self, message: dict) -> dict:
+        # navigate is the ONLY command sent via the generic execute_action
+        # envelope (agent_orchestrator._execute_tool) — inspect action.action_type.
+        action = message.get("action") or {}
+        atype = action.get("action_type")
+        if atype == "navigate":
+            url = action.get("target", "")
+            # wait_until="domcontentloaded" (NOT "load"). "load" waits
+            # for ALL sub-resources (images, 3rd-party trackers), so one slow
+            # resource can blow NAVIGATE_TIMEOUT_MS and make goto() THROW — failing
+            # the step, which the engine's frame-stability gate cannot rescue (it
+            # only handles a captured frame, not a thrown command). DOMContentLoaded
+            # fires once the DOM is parsed; the engine's screenshot + frame-stability
+            # gate then handle visual readiness — closer to the extension's
+            # fire-and-forget chrome.tabs.update navigation.
+            await self.page.goto(url, wait_until="domcontentloaded",
+                                 timeout=NAVIGATE_TIMEOUT_MS)
+            return {"status": "done", "action_type": "navigate", "url": self.page.url}
+        return {"status": "failed", "action_type": atype,
+                "error": f"unsupported action_type: {atype}"}
+
+    async def _scroll(self, message: dict) -> dict:
+        direction = message.get("direction", "down")
+        amt_y = max(1, round(self.vh * SCROLL_FRACTION))
+        amt_x = max(1, round(self.vw * SCROLL_FRACTION))
+        dx = {"left": -amt_x, "right": amt_x}.get(direction, 0)
+        dy = {"up": -amt_y, "down": amt_y}.get(direction, 0)
+        result = await self.page.evaluate(
+            _SCROLL_JS, {"dx": dx, "dy": dy, "threshold": SCROLL_THRESHOLD_PX})
+        if not result.get("changed"):
+            # Last-resort native wheel over the viewport centre (mirrors the
+            # extension's CDP-wheel fallback). REQ-583 constraint #5:
+            # report HONESTLY — measure the window scroll before/after and claim
+            # changed ONLY if it actually moved. A nested-container move the wheel
+            # might cause is not counted (can't confirm it generically); a false
+            # NEGATIVE is safe (the model re-reads the next frame), a false
+            # POSITIVE ("scrolled" when nothing moved) is the forbidden one.
+            try:
+                _pos = "() => ({x: Math.round(window.scrollX), y: Math.round(window.scrollY)})"
+                before = await self.page.evaluate(_pos)
+                await self.page.mouse.move(self.vw / 2, self.vh / 2)
+                await self.page.mouse.wheel(dx, dy)
+                await self.page.wait_for_timeout(120)
+                after = await self.page.evaluate(_pos)
+                moved = (abs(after["y"] - before["y"]) > SCROLL_THRESHOLD_PX
+                         or abs(after["x"] - before["x"]) > SCROLL_THRESHOLD_PX)
+                result = {"changed": bool(moved),
+                          "method": "wheel" if moved else "none",
+                          "scrollX": after["x"], "scrollY": after["y"]}
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("REQ-583 headless wheel fallback failed: %r", exc)
+        # Brief settle for lazy-loaded content / sticky animations (mirrors the
+        # extension's post-scroll 100ms); the engine's frame-stability gate is
+        # the authoritative "page is static" signal before the model acts.
+        try:
+            await self.page.wait_for_timeout(120)
+        except Exception:  # noqa: BLE001
+            pass
+        return result
