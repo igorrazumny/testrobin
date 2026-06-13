@@ -1,0 +1,240 @@
+"""REQ-583: unit tests for the in-process headless Playwright driver.
+
+These verify the driver satisfies the EXACT message contract the engine
+(agent_orchestrator) expects from the extension — without launching a real
+browser (a mock Playwright page stands in). The live end-to-end demo run is
+the separate integration proof (TC-REQ-583 live).
+
+Contract under test (per REQ-583):
+  * each command maps to the correct reply type, echoing the command's `step`;
+  * payload is under a `data` key (engine reads msg['data'] via _wait_for_message);
+  * coordinates are passed through unchanged (engine already ran _to_css);
+  * screenshot_result carries a PNG data-URL + a viewport with devicePixelRatio;
+  * navigate is handled via the execute_action envelope (not a top-level type);
+  * type_at (0,0) is the focus-only sentinel — no click;
+  * scroll reports an honest `changed` flag;
+  * a dispatch failure still enqueues a reply (the engine never hangs).
+"""
+
+import asyncio
+
+from backend.headless_driver import HeadlessDriver
+
+
+# --- mock Playwright page -------------------------------------------------
+
+class _Mouse:
+    def __init__(self, calls):
+        self._calls = calls
+
+    async def click(self, x, y):
+        self._calls.append(("click", x, y))
+
+    async def move(self, x, y):
+        self._calls.append(("move", x, y))
+
+    async def wheel(self, dx, dy):
+        self._calls.append(("wheel", dx, dy))
+
+
+class _Keyboard:
+    def __init__(self, calls):
+        self._calls = calls
+
+    async def type(self, text):
+        self._calls.append(("type", text))
+
+    async def press(self, key):
+        self._calls.append(("press", key))
+
+
+class MockPage:
+    def __init__(self, *, screenshot_bytes=b"\x89PNG\r\n\x1a\nMOCKDATA",
+                 viewport=None, scroll_result=None, screenshot_exc=None,
+                 url="https://docs.google.com/forms/d/e/X/viewform"):
+        self.calls = []
+        self.mouse = _Mouse(self.calls)
+        self.keyboard = _Keyboard(self.calls)
+        self.goto_calls = []
+        self.url = url
+        self._png = screenshot_bytes
+        self._screenshot_exc = screenshot_exc
+        self._viewport = viewport or {
+            "width": 1280, "height": 1024, "scrollX": 0, "scrollY": 0,
+            "pageWidth": 1280, "pageHeight": 4000, "devicePixelRatio": 1,
+            "visualViewport": None,
+        }
+        self._scroll_result = scroll_result or {
+            "changed": True, "method": "window", "scrollX": 0, "scrollY": 768,
+            "deltaX": 0, "deltaY": 768,
+        }
+
+    def set_default_timeout(self, ms):
+        pass
+
+    async def screenshot(self, **kwargs):
+        self.calls.append(("screenshot", kwargs))
+        if self._screenshot_exc is not None:
+            raise self._screenshot_exc
+        return self._png
+
+    async def evaluate(self, js, arg=None):
+        self.calls.append(("evaluate", arg))
+        if "elementsFromPoint" in js:          # _SCROLL_JS cascade
+            return dict(self._scroll_result)
+        if "devicePixelRatio" in js:           # _VIEWPORT_JS
+            return dict(self._viewport)
+        return {"x": self._viewport["scrollX"], "y": self._viewport["scrollY"]}  # wheel probe
+
+    async def goto(self, url, **kwargs):
+        self.goto_calls.append((url, kwargs))
+        return None
+
+    async def wait_for_timeout(self, ms):
+        self.calls.append(("wait", ms))
+
+
+def _driver(page):
+    d = HeadlessDriver(run_id="t")
+    d.page = page
+    return d
+
+
+def _send(driver, message):
+    """Run one ws_send to completion and return the single enqueued reply (or None)."""
+    asyncio.run(driver.ws_send(message))
+    if driver.queue.empty():
+        return None
+    return driver.queue.get_nowait()
+
+
+# --- tests ----------------------------------------------------------------
+
+def test_take_screenshot_reply_shape_and_step_echo():
+    d = _driver(MockPage())
+    reply = _send(d, {"type": "take_screenshot", "step": 4242, "keep_marker": False})
+    assert reply["type"] == "screenshot_result"
+    assert reply["step"] == 4242                      # exact step echo (non-contiguous counter)
+    data = reply["data"]
+    assert data["screenshot"].startswith("data:image/png;base64,")
+    vp = data["viewport"]
+    assert vp["width"] == 1280 and vp["height"] == 1024
+    assert vp["devicePixelRatio"] == 1               # DPR=1 => _to_css identity
+
+
+def test_click_passes_css_coords_through_unchanged():
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "click_at", "step": 7, "x": 640, "y": 512})
+    assert reply["type"] == "action_result" and reply["step"] == 7
+    assert reply["data"]["status"] == "done"          # literal 'done' (REQ-035 keys on it)
+    # coords dispatched as-is, NO re-scaling
+    assert ("click", 640, 512) in page.calls
+
+
+def test_type_clicks_then_types_text():
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "type_at", "step": 9, "x": 100, "y": 200, "value": "Not applicable"})
+    assert reply["data"]["status"] == "done"
+    assert ("click", 100, 200) in page.calls
+    assert ("type", "Not applicable") in page.calls
+
+
+def test_type_focus_only_sentinel_does_not_click():
+    page = MockPage()
+    d = _driver(page)
+    _send(d, {"type": "type_at", "step": 3, "x": 0, "y": 0, "value": "hello"})
+    assert not any(c[0] == "click" for c in page.calls)   # (0,0) = focus-only, no click
+    assert ("type", "hello") in page.calls
+
+
+def test_type_special_key_token_pressed_not_typed():
+    page = MockPage()
+    d = _driver(page)
+    _send(d, {"type": "type_at", "step": 1, "x": 0, "y": 0, "value": "Enter"})
+    assert ("press", "Enter") in page.calls
+    assert not any(c[0] == "type" for c in page.calls)
+
+
+def test_navigate_via_execute_action_envelope():
+    page = MockPage(url="https://docs.google.com/forms/d/e/X/viewform")
+    d = _driver(page)
+    reply = _send(d, {"type": "execute_action", "step": 1,
+                      "action": {"action_type": "navigate",
+                                 "target": "https://forms.gle/abc"}})
+    assert reply["type"] == "action_result"
+    assert reply["data"]["status"] == "done"
+    assert reply["data"]["action_type"] == "navigate"
+    assert page.goto_calls and page.goto_calls[0][0] == "https://forms.gle/abc"
+
+
+def test_execute_action_unsupported_type_fails_cleanly():
+    d = _driver(MockPage())
+    reply = _send(d, {"type": "execute_action", "step": 1,
+                      "action": {"action_type": "frobnicate", "target": "x"}})
+    assert reply["data"]["status"] == "failed"
+
+
+def test_scroll_down_uses_075_viewport_and_reports_changed():
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "scroll_viewport", "step": 5, "direction": "down"})
+    assert reply["type"] == "scroll_result" and reply["step"] == 5
+    assert reply["data"]["changed"] is True
+    assert reply["data"]["method"] == "window"
+    # the cascade evaluate received dy = round(1024 * 0.75) = 768, dx = 0
+    cascade_args = [c[1] for c in page.calls if c[0] == "evaluate" and isinstance(c[1], dict)]
+    assert cascade_args and cascade_args[0]["dy"] == 768 and cascade_args[0]["dx"] == 0
+
+
+def test_scroll_honest_false_triggers_wheel_fallback():
+    page = MockPage(scroll_result={"changed": False, "method": "none",
+                                   "scrollX": 0, "scrollY": 0, "deltaX": 0, "deltaY": 0})
+    d = _driver(page)
+    reply = _send(d, {"type": "scroll_viewport", "step": 2, "direction": "down"})
+    # window + container both failed -> native wheel fallback runs
+    assert any(c[0] == "wheel" for c in page.calls)
+    assert reply["data"]["method"] == "wheel"
+
+
+def test_show_marker_acks_without_drawing():
+    page = MockPage()
+    d = _driver(page)
+    reply = _send(d, {"type": "show_marker", "step": 8, "x": 10, "y": 20})
+    assert reply["type"] == "marker_result" and reply["data"]["ok"] is True
+    # headless draws nothing (AI frames stay clean): no page interaction
+    assert page.calls == []
+
+
+def test_start_and_finish_run_enqueue_no_reply():
+    d = _driver(MockPage())
+    assert _send(d, {"type": "start_run", "run_id": "r"}) is None
+    assert _send(d, {"type": "finish_run", "summary": "done"}) is None
+
+
+def test_screenshot_failure_still_replies_so_engine_never_hangs():
+    page = MockPage(screenshot_exc=RuntimeError("boom"))
+    d = _driver(page)
+    reply = _send(d, {"type": "take_screenshot", "step": 11})
+    assert reply["type"] == "screenshot_result" and reply["step"] == 11
+    assert reply["data"]["screenshot"] is None
+    assert "boom" in reply["data"]["error"]
+
+
+def test_click_failure_replies_failed_status():
+    page = MockPage()
+
+    async def _boom(x, y):
+        raise RuntimeError("click exploded")
+    page.mouse.click = _boom
+    d = _driver(page)
+    reply = _send(d, {"type": "click_at", "step": 6, "x": 1, "y": 2})
+    assert reply["type"] == "action_result"
+    assert reply["data"]["status"] == "failed"
+
+
+def test_reply_envelope_has_source_content_for_shape_parity():
+    d = _driver(MockPage())
+    reply = _send(d, {"type": "click_at", "step": 1, "x": 5, "y": 5})
+    assert reply.get("source") == "content"
