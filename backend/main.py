@@ -936,6 +936,7 @@ class StartRunRequest(BaseModel):
     app_id: str = ""
     test_case_id: str = ""
     script_text: str = ""  # raw test script for agent goal
+    headless: bool = False  # REQ-583: drive a server-side Playwright browser (no extension)
 
 
 @app.post("/runs/start")
@@ -948,7 +949,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     from backend.auth_local import get_current_user
     user = get_current_user(authorization)
 
-    if req.session_id not in active_connections:
+    # REQ-583: headless runs drive an in-process Playwright browser and need NO
+    # extension WebSocket session. The extension path is otherwise unchanged.
+    if not req.headless and req.session_id not in active_connections:
         return {"error": f"No session connected: {req.session_id}"}
 
     if not req.steps:
@@ -976,11 +979,24 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
 
-    ws = active_connections[req.session_id]
-    queue = session_queues.get(req.session_id)
-    if not queue:
-        queue = asyncio.Queue()
-        session_queues[req.session_id] = queue
+    # REQ-583: choose the execution transport. Headless = an in-process
+    # Playwright driver that owns its own queue + ws_send (a "virtual
+    # extension"); extension = the live WebSocket session (unchanged).
+    driver = None
+    if req.headless:
+        from backend.headless_driver import HeadlessDriver
+        driver = HeadlessDriver(run_id=run_id)
+        try:
+            await driver.start()
+        except Exception as exc:  # noqa: BLE001
+            logger.error("REQ-583 headless start failed: %r", exc)
+            return {"error": f"headless start failed: {exc}"}
+        queue = driver.queue
+    else:
+        queue = session_queues.get(req.session_id)
+        if not queue:
+            queue = asyncio.Queue()
+            session_queues[req.session_id] = queue
 
     # Create evidence record so /reports/{run_id} works
     title = req.title or f"Run {run_id[:8]}"
@@ -1077,9 +1093,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # Launch orchestrator in background task, save trace on completion
     _db_run_id = db_run_id  # capture for closure
 
+    # REQ-583: the engine is transport-agnostic — pass the headless driver's
+    # ws_send for a headless run, else the extension _safe_send closure.
+    send_fn = driver.ws_send if driver is not None else _safe_send
+
     async def _run_and_trace():
         try:
-            await agent_execute_run(run, _safe_send, queue,
+            await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
             record.finalize()
@@ -1132,6 +1152,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
+            # REQ-583: tear down the headless browser/page (no-op for extension
+            # runs); guarded so a teardown error can't mask the run outcome.
+            if driver is not None:
+                try:
+                    await driver.stop()
+                except Exception as _exc:  # noqa: BLE001
+                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
 
     asyncio.get_event_loop().create_task(_run_and_trace())
 
