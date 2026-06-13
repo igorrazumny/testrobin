@@ -263,7 +263,7 @@ function App() {
     setSteps(tcSteps);
   }, []);
 
-  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId, rawScript) => {
+  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId, rawScript, headless) => {
     setTitle(tcTitle);
     setSourceFile("script");
     setSteps(tcSteps);
@@ -275,7 +275,7 @@ function App() {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "" }),
+        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
       if (data.error) { setError(data.error); return; }
@@ -1207,6 +1207,7 @@ function TestCasePanel({ appId, onLoadCase }) {
 
 function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitleChange, sessionCount }) {
   const [executing, setExecuting] = useState(false);
+  const [headless, setHeadless] = useState(false); // REQ-584: run server-side, no extension
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
   const [fileHandle, setFileHandle] = useState(null); // File System Access API handle
@@ -1223,7 +1224,8 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
 
   const handleExecute = async () => {
     if (!text.trim()) return;
-    if (sessionCount < 1) { setError("No browser connected. Open the TestRobin extension and click Connect."); return; }
+    // REQ-584: a headless run executes server-side with NO extension — skip the session gate.
+    if (!headless && sessionCount < 1) { setError("No browser connected. Open the TestRobin extension and click Connect."); return; }
     setExecuting(true);
     setError(null);
     try {
@@ -1237,15 +1239,21 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
       if (!compileResp.ok || compileData.error) { setError(compileData.error || compileData.detail || `Compile error (${compileResp.status})`); return; }
       if (!Array.isArray(compileData.steps) || compileData.steps.length === 0) { setError("No executable steps found in script"); return; }
 
-      // Step 2: Get session ID (auto-pick first connected session)
-      const sessResp = await authFetch(`${API_BASE}/sessions`);
-      const sessData = await sessResp.json();
-      const sessions = sessData.sessions || [];
-      if (sessions.length === 0) { setError("No browser session connected. Open the extension and click Connect."); return; }
-      const sessionId = sessions[0].session_id;
+      // Step 2: pick the transport. Headless needs NO extension session; the
+      // extension path auto-picks the first connected session as before.
+      let sessionId;
+      if (headless) {
+        sessionId = "headless-" + Date.now();
+      } else {
+        const sessResp = await authFetch(`${API_BASE}/sessions`);
+        const sessData = await sessResp.json();
+        const sessions = sessData.sessions || [];
+        if (sessions.length === 0) { setError("No browser session connected. Open the extension and click Connect."); return; }
+        sessionId = sessions[0].session_id;
+      }
 
       // Step 3: Start execution
-      onExecute(compileData.title, compileData.steps, sessionId, text);
+      onExecute(compileData.title, compileData.steps, sessionId, text, headless);
     } catch (e) {
       if (!_signingOut) setError(`Execute failed: ${e.message}`);
     } finally {
@@ -1441,11 +1449,17 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
       {error && <p style={{ color: "#dc3545", fontSize: "12px", marginTop: "8px" }}>{error}</p>}
       <div className="actions">
         <button className="btn btn-primary" onClick={handleExecute}
-          disabled={executing || !text.trim() || sessionCount < 1}
-          title={sessionCount < 1 ? "Connect browser extension first" : ""}>
-          {executing ? "Starting..." : "Execute"}
+          disabled={executing || !text.trim() || (!headless && sessionCount < 1)}
+          title={(!headless && sessionCount < 1) ? "Connect the extension, or enable Run headless" : ""}>
+          {executing ? "Starting..." : (headless ? "Execute (headless)" : "Execute")}
         </button>
-        {sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
+        <label style={{ marginLeft: "10px", fontSize: "12px", color: "#333", cursor: "pointer", userSelect: "none" }}
+          title="REQ-584: run the test server-side with no browser extension">
+          <input type="checkbox" checked={headless} onChange={(e) => setHeadless(e.target.checked)}
+            style={{ marginRight: "4px", verticalAlign: "middle" }} />
+          Run headless (no extension)
+        </label>
+        {!headless && sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
       </div>
     </div>
   );
