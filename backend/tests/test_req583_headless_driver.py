@@ -301,11 +301,14 @@ def test_start_failure_tears_down_and_reraises(monkeypatch):
 # --- main.py start_run headless route (gate bypass + driver binding) ------
 
 class _FakeDriver:
+    instances = []
+
     def __init__(self, run_id=""):
         self.run_id = run_id
         self.queue = asyncio.Queue()
         self.started = False
         self.stopped = False
+        _FakeDriver.instances.append(self)
 
     async def start(self):
         self.started = True
@@ -329,8 +332,10 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
         captured["queue"] = queue
 
     fake_user = types.SimpleNamespace(id="u", org_id="o")
+    monkeypatch.setenv("HEADLESS_ENABLED", "true")      # Capability must be enabled
     monkeypatch.setattr(m, "agent_execute_run", fake_agent_execute_run)
     monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
+    _FakeDriver.instances.clear()
     monkeypatch.setattr(hd, "HeadlessDriver", _FakeDriver)
     m.active_connections.pop("no-such-session", None)   # ensure NOT connected
 
@@ -343,6 +348,7 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
             if "ws_send" in captured:
                 break
             await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)                        # let the task's finally run stop()
         return resp
 
     resp = asyncio.run(run_it())
@@ -350,3 +356,33 @@ def test_start_run_headless_bypasses_gate_and_binds_driver(monkeypatch):
     assert resp.get("status") == "started"
     assert "ws_send" in captured                        # engine invoked with the headless transport
     assert isinstance(captured["queue"], asyncio.Queue)  # bound to the driver's own queue
+    drv = _FakeDriver.instances[-1]
+    assert drv.started is True                           # Launched inside the task
+    assert drv.stopped is True                           # and torn down by the task's finally
+
+
+def test_headless_disabled_by_default_is_rejected(monkeypatch):
+    import backend.main as m
+    fake_user = types.SimpleNamespace(id="u", org_id="o")
+    monkeypatch.delenv("HEADLESS_ENABLED", raising=False)   # Not enabled
+    monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
+    req = m.StartRunRequest(session_id="x", headless=True, steps=[{"intent": "x"}])
+    resp = asyncio.run(m.start_run(req, authorization=None))
+    assert "error" in resp and "disabled" in resp["error"].lower()
+
+
+def test_stop_is_idempotent():
+    class _Closeable:
+        def __init__(self):
+            self.closes = 0
+
+        async def close(self):
+            self.closes += 1
+
+    d = HeadlessDriver(run_id="t")
+    ctx = _Closeable()
+    d._context = ctx
+    asyncio.run(d.stop())
+    assert ctx.closes == 1 and d._context is None          # closed + nulled
+    asyncio.run(d.stop())                                  # 2nd call: clean no-op
+    assert ctx.closes == 1                                  # not re-closed

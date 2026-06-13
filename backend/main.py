@@ -949,6 +949,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     from backend.auth_local import get_current_user
     user = get_current_user(authorization)
 
+    # REQ-583: headless is an SSRF primitive — it navigates arbitrary
+    # URLs server-side and returns screenshots of the response. It is OFF by
+    # default and only runs when HEADLESS_ENABLED is explicitly set, so
+    # production (which does not set it) physically cannot trigger it until
+    # URL allow-listing / anonymous-auth are built. Fail loudly when disabled.
+    if req.headless and os.getenv("HEADLESS_ENABLED", "").strip().lower() not in ("true", "1", "yes"):
+        return {"error": "headless execution is disabled (set HEADLESS_ENABLED=true to enable)"}
+
     # REQ-583: headless runs drive an in-process Playwright browser and need NO
     # extension WebSocket session. The extension path is otherwise unchanged.
     if not req.headless and req.session_id not in active_connections:
@@ -982,15 +990,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # REQ-583: choose the execution transport. Headless = an in-process
     # Playwright driver that owns its own queue + ws_send (a "virtual
     # extension"); extension = the live WebSocket session (unchanged).
+    # The browser is LAUNCHED inside _run_and_trace (below), NOT here,
+    # so its teardown is ALWAYS protected by that task's finally — setup code
+    # between this point and create_task() can no longer leak a Chromium.
     driver = None
     if req.headless:
         from backend.headless_driver import HeadlessDriver
         driver = HeadlessDriver(run_id=run_id)
-        try:
-            await driver.start()
-        except Exception as exc:  # noqa: BLE001
-            logger.error("REQ-583 headless start failed: %r", exc)
-            return {"error": f"headless start failed: {exc}"}
         queue = driver.queue
     else:
         queue = session_queues.get(req.session_id)
@@ -1099,6 +1105,10 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     async def _run_and_trace():
         try:
+            # Launch the headless browser INSIDE the task so the
+            # finally below always tears it down (no leak if start() fails).
+            if driver is not None:
+                await driver.start()
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:

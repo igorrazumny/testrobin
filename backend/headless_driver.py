@@ -193,17 +193,26 @@ class HeadlessDriver:
         return self
 
     async def stop(self):
-        for name, closer in (("context", self._context), ("browser", self._browser)):
+        # IDEMPOTENT — null each handle after closing it, so a second
+        # call (e.g. the partial-start except path AND the run-finalize finally
+        # both calling stop()) is a clean no-op and never re-closes a closed
+        # object or spams warnings that would mask a real teardown failure.
+        for attr in ("_context", "_browser"):
+            closer = getattr(self, attr)
+            if closer is None:
+                continue
             try:
-                if closer is not None:
-                    await closer.close()
+                await closer.close()
             except Exception as exc:  # noqa: BLE001 — teardown must never raise
-                logger.warning("REQ-583 headless %s close failed: %r", name, exc)
-        try:
-            if self._pw is not None:
+                logger.warning("REQ-583 headless %s close failed: %r", attr, exc)
+            setattr(self, attr, None)
+        if self._pw is not None:
+            try:
                 await self._pw.stop()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("REQ-583 headless playwright stop failed: %r", exc)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("REQ-583 headless playwright stop failed: %r", exc)
+            self._pw = None
+        self.page = None
         logger.info("REQ-583 headless driver stopped run=%s", self.run_id)
 
     def _reply(self, msg_type: str, step, data: dict):
@@ -284,9 +293,11 @@ class HeadlessDriver:
         return {"status": "done", "action_type": "click", "x": x, "y": y}
 
     async def _type(self, message: dict) -> dict:
-        # Numeric pass-through, no int() truncation (see _click).
-        x = message.get("x") or 0
-        y = message.get("y") or 0
+        # Numeric pass-through, no int() truncation AND no
+        # `or 0` coercion (which would turn a falsey 0.0 into int 0) — use the
+        # same get(k, 0) default as _click for strict consistency.
+        x = message.get("x", 0)
+        y = message.get("y", 0)
         value = message.get("value", "")
         # x=y=0 is the focus-only sentinel (REQ-033): type into current focus,
         # no click. Otherwise click to focus, then type.
