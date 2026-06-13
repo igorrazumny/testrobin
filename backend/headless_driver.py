@@ -155,11 +155,16 @@ class HeadlessDriver:
     ``queue`` as the receive queue; ``await stop()`` tears the browser down.
     """
 
-    def __init__(self, run_id: str = "", viewport: dict | None = None):
+    def __init__(self, run_id: str = ""):
         self.run_id = run_id
         self.queue: asyncio.Queue = asyncio.Queue()
-        self.vw = int((viewport or {}).get("width", HEADLESS_VIEWPORT_W))
-        self.vh = int((viewport or {}).get("height", HEADLESS_VIEWPORT_H))
+        # Viewport is intentionally NOT a constructor parameter — the
+        # deterministic 1280x1024 / device_scale_factor=1 geometry IS the
+        # invariant (constraint #4). A caller-supplied override would be a silent
+        # escape hatch that breaks the image-dims == CSS-viewport-dims identity
+        # the whole DPR-drift immunity rests on.
+        self.vw = HEADLESS_VIEWPORT_W
+        self.vh = HEADLESS_VIEWPORT_H
         self._pw = None
         self._browser = None
         self._context = None
