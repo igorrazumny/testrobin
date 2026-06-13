@@ -40,6 +40,7 @@ import asyncio
 import base64
 import ipaddress
 import logging
+import socket
 from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
@@ -55,6 +56,25 @@ logger = logging.getLogger(__name__)
 _BLOCKED_HOSTS = {"metadata.google.internal", "metadata", "localhost"}
 
 
+def _host_to_ip(host: str):
+    """Coerce a URL host to an ip_address INCLUDING the alternative IPv4
+    encodings a browser accepts (decimal int / hex / octal / partial-dotted)
+    that ipaddress.ip_address() rejects — so e.g. http://2852039166/ (==
+    169.254.169.254 decimal) cannot bypass the deny-guard. Returns None
+    for a real hostname (no DNS resolution is done here)."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            # socket.inet_aton handles the legacy IPv4 forms (single decimal,
+            # hex 0x, octal 0, partial-dotted) Chromium also resolves.
+            ip = ipaddress.ip_address(socket.inet_ntoa(socket.inet_aton(host)))
+        except OSError:
+            return None
+    # Unwrap an IPv4-mapped IPv6 literal (::ffff:a.b.c.d) to its embedded v4.
+    return getattr(ip, "ipv4_mapped", None) or ip
+
+
 def is_blocked_navigation(url: str) -> bool:
     try:
         host = (urlparse(url).hostname or "").lower()
@@ -64,10 +84,9 @@ def is_blocked_navigation(url: str) -> bool:
         return True
     if host in _BLOCKED_HOSTS or host.endswith(".internal"):
         return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False  # a public hostname (not a literal IP) -> allow
+    ip = _host_to_ip(host)
+    if ip is None:
+        return False  # a real public hostname -> allow (no DNS resolution here)
     return bool(ip.is_private or ip.is_loopback or ip.is_link_local
                or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
 
