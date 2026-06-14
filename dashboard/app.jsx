@@ -520,7 +520,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
   // by the time the extension run's runId lands); ungated is correct for BOTH
   // paths — clearing the prior run's now-invalid evidence/expand-index is a
   // strict improvement, not an extension regression.
-  useEffect(() => { setEvidence(null); setExpandedStep(null); }, [runId]);
+  useEffect(() => { setEvidence(null); setExpandedStep(null); setLightboxSrc(null); }, [runId]);
 
   // Fetch evidence as steps complete (not only when done)
   // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
@@ -605,7 +605,11 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
         if (liveStep >= 0) {
           const s = evidence.steps[liveStep];
           const ph = s.has_marker_screenshot ? "marker" : s.has_after_screenshot ? "after" : "before";
-          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStep + 1}/${ph}`;
+          // REQ-585: prefer the evidence record's own step_number over
+          // the array index so a sparse steps array can't request the wrong
+          // frame (mirrors the getStepEv defensive lookup in this component).
+          const stepNo = s.step_number || (liveStep + 1);
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${stepNo}/${ph}`;
         }
         const stepListUl = (
         <ul className="step-list">
