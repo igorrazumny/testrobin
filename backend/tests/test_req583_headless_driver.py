@@ -635,3 +635,24 @@ def test_login_probe_strips_url_query_and_fragment():
     assert "code=" not in d.login_reason and "next=" not in d.login_reason
     assert "id_token" not in d.login_reason
     assert "app.acme.com/login" in d.login_reason     # host + path retained
+
+
+# --- REQ-586: basic-auth redaction + dedup-on-append ---
+
+def test_login_probe_strips_basic_auth_userinfo():
+    # User:pass@ (basic auth) must not leak — hostname, not netloc
+    d = _driver(MockPage(url="https://alice:hunter2@app.acme.com/login"))
+    _send(d, {"type": "take_screenshot", "step": 1})
+    assert d.login_reason is not None
+    assert "hunter2" not in d.login_reason and "alice" not in d.login_reason
+    assert "app.acme.com/login" in d.login_reason
+
+
+def test_add_wall_dedups_on_append():
+    # _walls is capped at one entry per distinct wall, on append
+    d = _driver(MockPage())
+    d._add_wall("a popup / new browser tab opened")
+    d._add_wall("a popup / new browser tab opened")     # duplicate
+    d._add_wall("a file download was triggered")
+    assert d._walls == ["a popup / new browser tab opened",
+                        "a file download was triggered"]

@@ -263,9 +263,9 @@ class HeadlessDriver:
             # target="_blank" tabs and any window.open popup (not just ones the
             # main page spawns). Registered AFTER new_page() so the initial page
             # doesn't self-trigger.
-            self._context.on("page", lambda _p: self._walls.append(
+            self._context.on("page", lambda _p: self._add_wall(
                 "a popup / new browser tab opened"))
-            self.page.on("download", lambda _d: self._walls.append(
+            self.page.on("download", lambda _d: self._add_wall(
                 "a file download was triggered"))
         except Exception:
             # A PARTIAL start (e.g. launch succeeds but context/page
@@ -322,6 +322,13 @@ class HeadlessDriver:
         in first-seen order."""
         return list(dict.fromkeys(self._walls))
 
+    def _add_wall(self, msg: str):
+        # Dedup ON APPEND so a misbehaving page (rapidly opening tabs /
+        # firing downloads) can't bloat _walls with thousands of duplicates
+        # before the run ends. The user-facing set is one entry per distinct wall.
+        if msg not in self._walls:
+            self._walls.append(msg)
+
     def _on_dialog(self, dialog):
         # A native alert/confirm/prompt. Record it, then dismiss it ourselves
         # (a registered handler turns OFF Playwright's auto-dismiss). The handler
@@ -331,7 +338,7 @@ class HeadlessDriver:
             dtype = getattr(dialog, "type", "dialog")
         except Exception:  # noqa: BLE001
             dtype = "dialog"
-        self._walls.append(f"a native browser dialog ('{dtype}') appeared")
+        self._add_wall(f"a native browser dialog ('{dtype}') appeared")
         try:
             task = asyncio.create_task(self._dismiss_dialog(dialog))
         except RuntimeError:  # no running loop (teardown) — nothing to dismiss
@@ -421,12 +428,16 @@ class HeadlessDriver:
             try:
                 parsed = urlparse(self.page.url)
                 path = (parsed.path or "").lower()
-                # Surface scheme+host+path ONLY — never the query or
-                # fragment, which on auth/SSO/reset redirects routinely carry
-                # sensitive tokens (?next=, code=, id_token=, state=). This
-                # warning is persisted + broadcast over SSE, so it must not leak.
-                safe_url = (f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                            if parsed.scheme else (parsed.path or self.page.url))
+                # Surface scheme+host+path ONLY — never the
+                # query or fragment (which on auth/SSO/reset redirects routinely
+                # carry tokens: ?next=, code=, id_token=, state=) AND never the
+                # userinfo (use hostname, NOT netloc, so basic-auth user:pass@
+                # can't leak). This warning is persisted + broadcast over SSE.
+                _host = parsed.hostname or ""
+                if parsed.port:
+                    _host = f"{_host}:{parsed.port}"
+                safe_url = (f"{parsed.scheme}://{_host}{parsed.path}"
+                            if parsed.scheme and _host else (parsed.path or "(page)"))
                 if any(s in path for s in ("/login", "/signin", "/sign-in", "/auth", "/sso")):
                     self._login_reason = f"the page URL looks like a login/auth page ({safe_url})"
                 elif await self.page.evaluate(
