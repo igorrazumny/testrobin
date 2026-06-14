@@ -513,10 +513,14 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
     return () => clearInterval(iv);
   }, [sessionId, isRunning, isDone]);
 
-  // REQ-585: clear stale evidence + collapse when a NEW run starts, so the
-  // previous run's frames can't bleed into the new run's live panel before the
-  // first poll lands.
-  useEffect(() => { if (headless) { setEvidence(null); setExpandedStep(null); } }, [runId, headless]);
+  // REQ-585: clear stale evidence + collapse on ANY new run (runId
+  // change), so the previous run's frames can't bleed into the new run's live
+  // panel before the first poll lands. gating this on `headless`
+  //  leaves a headless→extension bleed (headless is false
+  // by the time the extension run's runId lands); ungated is correct for BOTH
+  // paths — clearing the prior run's now-invalid evidence/expand-index is a
+  // strict improvement, not an extension regression.
+  useEffect(() => { setEvidence(null); setExpandedStep(null); }, [runId]);
 
   // Fetch evidence as steps complete (not only when done)
   // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
@@ -536,7 +540,11 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
       return () => { cancelled = true; clearInterval(iv); };
     }
     return () => { cancelled = true; };
-  }, [runId, isDone, results.length]);
+    // REQ-585: deps are [runId, isDone] only. results.length was
+    // dropped — it tore down + recreated the 1s interval on every step
+    // completion (churn). The 1s poll already catches new per-step frames
+    // within ~1s, which is the cadence the live view runs at anyway.
+  }, [runId, isDone]);
 
   // Match by index (results come in order) OR by step_number for backward compat
   const getStepResult = (i) => results[i] || results.find(r => r.step_number === i + 1);
