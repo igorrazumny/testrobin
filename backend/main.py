@@ -1149,23 +1149,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # run.status — a login wall poisons aborted/partial runs too. Each
             # guard is best-effort; a warning must never block finalize.
             if driver is not None:
-                try:
-                    from backend.headless_driver import build_run_warnings
-                    run.warnings.extend(build_run_warnings(
-                        getattr(driver, "login_reason", None),
-                        getattr(driver, "walls", None)))
-                except Exception as _wexc:  # noqa: BLE001 — never block finalize, STAY LOUD
-                    # REQ-586: the guardrail's own safety net must NOT
-                    # fail silently — if surfacing the walls breaks, flag the run
-                    # so a wall is never swallowed into a clean green.
-                    logger.warning("REQ-586 wall-warning surface failed: %s", _wexc)
-                    try:
-                        run.warnings.append({"type": "guardrail_error", "text": (
-                            "The headless guardrail check could not complete, so this "
-                            "result may not be trustworthy — re-run, and use the "
-                            "extension if it persists.")})
-                    except Exception:  # noqa: BLE001
-                        pass
+                # REQ-586: surface_run_warnings is pure +
+                # defensive — it never raises, appends a loud fallback if its own
+                # build step fails (the safety net stays loud), and tolerates a
+                # run rehydrated without a warnings list. Unit-tested directly.
+                from backend.headless_driver import surface_run_warnings
+                surface_run_warnings(run, getattr(driver, "login_reason", None),
+                                     getattr(driver, "walls", None))
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before

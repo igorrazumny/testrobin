@@ -419,9 +419,16 @@ class HeadlessDriver:
         # fail) — far better than a silent green on an un-tested authed app.
         if self._login_reason is None:
             try:
-                path = (urlparse(self.page.url).path or "").lower()
+                parsed = urlparse(self.page.url)
+                path = (parsed.path or "").lower()
+                # Surface scheme+host+path ONLY — never the query or
+                # fragment, which on auth/SSO/reset redirects routinely carry
+                # sensitive tokens (?next=, code=, id_token=, state=). This
+                # warning is persisted + broadcast over SSE, so it must not leak.
+                safe_url = (f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+                            if parsed.scheme else (parsed.path or self.page.url))
                 if any(s in path for s in ("/login", "/signin", "/sign-in", "/auth", "/sso")):
-                    self._login_reason = f"the page URL looks like a login/auth page ({self.page.url})"
+                    self._login_reason = f"the page URL looks like a login/auth page ({safe_url})"
                 elif await self.page.evaluate(
                         # Require a VISIBLE password field (offset size > 0),
                         # so a hidden signup/settings modal doesn't false-fire.
@@ -551,3 +558,30 @@ def build_run_warnings(login_reason, walls) -> list[dict]:
         out.append({"type": "headless_wall", "text": (
             f"During this run {wall}, which headless can't drive. {EXT_HINT}")})
     return out
+
+
+_GUARDRAIL_ERROR_TEXT = (
+    "The headless guardrail check could not complete, so this result may not be "
+    "trustworthy — re-run, and use the extension if it persists.")
+
+
+def surface_run_warnings(run, login_reason, walls) -> None:
+    """REQ-586: append the loud run-level guardrail
+    warnings onto ``run.warnings``, NEVER raising and NEVER silently swallowing a
+    wall. Pure + importable without backend.main so the load-bearing surfacing
+    (incl. the fallback on its own failure) is unit-testable. Defensive on two
+    axes: (a) if ``build_run_warnings`` errors, append a loud fallback warning so
+    a wall is never lost into a clean green; (b) if ``run`` was rehydrated
+    without a ``warnings`` list (object.__new__ bypassing __init__), initialise
+    it rather than crash the finalize path with AttributeError."""
+    try:
+        notes = build_run_warnings(login_reason, walls)
+    except Exception as exc:  # noqa: BLE001 — the safety net must STAY loud
+        logger.warning("REQ-586 build_run_warnings failed: %r", exc)
+        notes = [{"type": "guardrail_error", "text": _GUARDRAIL_ERROR_TEXT}]
+    try:
+        if getattr(run, "warnings", None) is None:
+            run.warnings = []
+        run.warnings.extend(notes)
+    except Exception as exc:  # noqa: BLE001 — never block finalize
+        logger.warning("REQ-586 run.warnings append failed: %r", exc)

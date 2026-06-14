@@ -582,3 +582,56 @@ def test_build_run_warnings_login_fires_without_walls():
     from backend.headless_driver import build_run_warnings
     out = build_run_warnings("the page URL looks like a login/auth page (x)", [])
     assert len(out) == 1 and out[0]["type"] == "login_wall"
+
+
+# --- REQ-586: defensive surfacing + URL-token redaction ---
+
+def test_surface_run_warnings_appends_login_and_walls():
+    from backend.headless_driver import surface_run_warnings
+
+    class _Run:
+        pass
+    r = _Run()
+    r.warnings = []
+    surface_run_warnings(r, "the page shows a visible password field",
+                         ["a popup / new browser tab opened"])
+    types = [w["type"] for w in r.warnings]
+    assert "login_wall" in types and "headless_wall" in types
+
+
+def test_surface_run_warnings_fallback_on_builder_error(monkeypatch):
+    import backend.headless_driver as hd
+
+    def _boom(*a, **k):
+        raise ValueError("boom")
+    monkeypatch.setattr(hd, "build_run_warnings", _boom)
+
+    class _Run:
+        pass
+    r = _Run()
+    r.warnings = []
+    hd.surface_run_warnings(r, "x", ["y"])           # must NOT raise
+    assert len(r.warnings) == 1 and r.warnings[0]["type"] == "guardrail_error"
+
+
+def test_surface_run_warnings_defensive_when_no_warnings_list():
+    # a run rehydrated without a warnings list must not crash finalize
+    from backend.headless_driver import surface_run_warnings
+
+    class _Run:
+        pass
+    r = _Run()                                        # no .warnings attribute
+    surface_run_warnings(r, "the page URL looks like a login/auth page (x)", None)
+    assert isinstance(r.warnings, list) and r.warnings[0]["type"] == "login_wall"
+
+
+def test_login_probe_strips_url_query_and_fragment():
+    # The login warning must never carry query/fragment tokens
+    d = _driver(MockPage(
+        url="https://app.acme.com/login?next=/x&code=SECRETTOKEN#id_token=ABC123"))
+    _send(d, {"type": "take_screenshot", "step": 1})
+    assert d.login_reason is not None
+    assert "SECRETTOKEN" not in d.login_reason
+    assert "code=" not in d.login_reason and "next=" not in d.login_reason
+    assert "id_token" not in d.login_reason
+    assert "app.acme.com/login" in d.login_reason     # host + path retained
