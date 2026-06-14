@@ -992,6 +992,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        title=req.title or f"Run {run_id[:8]}",
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
+    # REQ-586: record the run's OWN execution mode so the dashboard
+    # gates the headless guardrail banner on the run, not the live UI toggle.
+    run.headless = bool(req.headless)
 
     # REQ-583: choose the execution transport. Headless = an in-process
     # Playwright driver that owns its own queue + ws_send (a "virtual

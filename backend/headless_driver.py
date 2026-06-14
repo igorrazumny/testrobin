@@ -438,7 +438,10 @@ class HeadlessDriver:
                     _host = f"{_host}:{parsed.port}"
                 safe_url = (f"{parsed.scheme}://{_host}{parsed.path}"
                             if parsed.scheme and _host else (parsed.path or "(page)"))
-                if any(s in path for s in ("/login", "/signin", "/sign-in", "/auth", "/sso")):
+                # Match path SEGMENTS, not substrings, so /authors/
+                # and /oauth/callback don't false-fire on a bare "/auth".
+                segs = {s for s in path.split("/") if s}
+                if segs & {"login", "signin", "sign-in", "log-in", "auth", "sso"}:
                     self._login_reason = f"the page URL looks like a login/auth page ({safe_url})"
                 elif await self.page.evaluate(
                         # Require a VISIBLE password field (offset size > 0),

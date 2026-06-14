@@ -656,3 +656,38 @@ def test_add_wall_dedups_on_append():
     d._add_wall("a file download was triggered")
     assert d._walls == ["a popup / new browser tab opened",
                         "a file download was triggered"]
+
+
+# --- REQ-586: run-model serialization + segment-matched login probe ---
+
+def test_executionrun_to_dict_serializes_warnings_and_headless():
+    from backend.orchestrator import ExecutionRun
+    r = ExecutionRun("r", "s", [{}])
+    r.warnings.append({"type": "login_wall", "text": "x"})
+    r.headless = True
+    d = r.to_dict()
+    assert d["warnings"][0]["type"] == "login_wall" and d["headless"] is True
+
+
+def test_executionrun_to_dict_safe_when_new_attrs_missing():
+    # A run rehydrated bypassing __init__ lacks the newer attrs;
+    # to_dict must not raise AttributeError (it would crash the history view).
+    from backend.orchestrator import ExecutionRun
+    r = ExecutionRun("r", "s", [{}])
+    del r.warnings
+    del r.headless
+    d = r.to_dict()                                  # must NOT raise
+    assert d["warnings"] == [] and d["headless"] is False
+
+
+def test_login_probe_no_false_fire_on_authors_path():
+    # Segment match — /authors/ must NOT trip the bare "auth" check
+    d = _driver(MockPage(url="https://blog.acme.com/authors/jane-doe"))
+    _send(d, {"type": "take_screenshot", "step": 1})
+    assert d.login_reason is None
+
+
+def test_login_probe_fires_on_auth_path_segment():
+    d = _driver(MockPage(url="https://id.acme.com/auth/realms/master"))
+    _send(d, {"type": "take_screenshot", "step": 1})
+    assert d.login_reason is not None and "login/auth" in d.login_reason

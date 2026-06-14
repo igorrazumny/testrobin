@@ -588,11 +588,11 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
         )}
       </div>
 
-      {/* REQ-586 No-Silent-Green guardrail: loud run-level banner when a
-          headless run hit a wall (login page/no session, popup/dialog/download)
-          so an all-green run isn't mistaken for a clean test. Gated on
-          `headless` — an extension run never shows a "Headless note". */}
-      {headless && runStatus?.warnings?.length > 0 && (
+      {/* REQ-586 No-Silent-Green guardrail: loud run-level banner when a headless
+          run hit a wall (login/no-session, popup/dialog/download) so an all-green
+          run isn't mistaken for a clean test. Gated on the RUN's own mode
+          (runStatus.headless) — historical-safe, not the live toggle. */}
+      {runStatus?.headless && runStatus?.warnings?.length > 0 && (
         <div className="card" style={{ borderLeft: "4px solid #ff9800", background: "#fff8ec" }}>
           {runStatus.warnings.map((w, i) => (
             <p key={i} style={{ margin: i ? "8px 0 0" : 0, fontSize: "13px", color: "#7a4f00" }}>

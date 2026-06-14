@@ -86,6 +86,10 @@ class ExecutionRun:
         # path raises when it hits a structural wall (login page with no session,
         # popup/dialog/download it can't drive). Each entry: {"type", "text"}.
         self.warnings: list[dict] = []
+        # REQ-586: the run's OWN execution mode — the dashboard gates
+        # the headless guardrail banner on THIS (authoritative, historical-safe),
+        # not the live UI toggle. Set by start_run when a headless driver is used.
+        self.headless: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -101,7 +105,10 @@ class ExecutionRun:
             "app_id": self.app_id,
             "title": self.title,
             "results": [r.to_dict() for r in self.results],
-            "warnings": self.warnings,  # REQ-586: run-level headless guardrail notes
+            # REQ-586: safe getters so a run rehydrated from the DB
+            # without these newer attributes can't crash the dashboard history view.
+            "warnings": getattr(self, "warnings", []),
+            "headless": getattr(self, "headless", False),
             "summary": self._summary(),
         }
 
