@@ -280,9 +280,10 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
-      if (data.error) { setError(data.error); return; }
+      if (data.error) { setError(data.error); setRunHeadless(false); return; }
       setRunId(data.run_id);
     } catch (e) {
+      setRunHeadless(false);  // REQ-585: don't leave the live view armed on a failed start
       if (!_signingOut) setError(`Execute failed: ${e.message}`);
     }
   }, [selectedApp]);
@@ -511,6 +512,11 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
     const iv = setInterval(check, 3000);
     return () => clearInterval(iv);
   }, [sessionId, isRunning, isDone]);
+
+  // REQ-585: clear stale evidence + collapse when a NEW run starts, so the
+  // previous run's frames can't bleed into the new run's live panel before the
+  // first poll lands.
+  useEffect(() => { setEvidence(null); setExpandedStep(null); }, [runId]);
 
   // Fetch evidence as steps complete (not only when done)
   // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
