@@ -94,6 +94,15 @@
     .btn-danger { background:#dc3545; color:white; }
     .btn-secondary { background:#6c757d; color:white; }
     .btn:disabled { opacity:0.5; cursor:not-allowed; }
+    /* REQ-585: headless live view — steps left, live headless screen right.
+       Narrow screens scroll horizontally (acceptable per spec); the live frame
+       is rendered at the headless viewport's reported dims, scaled to fit. */
+    .exec-split { display:flex; gap:16px; align-items:flex-start; overflow-x:auto; }
+    .exec-steps { flex:1 1 360px; min-width:300px; }
+    .exec-live { flex:2 1 640px; min-width:420px; }
+    .exec-live-head { font-weight:600; color:#333; margin-bottom:8px; font-size:14px; }
+    .exec-live-img { width:100%; height:auto; display:block; border:1px solid #ddd; border-radius:4px; cursor:pointer; }
+    .exec-live-empty { color:#999; text-align:center; padding:48px 12px; font-size:14px; }
     .step-list { list-style:none; }
     .step-item { display:flex; flex-wrap:wrap; align-items:center; padding:10px 12px; background:#f0f2f5; border-radius:6px; margin-bottom:6px; gap:12px; }
     .step-num { width:32px; height:32px; border-radius:50%; background:#ddd; display:flex; align-items:center; justify-content:center; font-weight:600; font-size:13px; flex-shrink:0; color:#333; }

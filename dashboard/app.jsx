@@ -90,6 +90,7 @@ function App() {
   const [error, setError] = useState(null);
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
+  const [runHeadless, setRunHeadless] = useState(false); // REQ-585: live view only for headless runs
   const [activeTab, setActiveTab] = useState("script");
   const [appVersion, setAppVersion] = useState("...");
   const [dbMode, setDbMode] = useState(false);
@@ -271,6 +272,7 @@ function App() {
     setError(null);
     setRunId(null);
     setRunStatus(null);
+    setRunHeadless(!!headless);  // REQ-585: drive the live side-by-side view
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
@@ -278,9 +280,10 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
-      if (data.error) { setError(data.error); return; }
+      if (data.error) { setError(data.error); setRunHeadless(false); return; }
       setRunId(data.run_id);
     } catch (e) {
+      setRunHeadless(false);  // REQ-585: don't leave the live view armed on a failed start
       if (!_signingOut) setError(`Execute failed: ${e.message}`);
     }
   }, [selectedApp]);
@@ -289,6 +292,7 @@ function App() {
     setSteps(null);
     setRunId(null);
     setRunStatus(null);
+    setRunHeadless(false);
     setError(null);
     setCompiling(false);
     setActiveTab("script");
@@ -298,6 +302,7 @@ function App() {
     if (!steps || !sessionId) return;
     setError(null);
     setRunStatus(null);
+    setRunHeadless(false);  // REQ-585: the extension path is never headless
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
@@ -428,6 +433,7 @@ function App() {
               steps={steps}
               runId={runId}
               runStatus={runStatus}
+              headless={runHeadless}
               onExecute={handleExecute}
               onReset={handleReset}
               onBackToEditor={handleBackToEditor}
@@ -447,7 +453,7 @@ function App() {
   );
 }
 
-function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute, onReset, onBackToEditor }) {
+function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless, onExecute, onReset, onBackToEditor }) {
   const [sessionId, setSessionId] = useState("");
   const [sessionConnected, setSessionConnected] = useState(false);
   const [evidence, setEvidence] = useState(null);
@@ -507,23 +513,38 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
     return () => clearInterval(iv);
   }, [sessionId, isRunning, isDone]);
 
+  // REQ-585: clear stale evidence + collapse on ANY new run (runId
+  // change), so the previous run's frames can't bleed into the new run's live
+  // panel before the first poll lands. gating this on `headless`
+  //  leaves a headless→extension bleed (headless is false
+  // by the time the extension run's runId lands); ungated is correct for BOTH
+  // paths — clearing the prior run's now-invalid evidence/expand-index is a
+  // strict improvement, not an extension regression.
+  useEffect(() => { setEvidence(null); setExpandedStep(null); setLightboxSrc(null); setLightboxZoomed(false); }, [runId]);
+
   // Fetch evidence as steps complete (not only when done)
   // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
   // backend recording them, instead of lagging 3s behind the agent's actions.
   useEffect(() => {
     if (!runId) return;
+    let cancelled = false;  // REQ-585: ignore a late in-flight resolve after runId changes
     const fetchEvidence = () => {
       authFetch(`${API_BASE}/evidence/${runId}`)
         .then(r => r.json())
-        .then(data => { if (!data.error) setEvidence(data); })
+        .then(data => { if (!cancelled && !data.error) setEvidence(data); })
         .catch(() => {});
     };
     fetchEvidence();
     if (!isDone) {
       const iv = setInterval(fetchEvidence, 1000);
-      return () => clearInterval(iv);
+      return () => { cancelled = true; clearInterval(iv); };
     }
-  }, [runId, isDone, results.length]);
+    return () => { cancelled = true; };
+    // REQ-585: deps are [runId, isDone] only. results.length was
+    // dropped — it tore down + recreated the 1s interval on every step
+    // completion (churn). The 1s poll already catches new per-step frames
+    // within ~1s, which is the cadence the live view runs at anyway.
+  }, [runId, isDone]);
 
   // Match by index (results come in order) OR by step_number for backward compat
   const getStepResult = (i) => results[i] || results.find(r => r.step_number === i + 1);
@@ -567,7 +588,31 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
         )}
       </div>
 
-      <div className="card">
+      {(() => {
+        // REQ-585: the LATEST per-step frame to mirror in the live panel. The
+        // per-step "marker" frame already has the click pointer burned in
+        // (REQ-049 server-side overlay), so the live view + the PDF agree. The
+        // frame advances per step as evidence is polled (the headless engine
+        // captures at step/action boundaries, not as a video source).
+        let liveStep = -1;
+        if (evidence?.steps) {
+          for (let i = evidence.steps.length - 1; i >= 0; i--) {
+            const s = evidence.steps[i];
+            if (s && (s.has_marker_screenshot || s.has_after_screenshot || s.has_before_screenshot)) { liveStep = i; break; }
+          }
+        }
+        let liveSrc = null;
+        let liveStepNo = -1;  // REQ-585: label + URL share one derived number
+        if (liveStep >= 0) {
+          const s = evidence.steps[liveStep];
+          const ph = s.has_marker_screenshot ? "marker" : s.has_after_screenshot ? "after" : "before";
+          // REQ-585: prefer the evidence record's own step_number over
+          // the array index so a sparse steps array can't request the wrong
+          // frame (mirrors the getStepEv defensive lookup in this component).
+          liveStepNo = s.step_number ?? (liveStep + 1);
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}`;
+        }
+        const stepListUl = (
         <ul className="step-list">
           {steps.map((step, i) => {
             const result = getStepResult(i);
@@ -622,7 +667,25 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
             );
           })}
         </ul>
-      </div>
+        );
+        // REQ-585: extension runs render the existing stacked list (unchanged);
+        // headless runs get a side-by-side live view of the headless screen.
+        if (!headless) return <div className="card">{stepListUl}</div>;
+        return (
+          <div className="exec-split">
+            <div className="card exec-steps">{stepListUl}</div>
+            <div className="card exec-live">
+              <div className="exec-live-head">
+                Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStepNo}` : isDone ? " · done" : ""}
+              </div>
+              {liveSrc
+                ? <img className="exec-live-img" src={liveSrc} alt="Live headless screen"
+                       title="Click for fullscreen" onClick={() => setLightboxSrc(liveSrc)} />
+                : <div className="exec-live-empty">{isRunning ? "Starting headless browser…" : "No frame yet"}</div>}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="actions">
         {isRunning && (
