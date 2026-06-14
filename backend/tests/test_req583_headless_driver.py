@@ -556,3 +556,29 @@ def test_walls_property_dedups_preserving_order():
     d = _driver(MockPage())
     d._walls = ["a popup opened", "a dialog appeared", "a popup opened"]
     assert d.walls == ["a popup opened", "a dialog appeared"]
+
+
+# --- REQ-586: the load-bearing run-level warning surfacing logic ---
+
+def test_build_run_warnings_login_and_walls():
+    from backend.headless_driver import build_run_warnings, EXT_HINT
+    out = build_run_warnings(
+        "the page shows a visible password field",
+        ["a popup / new browser tab opened", "a popup / new browser tab opened",
+         "a native browser dialog ('confirm') appeared"])
+    assert out[0]["type"] == "login_wall" and "password" in out[0]["text"]
+    walls = [w for w in out if w["type"] == "headless_wall"]
+    assert len(walls) == 2                                   # de-duplicated
+    assert all(EXT_HINT in w["text"] for w in out)           # every note names the fix
+
+
+def test_build_run_warnings_empty_when_clean():
+    from backend.headless_driver import build_run_warnings
+    assert build_run_warnings(None, []) == []
+    assert build_run_warnings(None, None) == []              # None walls is safe
+
+
+def test_build_run_warnings_login_fires_without_walls():
+    from backend.headless_driver import build_run_warnings
+    out = build_run_warnings("the page URL looks like a login/auth page (x)", [])
+    assert len(out) == 1 and out[0]["type"] == "login_wall"

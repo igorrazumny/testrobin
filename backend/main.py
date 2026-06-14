@@ -1150,16 +1150,10 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # guard is best-effort; a warning must never block finalize.
             if driver is not None:
                 try:
-                    from backend.headless_driver import EXT_HINT
-                    if getattr(driver, "login_reason", None):
-                        run.warnings.append({"type": "login_wall", "text": (
-                            f"Headless landed on what looks like a login wall "
-                            f"({driver.login_reason}) and carries none of your session — "
-                            f"this run may have tested a login page, not your app. {EXT_HINT} "
-                            "(If you intended to test the login page itself, ignore this.)")})
-                    for wall in getattr(driver, "walls", []) or []:
-                        run.warnings.append({"type": "headless_wall", "text": (
-                            f"During this run {wall}, which headless can't drive. {EXT_HINT}")})
+                    from backend.headless_driver import build_run_warnings
+                    run.warnings.extend(build_run_warnings(
+                        getattr(driver, "login_reason", None),
+                        getattr(driver, "walls", None)))
                 except Exception as _wexc:  # noqa: BLE001 — never block finalize
                     logger.warning("REQ-586 wall-warning surface failed: %s", _wexc)
             record.finalize()

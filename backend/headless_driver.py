@@ -231,6 +231,10 @@ class HeadlessDriver:
         #   _login_reason — heuristic "this looks like a login wall" signal
         self._walls: list[str] = []
         self._login_reason: str | None = None
+        # REQ-586: track fire-and-forget dialog-dismiss tasks so a
+        # teardown mid-dialog can cancel them instead of leaking a task that
+        # acts on a closing Playwright context.
+        self._bg_tasks: set = set()
 
     async def start(self):
         # Imported lazily so this module is importable (and unit-testable with a
@@ -255,7 +259,11 @@ class HeadlessDriver:
             # run-level warning is the point this slice; actually driving them
             # (adopt the popup, save the download) is a later capability slice.
             self.page.on("dialog", self._on_dialog)
-            self.page.on("popup", lambda _p: self._walls.append(
+            # Listen at the CONTEXT level for new pages — catches
+            # target="_blank" tabs and any window.open popup (not just ones the
+            # main page spawns). Registered AFTER new_page() so the initial page
+            # doesn't self-trigger.
+            self._context.on("page", lambda _p: self._walls.append(
                 "a popup / new browser tab opened"))
             self.page.on("download", lambda _d: self._walls.append(
                 "a file download was triggered"))
@@ -271,6 +279,11 @@ class HeadlessDriver:
         return self
 
     async def stop(self):
+        # REQ-586: cancel any pending dialog-dismiss tasks FIRST so a
+        # teardown mid-dialog can't leave a task acting on a closing context.
+        for t in list(self._bg_tasks):
+            t.cancel()
+        self._bg_tasks.clear()
         # IDEMPOTENT — null each handle after closing it, so a second
         # call (e.g. the partial-start except path AND the run-finalize finally
         # both calling stop()) is a clean no-op and never re-closes a closed
@@ -320,9 +333,12 @@ class HeadlessDriver:
             dtype = "dialog"
         self._walls.append(f"a native browser dialog ('{dtype}') appeared")
         try:
-            asyncio.create_task(self._dismiss_dialog(dialog))
+            task = asyncio.create_task(self._dismiss_dialog(dialog))
         except RuntimeError:  # no running loop (teardown) — nothing to dismiss
-            pass
+            return
+        # Track so stop() can cancel a still-pending dismiss.
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     async def _dismiss_dialog(self, dialog):
         try:
@@ -407,8 +423,11 @@ class HeadlessDriver:
                 if any(s in path for s in ("/login", "/signin", "/sign-in", "/auth", "/sso")):
                     self._login_reason = f"the page URL looks like a login/auth page ({self.page.url})"
                 elif await self.page.evaluate(
-                        '() => !!document.querySelector(\'input[type="password"]\')'):
-                    self._login_reason = "the page shows a password field"
+                        # Require a VISIBLE password field (offset size > 0),
+                        # so a hidden signup/settings modal doesn't false-fire.
+                        '() => { const e = document.querySelector(\'input[type="password"]\');'
+                        ' return !!(e && e.offsetWidth > 0 && e.offsetHeight > 0); }'):
+                    self._login_reason = "the page shows a visible password field"
             except Exception as exc:  # noqa: BLE001 — a probe failure must not break capture
                 logger.debug("REQ-586 login probe skipped: %r", exc)
         b64 = base64.b64encode(png).decode("ascii")
@@ -511,3 +530,24 @@ class HeadlessDriver:
         except Exception:  # noqa: BLE001
             pass
         return result
+
+
+def build_run_warnings(login_reason, walls) -> list[dict]:
+    """REQ-586 No-Silent-Green guardrail: build the loud run-level warning dicts
+    from a finished headless run's guardrail state (the driver's ``login_reason``
+    + ``walls``). Kept as a pure module function — importable WITHOUT pulling in
+    backend.main — so the load-bearing surfacing logic is unit-testable. main.py
+    calls this and extends ``run.warnings``; that flows to /runs/{id}, the SSE
+    stream, and the durable trace via ExecutionRun.to_dict(). Each entry is
+    ``{"type", "text"}``; the login warning fires regardless of run status (a
+    login wall poisons aborted/partial runs too)."""
+    out: list[dict] = []
+    if login_reason:
+        out.append({"type": "login_wall", "text": (
+            f"Headless landed on what looks like a login wall ({login_reason}) and "
+            f"carries none of your session — this run may have tested a login page, "
+            f"not your app. {EXT_HINT} (If you intended to test the login page itself, ignore this.)")})
+    for wall in dict.fromkeys(walls or []):  # de-dup, preserve first-seen order
+        out.append({"type": "headless_wall", "text": (
+            f"During this run {wall}, which headless can't drive. {EXT_HINT}")})
+    return out
