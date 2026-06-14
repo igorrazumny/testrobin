@@ -602,14 +602,15 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
           }
         }
         let liveSrc = null;
+        let liveStepNo = -1;  // REQ-585: label + URL share one derived number
         if (liveStep >= 0) {
           const s = evidence.steps[liveStep];
           const ph = s.has_marker_screenshot ? "marker" : s.has_after_screenshot ? "after" : "before";
           // REQ-585: prefer the evidence record's own step_number over
           // the array index so a sparse steps array can't request the wrong
           // frame (mirrors the getStepEv defensive lookup in this component).
-          const stepNo = s.step_number || (liveStep + 1);
-          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${stepNo}/${ph}`;
+          liveStepNo = s.step_number || (liveStep + 1);
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}`;
         }
         const stepListUl = (
         <ul className="step-list">
@@ -675,7 +676,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
             <div className="card exec-steps">{stepListUl}</div>
             <div className="card exec-live">
               <div className="exec-live-head">
-                Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStep + 1}` : isDone ? " · done" : ""}
+                Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStepNo}` : isDone ? " · done" : ""}
               </div>
               {liveSrc
                 ? <img className="exec-live-img" src={liveSrc} alt="Live headless screen"
