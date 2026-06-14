@@ -45,6 +45,14 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+# REQ-586 No-Silent-Green guardrail: a single user-facing pointer to the
+# fallback path, reused by every wall message (SSRF block, login wall, popup /
+# dialog / download) so the dashboard text stays consistent. The extension runs
+# in the user's OWN browser — with their login/session and their network — which
+# is the only path that can reach the targets headless structurally cannot.
+EXT_HINT = ("To test this, switch to the extension (\"Use my own browser\") — it runs "
+            "in your own browser with your login/session and your internal network.")
+
 
 # REQ-584 SSRF guard: block headless navigation to cloud-metadata / loopback /
 # link-local / private (RFC1918) targets so a headless run can't be used to
@@ -217,6 +225,12 @@ class HeadlessDriver:
         self._browser = None
         self._context = None
         self.page = None
+        # REQ-586 No-Silent-Green guardrail state (read by main.py at finalize
+        # and surfaced as loud run-level warnings):
+        #   _walls       — structural walls the run hit (popup/dialog/download)
+        #   _login_reason — heuristic "this looks like a login wall" signal
+        self._walls: list[str] = []
+        self._login_reason: str | None = None
 
     async def start(self):
         # Imported lazily so this module is importable (and unit-testable with a
@@ -233,6 +247,18 @@ class HeadlessDriver:
                 device_scale_factor=1)
             self.page = await self._context.new_page()
             self.page.set_default_timeout(ACTION_TIMEOUT_MS)
+            # REQ-586 No-Silent-Green guardrail: detect the structural walls a
+            # headless browser can't drive so the run is flagged loudly instead
+            # of looking like a clean green. Registering a dialog handler
+            # DISABLES Playwright's auto-dismiss, so the handler MUST dismiss the
+            # dialog itself or the page blocks. popup/download just record — the
+            # run-level warning is the point this slice; actually driving them
+            # (adopt the popup, save the download) is a later capability slice.
+            self.page.on("dialog", self._on_dialog)
+            self.page.on("popup", lambda _p: self._walls.append(
+                "a popup / new browser tab opened"))
+            self.page.on("download", lambda _d: self._walls.append(
+                "a file download was triggered"))
         except Exception:
             # A PARTIAL start (e.g. launch succeeds but context/page
             # creation fails) must NOT leak a zombie Chromium. Tear down whatever
@@ -266,6 +292,43 @@ class HeadlessDriver:
             self._pw = None
         self.page = None
         logger.info("REQ-583 headless driver stopped run=%s", self.run_id)
+
+    # --- REQ-586 No-Silent-Green guardrail surface (read by main.py at finalize) ---
+
+    @property
+    def login_reason(self):
+        """Heuristic 'this run landed on a login wall' signal, or None. Best-effort
+        and may false-fire on an intentional login-page test (a WARNING, never a
+        hard fail), so the run is never a quiet green when headless — carrying no
+        session — likely tested a login page instead of the real app."""
+        return self._login_reason
+
+    @property
+    def walls(self):
+        """Structural walls (popup/dialog/download) the run hit, de-duplicated
+        in first-seen order."""
+        return list(dict.fromkeys(self._walls))
+
+    def _on_dialog(self, dialog):
+        # A native alert/confirm/prompt. Record it, then dismiss it ourselves
+        # (a registered handler turns OFF Playwright's auto-dismiss). The handler
+        # is sync; schedule the async dismiss so a blocking dialog can't hang the
+        # page to the per-command timeout.
+        try:
+            dtype = getattr(dialog, "type", "dialog")
+        except Exception:  # noqa: BLE001
+            dtype = "dialog"
+        self._walls.append(f"a native browser dialog ('{dtype}') appeared")
+        try:
+            asyncio.create_task(self._dismiss_dialog(dialog))
+        except RuntimeError:  # no running loop (teardown) — nothing to dismiss
+            pass
+
+    async def _dismiss_dialog(self, dialog):
+        try:
+            await dialog.dismiss()
+        except Exception as exc:  # noqa: BLE001 — best-effort, never propagate
+            logger.warning("REQ-586 dialog dismiss failed: %r", exc)
 
     def _reply(self, msg_type: str, step, data: dict):
         # source:'content' mirrors the extension's reply envelope (cosmetic
@@ -331,6 +394,23 @@ class HeadlessDriver:
             self.page.screenshot(type="png", animations="disabled"),
             timeout=SCREENSHOT_TIMEOUT_S)
         vp = await self.page.evaluate(_VIEWPORT_JS)
+        # REQ-586 login-wall heuristic: a headless run carries NONE of the user's
+        # session, so a public target behind auth lands on a login page and would
+        # otherwise report green having tested nothing. Probe each frame (until a
+        # signal is seen) for a login-ish URL path or a visible password field;
+        # main.py turns this into a loud run-level warning. Best-effort: it may
+        # false-fire on an intentional login-page test (hence a WARNING, not a
+        # fail) — far better than a silent green on an un-tested authed app.
+        if self._login_reason is None:
+            try:
+                path = (urlparse(self.page.url).path or "").lower()
+                if any(s in path for s in ("/login", "/signin", "/sign-in", "/auth", "/sso")):
+                    self._login_reason = f"the page URL looks like a login/auth page ({self.page.url})"
+                elif await self.page.evaluate(
+                        '() => !!document.querySelector(\'input[type="password"]\')'):
+                    self._login_reason = "the page shows a password field"
+            except Exception as exc:  # noqa: BLE001 — a probe failure must not break capture
+                logger.debug("REQ-586 login probe skipped: %r", exc)
         b64 = base64.b64encode(png).decode("ascii")
         return {"screenshot": "data:image/png;base64," + b64, "viewport": vp}
 
@@ -378,7 +458,7 @@ class HeadlessDriver:
             if is_blocked_navigation(url):
                 logger.warning("REQ-584 SSRF guard BLOCKED navigate to %r", url)
                 return {"status": "failed", "action_type": "navigate",
-                        "error": "navigation target blocked (internal/private/metadata address)"}
+                        "error": "navigation target blocked (internal/private/metadata address). " + EXT_HINT}
             # wait_until="domcontentloaded" (NOT "load"). "load" waits
             # for ALL sub-resources (images, 3rd-party trackers), so one slow
             # resource can blow NAVIGATE_TIMEOUT_MS and make goto() THROW — failing

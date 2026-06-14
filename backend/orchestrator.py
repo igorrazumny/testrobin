@@ -82,6 +82,10 @@ class ExecutionRun:
         self.next_check_at: float | None = None  # epoch timestamp for countdown
         # REQ-528 (2026-05-31): dom_context + _dom_url fields removed; vision-only architecture.
         self.abort_requested: bool = False  # set by stop endpoint
+        # REQ-586 No-Silent-Green guardrail: loud run-level warnings the headless
+        # path raises when it hits a structural wall (login page with no session,
+        # popup/dialog/download it can't drive). Each entry: {"type", "text"}.
+        self.warnings: list[dict] = []
 
     def to_dict(self) -> dict:
         return {
@@ -97,6 +101,7 @@ class ExecutionRun:
             "app_id": self.app_id,
             "title": self.title,
             "results": [r.to_dict() for r in self.results],
+            "warnings": self.warnings,  # REQ-586: run-level headless guardrail notes
             "summary": self._summary(),
         }
 

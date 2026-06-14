@@ -54,8 +54,9 @@ class _Keyboard:
 class MockPage:
     def __init__(self, *, screenshot_bytes=b"\x89PNG\r\n\x1a\nMOCKDATA",
                  viewport=None, scroll_result=None, screenshot_exc=None,
-                 wheel_moves=False,
+                 wheel_moves=False, has_password=False,
                  url="https://docs.google.com/forms/d/e/X/viewform"):
+        self._has_password = has_password  # REQ-586 login-probe DOM result
         self.calls = []
         self.mouse = _Mouse(self.calls)
         self.keyboard = _Keyboard(self.calls)
@@ -90,6 +91,8 @@ class MockPage:
             return dict(self._scroll_result)
         if "devicePixelRatio" in js:           # _VIEWPORT_JS
             return dict(self._viewport)
+        if "password" in js:                   # REQ-586 login-wall probe
+            return self._has_password
         # window-scroll-position probe (wheel-fallback before/after). The 2nd
         # call (after the wheel) reflects movement only if wheel_moves=True.
         self._pos_calls += 1
@@ -488,3 +491,68 @@ def test_stop_is_idempotent():
     assert ctx.closes == 1 and d._context is None          # closed + nulled
     asyncio.run(d.stop())                                  # 2nd call: clean no-op
     assert ctx.closes == 1                                  # not re-closed
+
+
+# --- REQ-586 No-Silent-Green guardrail ---------------------------------------
+
+def test_ssrf_block_message_names_the_extension():
+    # The SSRF block already fails the step loudly; REQ-586 requires it to ALSO
+    # name the fix (the extension) so a private/internal target is legible.
+    d = _driver(MockPage())
+    reply = _send(d, {"type": "execute_action", "step": 1,
+                      "action": {"action_type": "navigate",
+                                 "target": "http://169.254.169.254/"}})
+    assert reply["data"]["status"] == "failed"
+    assert "extension" in reply["data"]["error"].lower()
+
+
+def test_login_probe_fires_on_login_url_path():
+    d = _driver(MockPage(url="https://app.acme.com/login?next=/dashboard"))
+    _send(d, {"type": "take_screenshot", "step": 1, "keep_marker": False})
+    assert d.login_reason is not None and "login" in d.login_reason.lower()
+
+
+def test_login_probe_fires_on_visible_password_field():
+    d = _driver(MockPage(url="https://app.acme.com/welcome", has_password=True))
+    _send(d, {"type": "take_screenshot", "step": 1, "keep_marker": False})
+    assert d.login_reason is not None and "password" in d.login_reason.lower()
+
+
+def test_no_login_reason_on_a_clean_public_page():
+    # default MockPage url is a public Google Form with no password field
+    d = _driver(MockPage())
+    _send(d, {"type": "take_screenshot", "step": 1, "keep_marker": False})
+    assert d.login_reason is None
+
+
+def test_login_reason_is_sticky_first_signal_wins():
+    page = MockPage(url="https://app.acme.com/login")
+    d = _driver(page)
+    _send(d, {"type": "take_screenshot", "step": 1})
+    first = d.login_reason
+    page.url = "https://app.acme.com/dashboard"     # a later, clean frame
+    _send(d, {"type": "take_screenshot", "step": 2})
+    assert d.login_reason == first and first is not None   # not cleared/overwritten
+
+
+def test_dialog_listener_records_wall_and_dedups():
+    d = _driver(MockPage())
+
+    class _Dialog:
+        type = "confirm"
+        async def dismiss(self):
+            return None
+
+    async def _fire():
+        d._on_dialog(_Dialog())
+        d._on_dialog(_Dialog())          # same kind twice
+        await asyncio.sleep(0)           # let the scheduled dismiss run
+
+    asyncio.run(_fire())
+    assert len(d.walls) == 1 and "dialog" in d.walls[0].lower()   # de-duplicated
+
+
+def test_walls_property_dedups_preserving_order():
+    d = _driver(MockPage())
+    d._walls = ["a popup opened", "a dialog appeared", "a popup opened"]
+    assert d.walls == ["a popup opened", "a dialog appeared"]

@@ -1139,6 +1139,29 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                     await driver.stop()
                 except Exception as _exc:  # noqa: BLE001
                     logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
+            # REQ-586 No-Silent-Green guardrail: surface any structural wall the
+            # headless run hit (a login page with no session; a popup/dialog/
+            # download it can't drive) as LOUD run-level warnings, so a headless
+            # run never looks like a clean green when it couldn't actually
+            # exercise the target. Read the driver's plain attributes (they
+            # survive stop()) and append BEFORE push_run_event/save_trace so the
+            # live UI and the durable trace both carry them. Fired regardless of
+            # run.status — a login wall poisons aborted/partial runs too. Each
+            # guard is best-effort; a warning must never block finalize.
+            if driver is not None:
+                try:
+                    from backend.headless_driver import EXT_HINT
+                    if getattr(driver, "login_reason", None):
+                        run.warnings.append({"type": "login_wall", "text": (
+                            f"Headless landed on what looks like a login wall "
+                            f"({driver.login_reason}) and carries none of your session — "
+                            f"this run may have tested a login page, not your app. {EXT_HINT} "
+                            "(If you intended to test the login page itself, ignore this.)")})
+                    for wall in getattr(driver, "walls", []) or []:
+                        run.warnings.append({"type": "headless_wall", "text": (
+                            f"During this run {wall}, which headless can't drive. {EXT_HINT}")})
+                except Exception as _wexc:  # noqa: BLE001 — never block finalize
+                    logger.warning("REQ-586 wall-warning surface failed: %s", _wexc)
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
