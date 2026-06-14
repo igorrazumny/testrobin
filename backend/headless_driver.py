@@ -45,6 +45,14 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+# REQ-586 No-Silent-Green guardrail: a single user-facing pointer to the
+# fallback path, reused by every wall message (SSRF block, login wall, popup /
+# dialog / download) so the dashboard text stays consistent. The extension runs
+# in the user's OWN browser — with their login/session and their network — which
+# is the only path that can reach the targets headless structurally cannot.
+EXT_HINT = ("To test this, switch to the extension (\"Use my own browser\") — it runs "
+            "in your own browser with your login/session and your internal network.")
+
 
 # REQ-584 SSRF guard: block headless navigation to cloud-metadata / loopback /
 # link-local / private (RFC1918) targets so a headless run can't be used to
@@ -217,6 +225,16 @@ class HeadlessDriver:
         self._browser = None
         self._context = None
         self.page = None
+        # REQ-586 No-Silent-Green guardrail state (read by main.py at finalize
+        # and surfaced as loud run-level warnings):
+        #   _walls       — structural walls the run hit (popup/dialog/download)
+        #   _login_reason — heuristic "this looks like a login wall" signal
+        self._walls: list[str] = []
+        self._login_reason: str | None = None
+        # REQ-586: track fire-and-forget dialog-dismiss tasks so a
+        # teardown mid-dialog can cancel them instead of leaking a task that
+        # acts on a closing Playwright context.
+        self._bg_tasks: set = set()
 
     async def start(self):
         # Imported lazily so this module is importable (and unit-testable with a
@@ -233,6 +251,22 @@ class HeadlessDriver:
                 device_scale_factor=1)
             self.page = await self._context.new_page()
             self.page.set_default_timeout(ACTION_TIMEOUT_MS)
+            # REQ-586 No-Silent-Green guardrail: detect the structural walls a
+            # headless browser can't drive so the run is flagged loudly instead
+            # of looking like a clean green. Registering a dialog handler
+            # DISABLES Playwright's auto-dismiss, so the handler MUST dismiss the
+            # dialog itself or the page blocks. popup/download just record — the
+            # run-level warning is the point this slice; actually driving them
+            # (adopt the popup, save the download) is a later capability slice.
+            self.page.on("dialog", self._on_dialog)
+            # Listen at the CONTEXT level for new pages — catches
+            # target="_blank" tabs and any window.open popup (not just ones the
+            # main page spawns). Registered AFTER new_page() so the initial page
+            # doesn't self-trigger.
+            self._context.on("page", lambda _p: self._add_wall(
+                "a popup / new browser tab opened"))
+            self.page.on("download", lambda _d: self._add_wall(
+                "a file download was triggered"))
         except Exception:
             # A PARTIAL start (e.g. launch succeeds but context/page
             # creation fails) must NOT leak a zombie Chromium. Tear down whatever
@@ -245,6 +279,11 @@ class HeadlessDriver:
         return self
 
     async def stop(self):
+        # REQ-586: cancel any pending dialog-dismiss tasks FIRST so a
+        # teardown mid-dialog can't leave a task acting on a closing context.
+        for t in list(self._bg_tasks):
+            t.cancel()
+        self._bg_tasks.clear()
         # IDEMPOTENT — null each handle after closing it, so a second
         # call (e.g. the partial-start except path AND the run-finalize finally
         # both calling stop()) is a clean no-op and never re-closes a closed
@@ -266,6 +305,53 @@ class HeadlessDriver:
             self._pw = None
         self.page = None
         logger.info("REQ-583 headless driver stopped run=%s", self.run_id)
+
+    # --- REQ-586 No-Silent-Green guardrail surface (read by main.py at finalize) ---
+
+    @property
+    def login_reason(self):
+        """Heuristic 'this run landed on a login wall' signal, or None. Best-effort
+        and may false-fire on an intentional login-page test (a WARNING, never a
+        hard fail), so the run is never a quiet green when headless — carrying no
+        session — likely tested a login page instead of the real app."""
+        return self._login_reason
+
+    @property
+    def walls(self):
+        """Structural walls (popup/dialog/download) the run hit, de-duplicated
+        in first-seen order."""
+        return list(dict.fromkeys(self._walls))
+
+    def _add_wall(self, msg: str):
+        # Dedup ON APPEND so a misbehaving page (rapidly opening tabs /
+        # firing downloads) can't bloat _walls with thousands of duplicates
+        # before the run ends. The user-facing set is one entry per distinct wall.
+        if msg not in self._walls:
+            self._walls.append(msg)
+
+    def _on_dialog(self, dialog):
+        # A native alert/confirm/prompt. Record it, then dismiss it ourselves
+        # (a registered handler turns OFF Playwright's auto-dismiss). The handler
+        # is sync; schedule the async dismiss so a blocking dialog can't hang the
+        # page to the per-command timeout.
+        try:
+            dtype = getattr(dialog, "type", "dialog")
+        except Exception:  # noqa: BLE001
+            dtype = "dialog"
+        self._add_wall(f"a native browser dialog ('{dtype}') appeared")
+        try:
+            task = asyncio.create_task(self._dismiss_dialog(dialog))
+        except RuntimeError:  # no running loop (teardown) — nothing to dismiss
+            return
+        # Track so stop() can cancel a still-pending dismiss.
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _dismiss_dialog(self, dialog):
+        try:
+            await dialog.dismiss()
+        except Exception as exc:  # noqa: BLE001 — best-effort, never propagate
+            logger.warning("REQ-586 dialog dismiss failed: %r", exc)
 
     def _reply(self, msg_type: str, step, data: dict):
         # source:'content' mirrors the extension's reply envelope (cosmetic
@@ -331,6 +417,40 @@ class HeadlessDriver:
             self.page.screenshot(type="png", animations="disabled"),
             timeout=SCREENSHOT_TIMEOUT_S)
         vp = await self.page.evaluate(_VIEWPORT_JS)
+        # REQ-586 login-wall heuristic: a headless run carries NONE of the user's
+        # session, so a public target behind auth lands on a login page and would
+        # otherwise report green having tested nothing. Probe each frame (until a
+        # signal is seen) for a login-ish URL path or a visible password field;
+        # main.py turns this into a loud run-level warning. Best-effort: it may
+        # false-fire on an intentional login-page test (hence a WARNING, not a
+        # fail) — far better than a silent green on an un-tested authed app.
+        if self._login_reason is None:
+            try:
+                parsed = urlparse(self.page.url)
+                path = (parsed.path or "").lower()
+                # Surface scheme+host+path ONLY — never the
+                # query or fragment (which on auth/SSO/reset redirects routinely
+                # carry tokens: ?next=, code=, id_token=, state=) AND never the
+                # userinfo (use hostname, NOT netloc, so basic-auth user:pass@
+                # can't leak). This warning is persisted + broadcast over SSE.
+                _host = parsed.hostname or ""
+                if parsed.port:
+                    _host = f"{_host}:{parsed.port}"
+                safe_url = (f"{parsed.scheme}://{_host}{parsed.path}"
+                            if parsed.scheme and _host else (parsed.path or "(page)"))
+                # Match path SEGMENTS, not substrings, so /authors/
+                # and /oauth/callback don't false-fire on a bare "/auth".
+                segs = {s for s in path.split("/") if s}
+                if segs & {"login", "signin", "sign-in", "log-in", "auth", "sso"}:
+                    self._login_reason = f"the page URL looks like a login/auth page ({safe_url})"
+                elif await self.page.evaluate(
+                        # Require a VISIBLE password field (offset size > 0),
+                        # so a hidden signup/settings modal doesn't false-fire.
+                        '() => { const e = document.querySelector(\'input[type="password"]\');'
+                        ' return !!(e && e.offsetWidth > 0 && e.offsetHeight > 0); }'):
+                    self._login_reason = "the page shows a visible password field"
+            except Exception as exc:  # noqa: BLE001 — a probe failure must not break capture
+                logger.debug("REQ-586 login probe skipped: %r", exc)
         b64 = base64.b64encode(png).decode("ascii")
         return {"screenshot": "data:image/png;base64," + b64, "viewport": vp}
 
@@ -378,7 +498,7 @@ class HeadlessDriver:
             if is_blocked_navigation(url):
                 logger.warning("REQ-584 SSRF guard BLOCKED navigate to %r", url)
                 return {"status": "failed", "action_type": "navigate",
-                        "error": "navigation target blocked (internal/private/metadata address)"}
+                        "error": "navigation target blocked (internal/private/metadata address). " + EXT_HINT}
             # wait_until="domcontentloaded" (NOT "load"). "load" waits
             # for ALL sub-resources (images, 3rd-party trackers), so one slow
             # resource can blow NAVIGATE_TIMEOUT_MS and make goto() THROW — failing
@@ -431,3 +551,51 @@ class HeadlessDriver:
         except Exception:  # noqa: BLE001
             pass
         return result
+
+
+def build_run_warnings(login_reason, walls) -> list[dict]:
+    """REQ-586 No-Silent-Green guardrail: build the loud run-level warning dicts
+    from a finished headless run's guardrail state (the driver's ``login_reason``
+    + ``walls``). Kept as a pure module function — importable WITHOUT pulling in
+    backend.main — so the load-bearing surfacing logic is unit-testable. main.py
+    calls this and extends ``run.warnings``; that flows to /runs/{id}, the SSE
+    stream, and the durable trace via ExecutionRun.to_dict(). Each entry is
+    ``{"type", "text"}``; the login warning fires regardless of run status (a
+    login wall poisons aborted/partial runs too)."""
+    out: list[dict] = []
+    if login_reason:
+        out.append({"type": "login_wall", "text": (
+            f"Headless landed on what looks like a login wall ({login_reason}) and "
+            f"carries none of your session — this run may have tested a login page, "
+            f"not your app. {EXT_HINT} (If you intended to test the login page itself, ignore this.)")})
+    for wall in dict.fromkeys(walls or []):  # de-dup, preserve first-seen order
+        out.append({"type": "headless_wall", "text": (
+            f"During this run {wall}, which headless can't drive. {EXT_HINT}")})
+    return out
+
+
+_GUARDRAIL_ERROR_TEXT = (
+    "The headless guardrail check could not complete, so this result may not be "
+    "trustworthy — re-run, and use the extension if it persists.")
+
+
+def surface_run_warnings(run, login_reason, walls) -> None:
+    """REQ-586: append the loud run-level guardrail
+    warnings onto ``run.warnings``, NEVER raising and NEVER silently swallowing a
+    wall. Pure + importable without backend.main so the load-bearing surfacing
+    (incl. the fallback on its own failure) is unit-testable. Defensive on two
+    axes: (a) if ``build_run_warnings`` errors, append a loud fallback warning so
+    a wall is never lost into a clean green; (b) if ``run`` was rehydrated
+    without a ``warnings`` list (object.__new__ bypassing __init__), initialise
+    it rather than crash the finalize path with AttributeError."""
+    try:
+        notes = build_run_warnings(login_reason, walls)
+    except Exception as exc:  # noqa: BLE001 — the safety net must STAY loud
+        logger.warning("REQ-586 build_run_warnings failed: %r", exc)
+        notes = [{"type": "guardrail_error", "text": _GUARDRAIL_ERROR_TEXT}]
+    try:
+        if getattr(run, "warnings", None) is None:
+            run.warnings = []
+        run.warnings.extend(notes)
+    except Exception as exc:  # noqa: BLE001 — never block finalize
+        logger.warning("REQ-586 run.warnings append failed: %r", exc)

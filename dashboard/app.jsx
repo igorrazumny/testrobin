@@ -588,6 +588,20 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
         )}
       </div>
 
+      {/* REQ-586 No-Silent-Green guardrail: loud run-level banner when a headless
+          run hit a wall (login/no-session, popup/dialog/download) so an all-green
+          run isn't mistaken for a clean test. Gated on the RUN's own mode
+          (runStatus.headless) — historical-safe, not the live toggle. */}
+      {runStatus?.headless && runStatus?.warnings?.length > 0 && (
+        <div className="card" style={{ borderLeft: "4px solid #ff9800", background: "#fff8ec" }}>
+          {runStatus.warnings.map((w, i) => (
+            <p key={i} style={{ margin: i ? "8px 0 0" : 0, fontSize: "13px", color: "#7a4f00" }}>
+              <strong>Headless note:</strong> {w.text}
+            </p>
+          ))}
+        </div>
+      )}
+
       {(() => {
         // REQ-585: the LATEST per-step frame to mirror in the live panel. The
         // per-step "marker" frame already has the click pointer burned in
@@ -1270,7 +1284,12 @@ function TestCasePanel({ appId, onLoadCase }) {
 
 function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitleChange, sessionCount }) {
   const [executing, setExecuting] = useState(false);
-  const [headless, setHeadless] = useState(false); // REQ-584: run server-side, no extension
+  // REQ-586: headless is the DEFAULT execution mode (server-side, no install,
+  // no window to lose). The extension — the user's OWN browser, the only way to
+  // reach targets behind their login/session or on their internal network — is
+  // an explicit opt-in. `headless` defaults true; the toggle below opts INTO the
+  // extension, so checked = use-my-own-browser = !headless.
+  const [headless, setHeadless] = useState(true);
   const [uploading, setUploading] = useState(false);
   const [error, setError] = useState(null);
   const [fileHandle, setFileHandle] = useState(null); // File System Access API handle
@@ -1513,14 +1532,14 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
       <div className="actions">
         <button className="btn btn-primary" onClick={handleExecute}
           disabled={executing || !text.trim() || (!headless && sessionCount < 1)}
-          title={(!headless && sessionCount < 1) ? "Connect the extension, or enable Run headless" : ""}>
-          {executing ? "Starting..." : (headless ? "Execute (headless)" : "Execute")}
+          title={(!headless && sessionCount < 1) ? "Connect the extension, or uncheck 'Use my own browser' to run headless" : ""}>
+          {executing ? "Starting..." : (headless ? "Execute" : "Execute (extension)")}
         </button>
         <label style={{ marginLeft: "10px", fontSize: "12px", color: "#333", cursor: "pointer", userSelect: "none" }}
-          title="REQ-584: run the test server-side with no browser extension">
-          <input type="checkbox" checked={headless} onChange={(e) => setHeadless(e.target.checked)}
+          title="REQ-586: runs headless by default (server-side, no install). Check this to drive your OWN browser via the extension — needed for sites behind your login or on your internal network.">
+          <input type="checkbox" checked={!headless} onChange={(e) => setHeadless(!e.target.checked)}
             style={{ marginRight: "4px", verticalAlign: "middle" }} />
-          Run headless (no extension)
+          Use my own browser (extension)
         </label>
         {!headless && sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
       </div>

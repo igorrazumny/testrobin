@@ -992,6 +992,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        title=req.title or f"Run {run_id[:8]}",
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
+    # REQ-586: record the run's OWN execution mode so the dashboard
+    # gates the headless guardrail banner on the run, not the live UI toggle.
+    run.headless = bool(req.headless)
 
     # REQ-583: choose the execution transport. Headless = an in-process
     # Playwright driver that owns its own queue + ws_send (a "virtual
@@ -1139,6 +1142,23 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                     await driver.stop()
                 except Exception as _exc:  # noqa: BLE001
                     logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
+            # REQ-586 No-Silent-Green guardrail: surface any structural wall the
+            # headless run hit (a login page with no session; a popup/dialog/
+            # download it can't drive) as LOUD run-level warnings, so a headless
+            # run never looks like a clean green when it couldn't actually
+            # exercise the target. Read the driver's plain attributes (they
+            # survive stop()) and append BEFORE push_run_event/save_trace so the
+            # live UI and the durable trace both carry them. Fired regardless of
+            # run.status — a login wall poisons aborted/partial runs too. Each
+            # guard is best-effort; a warning must never block finalize.
+            if driver is not None:
+                # REQ-586: surface_run_warnings is pure +
+                # defensive — it never raises, appends a loud fallback if its own
+                # build step fails (the safety net stays loud), and tolerates a
+                # run rehydrated without a warnings list. Unit-tested directly.
+                from backend.headless_driver import surface_run_warnings
+                surface_run_warnings(run, getattr(driver, "login_reason", None),
+                                     getattr(driver, "walls", None))
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
