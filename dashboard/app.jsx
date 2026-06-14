@@ -516,24 +516,26 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
   // REQ-585: clear stale evidence + collapse when a NEW run starts, so the
   // previous run's frames can't bleed into the new run's live panel before the
   // first poll lands.
-  useEffect(() => { setEvidence(null); setExpandedStep(null); }, [runId]);
+  useEffect(() => { if (headless) { setEvidence(null); setExpandedStep(null); } }, [runId, headless]);
 
   // Fetch evidence as steps complete (not only when done)
   // REQ-039: tightened from 3000ms — screenshots now appear within ~1s of the
   // backend recording them, instead of lagging 3s behind the agent's actions.
   useEffect(() => {
     if (!runId) return;
+    let cancelled = false;  // REQ-585: ignore a late in-flight resolve after runId changes
     const fetchEvidence = () => {
       authFetch(`${API_BASE}/evidence/${runId}`)
         .then(r => r.json())
-        .then(data => { if (!data.error) setEvidence(data); })
+        .then(data => { if (!cancelled && !data.error) setEvidence(data); })
         .catch(() => {});
     };
     fetchEvidence();
     if (!isDone) {
       const iv = setInterval(fetchEvidence, 1000);
-      return () => clearInterval(iv);
+      return () => { cancelled = true; clearInterval(iv); };
     }
+    return () => { cancelled = true; };
   }, [runId, isDone, results.length]);
 
   // Match by index (results come in order) OR by step_number for backward compat
