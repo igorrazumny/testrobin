@@ -90,6 +90,7 @@ function App() {
   const [error, setError] = useState(null);
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
+  const [runHeadless, setRunHeadless] = useState(false); // REQ-585: live view only for headless runs
   const [activeTab, setActiveTab] = useState("script");
   const [appVersion, setAppVersion] = useState("...");
   const [dbMode, setDbMode] = useState(false);
@@ -271,6 +272,7 @@ function App() {
     setError(null);
     setRunId(null);
     setRunStatus(null);
+    setRunHeadless(!!headless);  // REQ-585: drive the live side-by-side view
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
@@ -289,6 +291,7 @@ function App() {
     setSteps(null);
     setRunId(null);
     setRunStatus(null);
+    setRunHeadless(false);
     setError(null);
     setCompiling(false);
     setActiveTab("script");
@@ -298,6 +301,7 @@ function App() {
     if (!steps || !sessionId) return;
     setError(null);
     setRunStatus(null);
+    setRunHeadless(false);  // REQ-585: the extension path is never headless
     try {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
@@ -428,6 +432,7 @@ function App() {
               steps={steps}
               runId={runId}
               runStatus={runStatus}
+              headless={runHeadless}
               onExecute={handleExecute}
               onReset={handleReset}
               onBackToEditor={handleBackToEditor}
@@ -447,7 +452,7 @@ function App() {
   );
 }
 
-function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute, onReset, onBackToEditor }) {
+function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless, onExecute, onReset, onBackToEditor }) {
   const [sessionId, setSessionId] = useState("");
   const [sessionConnected, setSessionConnected] = useState(false);
   const [evidence, setEvidence] = useState(null);
@@ -567,7 +572,26 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
         )}
       </div>
 
-      <div className="card">
+      {(() => {
+        // REQ-585: the LATEST per-step frame to mirror in the live panel. The
+        // per-step "marker" frame already has the click pointer burned in
+        // (REQ-049 server-side overlay), so the live view + the PDF agree. The
+        // frame advances per step as evidence is polled (the headless engine
+        // captures at step/action boundaries, not as a video source).
+        let liveStep = -1;
+        if (evidence?.steps) {
+          for (let i = evidence.steps.length - 1; i >= 0; i--) {
+            const s = evidence.steps[i];
+            if (s && (s.has_marker_screenshot || s.has_after_screenshot || s.has_before_screenshot)) { liveStep = i; break; }
+          }
+        }
+        let liveSrc = null;
+        if (liveStep >= 0) {
+          const s = evidence.steps[liveStep];
+          const ph = s.has_marker_screenshot ? "marker" : s.has_after_screenshot ? "after" : "before";
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStep + 1}/${ph}`;
+        }
+        const stepListUl = (
         <ul className="step-list">
           {steps.map((step, i) => {
             const result = getStepResult(i);
@@ -622,7 +646,25 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, onExecute
             );
           })}
         </ul>
-      </div>
+        );
+        // REQ-585: extension runs render the existing stacked list (unchanged);
+        // headless runs get a side-by-side live view of the headless screen.
+        if (!headless) return <div className="card">{stepListUl}</div>;
+        return (
+          <div className="exec-split">
+            <div className="card exec-steps">{stepListUl}</div>
+            <div className="card exec-live">
+              <div className="exec-live-head">
+                Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStep + 1}` : isDone ? " · done" : ""}
+              </div>
+              {liveSrc
+                ? <img className="exec-live-img" src={liveSrc} alt="Live headless screen"
+                       title="Click for fullscreen" onClick={() => setLightboxSrc(liveSrc)} />
+                : <div className="exec-live-empty">{isRunning ? "Starting headless browser…" : "No frame yet"}</div>}
+            </div>
+          </div>
+        );
+      })()}
 
       <div className="actions">
         {isRunning && (
