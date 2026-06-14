@@ -1154,8 +1154,18 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                     run.warnings.extend(build_run_warnings(
                         getattr(driver, "login_reason", None),
                         getattr(driver, "walls", None)))
-                except Exception as _wexc:  # noqa: BLE001 — never block finalize
+                except Exception as _wexc:  # noqa: BLE001 — never block finalize, STAY LOUD
+                    # REQ-586: the guardrail's own safety net must NOT
+                    # fail silently — if surfacing the walls breaks, flag the run
+                    # so a wall is never swallowed into a clean green.
                     logger.warning("REQ-586 wall-warning surface failed: %s", _wexc)
+                    try:
+                        run.warnings.append({"type": "guardrail_error", "text": (
+                            "The headless guardrail check could not complete, so this "
+                            "result may not be trustworthy — re-run, and use the "
+                            "extension if it persists.")})
+                    except Exception:  # noqa: BLE001
+                        pass
             record.finalize()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
