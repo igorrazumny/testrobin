@@ -1,14 +1,15 @@
 # TestRobin
 
-AI-powered test execution automation for regulated industries. Write test steps in plain English, TestRobin navigates web applications autonomously using AI vision (GPT-5.4 screenshot → coordinate clicking), executes actions, and verifies results. ALCOA+ evidence trail with before/after screenshots.
+AI-powered test execution automation for regulated industries. Write test steps in plain English, TestRobin navigates web applications autonomously using AI vision (screenshot → coordinate clicking, model via the platform), executes actions, and verifies results. ALCOA+ evidence trail with before/after screenshots.
 
 ## Architecture
 
-Chrome Extension (thin client) ↔ WebSocket ↔ FastAPI backend (orchestrator + vision pipeline) → OpenAI API (GPT-5.4)
+The engine (`backend/agent_orchestrator.agent_execute_run`) is transport-agnostic — two interchangeable "browsers" satisfy one contract (REQ-586):
 
-- **Extension**: captures screenshots, executes coordinate-based actions (click_at, type_at), reads DOM
-- **Backend**: compiles scripts, runs vision pipeline (screenshot → AI → coordinates), verifies results
-- **Dashboard**: React 18 — script editor, execution view, evidence reports
+- **Headless (DEFAULT):** an in-process Playwright Chromium page on the backend (`backend/headless_driver.py`). No install, runs server-side; this is what "Execute" uses by default + the live side-by-side view (REQ-585). A **No-Silent-Green guardrail** flags any wall it can't reach (login page with no session, popup/dialog/download, SSRF-blocked nav) with a "use the extension" message — never a silent pass.
+- **Extension (opt-in):** the Chrome extension over WebSocket — runs in the **user's own browser**, the only path to targets behind their login/session or on their internal network. Opt in via the dashboard "Use my own browser (extension)" toggle.
+- **Backend**: FastAPI — compiles scripts, runs the vision pipeline (screenshot → AI → coordinates), verifies results. Model routed via the platform (`AGENT_PROVIDER=platform`).
+- **Dashboard**: React 18 — script editor, live execution view, evidence reports.
 
 ## Key Principles
 
@@ -19,10 +20,10 @@ Chrome Extension (thin client) ↔ WebSocket ↔ FastAPI backend (orchestrator +
 
 ## Quick Start
 
-1. Install Chrome extension: load unpacked from `extension/`
-2. Open testrobin.9robots.ai, sign in
-3. Create an application, write test steps in Script Editor
-4. Click Execute — extension takes over the browser tab
+1. Open **testrobin.ai** (or testrobin.9robots.ai), sign in
+2. Create an application, write test steps in plain English in the Script Editor
+3. Click **Execute** — runs **headless** by default (server-side, no install); watch the live side-by-side view + click pointer
+4. To test something behind your login or on your internal network, tick **"Use my own browser (extension)"** first (load the extension unpacked from `extension/`, click Connect)
 
 ## Deploy
 
