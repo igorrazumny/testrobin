@@ -38,6 +38,12 @@ REQUIRED=(DATABASE_URL COLDVAULT_API_KEY RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSW
 missing=()
 aws ecr describe-repositories --repository-names "$PROJECT" --region "$REGION" >/dev/null 2>&1 \
   || missing+=("ECR repo '${PROJECT}' — run setup-aws.sh")
+# without --build we reuse an existing tag; verify it actually exists or the ECS rollout
+# stalls opaquely at runtime (REQ-587).
+if [ "$BUILD" = "0" ]; then
+  aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" >/dev/null 2>&1 \
+    || missing+=("ECR image ${PROJECT}:${IMAGE_TAG} — pass --build to create it")
+fi
 for p in "${REQUIRED[@]}"; do
   aws ssm get-parameter --name "/${PROJECT}/$p" --region "$REGION" >/dev/null 2>&1 \
     || missing+=("SSM /${PROJECT}/$p")

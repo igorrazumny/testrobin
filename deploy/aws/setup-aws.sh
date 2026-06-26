@@ -78,6 +78,12 @@ put_secret_once() {
     echo "created: $name"
   fi
 }
+put_secret_update() {  # for DERIVED values (e.g. DATABASE_URL): always reflect current infra
+  local name="$1" value="$2"
+  aws ssm put-parameter --name "$name" --type SecureString --value "$value" --overwrite --region "$REGION" >/dev/null \
+    || die "could not put $name"
+  echo "set: $name"
+}
 put_secret_once "/${PROJECT}/RUNROBIN_JWT_SECRET" "$(openssl rand -hex 32)"
 put_secret_once "/${PROJECT}/RDS_PASSWORD" "$(openssl rand -base64 30 | tr -dc 'A-Za-z0-9' | head -c 32)"
 # seed login password: generated so a fresh account has a working login. To match an existing
@@ -122,7 +128,9 @@ DBPW=$(aws ssm get-parameter --name "/${PROJECT}/RDS_PASSWORD" --with-decryption
   --region "$REGION" --query 'Parameter.Value' --output text)
 need "$DBPW" "RDS password param"
 # password is alnum-only (no URL-special chars) by construction above.
-put_secret_once "/${PROJECT}/DATABASE_URL" "postgresql://runrobin:${DBPW}@${ENDPOINT}:5432/runrobin"
+# DERIVED from the live RDS endpoint -> put_secret_update (not _once) so a re-created RDS
+# with a new endpoint is reflected on re-run (REQ-587).
+put_secret_update "/${PROJECT}/DATABASE_URL" "postgresql://runrobin:${DBPW}@${ENDPOINT}:5432/runrobin"
 
 echo "### IAM execution role (ECR pull, CloudWatch logs, SSM/KMS for secret injection) ###"
 TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"ecs-tasks.amazonaws.com"},"Action":"sts:AssumeRole"}]}'
