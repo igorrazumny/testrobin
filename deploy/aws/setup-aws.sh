@@ -55,6 +55,9 @@ echo "TASK_SG=$TASK_SG  RDS_SG=$RDS_SG  ALB_SG=$ALB_SG"
 # Ingress contract: internet -> ALB:80 only. ALB -> task:8080 only. task -> RDS:5432 only.
 # The task is NOT exposed to the internet directly (no 0.0.0.0/0 on :8080) — all inbound
 # traffic goes through the ALB (REQ-587: a public 8080 rule bypasses the ALB).
+# NOTE (REQ-587): the '|| echo already open' idiom below is for idempotency; bash
+# can't cheaply distinguish a duplicate-rule error from permission-denied, so if a rule
+# never appears, check IAM perms out-of-band rather than trusting the "already open" line.
 aws ec2 authorize-security-group-ingress --group-id "$ALB_SG" --protocol tcp --port 80 \
   --cidr 0.0.0.0/0 --region "$REGION" >/dev/null 2>&1 && echo "alb :80 opened" || echo "alb :80 already open"
 aws ec2 authorize-security-group-ingress --group-id "$TASK_SG" --region "$REGION" \
@@ -126,7 +129,8 @@ TRUST='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Serv
 aws iam create-role --role-name "${PROJECT}-exec-role" --assume-role-policy-document "$TRUST" >/dev/null 2>&1 \
   && echo "exec role created" || echo "exec role exists"
 aws iam attach-role-policy --role-name "${PROJECT}-exec-role" \
-  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy >/dev/null 2>&1
+  --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy >/dev/null 2>&1 \
+  || die "could not attach AmazonECSTaskExecutionRolePolicy (IAM perms? role missing?)"
 # kms:Decrypt scoped to SSM-via-service only (REQ-587: '*' resource is over-broad).
 # SSM's managed key has a dynamic ARN, so we constrain by kms:ViaService instead of a key ARN.
 SSM_POL='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:GetParameters","ssm:GetParameter"],"Resource":"arn:aws:ssm:'"$REGION"':'"$ACCOUNT"':parameter/'"$PROJECT"'/*"},{"Effect":"Allow","Action":["kms:Decrypt"],"Resource":"*","Condition":{"StringEquals":{"kms:ViaService":"ssm.'"$REGION"'.amazonaws.com"}}}]}'
@@ -160,6 +164,9 @@ fi
 need "$TG_ARN" "target group arn"
 echo "TG_ARN=$TG_ARN"
 
+# TODO(REQ-587): add an HTTPS:443 listener + ACM cert BEFORE the testrobin.ai DNS cutover.
+# HTTP:80 only is acceptable for the engineering test phase, NOT for production traffic
+# (JWTs/data would transit in plaintext). Do not point production DNS at this listener as-is.
 echo "### HTTP:80 listener -> target group ###"
 LISTENER=$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" --region "$REGION" \
   --query "Listeners[?Port==\`80\`].ListenerArn" --output text 2>/dev/null)
