@@ -138,7 +138,11 @@ need "$ALB_DNS" "ALB (run setup-aws.sh)"
 
 echo "### create or update ECS service ###"
 if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region "$REGION" --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
-  if aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" --force-new-deployment --region "$REGION" >/dev/null; then
+  # reassert --network-configuration on update too (not just create): keeps assignPublicIp +
+  # ALB-only SG correct even if the service config was manually drifted (REQ-587).
+  if aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" \
+    --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
+    --force-new-deployment --region "$REGION" >/dev/null; then
     echo "service updated"
   else die "service update failed"; fi
 else
