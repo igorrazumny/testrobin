@@ -142,6 +142,10 @@ if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region
     echo "service updated"
   else die "service update failed"; fi
 else
+  # assignPublicIp=ENABLED is REQUIRED, not a security oversight (REQ-587): the tasks
+  # run in PUBLIC subnets with NO NAT gateway, so they need a public IP for egress to ECR
+  # (image pull), SSM (secret injection) and the GCP ColdVault Platform. Inbound is already
+  # blocked to ALB-only by the task SG — do NOT disable this or deployments break.
   if aws ecs create-service --cluster "$PROJECT" --service-name "$PROJECT" \
     --task-definition "$TD_ARN" --desired-count 1 --launch-type FARGATE \
     --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
