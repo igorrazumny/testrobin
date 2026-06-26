@@ -3,23 +3,58 @@
 # the AWS analog of deploy-cloudrun.sh. Reuses the existing ECR image unless --build.
 # Usage: deploy-fargate.sh [CPU] [MEM] [--build]
 #   CPU/MEM are Fargate units (MB). e.g. 1024 2048 = 1 vCPU / 2 GB ; 512 2048 = 0.5 vCPU / 2 GB
+#   --build may appear in any position; CPU/MEM are taken from the non-flag positional args.
+# Prerequisite: setup-aws.sh has been run AND the external secrets it lists are set
+# (this script pre-flights both and refuses to deploy if anything is missing).
 set -uo pipefail
 REGION=us-east-2
 PROJECT=testrobin
-ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
-ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-CPU="${1:-1024}"
-MEM="${2:-2048}"
 IMAGE_TAG=arm64-test
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+
+die() { echo "FATAL: $*" >&2; exit 1; }
+need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
+
+# --- arg parsing: --build is a flag (any position); CPU/MEM are positional non-flags ---
+CPU=1024; MEM=2048; BUILD=0
+pos=()
+for a in "$@"; do
+  case "$a" in
+    --build) BUILD=1 ;;
+    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build])" ;;
+    *) pos+=("$a") ;;
+  esac
+done
+[ "${#pos[@]}" -ge 1 ] && CPU="${pos[0]}"
+[ "${#pos[@]}" -ge 2 ] && MEM="${pos[1]}"
+
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws not configured"
+need "$ACCOUNT" "AWS account id"
 ECR="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/${PROJECT}"
 IMAGE="${ECR}:${IMAGE_TAG}"
-BUILD=0; for a in "$@"; do [ "$a" = "--build" ] && BUILD=1; done
+
+echo "### pre-flight: ECR repo + required SSM secrets ###"
+REQUIRED=(DATABASE_URL COLDVAULT_API_KEY RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY REDPILL_API_KEY DASHSCOPE_API_KEY MOONSHOT_API_KEY)
+missing=()
+aws ecr describe-repositories --repository-names "$PROJECT" --region "$REGION" >/dev/null 2>&1 \
+  || missing+=("ECR repo '${PROJECT}' — run setup-aws.sh")
+for p in "${REQUIRED[@]}"; do
+  aws ssm get-parameter --name "/${PROJECT}/$p" --region "$REGION" >/dev/null 2>&1 \
+    || missing+=("SSM /${PROJECT}/$p")
+done
+if [ "${#missing[@]}" -gt 0 ]; then
+  echo "FATAL: missing prerequisites — run setup-aws.sh and set the external secrets:" >&2
+  for m in "${missing[@]}"; do echo "  - $m" >&2; done
+  exit 1
+fi
+echo "pre-flight OK"
 
 if [ "$BUILD" = "1" ]; then
   echo "### build + push arm64 image ###"
-  aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com" >/dev/null
-  docker build --platform linux/arm64 -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT"
-  docker push "$IMAGE"
+  aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com" >/dev/null \
+    || die "ECR docker login failed"
+  docker build --platform linux/arm64 -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT" || die "docker build failed"
+  docker push "$IMAGE" || die "docker push failed"
 else
   echo "### reusing existing image $IMAGE (pass --build to rebuild) ###"
 fi
@@ -29,9 +64,12 @@ aws logs create-log-group --log-group-name "/ecs/${PROJECT}" --region "$REGION" 
 aws ecs create-cluster --cluster-name "$PROJECT" --region "$REGION" >/dev/null 2>&1 && echo "cluster created" || echo "cluster exists"
 
 echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64) ###"
-EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text)
+EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text 2>/dev/null)
+need "$EXEC_ARN" "exec role ${PROJECT}-exec-role not found — run setup-aws.sh"
 P="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}"
-cat > /tmp/testrobin-taskdef.json <<JSON
+TASKDEF_JSON="$(mktemp)" || die "mktemp failed"
+trap 'rm -f "$TASKDEF_JSON"' EXIT
+cat > "$TASKDEF_JSON" <<JSON
 {
   "family": "${PROJECT}",
   "requiresCompatibilities": ["FARGATE"],
@@ -76,25 +114,35 @@ cat > /tmp/testrobin-taskdef.json <<JSON
   }]
 }
 JSON
-TD_ARN=$(aws ecs register-task-definition --cli-input-json file:///tmp/testrobin-taskdef.json --region "$REGION" --query 'taskDefinition.taskDefinitionArn' --output text)
+TD_ARN=$(aws ecs register-task-definition --cli-input-json "file://${TASKDEF_JSON}" --region "$REGION" --query 'taskDefinition.taskDefinitionArn' --output text)
+need "$TD_ARN" "task definition registration failed"
 echo "task def: $TD_ARN"
 
 echo "### resolve infra IDs ###"
 VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
+need "$VPC" "default VPC"
 SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" --region "$REGION" --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+need "$SUBNETS" "subnets"
 TASK_SG=$(aws ec2 describe-security-groups --filters Name=group-name,Values="${PROJECT}-task-sg" Name=vpc-id,Values="$VPC" --region "$REGION" --query 'SecurityGroups[0].GroupId' --output text)
+need "$TASK_SG" "task SG (run setup-aws.sh)"
 TG_ARN=$(aws elbv2 describe-target-groups --names "${PROJECT}-tg" --region "$REGION" --query 'TargetGroups[0].TargetGroupArn' --output text)
+need "$TG_ARN" "target group (run setup-aws.sh)"
 ALB_DNS=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$REGION" --query 'LoadBalancers[0].DNSName' --output text)
+need "$ALB_DNS" "ALB (run setup-aws.sh)"
 
 echo "### create or update ECS service ###"
 if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region "$REGION" --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
-  aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" --force-new-deployment --region "$REGION" >/dev/null && echo "service updated"
+  if aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" --force-new-deployment --region "$REGION" >/dev/null; then
+    echo "service updated"
+  else die "service update failed"; fi
 else
-  aws ecs create-service --cluster "$PROJECT" --service-name "$PROJECT" \
+  if aws ecs create-service --cluster "$PROJECT" --service-name "$PROJECT" \
     --task-definition "$TD_ARN" --desired-count 1 --launch-type FARGATE \
     --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
     --load-balancers "targetGroupArn=${TG_ARN},containerName=${PROJECT},containerPort=8080" \
-    --health-check-grace-period-seconds 180 --region "$REGION" >/dev/null && echo "service created"
+    --health-check-grace-period-seconds 180 --region "$REGION" >/dev/null; then
+    echo "service created"
+  else die "service create failed"; fi
 fi
 
 echo ""
