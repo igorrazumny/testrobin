@@ -77,17 +77,15 @@ COND_F=$(mktemp) || die "mktemp"
 ACT_F=$(mktemp) || die "mktemp"
 trap 'rm -f "$COND_F" "$ACT_F"' EXIT
 
-echo "### :443 rule — ${DOMAIN}/ -> ${ARCH_PATH} ###"
-HAVE443=$(aws elbv2 describe-rules --listener-arn "$HTTPS_ARN" --region "$REGION" \
+# NOTE: no :443 path rule needed. The app (backend.asgi) serves the architecture
+# page at the ROOT of architecture.* (clean URL — no /architecture/ suffix), so the
+# :443 default action (forward to the target group) is all that's required. If an
+# OLD root->/architecture/ redirect rule exists from an earlier version, remove it:
+OLD443=$(aws elbv2 describe-rules --listener-arn "$HTTPS_ARN" --region "$REGION" \
   --query "Rules[?Actions[?RedirectConfig.Path=='${ARCH_PATH}']].RuleArn | [0]" --output text 2>/dev/null)
-if [ -z "$HAVE443" ] || [ "$HAVE443" = "None" ]; then
-  printf '[{"Field":"host-header","Values":["%s"]},{"Field":"path-pattern","Values":["/"]}]' "$DOMAIN" > "$COND_F"
-  printf '[{"Type":"redirect","RedirectConfig":{"Protocol":"HTTPS","Host":"#{host}","Path":"%s","Port":"443","StatusCode":"HTTP_301"}}]' "$ARCH_PATH" > "$ACT_F"
-  aws elbv2 create-rule --listener-arn "$HTTPS_ARN" --region "$REGION" --priority 10 \
-    --conditions "file://${COND_F}" --actions "file://${ACT_F}" >/dev/null \
-    && echo "  added :443 root -> ${ARCH_PATH} redirect" || echo "  (could not add :443 rule — priority 10 in use?)"
-else
-  echo "  :443 redirect rule already present"
+if [ -n "$OLD443" ] && [ "$OLD443" != "None" ]; then
+  aws elbv2 delete-rule --rule-arn "$OLD443" --region "$REGION" >/dev/null \
+    && echo "removed obsolete :443 root->${ARCH_PATH} redirect (app now serves at root)"
 fi
 
 echo "### :80 rule — ${DOMAIN} -> HTTPS (same path) ###"
@@ -112,6 +110,6 @@ echo ""
 echo "============================================================"
 echo " architecture.testrobin.ai bound on AWS (HTTPS)"
 echo " cert:   $CERT_ARN (ISSUED)"
-echo " test:   https://${DOMAIN}  (root 301 -> ${ARCH_PATH})"
+echo " test:   https://${DOMAIN}  (served at root by backend.asgi; also at ${ARCH_PATH})"
 echo " NOTE:   page is noindex until the REQ-589 backlog items are done."
 echo "============================================================"

@@ -65,4 +65,4 @@ ENV PYTHONIOENCODING=utf-8
 
 EXPOSE 8080
 
-CMD ["python", "-u", "-m", "uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
+CMD ["python", "-u", "-m", "uvicorn", "backend.asgi:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
