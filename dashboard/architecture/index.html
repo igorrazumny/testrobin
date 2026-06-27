@@ -1,0 +1,319 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <!-- noindex until reviewed and the domain is live. -->
+  <meta name="robots" content="noindex, nofollow">
+  <title>TestRobin — Test Execution Engine Architecture</title>
+  <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
+  <link rel="icon" href="/assets/icon-32.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Lato:wght@100;300;400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/architecture/styles.css?v=1">
+</head>
+<body>
+<div class="container">
+  <div class="pd-page">
+
+    <!-- Header -->
+    <div class="pd-header">
+      <a href="https://testrobin.ai" class="pd-logo-link" aria-label="TestRobin — go to the live app">
+        <img src="/assets/logo.png" alt="TestRobin" class="pd-logo">
+      </a>
+      <p class="pd-page-title">Architecture</p>
+    </div>
+
+    <!-- Hero — one clean sentence, engine-first -->
+    <p class="pd-hero">
+      TestRobin is an AI test-execution engine &mdash; you write a test in plain English, and an
+      autonomous agent drives a real browser <strong>by sight</strong>, locating elements on the
+      rendered screen through a grid rather than by CSS/XPath selectors, then produces a
+      tamper-evident, step-by-step evidence record.
+    </p>
+
+    <!-- One quiet scope line (honesty, no box) -->
+    <p class="scope-line">
+      A working single-instance reference implementation &mdash; one headless browser per run, packaged
+      to run on two clouds (primary + warm backup) &mdash; built to demonstrate the architecture;
+      multi-tenant parallelism is on the roadmap, not yet built.
+    </p>
+
+    <!-- Hero cards — four key architecture decisions, balanced 2x2 -->
+    <div class="pd-cards">
+      <a href="#grounding" class="pd-card" data-target="grounding">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="2"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Vision-only grounding &mdash; no selectors, no DOM</h4>
+          <p class="pd-card-summary">The agent locates elements by looking at the screenshot through a grid rather than by CSS/XPath selectors &mdash; so a markup-only refactor is far less likely to break a test.</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+
+      <a href="#execution" class="pd-card" data-target="execution">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Plain English in, structured steps out</h4>
+          <p class="pd-card-summary">A test is written in natural language; a compiler turns it into structured steps; the agent runs each one and verifies the outcome before it advances.</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+
+      <a href="#intelligence" class="pd-card" data-target="intelligence">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Model-agnostic intelligence &mdash; the model is pluggable</h4>
+          <p class="pd-card-summary">The vision model is an external, swappable inference call to the ColdVault Platform &mdash; no model weights live in the engine; the engine is the harness.</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+
+      <a href="#evidence" class="pd-card" data-target="evidence">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Evidence as a byproduct &mdash; ALCOA+ aligned</h4>
+          <p class="pd-card-summary">Every run captures per-step screenshots and a tamper-evident evidence record with a PDF execution summary, derived from what actually happened &mdash; aligned to (not certified against) ALCOA+ / Annex 11 / Part 11.</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+    </div>
+
+    <!-- Quiet live-view link — this is an evaluator page, not a buyer CTA -->
+    <p class="live-view-note">
+      TestRobin is live &mdash; sign in and run a test, or watch one execute headless, step by step.
+      <a href="https://testrobin.ai" target="_blank" rel="noopener noreferrer">Open TestRobin &rarr;</a>
+    </p>
+
+    <!-- Detail sections (revealed on card click) -->
+    <div class="pd-hidden-until-reveal">
+
+      <section class="pd-section" id="grounding">
+        <h2>Grounding &mdash; the agent locates by sight, through a grid</h2>
+        <p class="note">
+          The whole flow, in order: a plain-English test &rarr; a <strong>compiler</strong> that turns it into
+          structured steps &rarr; an <strong>agent loop</strong> that, each step, screenshots the page, locates
+          the target on a grid (this section), acts, and verifies the outcome &rarr; a <strong>tamper-evident
+          evidence record</strong> and a read-only API. The sections below walk it in that order.
+        </p>
+        <p>
+          The agent works from the <strong>rendered screenshot &mdash; the same pixels a human sees</strong>
+          &mdash; and <strong>locates elements by sight, not by CSS/XPath selectors, IDs or DOM queries</strong>.
+          Targeting is done by looking. The architectural payoff is durability: a refactor that renames a class,
+          reshuffles the markup or swaps a component framework is <strong>far less likely to break the test</strong>,
+          because the test was never bound to the markup in the first place.
+        </p>
+        <p>
+          Locating happens on a <strong>two-level grid</strong>. A continuous grid is drawn over the screenshot
+          and the model names the cell &mdash; the column from the header tile, the row from the row tile; then a
+          finer grid is drawn over just that cell and the model picks the precise spot. The hardest case &mdash; a
+          dense <strong>matrix form</strong> (a severity&times;likelihood grid of checkboxes, columns scrolled off
+          the top) &mdash; is exactly the one this method is built to nail; it is the signature capability.
+        </p>
+        <p class="note">
+          For off-screen targets the agent tiles the page (scrolls and captures each view as a separate image,
+          never stitched &mdash; stitching downscales and loses legibility) and grounds within the right tile.
+          Every step grounds from a fresh capture; there is no cross-step pixel memory to drift.
+        </p>
+      </section>
+
+      <section class="pd-section" id="execution">
+        <h2>Authoring &amp; execution &mdash; plain English, compiled, then a two-phase loop</h2>
+        <p>
+          Tests are written in <strong>plain English</strong>. A <strong>compiler</strong> turns those
+          natural-language steps into structured, executable steps. Steps name a value and a target
+          <em>semantically</em> &mdash; &ldquo;Click <em>Rarely</em> for the DCA question&rdquo; &mdash; never an
+          ordinal position (&ldquo;the third checkbox&rdquo;), so a test survives columns being added or reordered.
+        </p>
+        <p>
+          The agent then runs each step in a <strong>two-phase loop</strong>: <strong>ACT</strong> (ground the
+          target, then click / type / select) followed by <strong>VERIFY</strong> (confirm the page actually
+          changed the way the step intended). It does not advance on an unverified step &mdash; a step that didn&rsquo;t
+          take effect is a failed step, not a silently-skipped one.
+        </p>
+        <p class="note">
+          Model replies are parsed <strong>forgivingly</strong> (JSON or prose), and an unparseable reply triggers
+          a re-ask rather than a hard failure &mdash; structured-output strictness is never assumed.
+        </p>
+      </section>
+
+      <section class="pd-section" id="intelligence">
+        <h2>Intelligence &mdash; model-agnostic, external, swappable</h2>
+        <p>
+          The agent&rsquo;s sight and reasoning come from a <strong>model-agnostic external inference call</strong>
+          to an inference-as-a-service Platform (the ColdVault Platform) &mdash; <strong>no model weights live in
+          the engine</strong>; the model is configuration. Today it routes to a frontier vision model; pointing it
+          at a different one is a setting, not a rebuild.
+        </p>
+        <p>
+          There are two model paths, both external and swappable: the <strong>agent run</strong> (sight + step
+          reasoning) goes through the Platform, and the <strong>compiler</strong> (plain English &rarr; structured
+          steps) is its own call. Keeping intelligence outside the engine is the architectural decision: the engine
+          is the durable harness &mdash; grid, step loop, verification, evidence &mdash; and the model is a
+          replaceable part.
+        </p>
+        <p class="note">
+          Engine vs model: the harness is target- and model-agnostic; choosing a stronger or cheaper model, or
+          swapping providers, changes a config value, not the architecture.
+        </p>
+      </section>
+
+      <section class="pd-section" id="evidence">
+        <h2>Evidence &amp; compliance &mdash; a byproduct of execution</h2>
+        <p>
+          Every run captures <strong>per-step screenshots</strong>, each carrying a <strong>SHA-256 integrity
+          hash</strong> printed in the report, and assembles a <strong>tamper-evident evidence record</strong>
+          &mdash; any later alteration of a screenshot is detectable. The PDF execution summary opens with a short,
+          model-written narrative laid over the deterministic step log &mdash; what was attempted, what happened,
+          and the verified outcome of each step. You cannot fake what the engine did; <strong>the screenshots are
+          the evidence</strong>.
+        </p>
+        <p>
+          The reports are <strong>aligned to</strong> ALCOA+, EU GMP Annex 11 and 21 CFR Part 11 and support human
+          review; the AI executes the test and drafts the summary, and a <strong>qualified human reviews and
+          adopts</strong> every artifact. It is alignment and supporting evidence, <strong>not</strong> a
+          certification or an independent validation.
+        </p>
+      </section>
+
+      <section class="pd-section" id="guardrail">
+        <h2>Reliability &mdash; No Silent Green</h2>
+        <p>
+          The cardinal rule: a test must <strong>never report PASS when it didn&rsquo;t really pass</strong>. A wall
+          the agent cannot legitimately get past &mdash; a login screen, a permission dialog, a file download, an
+          unexpected popup, an SSRF-blocked navigation &mdash; <strong>fails the step loudly</strong> through outcome
+          verification, with a clear run-level banner, rather than quietly going green.
+        </p>
+        <div class="can-cannot">
+          <div class="cc-col cc-can">
+            <h4>Can</h4>
+            <ul>
+              <li>Drive any visible UI it can see and reach</li>
+              <li>Report a truthful PASS or FAIL, backed by step screenshots</li>
+            </ul>
+          </div>
+          <div class="cc-col cc-cannot">
+            <h4>Cannot</h4>
+            <ul>
+              <li>Report PASS on a step it could not actually complete</li>
+              <li>Cross a login wall headless &mdash; it says so, loudly</li>
+              <li>Invent a result the screenshots don&rsquo;t support</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="pd-section" id="execution-model">
+        <h2>Execution model &mdash; headless by default, your browser optionally</h2>
+        <p>
+          By default the agent drives a <strong>server-side headless Chromium</strong> &mdash; no setup, runs
+          anywhere. Optionally it can drive <strong>the user&rsquo;s own browser</strong> through a Chrome extension,
+          for flows that need an already-authenticated session. A run is a <strong>long-lived background task
+          streamed live</strong> to the dashboard, so you watch it execute step by step instead of waiting for a
+          verdict at the end.
+        </p>
+      </section>
+
+      <section class="pd-section" id="state">
+        <h2>State &mdash; runs and evidence are persisted</h2>
+        <p>
+          A run streams from memory while it executes and is written through to a <strong>relational store</strong>
+          (PostgreSQL): runs, steps, traces and the evidence record. A finished run&rsquo;s evidence is durable and
+          re-openable &mdash; the live view and the permanent record are the same data, captured once.
+        </p>
+      </section>
+
+      <section class="pd-section" id="implementation">
+        <h2>Implementation details</h2>
+        <p>
+          These are the concrete bindings of the architecture above &mdash; the hosting, browser, intelligence and
+          packaging. They are swappable implementation choices, not the architecture.
+        </p>
+        <div class="impl-grid">
+          <div class="impl-item"><strong>Hosting</strong><span>Dual-cloud &mdash; managed serverless containers on two public clouds (one primary, one warm backup), each deployed independently and staggered</span></div>
+          <div class="impl-item"><strong>Browser</strong><span>Headless Chromium via Playwright, captured at 1280&times;1024</span></div>
+          <div class="impl-item"><strong>Intelligence</strong><span>Model-agnostic inference via the ColdVault Platform &mdash; an external HTTPS call, no model weights in the engine</span></div>
+          <div class="impl-item"><strong>Packaging</strong><span>One container &mdash; a Python FastAPI service serving the dashboard from the same process</span></div>
+          <div class="impl-item"><strong>Data</strong><span>Managed PostgreSQL for runs, traces and evidence</span></div>
+        </div>
+
+        <div class="hero-diagram">
+          <svg viewBox="0 0 880 300" role="img" aria-label="Pipeline: a plain-English test is compiled to structured steps (the compiler and the agent each call the external model on the ColdVault Platform); an AI agent runs an act-and-verify loop, observing and acting on a headless browser via grid grounding, and emitting a tamper-evident ALCOA+ evidence record.">
+            <defs>
+              <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path d="M0 0 L10 5 L0 10 z" fill="#555555"/>
+              </marker>
+            </defs>
+            <!-- external model (top) -->
+            <rect x="300" y="16" width="280" height="56" rx="10" fill="rgba(0,0,85,.05)" stroke="#000055" stroke-dasharray="5 4"/>
+            <text x="440" y="40" text-anchor="middle" font-family="Lato,sans-serif" font-size="15" font-weight="700" fill="#000055">ColdVault Platform</text>
+            <text x="440" y="59" text-anchor="middle" font-family="Lato,sans-serif" font-size="13" fill="#555555">model-agnostic vision model (external)</text>
+            <!-- dashed call arrows: both the agent AND the compiler call the external model -->
+            <line x1="440" y1="72" x2="440" y2="128" stroke="#000055" stroke-dasharray="5 4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="300" y1="72" x2="268" y2="128" stroke="#000055" stroke-dasharray="5 4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <!-- main pipeline row -->
+            <g font-family="Lato,sans-serif">
+              <!-- 1 test -->
+              <rect x="8" y="128" width="150" height="72" rx="10" fill="#f4f6fa" stroke="#e0e2e8"/>
+              <text x="83" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">Plain-English</text>
+              <text x="83" y="179" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">test</text>
+              <!-- 2 compiler -->
+              <rect x="198" y="128" width="140" height="72" rx="10" fill="#f4f6fa" stroke="#e0e2e8"/>
+              <text x="268" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">Compiler</text>
+              <text x="268" y="179" text-anchor="middle" font-size="13" fill="#555555">&rarr; structured steps</text>
+              <!-- 3 agent (highlight) -->
+              <rect x="378" y="128" width="150" height="72" rx="10" fill="rgba(231,90,30,.06)" stroke="#e75a1e"/>
+              <text x="453" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">AI agent</text>
+              <text x="453" y="179" text-anchor="middle" font-size="13" fill="#555555">ACT &rarr; VERIFY</text>
+              <!-- 4 browser -->
+              <rect x="568" y="128" width="150" height="72" rx="10" fill="#f4f6fa" stroke="#0c41cd"/>
+              <text x="643" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">Headless browser</text>
+              <text x="643" y="179" text-anchor="middle" font-size="13" fill="#555555">grid grounding</text>
+              <!-- 5 evidence -->
+              <rect x="758" y="128" width="118" height="72" rx="10" fill="#f4f6fa" stroke="#e0e2e8"/>
+              <text x="817" y="160" text-anchor="middle" font-size="14" font-weight="700" fill="#1a1a2e">Evidence</text>
+              <text x="817" y="179" text-anchor="middle" font-size="13" fill="#555555">ALCOA+ PDF</text>
+            </g>
+            <!-- arrows along the row -->
+            <line x1="158" y1="164" x2="196" y2="164" stroke="#555555" marker-end="url(#arrow)"/>
+            <line x1="338" y1="164" x2="376" y2="164" stroke="#555555" marker-end="url(#arrow)"/>
+            <line x1="528" y1="164" x2="566" y2="164" stroke="#555555" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="718" y1="164" x2="756" y2="164" stroke="#555555" marker-end="url(#arrow)"/>
+            <!-- loop label under agent<->browser -->
+            <text x="547" y="225" text-anchor="middle" font-family="Lato,sans-serif" font-size="12" fill="#555555">observe &amp; act, every step</text>
+          </svg>
+          <p class="diagram-caption">A plain-English test is compiled to steps (the compiler and the agent each call the external model on the ColdVault Platform); the agent runs an act-and-verify loop &mdash; observing and acting on a headless browser by grid grounding &mdash; and emits a tamper-evident evidence record.</p>
+        </div>
+      </section>
+
+      <section class="pd-section" id="roadmap">
+        <h2>Roadmap &mdash; not yet built</h2>
+        <ul class="tight">
+          <li>Multi-user, parallel isolated sessions &mdash; the engine is single-instance today.</li>
+          <li>HTTPS + custom-domain cutover of the primary serving cloud.</li>
+          <li>Multi-model step verification &mdash; a second model confirms each PASS, to further kill false greens.</li>
+          <li>A standing public demo target &mdash; a recognizable enterprise portal the engine drives end to end.</li>
+        </ul>
+      </section>
+
+    </div>
+
+    <footer>
+      TestRobin &middot; architecture.testrobin.ai &mdash; evidence reports are aligned to (not certified against)
+      ALCOA+ / EU GMP Annex 11 / 21 CFR Part 11; the AI executes tests and drafts summaries for a qualified human
+      and never makes a GxP release decision; all identifiers shown are generic; roadmap items are labelled roadmap.
+    </footer>
+
+  </div>
+</div>
+<script src="/architecture/app.js?v=1"></script>
+</body>
+</html>
