@@ -256,8 +256,9 @@
             <rect x="300" y="16" width="280" height="56" rx="10" fill="rgba(0,0,85,.05)" stroke="#000055" stroke-dasharray="5 4"/>
             <text x="440" y="40" text-anchor="middle" font-family="Lato,sans-serif" font-size="15" font-weight="700" fill="#000055">ColdVault Platform</text>
             <text x="440" y="59" text-anchor="middle" font-family="Lato,sans-serif" font-size="13" fill="#555555">model-agnostic vision model (external)</text>
-            <!-- dashed call arrow between model and agent -->
+            <!-- dashed call arrows: both the agent AND the compiler call the external model -->
             <line x1="440" y1="72" x2="440" y2="128" stroke="#000055" stroke-dasharray="5 4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
+            <line x1="300" y1="72" x2="268" y2="128" stroke="#000055" stroke-dasharray="5 4" marker-end="url(#arrow)" marker-start="url(#arrow)"/>
             <!-- main pipeline row -->
             <g font-family="Lato,sans-serif">
               <!-- 1 test -->
@@ -313,6 +314,6 @@
 
   </div>
 </div>
-<script src="/architecture/app.js"></script>
+<script src="/architecture/app.js?v=1"></script>
 </body>
 </html>
