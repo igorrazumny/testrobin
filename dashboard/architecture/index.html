@@ -3,10 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <!-- noindex until the page is confirmed good (REQ-589). -->
+  <!-- noindex until reviewed and the domain is live. -->
   <meta name="robots" content="noindex, nofollow">
   <title>TestRobin — Test Execution Engine Architecture</title>
-  <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — grounding on the rendered screen through a grid, never on selectors or the DOM — and produces a signed, step-by-step evidence record.">
+  <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
   <link rel="icon" href="/assets/icon-32.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -28,16 +28,16 @@
     <!-- Hero — one clean sentence, engine-first -->
     <p class="pd-hero">
       TestRobin is an AI test-execution engine &mdash; you write a test in plain English, and an
-      autonomous agent drives a real browser <strong>by sight</strong>, grounding on the rendered
-      screen through a grid (never on selectors or the DOM), then produces a signed, step-by-step
-      evidence record.
+      autonomous agent drives a real browser <strong>by sight</strong>, locating elements on the
+      rendered screen through a grid rather than by CSS/XPath selectors, then produces a
+      tamper-evident, step-by-step evidence record.
     </p>
 
     <!-- One quiet scope line (honesty, no box) -->
     <p class="scope-line">
-      A working single-instance reference implementation &mdash; one headless browser per run, deployed
-      live on two clouds &mdash; built to demonstrate the architecture; multi-tenant parallelism is on the
-      roadmap, not yet built.
+      A working single-instance reference implementation &mdash; one headless browser per run, packaged
+      to run on two clouds (primary + warm backup) &mdash; built to demonstrate the architecture;
+      multi-tenant parallelism is on the roadmap, not yet built.
     </p>
 
     <!-- Hero cards — four key architecture decisions, balanced 2x2 -->
@@ -48,7 +48,7 @@
         </span>
         <div class="pd-card-body">
           <h4 class="pd-card-title">Vision-only grounding &mdash; no selectors, no DOM</h4>
-          <p class="pd-card-summary">The agent finds every element by looking at the screenshot through a grid &mdash; it never reads CSS, XPath or the DOM, so a markup change can't break a test.</p>
+          <p class="pd-card-summary">The agent locates elements by looking at the screenshot through a grid rather than by CSS/XPath selectors &mdash; so a markup-only refactor is far less likely to break a test.</p>
         </div>
         <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
       </a>
@@ -81,7 +81,7 @@
         </span>
         <div class="pd-card-body">
           <h4 class="pd-card-title">Evidence as a byproduct &mdash; ALCOA+ aligned</h4>
-          <p class="pd-card-summary">Every run captures per-step screenshots and a signed evidence record with a PDF execution summary, derived from what actually happened &mdash; aligned to ALCOA+ / Annex 11 / Part 11.</p>
+          <p class="pd-card-summary">Every run captures per-step screenshots and a tamper-evident evidence record with a PDF execution summary, derived from what actually happened &mdash; aligned to (not certified against) ALCOA+ / Annex 11 / Part 11.</p>
         </div>
         <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
       </a>
@@ -101,16 +101,15 @@
         <p class="note">
           The whole flow, in order: a plain-English test &rarr; a <strong>compiler</strong> that turns it into
           structured steps &rarr; an <strong>agent loop</strong> that, each step, screenshots the page, locates
-          the target on a grid (this section), acts, and verifies the outcome &rarr; a <strong>signed evidence
-          record</strong> and a read-only API. The sections below walk it in that order.
+          the target on a grid (this section), acts, and verifies the outcome &rarr; a <strong>tamper-evident
+          evidence record</strong> and a read-only API. The sections below walk it in that order.
         </p>
         <p>
-          TestRobin reads nothing from the page&rsquo;s internals. The agent works from the <strong>rendered
-          screenshot &mdash; the same pixels a human sees</strong> &mdash; and never uses CSS or XPath selectors,
-          IDs, or the DOM to find an element. A search across the agent path finds no selector-based targeting:
-          locating is done by looking. The architectural payoff is durability: a refactor that renames a class,
-          reshuffles the markup or swaps a component framework <strong>does not break the test</strong>, because
-          the test was never bound to the markup in the first place.
+          The agent works from the <strong>rendered screenshot &mdash; the same pixels a human sees</strong>
+          &mdash; and <strong>locates elements by sight, not by CSS/XPath selectors, IDs or DOM queries</strong>.
+          Targeting is done by looking. The architectural payoff is durability: a refactor that renames a class,
+          reshuffles the markup or swaps a component framework is <strong>far less likely to break the test</strong>,
+          because the test was never bound to the markup in the first place.
         </p>
         <p>
           Locating happens on a <strong>two-level grid</strong>. A continuous grid is drawn over the screenshot
@@ -170,10 +169,12 @@
       <section class="pd-section" id="evidence">
         <h2>Evidence &amp; compliance &mdash; a byproduct of execution</h2>
         <p>
-          Every run captures <strong>per-step screenshots</strong> and assembles a <strong>signed evidence
-          record</strong>. The PDF execution summary opens with a short, model-written narrative laid over the
-          deterministic step log &mdash; what was attempted, what happened, and the verified outcome of each step.
-          You cannot fake what the engine did; <strong>the screenshots are the evidence</strong>.
+          Every run captures <strong>per-step screenshots</strong>, each carrying a <strong>SHA-256 integrity
+          hash</strong> printed in the report, and assembles a <strong>tamper-evident evidence record</strong>
+          &mdash; any later alteration of a screenshot is detectable. The PDF execution summary opens with a short,
+          model-written narrative laid over the deterministic step log &mdash; what was attempted, what happened,
+          and the verified outcome of each step. You cannot fake what the engine did; <strong>the screenshots are
+          the evidence</strong>.
         </p>
         <p>
           The reports are <strong>aligned to</strong> ALCOA+, EU GMP Annex 11 and 21 CFR Part 11 and support human
@@ -237,7 +238,7 @@
           packaging. They are swappable implementation choices, not the architecture.
         </p>
         <div class="impl-grid">
-          <div class="impl-item"><strong>Hosting</strong><span>Dual-cloud &mdash; managed serverless containers on two public clouds, deployed in lockstep (one primary, one warm backup)</span></div>
+          <div class="impl-item"><strong>Hosting</strong><span>Dual-cloud &mdash; managed serverless containers on two public clouds (one primary, one warm backup), each deployed independently and staggered</span></div>
           <div class="impl-item"><strong>Browser</strong><span>Headless Chromium via Playwright, captured at 1280&times;1024</span></div>
           <div class="impl-item"><strong>Intelligence</strong><span>Model-agnostic inference via the ColdVault Platform &mdash; an external HTTPS call, no model weights in the engine</span></div>
           <div class="impl-item"><strong>Packaging</strong><span>One container &mdash; a Python FastAPI service serving the dashboard from the same process</span></div>
@@ -245,7 +246,7 @@
         </div>
 
         <div class="hero-diagram">
-          <svg viewBox="0 0 880 300" role="img" aria-label="Pipeline: a plain-English test is compiled to structured steps; an AI agent runs an act-and-verify loop, observing and acting on a headless browser via grid grounding, calling an external vision model on the ColdVault Platform, and emitting a signed ALCOA+ evidence record.">
+          <svg viewBox="0 0 880 300" role="img" aria-label="Pipeline: a plain-English test is compiled to structured steps (the compiler and the agent each call the external model on the ColdVault Platform); an AI agent runs an act-and-verify loop, observing and acting on a headless browser via grid grounding, and emitting a tamper-evident ALCOA+ evidence record.">
             <defs>
               <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                 <path d="M0 0 L10 5 L0 10 z" fill="#555555"/>
@@ -288,7 +289,7 @@
             <!-- loop label under agent<->browser -->
             <text x="547" y="225" text-anchor="middle" font-family="Lato,sans-serif" font-size="12" fill="#555555">observe &amp; act, every step</text>
           </svg>
-          <p class="diagram-caption">A plain-English test is compiled to steps; the agent runs an act-and-verify loop &mdash; observing and acting on a headless browser by grid grounding, calling an external vision model &mdash; and emits a signed evidence record.</p>
+          <p class="diagram-caption">A plain-English test is compiled to steps (the compiler and the agent each call the external model on the ColdVault Platform); the agent runs an act-and-verify loop &mdash; observing and acting on a headless browser by grid grounding &mdash; and emits a tamper-evident evidence record.</p>
         </div>
       </section>
 
