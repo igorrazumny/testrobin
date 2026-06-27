@@ -3,9 +3,14 @@
 # Prereq: setup-aws.sh ran (ALB + target group exist); the ACM cert for the
 # domain below was requested (DNS validation); and BOTH DNS records are live in
 # GoDaddy — the ACM validation CNAME and the `architecture` CNAME -> ALB.
-# This script WAITS for the cert to validate, then adds an HTTPS:443 listener and
-# a rule that redirects the subdomain root to /architecture/ (and HTTP:80 -> HTTPS).
+# This script WAITS for the cert to validate, then adds an HTTPS:443 listener and an
+# HTTP:80 -> HTTPS redirect (the app serves the page at the subdomain root itself).
 # Idempotent: safe to re-run.
+#
+# ASSUMPTION (REQ-589): testrobin-alb is DEDICATED to testrobin (setup-aws.sh
+# creates it for this app only), so the describe-rules / fixed-priority-10 logic below
+# does not need to scope against other tenants' rules. If this ALB ever becomes shared,
+# add host-header conditions to the describe-rules queries and pick a free priority.
 set -uo pipefail
 REGION=us-east-2
 PROJECT=testrobin
