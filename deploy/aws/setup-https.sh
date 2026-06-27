@@ -86,8 +86,9 @@ trap 'rm -f "$COND_F" "$ACT_F"' EXIT
 # page at the ROOT of architecture.* (clean URL — no /architecture/ suffix), so the
 # :443 default action (forward to the target group) is all that's required. If an
 # OLD root->/architecture/ redirect rule exists from an earlier version, remove it:
+# host-scoped so this stays correct after testrobin.ai joins the ALB (REQ-587 cutover)
 OLD443=$(aws elbv2 describe-rules --listener-arn "$HTTPS_ARN" --region "$REGION" \
-  --query "Rules[?Actions[?RedirectConfig.Path=='${ARCH_PATH}']].RuleArn | [0]" --output text 2>/dev/null)
+  --query "Rules[?Conditions[?contains(Values, '${DOMAIN}')] && Actions[?RedirectConfig.Path=='${ARCH_PATH}']].RuleArn | [0]" --output text 2>/dev/null)
 if [ -n "$OLD443" ] && [ "$OLD443" != "None" ]; then
   aws elbv2 delete-rule --rule-arn "$OLD443" --region "$REGION" >/dev/null \
     && echo "removed obsolete :443 root->${ARCH_PATH} redirect (app now serves at root)"
@@ -97,7 +98,7 @@ echo "### :80 rule — ${DOMAIN} -> HTTPS (same path) ###"
 HTTP_ARN=$(aws elbv2 describe-listeners --load-balancer-arn "$ALB_ARN" --region "$REGION" --query "Listeners[?Port==\`80\`].ListenerArn | [0]" --output text)
 if [ -n "$HTTP_ARN" ] && [ "$HTTP_ARN" != "None" ]; then
   HAVE80=$(aws elbv2 describe-rules --listener-arn "$HTTP_ARN" --region "$REGION" \
-    --query "Rules[?Actions[?RedirectConfig.Protocol=='HTTPS']].RuleArn | [0]" --output text 2>/dev/null)
+    --query "Rules[?Conditions[?contains(Values, '${DOMAIN}')] && Actions[?RedirectConfig.Protocol=='HTTPS']].RuleArn | [0]" --output text 2>/dev/null)
   if [ -z "$HAVE80" ] || [ "$HAVE80" = "None" ]; then
     printf '[{"Field":"host-header","Values":["%s"]}]' "$DOMAIN" > "$COND_F"
     # omit Host/Path/Query — ALB defaults preserve them; only force Protocol+Port.

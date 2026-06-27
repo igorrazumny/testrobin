@@ -94,5 +94,5 @@ def test_missing_page_fails_loud_not_silent(tmp_path):
     # No Silent Defaults: a missing page must raise (loud), NOT fall through and
     # silently serve the dashboard on the architecture host.
     app = make_app(_stub_inner(), tmp_path / "nope.html")
-    with pytest.raises(Exception):
+    with pytest.raises((RuntimeError, FileNotFoundError, OSError)):
         _run(app, ARCH_HOST, "/")
