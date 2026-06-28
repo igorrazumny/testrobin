@@ -90,6 +90,32 @@ def test_detail_diagram_shows_aws_edge_ingress():
     assert "anycast" not in detail_svg.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
 
 
+def _diagram_svgs():
+    """The two big diagram SVG blocks (overview + detail), scoped by their viewBox."""
+    blocks = []
+    for vb in ('0 0 1180 286', '0 -112 1080 800'):
+        i = _HTML.index('viewBox="' + vb + '"')
+        start = _HTML.rfind('<svg', 0, i)
+        end = _HTML.index('</svg>', i) + len('</svg>')
+        blocks.append(_HTML[start:end])
+    return blocks
+
+
+def test_static_diagram_has_no_hover_artifact():
+    # The diagrams are static (design-tool interactivity stripped) — no legend/label may reference hover.
+    for svg in _diagram_svgs():
+        assert "hover" not in svg.lower(), "static diagram SVG must not reference hover (interactivity converted to static)"
+
+
+def test_diagrams_have_descriptive_aria_labels():
+    # The wrappers carry the accessible name (specific descriptive prefixes); the inner SVGs are decorative.
+    assert 'aria-label="Overview pipeline:' in _HTML, "overview wrapper needs its descriptive aria-label"
+    assert 'aria-label="Detailed topology: public traffic enters the AWS edge' in _HTML, \
+        "detail wrapper needs a descriptive aria-label naming the AWS ingress"
+    # both big diagram SVGs must be decorative so the wrapper label is the single accessible name
+    assert _HTML.count('aria-hidden="true" focusable="false"') >= 2, "both diagram SVGs must be aria-hidden (decorative)"
+
+
 def test_noindex_retained():
     low = _HTML.lower()
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
