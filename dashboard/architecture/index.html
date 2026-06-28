@@ -35,9 +35,9 @@
 
     <!-- One quiet scope line (honesty, no box) -->
     <p class="scope-line">
-      A working single-instance reference implementation &mdash; one headless browser per run, packaged
-      to run on two clouds (primary + warm backup) &mdash; built to demonstrate the architecture;
-      multi-tenant parallelism is on the roadmap, not yet built.
+      A working single-instance reference implementation &mdash; one headless browser per run, running on
+      AWS (ECS Fargate, ARM) &mdash; built to demonstrate the architecture; multi-tenant parallelism is on
+      the roadmap, not yet built.
     </p>
 
     <!-- High-level overview diagram (borderless, spans the content column) -->
@@ -296,7 +296,7 @@
           packaging. They are swappable implementation choices, not the architecture.
         </p>
         <div class="impl-grid">
-          <div class="impl-item"><strong>Hosting</strong><span>Dual-cloud &mdash; managed serverless containers on two public clouds (one primary, one warm backup), each deployed independently and staggered</span></div>
+          <div class="impl-item"><strong>Hosting</strong><span>AWS &mdash; a managed serverless container (ECS Fargate, ARM/Graviton) behind an application load balancer</span></div>
           <div class="impl-item"><strong>Browser</strong><span>Headless Chromium via Playwright, captured at 1280&times;1024</span></div>
           <div class="impl-item"><strong>Intelligence</strong><span>Model-agnostic inference via the ColdVault Platform &mdash; an external HTTPS call, no model weights in the engine</span></div>
           <div class="impl-item"><strong>Packaging</strong><span>One container &mdash; a Python FastAPI service serving the dashboard from the same process</span></div>
@@ -306,7 +306,7 @@
         <!-- Detailed topology — borderless; scrolls horizontally as a first iteration -->
         <div class="arch-diagram arch-diagram--detail">
           <div class="arch-scroll">
-            <svg viewBox="0 0 1160 710" width="100%" style="display:block;height:auto;min-width:1040px;font-family:'Lato',sans-serif" role="img" aria-label="Detailed topology: the client zone (browser, dashboard SPA, optional Chrome extension); the dual-cloud single-container cloud platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model zone (ColdVault Platform); the state zone (PostgreSQL over a trace store); and the target web app under test.">
+            <svg viewBox="0 0 1160 710" width="100%" style="display:block;height:auto;min-width:1040px;font-family:'Lato',sans-serif" role="img" aria-label="Detailed topology: the client zone (browser, dashboard SPA, optional Chrome extension); the single-container AWS cloud platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model zone (ColdVault Platform); the state zone (PostgreSQL over a trace store); and the target web app under test.">
               <defs>
                 <marker id="md-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
                 <marker id="md-grey" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#9aa3b2"></path></marker>
@@ -318,7 +318,7 @@
 
               <rect x="288" y="58" width="592" height="620" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
               <text x="304" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z2 &middot; CLOUD PLATFORM</text>
-              <text x="304" y="96" font-size="10.5" fill="#555555">single container &middot; GCP Cloud Run primary &middot; AWS Fargate/ARM warm backup</text>
+              <text x="304" y="96" font-size="10.5" fill="#555555">single container &middot; AWS Fargate (ARM/Graviton) &middot; managed ALB + TLS</text>
 
               <rect x="908" y="356" width="214" height="134" rx="14" fill="#ffffff" stroke="#0d7d8a" stroke-width="1.3" stroke-dasharray="6 4"></rect>
               <text x="924" y="378" font-size="11" font-weight="700" letter-spacing="1.4" fill="#0d7d8a">Z3 &middot; EXTERNAL MODEL</text>

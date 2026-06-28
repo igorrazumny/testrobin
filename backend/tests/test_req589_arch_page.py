@@ -71,6 +71,13 @@ def test_no_planned_nodes_in_diagram():
     assert "Demo target" not in detail_svg and "Multi-model" not in detail_svg, "no planned/roadmap node may appear in the diagram"
 
 
+def test_aws_only_no_gcp_or_dual_cloud_claim():
+    # TestRobin is AWS-only (REQ-587). The public page must NOT claim GCP or a dual-cloud setup.
+    low = _HTML.lower()
+    for needle in ("gcp", "cloud run", "dual-cloud", "two clouds", "warm backup"):
+        assert needle not in low, f"AWS-only (REQ-587): the page must not claim '{needle}'"
+
+
 def test_noindex_retained():
     low = _HTML.lower()
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
