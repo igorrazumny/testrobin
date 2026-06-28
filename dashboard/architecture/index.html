@@ -306,7 +306,7 @@
         <!-- Detailed topology — borderless; scrolls horizontally as a first iteration -->
         <div class="arch-diagram arch-diagram--detail">
           <div class="arch-scroll">
-            <svg viewBox="0 0 1160 710" width="100%" style="display:block;height:auto;min-width:1040px;font-family:'Lato',sans-serif" role="img" aria-label="Detailed topology: the client zone (browser, dashboard SPA, optional Chrome extension); the single-container AWS cloud platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model zone (ColdVault Platform); the state zone (PostgreSQL over a trace store); and the target web app under test.">
+            <svg viewBox="0 -104 1160 814" width="100%" style="display:block;height:auto;min-width:1040px;font-family:'Lato',sans-serif" role="img" aria-label="Detailed topology: public traffic enters through the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then into the client zone (browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate cloud platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model zone (ColdVault Platform); the state zone (PostgreSQL over a trace store); and the target web app under test.">
               <defs>
                 <marker id="md-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
                 <marker id="md-grey" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#9aa3b2"></path></marker>
@@ -330,8 +330,25 @@
               <rect x="908" y="556" width="230" height="130" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
               <text x="924" y="578" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z5 &middot; TARGET</text>
 
+              <!-- ===== AWS EDGE / INGRESS (Route 53 -> ALB -> Fargate) ===== -->
+              <rect x="288" y="-92" width="592" height="74" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+              <text x="304" y="-72" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">AWS EDGE &middot; INGRESS</text>
+              <rect x="312" y="-64" width="196" height="46" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
+              <text x="410" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">AWS &middot; DNS</text>
+              <text x="410" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Route 53</text>
+              <rect x="556" y="-64" width="196" height="46" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
+              <text x="654" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">AWS &middot; LOAD BALANCER</text>
+              <text x="654" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Application LB</text>
+              <!-- ingress edges -->
+              <path d="M180 96 C 220 12 252 -28 311 -41" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+              <line x1="508" y1="-41" x2="555" y2="-41" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+              <path d="M654 -18 C 600 50 470 78 392 102" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+              <text x="236" y="20" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#ffffff;stroke-width:3.4px">HTTPS</text>
+              <text x="532" y="-48" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">resolves</text>
+              <text x="560" y="64" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">forward &rarr; Fargate task</text>
+
               <!-- ===== EDGES (solid = blue request path) ===== -->
-              <line x1="236" y1="123" x2="299" y2="133" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+              <!-- entry now flows through the AWS edge ingress (User Browser -> Route 53 -> ALB -> Host Router), defined in the INGRESS block above -->
               <line x1="476" y1="134" x2="487" y2="134" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
               <path d="M560 164 C 450 212 330 221 239 221" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
               <path d="M236 211 C 360 174 460 150 487 148" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
@@ -436,7 +453,6 @@
 
               <!-- ===== EDGE LABELS ===== -->
               <g id="edge-labels" fill="#555555" font-size="9.5">
-                <text x="268" y="112" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">HTTPS</text>
                 <text x="372" y="200" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">serves SPA &middot; SSE</text>
                 <text x="372" y="172" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">JWT REST</text>
                 <text x="360" y="262" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">login &rarr; JWT</text>
