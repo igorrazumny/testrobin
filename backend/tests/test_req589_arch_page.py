@@ -61,6 +61,16 @@ def test_no_internal_identifiers_leak():
         assert needle not in low, f"internal identifier must never reach the public page: {needle}"
 
 
+def test_no_planned_nodes_in_diagram():
+    # roadmap items live in the Roadmap TEXT section ONLY — never as diagram nodes (REQ-589, 2026-06-28).
+    # Scope the badge/node checks to the detailed-topology SVG so the Roadmap prose stays free to say "planned".
+    assert 'id="planned"' not in _HTML, "the planned-nodes SVG group must not be reintroduced into the diagram"
+    start = _HTML.index("arch-diagram--detail")
+    detail_svg = _HTML[start:_HTML.index("</svg>", start) + len("</svg>")]
+    assert "PLANNED" not in detail_svg, "no PLANNED badge may appear inside the detail diagram SVG"
+    assert "Demo target" not in detail_svg and "Multi-model" not in detail_svg, "no planned/roadmap node may appear in the diagram"
+
+
 def test_noindex_retained():
     low = _HTML.lower()
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
