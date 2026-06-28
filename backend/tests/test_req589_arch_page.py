@@ -80,6 +80,16 @@ def test_aws_only_no_gcp_or_dual_cloud_claim():
         assert needle not in low, f"AWS-only (REQ-587): the page must not claim '{needle}'"
 
 
+def test_detail_diagram_shows_aws_edge_ingress():
+    # The detail topology must show the real AWS front door: Route 53 -> Application LB -> Fargate.
+    start = _HTML.index("arch-diagram--detail")
+    detail_svg = _HTML[start:_HTML.index("</svg>", start) + len("</svg>")]
+    for needle in ("AWS EDGE", "Route 53", "Application LB"):
+        assert needle in detail_svg, f"detail diagram must show the AWS ingress node: {needle}"
+    # ingress must be AWS, never a GCP/anycast front
+    assert "anycast" not in detail_svg.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
+
+
 def test_noindex_retained():
     low = _HTML.lower()
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
