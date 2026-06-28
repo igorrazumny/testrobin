@@ -49,11 +49,25 @@ def test_no_unresolved_design_tool_artifacts():
 
 def test_no_internal_identifiers_leak():
     low = _HTML.lower()
-    assert "123456789012" not in _HTML, "AWS account id must never appear on the public page"
-    assert ".elb.amazonaws.com" not in low, "ALB DNS name must never appear on the public page"
+    forbidden = (
+        "123456789012",          # AWS account id
+        ".elb.amazonaws.com",    # ALB DNS name
+        "arn:aws:",              # any AWS ARN
+        "google_cloud_project",  # GCP project env var
+        "example-gcp-project",  # a GCP project id
+        ".run.app",              # Cloud Run internal URL
+    )
+    for needle in forbidden:
+        assert needle not in low, f"internal identifier must never reach the public page: {needle}"
+
+
+def test_noindex_retained():
+    low = _HTML.lower()
+    assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
 
 
 def test_diagram_markers_unique_and_lato():
+    # each SVG marker id must be defined EXACTLY once (no duplicate ids across the two diagrams)
     for marker in ("mh-blue", "mh-teal", "md-blue", "md-grey"):
-        assert f'marker id="{marker}"' in _HTML
+        assert _HTML.count(f'id="{marker}"') == 1, f"marker id must be defined exactly once: {marker}"
     assert "'Lato',sans-serif" in _HTML

@@ -2,7 +2,7 @@
    The .pd-* system is a 1:1 replication of 9robots-site/next/app/globals.css,
    shared verbatim with the GlassHood architecture page so the family stays
    consistent. ONE content column: container --max:1120 + page text max-width:none
-   (text spans the same width as cards/diagrams; the hero .lead stays ~880).
+   (text, hero, cards and diagrams all span the same content column).
    Diagrams are borderless (.arch-diagram): the overview spans the column; the
    detail diagram scrolls horizontally (.arch-scroll) as a first iteration. */
 :root{
