@@ -42,14 +42,14 @@
 
     <!-- High-level overview diagram (borderless, spans the content column) -->
     <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: a plain-English test is compiled to structured steps; an AI agent runs an ACT then VERIFY loop, driving a headless browser by grid grounding and emitting an ALCOA+ evidence record. The compiler and the agent each call an external, model-agnostic vision model.">
-      <svg viewBox="0 0 1180 286" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif;overflow:visible" role="img" aria-label="Overview: plain-English test, compiler, AI agent (ACT then VERIFY), headless browser (grid grounding), evidence (ALCOA+ PDF), with an external vision model called by the compiler and the agent.">
+      <svg viewBox="0 0 1180 286" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
         <defs>
           <marker id="mh-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
-          <marker id="mh-teal" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0d7d8a"></path></marker>
+          <marker id="mh-teal" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0f766e"></path></marker>
         </defs>
 
         <!-- VERIFY return arc H4 -> H3 -->
-        <path d="M823 36 C 823 6 590 6 590 35" fill="none" stroke="#0c41cd" stroke-width="1.4" opacity="0.6" marker-end="url(#mh-blue)"></path>
+        <path d="M823 36 C 823 6 590 6 590 35" fill="none" stroke="#0c41cd" stroke-width="1.4" stroke-dasharray="1 0" opacity="0.65" marker-end="url(#mh-blue)"></path>
         <text x="706" y="14" text-anchor="middle" font-size="10.5" font-style="italic" fill="#555555">VERIFY feedback</text>
 
         <!-- pipeline arrows -->
@@ -59,8 +59,8 @@
         <line x1="919" y1="76" x2="957" y2="76" stroke="#0c41cd" stroke-width="1.7" marker-end="url(#mh-blue)"></line>
 
         <!-- model-call connectors to H2 and H3 -->
-        <path d="M357 116 L420 198" fill="none" stroke="#0d7d8a" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
-        <path d="M590 116 L527 198" fill="none" stroke="#0d7d8a" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
+        <path d="M357 116 L420 198" fill="none" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
+        <path d="M590 116 L527 198" fill="none" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
 
         <!-- H1 -->
         <rect x="30" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#0c41cd" stroke-width="1.6"></rect>
@@ -68,33 +68,36 @@
         <text x="124" y="88" text-anchor="middle" font-size="15.5" font-weight="700" fill="#000055">Plain-English test</text>
 
         <!-- H2 -->
-        <rect x="263" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#8b93a3" stroke-width="1.6"></rect>
-        <text x="357" y="62" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#6b7488">COMPILE</text>
+        <rect x="263" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
+        <text x="357" y="62" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">COMPILE</text>
         <text x="357" y="88" text-anchor="middle" font-size="15.5" font-weight="700" fill="#000055">Compiler</text>
 
-        <!-- H3 (orange highlight) -->
-        <rect x="496" y="36" width="188" height="80" rx="10" fill="#fdf1ec" stroke="#e75a1e" stroke-width="2.4"></rect>
-        <text x="590" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#9c3d10">REASON</text>
+        <!-- H3 -->
+        <rect x="496" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
+        <text x="590" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">REASON</text>
         <text x="590" y="82" text-anchor="middle" font-size="15.5" font-weight="700" fill="#000055">AI Agent</text>
-        <text x="590" y="100" text-anchor="middle" font-size="11" font-weight="700" fill="#e75a1e">ACT &rarr; VERIFY</text>
+        <text x="590" y="100" text-anchor="middle" font-size="11" font-weight="700" fill="#555555">ACT → VERIFY</text>
 
         <!-- H4 -->
-        <rect x="729" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#8b93a3" stroke-width="1.6"></rect>
-        <text x="823" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#6b7488">DRIVE</text>
+        <rect x="729" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
+        <text x="823" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">DRIVE</text>
         <text x="823" y="82" text-anchor="middle" font-size="15" font-weight="700" fill="#000055">Headless browser</text>
         <text x="823" y="100" text-anchor="middle" font-size="11" fill="#555555">grid grounding</text>
 
         <!-- H5 -->
-        <rect x="962" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#8b93a3" stroke-width="1.6"></rect>
-        <text x="1056" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#6b7488">RECORD</text>
+        <rect x="962" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
+        <text x="1056" y="60" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">RECORD</text>
         <text x="1056" y="82" text-anchor="middle" font-size="15" font-weight="700" fill="#000055">Evidence</text>
         <text x="1056" y="100" text-anchor="middle" font-size="11" fill="#555555">ALCOA+ PDF</text>
 
-        <!-- HX external model -->
-        <rect x="313" y="200" width="321" height="70" rx="10" fill="#ffffff" stroke="#0d7d8a" stroke-width="1.6" stroke-dasharray="6 4"></rect>
-        <text x="473" y="223" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#0d7d8a">EXTERNAL MODEL</text>
-        <text x="473" y="244" text-anchor="middle" font-size="15" font-weight="700" fill="#000055">External vision model</text>
-        <text x="473" y="261" text-anchor="middle" font-size="11" fill="#555555">model-agnostic &middot; via ColdVault Platform</text>
+        <!-- HX external vision model (static; model-agnostic, via the ColdVault Platform) -->
+        
+          <rect x="313" y="200" width="321" height="70" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.6"></rect>
+          <text x="473" y="223" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#0f766e">EXTERNAL MODEL</text>
+          <text x="473" y="244" text-anchor="middle" font-size="15" font-weight="700" fill="#000055">External vision model</text>
+          <text x="473" y="261" text-anchor="middle" font-size="11" fill="#555555">model-agnostic · via ColdVault Platform</text>
+          
+        
       </svg>
     </div>
 
@@ -304,183 +307,188 @@
         </div>
 
         <!-- Detailed topology — borderless; scrolls horizontally as a first iteration -->
-        <div class="arch-diagram arch-diagram--detail">
+        <div class="arch-diagram arch-diagram--detail" role="img" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then the client zone (user browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model (ColdVault Platform); the state zone (PostgreSQL and a trace store); and the target web app under test.">
           <div class="arch-scroll">
-            <svg viewBox="0 -104 1160 814" width="100%" style="display:block;height:auto;min-width:1040px;font-family:'Lato',sans-serif" role="img" aria-label="Detailed topology: public traffic enters through the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then into the client zone (browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate cloud platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model zone (ColdVault Platform); the state zone (PostgreSQL over a trace store); and the target web app under test.">
-              <defs>
-                <marker id="md-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
-                <marker id="md-grey" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#9aa3b2"></path></marker>
-              </defs>
+            <svg viewBox="0 -112 1080 800" width="100%" style="display:block;height:auto;min-width:920px;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
+      <defs>
+        <marker id="md-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
+        <marker id="md-grey" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#9aa3b2"></path></marker>
+      </defs>
 
-              <!-- ===== ZONES ===== -->
-              <rect x="24" y="58" width="232" height="392" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
-              <text x="40" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z1 &middot; CLIENT</text>
+      <!-- ===== ZONES ===== -->
+      <rect x="24" y="58" width="212" height="280" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+      <text x="40" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z1 · CLIENT</text>
 
-              <rect x="288" y="58" width="592" height="620" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
-              <text x="304" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z2 &middot; CLOUD PLATFORM</text>
-              <text x="304" y="96" font-size="10.5" fill="#555555">single container &middot; AWS Fargate (ARM/Graviton) &middot; managed ALB + TLS</text>
+      <rect x="300" y="58" width="516" height="400" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+      <text x="800" y="80" text-anchor="end" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z2 · CLOUD PLATFORM</text>
+      <text x="800" y="96" text-anchor="end" font-size="10" fill="#555555">single container · AWS Fargate (ARM/Graviton) · managed ALB + TLS</text>
 
-              <rect x="908" y="356" width="214" height="134" rx="14" fill="#ffffff" stroke="#0d7d8a" stroke-width="1.3" stroke-dasharray="6 4"></rect>
-              <text x="924" y="378" font-size="11" font-weight="700" letter-spacing="1.4" fill="#0d7d8a">Z3 &middot; EXTERNAL MODEL</text>
-              <text x="924" y="394" font-size="10" fill="#0d7d8a" opacity="0.85">inference dependency &mdash; not part of TestRobin</text>
+      <rect x="846" y="58" width="210" height="224" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+      <text x="862" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z4 · STATE</text>
 
-              <rect x="908" y="58" width="204" height="250" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
-              <text x="924" y="80" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z4 &middot; STATE</text>
+      <rect x="846" y="300" width="210" height="120" rx="14" fill="#ffffff" stroke="#0f766e" stroke-width="1.4"></rect>
+      <text x="862" y="320" font-size="11" font-weight="700" letter-spacing="1.4" fill="#0f766e">Z3 · EXTERNAL MODEL</text>
+      <text x="862" y="334" font-size="9.5" fill="#0f766e" opacity="0.85">not part of TestRobin</text>
 
-              <rect x="908" y="556" width="230" height="130" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
-              <text x="924" y="578" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z5 &middot; TARGET</text>
+      <rect x="846" y="438" width="210" height="112" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+      <text x="862" y="458" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">Z5 · TARGETS / EXTERNAL</text>
 
-              <!-- ===== AWS EDGE / INGRESS (Route 53 -> ALB -> Fargate) ===== -->
-              <rect x="288" y="-92" width="592" height="74" rx="14" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
-              <text x="304" y="-72" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">AWS EDGE &middot; INGRESS</text>
-              <rect x="312" y="-64" width="196" height="46" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="410" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">AWS &middot; DNS</text>
-              <text x="410" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Route 53</text>
-              <rect x="556" y="-64" width="196" height="46" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="654" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">AWS &middot; LOAD BALANCER</text>
-              <text x="654" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Application LB</text>
-              <!-- ingress edges -->
-              <path d="M180 96 C 220 12 252 -28 311 -41" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <line x1="508" y1="-41" x2="555" y2="-41" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <path d="M654 -18 C 600 50 470 78 392 102" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <text x="236" y="20" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#ffffff;stroke-width:3.4px">HTTPS</text>
-              <text x="532" y="-48" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">resolves</text>
-              <text x="560" y="64" text-anchor="middle" font-size="9.5" fill="#555555" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">forward &rarr; Fargate task</text>
+      <rect x="30" y="-90" width="382" height="84" rx="12" fill="#f7f8fa" stroke="#d8dbe2" stroke-width="1"></rect>
+      <text x="44" y="-72" font-size="11" font-weight="700" letter-spacing="1.4" fill="#5b6b8a">AWS EDGE · INGRESS</text>
 
-              <!-- ===== EDGES (solid = blue request path) ===== -->
-              <!-- entry now flows through the AWS edge ingress (User Browser -> Route 53 -> ALB -> Host Router), defined in the INGRESS block above -->
-              <line x1="476" y1="134" x2="487" y2="134" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <path d="M560 164 C 450 212 330 221 239 221" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <path d="M236 211 C 360 174 460 150 487 148" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <path d="M236 232 C 350 252 440 230 487 227" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <line x1="664" y1="134" x2="675" y2="134" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <path d="M764 164 C 858 252 940 338 982 390" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <path d="M576 164 C 600 248 620 318 626 354" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <path d="M744 402 C 818 408 868 420 925 427" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <line x1="508" y1="394" x2="487" y2="394" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <line x1="484" y1="414" x2="505" y2="414" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <path d="M392 436 C 430 582 720 631 942 631" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <line x1="626" y1="448" x2="626" y2="519" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
-              <path d="M744 544 C 840 500 900 330 942 246" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
-              <path d="M702 360 C 842 252 942 202 1016 192" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <!-- ===== EDGES (solid = blue request path) ===== -->
+      <path d="M130 100 C 128 58 124 14 122 -18" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <line x1="200" y1="-42" x2="235" y2="-42" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <path d="M314 -20 C 360 28 386 70 388 99" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <line x1="462" y1="128" x2="485" y2="128" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <path d="M520 156 C 430 200 320 201 218 201" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <path d="M216 190 C 350 162 430 142 484 142" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <path d="M216 214 C 330 232 430 208 485 206" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <line x1="634" y1="128" x2="649" y2="128" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <path d="M724 156 C 850 220 932 285 949 323" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <path d="M548 156 C 470 185 466 220 474 243" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <path d="M646 289 C 740 295 812 340 861 359" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <line x1="474" y1="283" x2="464" y2="283" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <line x1="462" y1="295" x2="472" y2="295" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <path d="M388 321 C 460 470 700 494 861 494" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <line x1="560" y1="332" x2="560" y2="365" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></line>
+      <path d="M646 394 C 760 372 840 250 875 217" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
+      <path d="M646 270 C 770 220 880 175 949 167" fill="none" stroke="#0c41cd" stroke-width="1.6" marker-end="url(#md-blue)"></path>
 
-              <!-- ===== EDGES (dashed = the OPTIONAL own-browser / extension path) ===== -->
-              <line x1="140" y1="252" x2="140" y2="285" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></line>
-              <path d="M508 420 C 360 412 280 360 238 322" fill="none" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></path>
-              <path d="M140 348 C 300 600 680 658 942 636" fill="none" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></path>
+      <!-- ===== EDGES (dashed = the optional own-browser / extension path) ===== -->
+      <line x1="130" y1="232" x2="130" y2="249" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></line>
+      <path d="M474 312 C 360 306 280 292 218 283" fill="none" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></path>
+      <path d="M130 312 C 320 520 650 506 861 498" fill="none" stroke="#9aa3b2" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#md-grey)"></path>
 
-              <!-- planned nodes removed: the diagram shows only LIVE + the OPTIONAL own-browser path -->
+      <!-- ===== NODES ===== -->
+      <!-- Z1 -->
+      <rect x="44" y="100" width="172" height="54" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
+      <text x="130" y="120" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT</text>
+      <text x="130" y="137" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">User Browser</text>
 
-              <!-- ===== NODES ===== -->
-              <!-- Z1 -->
-              <rect x="44" y="96" width="192" height="54" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
-              <text x="140" y="118" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT</text>
-              <text x="140" y="136" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">User Browser</text>
+      <rect x="44" y="170" width="172" height="62" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
+      <text x="130" y="190" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT</text>
+      <text x="130" y="208" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Dashboard SPA</text>
+      <text x="130" y="223" text-anchor="middle" font-size="10.5" fill="#555555">authoring + live step view</text>
 
-              <rect x="44" y="190" width="192" height="62" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
-              <text x="140" y="210" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT</text>
-              <text x="140" y="228" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Dashboard SPA</text>
-              <text x="140" y="244" text-anchor="middle" font-size="10.5" fill="#555555">authoring + live step view</text>
+      <rect x="44" y="250" width="172" height="62" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
+      <text x="130" y="270" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT · OPTIONAL</text>
+      <text x="130" y="288" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Chrome Extension</text>
+      <text x="130" y="303" text-anchor="middle" font-size="10.5" fill="#555555">own-browser mode</text>
 
-              <rect x="44" y="286" width="192" height="62" rx="9" fill="#ffffff" stroke="#0c41cd" stroke-width="1.5"></rect>
-              <text x="140" y="306" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0c41cd">CLIENT &middot; OPTIONAL</text>
-              <text x="140" y="324" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Chrome Extension</text>
-              <text x="140" y="340" text-anchor="middle" font-size="10.5" fill="#555555">own-browser mode</text>
+      <!-- AWS edge ingress nodes -->
+      <rect x="44" y="-64" width="156" height="44" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="122" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">AWS · DNS</text>
+      <text x="122" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Route 53</text>
+      <rect x="236" y="-64" width="156" height="44" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="314" y="-45" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">AWS · LOAD BALANCER</text>
+      <text x="314" y="-29" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Application LB</text>
 
-              <!-- Z2 services -->
-              <rect x="300" y="104" width="176" height="60" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="388" y="124" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">EDGE</text>
-              <text x="388" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">ASGI Host Router</text>
-              <text x="388" y="157" text-anchor="middle" font-size="10.5" fill="#555555">architecture.*</text>
+      <!-- Z2 services -->
+      <rect x="314" y="100" width="148" height="56" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="388" y="120" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">EDGE</text>
+      <text x="388" y="137" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">ASGI Host Router</text>
+      <text x="388" y="151" text-anchor="middle" font-size="10" fill="#555555">architecture.*</text>
 
-              <rect x="488" y="104" width="176" height="60" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="576" y="124" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">BACKEND</text>
-              <text x="576" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">FastAPI Backend</text>
-              <text x="576" y="157" text-anchor="middle" font-size="10.5" fill="#555555">serving &middot; API &middot; SSE/WS</text>
+      <rect x="486" y="100" width="148" height="56" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="560" y="120" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">BACKEND</text>
+      <text x="560" y="137" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">FastAPI Backend</text>
+      <text x="560" y="151" text-anchor="middle" font-size="10" fill="#555555">serving · API · SSE/WS</text>
 
-              <rect x="676" y="104" width="176" height="60" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="764" y="124" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">BACKEND</text>
-              <text x="764" y="142" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Step Compiler</text>
-              <text x="764" y="157" text-anchor="middle" font-size="10.5" fill="#555555">plain English &rarr; steps</text>
+      <rect x="650" y="100" width="148" height="56" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="724" y="120" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">BACKEND</text>
+      <text x="724" y="137" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">Step Compiler</text>
+      <text x="724" y="151" text-anchor="middle" font-size="10" fill="#555555">plain English → steps</text>
 
-              <rect x="488" y="196" width="176" height="60" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="576" y="216" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">BACKEND</text>
-              <text x="576" y="234" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Auth &middot; JWT</text>
-              <text x="576" y="249" text-anchor="middle" font-size="10.5" fill="#555555">login &rarr; gated routes</text>
+      <rect x="486" y="176" width="148" height="56" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="560" y="196" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">BACKEND</text>
+      <text x="560" y="213" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">Auth · JWT</text>
+      <text x="560" y="227" text-anchor="middle" font-size="10" fill="#555555">login → gated routes</text>
 
-              <!-- centerpiece: headless -->
-              <rect x="300" y="370" width="184" height="66" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="392" y="391" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">RUNTIME</text>
-              <text x="392" y="409" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Headless Chromium</text>
-              <text x="392" y="425" text-anchor="middle" font-size="10.5" fill="#555555">Playwright &middot; by sight</text>
+      <!-- centerpiece: headless -->
+      <rect x="314" y="257" width="148" height="64" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="388" y="278" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">RUNTIME</text>
+      <text x="388" y="296" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">Headless Chromium</text>
+      <text x="388" y="311" text-anchor="middle" font-size="10" fill="#555555">Playwright · by sight</text>
 
-              <!-- centerpiece: agent (orange) -->
-              <rect x="508" y="356" width="236" height="92" rx="11" fill="#fdf1ec" stroke="#e75a1e" stroke-width="2.6"></rect>
-              <text x="626" y="382" text-anchor="middle" font-size="10.5" font-weight="700" letter-spacing="1.2" fill="#9c3d10">AGENT &middot; VISION GROUNDING</text>
-              <text x="626" y="410" text-anchor="middle" font-size="19" font-weight="700" fill="#000055">AI Agent</text>
-              <text x="626" y="431" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e75a1e">ACT &rarr; VERIFY</text>
+      <!-- centerpiece: agent -->
+      <rect x="474" y="246" width="172" height="86" rx="11" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.8"></rect>
+      <text x="560" y="272" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="0.4" fill="#5b6b8a">AGENT · VISION GROUNDING</text>
+      <text x="560" y="300" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
+      <text x="560" y="320" text-anchor="middle" font-size="12" font-weight="700" fill="#555555">ACT → VERIFY</text>
 
-              <!-- evidence -->
-              <rect x="508" y="520" width="236" height="62" rx="9" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></rect>
-              <text x="626" y="541" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">OUTPUT</text>
-              <text x="626" y="559" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Evidence + PDF</text>
-              <text x="626" y="574" text-anchor="middle" font-size="10.5" fill="#555555">tamper-evident &middot; ALCOA+-aligned</text>
+      <!-- evidence -->
+      <rect x="474" y="366" width="172" height="60" rx="9" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></rect>
+      <text x="560" y="386" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">OUTPUT</text>
+      <text x="560" y="404" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">Evidence + PDF</text>
+      <text x="560" y="418" text-anchor="middle" font-size="10" fill="#555555">SHA-256 · ALCOA+</text>
 
-              <!-- Z3 platform (teal) -->
-              <rect x="928" y="402" width="176" height="74" rx="9" fill="#ffffff" stroke="#0d7d8a" stroke-width="1.6"></rect>
-              <text x="1016" y="423" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0d7d8a">EXTERNAL MODEL</text>
-              <text x="1016" y="441" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">ColdVault Platform</text>
-              <text x="1016" y="457" text-anchor="middle" font-size="10.5" fill="#555555">model-agnostic inference</text>
+      <!-- Z3 external model (teal) — ColdVault Platform (static) -->
+      
+        <rect x="863" y="325" width="176" height="72" rx="9" fill="#ffffff" stroke="#0f766e" stroke-width="1.6"></rect>
+        <text x="951" y="346" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0f766e">EXTERNAL MODEL</text>
+        <text x="951" y="363" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">ColdVault Platform</text>
+        <text x="951" y="379" text-anchor="middle" font-size="10" fill="#555555">model-agnostic inference</text>
+        
+      
 
-              <!-- Z4 cylinders -->
-              <path d="M944 121 a74 9 0 0 1 148 0 v60 a74 9 0 0 1 -148 0 z" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></path>
-              <path d="M944 121 a74 9 0 0 0 148 0" fill="none" stroke="#8b93a3" stroke-width="1.5"></path>
-              <text x="1018" y="146" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">STATE</text>
-              <text x="1018" y="163" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">PostgreSQL</text>
-              <text x="1018" y="178" text-anchor="middle" font-size="10.5" fill="#555555">runs &middot; steps &middot; audit</text>
+      <!-- Z4 cylinders -->
+      <path d="M877 105 a74 9 0 0 1 148 0 v52 a74 9 0 0 1 -148 0 z" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></path>
+      <path d="M877 105 a74 9 0 0 0 148 0" fill="none" stroke="#5b6b8a" stroke-width="1.5"></path>
+      <text x="951" y="126" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">STATE</text>
+      <text x="951" y="143" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">PostgreSQL</text>
+      <text x="951" y="156" text-anchor="middle" font-size="9.5" fill="#555555">runs · steps · audit</text>
 
-              <path d="M944 216 a74 9 0 0 1 148 0 v60 a74 9 0 0 1 -148 0 z" fill="#ffffff" stroke="#8b93a3" stroke-width="1.5"></path>
-              <path d="M944 216 a74 9 0 0 0 148 0" fill="none" stroke="#8b93a3" stroke-width="1.5"></path>
-              <text x="1018" y="241" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#6b7488">STATE</text>
-              <text x="1018" y="258" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">Trace store</text>
-              <text x="1018" y="273" text-anchor="middle" font-size="10.5" fill="#555555">JSONL &middot; PDF</text>
+      <path d="M877 188 a74 9 0 0 1 148 0 v52 a74 9 0 0 1 -148 0 z" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></path>
+      <path d="M877 188 a74 9 0 0 0 148 0" fill="none" stroke="#5b6b8a" stroke-width="1.5"></path>
+      <text x="951" y="209" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#5b6b8a">STATE</text>
+      <text x="951" y="226" text-anchor="middle" font-size="12.5" font-weight="700" fill="#000055">Trace store</text>
+      <text x="951" y="239" text-anchor="middle" font-size="9.5" fill="#555555">JSONL · PDF</text>
 
-              <!-- Z5 target -->
-              <rect x="944" y="600" width="176" height="62" rx="9" fill="#ffffff" stroke="#9aa3b2" stroke-width="1.5"></rect>
-              <text x="1032" y="621" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#9aa3b2">EXTERNAL</text>
-              <text x="1032" y="639" text-anchor="middle" font-size="13" font-weight="700" fill="#5b6b8a">Target web app</text>
-              <text x="1032" y="654" text-anchor="middle" font-size="10.5" fill="#555555">system under test</text>
+      <!-- Z5 target -->
+      <rect x="863" y="464" width="176" height="60" rx="9" fill="#ffffff" stroke="#9aa3b2" stroke-width="1.5"></rect>
+      <text x="951" y="484" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#9aa3b2">EXTERNAL</text>
+      <text x="951" y="502" text-anchor="middle" font-size="12.5" font-weight="700" fill="#5b6b8a">Target web app</text>
+      <text x="951" y="516" text-anchor="middle" font-size="10" fill="#555555">system under test</text>
 
-              <!-- ===== EDGE LABELS ===== -->
-              <g id="edge-labels" fill="#555555" font-size="9.5">
-                <text x="372" y="200" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">serves SPA &middot; SSE</text>
-                <text x="372" y="172" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">JWT REST</text>
-                <text x="360" y="262" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">login &rarr; JWT</text>
-                <text x="892" y="300" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">compile inference</text>
-                <text x="656" y="294" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">start run</text>
-                <text x="836" y="398" text-anchor="middle" style="paint-order:stroke;stroke:#ffffff;stroke-width:3.4px">vision + reasoning</text>
-                <text x="430" y="350" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">drive by sight</text>
-                <text x="430" y="466" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">screenshot &rarr; VERIFY</text>
-                <text x="630" y="612" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">Playwright &middot; SSRF-guarded</text>
-                <text x="648" y="488" text-anchor="start" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">screenshot + SHA-256</text>
-                <text x="812" y="476" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">JSONL + PDF</text>
-                <text x="864" y="246" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">persist run/step/audit</text>
-                <text x="158" y="272" text-anchor="start" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">optional</text>
-                <text x="262" y="360" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">WS /ws</text>
-                <text x="430" y="556" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">CDP</text>
-              </g>
+      <!-- ===== EDGE LABELS ===== -->
+      <g id="edge-labels" fill="#555555" font-size="9.5">
+        <text x="162" y="44" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">HTTPS</text>
+        <text x="448" y="18" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">forward → Fargate task</text>
+        <text x="360" y="188" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">serves SPA · SSE</text>
+        <text x="366" y="150" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">JWT REST</text>
+        <text x="338" y="224" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">login → JWT</text>
+        <text x="842" y="250" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">compile inference</text>
+        <text x="448" y="212" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">start run</text>
+        <text x="756" y="320" text-anchor="middle" style="paint-order:stroke;stroke:#ffffff;stroke-width:3.4px">vision + reasoning</text>
+        <text x="430" y="242" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">drive by sight</text>
+        <text x="430" y="346" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">screenshot → VERIFY</text>
+        <text x="640" y="476" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">Playwright · SSRF-guarded</text>
+        <text x="574" y="358" text-anchor="start" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">screenshot + SHA-256</text>
+        <text x="712" y="360" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">JSONL + PDF</text>
+        <text x="806" y="205" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">persist run/step/audit</text>
+        <text x="146" y="244" text-anchor="start" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">optional</text>
+        <text x="300" y="300" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">WS /ws</text>
+        <text x="360" y="432" text-anchor="middle" style="paint-order:stroke;stroke:#f7f8fa;stroke-width:3.4px">CDP</text>
+      </g>
 
-              <!-- legend moved to an HTML .arch-legend below the diagram (GlassHood pattern) -->
-            </svg>
-          </div>
-          <div class="arch-legend">
-            <span><i class="ln"></i> Solid &mdash; live request path</span>
-            <span><i class="ln" style="border-top-style:dashed;border-top-color:#9aa3b2"></i> Dashed &mdash; optional own-browser (extension) path</span>
-            <span class="sw"><i style="border:1.6px solid #0c41cd;background:#fff"></i> Client</span>
-            <span class="sw"><i style="border:1.6px solid #8b93a3;background:#fff"></i> Cloud platform &middot; state</span>
-            <span class="sw"><i style="border:1.6px solid #0d7d8a;background:rgba(13,125,138,0.10)"></i> External model</span>
-            <span class="sw"><i style="border:1.6px solid #9aa3b2;background:#fff"></i> External target</span>
-            <span class="sw"><i style="background:#e75a1e"></i> Agent (centerpiece)</span>
+      <!-- ===== LEGEND (bottom-right) ===== -->
+      <g>
+        <rect x="742" y="560" width="312" height="98" rx="10" fill="#ffffff" stroke="#e0e2e8" stroke-width="1"></rect>
+        <line x1="758" y1="582" x2="788" y2="582" stroke="#0c41cd" stroke-width="1.8" marker-end="url(#md-blue)"></line>
+        <text x="798" y="586" font-size="10.5" fill="#1a1a2e">Solid — live request path</text>
+        <line x1="758" y1="604" x2="788" y2="604" stroke="#9aa3b2" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#md-grey)"></line>
+        <text x="798" y="608" font-size="10.5" fill="#1a1a2e">Dashed — optional own-browser path</text>
+        <rect x="756" y="626" width="11" height="11" rx="2.5" fill="#0c41cd"></rect>
+        <text x="772" y="635" font-size="9.5" fill="#1a1a2e">client</text>
+        <rect x="822" y="626" width="11" height="11" rx="2.5" fill="#5b6b8a"></rect>
+        <text x="838" y="635" font-size="9.5" fill="#1a1a2e">platform · state</text>
+        <rect x="942" y="626" width="11" height="11" rx="2.5" fill="#0f766e"></rect>
+        <text x="958" y="635" font-size="9.5" fill="#1a1a2e">ext. model</text>
+        <rect x="756" y="644" width="11" height="11" rx="2.5" fill="#9aa3b2"></rect>
+        <text x="772" y="653" font-size="9.5" fill="#1a1a2e">external</text>
+      </g>
+    </svg>
           </div>
           <p class="diagram-caption">The detailed topology &mdash; the centerpiece is the AI agent &harr; headless-browser ACT&nbsp;&rarr;&nbsp;VERIFY loop and its call to the external model; everything else is the harness around it.</p>
         </div>
