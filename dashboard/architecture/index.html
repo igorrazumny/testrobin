@@ -58,8 +58,8 @@
 
         <!-- Plain-English (top-left inside) -->
         <rect x="230" y="48" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
-        <text x="305" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Plain-English</text>
-        <text x="305" y="87" text-anchor="middle" font-size="11" fill="#7a818c">test script</text>
+        <text x="305" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Test script</text>
+        <text x="305" y="90" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">in plain English</text>
 
         <!-- Headless (mid-left inside) -->
         <rect x="230" y="112" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
@@ -92,12 +92,13 @@
 
         <!-- ColdVault (external, gray, narrower) -->
         <a href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer">
-          <rect x="622" y="20" width="135" height="222" rx="14" fill="#fafbfc" stroke="#d8dbe2" stroke-width="1.2"></rect>
+          <rect x="622" y="20" width="135" height="222" rx="14" fill="rgba(231,90,30,0.03)" stroke="#e75a1e" stroke-width="1.6"></rect>
           <g transform="translate(642,86)"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></g>
           <text x="664" y="100" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
           <text x="689" y="136" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
           <text x="689" y="152" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
-          <text x="689" y="200" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
+          <rect x="632" y="186" width="115" height="28" rx="7" fill="#e75a1e"></rect>
+          <text x="689" y="204" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff">View architecture →</text>
         </a>
       </svg>
     </div>
@@ -109,8 +110,8 @@
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="2"/></svg>
         </span>
         <div class="pd-card-body">
-          <h4 class="pd-card-title">Vision-only grounding &mdash; no selectors, no DOM</h4>
-          <p class="pd-card-summary">The agent locates elements by looking at the screenshot through a grid rather than by CSS/XPath selectors &mdash; so a markup-only refactor is far less likely to break a test.</p>
+          <h4 class="pd-card-title">Vision-only execution</h4>
+          <p class="pd-card-summary">The agent locates elements exclusively by looking at the screen. UI changes to the application under test are far less likely to break the test.</p>
         </div>
         <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
       </a>
@@ -120,40 +121,15 @@
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
         </span>
         <div class="pd-card-body">
-          <h4 class="pd-card-title">Plain English in, structured steps out</h4>
-          <p class="pd-card-summary">A test is written in natural language; a compiler turns it into structured steps; the agent runs each one and verifies the outcome before it advances.</p>
-        </div>
-        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
-      </a>
-
-      <a href="#intelligence" class="pd-card" data-target="intelligence">
-        <span class="pd-card-icon">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v2M15 2v2M9 20v2M15 20v2M2 9h2M2 15h2M20 9h2M20 15h2"/></svg>
-        </span>
-        <div class="pd-card-body">
-          <h4 class="pd-card-title">Model-agnostic intelligence &mdash; the model is pluggable</h4>
-          <p class="pd-card-summary">The vision model is an external, swappable inference call to the ColdVault Platform &mdash; no model weights live in the engine; the engine is the harness.</p>
-        </div>
-        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
-      </a>
-
-      <a href="#evidence" class="pd-card" data-target="evidence">
-        <span class="pd-card-icon">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
-        </span>
-        <div class="pd-card-body">
-          <h4 class="pd-card-title">Evidence as a byproduct &mdash; ALCOA+ aligned</h4>
-          <p class="pd-card-summary">Every run captures per-step screenshots and a tamper-evident evidence record with a PDF execution summary, derived from what actually happened &mdash; aligned to (not certified against) ALCOA+ / Annex 11 / Part 11.</p>
+          <h4 class="pd-card-title">Plain English in, qualified GxP report out</h4>
+          <p class="pd-card-summary">A test is written in natural language; the AI runs the execution and produces a qualified, tamper-evident GxP evidence report (PDF).</p>
         </div>
         <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
       </a>
     </div>
 
-    <!-- Quiet live-view link — this is an evaluator page, not a buyer CTA -->
-    <p class="live-view-note">
-      TestRobin is live &mdash; sign in and run a test, or watch one execute headless, step by step.
-      <a href="https://testrobin.ai" target="_blank" rel="noopener noreferrer">Open TestRobin &rarr;</a>
-    </p>
+    <!-- Launch CTA (mirrors architecture.coldvault.ai) -->
+    <p style="margin:26px 0 8px"><a class="button" href="https://testrobin.ai" target="_blank" rel="noopener noreferrer">Launch TestRobin &rarr;</a></p>
 
     <!-- Detail sections (revealed on card click) -->
     <div class="pd-hidden-until-reveal">
@@ -189,41 +165,6 @@
           target, then click / type / select) followed by <strong>VERIFY</strong> (confirm the page actually
           changed the way the step intended). It does not advance on an unverified step &mdash; a step that didn&rsquo;t
           take effect is a failed step, not a silently-skipped one.
-        </p>
-      </section>
-
-      <section class="pd-section" id="intelligence">
-        <h2>Intelligence &mdash; model-agnostic, external, swappable</h2>
-        <p>
-          The agent&rsquo;s sight and reasoning come from a <strong>model-agnostic external inference call</strong>
-          to an inference-as-a-service Platform (the ColdVault Platform) &mdash; <strong>no model weights live in
-          the engine</strong>; the model is configuration. Today it routes to a frontier vision model; pointing it
-          at a different one is a setting, not a rebuild.
-        </p>
-        <p>
-          There are two model paths, both external and swappable: the <strong>agent run</strong> (sight + step
-          reasoning) goes through the Platform, and the <strong>compiler</strong> (plain English &rarr; structured
-          steps) is its own call. Keeping intelligence outside the engine is the architectural decision: the engine
-          is the durable harness &mdash; grid, step loop, verification, evidence &mdash; and the model is a
-          replaceable part.
-        </p>
-      </section>
-
-      <section class="pd-section" id="evidence">
-        <h2>Evidence &amp; compliance &mdash; a byproduct of execution</h2>
-        <p>
-          Every run captures <strong>per-step screenshots</strong>, each carrying a <strong>SHA-256 integrity
-          hash</strong> printed in the report, and assembles a <strong>tamper-evident evidence record</strong>
-          &mdash; any later alteration of a screenshot is detectable. The PDF execution summary opens with a short,
-          model-written narrative laid over the deterministic step log &mdash; what was attempted, what happened,
-          and the verified outcome of each step. You cannot fake what the engine did; <strong>the screenshots are
-          the evidence</strong>.
-        </p>
-        <p>
-          The reports are <strong>aligned to</strong> ALCOA+, EU GMP Annex 11 and 21 CFR Part 11 and support human
-          review; the AI executes the test and drafts the summary, and a <strong>qualified human reviews and
-          adopts</strong> every artifact. It is alignment and supporting evidence, <strong>not</strong> a
-          certification or an independent validation.
         </p>
       </section>
 
