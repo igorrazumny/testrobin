@@ -148,6 +148,11 @@ def test_noindex_retained():
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
 
 
+def test_title_is_architecture_testrobin():
+    # REQ-589 (2026-06-29): the browser tab title.
+    assert "<title>Architecture - TestRobin</title>" in _HTML, "page <title> must be 'Architecture - TestRobin'"
+
+
 def test_diagram_markers_unique_and_lato():
     # The overview is the verbatim design export — plain no-arrowhead lines, so its old
     # mh-* markers are gone. The detail diagram keeps its md-* markers, each defined exactly once.
