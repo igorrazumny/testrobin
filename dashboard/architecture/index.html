@@ -28,16 +28,8 @@
     <!-- Hero — one clean sentence, engine-first -->
     <p class="pd-hero">
       TestRobin is an AI test-execution engine &mdash; you write a test in plain English, and an
-      autonomous agent drives a real browser <strong>by sight</strong>, locating elements on the
-      rendered screen through a grid rather than by CSS/XPath selectors, then produces a
-      tamper-evident, step-by-step evidence record.
-    </p>
-
-    <!-- One quiet scope line (honesty, no box) -->
-    <p class="scope-line">
-      A working single-instance reference implementation &mdash; one headless browser per run, running on
-      AWS (ECS Fargate, ARM) &mdash; built to demonstrate the architecture; multi-tenant parallelism is on
-      the roadmap, not yet built.
+      autonomous agent drives a real browser <strong>based on vision only</strong>. After execution,
+      it produces a step-by-step evidence record as a PDF.
     </p>
 
     <!-- High-level overview diagram (borderless, spans the content column) -->
@@ -159,12 +151,6 @@
 
       <section class="pd-section" id="grounding">
         <h2>Grounding &mdash; the agent locates by sight, through a grid</h2>
-        <p class="note">
-          The whole flow, in order: a plain-English test &rarr; a <strong>compiler</strong> that turns it into
-          structured steps &rarr; an <strong>agent loop</strong> that, each step, screenshots the page, locates
-          the target on a grid (this section), acts, and verifies the outcome &rarr; a <strong>tamper-evident
-          evidence record</strong> and a read-only API. The sections below walk it in that order.
-        </p>
         <p>
           The agent works from the <strong>rendered screenshot &mdash; the same pixels a human sees</strong>
           &mdash; and <strong>locates elements by sight, not by CSS/XPath selectors, IDs or DOM queries</strong>.
@@ -178,11 +164,6 @@
           finer grid is drawn over just that cell and the model picks the precise spot. The hardest case &mdash; a
           dense <strong>matrix form</strong> (a severity&times;likelihood grid of checkboxes, columns scrolled off
           the top) &mdash; is exactly the one this method is built to nail; it is the signature capability.
-        </p>
-        <p class="note">
-          For off-screen targets the agent tiles the page (scrolls and captures each view as a separate image,
-          never stitched &mdash; stitching downscales and loses legibility) and grounds within the right tile.
-          Every step grounds from a fresh capture; there is no cross-step pixel memory to drift.
         </p>
       </section>
 
@@ -200,10 +181,6 @@
           changed the way the step intended). It does not advance on an unverified step &mdash; a step that didn&rsquo;t
           take effect is a failed step, not a silently-skipped one.
         </p>
-        <p class="note">
-          Model replies are parsed <strong>forgivingly</strong> (JSON or prose), and an unparseable reply triggers
-          a re-ask rather than a hard failure &mdash; structured-output strictness is never assumed.
-        </p>
       </section>
 
       <section class="pd-section" id="intelligence">
@@ -220,10 +197,6 @@
           steps) is its own call. Keeping intelligence outside the engine is the architectural decision: the engine
           is the durable harness &mdash; grid, step loop, verification, evidence &mdash; and the model is a
           replaceable part.
-        </p>
-        <p class="note">
-          Engine vs model: the harness is target- and model-agnostic; choosing a stronger or cheaper model, or
-          swapping providers, changes a config value, not the architecture.
         </p>
       </section>
 
@@ -243,33 +216,6 @@
           adopts</strong> every artifact. It is alignment and supporting evidence, <strong>not</strong> a
           certification or an independent validation.
         </p>
-      </section>
-
-      <section class="pd-section" id="guardrail">
-        <h2>Reliability &mdash; No Silent Green</h2>
-        <p>
-          The cardinal rule: a test must <strong>never report PASS when it didn&rsquo;t really pass</strong>. A wall
-          the agent cannot legitimately get past &mdash; a login screen, a permission dialog, a file download, an
-          unexpected popup, an SSRF-blocked navigation &mdash; <strong>fails the step loudly</strong> through outcome
-          verification, with a clear run-level banner, rather than quietly going green.
-        </p>
-        <div class="can-cannot">
-          <div class="cc-col cc-can">
-            <h4>Can</h4>
-            <ul>
-              <li>Drive any visible UI it can see and reach</li>
-              <li>Report a truthful PASS or FAIL, backed by step screenshots</li>
-            </ul>
-          </div>
-          <div class="cc-col cc-cannot">
-            <h4>Cannot</h4>
-            <ul>
-              <li>Report PASS on a step it could not actually complete</li>
-              <li>Cross a login wall headless &mdash; it says so, loudly</li>
-              <li>Invent a result the screenshots don&rsquo;t support</li>
-            </ul>
-          </div>
-        </div>
       </section>
 
       <section class="pd-section" id="execution-model">
@@ -302,7 +248,6 @@
           <div class="impl-item"><strong>Hosting</strong><span>AWS &mdash; a managed serverless container (ECS Fargate, ARM/Graviton) behind an application load balancer</span></div>
           <div class="impl-item"><strong>Browser</strong><span>Headless Chromium via Playwright, captured at 1280&times;1024</span></div>
           <div class="impl-item"><strong>Intelligence</strong><span>Model-agnostic inference via the ColdVault Platform &mdash; an external HTTPS call, no model weights in the engine</span></div>
-          <div class="impl-item"><strong>Packaging</strong><span>One container &mdash; a Python FastAPI service serving the dashboard from the same process</span></div>
           <div class="impl-item"><strong>Data</strong><span>Managed PostgreSQL for runs, traces and evidence</span></div>
         </div>
 
@@ -498,7 +443,6 @@
         <h2>Roadmap &mdash; not yet built</h2>
         <ul class="tight">
           <li>Multi-user, parallel isolated sessions &mdash; the engine is single-instance today.</li>
-          <li>HTTPS + custom-domain cutover of the primary serving cloud.</li>
           <li>Multi-model step verification &mdash; a second model confirms each PASS, to further kill false greens.</li>
           <li>A standing public demo target &mdash; a recognizable enterprise portal the engine drives end to end.</li>
         </ul>
@@ -507,9 +451,7 @@
     </div>
 
     <footer>
-      TestRobin &middot; architecture.testrobin.ai &mdash; evidence reports are aligned to (not certified against)
-      ALCOA+ / EU GMP Annex 11 / 21 CFR Part 11; the AI executes tests and drafts summaries for a qualified human
-      and never makes a GxP release decision; all identifiers shown are generic; roadmap items are labelled roadmap.
+      TestRobin &middot; architecture reference
     </footer>
 
   </div>
