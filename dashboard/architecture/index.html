@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <!-- noindex until reviewed and the domain is live. -->
   <meta name="robots" content="noindex, nofollow">
-  <title>TestRobin — Test Execution Engine Architecture</title>
+  <title>Architecture - TestRobin</title>
   <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
   <link rel="icon" href="/assets/icon-32.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -32,64 +32,73 @@
       it produces a step-by-step evidence record as a PDF.
     </p>
 
-    <!-- High-level overview diagram (borderless, spans the content column) -->
-    <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: a plain-English test is compiled to structured steps; an AI agent runs an ACT then VERIFY loop, driving a headless browser by grid grounding and emitting an ALCOA+ evidence record. The compiler and the agent each call an external, model-agnostic vision model.">
-      <svg viewBox="0 0 1180 286" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
-        <defs>
-          <marker id="mh-blue" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0c41cd"></path></marker>
-          <marker id="mh-teal" markerWidth="11" markerHeight="11" refX="7" refY="3.5" orient="auto" markerUnits="userSpaceOnUse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#0f766e"></path></marker>
-        </defs>
+    <!-- High-level overview diagram — VERBATIM design export (REQ-589, 2026-06-29): TestRobin as a client of the linked ColdVault box. -->
+    <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: TestRobin is a client of ColdVault. A user writes a plain-English test; inside the TestRobin engine on AWS an AI agent runs an ACT then VERIFY loop, driving a headless browser by vision against the target web app and producing a tamper-evident SHA-256 PDF evidence report; all inference routes to ColdVault confidential AI inference on Google Cloud Platform.">
+      <svg viewBox="0 8 800 248" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
+        <!-- Client (external, left upper) -->
+        <rect x="24" y="34" width="150" height="80" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="72" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">User</text>
+        <text x="99" y="90" text-anchor="middle" font-size="11" fill="#7a818c">writes test · gets PDF</text>
 
-        <!-- VERIFY return arc H4 -> H3 -->
-        <path d="M823 36 C 823 6 590 6 590 35" fill="none" stroke="#0c41cd" stroke-width="1.4" stroke-dasharray="1 0" opacity="0.65" marker-end="url(#mh-blue)"></path>
-        <text x="706" y="14" text-anchor="middle" font-size="12.5" font-style="italic" fill="#555555">VERIFY feedback</text>
+        <!-- Target web app (external, left lower) -->
+        <rect x="24" y="162" width="150" height="80" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="200" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Target web app</text>
+        <text x="99" y="218" text-anchor="middle" font-size="11" fill="#7a818c">system under test</text>
 
-        <!-- pipeline arrows -->
-        <line x1="220" y1="76" x2="258" y2="76" stroke="#0c41cd" stroke-width="1.7" marker-end="url(#mh-blue)"></line>
-        <line x1="453" y1="76" x2="491" y2="76" stroke="#0c41cd" stroke-width="1.7" marker-end="url(#mh-blue)"></line>
-        <line x1="686" y1="76" x2="724" y2="76" stroke="#0c41cd" stroke-width="1.7" marker-end="url(#mh-blue)"></line>
-        <line x1="919" y1="76" x2="957" y2="76" stroke="#0c41cd" stroke-width="1.7" marker-end="url(#mh-blue)"></line>
+        <!-- TestRobin container -->
+        <rect x="212" y="20" width="372" height="222" rx="14" fill="rgba(12,65,205,0.02)" stroke="rgb(157,180,234)" stroke-width="1.4"></rect>
+        <text x="230" y="40" font-size="15" font-weight="700" fill="#000055">TestRobin</text>
+        <text x="312" y="40" font-size="11" fill="#7a818c">on AWS platform</text>
 
-        <!-- model-call connectors to H2 and H3 -->
-        <path d="M357 116 L420 198" fill="none" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
-        <path d="M590 116 L527 198" fill="none" stroke="#0f766e" stroke-width="1.4" stroke-dasharray="5 4" marker-end="url(#mh-teal)"></path>
+        <!-- Plain-English (top-left inside) -->
+        <rect x="230" y="48" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Plain-English</text>
+        <text x="305" y="87" text-anchor="middle" font-size="11" fill="#7a818c">test script</text>
 
-        <!-- H1 -->
-        <rect x="30" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#0c41cd" stroke-width="1.6"></rect>
-        <text x="124" y="62" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#0c41cd">INPUT</text>
-        <text x="124" y="88" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">Plain-English test</text>
+        <!-- Evidence (mid-left inside) -->
+        <rect x="230" y="112" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="128" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Test Evidence</text>
+        <text x="305" y="144" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Report in PDF</text>
+        <text x="305" y="159" text-anchor="middle" font-size="9.5" fill="#7a818c">SHA-256 · tamper-evident</text>
 
-        <!-- H2 -->
-        <rect x="263" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
-        <text x="357" y="62" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">COMPILE</text>
-        <text x="357" y="88" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">Compiler</text>
+        <!-- Headless (bottom-left inside) -->
+        <rect x="230" y="176" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="198" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Headless browser</text>
+        <text x="305" y="215" text-anchor="middle" font-size="10.5" fill="#7a818c">Playwright · by sight</text>
 
-        <!-- H3 -->
-        <rect x="496" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
-        <text x="590" y="60" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">REASON</text>
-        <text x="590" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
-        <text x="590" y="100" text-anchor="middle" font-size="13" font-weight="700" fill="#555555">ACT → VERIFY</text>
+        <!-- AI Agent (hero, tall right) -->
+        <rect x="404" y="48" width="160" height="180" rx="12" fill="rgba(12,65,205,0.06)" stroke="rgb(157,180,234)" stroke-width="1.6"></rect>
+        <text x="484" y="132" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
+        <text x="484" y="154" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c41cd">ACT → VERIFY</text>
+        <text x="484" y="172" text-anchor="middle" font-size="10.5" fill="#7a818c">vision only · no DOM/selectors</text>
 
-        <!-- H4 -->
-        <rect x="729" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
-        <text x="823" y="60" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">DRIVE</text>
-        <text x="823" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">Headless browser</text>
-        <text x="823" y="100" text-anchor="middle" font-size="13" fill="#555555">grid grounding</text>
+        <!-- Client — TestRobin -->
+        <line x1="174" y1="74" x2="230" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
 
-        <!-- H5 -->
-        <rect x="962" y="36" width="188" height="80" rx="10" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.6"></rect>
-        <text x="1056" y="60" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#5b6b8a">RECORD</text>
-        <text x="1056" y="82" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">Evidence</text>
-        <text x="1056" y="100" text-anchor="middle" font-size="13" fill="#555555">ALCOA+ PDF</text>
+        <!-- Plain-English — AI Agent -->
+        <line x1="380" y1="74" x2="404" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
 
-        <!-- HX external vision model (static; model-agnostic, via the ColdVault Platform) -->
-        
-          <rect x="313" y="200" width="321" height="70" rx="10" fill="#ffffff" stroke="#0f766e" stroke-width="1.6"></rect>
-          <text x="473" y="223" text-anchor="middle" font-size="12.5" font-weight="700" letter-spacing="1.2" fill="#0f766e">EXTERNAL MODEL</text>
-          <text x="473" y="244" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">External vision model</text>
-          <text x="473" y="261" text-anchor="middle" font-size="13" fill="#555555">model-agnostic · via ColdVault Platform</text>
-          
-        
+        <!-- AI Agent — Evidence -->
+        <line x1="380" y1="138" x2="404" y2="138" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — Headless -->
+        <line x1="380" y1="202" x2="404" y2="202" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- Headless — Target -->
+        <line x1="174" y1="202" x2="230" y2="202" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — ColdVault -->
+        <line x1="564" y1="138" x2="622" y2="138" stroke="#0c41cd" stroke-width="1.6"></line>
+
+        <!-- ColdVault (external, gray, narrower) -->
+        <a href="https://architecture.coldvault.ai" target="_blank">
+          <rect x="622" y="20" width="135" height="222" rx="14" fill="#fafbfc" stroke="#d8dbe2" stroke-width="1.2"></rect>
+          <g transform="translate(642,86)"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></g>
+          <text x="664" y="100" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
+          <text x="689" y="136" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
+          <text x="689" y="152" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
+          <text x="689" y="200" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
+        </a>
       </svg>
     </div>
 
@@ -374,8 +383,6 @@
         <text x="951" y="346" text-anchor="middle" font-size="10" font-weight="700" letter-spacing="1" fill="#0f766e">EXTERNAL MODEL</text>
         <text x="951" y="363" text-anchor="middle" font-size="13" font-weight="700" fill="#000055">ColdVault Platform</text>
         <text x="951" y="379" text-anchor="middle" font-size="10" fill="#555555">model-agnostic inference</text>
-        
-      
 
       <!-- Z4 cylinders -->
       <path d="M877 105 a74 9 0 0 1 148 0 v52 a74 9 0 0 1 -148 0 z" fill="#ffffff" stroke="#5b6b8a" stroke-width="1.5"></path>
@@ -439,20 +446,7 @@
         </div>
       </section>
 
-      <section class="pd-section" id="roadmap">
-        <h2>Roadmap &mdash; not yet built</h2>
-        <ul class="tight">
-          <li>Multi-user, parallel isolated sessions &mdash; the engine is single-instance today.</li>
-          <li>Multi-model step verification &mdash; a second model confirms each PASS, to further kill false greens.</li>
-          <li>A standing public demo target &mdash; a recognizable enterprise portal the engine drives end to end.</li>
-        </ul>
-      </section>
-
     </div>
-
-    <footer>
-      TestRobin &middot; architecture reference
-    </footer>
 
   </div>
 </div>
