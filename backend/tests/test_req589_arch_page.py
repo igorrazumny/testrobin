@@ -16,6 +16,12 @@ _ARCH = Path(__file__).resolve().parents[2] / "dashboard" / "architecture"
 _HTML = (_ARCH / "index.html").read_text(encoding="utf-8")
 _CSS = (_ARCH / "styles.css").read_text(encoding="utf-8")
 
+# The ColdVault box's <a> block, extracted by its href (NOT positionally) so element-scoped
+# assertions stay correct even if other links are added elsewhere on the page.
+_CV_LINK_RE = re.compile(
+    r'<a\b[^>]*href="https://architecture\.coldvault\.ai"[^>]*>.*?</a>', re.DOTALL
+)
+
 
 def test_both_diagrams_present():
     assert "arch-diagram--overview" in _HTML
@@ -63,8 +69,8 @@ def test_no_internal_identifiers_leak():
 
 
 def test_no_planned_nodes_in_diagram():
-    # roadmap items live in the Roadmap TEXT section ONLY — never as diagram nodes (REQ-589, 2026-06-28).
-    # Scope the badge/node checks to the detailed-topology SVG so the Roadmap prose stays free to say "planned".
+    # The Roadmap section was removed from the page (2026-06-29); regardless, no planned/roadmap item
+    # may EVER appear as a DIAGRAM node. Scope the badge/node checks to the detailed-topology SVG.
     assert 'id="planned"' not in _HTML, "the planned-nodes SVG group must not be reintroduced into the diagram"
     start = _HTML.index("arch-diagram--detail")
     detail_svg = _HTML[start:_HTML.index("</svg>", start) + len("</svg>")]
@@ -73,11 +79,32 @@ def test_no_planned_nodes_in_diagram():
 
 
 def test_aws_only_no_gcp_or_dual_cloud_claim():
-    # TestRobin is AWS-only (REQ-587). The public page must NOT claim GCP or a dual-cloud setup.
+    # TestRobin's OWN hosting is AWS-only (REQ-587): the page must not present TestRobin as GCP/dual-cloud.
+    # REQ-589 (2026-06-29): the linked ColdVault box honestly names ColdVault's platform ("on Google
+    # Cloud Platform") — that describes ColdVault (the external inference dependency), NOT TestRobin's hosting.
     low = _HTML.lower()
-    assert not re.search(r"\bgcp\b", low), "AWS-only (REQ-587): the page must not mention GCP"
-    for needle in ("cloud run", "google cloud", "dual-cloud", "two clouds", "warm backup"):
+    assert not re.search(r"\bgcp\b", low), "AWS-only (REQ-587): no GCP abbreviation for TestRobin"
+    for needle in ("cloud run", "dual-cloud", "two clouds", "warm backup"):
         assert needle not in low, f"AWS-only (REQ-587): the page must not claim '{needle}'"
+    assert "on aws platform" in low or "on aws" in low, "TestRobin must be shown hosted on AWS"
+    # 'Google Cloud Platform' is allowed ONLY inside the linked ColdVault box (ColdVault's own platform).
+    m = _CV_LINK_RE.search(_HTML)
+    assert m, "the ColdVault box must be a single <a> link to architecture.coldvault.ai"
+    assert "google cloud platform" in m.group(0).lower(), "the ColdVault box must name its own platform (GCP)"
+    # everywhere ELSE — page minus the ColdVault <a> block, minus aria-labels (which describe the diagram
+    # incl. ColdVault) — must be GCP-free, so a future edit can't silently host TestRobin on Google Cloud.
+    rest = re.sub(r'aria-label="[^"]*"', "", _HTML[:m.start()] + _HTML[m.end():]).lower()
+    assert "google cloud" not in rest, "GCP must appear only in the ColdVault box, never for TestRobin"
+
+
+def test_coldvault_box_is_linked():
+    # REQ-589: the ColdVault box is the clip-point — hyperlinked to its own architecture page, with
+    # external-link hygiene anchored ON that link (element-scoped, not a global page check).
+    m = _CV_LINK_RE.search(_HTML)
+    assert m, "ColdVault box must be a single <a> link to architecture.coldvault.ai"
+    block = m.group(0)
+    assert 'target="_blank"' in block, "ColdVault link must open in a new tab"
+    assert 'rel="noopener noreferrer"' in block, "ColdVault link needs rel=noopener noreferrer (tabnabbing hygiene)"
 
 
 def test_detail_diagram_shows_aws_edge_ingress():
@@ -93,7 +120,7 @@ def test_detail_diagram_shows_aws_edge_ingress():
 def _diagram_svgs():
     """The two big diagram SVG blocks (overview + detail), scoped by their viewBox."""
     blocks = []
-    for vb in ('0 0 1180 286', '0 -112 1080 800'):
+    for vb in ('0 8 800 248', '0 -112 1080 800'):
         i = _HTML.index('viewBox="' + vb + '"')
         start = _HTML.rfind('<svg', 0, i)
         end = _HTML.index('</svg>', i) + len('</svg>')
@@ -121,8 +148,16 @@ def test_noindex_retained():
     assert 'name="robots"' in low and "noindex" in low, "page must stay noindex until approved (criterion 5)"
 
 
+def test_title_is_architecture_testrobin():
+    # REQ-589 (2026-06-29): the browser tab title.
+    assert "<title>Architecture - TestRobin</title>" in _HTML, "page <title> must be 'Architecture - TestRobin'"
+
+
 def test_diagram_markers_unique_and_lato():
-    # each SVG marker id must be defined EXACTLY once (no duplicate ids across the two diagrams)
-    for marker in ("mh-blue", "mh-teal", "md-blue", "md-grey"):
+    # The overview is the verbatim design export — plain no-arrowhead lines, so its old
+    # mh-* markers are gone. The detail diagram keeps its md-* markers, each defined exactly once.
+    for marker in ("md-blue", "md-grey"):
         assert _HTML.count(f'id="{marker}"') == 1, f"marker id must be defined exactly once: {marker}"
+    assert _HTML.count('id="mh-blue"') == 0 and _HTML.count('id="mh-teal"') == 0, \
+        "old overview arrowhead markers are gone (overview replaced by the verbatim export)"
     assert "'Lato',sans-serif" in _HTML
