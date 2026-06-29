@@ -81,10 +81,22 @@ def test_aws_only_no_gcp_or_dual_cloud_claim():
     for needle in ("cloud run", "dual-cloud", "two clouds", "warm backup"):
         assert needle not in low, f"AWS-only (REQ-587): the page must not claim '{needle}'"
     assert "on aws platform" in low or "on aws" in low, "TestRobin must be shown hosted on AWS"
-    # any 'google cloud' reference belongs to the ColdVault dependency (its box text + the overview
-    # aria-label that describes it), never to TestRobin's own hosting (AWS, asserted above)
-    if "google cloud" in low:
-        assert "coldvault" in low, "every 'google cloud' reference must belong to the ColdVault box"
+    # 'Google Cloud Platform' is allowed ONLY inside the linked ColdVault box (ColdVault's own platform).
+    a = _HTML.index('href="https://architecture.coldvault.ai"')
+    bs = _HTML.rfind("<a", 0, a)
+    be = _HTML.index("</a>", a) + len("</a>")
+    assert "google cloud platform" in _HTML[bs:be].lower(), "the ColdVault box must name its own platform (GCP)"
+    # everywhere ELSE — page minus the ColdVault box, minus aria-labels (which describe the diagram incl.
+    # ColdVault) — must be GCP-free, so a future edit can't silently host TestRobin on Google Cloud.
+    rest = re.sub(r'aria-label="[^"]*"', "", _HTML[:bs] + _HTML[be:]).lower()
+    assert "google cloud" not in rest, "GCP must appear only in the ColdVault box, never for TestRobin"
+
+
+def test_coldvault_box_is_linked():
+    # REQ-589: the ColdVault box is the clip-point — hyperlinked to its own architecture page, with
+    # standard external-link hygiene (noopener) so the verbatim export is safe to ship.
+    assert 'href="https://architecture.coldvault.ai"' in _HTML, "ColdVault box must link to architecture.coldvault.ai"
+    assert 'rel="noopener noreferrer"' in _HTML, "external ColdVault link needs rel=noopener noreferrer"
 
 
 def test_detail_diagram_shows_aws_edge_ingress():
