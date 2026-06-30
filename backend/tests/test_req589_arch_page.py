@@ -107,6 +107,16 @@ def test_no_planned_nodes_in_diagram():
     assert "Demo target" not in detail and "Multi-model" not in detail, "no planned/roadmap node may appear in the diagram"
 
 
+def test_detail_wrapper_is_not_role_img():
+    # The detail diagram is HTML containing a real, focusable <a> (the ColdVault
+    # link) — role="img" on its wrapper is invalid here (ARIA/WCAG: role=img implies the whole
+    # subtree is non-interactive content, conflicting with a live link inside it). role="group"
+    # keeps the same aria-label naming without that conflict. The overview wrapper legitimately
+    # keeps role="img" — it wraps a single decorative <svg>, not interactive HTML.
+    assert 'class="arch-diagram arch-diagram--detail" role="group"' in _HTML, \
+        "detail wrapper must use role=group, not role=img (it contains a live link)"
+
+
 def test_coldvault_detail_link_not_a_nameless_tab_stop():
     # An earlier fix wrapped the whole detail content in aria-hidden="true" to
     # stop duplicate node-label announcements — but that also hid the live ColdVault <a>, making

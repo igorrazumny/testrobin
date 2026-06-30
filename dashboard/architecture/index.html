@@ -203,7 +203,7 @@
 
         <h2 class="pd-detail-head" style="text-align:center;margin:54px 0 24px;font-size:22px;font-weight:700;color:var(--navy);letter-spacing:-.01em">Detailed TestRobin topology</h2>
         <!-- Detailed topology — borderless vertical flow; fits the column, no horizontal scroll (REQ-589 redesign) -->
-        <div class="arch-diagram arch-diagram--detail" role="img" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then the client zone (user browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model (ColdVault Platform); the state zone (PostgreSQL and a trace store); and the target web app under test.">
+        <div class="arch-diagram arch-diagram--detail" role="group" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then the client zone (user browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model (ColdVault Platform); the state zone (PostgreSQL and a trace store); and the target web app under test.">
           <div style="max-width:1000px;margin:0 auto">
 
                 <!-- client -->
@@ -333,7 +333,7 @@
                       <div style="flex-shrink:0;width:62px;font-size:11px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI inference</div>
                       <div style="flex:1">
                         <a class="cv-link-html" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;background:#fafbfc;border:1px solid #d8dbe2;border-radius:12px;padding:8px 12px;transition:border-color .15s">
-                          <div style="display:flex;align-items:center;gap:7px"><svg width="14" height="17.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:14px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:11px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div><span class="cv-hover-btn-html" aria-hidden="true">View architecture →</span>
+                          <div style="display:flex;align-items:center;gap:7px"><svg width="14" height="17.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:14px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:11px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div><span class="cv-hover-btn-html" aria-hidden="true">View architecture →</span>
                         </a>
                       </div>
                     </div>
