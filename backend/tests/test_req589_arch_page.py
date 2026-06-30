@@ -124,6 +124,8 @@ def test_detail_cta_hover_color_overrides_inline_style():
     # computed-style check wouldn't have shown WHY it looked wrong, only that it was gray.
     assert 'style="font-size:11px;font-weight:700;color:#7a818c' in _HTML, \
         "expected the verbatim export's inline color style on cv-cta-html (if this changed, re-check whether !important is still needed)"
+    assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
+        "the hover/focus color override must use !important to beat the inline style"
 
 
 def test_overview_cta_text_never_changes_size_or_position_on_hover():
@@ -136,8 +138,11 @@ def test_overview_cta_text_never_changes_size_or_position_on_hover():
     assert "<text" not in m.group(1), \
         "cv-hover-btn must stay rect-only — a <text> here would reintroduce the cross-fade/resize bug"
     assert _HTML.count('class="cv-cta"') == 1, "exactly one cv-cta text element on the overview (no duplicate hover label)"
-    assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
-        "the hover/focus color override must use !important to beat the inline style"
+    # Unlike the detail box, the overview text's color comes from an SVG presentation attribute
+    # (fill="..."), which any CSS rule already beats without !important — no inline-style-
+    # precedence workaround needed here, just the plain transition.
+    assert ".cv-cta{fill:#fff}" in _CSS.replace(" ", ""), \
+        "the overview's hover/focus fill-to-white rule must not be removed"
 
 
 def test_no_unresolved_design_tool_artifacts():
