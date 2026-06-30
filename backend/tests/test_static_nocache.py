@@ -43,3 +43,17 @@ def test_req572_non_html_js_asset_keeps_default_caching():
     r = c.get("/assets/logo.png")
     assert r.status_code == 200
     assert "no-cache" not in r.headers.get("cache-control", "")
+
+
+def test_req589_architecture_css_is_no_cache():
+    """The architecture page's manually-versioned styles.css must revalidate on every load —
+    a stale-cached copy bit production on 2026-07-01 (old sizing rule + new markup -> a
+    blown-up icon, even though the deployed source was already correct)."""
+    c = _client()
+    asset = _DASH / "architecture" / "styles.css"
+    if not asset.exists():
+        import pytest
+        pytest.skip("no architecture/styles.css to check")
+    r = c.get("/architecture/styles.css")
+    assert r.status_code == 200
+    assert "no-cache" in r.headers.get("cache-control", "")
