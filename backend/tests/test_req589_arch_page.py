@@ -42,7 +42,12 @@ def _balanced_div(html, start):
 
 def _detail_block():
     start = _HTML.rfind("<div", 0, _HTML.index("arch-diagram--detail"))
-    return _balanced_div(_HTML, start)
+    block = _balanced_div(_HTML, start)
+    # Sanity guard: the regex-based scoper has no real HTML parser behind it —
+    # if a future edit ever makes it mis-scope (e.g. an unbalanced <div> in a comment or string),
+    # fail loudly here instead of every scoped assertion silently passing on a near-empty slice.
+    assert len(block) > 2000, f"_detail_block() looks mis-scoped (only {len(block)} chars)"
+    return block
 
 
 def test_both_diagrams_present():
@@ -100,6 +105,16 @@ def test_no_planned_nodes_in_diagram():
     detail = _detail_block()
     assert "PLANNED" not in detail, "no PLANNED badge may appear inside the detail diagram"
     assert "Demo target" not in detail and "Multi-model" not in detail, "no planned/roadmap node may appear in the diagram"
+
+
+def test_coldvault_detail_link_not_a_nameless_tab_stop():
+    # An earlier fix wrapped the whole detail content in aria-hidden="true" to
+    # stop duplicate node-label announcements — but that also hid the live ColdVault <a>, making
+    # it a focusable-but-unnamed (nameless) tab stop, a hard WCAG violation. No ancestor of the
+    # link between the diagram wrapper and the link itself may be aria-hidden.
+    detail = _detail_block()
+    wrapper = detail[:detail.index('<a class="cv-link-html"')]
+    assert 'aria-hidden="true"' not in wrapper, "no ancestor of the live ColdVault link may be aria-hidden"
 
 
 def test_aws_only_no_gcp_or_dual_cloud_claim():
