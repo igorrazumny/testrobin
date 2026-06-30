@@ -107,6 +107,30 @@ def test_coldvault_box_is_linked():
     assert 'rel="noopener noreferrer"' in block, "ColdVault link needs rel=noopener noreferrer (tabnabbing hygiene)"
 
 
+def test_two_hero_cards_map_to_real_sections():
+    # REQ-589 (2026-06-29): consolidated to exactly TWO hero cards; each must link to a real
+    # reveal section (guards the progressive-disclosure anchors against the 4->2 consolidation).
+    targets = re.findall(r'class="pd-card" data-target="([a-z-]+)"', _HTML)
+    assert len(targets) == 2, f"expected exactly 2 hero cards, found {len(targets)}: {targets}"
+    ids = set(re.findall(r'<section class="pd-section" id="([a-z-]+)"', _HTML))
+    for t in targets:
+        assert t in ids, f"hero card data-target '{t}' has no matching reveal section (broken anchor)"
+    # the two removed cards AND their reveal sections must be gone (no orphans)
+    for gone in ("intelligence", "evidence"):
+        assert f'data-target="{gone}"' not in _HTML, f"removed card '{gone}' still present"
+        assert f'id="{gone}"' not in _HTML, f"orphan reveal section '{gone}' still present"
+
+
+def test_launch_cta_present_and_styled():
+    # REQ-589: a 'Launch TestRobin' button (ColdVault-style) replaces the old live-view note.
+    m = re.search(r'<a class="button"[^>]*>\s*Launch TestRobin[^<]*</a>', _HTML)
+    assert m, "Launch TestRobin button (a.button) missing"
+    block = m.group(0)
+    assert 'href="https://testrobin.ai"' in block, "Launch button must point at testrobin.ai"
+    assert 'rel="noopener noreferrer"' in block, "Launch button needs rel=noopener"
+    assert "a.button{" in _CSS, "the .button class must exist in styles.css so the CTA is styled"
+
+
 def test_detail_diagram_shows_aws_edge_ingress():
     # The detail topology must show the real AWS front door: Route 53 -> Application LB -> Fargate.
     start = _HTML.index("arch-diagram--detail")
