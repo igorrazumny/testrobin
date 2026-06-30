@@ -4,7 +4,8 @@
    consistent. ONE content column: container --max:1120 + page text max-width:none
    (text, hero, cards and diagrams all span the same content column).
    Diagrams are borderless (.arch-diagram): the overview spans the column; the
-   detail diagram scrolls horizontally (.arch-scroll) as a first iteration. */
+   detail diagram is a vertical HTML flow that fits the column at desktop widths,
+   with a contained horizontal scroll on narrower viewports (see .arch-diagram--detail below). */
 :root{
   --blue:#0c41cd; --navy:#000055; --orange:#e75a1e;
   --bg:#ffffff; --card:#f7f8fa; --text:#1a1a2e; --sub:#555555;
@@ -35,7 +36,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .pd-logo{height:64px;width:auto;object-fit:contain;display:block}
 .pd-page-title{font-size:22px;font-weight:700;color:var(--navy);margin:14px 0 0;letter-spacing:-.01em}
 
-.pd-hero{font-size:22px;font-weight:400;line-height:1.35;color:var(--text);max-width:none;margin:20px 0 14px;letter-spacing:-.005em}
+.pd-hero{font-size:19px;font-weight:400;line-height:1.35;color:var(--text);max-width:none;margin:20px 0 14px;letter-spacing:-.005em}
 .pd-hero .accent{color:var(--text)}
 .scope-line{font-size:19px;line-height:1.55;color:var(--sub);max-width:none;margin:0 0 28px}
 
@@ -129,11 +130,19 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
   letter-spacing:.11em;text-transform:uppercase;color:var(--blue);margin:14px 0 0}
 .pd-eyebrow::before{content:"";width:24px;height:2px;background:var(--blue);opacity:.55;display:inline-block}
 
-/* Borderless diagrams. Overview spans the card width; detail scrolls on narrow screens. */
+/* Borderless diagrams. Overview spans the card width; detail is a vertical HTML flow. */
 .arch-diagram{margin:6px 0 30px}
 .arch-diagram--overview svg{display:block;width:100%;height:auto}
-.arch-scroll{overflow-x:auto;overflow-y:hidden;margin:0 -4px;padding:0 4px}
-.arch-diagram--detail svg{display:block;width:100%;min-width:1080px;height:auto}
+/* Detail diagram has no big <svg> of its own (plain HTML flow) — this only targets the small
+   inline ColdVault icon glyph; without width:auto it inherits the overview's full-width sizing
+   and blows up to fill the page (the documented "lock-icon blowup trap"). */
+.arch-diagram--detail svg{display:inline-block;width:auto;height:auto;vertical-align:middle}
+/* The detail flow's rows use fixed-width (flex-shrink:0) label/spacer columns sized for the
+   1000px desktop layout (verbatim design export) — they don't reflow narrower. Scroll
+   the diagram itself rather than letting it blow out the whole page's horizontal extent on
+   mobile (confirmed empirically: 245px overflow at a 375px viewport). No
+   visible effect at desktop widths where the content already fits with room to spare. */
+.arch-diagram--detail{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .arch-legend{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px 18px;
   margin-top:8px;padding-top:14px;border-top:1px solid #eceef2;font-size:12px;color:var(--sub)}
 .arch-legend span{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
@@ -141,3 +150,26 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-legend svg{overflow:visible}
 .arch-legend .sw i{width:11px;height:11px;border-radius:3px;display:inline-block}
 .arch-legend .bk{font-family:ui-monospace,monospace;font-size:9px;font-weight:700;padding:2px 6px;border-radius:8px}
+
+
+/* ColdVault box = gray by default, hero-card hover (orange outline + button appears). REQ-589 (2026-06-30)
+   :focus-visible mirrors every :hover rule so keyboard users get the same affordance as mouse
+   users (the hover-only CTA had no keyboard-focus parity). */
+.arch-diagram--overview a.cv-link{cursor:pointer}
+.arch-diagram--overview a.cv-link .cv-hover-btn{opacity:0;transition:opacity .15s}
+.arch-diagram--overview a.cv-link:hover .cv-box,
+.arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange);stroke-width:1.6}
+.arch-diagram--overview a.cv-link:hover .cv-cta,
+.arch-diagram--overview a.cv-link:focus-visible .cv-cta{opacity:0}
+.arch-diagram--overview a.cv-link:hover .cv-hover-btn,
+.arch-diagram--overview a.cv-link:focus-visible .cv-hover-btn{opacity:1}
+.arch-diagram--detail a.cv-link-html{position:relative}
+.arch-diagram--detail a.cv-link-html:hover,
+.arch-diagram--detail a.cv-link-html:focus-visible{border-color:var(--orange)!important}
+.arch-diagram a.cv-link:hover, .arch-diagram a.cv-link-html:hover,
+.arch-diagram a.cv-link:focus-visible, .arch-diagram a.cv-link-html:focus-visible{text-decoration:none}
+.arch-diagram--detail a.cv-link-html .cv-hover-btn-html{position:absolute;left:12px;bottom:7px;background:var(--orange);color:#fff;font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;opacity:0;transition:opacity .15s;pointer-events:none}
+.arch-diagram--detail a.cv-link-html:hover .cv-hover-btn-html,
+.arch-diagram--detail a.cv-link-html:focus-visible .cv-hover-btn-html{opacity:1}
+.arch-diagram--detail a.cv-link-html:hover .cv-cta-html,
+.arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html{opacity:0}

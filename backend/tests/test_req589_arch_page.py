@@ -22,6 +22,33 @@ _CV_LINK_RE = re.compile(
     r'<a\b[^>]*href="https://architecture\.coldvault\.ai"[^>]*>.*?</a>', re.DOTALL
 )
 
+_DIV_TAG_RE = re.compile(r"<div\b|</div>")
+
+
+def _balanced_div(html, start):
+    """Extract from a '<div' open tag at `start` through its matching '</div>'.
+
+    The detail diagram (REQ-589 vertical-flow redesign) is plain nested HTML, not a single
+    <svg>...</svg> — naive index-to-next-closing-tag scoping picks up the first inner icon's
+    closing tag instead of the whole block, so element-scoped assertions need real tag balancing.
+    """
+    depth = 0
+    for m in _DIV_TAG_RE.finditer(html, start):
+        depth += 1 if m.group(0) == "<div" else -1
+        if depth == 0:
+            return html[start:m.end()]
+    raise AssertionError(f"unbalanced <div> while scanning from index {start}")
+
+
+def _detail_block():
+    start = _HTML.rfind("<div", 0, _HTML.index("arch-diagram--detail"))
+    block = _balanced_div(_HTML, start)
+    # Sanity guard: the regex-based scoper has no real HTML parser behind it —
+    # if a future edit ever makes it mis-scope (e.g. an unbalanced <div> in a comment or string),
+    # fail loudly here instead of every scoped assertion silently passing on a near-empty slice.
+    assert len(block) > 2000, f"_detail_block() looks mis-scoped (only {len(block)} chars)"
+    return block
+
 
 def test_both_diagrams_present():
     assert "arch-diagram--overview" in _HTML
@@ -34,11 +61,21 @@ def test_overview_is_above_the_cards():
     assert overview < cards, "overview diagram must render above the hero cards"
 
 
-def test_detail_is_inside_the_reveal_and_scrolls():
+def test_detail_is_inside_the_reveal_and_has_no_legacy_scroll_wrapper():
+    # This name used to claim "fits without scroll" — that was never actually
+    # verified against a rendered narrow viewport (it only checked the old .arch-scroll class is
+    # gone). Empirically (Playwright, 375px viewport) the fixed-width desktop rows DO overflow —
+    # mitigated via overflow-x:auto on .arch-diagram--detail itself (styles.css), which contains
+    # the scroll to the diagram instead of breaking the whole page. This test only locks in that
+    # the diagram still lives inside the reveal block and the OLD wrapper-class scroll mechanism
+    # hasn't regressed; it does not assert anything about rendered/responsive behavior.
     reveal = _HTML.index("pd-hidden-until-reveal")
     detail = _HTML.index("arch-diagram--detail")
     assert detail > reveal, "detailed diagram must live inside the reveal block"
-    assert "arch-scroll" in _HTML, "detailed diagram must be wrapped for horizontal scroll"
+    assert "arch-scroll" not in _HTML, (
+        "detail diagram is a vertical-flow layout (REQ-589 redesign) — it must not regress "
+        "back to the old separate .arch-scroll wrapper class"
+    )
 
 
 def test_one_column_9robots_standard():
@@ -47,6 +84,25 @@ def test_one_column_9robots_standard():
     assert "--max:1320px" not in _CSS
     assert "max-width:none" in _CSS
     assert ".pd-eyebrow" in _CSS
+
+
+def test_detail_diagram_has_mobile_overflow_guard():
+    # Empirically verified (Playwright, 375px viewport) that without this,
+    # the desktop-fixed-width row layout overflows the page by 245px. Cheap regression guard —
+    # can't verify rendering, but catches the rule being deleted outright. Whitespace-tolerant
+    # so a CSS formatter adding spaces/newlines doesn't break the test.
+    assert re.search(r"\.arch-diagram--detail\s*\{[^}]*overflow-x\s*:\s*auto", _CSS), \
+        "mobile-overflow containment rule must not be removed from the detail diagram wrapper"
+
+
+def test_keyboard_focus_parity_css_present():
+    # Empirically verified (Playwright) that :focus-visible makes the ColdVault
+    # link show the same orange-border/hover-button affordance keyboard users get that mouse users
+    # get on :hover — but nothing locked that in. Whitespace-tolerant string guard against the
+    # :focus-visible rules being deleted (can't verify computed style/rendering from a test file).
+    assert ":focus-visible" in _CSS, "keyboard-focus parity rules must not be removed"
+    for selector in ("a.cv-link:focus-visible", "a.cv-link-html:focus-visible"):
+        assert selector in _CSS, f"missing :focus-visible rule for {selector}"
 
 
 def test_no_unresolved_design_tool_artifacts():
@@ -70,12 +126,31 @@ def test_no_internal_identifiers_leak():
 
 def test_no_planned_nodes_in_diagram():
     # The Roadmap section was removed from the page (2026-06-29); regardless, no planned/roadmap item
-    # may EVER appear as a DIAGRAM node. Scope the badge/node checks to the detailed-topology SVG.
+    # may EVER appear as a DIAGRAM node. Scope the badge/node checks to the detailed-topology block.
     assert 'id="planned"' not in _HTML, "the planned-nodes SVG group must not be reintroduced into the diagram"
-    start = _HTML.index("arch-diagram--detail")
-    detail_svg = _HTML[start:_HTML.index("</svg>", start) + len("</svg>")]
-    assert "PLANNED" not in detail_svg, "no PLANNED badge may appear inside the detail diagram SVG"
-    assert "Demo target" not in detail_svg and "Multi-model" not in detail_svg, "no planned/roadmap node may appear in the diagram"
+    detail = _detail_block()
+    assert "PLANNED" not in detail, "no PLANNED badge may appear inside the detail diagram"
+    assert "Demo target" not in detail and "Multi-model" not in detail, "no planned/roadmap node may appear in the diagram"
+
+
+def test_detail_wrapper_is_not_role_img():
+    # The detail diagram is HTML containing a real, focusable <a> (the ColdVault
+    # link) — role="img" on its wrapper is invalid here (ARIA/WCAG: role=img implies the whole
+    # subtree is non-interactive content, conflicting with a live link inside it). role="group"
+    # keeps the same aria-label naming without that conflict. The overview wrapper legitimately
+    # keeps role="img" — it wraps a single decorative <svg>, not interactive HTML.
+    assert 'class="arch-diagram arch-diagram--detail" role="group"' in _HTML, \
+        "detail wrapper must use role=group, not role=img (it contains a live link)"
+
+
+def test_coldvault_detail_link_not_a_nameless_tab_stop():
+    # An earlier fix wrapped the whole detail content in aria-hidden="true" to
+    # stop duplicate node-label announcements — but that also hid the live ColdVault <a>, making
+    # it a focusable-but-unnamed (nameless) tab stop, a hard WCAG violation. No ancestor of the
+    # link between the diagram wrapper and the link itself may be aria-hidden.
+    detail = _detail_block()
+    wrapper = detail[:detail.index('<a class="cv-link-html"')]
+    assert 'aria-hidden="true"' not in wrapper, "no ancestor of the live ColdVault link may be aria-hidden"
 
 
 def test_aws_only_no_gcp_or_dual_cloud_claim():
@@ -132,39 +207,52 @@ def test_launch_cta_present_and_styled():
 
 
 def test_detail_diagram_shows_aws_edge_ingress():
-    # The detail topology must show the real AWS front door: Route 53 -> Application LB -> Fargate.
-    start = _HTML.index("arch-diagram--detail")
-    detail_svg = _HTML[start:_HTML.index("</svg>", start) + len("</svg>")]
-    for needle in ("AWS EDGE", "Route 53", "Application LB"):
-        assert needle in detail_svg, f"detail diagram must show the AWS ingress node: {needle}"
+    # The detail topology must show the real AWS front door: Route 53 -> Application Load Balancer -> Fargate.
+    detail = _detail_block()
+    for needle in ("AWS edge", "Route 53", "Application Load Balancer"):
+        assert needle in detail, f"detail diagram must show the AWS ingress node: {needle}"
     # ingress must be AWS, never a GCP/anycast front
-    assert "anycast" not in detail_svg.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
+    assert "anycast" not in detail.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
 
 
-def _diagram_svgs():
-    """The two big diagram SVG blocks (overview + detail), scoped by their viewBox."""
-    blocks = []
-    for vb in ('0 8 800 248', '0 -112 1080 800'):
-        i = _HTML.index('viewBox="' + vb + '"')
-        start = _HTML.rfind('<svg', 0, i)
-        end = _HTML.index('</svg>', i) + len('</svg>')
-        blocks.append(_HTML[start:end])
-    return blocks
+def _overview_svg():
+    """The overview diagram — the one remaining big diagram rendered as a single raw <svg>
+    (the verbatim design export). The detail diagram is plain HTML, not SVG."""
+    i = _HTML.index('viewBox="0 8 800 248"')
+    start = _HTML.rfind('<svg', 0, i)
+    end = _HTML.index('</svg>', i) + len('</svg>')
+    return _HTML[start:end]
+
+
+def _strip_class_and_style(html):
+    return re.sub(r'\b(?:class|style)="[^"]*"', "", html)
 
 
 def test_static_diagram_has_no_hover_artifact():
-    # The diagrams are static (design-tool interactivity stripped) — no legend/label may reference hover.
-    for svg in _diagram_svgs():
-        assert "hover" not in svg.lower(), "static diagram SVG must not reference hover (interactivity converted to static)"
+    # Both diagrams have an intentional, named hover-button feature on the ColdVault box
+    # (cv-hover-btn / cv-hover-btn-html — 2026-06-30: box is gray by default, an orange
+    # "View architecture" button appears on hover). This guard is about leftover design-tool
+    # INSTRUCTIONAL TEXT ("hover for details" etc), not the CSS class names / inline styles that
+    # implement the real feature — strip class="..."/style="..." attributes before checking.
+    # Checked on BOTH diagrams: the detail block is a verbatim design export too, equally
+    # susceptible to leftover design-tool artifact text.
+    overview = _strip_class_and_style(_overview_svg())
+    assert "hover" not in overview.lower(), "static overview SVG must not contain visible hover-instruction text"
+    detail = _strip_class_and_style(_detail_block())
+    assert "hover" not in detail.lower(), "static detail diagram must not contain visible hover-instruction text"
 
 
 def test_diagrams_have_descriptive_aria_labels():
-    # The wrappers carry the accessible name (specific descriptive prefixes); the inner SVGs are decorative.
+    # The wrappers carry the accessible name (specific descriptive prefixes); the overview's inner
+    # SVG is decorative. The detail diagram is plain HTML (no inner SVG) — its wrapper aria-label
+    # is its only accessible name.
     assert 'aria-label="Overview pipeline:' in _HTML, "overview wrapper needs its descriptive aria-label"
     assert 'aria-label="Detailed topology: public traffic enters the AWS edge' in _HTML, \
         "detail wrapper needs a descriptive aria-label naming the AWS ingress"
-    # both big diagram SVGs must be decorative so the wrapper label is the single accessible name
-    assert _HTML.count('aria-hidden="true" focusable="false"') >= 2, "both diagram SVGs must be aria-hidden (decorative)"
+    assert _HTML.count('aria-hidden="true" focusable="false"') == 1, (
+        "the overview SVG must be the sole decorative <svg> on the page "
+        "(detail diagram is no longer SVG-based)"
+    )
 
 
 def test_noindex_retained():
@@ -177,11 +265,10 @@ def test_title_is_architecture_testrobin():
     assert "<title>Architecture - TestRobin</title>" in _HTML, "page <title> must be 'Architecture - TestRobin'"
 
 
-def test_diagram_markers_unique_and_lato():
+def test_no_svg_arrow_markers():
     # The overview is the verbatim design export — plain no-arrowhead lines, so its old
-    # mh-* markers are gone. The detail diagram keeps its md-* markers, each defined exactly once.
-    for marker in ("md-blue", "md-grey"):
-        assert _HTML.count(f'id="{marker}"') == 1, f"marker id must be defined exactly once: {marker}"
-    assert _HTML.count('id="mh-blue"') == 0 and _HTML.count('id="mh-teal"') == 0, \
-        "old overview arrowhead markers are gone (overview replaced by the verbatim export)"
+    # mh-* markers are gone. The detail diagram (REQ-589 vertical-flow redesign) is plain HTML,
+    # not SVG, so it never had md-* markers either — lock that it doesn't regress back to SVG.
+    for marker in ("mh-blue", "mh-teal", "md-blue", "md-grey"):
+        assert _HTML.count(f'id="{marker}"') == 0, f"SVG arrow marker must not be present: {marker}"
     assert "'Lato',sans-serif" in _HTML
