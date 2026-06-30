@@ -4,7 +4,7 @@
    consistent. ONE content column: container --max:1120 + page text max-width:none
    (text, hero, cards and diagrams all span the same content column).
    Diagrams are borderless (.arch-diagram): the overview spans the column; the
-   detail diagram scrolls horizontally (.arch-scroll) as a first iteration. */
+   detail diagram is a vertical HTML flow that fits the column, no scroll. */
 :root{
   --blue:#0c41cd; --navy:#000055; --orange:#e75a1e;
   --bg:#ffffff; --card:#f7f8fa; --text:#1a1a2e; --sub:#555555;
@@ -129,10 +129,12 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
   letter-spacing:.11em;text-transform:uppercase;color:var(--blue);margin:14px 0 0}
 .pd-eyebrow::before{content:"";width:24px;height:2px;background:var(--blue);opacity:.55;display:inline-block}
 
-/* Borderless diagrams. Overview spans the card width; detail scrolls on narrow screens. */
+/* Borderless diagrams. Overview spans the card width; detail is a vertical HTML flow. */
 .arch-diagram{margin:6px 0 30px}
 .arch-diagram--overview svg{display:block;width:100%;height:auto}
-.arch-scroll{overflow-x:auto;overflow-y:hidden;margin:0 -4px;padding:0 4px}
+/* Detail diagram has no big <svg> of its own (plain HTML flow) — this only targets the small
+   inline ColdVault icon glyph; without width:auto it inherits the overview's full-width sizing
+   and blows up to fill the page (the documented "lock-icon blowup trap"). */
 .arch-diagram--detail svg{display:inline-block;width:auto;height:auto;vertical-align:middle}
 .arch-legend{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px 18px;
   margin-top:8px;padding-top:14px;border-top:1px solid #eceef2;font-size:12px;color:var(--sub)}

@@ -204,7 +204,7 @@
         <h2 class="pd-detail-head" style="text-align:center;margin:54px 0 24px;font-size:22px;font-weight:700;color:var(--navy);letter-spacing:-.01em">Detailed TestRobin topology</h2>
         <!-- Detailed topology — borderless vertical flow; fits the column, no horizontal scroll (REQ-589 redesign) -->
         <div class="arch-diagram arch-diagram--detail" role="img" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS resolving to an Application Load Balancer — then the client zone (user browser, dashboard SPA, optional Chrome extension) and the single-container AWS Fargate platform (ASGI host router, FastAPI backend, step compiler, JWT auth, the centerpiece AI agent driving a headless Chromium browser by sight, and the evidence/PDF output); the external model (ColdVault Platform); the state zone (PostgreSQL and a trace store); and the target web app under test.">
-          <div style="max-width:1000px;margin:0 auto">
+          <div style="max-width:1000px;margin:0 auto" aria-hidden="true">
 
                 <!-- client -->
                 <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:14px">

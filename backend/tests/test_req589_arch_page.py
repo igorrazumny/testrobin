@@ -173,14 +173,22 @@ def _overview_svg():
     return _HTML[start:end]
 
 
+def _strip_class_and_style(html):
+    return re.sub(r'\b(?:class|style)="[^"]*"', "", html)
+
+
 def test_static_diagram_has_no_hover_artifact():
     # Both diagrams have an intentional, named hover-button feature on the ColdVault box
     # (cv-hover-btn / cv-hover-btn-html — 2026-06-30: box is gray by default, an orange
     # "View architecture" button appears on hover). This guard is about leftover design-tool
-    # INSTRUCTIONAL TEXT ("hover for details" etc), not the CSS class names that implement the
-    # real feature — strip class="..." attributes before checking.
-    svg = re.sub(r'class="[^"]*"', "", _overview_svg())
-    assert "hover" not in svg.lower(), "static overview SVG must not contain visible hover-instruction text"
+    # INSTRUCTIONAL TEXT ("hover for details" etc), not the CSS class names / inline styles that
+    # implement the real feature — strip class="..."/style="..." attributes before checking.
+    # Checked on BOTH diagrams: the detail block is a verbatim design export too, equally
+    # susceptible to leftover design-tool artifact text.
+    overview = _strip_class_and_style(_overview_svg())
+    assert "hover" not in overview.lower(), "static overview SVG must not contain visible hover-instruction text"
+    detail = _strip_class_and_style(_detail_block())
+    assert "hover" not in detail.lower(), "static detail diagram must not contain visible hover-instruction text"
 
 
 def test_diagrams_have_descriptive_aria_labels():
