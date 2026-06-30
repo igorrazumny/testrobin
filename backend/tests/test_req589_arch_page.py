@@ -105,6 +105,29 @@ def test_keyboard_focus_parity_css_present():
         assert selector in _CSS, f"missing :focus-visible rule for {selector}"
 
 
+def test_detail_cta_text_never_changes_size_or_position_on_hover():
+    # 2026-07-01: the ORIGINAL hover treatment cross-faded between two separate text
+    # elements (the default CTA + a differently-sized/positioned button label), so the text
+    # visibly shifted/resized on hover instead of staying put. Fixed by using ONE text element
+    # (.cv-cta-html) whose color transitions, with a ::before pseudo-element supplying the
+    # button background — the standalone .cv-hover-btn-html duplicate text node must stay gone.
+    assert "cv-hover-btn-html" not in _HTML, "the detail box must not regress to a second, separately-sized/positioned hover-button text element"
+    assert _HTML.count('class="cv-cta-html"') == 1, "exactly one cv-cta-html text element (no duplicate hover label)"
+
+
+def test_detail_cta_hover_color_overrides_inline_style():
+    # 2026-07-01: a real bug, not just style — .cv-cta-html carries an inline
+    # style="...color:#7a818c..." (from the verbatim design export). A class-based
+    # `color:#fff` hover rule WITHOUT !important loses to that inline style (HTML inline
+    # styles outrank non-!important external rules), so the button rendered with invisible
+    # gray-on-orange text. Caught visually via a 3x-zoomed Playwright screenshot — a plain
+    # computed-style check wouldn't have shown WHY it looked wrong, only that it was gray.
+    assert 'style="font-size:11px;font-weight:700;color:#7a818c' in _HTML, \
+        "expected the verbatim export's inline color style on cv-cta-html (if this changed, re-check whether !important is still needed)"
+    assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
+        "the hover/focus color override must use !important to beat the inline style"
+
+
 def test_no_unresolved_design_tool_artifacts():
     assert "{{" not in _HTML, "unresolved DCLogic templating leaked from the design export"
     assert "var(--font-sans)" not in _HTML, "design-system font var must be replaced with Lato"
