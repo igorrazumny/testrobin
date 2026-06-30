@@ -35,7 +35,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .pd-logo{height:64px;width:auto;object-fit:contain;display:block}
 .pd-page-title{font-size:22px;font-weight:700;color:var(--navy);margin:14px 0 0;letter-spacing:-.01em}
 
-.pd-hero{font-size:22px;font-weight:400;line-height:1.35;color:var(--text);max-width:none;margin:20px 0 14px;letter-spacing:-.005em}
+.pd-hero{font-size:19px;font-weight:400;line-height:1.35;color:var(--text);max-width:none;margin:20px 0 14px;letter-spacing:-.005em}
 .pd-hero .accent{color:var(--text)}
 .scope-line{font-size:19px;line-height:1.55;color:var(--sub);max-width:none;margin:0 0 28px}
 
@@ -133,7 +133,7 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-diagram{margin:6px 0 30px}
 .arch-diagram--overview svg{display:block;width:100%;height:auto}
 .arch-scroll{overflow-x:auto;overflow-y:hidden;margin:0 -4px;padding:0 4px}
-.arch-diagram--detail svg{display:block;width:100%;min-width:1080px;height:auto}
+.arch-diagram--detail svg{display:inline-block;width:auto;height:auto;vertical-align:middle}
 .arch-legend{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px 18px;
   margin-top:8px;padding-top:14px;border-top:1px solid #eceef2;font-size:12px;color:var(--sub)}
 .arch-legend span{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}
@@ -141,3 +141,17 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-legend svg{overflow:visible}
 .arch-legend .sw i{width:11px;height:11px;border-radius:3px;display:inline-block}
 .arch-legend .bk{font-family:ui-monospace,monospace;font-size:9px;font-weight:700;padding:2px 6px;border-radius:8px}
+
+
+/* ColdVault box = gray by default, hero-card hover (orange outline + button appears). REQ-589 (2026-06-30) */
+.arch-diagram--overview a.cv-link{cursor:pointer}
+.arch-diagram--overview a.cv-link .cv-hover-btn{opacity:0;transition:opacity .15s}
+.arch-diagram--overview a.cv-link:hover .cv-box{stroke:var(--orange);stroke-width:1.6}
+.arch-diagram--overview a.cv-link:hover .cv-cta{opacity:0}
+.arch-diagram--overview a.cv-link:hover .cv-hover-btn{opacity:1}
+.arch-diagram--detail a.cv-link-html{position:relative}
+.arch-diagram--detail a.cv-link-html:hover{border-color:var(--orange)!important}
+.arch-diagram a.cv-link:hover, .arch-diagram a.cv-link-html:hover{text-decoration:none}
+.arch-diagram--detail a.cv-link-html .cv-hover-btn-html{position:absolute;left:12px;bottom:7px;background:var(--orange);color:#fff;font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;opacity:0;transition:opacity .15s;pointer-events:none}
+.arch-diagram--detail a.cv-link-html:hover .cv-hover-btn-html{opacity:1}
+.arch-diagram--detail a.cv-link-html:hover .cv-cta-html{opacity:0}
