@@ -136,6 +136,12 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
    inline ColdVault icon glyph; without width:auto it inherits the overview's full-width sizing
    and blows up to fill the page (the documented "lock-icon blowup trap"). */
 .arch-diagram--detail svg{display:inline-block;width:auto;height:auto;vertical-align:middle}
+/* The detail flow's rows use fixed-width (flex-shrink:0) label/spacer columns sized for the
+   1000px desktop layout (verbatim design export) — they don't reflow narrower. Scroll
+   the diagram itself rather than letting it blow out the whole page's horizontal extent on
+   mobile (confirmed empirically: 245px overflow at a 375px viewport). No
+   visible effect at desktop widths where the content already fits with room to spare. */
+.arch-diagram--detail{overflow-x:auto;-webkit-overflow-scrolling:touch}
 .arch-legend{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px 18px;
   margin-top:8px;padding-top:14px;border-top:1px solid #eceef2;font-size:12px;color:var(--sub)}
 .arch-legend span{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}

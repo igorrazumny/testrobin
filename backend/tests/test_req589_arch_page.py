@@ -61,13 +61,20 @@ def test_overview_is_above_the_cards():
     assert overview < cards, "overview diagram must render above the hero cards"
 
 
-def test_detail_is_inside_the_reveal_and_fits_without_scroll():
+def test_detail_is_inside_the_reveal_and_has_no_legacy_scroll_wrapper():
+    # This name used to claim "fits without scroll" — that was never actually
+    # verified against a rendered narrow viewport (it only checked the old .arch-scroll class is
+    # gone). Empirically (Playwright, 375px viewport) the fixed-width desktop rows DO overflow —
+    # mitigated via overflow-x:auto on .arch-diagram--detail itself (styles.css), which contains
+    # the scroll to the diagram instead of breaking the whole page. This test only locks in that
+    # the diagram still lives inside the reveal block and the OLD wrapper-class scroll mechanism
+    # hasn't regressed; it does not assert anything about rendered/responsive behavior.
     reveal = _HTML.index("pd-hidden-until-reveal")
     detail = _HTML.index("arch-diagram--detail")
     assert detail > reveal, "detailed diagram must live inside the reveal block"
     assert "arch-scroll" not in _HTML, (
-        "detail diagram is a vertical-flow layout that fits the 1120 column "
-        "(REQ-589 redesign) — it must not regress back to a horizontal-scroll wrapper"
+        "detail diagram is a vertical-flow layout (REQ-589 redesign) — it must not regress "
+        "back to the old separate .arch-scroll wrapper class"
     )
 
 
