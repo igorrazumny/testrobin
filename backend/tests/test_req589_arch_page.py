@@ -86,6 +86,14 @@ def test_one_column_9robots_standard():
     assert ".pd-eyebrow" in _CSS
 
 
+def test_detail_diagram_has_mobile_overflow_guard():
+    # Empirically verified (Playwright, 375px viewport) that without this,
+    # the desktop-fixed-width row layout overflows the page by 245px. Cheap string-level regression
+    # guard — can't verify rendering, but catches the rule being deleted outright.
+    assert ".arch-diagram--detail{overflow-x:auto" in _CSS, \
+        "mobile-overflow containment rule must not be removed from the detail diagram wrapper"
+
+
 def test_no_unresolved_design_tool_artifacts():
     assert "{{" not in _HTML, "unresolved DCLogic templating leaked from the design export"
     assert "var(--font-sans)" not in _HTML, "design-system font var must be replaced with Lato"
