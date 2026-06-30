@@ -124,6 +124,18 @@ def test_detail_cta_hover_color_overrides_inline_style():
     # computed-style check wouldn't have shown WHY it looked wrong, only that it was gray.
     assert 'style="font-size:11px;font-weight:700;color:#7a818c' in _HTML, \
         "expected the verbatim export's inline color style on cv-cta-html (if this changed, re-check whether !important is still needed)"
+
+
+def test_overview_cta_text_never_changes_size_or_position_on_hover():
+    # Parity with the detail-box guard above: the overview SVG had the SAME bug (two separate
+    # <text> nodes — a default .cv-cta + a smaller/differently-positioned one inside
+    # .cv-hover-btn). Fixed the same way — one <text>, a sibling <rect> for the button
+    # background. Lock in that .cv-hover-btn never grows a <text> child again.
+    m = re.search(r'<g class="cv-hover-btn">(.*?)</g>', _HTML, re.DOTALL)
+    assert m, "cv-hover-btn group must exist on the overview diagram"
+    assert "<text" not in m.group(1), \
+        "cv-hover-btn must stay rect-only — a <text> here would reintroduce the cross-fade/resize bug"
+    assert _HTML.count('class="cv-cta"') == 1, "exactly one cv-cta text element on the overview (no duplicate hover label)"
     assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
         "the hover/focus color override must use !important to beat the inline style"
 
@@ -248,6 +260,7 @@ def _overview_svg():
 
 
 def _strip_class_and_style(html):
+    html = re.sub(r"<!--.*?-->", "", html, flags=re.DOTALL)
     return re.sub(r'\b(?:class|style)="[^"]*"', "", html)
 
 
@@ -255,8 +268,9 @@ def test_static_diagram_has_no_hover_artifact():
     # Both diagrams have an intentional, named hover-button feature on the ColdVault box
     # (cv-hover-btn / cv-hover-btn-html — 2026-06-30: box is gray by default, an orange
     # "View architecture" button appears on hover). This guard is about leftover design-tool
-    # INSTRUCTIONAL TEXT ("hover for details" etc), not the CSS class names / inline styles that
-    # implement the real feature — strip class="..."/style="..." attributes before checking.
+    # INSTRUCTIONAL TEXT ("hover for details" etc) actually visible to a user — not CSS class
+    # names, inline styles, or developer HTML comments (e.g. the 2026-07-01 paint-order note)
+    # that happen to mention "hover" — strip all three before checking.
     # Checked on BOTH diagrams: the detail block is a verbatim design export too, equally
     # susceptible to leftover design-tool artifact text.
     overview = _strip_class_and_style(_overview_svg())
