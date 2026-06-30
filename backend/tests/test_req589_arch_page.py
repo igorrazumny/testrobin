@@ -88,10 +88,21 @@ def test_one_column_9robots_standard():
 
 def test_detail_diagram_has_mobile_overflow_guard():
     # Empirically verified (Playwright, 375px viewport) that without this,
-    # the desktop-fixed-width row layout overflows the page by 245px. Cheap string-level regression
-    # guard — can't verify rendering, but catches the rule being deleted outright.
-    assert ".arch-diagram--detail{overflow-x:auto" in _CSS, \
+    # the desktop-fixed-width row layout overflows the page by 245px. Cheap regression guard —
+    # can't verify rendering, but catches the rule being deleted outright. Whitespace-tolerant
+    # so a CSS formatter adding spaces/newlines doesn't break the test.
+    assert re.search(r"\.arch-diagram--detail\s*\{[^}]*overflow-x\s*:\s*auto", _CSS), \
         "mobile-overflow containment rule must not be removed from the detail diagram wrapper"
+
+
+def test_keyboard_focus_parity_css_present():
+    # Empirically verified (Playwright) that :focus-visible makes the ColdVault
+    # link show the same orange-border/hover-button affordance keyboard users get that mouse users
+    # get on :hover — but nothing locked that in. Whitespace-tolerant string guard against the
+    # :focus-visible rules being deleted (can't verify computed style/rendering from a test file).
+    assert ":focus-visible" in _CSS, "keyboard-focus parity rules must not be removed"
+    for selector in ("a.cv-link:focus-visible", "a.cv-link-html:focus-visible"):
+        assert selector in _CSS, f"missing :focus-visible rule for {selector}"
 
 
 def test_no_unresolved_design_tool_artifacts():

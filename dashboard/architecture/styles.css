@@ -4,7 +4,8 @@
    consistent. ONE content column: container --max:1120 + page text max-width:none
    (text, hero, cards and diagrams all span the same content column).
    Diagrams are borderless (.arch-diagram): the overview spans the column; the
-   detail diagram is a vertical HTML flow that fits the column, no scroll. */
+   detail diagram is a vertical HTML flow that fits the column at desktop widths,
+   with a contained horizontal scroll on narrower viewports (see .arch-diagram--detail below). */
 :root{
   --blue:#0c41cd; --navy:#000055; --orange:#e75a1e;
   --bg:#ffffff; --card:#f7f8fa; --text:#1a1a2e; --sub:#555555;
