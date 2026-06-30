@@ -126,6 +126,11 @@ def test_detail_cta_hover_color_overrides_inline_style():
         "expected the verbatim export's inline color style on cv-cta-html (if this changed, re-check whether !important is still needed)"
     assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
         "the hover/focus color override must use !important to beat the inline style"
+    # The button's background itself (the ::before pseudo-element) had no coverage —
+    # only its color counterpart did. A silent deletion of this rule would leave the hover
+    # state with white-on-white (invisible) text and no visual affordance at all.
+    assert ".cv-cta-html::before{" in _CSS.replace(" ", ""), \
+        "the detail box's hover button background (::before) must not be removed"
 
 
 def test_overview_cta_text_never_changes_size_or_position_on_hover():
@@ -143,6 +148,11 @@ def test_overview_cta_text_never_changes_size_or_position_on_hover():
     # precedence workaround needed here, just the plain transition.
     assert ".cv-cta{fill:#fff}" in _CSS.replace(" ", ""), \
         "the overview's hover/focus fill-to-white rule must not be removed"
+    # The "must stay rect-only" check above doesn't catch the button being moved AFTER
+    # .cv-cta in source order (SVG paint order) — only that it isn't nested inside it. Enforce
+    # the HTML comment's own warning directly: the index check the comment exists to prevent.
+    assert _HTML.index('class="cv-hover-btn"') < _HTML.index('class="cv-cta"'), \
+        "cv-hover-btn must stay BEFORE cv-cta in source order or it paints on top, hiding the text"
 
 
 def test_no_unresolved_design_tool_artifacts():
