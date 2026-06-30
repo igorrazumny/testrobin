@@ -154,22 +154,30 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 
 /* ColdVault box = gray by default, hero-card hover (orange outline + button appears). REQ-589 (2026-06-30)
    :focus-visible mirrors every :hover rule so keyboard users get the same affordance as mouse
-   users (the hover-only CTA had no keyboard-focus parity). */
+   users (the hover-only CTA had no keyboard-focus parity).
+   ONE text element throughout (2026-07-01): the earlier version cross-faded between two
+   separate text instances (default CTA + a differently-sized/positioned button label), which
+   visibly shifted/resized on hover. Now the SAME text node just changes fill/color, with a
+   background pill (a sibling SVG <rect> for the overview, a ::before pseudo-element for the
+   HTML detail) fading in behind it — the text itself never moves or resizes. */
 .arch-diagram--overview a.cv-link{cursor:pointer}
-.arch-diagram--overview a.cv-link .cv-hover-btn{opacity:0;transition:opacity .15s}
+.arch-diagram--overview a.cv-link .cv-hover-btn rect{opacity:0;transition:opacity .15s;fill:var(--orange)}
+.arch-diagram--overview a.cv-link .cv-cta{fill:#7a818c;transition:fill .15s}
 .arch-diagram--overview a.cv-link:hover .cv-box,
 .arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange);stroke-width:1.6}
+.arch-diagram--overview a.cv-link:hover .cv-hover-btn rect,
+.arch-diagram--overview a.cv-link:focus-visible .cv-hover-btn rect{opacity:1}
 .arch-diagram--overview a.cv-link:hover .cv-cta,
-.arch-diagram--overview a.cv-link:focus-visible .cv-cta{opacity:0}
-.arch-diagram--overview a.cv-link:hover .cv-hover-btn,
-.arch-diagram--overview a.cv-link:focus-visible .cv-hover-btn{opacity:1}
+.arch-diagram--overview a.cv-link:focus-visible .cv-cta{fill:#fff}
 .arch-diagram--detail a.cv-link-html{position:relative}
 .arch-diagram--detail a.cv-link-html:hover,
 .arch-diagram--detail a.cv-link-html:focus-visible{border-color:var(--orange)!important}
 .arch-diagram a.cv-link:hover, .arch-diagram a.cv-link-html:hover,
 .arch-diagram a.cv-link:focus-visible, .arch-diagram a.cv-link-html:focus-visible{text-decoration:none!important}
-.arch-diagram--detail a.cv-link-html .cv-hover-btn-html{position:absolute;left:12px;bottom:7px;background:var(--orange);color:#fff;font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;opacity:0;transition:opacity .15s;pointer-events:none}
-.arch-diagram--detail a.cv-link-html:hover .cv-hover-btn-html,
-.arch-diagram--detail a.cv-link-html:focus-visible .cv-hover-btn-html{opacity:1}
+.arch-diagram--detail a.cv-link-html .cv-cta-html{position:relative;display:inline-block;z-index:1;transition:color .15s}
+.arch-diagram--detail a.cv-link-html .cv-cta-html::before{content:"";position:absolute;inset:-3px -6px;
+  background:var(--orange);border-radius:6px;opacity:0;transition:opacity .15s;z-index:-1}
 .arch-diagram--detail a.cv-link-html:hover .cv-cta-html,
-.arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html{opacity:0}
+.arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html{color:#fff!important}
+.arch-diagram--detail a.cv-link-html:hover .cv-cta-html::before,
+.arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html::before{opacity:1}

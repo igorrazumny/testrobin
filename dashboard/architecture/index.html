@@ -97,8 +97,10 @@
           <text x="664" y="100" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
           <text x="689" y="136" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
           <text x="689" y="152" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
+          <!-- MUST stay before .cv-cta in source order: SVG paints in document order, so this
+               button background needs to render BEHIND the text it surrounds on hover. -->
+          <g class="cv-hover-btn"><rect x="627" y="186" width="125" height="28" rx="7" fill="#e75a1e"></rect></g>
           <text class="cv-cta" x="689" y="204" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
-          <g class="cv-hover-btn"><rect x="627" y="190" width="125" height="28" rx="7" fill="#e75a1e"></rect><text x="689" y="208" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff">View architecture →</text></g>
         </a>
       </svg>
     </div>
@@ -333,7 +335,7 @@
                       <div style="flex-shrink:0;width:62px;font-size:11px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI inference</div>
                       <div style="flex:1">
                         <a class="cv-link-html" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;background:#fafbfc;border:1px solid #d8dbe2;border-radius:12px;padding:8px 12px;transition:border-color .15s">
-                          <div style="display:flex;align-items:center;gap:7px"><svg width="14" height="17.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:14px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:11px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div><span class="cv-hover-btn-html" aria-hidden="true">View architecture →</span>
+                          <div style="display:flex;align-items:center;gap:7px"><svg width="14" height="17.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:14px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:11px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div>
                         </a>
                       </div>
                     </div>
