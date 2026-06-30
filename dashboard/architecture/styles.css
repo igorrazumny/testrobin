@@ -167,7 +167,7 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-diagram--detail a.cv-link-html:hover,
 .arch-diagram--detail a.cv-link-html:focus-visible{border-color:var(--orange)!important}
 .arch-diagram a.cv-link:hover, .arch-diagram a.cv-link-html:hover,
-.arch-diagram a.cv-link:focus-visible, .arch-diagram a.cv-link-html:focus-visible{text-decoration:none}
+.arch-diagram a.cv-link:focus-visible, .arch-diagram a.cv-link-html:focus-visible{text-decoration:none!important}
 .arch-diagram--detail a.cv-link-html .cv-hover-btn-html{position:absolute;left:12px;bottom:7px;background:var(--orange);color:#fff;font-size:10px;font-weight:700;padding:3px 8px;border-radius:6px;opacity:0;transition:opacity .15s;pointer-events:none}
 .arch-diagram--detail a.cv-link-html:hover .cv-hover-btn-html,
 .arch-diagram--detail a.cv-link-html:focus-visible .cv-hover-btn-html{opacity:1}
