@@ -172,8 +172,19 @@ def test_coldvault_box_hover_matches_hero_card_treatment():
     # matches on ANY filter:drop-shadow (regardless of values) defeats the point of pinning them.
     assert "filter:drop-shadow(06px20pxrgba(0,0,0,.06))" in css, \
         "the overview box needs the SAME shadow values as the hero card (SVG-appropriate filter:drop-shadow, not box-shadow)"
-    assert "box-shadow:06px20pxrgba(0,0,0,.06)" in css, \
-        "the detail box's hover shadow must match the hero card's exact shadow values"
+    # A bare substring check for the shadow value is a false-positive risk — the EXACT same
+    # string also appears in .pd-card:hover (by design, both intentionally use the hero card's
+    # values). Scope the check to the detail box's own selector block specifically, so deleting
+    # .cv-link-html's rule (while leaving .pd-card's untouched) actually fails this test.
+    detail_hover_block = re.search(
+        r'\.arch-diagram--detaila\.cv-link-html:hover,\.arch-diagram--detaila\.cv-link-html:focus-visible\{[^}]*\}',
+        css,
+    )
+    assert detail_hover_block, "the detail box's combined :hover/:focus-visible rule must exist"
+    assert "box-shadow:06px20pxrgba(0,0,0,.06)" in detail_hover_block.group(0), \
+        "the detail box's OWN hover shadow must match the hero card's exact shadow values"
+    assert "border-color:var(--orange)!important" in detail_hover_block.group(0), \
+        "the detail box's hover border-color change must not be lost alongside the new lift/shadow rules"
 
 
 def test_no_unresolved_design_tool_artifacts():
