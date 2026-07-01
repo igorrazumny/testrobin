@@ -155,6 +155,38 @@ def test_overview_cta_text_never_changes_size_or_position_on_hover():
         "cv-hover-btn must stay BEFORE cv-cta in source order or it paints on top, hiding the text"
 
 
+def test_coldvault_box_hover_matches_hero_card_treatment():
+    # 2026-07-01: the ColdVault box's highlighted/hover state should match the hero cards'
+    # exact treatment — same lift (translateY(-2px)) + soft shadow, and crucially the SAME border
+    # weight as the base state (color changes, width doesn't). The overview previously bumped
+    # stroke-width 1.2->1.6 on hover, reading visibly thicker than the hero cards' constant 1px
+    # border — removed. Both diagrams now animate transform/shadow on hover.
+    css = _CSS.replace(" ", "").replace("\n", "")
+    assert "stroke-width:1.6" not in css, \
+        "the overview's hover border must not be thicker than its default state (matches hero-card: color-only change)"
+    assert ".cv-box{stroke:var(--orange)}" in css, "hover/focus must still change the overview border to orange"
+    assert "transform-box:fill-box" in css, \
+        "the overview's <a> needs transform-box:fill-box or translateY() shifts relative to the whole SVG viewport, not the box itself"
+    assert "translateY(-2px)" in css, "the ColdVault box must lift on hover, matching the hero card treatment"
+    # The exact-value check must not have a generic-pattern OR-fallback — a fallback that
+    # matches on ANY filter:drop-shadow (regardless of values) defeats the point of pinning them.
+    assert "filter:drop-shadow(06px20pxrgba(0,0,0,.06))" in css, \
+        "the overview box needs the SAME shadow values as the hero card (SVG-appropriate filter:drop-shadow, not box-shadow)"
+    # A bare substring check for the shadow value is a false-positive risk — the EXACT same
+    # string also appears in .pd-card:hover (by design, both intentionally use the hero card's
+    # values). Scope the check to the detail box's own selector block specifically, so deleting
+    # .cv-link-html's rule (while leaving .pd-card's untouched) actually fails this test.
+    detail_hover_block = re.search(
+        r'\.arch-diagram--detaila\.cv-link-html:hover,\.arch-diagram--detaila\.cv-link-html:focus-visible\{[^}]*\}',
+        css,
+    )
+    assert detail_hover_block, "the detail box's combined :hover/:focus-visible rule must exist"
+    assert "box-shadow:06px20pxrgba(0,0,0,.06)" in detail_hover_block.group(0), \
+        "the detail box's OWN hover shadow must match the hero card's exact shadow values"
+    assert "border-color:var(--orange)!important" in detail_hover_block.group(0), \
+        "the detail box's hover border-color change must not be lost alongside the new lift/shadow rules"
+
+
 def test_no_unresolved_design_tool_artifacts():
     assert "{{" not in _HTML, "unresolved DCLogic templating leaked from the design export"
     assert "var(--font-sans)" not in _HTML, "design-system font var must be replaced with Lato"
