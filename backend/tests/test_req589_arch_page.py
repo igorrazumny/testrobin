@@ -164,9 +164,14 @@ def test_coldvault_box_hover_matches_hero_card_treatment():
     css = _CSS.replace(" ", "").replace("\n", "")
     assert "stroke-width:1.6" not in css, \
         "the overview's hover border must not be thicker than its default state (matches hero-card: color-only change)"
+    assert ".cv-box{stroke:var(--orange)}" in css, "hover/focus must still change the overview border to orange"
+    assert "transform-box:fill-box" in css, \
+        "the overview's <a> needs transform-box:fill-box or translateY() shifts relative to the whole SVG viewport, not the box itself"
     assert "translateY(-2px)" in css, "the ColdVault box must lift on hover, matching the hero card treatment"
-    assert "drop-shadow(06px20pxrgba(0,0,0,.06))" in css or "filter:drop-shadow" in css, \
-        "the overview box needs an SVG-appropriate shadow (filter:drop-shadow, not box-shadow) on hover"
+    # The exact-value check must not have a generic-pattern OR-fallback — a fallback that
+    # matches on ANY filter:drop-shadow (regardless of values) defeats the point of pinning them.
+    assert "filter:drop-shadow(06px20pxrgba(0,0,0,.06))" in css, \
+        "the overview box needs the SAME shadow values as the hero card (SVG-appropriate filter:drop-shadow, not box-shadow)"
     assert "box-shadow:06px20pxrgba(0,0,0,.06)" in css, \
         "the detail box's hover shadow must match the hero card's exact shadow values"
 
