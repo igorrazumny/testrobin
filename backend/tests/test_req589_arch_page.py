@@ -350,11 +350,23 @@ def test_detail_diagram_shows_build_ops_and_tls_locks():
         assert needle in detail, f"detail diagram must show the Build &amp; Ops node: {needle}"
     locks = detail.count(_LOCK_GLYPH_PATH)
     assert locks == 3, f"expected 3 lock glyphs in the detail block (CloudFront, ALB, ColdVault), found {locks}"
+    # Every lock glyph must stay aria-hidden (decorative) — a future
+    # verbatim export re-strips attributes (the documented re-export-reverts trap), and losing
+    # this one silently re-adds screen-reader noise with no visual symptom.
+    for m in re.finditer(re.escape(_LOCK_GLYPH_PATH), detail):
+        svg_start = detail.rfind('<svg', 0, m.start())
+        svg_tag = detail[svg_start:detail.index('>', svg_start) + 1]
+        assert 'aria-hidden="true"' in svg_tag, \
+            f"lock glyph <svg> must be aria-hidden (decorative): {svg_tag[:100]}"
     # The 5 edge boxes flow in a 3-per-row grid (REQ-574's stated structure);
     # without this, dropping the grid rule would stack them vertically while every other test
     # still passes. Scope to the AWS-edge zone (client zone + Build & Ops use the same 3-col
-    # grid legitimately — this asserts the EDGE zone's own grid specifically).
-    edge_zone = detail[detail.index("AWS edge"):detail.index(">TestRobin<")]
+    # grid legitimately — this asserts the EDGE zone's own grid specifically). The slice marker
+    # is the zone-label markup ("AWS edge <span"), NOT the bare string "AWS edge" — that first
+    # occurs inside the wrapper's aria-label, which would slide the slice back to the diagram
+    # start and let the CLIENT zone's identical grid rule satisfy the assertion (a real
+    # false-confidence bug, found on 2026-07-02).
+    edge_zone = detail[detail.index("AWS edge <span"):detail.index(">TestRobin<")]
     assert "grid-template-columns:repeat(3,1fr)" in edge_zone, \
         "the AWS edge zone must keep its 3-per-row grid (5 boxes as 3+2)"
 
