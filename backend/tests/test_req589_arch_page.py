@@ -157,14 +157,26 @@ def test_overview_cta_text_never_changes_size_or_position_on_hover():
 
 def test_coldvault_box_hover_matches_hero_card_treatment():
     # 2026-07-01: the ColdVault box's highlighted/hover state should match the hero cards'
-    # exact treatment — same lift (translateY(-2px)) + soft shadow, and crucially the SAME border
-    # weight as the base state (color changes, width doesn't). The overview previously bumped
-    # stroke-width 1.2->1.6 on hover, reading visibly thicker than the hero cards' constant 1px
-    # border — removed. Both diagrams now animate transform/shadow on hover.
+    # exact treatment — same lift (translateY(-2px)) + soft shadow. On BORDER WEIGHT specifically,
+    # The requirement (after the first fix was seen live) is narrower than "don't change width on
+    # hover": the DEFAULT states need not match (different element types), but on
+    # HOVER both should read as "this is clickable" with the SAME apparent thickness. The overview
+    # SVG scales to fill its container (viewBox width 800, rendered wider at desktop widths), so
+    # its default stroke-width="1.2" (SVG units) renders as MORE than 1.2px actual — already
+    # thicker than the hero card's exact 1px CSS border BEFORE any hover interaction. The first
+    # fix (stop bumping 1.2->1.6 on hover) was necessary but insufficient. A second fix (a fixed
+    # SVG-unit stroke-width calibrated to the current scale factor) worked but was fragile:
+    # a narrower viewport scales the SVG down, thinning any fixed SVG-unit
+    # stroke-width proportionally, so the "match" would only hold at the exact scale it was tuned
+    # for. Fixed properly with `vector-effect:non-scaling-stroke` + `stroke-width:1` — this makes
+    # stroke-width mean literal device pixels regardless of the SVG's own scale, verified to render
+    # exactly 1px at three very different viewport widths (1280/700/400px, scale factors
+    # 1.34/0.835/0.46) via computed style, not just at the one viewport it was eyeballed on.
     css = _CSS.replace(" ", "").replace("\n", "")
     assert "stroke-width:1.6" not in css, \
-        "the overview's hover border must not be thicker than its default state (matches hero-card: color-only change)"
-    assert ".cv-box{stroke:var(--orange)}" in css, "hover/focus must still change the overview border to orange"
+        "the overview's hover border must not use the old, removed thicker-bump value"
+    assert ".cv-box{stroke:var(--orange);stroke-width:1;vector-effect:non-scaling-stroke}" in css, \
+        "hover/focus must change the overview border to orange AND use non-scaling-stroke so it renders at an exact 1px on any viewport, matching the hero card"
     assert "transform-box:fill-box" in css, \
         "the overview's <a> needs transform-box:fill-box or translateY() shifts relative to the whole SVG viewport, not the box itself"
     assert "translateY(-2px)" in css, "the ColdVault box must lift on hover, matching the hero card treatment"
