@@ -257,6 +257,9 @@ def test_coldvault_detail_link_not_a_nameless_tab_stop():
     stack = []
     for m in re.finditer(r'<div\b[^>]*>|</div>', detail[:link_at]):
         if m.group(0) == '</div>':
+            # Fail with a clear assertion, not an IndexError, if the HTML
+            # ever becomes unbalanced (e.g. a commented-out or stray </div>).
+            assert stack, "unbalanced </div> before the ColdVault link — detail block is malformed"
             stack.pop()
         else:
             stack.append(m.group(0))
