@@ -94,12 +94,12 @@ def test_detail_diagram_has_mobile_overflow_guard():
     assert re.search(r"\.arch-diagram--detail\s*\{[^}]*overflow-x\s*:\s*auto", _CSS), \
         "mobile-overflow containment rule must not be removed from the detail diagram wrapper"
     # 2026-07-01 (edge-stack integration): the redesigned detail uses uniform FIXED-height (28px)
-    # single-line boxes — below the 1000px design width the grid compresses and nowrap sublabels
+    # single-line boxes — below the 1070px design width (2026-07-02 font scale-up) the grid compresses and nowrap sublabels
     # wrap OUT of the fixed-height boxes (text spills over box borders; verified empirically at a
     # 700px viewport). The min-width pin keeps the composition at design width so narrow viewports
     # fall back to the contained scroll above instead of a spilling squeeze.
-    assert re.search(r"\.arch-diagram--detail\s*>\s*div\s*\{[^}]*min-width\s*:\s*1000px", _CSS), \
-        "the detail composition's design-width pin (min-width:1000px) must not be removed"
+    assert re.search(r"\.arch-diagram--detail\s*>\s*div\s*\{[^}]*min-width\s*:\s*1070px", _CSS), \
+        "the detail composition's design-width pin (min-width:1070px) must not be removed"
 
 
 def test_keyboard_focus_parity_css_present():
@@ -129,7 +129,7 @@ def test_detail_cta_hover_color_overrides_inline_style():
     # styles outrank non-!important external rules), so the button rendered with invisible
     # gray-on-orange text. Caught visually via a 3x-zoomed Playwright screenshot — a plain
     # computed-style check wouldn't have shown WHY it looked wrong, only that it was gray.
-    assert 'style="font-size:11px;font-weight:700;color:#7a818c' in _HTML, \
+    assert 'style="font-size:14px;font-weight:700;color:#7a818c' in _HTML, \
         "expected the verbatim export's inline color style on cv-cta-html (if this changed, re-check whether !important is still needed)"
     assert "cv-cta-html{color:#fff!important}" in _CSS.replace(" ", ""), \
         "the hover/focus color override must use !important to beat the inline style"
