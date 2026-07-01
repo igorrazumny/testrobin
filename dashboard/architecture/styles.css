@@ -144,11 +144,11 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
    visible effect at desktop widths where the content already fits with room to spare. */
 .arch-diagram--detail{overflow-x:auto;-webkit-overflow-scrolling:touch}
 /* The 2026-07-01 edge-stack redesign (verbatim design export) uses uniform fixed-height
-   (28px) single-line boxes. Below the 1000px design width the grid tracks compress and the
+   (28px) single-line boxes. Below the 1070px design width the grid tracks compress and the
    nowrap sublabels wrap OUT of the fixed-height boxes (text spills over box borders — verified
-   empirically at a 700px viewport). Pin the composition to its design width so narrower
+   empirically at a 700px viewport). Pin the composition to its design width (1070px, the 2026-07-02 font-scale-up geometry) so narrower
    viewports get the documented contained scroll above instead of a squeezed, spilling layout. */
-.arch-diagram--detail>div{min-width:1000px}
+.arch-diagram--detail>div{min-width:1070px}
 .arch-legend{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:10px 18px;
   margin-top:8px;padding-top:14px;border-top:1px solid #eceef2;font-size:12px;color:var(--sub)}
 .arch-legend span{display:inline-flex;align-items:center;gap:7px;white-space:nowrap}

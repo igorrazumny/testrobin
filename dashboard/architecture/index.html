@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lato:wght@100;300;400;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/architecture/styles.css?v=4">
+  <link rel="stylesheet" href="/architecture/styles.css?v=5">
 </head>
 <body>
 <div class="container">
@@ -206,177 +206,177 @@
         <h3 class="pd-detail-head" style="text-align:center;margin:54px 0 24px;font-size:22px;font-weight:700;color:var(--navy);letter-spacing:-.01em">Detailed TestRobin topology</h3>
         <!-- Detailed topology — borderless vertical flow; fits the column, no horizontal scroll (REQ-589 redesign) -->
         <div class="arch-diagram arch-diagram--detail" role="group" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS, then CloudFront caching with AWS WAF and AWS Shield protection, then an application load balancer (ALB) terminating TLS — reaching the client zone (user browser, dashboard, optional extension) and the single-container AWS Fargate platform (JWT auth, FastAPI backend, the centerpiece AI agent driving a headless Chromium browser by sight, and a Build and Ops row of ECR images, IAM access and CloudWatch); outputs a tamper-evident PDF evidence report; drives the external target web app under test; all model inference routes to the external ColdVault Platform; state persists in PostgreSQL and a trace store.">
-          <div style="max-width:1000px;margin:0 auto">
+          <div style="max-width:1070px;margin:0 auto">
 
       <!-- client -->
-      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:14px">
-        <div style="flex-shrink:0;width:118px;font-size:12px;font-weight:700;color:#5b6b8a;white-space:nowrap">User <span style="font-weight:400;color:#7a818c">browser-side</span></div>
+      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:15px">
+        <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">User <span style="font-weight:400;color:#7a818c">browser-side</span></div>
         <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">User Browser</span><span style="font-size:13px;color:#555;white-space:nowrap">dashboard</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">User Browser</span><span style="font-size:16px;color:#555;white-space:nowrap">dashboard</span></div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Test Dashboard</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Test Dashboard</span></div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Browser Extension</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Browser Extension</span></div>
           </div>
         </div>
       </div>
 
       <div style="display:flex;align-items:center;padding:2px 0">
-        <div style="flex-shrink:0;width:132px"></div>
+        <div style="flex-shrink:0;width:141px"></div>
         <div style="flex:1;position:relative;text-align:center">
-          <span style="color:#0c41cd;font-size:17px;line-height:1">↕</span>
-          <span style="position:absolute;left:calc(50% + 16px);top:50%;transform:translateY(-50%);font-size:11px;font-weight:700;color:#0c41cd;white-space:nowrap">HTTPS</span>
+          <span style="color:#0c41cd;font-size:21px;line-height:1">↕</span>
+          <span style="position:absolute;left:calc(50% + 16px);top:50%;transform:translateY(-50%);font-size:14px;font-weight:700;color:#0c41cd;white-space:nowrap">HTTPS</span>
         </div>
       </div>
 
       <!-- AWS ingress -->
-      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:14px">
-        <div style="flex-shrink:0;width:118px;font-size:12px;font-weight:700;color:#5b6b8a;white-space:nowrap">AWS edge <span style="font-weight:400;color:#7a818c">· ingress</span></div>
+      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:15px">
+        <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">AWS edge <span style="font-weight:400;color:#7a818c">· ingress</span></div>
         <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Route 53</span><span style="font-size:13px;color:#555;white-space:nowrap">DNS resolution</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Route 53</span><span style="font-size:16px;color:#555;white-space:nowrap">DNS resolution</span></div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap">CloudFront</span><svg width="10" height="12.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
-              <span style="font-size:13px;color:#555;white-space:nowrap">caching</span>
+              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">CloudFront</span><svg width="12.5" height="15.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
+              <span style="font-size:16px;color:#555;white-space:nowrap">caching</span>
             </div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS WAF</span><span style="font-size:13px;color:#555;white-space:nowrap">attack traffic</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS WAF</span><span style="font-size:16px;color:#555;white-space:nowrap">attack traffic</span></div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS Shield</span><span style="font-size:13px;color:#555;white-space:nowrap">DDoS protection</span></div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS Shield</span><span style="font-size:16px;color:#555;white-space:nowrap">DDoS protection</span></div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
             <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
-              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap">ALB</span><svg width="10" height="12.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
-              <span style="font-size:13px;color:#555;white-space:nowrap">TLS termination</span>
+              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">ALB</span><svg width="12.5" height="15.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
+              <span style="font-size:16px;color:#555;white-space:nowrap">TLS termination</span>
             </div>
           </div>
         </div>
       </div>
 
       <div style="display:flex;align-items:center;padding:2px 0">
-        <div style="flex-shrink:0;width:132px"></div>
-        <div style="flex:1;text-align:center;color:#0c41cd;font-size:17px;line-height:1">↕</div>
+        <div style="flex-shrink:0;width:141px"></div>
+        <div style="flex:1;text-align:center;color:#0c41cd;font-size:21px;line-height:1">↕</div>
       </div>
 
       <!-- TestRobin (narrowed) + right-side connections -->
-      <div style="display:flex;gap:14px;align-items:stretch">
+      <div style="display:flex;gap:15px;align-items:stretch">
         <div style="flex:1;min-width:0;background:rgba(12,65,205,0.02);border:1px solid rgb(157,180,234);border-radius:18px;padding:10px 18px 12px">
-        <div style="font-size:17px;font-weight:700;color:#000055">TestRobin<span style="font-size:13px;font-weight:400;color:#7a818c;margin-left:10px">on AWS Fargate (ARM)</span></div>
+        <div style="font-size:21px;font-weight:700;color:#000055">TestRobin<span style="font-size:16px;font-weight:400;color:#7a818c;margin-left:10px">on AWS Fargate (ARM)</span></div>
 
         <!-- backend services -->
-        <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:14px">
-          <div style="flex-shrink:0;width:118px;font-size:12px;font-weight:700;color:#5b6b8a;white-space:nowrap">Backend services</div>
+        <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:15px">
+          <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">Backend services</div>
           <div style="flex:1;display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
-            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Auth · JWT</span><span style="font-size:13px;color:#555;white-space:nowrap">login</span></div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Auth · JWT</span><span style="font-size:16px;color:#555;white-space:nowrap">login</span></div>
             </div>
-            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">FastAPI Backend</span></div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">FastAPI Backend</span></div>
             </div>
           </div>
         </div>
 
         <!-- execution loop -->
         <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px">
-          <div style="font-size:12px;font-weight:700;color:#5b6b8a">Execution loop · the centerpiece</div>
+          <div style="font-size:15px;font-weight:700;color:#5b6b8a">Execution loop · the centerpiece</div>
           <div style="display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);column-gap:10px;row-gap:8px;align-items:center;margin-top:6px">
             <div style="grid-column:1;grid-row:1 / span 2;align-self:stretch;background:rgba(12,65,205,0.06);border:1.5px solid #0c41cd;border-radius:13px;padding:10px 16px;display:flex;flex-direction:column;justify-content:center">
-              <div style="font-size:11px;font-weight:700;letter-spacing:.4px;color:#0c41cd">Agent · vision grounding</div>
-              <div style="font-size:19px;font-weight:700;color:#000055;margin-top:3px">AI Agent</div>
-              <div style="font-size:12px;color:#555;margin-top:3px">vision only · no DOM/selectors</div>
+              <div style="font-size:14px;font-weight:700;letter-spacing:.4px;color:#0c41cd">Agent · vision grounding</div>
+              <div style="font-size:24px;font-weight:700;color:#000055;margin-top:3px">AI Agent</div>
+              <div style="font-size:15px;color:#555;margin-top:3px">vision only · no DOM/selectors</div>
             </div>
-            <div style="grid-column:2;grid-row:1;font-size:13px;font-weight:700;color:#0c41cd;text-align:center">→</div>
-            <div style="grid-column:3;grid-row:1;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 14px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-              <div style="font-size:14px;font-weight:700;color:#000055">Test Report</div>
+            <div style="grid-column:2;grid-row:1;font-size:16px;font-weight:700;color:#0c41cd;text-align:center">→</div>
+            <div style="grid-column:3;grid-row:1;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Test Report</div>
             </div>
-            <div style="grid-column:2;grid-row:2;display:flex;flex-direction:column;gap:4px;font-size:11px;font-weight:700;color:#0c41cd;white-space:nowrap;text-align:center">
+            <div style="grid-column:2;grid-row:2;display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:700;color:#0c41cd;white-space:nowrap;text-align:center">
               <span>Act →</span>
               <span>← Verify</span>
             </div>
             <div style="grid-column:3;grid-row:2;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
-              <div style="font-size:14px;font-weight:700;color:#000055">Headless Browser</div>
-              <div style="font-size:12px;color:#555;margin-top:3px">Playwright · drives by sight</div>
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Headless Browser</div>
+              <div style="font-size:15px;color:#555;margin-top:3px">Playwright · drives by sight</div>
             </div>
           </div>
-          <div style="font-size:11.5px;color:#7a818c;margin-top:8px">Act — click / type into the page · Verify — fresh screenshot — no step advances until verified.</div>
+          <div style="font-size:14.5px;color:#7a818c;margin-top:8px">Act — click / type into the page · Verify — fresh screenshot — no step advances until verified.</div>
           </div>
 
           <!-- Build & Ops -->
-          <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:14px">
-            <div style="flex-shrink:0;width:118px;font-size:12px;font-weight:700;color:#5b6b8a;white-space:nowrap">Build &amp; Ops</div>
+          <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:15px">
+            <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">Build &amp; Ops</div>
             <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
-              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">ECR</span><span style="font-size:13px;color:#555;white-space:nowrap">images</span></div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">ECR</span><span style="font-size:16px;color:#555;white-space:nowrap">images</span></div>
               </div>
-              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">IAM</span><span style="font-size:13px;color:#555;white-space:nowrap">access</span></div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">IAM</span><span style="font-size:16px;color:#555;white-space:nowrap">access</span></div>
               </div>
-              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-                <span style="font-size:14px;font-weight:700;color:#000055;white-space:nowrap">CloudWatch</span>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">CloudWatch</span>
               </div>
             </div>
           </div>
         </div>
         <!-- Right side: PDF report is an output · Target Web App is the system under test, not an output -->
-        <div style="flex-shrink:0;width:275px;display:flex;flex-direction:column;gap:8px">
-          <div style="display:flex;align-items:center;gap:8px;margin-top:104px">
-            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:16px;line-height:1">→</div>
-            <div style="flex-shrink:0;width:226px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
-              <div style="font-size:14px;font-weight:700;color:#000055">PDF Test Evidence Report</div>
-              <div style="font-size:12px;color:#555;margin-top:2px">SHA-256 · ALCOA+</div>
+        <div style="flex-shrink:0;width:294px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;gap:8px;margin-top:118px">
+            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">→</div>
+            <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">PDF Test Evidence Report</div>
+              <div style="font-size:15px;color:#555;margin-top:2px">SHA-256 · ALCOA+</div>
             </div>
           </div>
           <div style="display:flex;align-items:center;gap:8px">
-            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:16px;line-height:1">↔</div>
-            <div style="flex-shrink:0;width:226px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
-              <div style="font-size:14px;font-weight:700;color:#000055">Target Web App</div>
-              <div style="font-size:12px;color:#555;margin-top:2px">driven by sight</div>
+            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">↔</div>
+            <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Target Web App</div>
+              <div style="font-size:15px;color:#555;margin-top:2px">driven by sight</div>
             </div>
           </div>
         </div>
       </div>
 
-      <div style="display:flex;gap:14px;padding:3px 0">
-        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px">
-          <div style="text-align:center;color:#0c41cd;font-size:16px;line-height:1">↕</div>
-          <div style="text-align:center;color:#0c41cd;font-size:16px;line-height:1">↕</div>
+      <div style="display:flex;gap:15px;padding:3px 0">
+        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px">
+          <div style="text-align:center;color:#0c41cd;font-size:20px;line-height:1">↕</div>
+          <div style="text-align:center;color:#0c41cd;font-size:20px;line-height:1">↕</div>
         </div>
-        <div style="flex-shrink:0;width:275px"></div>
+        <div style="flex-shrink:0;width:294px"></div>
       </div>
 
       <!-- AI inference / State (below TestRobin) -->
-      <div style="display:flex;gap:14px">
-        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;align-items:start">
+      <div style="display:flex;gap:15px">
+        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-items:start">
           <!-- AI inference -->
           <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 14px;display:flex;align-items:center;gap:10px">
-            <div style="flex-shrink:0;width:62px;font-size:11px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI inference</div>
+            <div style="flex-shrink:0;width:80px;font-size:14px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI inference</div>
             <div style="flex:1">
               <a class="cv-link-html" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;background:#fafbfc;border:1px solid #d8dbe2;border-radius:12px;padding:8px 12px;transition:border-color .15s">
-                <div style="display:flex;align-items:center;gap:7px"><svg width="14" height="17.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:14px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:11px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div>
+                <div style="display:flex;align-items:center;gap:7px"><svg width="17.5" height="22" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:17.5px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:14px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div>
               </a>
             </div>
           </div>
           <!-- State -->
           <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 14px;display:flex;align-items:center;gap:10px">
-            <div style="flex-shrink:0;width:62px;font-size:11px;font-weight:700;color:#5b6b8a;line-height:1.25">State</div>
+            <div style="flex-shrink:0;width:80px;font-size:14px;font-weight:700;color:#5b6b8a;line-height:1.25">State</div>
             <div style="flex:1;display:flex;flex-direction:column;gap:8px">
-              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:13.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">PostgreSQL</span><span style="font-size:12.5px;color:#555;white-space:nowrap">runs · steps</span></div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:17px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">PostgreSQL</span><span style="font-size:15.5px;color:#555;white-space:nowrap">runs · steps</span></div>
               </div>
-              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:6px 12px;height:28px;box-sizing:border-box;display:flex;align-items:center">
-                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:13.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Trace store</span><span style="font-size:12.5px;color:#555;white-space:nowrap">JSONL · PDF</span></div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:17px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Trace store</span><span style="font-size:15.5px;color:#555;white-space:nowrap">JSONL · PDF</span></div>
               </div>
             </div>
           </div>
         </div>
-        <div style="flex-shrink:0;width:275px"></div>
+        <div style="flex-shrink:0;width:294px"></div>
       </div>
 
 
