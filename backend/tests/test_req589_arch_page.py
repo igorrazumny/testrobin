@@ -334,6 +334,11 @@ def test_detail_diagram_shows_aws_edge_ingress():
     assert "anycast" not in detail.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
 
 
+# The lock glyph's exact SVG path — a deliberate tripwire for the verbatim design export
+# (a change here means the export was mangled or regenerated); named so a failure diagnoses itself.
+_LOCK_GLYPH_PATH = '<path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7"'
+
+
 def test_detail_diagram_shows_build_ops_and_tls_locks():
     # REQ-574 depiction (2026-07-01): the Build & Ops zone (ECR / IAM / CloudWatch) is drawn as
     # normal architecture boxes inside the TestRobin container — identical treatment to every
@@ -343,8 +348,15 @@ def test_detail_diagram_shows_build_ops_and_tls_locks():
     detail = _detail_block()
     for needle in ("Build &amp; Ops", "ECR", "IAM", "CloudWatch"):
         assert needle in detail, f"detail diagram must show the Build &amp; Ops node: {needle}"
-    locks = detail.count('<path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7"')
+    locks = detail.count(_LOCK_GLYPH_PATH)
     assert locks == 3, f"expected 3 lock glyphs in the detail block (CloudFront, ALB, ColdVault), found {locks}"
+    # The 5 edge boxes flow in a 3-per-row grid (REQ-574's stated structure);
+    # without this, dropping the grid rule would stack them vertically while every other test
+    # still passes. Scope to the AWS-edge zone (client zone + Build & Ops use the same 3-col
+    # grid legitimately — this asserts the EDGE zone's own grid specifically).
+    edge_zone = detail[detail.index("AWS edge"):detail.index(">TestRobin<")]
+    assert "grid-template-columns:repeat(3,1fr)" in edge_zone, \
+        "the AWS edge zone must keep its 3-per-row grid (5 boxes as 3+2)"
 
 
 def _overview_svg():
