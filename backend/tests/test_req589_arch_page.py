@@ -155,6 +155,22 @@ def test_overview_cta_text_never_changes_size_or_position_on_hover():
         "cv-hover-btn must stay BEFORE cv-cta in source order or it paints on top, hiding the text"
 
 
+def test_coldvault_box_hover_matches_hero_card_treatment():
+    # 2026-07-01: the ColdVault box's highlighted/hover state should match the hero cards'
+    # exact treatment — same lift (translateY(-2px)) + soft shadow, and crucially the SAME border
+    # weight as the base state (color changes, width doesn't). The overview previously bumped
+    # stroke-width 1.2->1.6 on hover, reading visibly thicker than the hero cards' constant 1px
+    # border — removed. Both diagrams now animate transform/shadow on hover.
+    css = _CSS.replace(" ", "").replace("\n", "")
+    assert "stroke-width:1.6" not in css, \
+        "the overview's hover border must not be thicker than its default state (matches hero-card: color-only change)"
+    assert "translateY(-2px)" in css, "the ColdVault box must lift on hover, matching the hero card treatment"
+    assert "drop-shadow(06px20pxrgba(0,0,0,.06))" in css or "filter:drop-shadow" in css, \
+        "the overview box needs an SVG-appropriate shadow (filter:drop-shadow, not box-shadow) on hover"
+    assert "box-shadow:06px20pxrgba(0,0,0,.06)" in css, \
+        "the detail box's hover shadow must match the hero card's exact shadow values"
+
+
 def test_no_unresolved_design_tool_artifacts():
     assert "{{" not in _HTML, "unresolved DCLogic templating leaked from the design export"
     assert "var(--font-sans)" not in _HTML, "design-system font var must be replaced with Lato"

@@ -160,18 +160,23 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
    visibly shifted/resized on hover. Now the SAME text node just changes fill/color, with a
    background pill (a sibling SVG <rect> for the overview, a ::before pseudo-element for the
    HTML detail) fading in behind it — the text itself never moves or resizes. */
-.arch-diagram--overview a.cv-link{cursor:pointer}
+.arch-diagram--overview a.cv-link{cursor:pointer;transform-box:fill-box;transform-origin:center;
+  transition:transform .18s ease,filter .18s ease}
+.arch-diagram--overview a.cv-link:hover,
+.arch-diagram--overview a.cv-link:focus-visible{transform:translateY(-2px);filter:drop-shadow(0 6px 20px rgba(0,0,0,.06))}
 .arch-diagram--overview a.cv-link .cv-hover-btn rect{opacity:0;transition:opacity .15s;fill:var(--orange)}
 .arch-diagram--overview a.cv-link .cv-cta{fill:#7a818c;transition:fill .15s}
 .arch-diagram--overview a.cv-link:hover .cv-box,
-.arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange);stroke-width:1.6}
+.arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange)}
 .arch-diagram--overview a.cv-link:hover .cv-hover-btn rect,
 .arch-diagram--overview a.cv-link:focus-visible .cv-hover-btn rect{opacity:1}
 .arch-diagram--overview a.cv-link:hover .cv-cta,
 .arch-diagram--overview a.cv-link:focus-visible .cv-cta{fill:#fff}
-.arch-diagram--detail a.cv-link-html{position:relative}
+.arch-diagram--detail a.cv-link-html{position:relative;
+  transition:border-color .15s,transform .18s ease,box-shadow .18s ease!important}
 .arch-diagram--detail a.cv-link-html:hover,
-.arch-diagram--detail a.cv-link-html:focus-visible{border-color:var(--orange)!important}
+.arch-diagram--detail a.cv-link-html:focus-visible{border-color:var(--orange)!important;
+  transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06)}
 .arch-diagram a.cv-link:hover, .arch-diagram a.cv-link-html:hover,
 .arch-diagram a.cv-link:focus-visible, .arch-diagram a.cv-link-html:focus-visible{text-decoration:none!important}
 .arch-diagram--detail a.cv-link-html .cv-cta-html{position:relative;display:inline-block;z-index:1;transition:color .15s}
