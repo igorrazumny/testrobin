@@ -166,8 +166,14 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-diagram--overview a.cv-link:focus-visible{transform:translateY(-2px);filter:drop-shadow(0 6px 20px rgba(0,0,0,.06))}
 .arch-diagram--overview a.cv-link .cv-hover-btn rect{opacity:0;transition:opacity .15s;fill:var(--orange)}
 .arch-diagram--overview a.cv-link .cv-cta{fill:#7a818c;transition:fill .15s}
+/* Hover border thickness (2026-07-01): default state stroke-width="1.2" (SVG units) is fine
+   as-is, but the whole SVG scales ~1.34x to fill its container (viewBox width 800 -> rendered
+   ~1072px at desktop widths), so 1.2 SVG units render as ~1.6px actual — visibly thicker than the
+   hero cards' exact 1px CSS border. Only matters on HOVER: highlighted, both are the same
+   clickable thing and should look the same; the default states need not match. 0.75 SVG
+   units * ~1.34 scale ≈ 1px actual, matching the hero card's hover border weight. */
 .arch-diagram--overview a.cv-link:hover .cv-box,
-.arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange)}
+.arch-diagram--overview a.cv-link:focus-visible .cv-box{stroke:var(--orange);stroke-width:.75}
 .arch-diagram--overview a.cv-link:hover .cv-hover-btn rect,
 .arch-diagram--overview a.cv-link:focus-visible .cv-hover-btn rect{opacity:1}
 .arch-diagram--overview a.cv-link:hover .cv-cta,
