@@ -407,6 +407,12 @@ def test_diagrams_have_descriptive_aria_labels():
     assert 'aria-label="Overview pipeline:' in _HTML, "overview wrapper needs its descriptive aria-label"
     assert 'aria-label="Detailed topology: public traffic enters the AWS edge' in _HTML, \
         "detail wrapper needs a descriptive aria-label naming the AWS ingress"
+    # The VISUAL box says "ALB" (single-line label), so the spelled-out name
+    # lives only in this aria-label — guard it there, or screen-reader users lose the expansion
+    # if a future edit mangles the label.
+    label = re.search(r'aria-label="Detailed topology:[^"]*"', _HTML).group(0)
+    assert "application load balancer" in label.lower(), \
+        "the wrapper aria-label must spell out 'application load balancer' (the box shows only 'ALB')"
     assert _HTML.count('aria-hidden="true" focusable="false"') == 1, (
         "the overview SVG must be the sole decorative <svg> on the page "
         "(detail diagram is no longer SVG-based)"
