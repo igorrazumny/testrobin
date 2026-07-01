@@ -93,6 +93,13 @@ def test_detail_diagram_has_mobile_overflow_guard():
     # so a CSS formatter adding spaces/newlines doesn't break the test.
     assert re.search(r"\.arch-diagram--detail\s*\{[^}]*overflow-x\s*:\s*auto", _CSS), \
         "mobile-overflow containment rule must not be removed from the detail diagram wrapper"
+    # 2026-07-01 (edge-stack integration): the redesigned detail uses uniform FIXED-height (28px)
+    # single-line boxes — below the 1000px design width the grid compresses and nowrap sublabels
+    # wrap OUT of the fixed-height boxes (text spills over box borders; verified empirically at a
+    # 700px viewport). The min-width pin keeps the composition at design width so narrow viewports
+    # fall back to the contained scroll above instead of a spilling squeeze.
+    assert re.search(r"\.arch-diagram--detail\s*>\s*div\s*\{[^}]*min-width\s*:\s*1000px", _CSS), \
+        "the detail composition's design-width pin (min-width:1000px) must not be removed"
 
 
 def test_keyboard_focus_parity_css_present():
@@ -240,11 +247,23 @@ def test_detail_wrapper_is_not_role_img():
 def test_coldvault_detail_link_not_a_nameless_tab_stop():
     # An earlier fix wrapped the whole detail content in aria-hidden="true" to
     # stop duplicate node-label announcements — but that also hid the live ColdVault <a>, making
-    # it a focusable-but-unnamed (nameless) tab stop, a hard WCAG violation. No ancestor of the
-    # link between the diagram wrapper and the link itself may be aria-hidden.
+    # it a focusable-but-unnamed (nameless) tab stop, a hard WCAG violation. No ANCESTOR of the
+    # link between the diagram wrapper and the link itself may be aria-hidden. Implementation
+    # note (2026-07-01): a plain "no aria-hidden anywhere before the link" scan is too coarse now
+    # that earlier sibling zones legitimately carry aria-hidden decorative lock icons (CloudFront,
+    # ALB) — walk the actual open-<div> stack instead and check only real ancestors.
     detail = _detail_block()
-    wrapper = detail[:detail.index('<a class="cv-link-html"')]
-    assert 'aria-hidden="true"' not in wrapper, "no ancestor of the live ColdVault link may be aria-hidden"
+    link_at = detail.index('<a class="cv-link-html"')
+    stack = []
+    for m in re.finditer(r'<div\b[^>]*>|</div>', detail[:link_at]):
+        if m.group(0) == '</div>':
+            stack.pop()
+        else:
+            stack.append(m.group(0))
+    assert stack, "the ColdVault link should sit inside at least one open <div>"
+    for tag in stack:
+        assert 'aria-hidden="true"' not in tag, \
+            f"no ancestor of the live ColdVault link may be aria-hidden, found: {tag[:120]}"
 
 
 def test_aws_only_no_gcp_or_dual_cloud_claim():
@@ -301,12 +320,28 @@ def test_launch_cta_present_and_styled():
 
 
 def test_detail_diagram_shows_aws_edge_ingress():
-    # The detail topology must show the real AWS front door: Route 53 -> Application Load Balancer -> Fargate.
+    # The detail topology must show the real AWS front door (REQ-574 edge stack, 2026-07-01
+    # design integration): Route 53 -> CloudFront [WAF + Shield] -> ALB -> Fargate.
+    # Single-line real-product-name labels per the locked content plan ("ALB", not the
+    # spelled-out name — the 3-per-row grid has no room for it on one line).
     detail = _detail_block()
-    for needle in ("AWS edge", "Route 53", "Application Load Balancer"):
-        assert needle in detail, f"detail diagram must show the AWS ingress node: {needle}"
+    for needle in ("AWS edge", "Route 53", "CloudFront", "AWS WAF", "AWS Shield", "ALB"):
+        assert needle in detail, f"detail diagram must show the AWS edge node: {needle}"
     # ingress must be AWS, never a GCP/anycast front
     assert "anycast" not in detail.lower(), "ingress must be the AWS ALB, not a GCP anycast front"
+
+
+def test_detail_diagram_shows_build_ops_and_tls_locks():
+    # REQ-574 depiction (2026-07-01): the Build & Ops zone (ECR / IAM / CloudWatch) is drawn as
+    # normal architecture boxes inside the TestRobin container — identical treatment to every
+    # other component, no planned/target markers (that invariant is enforced page-wide by
+    # test_no_planned_nodes). The two TLS-termination points (CloudFront, ALB) carry the same
+    # small lock glyph the ColdVault box uses — 3 lock paths total in the detail block.
+    detail = _detail_block()
+    for needle in ("Build &amp; Ops", "ECR", "IAM", "CloudWatch"):
+        assert needle in detail, f"detail diagram must show the Build &amp; Ops node: {needle}"
+    locks = detail.count('<path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7"')
+    assert locks == 3, f"expected 3 lock glyphs in the detail block (CloudFront, ALB, ColdVault), found {locks}"
 
 
 def _overview_svg():
