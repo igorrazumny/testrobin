@@ -1,0 +1,867 @@
+@import "tailwindcss";
+
+/* ---- Brand design tokens ---- */
+:root {
+  --blue: #0c41cd;
+  --navy: #000055;
+  --orange: #e75a1e;
+  --bg: #ffffff;
+  --card: #f7f8fa;
+  --text: #1a1a2e;
+  --sub: #555555;
+  /* Nav-only gray — readable but recessive; the page below is the focus. */
+  --nav-sub: #9a9a9a;
+  --muted: #f0f1f4;
+  --border: #e0e2e8;
+  --max: 1320px;
+  --masthead-h: 96px;
+}
+
+/* ---- Tailwind v4 @theme inline ---- */
+@theme inline {
+  --color-brand-blue: #0c41cd;
+  --color-brand-navy: #000055;
+  --color-brand-orange: #e75a1e;
+  --color-brand-bg: #ffffff;
+  --color-brand-card: #f7f8fa;
+  --color-brand-text: #1a1a2e;
+  --color-brand-sub: #949494;
+  --color-brand-muted: #f0f1f4;
+  --color-brand-border: #e0e2e8;
+  --font-sans: "Lato", sans-serif;
+}
+
+/* ---- Base ---- */
+* { box-sizing: border-box; }
+html { overflow-y: scroll; }
+/* Hide reCAPTCHA badge — attribution is in the contact form footer per Google's terms */
+.grecaptcha-badge { visibility: hidden !important; }
+
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Lato", sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
+  font-weight: 400;
+  min-height: 100dvh;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow-x: clip;
+  scrollbar-gutter: stable;
+}
+
+main { flex: 1; }
+
+a { color: var(--navy); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+p { margin-top: 0; margin-bottom: 1em; }
+
+/* ---- Container ---- */
+.container {
+  max-width: var(--max);
+  margin: 0 auto;
+  padding: 24px;
+}
+
+/* ---- Section heading (.h2) ---- */
+.h2 {
+  font-size: 28px;
+  margin: 0 0 12px;
+  font-weight: 700;
+  color: var(--navy);
+}
+.h2::after {
+  content: "";
+  display: block;
+  width: 40px;
+  height: 3px;
+  background: linear-gradient(90deg, var(--navy), var(--orange));
+  margin-top: 8px;
+  border-radius: 2px;
+}
+
+/* ---- Tag badge ---- */
+.tag {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.05);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--sub);
+  vertical-align: middle;
+}
+
+/* ---- Buttons ---- */
+a.button,
+button.button,
+.cta a.button {
+  display: inline-block;
+  padding: 12px 20px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  background: transparent;
+  color: var(--sub);
+  font-weight: 500;
+  font-family: inherit;
+  font-size: 19px;
+  box-shadow: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+a.button:hover,
+button.button:hover,
+.cta a.button:hover {
+  background: var(--orange, #ff8c42);
+  border-color: var(--orange, #ff8c42);
+  color: #ffffff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  text-decoration: none;
+}
+a.button:link,
+a.button:visited { color: var(--sub); }
+a.button:hover:link,
+a.button:hover:visited { color: #ffffff; }
+/* Force the orange-hover state without a real hover (used for the active
+   Learn-more chip on a hovered homepage story section). */
+a.button.is-active,
+button.button.is-active {
+  background: var(--orange, #ff8c42);
+  border-color: var(--orange, #ff8c42);
+  color: #ffffff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+}
+
+a.button.primary,
+button.button.primary,
+.cta a.button.primary {
+  background: transparent;
+  color: var(--sub);
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  box-shadow: none;
+}
+a.button.primary:link,
+a.button.primary:visited { color: var(--sub); }
+a.button.primary:hover,
+button.button.primary:hover {
+  background: var(--orange, #ff8c42);
+  border-color: var(--orange, #ff8c42);
+  color: #ffffff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  text-decoration: none;
+}
+a.button.primary:hover:link,
+a.button.primary:hover:visited { color: #ffffff; }
+
+/* ---- Cards ---- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  backdrop-filter: saturate(140%) blur(2px);
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+.card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+}
+.card h3 { margin: 0 0 6px; }
+
+/* ---- Solutions grid ---- */
+.solutions-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 24px;
+  align-items: stretch;
+}
+.solutions-grid .card,
+.solutions-grid .solution-card {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+/* ---- Solution card ---- */
+.solution-card {
+  padding: 18px;
+  border-radius: 16px;
+  transition: transform 0.2s ease, box-shadow 0.2s ease, background 0.2s ease;
+}
+.solution-card:hover {
+  transform: translateY(-3px);
+  background: var(--card);
+  box-shadow: 0 12px 32px rgba(0, 0, 85, 0.14);
+}
+
+/* ---- Card "Learn more" link ---- */
+.card-more {
+  display: block;
+  margin-top: auto;
+  padding-top: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--navy);
+  opacity: 0.6;
+  transition: opacity 0.15s ease;
+}
+.solution-card:hover .card-more {
+  opacity: 1;
+  color: var(--orange);
+}
+
+/* ---- Product detail panel ---- */
+.product-detail {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 24px;
+  margin-top: 16px;
+  animation: detailFadeIn 0.2s ease;
+}
+/* Grid-overview product pages render bare — no card chrome competing with the rich layout */
+.product-detail:has(.pd-page) {
+  background: transparent;
+  border: none;
+  padding: 0;
+}
+
+/* ============================================================
+   Product Detail Page — shared layout system (.pd-*)
+   ============================================================
+   Used by OperatorPartner, Hardware Robots, and future product pages
+   that adopt the Grid-Overview + Scrollable-Detail (Position B) pattern.
+
+   Change a token here, every page using this pattern updates. Override
+   in a component only when a single product page needs a deviation.
+   ============================================================ */
+
+.pd-page {
+  color: var(--text, #1a1a2e);
+}
+.pd-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.pd-header h3 {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+}
+.pd-logo {
+  height: 64px;
+  width: auto;
+  object-fit: contain;
+  display: block;
+}
+.pd-hero {
+  font-size: 22px;
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--text, #1a1a2e);
+  max-width: 880px;
+  margin: 20px 0 32px;
+  letter-spacing: -0.005em;
+}
+/* REQ-045: hero in-body accent is plain body text, not blue (2026-06-14).
+   Section headers (h2) stay blue; only the .pd-hero highlight goes plain. */
+.pd-hero .accent { color: var(--text); }
+
+/* Overview card grid — 4 prominent cards in 2x2 (1x4 mobile) */
+.pd-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  margin-bottom: 24px;
+}
+@media (min-width: 768px) {
+  .pd-cards {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 20px;
+  }
+}
+
+.pd-card,
+.pd-card:hover,
+.pd-card:focus,
+.pd-card:active,
+.pd-card * {
+  text-decoration: none !important;
+}
+.pd-card {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  gap: 18px;
+  padding: 24px;
+  background: #ffffff;
+  border: 1px solid var(--border, #e0e2e8);
+  border-radius: 12px;
+  color: inherit;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+  cursor: pointer;
+}
+.pd-card:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(0,0,0,0.06);
+  border-color: var(--orange, #ff8c42);
+}
+.pd-card-icon {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  border-radius: 12px;
+  background: rgba(0, 0, 85, 0.06);
+  color: var(--blue, #000055);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.18s ease;
+}
+.pd-card:hover .pd-card-icon {
+  transform: scale(1.05);
+}
+.pd-card-body {
+  flex: 1;
+  min-width: 0;
+}
+.pd-card-title {
+  font-size: 22px;
+  font-weight: 700;
+  margin: 0 0 10px;
+  color: var(--text, #1a1a2e);
+  letter-spacing: -0.01em;
+}
+.pd-card-summary {
+  font-size: 19px;
+  line-height: 1.5;
+  color: var(--sub, #555);
+  margin: 0;
+}
+/* Persistent click affordance below each card summary.
+   Mirrors the orange hover-pill text + font, in lighter gray so the
+   hover orange still reads as the active state. Hover hides this so
+   the pill takes over without doubling the message. */
+.pd-card-summary::after {
+  content: "Click to read the section →";
+  display: block;
+  margin-top: 14px;
+  font-size: 19px;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.25);
+  transition: opacity 0.15s ease;
+}
+.pd-card:hover .pd-card-summary::after {
+  opacity: 0;
+}
+
+/* Hover overlay — card content stays readable; orange button-shaped pill
+   floats centred on hover saying "Click to read the section →".
+   Matches site-wide .button shape (padding 10x14, radius 12, font 19, weight 700) */
+.pd-card-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+  border-radius: inherit;
+}
+/* Overlay only activates after the user has interacted with the page —
+   prevents auto-selection if cursor lands on a card straight from
+   the Solutions dropdown menu. */
+.pd-page.pd-interacted .pd-card:hover .pd-card-overlay {
+  opacity: 1;
+}
+.pd-card-overlay-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--orange, #ff8c42);
+  color: #ffffff;
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 19px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
+}
+
+/* Detail sections (revealed after a card click) */
+.pd-section {
+  padding: 36px 0;
+  border-top: 1px solid rgba(0,0,0,0.06);
+  scroll-margin-top: 80px;
+}
+.pd-section:first-of-type {
+  border-top: none;
+  padding-top: 16px;
+}
+.pd-section-quiet {
+  padding: 28px 0;
+}
+.pd-section h2 {
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--blue, #000055);
+  margin: 0 0 18px;
+  letter-spacing: -0.01em;
+}
+.pd-section p {
+  font-size: 19px;
+  line-height: 1.55;
+  color: var(--sub, #2a2a3a);
+  max-width: 800px;
+  margin: 0 0 16px;
+}
+.pd-section-quiet p {
+  color: var(--sub, #555);
+}
+.pd-preface p {
+  font-style: italic;
+  color: var(--sub, #555);
+  font-size: 19px;
+  max-width: 780px;
+}
+
+/* Callout list — staggered micro-reveal for example items (e.g. pain examples).
+   Layout: fixed-width label column (the bold lead) + flexible body text.
+   Label columns must align across callouts
+   and the body text should extend further right than the previous 800px cap
+   so the column has breathing room. */
+.pd-callouts {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  margin-top: 16px;
+  margin-bottom: 24px;
+}
+.pd-callout {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+  padding: 18px 24px;
+  background: rgba(0,0,0,0.025);
+  border-left: 3px solid var(--orange, #ff8c42);
+  border-radius: 6px;
+  font-size: 19px;
+  line-height: 1.5;
+  color: var(--text, #1a1a2e);
+  max-width: 1000px;
+}
+/* Fixed-width label column. Both labels in current callouts ("Swiss
+   jurisdiction." / "Built with Google.") fit at 160px with the 19px bold
+   font; the body text starts at the same X across callouts, giving a
+   clearly aligned column. */
+.pd-callout > strong:first-child {
+  flex: 0 0 160px;
+}
+/* Stack vertically on narrow viewports — label-on-top-of-text is more
+   readable than a cramped horizontal layout below ~600px. */
+@media (max-width: 600px) {
+  .pd-callout {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .pd-callout > strong:first-child {
+    flex: 0 0 auto;
+  }
+}
+
+/* CTA — only font-size bumped (matches body 19px); button shape/padding/radius
+   all inherit site-wide button style for consistency with Explore solutions /
+   Contact sales / etc. on homepage */
+.pd-cta-wrap {
+  margin-top: 36px;
+}
+.pd-cta-wrap .button {
+  font-size: 19px;
+}
+
+/* Progressive-disclosure utility for product-detail components.
+   Detail sections render into the static HTML for every route so bots,
+   AI assistants, and screen readers receive the full DOM. This class
+   hides them visually until React sets detailsRevealed=true on a card
+   click. Standard progressive disclosure (same pattern as tabs and
+   accordions) — content exists for users; users access it by clicking.
+   See ARCH-008. */
+.pd-hidden-until-reveal {
+  display: none;
+}
+
+/* Footer link cluster — discovery doormat per ARCH-009. */
+.footer-link {
+  transition: color 0.15s ease;
+}
+.footer-link:hover {
+  color: var(--orange);
+}
+@media (max-width: 768px) {
+  .footer-link-grid {
+    grid-template-columns: repeat(2, 1fr) !important;
+    gap: 24px !important;
+  }
+  /* Flagship grid: 2 columns → 1 column on tablet + mobile so each card has
+     room to breathe with its ~100-word body. Per REQ-027. */
+  .flagship-grid {
+    grid-template-columns: 1fr !important;
+  }
+  /* Other products: 3 columns → 2 columns on tablet + mobile. Cards are
+     name-only and tight, so 2 still fits comfortably on a phone. */
+  .other-products-grid {
+    grid-template-columns: repeat(2, 1fr) !important;
+  }
+  /* Solutions cards: 2 columns → 1 column on tablet + mobile. Same
+     breathing-room logic as the flagship grid. */
+  .solutions-card-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+@media (max-width: 480px) {
+  .other-products-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+@media (max-width: 480px) {
+  .footer-link-grid {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+/* ---- Shared form typography ----
+   Used by CareerForm + ContactContent so both forms move in lockstep
+   with the rest of the site. Change once, update everywhere. */
+.pd-form {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-width: 640px;
+}
+.pd-form-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+@media (max-width: 600px) {
+  .pd-form-row {
+    grid-template-columns: 1fr;
+  }
+}
+.pd-form-field {
+  display: flex;
+  flex-direction: column;
+}
+.pd-form-label {
+  display: block;
+  font-size: 19px;
+  font-weight: 500;
+  color: var(--text);
+  margin-bottom: 8px;
+}
+.pd-form-label-required::after {
+  content: " *";
+  color: var(--orange);
+}
+.pd-form-input,
+.pd-form-select,
+.pd-form-textarea {
+  width: 100%;
+  padding: 12px 14px;
+  font-size: 19px;
+  font-family: inherit;
+  line-height: 1.4;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  background: white;
+  box-sizing: border-box;
+  outline: none;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.pd-form-input:focus,
+.pd-form-select:focus,
+.pd-form-textarea:focus {
+  border-color: var(--blue);
+}
+.pd-form-textarea {
+  resize: vertical;
+  min-height: 120px;
+}
+.pd-form-input.is-invalid,
+.pd-form-select.is-invalid,
+.pd-form-textarea.is-invalid {
+  border-color: var(--orange);
+  background: rgba(231, 90, 30, 0.03);
+}
+.pd-form-help {
+  font-size: 17px;
+  color: var(--sub);
+  line-height: 1.55;
+  margin: 0;
+}
+.pd-form-error {
+  font-size: 17px;
+  color: #c0392b;
+  margin: 4px 0 0;
+}
+.pd-form-consent {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  font-size: 17px;
+  color: var(--sub);
+  line-height: 1.55;
+  cursor: pointer;
+}
+.pd-form-consent input[type="checkbox"] {
+  margin-top: 5px;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+@keyframes detailFadeIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.product-detail h3 {
+  color: var(--blue) !important;
+}
+.product-detail__close {
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: var(--nav-sub);
+  font-size: 14px;
+  font-weight: 500;
+  padding: 0;
+  margin-bottom: 16px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.product-detail__close:hover {
+  text-decoration: underline;
+}
+
+/* Detail panel overrides — full width text + consistent spacing */
+.product-detail p,
+.product-detail li {
+  max-width: none !important;
+  color: var(--sub);
+}
+.product-detail p strong {
+  color: var(--text);
+}
+.product-detail p + p > strong:first-child {
+  display: inline-block;
+  margin-top: 12px;
+}
+.product-detail ul {
+  color: var(--sub);
+  margin-bottom: 16px;
+}
+/* (Removed duplicate .product-detail h3 blue rule — see note above.) */
+
+/* ---- CTA row ---- */
+.cta { display: flex; gap: 12px; flex-wrap: wrap; }
+
+/* ---- Lead text ---- */
+.lead { color: var(--sub); max-width: 880px; margin: 0 0 16px; }
+
+/* ---- Contact grid ---- */
+.contact-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+/* ---- Curious fact disclosure ---- */
+.curious-summary {
+  cursor: pointer;
+  font-weight: 300;
+  color: inherit;
+  line-height: 1.4;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.curious-summary::-webkit-details-marker { display: none; }
+.curious-summary:hover {
+  color: var(--orange);
+}
+.curious-summary::before {
+  content: "";
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  background: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center/contain no-repeat;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 18 6-6-6-6'/%3E%3C/svg%3E") center/contain no-repeat;
+  transition: transform 0.15s ease;
+}
+details[open] > .curious-summary::before { transform: rotate(90deg); }
+.curious-hint {
+  font-weight: 400;
+  font-size: 1em;
+  color: var(--sub);
+}
+.curious-content {
+  margin-top: 8px;
+  line-height: 1.6;
+}
+
+/* ---- Solutions dropdown ---- */
+.solutions-dropdown {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.12);
+  padding: 20px 24px;
+  min-width: 820px;
+  z-index: 100;
+  animation: dropdownFadeIn 0.15s ease;
+}
+@keyframes dropdownFadeIn {
+  from { opacity: 0; transform: translateX(-50%) translateY(-4px); }
+  to { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+.solutions-dropdown-item {
+  display: block;
+  padding: 8px 10px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--sub);
+  cursor: pointer;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  text-align: left;
+  font-family: inherit;
+  width: 100%;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.solutions-dropdown-item:hover {
+  background: var(--orange);
+  color: white;
+  border-color: transparent;
+  text-decoration: none;
+}
+/* Header variant — gray bold (was blue) */
+.solutions-dropdown-header {
+  display: block;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--sub);
+  cursor: pointer;
+  background: none;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  text-align: left;
+  font-family: inherit;
+  width: 100%;
+  box-sizing: border-box;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: color 0.15s, border-color 0.15s;
+}
+.solutions-dropdown-header:hover {
+  background: var(--orange);
+  color: white;
+  border-color: transparent;
+}
+
+/* ---- Solutions page product tooltip ---- */
+.solutions-product-wrapper {
+  position: relative;
+}
+.solutions-product-tooltip {
+  display: none;
+  position: absolute;
+  left: 0;
+  top: 100%;
+  z-index: 10;
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+  padding: 10px 14px;
+  font-size: 13px;
+  color: var(--sub);
+  line-height: 1.5;
+  width: 280px;
+  max-width: 80vw;
+  pointer-events: none;
+}
+.solutions-product-wrapper:hover .solutions-product-tooltip {
+  display: block;
+}
+
+/* ---- Heavy orange button (hover/active state) ---- */
+.btn-heavy-hover:hover {
+  background: var(--orange) !important;
+  color: white !important;
+  border-color: transparent !important;
+}
+
+/* ---- Footer ---- */
+.footer {
+  margin-top: 0;
+  border-top: 1px solid var(--border);
+  background: var(--muted);
+}
+.footer small {
+  color: #6a6a7a;
+  font-weight: 100;
+}
+
+/* ---- Responsive ---- */
+@media (max-width: 900px) {
+  :root { --masthead-h: 84px; }
+  .solutions-grid { grid-template-columns: 1fr 1fr; }
+  .h2 { font-size: 24px; }
+}
+
+@media (max-width: 768px) {
+  :root { --masthead-h: 72px; }
+  .container { padding: 16px; }
+  .h2 { font-size: 22px; }
+  .contact-grid { grid-template-columns: 1fr; }
+  .card { backdrop-filter: none; }
+}
+
+@media (max-width: 600px) {
+  .solutions-grid { grid-template-columns: 1fr; }
+}
+
+/* Mobile solutions page — stack category columns */
+@media (max-width: 768px) {
+  .solutions-category-grid {
+    grid-template-columns: 1fr !important;
+  }
+  .solutions-category-grid .solutions-dropdown-item {
+    font-size: 16px;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+  }
+}
+

@@ -22,3 +22,8 @@ desktop.ini
 *.pyo
 *.pyd
 dist/
+
+# website (REQ-592/593) build artifacts
+website/node_modules/
+website/out/
+website/.next/

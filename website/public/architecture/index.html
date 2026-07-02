@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Architecture - TestRobin</title>
+  <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
+  <link rel="icon" href="/assets/icon-32.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Lato:wght@100;300;400;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/architecture/styles.css?v=5">
+</head>
+<body>
+<div class="container">
+  <div class="pd-page">
+
+    <!-- Header -->
+    <div class="pd-header">
+      <a href="https://testrobin.ai" class="pd-logo-link" aria-label="TestRobin — go to the live app">
+        <img src="/assets/logo.png" alt="TestRobin" class="pd-logo">
+      </a>
+      <p class="pd-eyebrow">Architecture reference</p>
+    </div>
+
+    <!-- Hero — one clean sentence, engine-first -->
+    <p class="pd-hero">
+      TestRobin is an AI test-execution engine &mdash; you write a test in plain English, and an
+      autonomous agent drives a real browser based on vision only. After execution,
+      it produces a step-by-step evidence record as a PDF.
+    </p>
+
+    <!-- High-level overview diagram — VERBATIM design export (REQ-589, 2026-06-29): TestRobin as a client of the linked ColdVault box. -->
+    <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: TestRobin is a client of ColdVault. A user writes a plain-English test; inside the TestRobin engine on AWS an AI agent runs an ACT then VERIFY loop, driving a headless browser by vision against the target web app and producing a tamper-evident SHA-256 PDF evidence report; all inference routes to ColdVault confidential AI inference on Google Cloud Platform.">
+      <svg viewBox="0 8 800 248" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
+        <!-- User (external, left upper) -->
+        <rect x="24" y="44" width="150" height="60" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">User</text>
+        <text x="99" y="87" text-anchor="middle" font-size="11" fill="#7a818c">writes test · gets PDF</text>
+
+        <!-- Target web app (external, left middle) -->
+        <rect x="24" y="108" width="150" height="60" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="134" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Target web app</text>
+        <text x="99" y="150" text-anchor="middle" font-size="11" fill="#7a818c">system under test</text>
+
+        <!-- Test Evidence (external, left lower) -->
+        <rect x="24" y="172" width="150" height="64" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="192" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Test Evidence</text>
+        <text x="99" y="207" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Report in PDF</text>
+        <text x="99" y="223" text-anchor="middle" font-size="9.5" fill="#7a818c">SHA-256 · tamper-evident</text>
+
+        <!-- TestRobin container -->
+        <rect x="212" y="20" width="372" height="222" rx="14" fill="rgba(12,65,205,0.02)" stroke="rgb(157,180,234)" stroke-width="1.4"></rect>
+        <text x="230" y="40" font-size="15" font-weight="700" fill="#000055">TestRobin</text>
+        <text x="312" y="40" font-size="11" fill="#7a818c">on AWS platform</text>
+
+        <!-- Plain-English (top-left inside) -->
+        <rect x="230" y="48" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Test script</text>
+        <text x="305" y="90" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">in plain English</text>
+
+        <!-- Headless (mid-left inside) -->
+        <rect x="230" y="112" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="134" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Headless browser</text>
+        <text x="305" y="151" text-anchor="middle" font-size="10.5" fill="#7a818c">Playwright · by sight</text>
+
+        <!-- AI Agent (hero, tall right) -->
+        <rect x="404" y="48" width="160" height="180" rx="12" fill="rgba(12,65,205,0.06)" stroke="rgb(157,180,234)" stroke-width="1.6"></rect>
+        <text x="484" y="132" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
+        <text x="484" y="154" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c41cd">Act → Verify</text>
+        <text x="484" y="172" text-anchor="middle" font-size="10.5" fill="#7a818c">vision only · no DOM/selectors</text>
+
+        <!-- Client — TestRobin -->
+        <line x1="174" y1="74" x2="230" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- Plain-English — AI Agent -->
+        <line x1="380" y1="74" x2="404" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — Headless -->
+        <line x1="380" y1="138" x2="404" y2="138" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — Test Evidence (external output) -->
+        <line x1="174" y1="204" x2="404" y2="204" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- Headless — Target -->
+        <line x1="174" y1="138" x2="230" y2="138" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — ColdVault -->
+        <line x1="564" y1="138" x2="622" y2="138" stroke="#0c41cd" stroke-width="1.6"></line>
+
+        <!-- ColdVault (external, gray, narrower) -->
+        <a class="cv-link" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer">
+          <rect class="cv-box" x="622" y="20" width="135" height="222" rx="14" fill="#fafbfc" stroke="#d8dbe2" stroke-width="1.2"></rect>
+          <g transform="translate(642,86)"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></g>
+          <text x="664" y="100" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
+          <text x="689" y="136" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
+          <text x="689" y="152" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
+          <!-- MUST stay before .cv-cta in source order: SVG paints in document order, so this
+               button background needs to render BEHIND the text it surrounds on hover. -->
+          <g class="cv-hover-btn"><rect x="627" y="186" width="125" height="28" rx="7" fill="#e75a1e"></rect></g>
+          <text class="cv-cta" x="689" y="204" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
+        </a>
+      </svg>
+    </div>
+
+    <!-- Hero cards — two key architecture properties -->
+    <div class="pd-cards">
+      <a href="#grounding" class="pd-card" data-target="grounding">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/><circle cx="12" cy="12" r="2"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Vision-only execution</h4>
+          <p class="pd-card-summary">The agent locates elements exclusively by looking at the screen. UI changes to the application under test are far less likely to break the test.</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+
+      <a href="#execution" class="pd-card" data-target="execution">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">Plain English in, qualified GxP report out</h4>
+          <p class="pd-card-summary">A test is written in natural language; the AI runs the execution and produces a qualified, tamper-evident GxP evidence report (PDF).</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+    </div>
+
+    <!-- Launch CTA (mirrors architecture.coldvault.ai) -->
+    <p style="margin:26px 0 8px"><a class="button" href="https://testrobin.ai" target="_blank" rel="noopener noreferrer">Launch TestRobin &rarr;</a></p>
+
+    <!-- Detail sections (revealed on card click) -->
+    <div class="pd-hidden-until-reveal">
+
+      <section class="pd-section" id="grounding">
+        <h2>Grounding &mdash; the agent locates by sight, through a grid</h2>
+        <p>
+          The agent works from the rendered screenshot &mdash; the same pixels a human sees
+          &mdash; and locates elements by sight, not by CSS/XPath selectors, IDs or DOM queries.
+          Targeting is done by looking. The architectural payoff is durability: a refactor that renames a class,
+          reshuffles the markup or swaps a component framework is far less likely to break the test,
+          because the test was never bound to the markup in the first place.
+        </p>
+        <p>
+          Locating happens on a two-level grid. A continuous grid is drawn over the screenshot
+          and the model names the cell &mdash; the column from the header tile, the row from the row tile; then a
+          finer grid is drawn over just that cell and the model picks the precise spot. The hardest case &mdash; a
+          dense matrix form (a severity&times;likelihood grid of checkboxes, columns scrolled off
+          the top) &mdash; is exactly the one this method is built to nail; it is the signature capability.
+        </p>
+      </section>
+
+      <section class="pd-section" id="execution">
+        <h2>Authoring &amp; execution &mdash; plain English, compiled, then a two-phase loop</h2>
+        <p>
+          Tests are written in plain English. A compiler turns those
+          natural-language steps into structured, executable steps. Steps name a value and a target
+          <em>semantically</em> &mdash; &ldquo;Click <em>Rarely</em> for the DCA question&rdquo; &mdash; never an
+          ordinal position (&ldquo;the third checkbox&rdquo;), so a test survives columns being added or reordered.
+        </p>
+        <p>
+          The agent then runs each step in a two-phase loop: ACT (ground the
+          target, then click / type / select) followed by VERIFY (confirm the page actually
+          changed the way the step intended). It does not advance on an unverified step &mdash; a step that didn&rsquo;t
+          take effect is a failed step, not a silently-skipped one.
+        </p>
+      </section>
+
+      <section class="pd-section" id="execution-model">
+        <h2>Execution model &mdash; headless by default, your browser optionally</h2>
+        <p>
+          By default the agent drives a server-side headless Chromium &mdash; no setup, runs
+          anywhere. Optionally it can drive the user&rsquo;s own browser through a Chrome extension,
+          for flows that need an already-authenticated session. A run is a long-lived background task
+          streamed live to the dashboard, so you watch it execute step by step instead of waiting for a
+          verdict at the end.
+        </p>
+      </section>
+
+      <section class="pd-section" id="state">
+        <h2>State &mdash; runs and evidence are persisted</h2>
+        <p>
+          A run streams from memory while it executes and is written through to a relational store
+          (PostgreSQL): runs, steps, traces and the evidence record. A finished run&rsquo;s evidence is durable and
+          re-openable &mdash; the live view and the permanent record are the same data, captured once.
+        </p>
+      </section>
+
+      <section class="pd-section" id="implementation">
+        <h2>Implementation details</h2>
+        <p>
+          These are the concrete bindings of the architecture above &mdash; the hosting, browser, intelligence and
+          packaging. They are swappable implementation choices, not the architecture.
+        </p>
+        <div class="impl-grid">
+          <div class="impl-item"><strong>Hosting</strong><span>AWS &mdash; a managed serverless container (ECS Fargate, ARM/Graviton) behind an application load balancer</span></div>
+          <div class="impl-item"><strong>Browser</strong><span>Headless Chromium via Playwright</span></div>
+          <div class="impl-item"><strong>Intelligence</strong><span>Model-agnostic inference via the ColdVault Platform &mdash; an external HTTPS call, no model weights in the engine</span></div>
+          <div class="impl-item"><strong>Data</strong><span>Managed PostgreSQL for runs, traces and evidence</span></div>
+        </div>
+
+        <h3 class="pd-detail-head" style="text-align:center;margin:54px 0 24px;font-size:22px;font-weight:700;color:var(--navy);letter-spacing:-.01em">Detailed TestRobin topology</h3>
+        <!-- Detailed topology — borderless vertical flow; fits the column, no horizontal scroll (REQ-589 redesign) -->
+        <div class="arch-diagram arch-diagram--detail" role="group" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS, then CloudFront caching with AWS WAF and AWS Shield protection, then an application load balancer (ALB) terminating TLS — reaching the client zone (user browser, dashboard, optional extension) and the single-container AWS Fargate platform (JWT auth, FastAPI backend, the centerpiece AI agent driving a headless Chromium browser by sight, and a Build and Ops row of ECR images, IAM access and CloudWatch); outputs a tamper-evident PDF evidence report; drives the external target web app under test; all model inference routes to the external ColdVault Platform; state persists in PostgreSQL and a trace store.">
+          <div style="max-width:1070px;margin:0 auto">
+
+      <!-- client -->
+      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:15px">
+        <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">User <span style="font-weight:400;color:#7a818c">browser-side</span></div>
+        <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">User Browser</span><span style="font-size:16px;color:#555;white-space:nowrap">dashboard</span></div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Test Dashboard</span></div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Browser Extension</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;padding:2px 0">
+        <div style="flex-shrink:0;width:141px"></div>
+        <div style="flex:1;position:relative;text-align:center">
+          <span style="color:#0c41cd;font-size:21px;line-height:1">↓</span>
+          <span style="position:absolute;left:calc(50% + 16px);top:50%;transform:translateY(-50%);font-size:14px;font-weight:700;color:#0c41cd;white-space:nowrap">HTTPS</span>
+        </div>
+      </div>
+
+      <!-- AWS ingress -->
+      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:15px">
+        <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">AWS edge <span style="font-weight:400;color:#7a818c">· ingress</span></div>
+        <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Route 53</span><span style="font-size:16px;color:#555;white-space:nowrap">DNS resolution</span></div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">CloudFront</span><svg width="12.5" height="15.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
+              <span style="font-size:16px;color:#555;white-space:nowrap">caching</span>
+            </div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS WAF</span><span style="font-size:16px;color:#555;white-space:nowrap">attack traffic</span></div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AWS Shield</span><span style="font-size:16px;color:#555;white-space:nowrap">DDoS protection</span></div>
+          </div>
+          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+            <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:5px;flex-shrink:0"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">ALB</span><svg width="12.5" height="15.5" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg></div>
+              <span style="font-size:16px;color:#555;white-space:nowrap">TLS termination</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;padding:2px 0">
+        <div style="flex-shrink:0;width:141px"></div>
+        <div style="flex:1;text-align:center;color:#0c41cd;font-size:21px;line-height:1">↓</div>
+      </div>
+
+      <!-- TestRobin (narrowed) + right-side connections -->
+      <div style="display:flex;gap:15px;align-items:stretch">
+        <div style="flex:1;min-width:0;background:rgba(12,65,205,0.02);border:1px solid rgb(157,180,234);border-radius:18px;padding:10px 18px 12px">
+        <div style="font-size:21px;font-weight:700;color:#000055">TestRobin<span style="font-size:16px;font-weight:400;color:#7a818c;margin-left:10px">on AWS Fargate (ARM)</span></div>
+
+        <!-- backend services -->
+        <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:15px">
+          <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">Backend services</div>
+          <div style="flex:1;display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Auth · JWT</span><span style="font-size:16px;color:#555;white-space:nowrap">login</span></div>
+            </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">FastAPI Backend</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- execution loop -->
+        <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px">
+          <div style="font-size:15px;font-weight:700;color:#5b6b8a">Execution loop · the centerpiece</div>
+          <div style="display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);column-gap:10px;row-gap:8px;align-items:center;margin-top:6px">
+            <div style="grid-column:1;grid-row:1 / span 2;align-self:stretch;background:rgba(12,65,205,0.06);border:1.5px solid #0c41cd;border-radius:13px;padding:10px 16px;display:flex;flex-direction:column;justify-content:center">
+              <div style="font-size:14px;font-weight:700;letter-spacing:.4px;color:#0c41cd">Agent · vision grounding</div>
+              <div style="font-size:24px;font-weight:700;color:#000055;margin-top:3px">AI Agent</div>
+              <div style="font-size:15px;color:#555;margin-top:3px">vision only · no DOM/selectors</div>
+            </div>
+            <div style="grid-column:2;grid-row:1;font-size:16px;font-weight:700;color:#0c41cd;text-align:center">→</div>
+            <div style="grid-column:3;grid-row:1;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Test Report</div>
+            </div>
+            <div style="grid-column:2;grid-row:2;display:flex;flex-direction:column;gap:4px;font-size:14px;font-weight:700;color:#0c41cd;white-space:nowrap;text-align:center">
+              <span>Act →</span>
+              <span>← Verify</span>
+            </div>
+            <div style="grid-column:3;grid-row:2;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Headless Browser</div>
+              <div style="font-size:15px;color:#555;margin-top:3px">Playwright · drives by sight</div>
+            </div>
+          </div>
+          <div style="font-size:14.5px;color:#7a818c;margin-top:8px">Act — click / type into the page · Verify — fresh screenshot — no step advances until verified.</div>
+          </div>
+
+          <!-- Build & Ops -->
+          <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px;display:flex;align-items:center;gap:15px">
+            <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">Build &amp; Ops</div>
+            <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">ECR</span><span style="font-size:16px;color:#555;white-space:nowrap">images</span></div>
+              </div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">IAM</span><span style="font-size:16px;color:#555;white-space:nowrap">access</span></div>
+              </div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">CloudWatch</span>
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- Right side: PDF report is an output · Target Web App is the system under test, not an output -->
+        <div style="flex-shrink:0;width:294px;display:flex;flex-direction:column;gap:8px">
+          <div style="display:flex;align-items:center;gap:8px;margin-top:118px">
+            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">→</div>
+            <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">PDF Test Evidence Report</div>
+              <div style="font-size:15px;color:#555;margin-top:2px">SHA-256 · ALCOA+</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px">
+            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">↔</div>
+            <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Target Web App</div>
+              <div style="font-size:15px;color:#555;margin-top:2px">driven by sight</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div style="display:flex;gap:15px;padding:3px 0">
+        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px">
+          <div style="text-align:center;color:#0c41cd;font-size:20px;line-height:1">↓</div>
+          <div style="text-align:center;color:#0c41cd;font-size:20px;line-height:1">↓</div>
+        </div>
+        <div style="flex-shrink:0;width:294px"></div>
+      </div>
+
+      <!-- AI inference / State (below TestRobin) -->
+      <div style="display:flex;gap:15px">
+        <div style="flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;align-items:start">
+          <!-- AI inference -->
+          <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 14px;display:flex;align-items:center;gap:10px">
+            <div style="flex-shrink:0;width:80px;font-size:14px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI inference</div>
+            <div style="flex:1">
+              <a class="cv-link-html" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer" style="display:block;text-decoration:none;background:#fafbfc;border:1px solid #d8dbe2;border-radius:12px;padding:8px 12px;transition:border-color .15s">
+                <div style="display:flex;align-items:center;gap:7px"><svg width="17.5" height="22" viewBox="-1 -2 16 20" style="flex-shrink:0;display:block" aria-hidden="true"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></svg><span style="font-size:17.5px;font-weight:700;color:#7a818c">ColdVault</span></div><div class="cv-cta-html" style="font-size:14px;font-weight:700;color:#7a818c;margin-top:3px">View architecture →</div>
+              </a>
+            </div>
+          </div>
+          <!-- State -->
+          <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 14px;display:flex;align-items:center;gap:10px">
+            <div style="flex-shrink:0;width:80px;font-size:14px;font-weight:700;color:#5b6b8a;line-height:1.25">State</div>
+            <div style="flex:1;display:flex;flex-direction:column;gap:8px">
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:17px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">PostgreSQL</span><span style="font-size:15.5px;color:#555;white-space:nowrap">runs · steps</span></div>
+              </div>
+              <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+                <div style="display:flex;align-items:baseline;gap:8px;flex-wrap:wrap"><span style="font-size:17px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Trace store</span><span style="font-size:15.5px;color:#555;white-space:nowrap">JSONL · PDF</span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div style="flex-shrink:0;width:294px"></div>
+      </div>
+
+
+    </div>
+        </div>
+      </section>
+
+    </div>
+
+  </div>
+</div>
+<script src="/architecture/app.js?v=1"></script>
+</body>
+</html>
