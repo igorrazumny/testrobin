@@ -31,6 +31,7 @@ echo "bundle: $(du -h "$ZIP" | cut -f1) from website/out"
 read -r JOB_ID UPLOAD_URL < <(aws amplify create-deployment --region "$REGION" \
   --app-id "$APP_ID" --branch-name "$BRANCH" \
   --query "[jobId, zipUploadUrl]" --output text)
+{ [ -n "${JOB_ID:-}" ] && [ "$JOB_ID" != "None" ] && [ -n "${UPLOAD_URL:-}" ] && [ "$UPLOAD_URL" != "None" ]; } || { echo "ERROR: create-deployment returned empty jobId/uploadUrl" >&2; exit 1; }
 curl -sf -X PUT -H "Content-Type: application/zip" --upload-file "$ZIP" "$UPLOAD_URL"
 aws amplify start-deployment --region "$REGION" \
   --app-id "$APP_ID" --branch-name "$BRANCH" --job-id "$JOB_ID" >/dev/null
