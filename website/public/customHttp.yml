@@ -1,0 +1,16 @@
+# Amplify custom headers (REQ-592 criterion 8): explicit revalidation on the
+# un-hashed architecture assets (the documented stale-CSS bug class) and
+# long-cache on Next's content-hashed bundles.
+customHeaders:
+  - pattern: "/architecture/*"
+    headers:
+      - key: Cache-Control
+        value: "no-cache, must-revalidate"
+  - pattern: "/_next/static/**"
+    headers:
+      - key: Cache-Control
+        value: "public, max-age=31536000, immutable"
+  - pattern: "**/*.html"
+    headers:
+      - key: Cache-Control
+        value: "no-cache, must-revalidate"

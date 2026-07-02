@@ -39,6 +39,7 @@ export default function ContactForm() {
     try {
       let recaptchaToken = "";
       if (window.grecaptcha) {
+        await new Promise<void>((r) => window.grecaptcha!.ready(r));
         recaptchaToken = await window.grecaptcha.execute(RECAPTCHA_SITE_KEY, {
           action: "contact",
         });
@@ -81,6 +82,11 @@ export default function ContactForm() {
       >
         {status === "sending" ? "Sending…" : "Send message"}
       </button>
+      <p className="text-[13px] leading-[1.5] text-[#8a90a0]">
+        This site is protected by reCAPTCHA and the Google{" "}
+        <a href="https://policies.google.com/privacy" className="underline" target="_blank" rel="noopener noreferrer">Privacy Policy</a>{" "}and{" "}
+        <a href="https://policies.google.com/terms" className="underline" target="_blank" rel="noopener noreferrer">Terms of Service</a>{" "}apply.
+      </p>
       <p role="status" className="text-[16px] text-[#555555] min-h-[24px]">
         {status === "sent" && "Thanks — your message is on its way. We'll get back to you."}
         {status === "error" && "Something went wrong sending your message — please try again."}

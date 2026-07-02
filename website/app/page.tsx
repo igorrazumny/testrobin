@@ -14,7 +14,7 @@ export default function Home() {
         </p>
         <div className="mt-8 flex gap-4">
           <a
-            href="/documentation"
+            href="/documentation/"
             className="px-5 py-3 rounded-xl border border-black/10 text-[19px] text-[#555555] transition-all hover:bg-[#e75a1e] hover:border-[#e75a1e] hover:text-white hover:shadow-lg"
           >
             See the architecture &rarr;

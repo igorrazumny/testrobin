@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Deploy the static website (website/out) to AWS Amplify Hosting (REQ-592).
 # Git-less CLI deploy: create-deployment -> upload zip -> start-deployment,
-# then poll the job and verify the served content hash. Fail-loud everywhere.
+# poll the job (fail fast on FAILED/CANCELLED), then verify every critical
+# route serves 200 and the served index matches the local build. Fail-loud.
 set -euo pipefail
 
 APP_NAME="testrobin-website"
@@ -12,11 +13,18 @@ OUT="$ROOT/website/out"
 
 [ -d "$OUT" ] || { echo "ERROR: $OUT missing — run 'npm run build' in website/ first" >&2; exit 1; }
 
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+ZIP="$WORK/site.zip"
+
+# portable sha256
+if command -v sha256sum >/dev/null 2>&1; then SHA() { sha256sum "$1" | cut -d' ' -f1; }
+else SHA() { shasum -a 256 "$1" | cut -d' ' -f1; }; fi
+
 APP_ID=$(aws amplify list-apps --region "$REGION" \
   --query "apps[?name=='$APP_NAME'].appId | [0]" --output text)
-[ "$APP_ID" != "None" ] && [ -n "$APP_ID" ] || { echo "ERROR: Amplify app '$APP_NAME' not found — create it once via setup (see OPERATIONS.md)" >&2; exit 1; }
+{ [ "$APP_ID" != "None" ] && [ -n "$APP_ID" ]; } || { echo "ERROR: Amplify app '$APP_NAME' not found — one-time setup in OPERATIONS.md" >&2; exit 1; }
 
-ZIP=$(mktemp -t trweb).zip
 ( cd "$OUT" && zip -qr "$ZIP" . )
 echo "bundle: $(du -h "$ZIP" | cut -f1) from website/out"
 
@@ -27,25 +35,29 @@ curl -sf -X PUT -H "Content-Type: application/zip" --upload-file "$ZIP" "$UPLOAD
 aws amplify start-deployment --region "$REGION" \
   --app-id "$APP_ID" --branch-name "$BRANCH" --job-id "$JOB_ID" >/dev/null
 
-for i in $(seq 1 60); do
+STATUS=""
+for _ in $(seq 1 60); do
   STATUS=$(aws amplify get-job --region "$REGION" --app-id "$APP_ID" \
     --branch-name "$BRANCH" --job-id "$JOB_ID" \
-    --query "job.summary.status" --output text)
-  [ "$STATUS" = "SUCCEED" ] && break
-  [ "$STATUS" = "FAILED" ] && { echo "ERROR: Amplify job $JOB_ID FAILED" >&2; exit 1; }
+    --query "job.summary.status" --output text) || { echo "ERROR: get-job failed" >&2; exit 1; }
+  case "$STATUS" in
+    SUCCEED) break ;;
+    FAILED|CANCELLED) echo "ERROR: Amplify job $JOB_ID $STATUS" >&2; exit 1 ;;
+    ""|None) echo "ERROR: empty job status for $JOB_ID" >&2; exit 1 ;;
+  esac
   sleep 5
 done
-[ "$STATUS" = "SUCCEED" ] || { echo "ERROR: Amplify job $JOB_ID did not finish (last: $STATUS)" >&2; exit 1; }
+[ "$STATUS" = "SUCCEED" ] || { echo "ERROR: job $JOB_ID timed out (last: $STATUS)" >&2; exit 1; }
 
 DEFAULT_DOMAIN=$(aws amplify get-app --region "$REGION" --app-id "$APP_ID" \
   --query "app.defaultDomain" --output text)
 URL="https://$BRANCH.$DEFAULT_DOMAIN"
 
-# Post-deploy verification: 200 direct (no redirect) + content matches the local build.
-CODE=$(curl -s -o /tmp/trweb_live.html -w "%{http_code}" "$URL/")
-[ "$CODE" = "200" ] || { echo "ERROR: $URL/ returned $CODE (expected 200, no redirect)" >&2; exit 1; }
-LOCAL_HASH=$(shasum -a 256 "$OUT/index.html" | cut -d' ' -f1)
-LIVE_HASH=$(shasum -a 256 /tmp/trweb_live.html | cut -d' ' -f1)
-[ "$LOCAL_HASH" = "$LIVE_HASH" ] || { echo "ERROR: served index.html differs from the local build" >&2; exit 1; }
-rm -f "$ZIP"
-echo "Deployed + verified: $URL (job $JOB_ID, index hash match)"
+# Every critical route must serve 200 directly (no redirect) — REQ-592 c.1/c.3.
+for ROUTE in "/" "/documentation/" "/contact/" "/architecture/" "/robots.txt" "/sitemap.xml"; do
+  CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL$ROUTE")
+  [ "$CODE" = "200" ] || { echo "ERROR: $URL$ROUTE returned $CODE (expected 200)" >&2; exit 1; }
+done
+curl -s -o "$WORK/live_index.html" "$URL/"
+[ "$(SHA "$OUT/index.html")" = "$(SHA "$WORK/live_index.html")" ] || { echo "ERROR: served index differs from the local build" >&2; exit 1; }
+echo "Deployed + verified: $URL (job $JOB_ID; all routes 200; index hash match)"

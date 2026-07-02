@@ -4,8 +4,8 @@ import { usePathname } from "next/navigation";
 
 const links = [
   { href: "/", label: "Home" },
-  { href: "/documentation", label: "Documentation" },
-  { href: "/contact", label: "Contact" },
+  { href: "/documentation/", label: "Documentation" },
+  { href: "/contact/", label: "Contact" },
 ];
 
 export default function SiteNav() {
