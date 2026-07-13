@@ -1,5 +1,8 @@
 # TestRobin
 
+
+**Repo layout note:** `website/` is the static product website (REQ-592/593 — Next.js static export, deployed to AWS Amplify via `make deploy-website`), fully independent of the application deploy (`deploy/aws/deploy-fargate.sh`).
+
 AI-powered test execution automation for regulated industries. Write test steps in plain English, TestRobin navigates web applications autonomously using AI vision (screenshot → coordinate clicking, model via the platform), executes actions, and verifies results. ALCOA+ evidence trail with before/after screenshots.
 
 ## Architecture
