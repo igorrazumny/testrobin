@@ -91,3 +91,77 @@ def test_coercion_then_save_trace_persists_failed(tmp_path, monkeypatch):
     assert run.to_dict()["status"] == "failed"
     path = traces.save_trace(run.to_dict())    # the downstream consumer
     assert path is not None and Path(path).exists()  # save_trace returns a path string
+
+
+# --- caller-level finalize path (REQ-485): persistence must run even
+#     when a preceding cleanup step raises, and must mirror FAILED to the DB ---
+
+def test_finalize_run_persists_trace_despite_record_finalize_raising(tmp_path, monkeypatch):
+    import backend.main as main
+    import backend.traces as traces
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    pushed = []
+    monkeypatch.setattr(main, "push_run_event", lambda rid: pushed.append(rid))
+
+    class _RaisingRecord:
+        def finalize(self):
+            raise RuntimeError("finalize boom")
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    run.ensure_terminal()                                  # finally step 1: -> FAILED
+    main._finalize_run(run, _RaisingRecord(), None, "r1")  # finally step 2: persist
+    # record.finalize() raised, yet the durable trace was still written as "failed"
+    day_files = list(tmp_path.glob("traces_*.jsonl"))
+    assert day_files, "save_trace must run even when record.finalize() raises"
+    assert '"status": "failed"' in day_files[0].read_text()
+    assert pushed == ["r1"]  # SSE notify still fired
+
+
+def test_finalize_run_mirrors_failed_status_to_db(tmp_path, monkeypatch):
+    import backend.main as main
+    import backend.traces as traces
+    import backend.db as db_mod
+    import backend.audit as audit_mod
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    class _FakeRow:
+        org_id = "org1"
+        status = None
+        result_summary = None
+
+    row = _FakeRow()
+    committed = {}
+
+    class _FakeQuery:
+        def filter_by(self, **_):
+            return self
+
+        def first(self):
+            return row
+
+    class _FakeDB:
+        def query(self, _model):
+            return _FakeQuery()
+
+        def commit(self):
+            committed["ok"] = True
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(db_mod, "use_db", lambda: True)
+    monkeypatch.setattr(db_mod, "get_db", lambda: iter([_FakeDB()]))
+    monkeypatch.setattr(audit_mod, "log_action", lambda *a, **k: None)
+
+    class _Record:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    run.ensure_terminal()
+    main._finalize_run(run, _Record(), "db-id-9", "r9")
+    assert row.status == "failed"       # DB row mirrored to the terminal status
+    assert committed.get("ok") is True  # commit actually happened
