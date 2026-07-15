@@ -122,12 +122,18 @@ class ExecutionRun:
         agent_execute_run (backend/agent_orchestrator.py) runs inside a bare
         try/finally with no top-level except, so an unhandled exception — or a
         SIGTERM / asyncio cancellation — skips the COMPLETED/ABORTED assignment
-        and leaves status == RUNNING. The caller's finally then persists that,
-        stranding the DB row as "running" forever. Coerce a still-live run to
-        the FAILED crash-terminal so every persistence path writes a terminal
-        state. COMPLETED / ABORTED and any existing status_message are kept.
+        and leaves status non-terminal (PENDING / RUNNING). The caller's finally
+        then persists that, stranding the DB row as "running" forever. Coerce a
+        still-live run to the FAILED crash-terminal so every persistence path
+        writes a terminal state. COMPLETED / ABORTED and any existing
+        status_message are kept.
+
+        Scope: this covers unhandled exceptions and graceful asyncio cancellation
+        (SIGTERM handled by the event loop). A HARD kill (SIGKILL / OOM) mid-write
+        can still strand a row — that durability gap is REQ-481's startup zombie
+        reconciliation, not this in-process guard.
         """
-        if self.status == RunStatus.RUNNING:
+        if self.status in (RunStatus.PENDING, RunStatus.RUNNING):
             self.status = RunStatus.FAILED
             self.status_message = self.status_message or (
                 "run ended without a terminal status (unhandled error or restart)"

@@ -1132,6 +1132,15 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
+            # REQ-485: coerce a still-live run to a terminal status as the VERY
+            # FIRST finally step — before any fallible cleanup (driver stop,
+            # record.finalize) that could raise and skip it. ensure_terminal() is
+            # an infallible in-memory mutation: a run left RUNNING/PENDING by an
+            # unhandled exception or a graceful cancellation becomes FAILED, so the
+            # persistence steps below (save_trace, the DB status mirror, the SSE
+            # finish) write a terminal state instead of stranding the row "running".
+            # COMPLETED/ABORTED are preserved.
+            run.ensure_terminal()
             # REQ-583: free the headless browser FIRST — the run is
             # over and the heavy Chromium process is needed for none of the
             # finalize side-effects below (incl. the up-to-15s narrative model
@@ -1160,12 +1169,6 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 surface_run_warnings(run, getattr(driver, "login_reason", None),
                                      getattr(driver, "walls", None))
             record.finalize()
-            # REQ-485: guarantee a terminal run status BEFORE anything below reads it
-            # (push_run_event, save_trace, the DB status mirror). An unhandled exception
-            # or SIGTERM/cancellation in agent_execute_run leaves run.status == RUNNING;
-            # persisting that strands the DB row as "running" forever. ensure_terminal()
-            # coerces a still-RUNNING run to FAILED, leaving COMPLETED/ABORTED untouched.
-            run.ensure_terminal()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
             # this push would stall the dashboard's "running" spinner for that whole time.
