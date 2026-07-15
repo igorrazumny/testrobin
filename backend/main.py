@@ -939,62 +939,67 @@ class StartRunRequest(BaseModel):
     headless: bool = False  # REQ-583: drive a server-side Playwright browser (no extension)
 
 
+def _mirror_run_status_to_db(run, db_run_id):
+    """REQ-485/REQ-582: mirror the terminal status (+ crash reason) to the DB so a
+    refresh sees the real outcome, never a stale "running"."""
+    if not db_run_id:
+        return
+    from backend.db import use_db, get_db
+    if not use_db():
+        return
+    from backend.db.models import Run as RunModel
+    db = next(get_db())
+    try:
+        db_run = db.query(RunModel).filter_by(id=db_run_id).first()
+        if db_run:
+            db_run.status = run.status.value
+            # REQ-485: the Run table has no status_message column, so
+            # carry the crash reason in result_summary (JSON) — the DB tier keeps
+            # the diagnostic context, not just the trace.
+            summary = run._summary()
+            if run.status_message:
+                summary = {**summary, "status_message": run.status_message}
+            db_run.result_summary = summary
+            db.commit()
+        # NOTE (REQ-485): log_action fires even when db_run
+        # is None (org_id=None). Behavior preserved.
+        from backend.audit import log_action
+        log_action(db, db_run.org_id if db_run else None, None,
+                   "complete_run", "run", db_run_id,
+                   detail={"status": run.status.value})
+    finally:
+        db.close()
+
+
 def _finalize_run(run, record, db_run_id, run_id):
     """REQ-485/REQ-582: durably finalize a run's terminal status.
 
-    Called from the run task's ``finally`` AFTER ``run.ensure_terminal()`` has
-    set a terminal status. Extracted from the inline finally for testability
-    (test_req485) and so that EVERY step is INDEPENDENTLY guarded: a failure in
-    any one — including ``record.finalize()`` (REQ-485: the one step
-    that used to be unguarded) — can never skip the durable trace persistence or
-    the DB status mirror. That guard chain guarantees a cleanup failure never
-    SKIPS persistence. (A transient DB *write* failure is logged and left to
-    REQ-484 DB-write resilience — this guard prioritizes not masking the run
-    outcome over retrying, so a failed commit can still leave the row at its
-    prior value; that residual case is REQ-481/REQ-484, not REQ-485.)
+    Called AFTER ``run.ensure_terminal()`` has set a terminal status. Runs EVERY
+    persistence step even if a prior step raises — INCLUDING a ``BaseException``
+    (``SystemExit`` / ``KeyboardInterrupt`` / an explicitly-raised
+    ``CancelledError``, REQ-485): an ordinary error is logged and swallowed;
+    a ``BaseException`` is logged, the remaining steps still run, and it is
+    re-raised at the end so the fatal signal is not itself swallowed. (A transient
+    DB *write* failure is left to REQ-484; a hard kill is REQ-481 — neither masked.)
     """
-    try:
-        record.finalize()
-    except Exception as _exc:  # noqa: BLE001 — REQ-485: a finalize failure must not skip persistence
-        logger.error("REQ-485 record.finalize failed, persisting anyway: %s", _exc, exc_info=True)
-    # REQ-040: notify SSE subscribers FIRST so the live UI flips to done immediately.
-    try:
-        push_run_event(run_id)
-    except Exception as _exc:  # noqa: BLE001 — a notify failure must not block persistence
-        logger.warning("REQ-040 push_run_event failed: %s", _exc, exc_info=True)
-    # REQ-582: persist the durable run trace (before the narrative window).
-    try:
-        save_trace(run.to_dict())
-    except Exception as _exc:  # noqa: BLE001 — log loudly but still run the DB step
-        logger.error("REQ-582 save_trace failed: %s", _exc, exc_info=True)
-    # REQ-582/REQ-485: mirror the terminal status to the DB so a refresh sees the
-    # real outcome, never a stale "running".
-    if db_run_id:
+    pending_base = None
+
+    def _step(label, fn):
+        nonlocal pending_base
         try:
-            from backend.db import use_db, get_db
-            if use_db():
-                from backend.db.models import Run as RunModel
-                db = next(get_db())
-                try:
-                    db_run = db.query(RunModel).filter_by(id=db_run_id).first()
-                    if db_run:
-                        db_run.status = run.status.value
-                        # REQ-485: the Run table has no status_message
-                        # column, so carry the crash reason in result_summary (JSON)
-                        # — the DB tier keeps the diagnostic context, not just the trace.
-                        summary = run._summary()
-                        if run.status_message:
-                            summary = {**summary, "status_message": run.status_message}
-                        db_run.result_summary = summary
-                        db.commit()
-                    from backend.audit import log_action
-                    log_action(db, db_run.org_id if db_run else None, None,
-                               "complete_run", "run", db_run_id,
-                               detail={"status": run.status.value})
-                finally:
-                    db.close()
-        except Exception as _db_exc:  # noqa: BLE001 — status mirror must not mask the run outcome
-            logger.warning("REQ-582 DB status update failed: %s", _db_exc, exc_info=True)
+            fn()
+        except Exception as exc:  # noqa: BLE001 — ordinary failure: log, keep persisting
+            logger.error("REQ-485 finalize step %s failed: %s", label, exc, exc_info=True)
+        except BaseException as exc:  # noqa: BLE001 — run remaining steps, then re-raise
+            logger.error("REQ-485 finalize step %s raised %r", label, exc, exc_info=True)
+            pending_base = pending_base or exc
+
+    _step("record.finalize", record.finalize)
+    _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
+    _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
+    _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    if pending_base is not None:
+        raise pending_base
 
 
 async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):

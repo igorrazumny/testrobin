@@ -227,3 +227,54 @@ def test_teardown_finalize_persists_when_driver_stop_raises(tmp_path, monkeypatc
     assert run.status == RunStatus.FAILED
     files = list(tmp_path.glob("traces_*.jsonl"))
     assert files and '"status": "failed"' in files[0].read_text()
+
+
+def test_finalize_run_persists_when_a_step_raises_baseexception(tmp_path, monkeypatch):
+    # REQ-485: a sync step raising a BaseException (e.g. record.finalize
+    # -> KeyboardInterrupt/SystemExit) must still run the remaining persistence,
+    # then re-raise so the fatal signal is not swallowed.
+    import backend.main as main
+    import backend.traces as traces
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    class _BaseRaisingRecord:
+        def finalize(self):
+            raise KeyboardInterrupt("boom")  # a BaseException, NOT an Exception
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    run.ensure_terminal()
+    with pytest.raises(KeyboardInterrupt):
+        main._finalize_run(run, _BaseRaisingRecord(), None, "rB")
+    # despite the BaseException in the first step, the trace was still persisted
+    files = list(tmp_path.glob("traces_*.jsonl"))
+    assert files and '"status": "failed"' in files[0].read_text()
+
+
+def test_teardown_finalize_preserves_completed_run(tmp_path, monkeypatch):
+    # happy path (REQ-485): a COMPLETED run passes through unchanged.
+    import backend.main as main
+    import backend.traces as traces
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    class _OKDriver:
+        login_reason = None
+        walls = None
+
+        async def stop(self):
+            pass
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.COMPLETED
+    run.status_message = "All steps passed"
+    asyncio.run(main._teardown_and_finalize(run, _OKDriver(), _Rec(), None, "rOK"))
+    assert run.status == RunStatus.COMPLETED          # not altered by finalize
+    assert run.status_message == "All steps passed"   # not altered
+    files = list(tmp_path.glob("traces_*.jsonl"))
+    assert files and '"status": "completed"' in files[0].read_text()
