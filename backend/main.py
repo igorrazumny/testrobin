@@ -947,8 +947,11 @@ def _finalize_run(run, record, db_run_id, run_id):
     (test_req485) and so that EVERY step is INDEPENDENTLY guarded: a failure in
     any one — including ``record.finalize()`` (REQ-485: the one step
     that used to be unguarded) — can never skip the durable trace persistence or
-    the DB status mirror. That guard chain is what guarantees the DB never keeps
-    a crashed run at "running".
+    the DB status mirror. That guard chain guarantees a cleanup failure never
+    SKIPS persistence. (A transient DB *write* failure is logged and left to
+    REQ-484 DB-write resilience — this guard prioritizes not masking the run
+    outcome over retrying, so a failed commit can still leave the row at its
+    prior value; that residual case is REQ-481/REQ-484, not REQ-485.)
     """
     try:
         record.finalize()
@@ -976,7 +979,13 @@ def _finalize_run(run, record, db_run_id, run_id):
                     db_run = db.query(RunModel).filter_by(id=db_run_id).first()
                     if db_run:
                         db_run.status = run.status.value
-                        db_run.result_summary = run._summary()
+                        # REQ-485: the Run table has no status_message
+                        # column, so carry the crash reason in result_summary (JSON)
+                        # — the DB tier keeps the diagnostic context, not just the trace.
+                        summary = run._summary()
+                        if run.status_message:
+                            summary = {**summary, "status_message": run.status_message}
+                        db_run.result_summary = summary
                         db.commit()
                     from backend.audit import log_action
                     log_action(db, db_run.org_id if db_run else None, None,
@@ -986,6 +995,40 @@ def _finalize_run(run, record, db_run_id, run_id):
                     db.close()
         except Exception as _db_exc:  # noqa: BLE001 — status mirror must not mask the run outcome
             logger.warning("REQ-582 DB status update failed: %s", _db_exc, exc_info=True)
+
+
+async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
+    """REQ-485: coerce to a terminal status, then GUARANTEE durable persistence.
+
+    ensure_terminal() first sets the in-memory terminal status. The fallible
+    browser teardown (driver.stop) + warning-surfacing run inside a ``try`` whose
+    ``finally`` performs the (synchronous) persistence via _finalize_run() — so
+    persistence completes even when teardown RAISES or is CANCELLED.
+
+    Why the inner finally matters (REQ-485): asyncio.CancelledError — raised
+    on SIGTERM / task-cancel at an await point such as ``await driver.stop()`` — is
+    a BaseException, so a plain ``except Exception`` around driver.stop() does NOT
+    catch it. Without the inner finally, a cancellation mid-teardown would skip the
+    DB write and strand the row "running". _finalize_run() is synchronous, so once
+    the finally is entered it always runs to completion before the cancellation
+    (or teardown error) re-propagates.
+    """
+    run.ensure_terminal()
+    try:
+        if driver is not None:
+            # REQ-583: free the heavy Chromium process; guarded so a teardown
+            # error never masks the run outcome.
+            try:
+                await driver.stop()
+            except Exception as _exc:  # noqa: BLE001
+                logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
+            # REQ-586 No-Silent-Green: surface any structural wall the headless run
+            # hit as loud run-level warnings (pure/defensive; never raises).
+            from backend.headless_driver import surface_run_warnings
+            surface_run_warnings(run, getattr(driver, "login_reason", None),
+                                 getattr(driver, "walls", None))
+    finally:
+        _finalize_run(run, record, db_run_id, run_id)
 
 
 @app.post("/runs/start")
@@ -1189,39 +1232,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # persistence steps below (save_trace, the DB status mirror, the SSE
             # finish) write a terminal state instead of stranding the row "running".
             # COMPLETED/ABORTED are preserved.
-            run.ensure_terminal()
-            # REQ-583: free the headless browser FIRST — the run is
-            # over and the heavy Chromium process is needed for none of the
-            # finalize side-effects below (incl. the up-to-15s narrative model
-            # call). No-op for extension runs; guarded so a teardown error can
-            # never mask the run outcome.
-            if driver is not None:
-                try:
-                    await driver.stop()
-                except Exception as _exc:  # noqa: BLE001
-                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
-            # REQ-586 No-Silent-Green guardrail: surface any structural wall the
-            # headless run hit (a login page with no session; a popup/dialog/
-            # download it can't drive) as LOUD run-level warnings, so a headless
-            # run never looks like a clean green when it couldn't actually
-            # exercise the target. Read the driver's plain attributes (they
-            # survive stop()) and append BEFORE push_run_event/save_trace so the
-            # live UI and the durable trace both carry them. Fired regardless of
-            # run.status — a login wall poisons aborted/partial runs too. Each
-            # guard is best-effort; a warning must never block finalize.
-            if driver is not None:
-                # REQ-586: surface_run_warnings is pure +
-                # defensive — it never raises, appends a loud fallback if its own
-                # build step fails (the safety net stays loud), and tolerates a
-                # run rehydrated without a warnings list. Unit-tested directly.
-                from backend.headless_driver import surface_run_warnings
-                surface_run_warnings(run, getattr(driver, "login_reason", None),
-                                     getattr(driver, "walls", None))
-            # REQ-485/REQ-582: durably persist the (now-terminal) run status —
-            # extracted into _finalize_run() so every step (incl. record.finalize)
-            # is guarded and the path is unit-testable; no single failure can
-            # strand the row "running".
-            _finalize_run(run, record, _db_run_id, run_id)
+            # REQ-485: coerce to a terminal status + durably persist it, structured
+            # so persistence runs even if the browser teardown is CANCELLED
+            # (asyncio.CancelledError is a BaseException, so `except Exception` on
+            # driver.stop() would let it escape and skip the DB write -> a zombie
+            # "running" row). _teardown_and_finalize() runs the fallible teardown in
+            # a try whose inner `finally` performs the (synchronous) persistence,
+            # so it completes even through a cancelled or raising teardown.
+            await _teardown_and_finalize(run, driver, record, _db_run_id, run_id)
             # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
             # raises, bounded by its own timeout. An immediate report download gets the
             # deterministic fallback finalize() set; the richer narrative overwrites it seconds

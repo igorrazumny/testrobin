@@ -8,7 +8,10 @@ crash-terminal, leaving deliberate COMPLETED/ABORTED terminals (and any existing
 status_message) untouched.
 """
 
+import asyncio
 from pathlib import Path
+
+import pytest
 
 from backend.orchestrator import ExecutionRun, RunStatus
 
@@ -164,4 +167,63 @@ def test_finalize_run_mirrors_failed_status_to_db(tmp_path, monkeypatch):
     run.ensure_terminal()
     main._finalize_run(run, _Record(), "db-id-9", "r9")
     assert row.status == "failed"       # DB row mirrored to the terminal status
+    assert row.result_summary and row.result_summary.get("status_message")  # crash reason kept
     assert committed.get("ok") is True  # commit actually happened
+
+
+# --- the actual caller finally: persistence must survive a CANCELLED or raising
+#     teardown (REQ-485: asyncio.CancelledError is a BaseException) ---
+
+def test_teardown_finalize_persists_when_driver_stop_is_cancelled(tmp_path, monkeypatch):
+    import backend.main as main
+    import backend.traces as traces
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    class _CancellingDriver:
+        async def stop(self):
+            raise asyncio.CancelledError()
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+
+    async def _drive():
+        await main._teardown_and_finalize(run, _CancellingDriver(), _Rec(), None, "rC")
+
+    # the cancellation must still propagate (the task IS being cancelled)...
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(_drive())
+    # ...but persistence ran anyway: the run is FAILED and the trace is written
+    assert run.status == RunStatus.FAILED
+    files = list(tmp_path.glob("traces_*.jsonl"))
+    assert files and '"status": "failed"' in files[0].read_text()
+
+
+def test_teardown_finalize_persists_when_driver_stop_raises(tmp_path, monkeypatch):
+    import backend.main as main
+    import backend.traces as traces
+    monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    class _FailingDriver:
+        login_reason = None
+        walls = None
+
+        async def stop(self):
+            raise RuntimeError("stop boom")
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    # a regular teardown error is caught; no exception propagates, persistence runs
+    asyncio.run(main._teardown_and_finalize(run, _FailingDriver(), _Rec(), None, "rE"))
+    assert run.status == RunStatus.FAILED
+    files = list(tmp_path.glob("traces_*.jsonl"))
+    assert files and '"status": "failed"' in files[0].read_text()
