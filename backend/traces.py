@@ -27,8 +27,8 @@ def save_trace(run_dict: dict) -> str | None:
     run_id = run_dict.get("run_id", "unknown")
     status = run_dict.get("status", "unknown")
 
-    # Only save completed or aborted runs (not pending/running)
-    if status not in ("completed", "aborted"):
+    # Only save terminal runs (not pending/running). REQ-485: FAILED is terminal.
+    if status not in ("completed", "aborted", "failed"):
         return None
 
     try:

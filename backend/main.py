@@ -1160,6 +1160,12 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 surface_run_warnings(run, getattr(driver, "login_reason", None),
                                      getattr(driver, "walls", None))
             record.finalize()
+            # REQ-485: guarantee a terminal run status BEFORE anything below reads it
+            # (push_run_event, save_trace, the DB status mirror). An unhandled exception
+            # or SIGTERM/cancellation in agent_execute_run leaves run.status == RUNNING;
+            # persisting that strands the DB row as "running" forever. ensure_terminal()
+            # coerces a still-RUNNING run to FAILED, leaving COMPLETED/ABORTED untouched.
+            run.ensure_terminal()
             # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
             # done immediately. The narrative below is a ~2-15s model call; running it before
             # this push would stall the dashboard's "running" spinner for that whole time.
@@ -1420,7 +1426,7 @@ async def stream_run(run_id: str):
         # Initial snapshot — client gets full state without waiting for next event.
         snapshot = run.to_dict()
         yield f"data: {json.dumps(snapshot)}\n\n"
-        if snapshot.get("status") in ("completed", "aborted"):
+        if snapshot.get("status") in ("completed", "aborted", "failed"):  # REQ-485
             return  # already terminal; don't subscribe
 
         q = _run_event_queues.setdefault(run_id, asyncio.Queue())
@@ -1433,7 +1439,7 @@ async def stream_run(run_id: str):
                     yield ": keepalive\n\n"
                     continue
                 yield f"data: {json.dumps(event)}\n\n"
-                if event.get("status") in ("completed", "aborted"):
+                if event.get("status") in ("completed", "aborted", "failed"):  # REQ-485
                     break
         finally:
             # Best-effort: if no other consumers, drop the queue so the dict

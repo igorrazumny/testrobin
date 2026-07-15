@@ -26,6 +26,10 @@ class RunStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     ABORTED = "aborted"
+    # REQ-485: crash-terminal — a run that exited WITHOUT a normal terminal
+    # status (unhandled exception / SIGTERM / asyncio cancellation). Distinct
+    # from ABORTED, which is a deliberate user / guardrail / infra abort.
+    FAILED = "failed"
 
 
 class StepResult:
@@ -111,6 +115,23 @@ class ExecutionRun:
             "headless": getattr(self, "headless", False),
             "summary": self._summary(),
         }
+
+    def ensure_terminal(self) -> None:
+        """REQ-485: guarantee a terminal run status before persistence.
+
+        agent_execute_run (backend/agent_orchestrator.py) runs inside a bare
+        try/finally with no top-level except, so an unhandled exception — or a
+        SIGTERM / asyncio cancellation — skips the COMPLETED/ABORTED assignment
+        and leaves status == RUNNING. The caller's finally then persists that,
+        stranding the DB row as "running" forever. Coerce a still-live run to
+        the FAILED crash-terminal so every persistence path writes a terminal
+        state. COMPLETED / ABORTED and any existing status_message are kept.
+        """
+        if self.status == RunStatus.RUNNING:
+            self.status = RunStatus.FAILED
+            self.status_message = self.status_message or (
+                "run ended without a terminal status (unhandled error or restart)"
+            )
 
     def _summary(self) -> dict:
         passed = sum(1 for r in self.results if r.status == StepStatus.PASSED)
@@ -539,7 +560,8 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     # Evict oldest completed runs if at capacity
     if len(active_runs) >= MAX_ACTIVE_RUNS:
         done = [k for k, v in active_runs.items()
-                if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED)]
+                if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED,
+                                RunStatus.FAILED)]  # REQ-485: FAILED is terminal
         for k in done[:len(done) // 2 + 1]:
             del active_runs[k]
     run.abort_requested = False  # reset in case reusing run object
