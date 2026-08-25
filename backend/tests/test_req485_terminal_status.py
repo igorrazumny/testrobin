@@ -437,3 +437,41 @@ def test_sse_stream_breaks_when_event_status_becomes_failed():
     finally:
         orch.active_runs.pop("sse2", None)
         main._run_event_queues.pop("sse2", None)
+
+
+def test_teardown_finalize_flattens_nested_group_with_cancellation(monkeypatch):
+    # REQ-485 (edge): a teardown CANCELLATION intersecting a MULTI-fatal
+    # persistence group must produce ONE FLAT group carrying every signal — the
+    # nested persistence group is flattened, nothing swallowed.
+    import backend.main as main
+
+    def _boom_push(_rid):
+        raise SystemExit("push boom")
+
+    def _boom_save(_d):
+        raise KeyboardInterrupt("save boom")
+
+    monkeypatch.setattr(main, "push_run_event", _boom_push)   # persistence fatal #1
+    monkeypatch.setattr(main, "save_trace", _boom_save)       # persistence fatal #2
+    monkeypatch.setattr(main, "_mirror_run_status_to_db", lambda run, dbid: None)
+
+    class _CancellingDriver:
+        async def stop(self):
+            raise asyncio.CancelledError()                    # teardown fatal
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+
+    async def _drive():
+        await main._teardown_and_finalize(run, _CancellingDriver(), _Rec(), None, "r")
+
+    with pytest.raises(BaseExceptionGroup) as ei:
+        asyncio.run(_drive())
+    kinds = {type(e) for e in ei.value.exceptions}
+    assert asyncio.CancelledError in kinds and SystemExit in kinds and KeyboardInterrupt in kinds
+    # flattened — no nested group left inside
+    assert not any(isinstance(e, BaseExceptionGroup) for e in ei.value.exceptions)

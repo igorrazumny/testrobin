@@ -187,7 +187,7 @@ def _evict_terminal_runs_if_full():
     if len(active_runs) < MAX_ACTIVE_RUNS:
         return
     done = [k for k, v in active_runs.items()
-            if v.status.value in TERMINAL_STATUS_VALUES]
+            if run_status_is_terminal(v.status)]  # SSOT predicate (coerces the enum)
     for k in done[:len(done) // 2 + 1]:
         del active_runs[k]
 

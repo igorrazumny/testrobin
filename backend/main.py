@@ -1260,14 +1260,6 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
-            # REQ-485: coerce a still-live run to a terminal status as the VERY
-            # FIRST finally step — before any fallible cleanup (driver stop,
-            # record.finalize) that could raise and skip it. ensure_terminal() is
-            # an infallible in-memory mutation: a run left RUNNING/PENDING by an
-            # unhandled exception or a graceful cancellation becomes FAILED, so the
-            # persistence steps below (save_trace, the DB status mirror, the SSE
-            # finish) write a terminal state instead of stranding the row "running".
-            # COMPLETED/ABORTED are preserved.
             # REQ-485: coerce to a terminal status + durably persist it, structured
             # so persistence runs even if the browser teardown is CANCELLED
             # (asyncio.CancelledError is a BaseException, so `except Exception` on
@@ -1518,7 +1510,7 @@ async def stream_run(run_id: str):
 
     Yields a snapshot on connect, then a snapshot every time
     _on_step_complete pushes one. Closes when status reaches a terminal
-    value (completed | aborted). Polling stays as fallback in the
+    value (completed | aborted | failed). Polling stays as fallback in the
     dashboard, so a failed SSE connection is not user-visible.
     """
     return StreamingResponse(
