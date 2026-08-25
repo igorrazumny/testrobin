@@ -390,3 +390,50 @@ def test_failed_run_is_evicted_when_active_runs_full():
     finally:
         orch.active_runs.clear()
         orch.active_runs.update(saved)
+
+
+def test_run_status_is_terminal_accepts_enum_member():
+    # REQ-485: passing the enum (not .value) must NOT silently read as non-terminal
+    from backend.orchestrator import run_status_is_terminal
+    assert run_status_is_terminal(RunStatus.FAILED)
+    assert run_status_is_terminal(RunStatus.COMPLETED)
+    assert run_status_is_terminal(RunStatus.ABORTED)
+    assert not run_status_is_terminal(RunStatus.RUNNING)
+
+
+def test_sse_stream_stops_immediately_when_run_already_failed():
+    # REQ-485: drive the extracted SSE generator directly (no httpx / live server)
+    import backend.main as main
+    from backend import orchestrator as orch
+    run = ExecutionRun("sse1", "s", [])
+    run.status = RunStatus.FAILED
+    orch.active_runs["sse1"] = run
+    try:
+        async def _collect():
+            return [chunk async for chunk in main._run_event_stream("sse1")]
+        chunks = asyncio.run(_collect())
+        assert len(chunks) == 1                       # snapshot only — terminal, no subscribe
+        assert '"status": "failed"' in chunks[0]
+    finally:
+        orch.active_runs.pop("sse1", None)
+
+
+def test_sse_stream_breaks_when_event_status_becomes_failed():
+    import backend.main as main
+    from backend import orchestrator as orch
+    run = ExecutionRun("sse2", "s", [])
+    run.status = RunStatus.RUNNING
+    orch.active_runs["sse2"] = run
+    try:
+        async def _collect():
+            q = asyncio.Queue()
+            q.put_nowait({"status": "failed"})        # a terminal event arrives
+            main._run_event_queues["sse2"] = q
+            return [chunk async for chunk in main._run_event_stream("sse2")]
+        chunks = asyncio.run(_collect())
+        assert len(chunks) == 2                        # running snapshot + failed event, then STOP
+        assert '"status": "running"' in chunks[0]
+        assert '"status": "failed"' in chunks[1]
+    finally:
+        orch.active_runs.pop("sse2", None)
+        main._run_event_queues.pop("sse2", None)

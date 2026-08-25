@@ -998,6 +998,9 @@ def _finalize_run(run, record, db_run_id, run_id):
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
     _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
     _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
+    # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
+    # always defined. Do NOT run this service on <3.11.
     # REQ-485: surface EVERY fatal signal, not just the first — a later step's
     # SystemExit must not be lost behind an earlier step's KeyboardInterrupt.
     if len(fatal_signals) == 1:
@@ -1034,10 +1037,16 @@ async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
             except Exception as _exc:  # noqa: BLE001
                 logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
             # REQ-586 No-Silent-Green: surface any structural wall the headless run
-            # hit as loud run-level warnings (pure/defensive; never raises).
+            # hit as loud run-level warnings. Guarded (REQ-485): though it is
+            # documented as never-raising, defensive durability must not depend on
+            # that — a warning-surfacing failure must NOT become a teardown fatal
+            # that could group with / mask the real persistence signal below.
             from backend.headless_driver import surface_run_warnings
-            surface_run_warnings(run, getattr(driver, "login_reason", None),
-                                 getattr(driver, "walls", None))
+            try:
+                surface_run_warnings(run, getattr(driver, "login_reason", None),
+                                     getattr(driver, "walls", None))
+            except Exception as _exc:  # noqa: BLE001 — best-effort; never block finalize
+                logger.warning("REQ-586 surface_run_warnings failed: %s", _exc, exc_info=True)
     except BaseException as exc:  # noqa: BLE001 — capture a cancellation / fatal from teardown
         teardown_exc = exc
         raise
@@ -1466,6 +1475,43 @@ def push_run_event(run_id: str):
         pass
 
 
+async def _run_event_stream(run_id):
+    """REQ-040 SSE generator for a run's state — extracted from stream_run so the
+    terminal break-condition is unit-testable without a live server / httpx
+    (REQ-485). Yields a snapshot on connect, then each pushed event, and
+    STOPS as soon as the run reaches a terminal status (completed/aborted/failed).
+    """
+    run = active_runs.get(run_id)
+    if not run:
+        yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
+        return
+
+    # Initial snapshot — client gets full state without waiting for next event.
+    snapshot = run.to_dict()
+    yield f"data: {json.dumps(snapshot)}\n\n"
+    if run_status_is_terminal(snapshot.get("status")):  # REQ-485 shared predicate
+        return  # already terminal; don't subscribe
+
+    q = _run_event_queues.setdefault(run_id, asyncio.Queue())
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(q.get(), timeout=30.0)
+            except asyncio.TimeoutError:
+                # Heartbeat keeps idle proxies (Cloud Run) from killing the connection.
+                yield ": keepalive\n\n"
+                continue
+            yield f"data: {json.dumps(event)}\n\n"
+            if run_status_is_terminal(event.get("status")):  # REQ-485 shared predicate
+                break
+    finally:
+        # Best-effort: if no other consumers, drop the queue so the dict
+        # doesn't grow unbounded across runs.
+        existing = _run_event_queues.get(run_id)
+        if existing is q and q.empty():
+            _run_event_queues.pop(run_id, None)
+
+
 @app.get("/runs/{run_id}/stream")
 async def stream_run(run_id: str):
     """REQ-040: server-sent events stream for a run's state.
@@ -1475,39 +1521,8 @@ async def stream_run(run_id: str):
     value (completed | aborted). Polling stays as fallback in the
     dashboard, so a failed SSE connection is not user-visible.
     """
-    async def event_stream():
-        run = active_runs.get(run_id)
-        if not run:
-            yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
-            return
-
-        # Initial snapshot — client gets full state without waiting for next event.
-        snapshot = run.to_dict()
-        yield f"data: {json.dumps(snapshot)}\n\n"
-        if run_status_is_terminal(snapshot.get("status")):  # REQ-485 shared predicate
-            return  # already terminal; don't subscribe
-
-        q = _run_event_queues.setdefault(run_id, asyncio.Queue())
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=30.0)
-                except asyncio.TimeoutError:
-                    # Heartbeat keeps idle proxies (Cloud Run) from killing the connection.
-                    yield ": keepalive\n\n"
-                    continue
-                yield f"data: {json.dumps(event)}\n\n"
-                if run_status_is_terminal(event.get("status")):  # REQ-485 shared predicate
-                    break
-        finally:
-            # Best-effort: if no other consumers, drop the queue so the dict
-            # doesn't grow unbounded across runs.
-            existing = _run_event_queues.get(run_id)
-            if existing is q and q.empty():
-                _run_event_queues.pop(run_id, None)
-
     return StreamingResponse(
-        event_stream(),
+        _run_event_stream(run_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

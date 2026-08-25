@@ -42,7 +42,15 @@ TERMINAL_STATUS_VALUES = frozenset({
 
 
 def run_status_is_terminal(status_value) -> bool:
-    """True if a run-status string is terminal (completed / aborted / failed)."""
+    """True if a run-status is terminal (completed / aborted / failed).
+
+    Accepts EITHER the string value or a RunStatus enum member: REQ-485 —
+    coercing avoids a silent false-negative (a terminal run treated as live,
+    pinning a slot / never terminating the SSE stream) if a caller passes the
+    enum instead of its `.value`.
+    """
+    if isinstance(status_value, RunStatus):
+        status_value = status_value.value
     return status_value in TERMINAL_STATUS_VALUES
 
 
