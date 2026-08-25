@@ -340,7 +340,7 @@ function App() {
           const data = await resp.json();
           if (data.error) return;
           onSnapshot(data);
-          if (data.status === "completed" || data.status === "aborted") {
+          if (data.status === "completed" || data.status === "aborted" || data.status === "failed") {  // REQ-485
             clearInterval(pollHandle);
             pollHandle = null;
           }
@@ -355,7 +355,7 @@ function App() {
           try {
             const data = JSON.parse(event.data);
             onSnapshot(data);
-            if (data.status === "completed" || data.status === "aborted") {
+            if (data.status === "completed" || data.status === "aborted" || data.status === "failed") {  // REQ-485
               es.close();
               es = null;
             }
@@ -492,7 +492,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
     return () => cancelAnimationFrame(timer);
   }, [runStatus?.current_step, runStatus?.status]);
 
-  const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted");
+  const isDone = runStatus && (runStatus.status === "completed" || runStatus.status === "aborted" || runStatus.status === "failed");  // REQ-485
   const isRunning = runId && runStatus && !isDone;
   const results = runStatus?.results || [];
   const summary = runStatus?.summary;
@@ -1007,6 +1007,7 @@ function RunHistoryPanel({ appId }) {
   const statusColor = (s) => {
     if (s === "completed") return "#198754";
     if (s === "aborted") return "#dc3545";
+    if (s === "failed") return "#b02a37";  // REQ-485: crash-terminal, distinct darker red
     if (s === "running") return "#0056b3";
     return "#aaa";
   };

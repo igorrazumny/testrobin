@@ -47,7 +47,8 @@ from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
-from backend.orchestrator import ExecutionRun, RunStatus, active_runs, execute_run
+from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
+                                  execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -939,6 +940,133 @@ class StartRunRequest(BaseModel):
     headless: bool = False  # REQ-583: drive a server-side Playwright browser (no extension)
 
 
+def _mirror_run_status_to_db(run, db_run_id):
+    """REQ-485/REQ-582: mirror the terminal status (+ crash reason) to the DB so a
+    refresh sees the real outcome, never a stale "running"."""
+    if not db_run_id:
+        return
+    from backend.db import use_db, get_db
+    if not use_db():
+        return
+    from backend.db.models import Run as RunModel
+    db = next(get_db())
+    try:
+        db_run = db.query(RunModel).filter_by(id=db_run_id).first()
+        if db_run:
+            db_run.status = run.status.value
+            # REQ-485: the Run table has no status_message column, so
+            # carry the crash reason in result_summary (JSON) — the DB tier keeps
+            # the diagnostic context, not just the trace.
+            summary = run._summary()
+            if run.status_message:
+                summary = {**summary, "status_message": run.status_message}
+            db_run.result_summary = summary
+            db.commit()
+        # NOTE (REQ-485): log_action fires even when db_run
+        # is None (org_id=None). Behavior preserved.
+        from backend.audit import log_action
+        log_action(db, db_run.org_id if db_run else None, None,
+                   "complete_run", "run", db_run_id,
+                   detail={"status": run.status.value})
+    finally:
+        db.close()
+
+
+def _finalize_run(run, record, db_run_id, run_id):
+    """REQ-485/REQ-582: durably finalize a run's terminal status.
+
+    Called AFTER ``run.ensure_terminal()`` has set a terminal status. Runs EVERY
+    persistence step even if a prior step raises — INCLUDING a ``BaseException``
+    (``SystemExit`` / ``KeyboardInterrupt`` / an explicitly-raised
+    ``CancelledError``, REQ-485): an ordinary error is logged and swallowed;
+    a ``BaseException`` is logged, the remaining steps still run, and it is
+    re-raised at the end so the fatal signal is not itself swallowed. (A transient
+    DB *write* failure is left to REQ-484; a hard kill is REQ-481 — neither masked.)
+    """
+    fatal_signals = []
+
+    def _step(label, fn):
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 — ordinary failure: log, keep persisting
+            logger.error("REQ-485 finalize step %s failed: %s", label, exc, exc_info=True)
+        except BaseException as exc:  # noqa: BLE001 — run remaining steps, then re-raise ALL
+            logger.error("REQ-485 finalize step %s raised %r", label, exc, exc_info=True)
+            fatal_signals.append(exc)
+
+    _step("record.finalize", record.finalize)
+    _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
+    _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
+    _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
+    # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
+    # always defined. Do NOT run this service on <3.11.
+    # REQ-485: surface EVERY fatal signal, not just the first — a later step's
+    # SystemExit must not be lost behind an earlier step's KeyboardInterrupt.
+    if len(fatal_signals) == 1:
+        raise fatal_signals[0]
+    if fatal_signals:
+        raise BaseExceptionGroup(
+            "REQ-485 finalize: multiple persistence steps raised fatal signals", fatal_signals)
+
+
+async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
+    """REQ-485: coerce to a terminal status, then GUARANTEE durable persistence.
+
+    ensure_terminal() first sets the in-memory terminal status. The fallible
+    browser teardown (driver.stop) + warning-surfacing run inside a ``try`` whose
+    ``finally`` performs the (synchronous) persistence via _finalize_run() — so
+    persistence completes even when teardown RAISES or is CANCELLED.
+
+    Why the inner finally matters (REQ-485): asyncio.CancelledError — raised
+    on SIGTERM / task-cancel at an await point such as ``await driver.stop()`` — is
+    a BaseException, so a plain ``except Exception`` around driver.stop() does NOT
+    catch it. Without the inner finally, a cancellation mid-teardown would skip the
+    DB write and strand the row "running". _finalize_run() is synchronous, so once
+    the finally is entered it always runs to completion before the cancellation
+    (or teardown error) re-propagates.
+    """
+    run.ensure_terminal()
+    teardown_exc = None
+    try:
+        if driver is not None:
+            # REQ-583: free the heavy Chromium process; guarded so a teardown
+            # error never masks the run outcome.
+            try:
+                await driver.stop()
+            except Exception as _exc:  # noqa: BLE001
+                logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
+            # REQ-586 No-Silent-Green: surface any structural wall the headless run
+            # hit as loud run-level warnings. Guarded (REQ-485): though it is
+            # documented as never-raising, defensive durability must not depend on
+            # that — a warning-surfacing failure must NOT become a teardown fatal
+            # that could group with / mask the real persistence signal below.
+            from backend.headless_driver import surface_run_warnings
+            try:
+                surface_run_warnings(run, getattr(driver, "login_reason", None),
+                                     getattr(driver, "walls", None))
+            except Exception as _exc:  # noqa: BLE001 — best-effort; never block finalize
+                logger.warning("REQ-586 surface_run_warnings failed: %s", _exc, exc_info=True)
+    except BaseException as exc:  # noqa: BLE001 — capture a cancellation / fatal from teardown
+        teardown_exc = exc
+        raise
+    finally:
+        # Persistence MUST run (the durability invariant). If it ALSO raises a fatal
+        # signal while a teardown fatal (e.g. a CancelledError) is in flight, surface
+        # BOTH via a BaseExceptionGroup rather than letting the finalizer clobber the
+        # cancellation (AC#1: a fatal signal is never swallowed). REQ-485.
+        try:
+            _finalize_run(run, record, db_run_id, run_id)
+        except BaseException as fin_exc:  # noqa: BLE001
+            if teardown_exc is not None and fin_exc is not teardown_exc:
+                signals = []
+                for _e in (teardown_exc, fin_exc):
+                    signals.extend(_e.exceptions if isinstance(_e, BaseExceptionGroup) else [_e])
+                raise BaseExceptionGroup(
+                    "REQ-485: teardown and persistence both raised fatal signals", signals) from None
+            raise
+
+
 @app.post("/runs/start")
 async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     """Start executing compiled steps on a connected extension or agent.
@@ -1132,77 +1260,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             await agent_execute_run(run, send_fn, queue,
                                     on_step_complete=_on_step_complete)
         finally:
-            # REQ-583: free the headless browser FIRST — the run is
-            # over and the heavy Chromium process is needed for none of the
-            # finalize side-effects below (incl. the up-to-15s narrative model
-            # call). No-op for extension runs; guarded so a teardown error can
-            # never mask the run outcome.
-            if driver is not None:
-                try:
-                    await driver.stop()
-                except Exception as _exc:  # noqa: BLE001
-                    logger.warning("REQ-583 headless stop failed: %s", _exc, exc_info=True)
-            # REQ-586 No-Silent-Green guardrail: surface any structural wall the
-            # headless run hit (a login page with no session; a popup/dialog/
-            # download it can't drive) as LOUD run-level warnings, so a headless
-            # run never looks like a clean green when it couldn't actually
-            # exercise the target. Read the driver's plain attributes (they
-            # survive stop()) and append BEFORE push_run_event/save_trace so the
-            # live UI and the durable trace both carry them. Fired regardless of
-            # run.status — a login wall poisons aborted/partial runs too. Each
-            # guard is best-effort; a warning must never block finalize.
-            if driver is not None:
-                # REQ-586: surface_run_warnings is pure +
-                # defensive — it never raises, appends a loud fallback if its own
-                # build step fails (the safety net stays loud), and tolerates a
-                # run rehydrated without a warnings list. Unit-tested directly.
-                from backend.headless_driver import surface_run_warnings
-                surface_run_warnings(run, getattr(driver, "login_reason", None),
-                                     getattr(driver, "walls", None))
-            record.finalize()
-            # REQ-040: terminal state — notify SSE subscribers FIRST so the live UI flips to
-            # done immediately. The narrative below is a ~2-15s model call; running it before
-            # this push would stall the dashboard's "running" spinner for that whole time.
-            # Failure isolation: each side-effecting finalize step is independently guarded,
-            # so a failure in one (e.g. the SSE push) can NEVER skip the durable trace persistence,
-            # the DB-status update, or the narrative below. Losing the audit trace is the worst
-            # outcome here, so save_trace must run regardless of what came before it.
-            try:
-                push_run_event(run_id)
-            except Exception as _exc:  # noqa: BLE001 — a notify failure must not block persistence
-                logger.warning("REQ-040 push_run_event failed: %s", _exc, exc_info=True)
-            # REQ-582: persist the durable run trace IMMEDIATELY — BEFORE the up-to-30s
-            # narrative window — so a SIGTERM/crash during narrative generation can't lose it. The
-            # narrative lives on `record`, not `run`, so the trace content is identical either way.
-            try:
-                save_trace(run.to_dict())
-            except Exception as _exc:  # noqa: BLE001 — log loudly but still run the DB + narrative steps
-                logger.error("REQ-582 save_trace failed: %s", _exc, exc_info=True)
-            # REQ-582: update the DB run status BEFORE the narrative window too, so a page
-            # refresh during the up-to-30s narrative sees "done", not a stale "running" (same
-            # durability rationale as save_trace). Wrapped so a status-mirror failure can never
-            # mask the run's real outcome, skip the narrative, or crash the finalize task — it was
-            # previously after the finally where an error propagated; in the finally it must not.
-            if _db_run_id:
-                try:
-                    from backend.db import use_db, get_db
-                    if use_db():
-                        from backend.db.models import Run as RunModel
-                        db = next(get_db())
-                        try:
-                            db_run = db.query(RunModel).filter_by(id=_db_run_id).first()
-                            if db_run:
-                                db_run.status = run.status.value
-                                db_run.result_summary = run._summary()
-                                db.commit()
-                            from backend.audit import log_action
-                            log_action(db, db_run.org_id if db_run else None, None,
-                                       "complete_run", "run", _db_run_id,
-                                       detail={"status": run.status.value})
-                        finally:
-                            db.close()
-                except Exception as _db_exc:  # noqa: BLE001 — status mirror must not mask the run outcome
-                    logger.warning("REQ-582 DB status update failed: %s", _db_exc, exc_info=True)
+            # REQ-485: coerce to a terminal status + durably persist it, structured
+            # so persistence runs even if the browser teardown is CANCELLED
+            # (asyncio.CancelledError is a BaseException, so `except Exception` on
+            # driver.stop() would let it escape and skip the DB write -> a zombie
+            # "running" row). _teardown_and_finalize() runs the fallible teardown in
+            # a try whose inner `finally` performs the (synchronous) persistence,
+            # so it completes even through a cancelled or raising teardown.
+            await _teardown_and_finalize(run, driver, record, _db_run_id, run_id)
             # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
             # raises, bounded by its own timeout. An immediate report download gets the
             # deterministic fallback finalize() set; the richer narrative overwrites it seconds
@@ -1402,48 +1467,54 @@ def push_run_event(run_id: str):
         pass
 
 
+async def _run_event_stream(run_id):
+    """REQ-040 SSE generator for a run's state — extracted from stream_run so the
+    terminal break-condition is unit-testable without a live server / httpx
+    (REQ-485). Yields a snapshot on connect, then each pushed event, and
+    STOPS as soon as the run reaches a terminal status (completed/aborted/failed).
+    """
+    run = active_runs.get(run_id)
+    if not run:
+        yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
+        return
+
+    # Initial snapshot — client gets full state without waiting for next event.
+    snapshot = run.to_dict()
+    yield f"data: {json.dumps(snapshot)}\n\n"
+    if run_status_is_terminal(snapshot.get("status")):  # REQ-485 shared predicate
+        return  # already terminal; don't subscribe
+
+    q = _run_event_queues.setdefault(run_id, asyncio.Queue())
+    try:
+        while True:
+            try:
+                event = await asyncio.wait_for(q.get(), timeout=30.0)
+            except asyncio.TimeoutError:
+                # Heartbeat keeps idle proxies (Cloud Run) from killing the connection.
+                yield ": keepalive\n\n"
+                continue
+            yield f"data: {json.dumps(event)}\n\n"
+            if run_status_is_terminal(event.get("status")):  # REQ-485 shared predicate
+                break
+    finally:
+        # Best-effort: if no other consumers, drop the queue so the dict
+        # doesn't grow unbounded across runs.
+        existing = _run_event_queues.get(run_id)
+        if existing is q and q.empty():
+            _run_event_queues.pop(run_id, None)
+
+
 @app.get("/runs/{run_id}/stream")
 async def stream_run(run_id: str):
     """REQ-040: server-sent events stream for a run's state.
 
     Yields a snapshot on connect, then a snapshot every time
     _on_step_complete pushes one. Closes when status reaches a terminal
-    value (completed | aborted). Polling stays as fallback in the
+    value (completed | aborted | failed). Polling stays as fallback in the
     dashboard, so a failed SSE connection is not user-visible.
     """
-    async def event_stream():
-        run = active_runs.get(run_id)
-        if not run:
-            yield f"event: error\ndata: {json.dumps({'error': 'run not found'})}\n\n"
-            return
-
-        # Initial snapshot — client gets full state without waiting for next event.
-        snapshot = run.to_dict()
-        yield f"data: {json.dumps(snapshot)}\n\n"
-        if snapshot.get("status") in ("completed", "aborted"):
-            return  # already terminal; don't subscribe
-
-        q = _run_event_queues.setdefault(run_id, asyncio.Queue())
-        try:
-            while True:
-                try:
-                    event = await asyncio.wait_for(q.get(), timeout=30.0)
-                except asyncio.TimeoutError:
-                    # Heartbeat keeps idle proxies (Cloud Run) from killing the connection.
-                    yield ": keepalive\n\n"
-                    continue
-                yield f"data: {json.dumps(event)}\n\n"
-                if event.get("status") in ("completed", "aborted"):
-                    break
-        finally:
-            # Best-effort: if no other consumers, drop the queue so the dict
-            # doesn't grow unbounded across runs.
-            existing = _run_event_queues.get(run_id)
-            if existing is q and q.empty():
-                _run_event_queues.pop(run_id, None)
-
     return StreamingResponse(
-        event_stream(),
+        _run_event_stream(run_id),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",

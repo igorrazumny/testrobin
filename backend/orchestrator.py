@@ -26,6 +26,32 @@ class RunStatus(str, Enum):
     RUNNING = "running"
     COMPLETED = "completed"
     ABORTED = "aborted"
+    # REQ-485: crash-terminal — a run that exited WITHOUT a normal terminal
+    # status (unhandled exception / SIGTERM / asyncio cancellation). Distinct
+    # from ABORTED, which is a deliberate user / guardrail / infra abort.
+    FAILED = "failed"
+
+
+# REQ-485: the terminal ("done") run-status values — SINGLE SOURCE OF TRUTH for
+# every "is this run finished?" consumer (SSE snapshot/event done-checks, the
+# trace save-guard, active-run eviction), so a new terminal state can't be
+# half-added to some consumers but not others.
+TERMINAL_STATUS_VALUES = frozenset({
+    RunStatus.COMPLETED.value, RunStatus.ABORTED.value, RunStatus.FAILED.value,
+})
+
+
+def run_status_is_terminal(status_value) -> bool:
+    """True if a run-status is terminal (completed / aborted / failed).
+
+    Accepts EITHER the string value or a RunStatus enum member: REQ-485 —
+    coercing avoids a silent false-negative (a terminal run treated as live,
+    pinning a slot / never terminating the SSE stream) if a caller passes the
+    enum instead of its `.value`.
+    """
+    if isinstance(status_value, RunStatus):
+        status_value = status_value.value
+    return status_value in TERMINAL_STATUS_VALUES
 
 
 class StepResult:
@@ -112,6 +138,29 @@ class ExecutionRun:
             "summary": self._summary(),
         }
 
+    def ensure_terminal(self) -> None:
+        """REQ-485: guarantee a terminal run status before persistence.
+
+        agent_execute_run (backend/agent_orchestrator.py) runs inside a bare
+        try/finally with no top-level except, so an unhandled exception — or a
+        SIGTERM / asyncio cancellation — skips the COMPLETED/ABORTED assignment
+        and leaves status non-terminal (PENDING / RUNNING). The caller's finally
+        then persists that, stranding the DB row as "running" forever. Coerce a
+        still-live run to the FAILED crash-terminal so every persistence path
+        writes a terminal state. COMPLETED / ABORTED and any existing
+        status_message are kept.
+
+        Scope: this covers unhandled exceptions and graceful asyncio cancellation
+        (SIGTERM handled by the event loop). A HARD kill (SIGKILL / OOM) mid-write
+        can still strand a row — that durability gap is REQ-481's startup zombie
+        reconciliation, not this in-process guard.
+        """
+        if self.status in (RunStatus.PENDING, RunStatus.RUNNING):
+            self.status = RunStatus.FAILED
+            self.status_message = self.status_message or (
+                "run ended without a terminal status (unhandled error or restart)"
+            )
+
     def _summary(self) -> dict:
         passed = sum(1 for r in self.results if r.status == StepStatus.PASSED)
         failed = sum(1 for r in self.results if r.status == StepStatus.FAILED)
@@ -129,6 +178,18 @@ class ExecutionRun:
 # --- Active runs (capped to prevent memory leak) ---
 active_runs: dict[str, ExecutionRun] = {}
 MAX_ACTIVE_RUNS = 100
+
+
+def _evict_terminal_runs_if_full():
+    """REQ-485: when active_runs is at capacity, evict the oldest TERMINAL runs
+    (completed / aborted / FAILED — see TERMINAL_STATUS_VALUES) to bound memory.
+    FAILED counts as terminal, so a crashed run doesn't pin a slot forever."""
+    if len(active_runs) < MAX_ACTIVE_RUNS:
+        return
+    done = [k for k, v in active_runs.items()
+            if run_status_is_terminal(v.status)]  # SSOT predicate (coerces the enum)
+    for k in done[:len(done) // 2 + 1]:
+        del active_runs[k]
 
 # Per-action-type timeouts (seconds)
 ACTION_TIMEOUTS = {
@@ -536,12 +597,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     """
     run.status = RunStatus.RUNNING
     run.started_at = time.time()
-    # Evict oldest completed runs if at capacity
-    if len(active_runs) >= MAX_ACTIVE_RUNS:
-        done = [k for k, v in active_runs.items()
-                if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED)]
-        for k in done[:len(done) // 2 + 1]:
-            del active_runs[k]
+    _evict_terminal_runs_if_full()  # REQ-485: bound memory; FAILED counts as terminal
     run.abort_requested = False  # reset in case reusing run object
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))

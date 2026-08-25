@@ -27,8 +27,11 @@ def save_trace(run_dict: dict) -> str | None:
     run_id = run_dict.get("run_id", "unknown")
     status = run_dict.get("status", "unknown")
 
-    # Only save completed or aborted runs (not pending/running)
-    if status not in ("completed", "aborted"):
+    # Only save terminal runs (not pending/running). REQ-485: FAILED is terminal.
+    # Lazy import keeps this low-level module free of any load-time coupling to the
+    # heavier orchestrator; the shared predicate is the single source of truth.
+    from backend.orchestrator import run_status_is_terminal
+    if not run_status_is_terminal(status):
         return None
 
     try:
