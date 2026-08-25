@@ -278,3 +278,115 @@ def test_teardown_finalize_preserves_completed_run(tmp_path, monkeypatch):
     assert run.status_message == "All steps passed"   # not altered
     files = list(tmp_path.glob("traces_*.jsonl"))
     assert files and '"status": "completed"' in files[0].read_text()
+
+
+def test_finalize_run_later_step_baseexception_still_runs_remaining(monkeypatch):
+    # REQ-485: a BaseException in a LATER step (save_trace) must not skip the
+    # subsequent db_mirror step.
+    import backend.main as main
+    mirrored = []
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+
+    def _boom_save(_d):
+        raise SystemExit("save boom")
+
+    monkeypatch.setattr(main, "save_trace", _boom_save)
+    monkeypatch.setattr(main, "_mirror_run_status_to_db",
+                        lambda run, dbid: mirrored.append(run.status.value))
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    run.ensure_terminal()
+    with pytest.raises(SystemExit):
+        main._finalize_run(run, _Rec(), "dbid", "r")
+    assert mirrored == ["failed"]  # the later step ran despite save_trace's fatal
+
+
+def test_finalize_run_multiple_fatal_signals_grouped(monkeypatch):
+    import backend.main as main
+
+    def _boom_push(_rid):
+        raise SystemExit("push boom")
+
+    def _boom_save(_d):
+        raise KeyboardInterrupt("save boom")
+
+    monkeypatch.setattr(main, "push_run_event", _boom_push)
+    monkeypatch.setattr(main, "save_trace", _boom_save)
+    monkeypatch.setattr(main, "_mirror_run_status_to_db", lambda run, dbid: None)
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+    run.ensure_terminal()
+    with pytest.raises(BaseExceptionGroup) as ei:
+        main._finalize_run(run, _Rec(), None, "r")
+    kinds = {type(e) for e in ei.value.exceptions}
+    assert SystemExit in kinds and KeyboardInterrupt in kinds  # BOTH surfaced, not just one
+
+
+def test_teardown_finalize_groups_cancellation_and_persistence_fatal(monkeypatch):
+    # both a teardown cancellation AND a persistence fatal are surfaced (neither swallowed)
+    import backend.main as main
+
+    def _boom_save(_d):
+        raise SystemExit("save boom")
+
+    monkeypatch.setattr(main, "save_trace", _boom_save)
+    monkeypatch.setattr(main, "push_run_event", lambda rid: None)
+    monkeypatch.setattr(main, "_mirror_run_status_to_db", lambda run, dbid: None)
+
+    class _CancellingDriver:
+        async def stop(self):
+            raise asyncio.CancelledError()
+
+    class _Rec:
+        def finalize(self):
+            pass
+
+    run = _run()
+    run.status = RunStatus.RUNNING
+
+    async def _drive():
+        await main._teardown_and_finalize(run, _CancellingDriver(), _Rec(), None, "r")
+
+    with pytest.raises(BaseExceptionGroup) as ei:
+        asyncio.run(_drive())
+    kinds = {type(e) for e in ei.value.exceptions}
+    assert asyncio.CancelledError in kinds and SystemExit in kinds
+
+
+# --- consumer behavior (AC#4): shared terminal predicate + active-run eviction ---
+
+def test_run_status_is_terminal_recognizes_failed():
+    from backend.orchestrator import run_status_is_terminal, TERMINAL_STATUS_VALUES
+    assert run_status_is_terminal("failed")     # the SSE done-checks + trace guard use this
+    assert run_status_is_terminal("completed")
+    assert run_status_is_terminal("aborted")
+    assert not run_status_is_terminal("running")
+    assert not run_status_is_terminal("pending")
+    assert "failed" in TERMINAL_STATUS_VALUES
+
+
+def test_failed_run_is_evicted_when_active_runs_full():
+    from backend import orchestrator as orch
+    saved = dict(orch.active_runs)
+    orch.active_runs.clear()
+    try:
+        for i in range(orch.MAX_ACTIVE_RUNS):
+            r = ExecutionRun(f"r{i}", "s", [])
+            r.status = RunStatus.FAILED   # a crashed run must not pin an active-runs slot
+            orch.active_runs[r.run_id] = r
+        assert len(orch.active_runs) == orch.MAX_ACTIVE_RUNS
+        orch._evict_terminal_runs_if_full()
+        assert len(orch.active_runs) < orch.MAX_ACTIVE_RUNS  # FAILED runs were evicted
+    finally:
+        orch.active_runs.clear()
+        orch.active_runs.update(saved)

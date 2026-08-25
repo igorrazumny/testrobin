@@ -32,6 +32,20 @@ class RunStatus(str, Enum):
     FAILED = "failed"
 
 
+# REQ-485: the terminal ("done") run-status values — SINGLE SOURCE OF TRUTH for
+# every "is this run finished?" consumer (SSE snapshot/event done-checks, the
+# trace save-guard, active-run eviction), so a new terminal state can't be
+# half-added to some consumers but not others.
+TERMINAL_STATUS_VALUES = frozenset({
+    RunStatus.COMPLETED.value, RunStatus.ABORTED.value, RunStatus.FAILED.value,
+})
+
+
+def run_status_is_terminal(status_value) -> bool:
+    """True if a run-status string is terminal (completed / aborted / failed)."""
+    return status_value in TERMINAL_STATUS_VALUES
+
+
 class StepResult:
     """Result of executing a single step."""
 
@@ -156,6 +170,18 @@ class ExecutionRun:
 # --- Active runs (capped to prevent memory leak) ---
 active_runs: dict[str, ExecutionRun] = {}
 MAX_ACTIVE_RUNS = 100
+
+
+def _evict_terminal_runs_if_full():
+    """REQ-485: when active_runs is at capacity, evict the oldest TERMINAL runs
+    (completed / aborted / FAILED — see TERMINAL_STATUS_VALUES) to bound memory.
+    FAILED counts as terminal, so a crashed run doesn't pin a slot forever."""
+    if len(active_runs) < MAX_ACTIVE_RUNS:
+        return
+    done = [k for k, v in active_runs.items()
+            if v.status.value in TERMINAL_STATUS_VALUES]
+    for k in done[:len(done) // 2 + 1]:
+        del active_runs[k]
 
 # Per-action-type timeouts (seconds)
 ACTION_TIMEOUTS = {
@@ -563,13 +589,7 @@ async def execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     """
     run.status = RunStatus.RUNNING
     run.started_at = time.time()
-    # Evict oldest completed runs if at capacity
-    if len(active_runs) >= MAX_ACTIVE_RUNS:
-        done = [k for k, v in active_runs.items()
-                if v.status in (RunStatus.COMPLETED, RunStatus.ABORTED,
-                                RunStatus.FAILED)]  # REQ-485: FAILED is terminal
-        for k in done[:len(done) // 2 + 1]:
-            del active_runs[k]
+    _evict_terminal_runs_if_full()  # REQ-485: bound memory; FAILED counts as terminal
     run.abort_requested = False  # reset in case reusing run object
     active_runs[run.run_id] = run
     logger.info("Starting run %s with %d steps", run.run_id, len(run.steps))

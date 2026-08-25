@@ -47,7 +47,8 @@ from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
-from backend.orchestrator import ExecutionRun, RunStatus, active_runs, execute_run
+from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
+                                  execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -982,24 +983,28 @@ def _finalize_run(run, record, db_run_id, run_id):
     re-raised at the end so the fatal signal is not itself swallowed. (A transient
     DB *write* failure is left to REQ-484; a hard kill is REQ-481 — neither masked.)
     """
-    pending_base = None
+    fatal_signals = []
 
     def _step(label, fn):
-        nonlocal pending_base
         try:
             fn()
         except Exception as exc:  # noqa: BLE001 — ordinary failure: log, keep persisting
             logger.error("REQ-485 finalize step %s failed: %s", label, exc, exc_info=True)
-        except BaseException as exc:  # noqa: BLE001 — run remaining steps, then re-raise
+        except BaseException as exc:  # noqa: BLE001 — run remaining steps, then re-raise ALL
             logger.error("REQ-485 finalize step %s raised %r", label, exc, exc_info=True)
-            pending_base = pending_base or exc
+            fatal_signals.append(exc)
 
     _step("record.finalize", record.finalize)
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
     _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
     _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
-    if pending_base is not None:
-        raise pending_base
+    # REQ-485: surface EVERY fatal signal, not just the first — a later step's
+    # SystemExit must not be lost behind an earlier step's KeyboardInterrupt.
+    if len(fatal_signals) == 1:
+        raise fatal_signals[0]
+    if fatal_signals:
+        raise BaseExceptionGroup(
+            "REQ-485 finalize: multiple persistence steps raised fatal signals", fatal_signals)
 
 
 async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
@@ -1019,6 +1024,7 @@ async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
     (or teardown error) re-propagates.
     """
     run.ensure_terminal()
+    teardown_exc = None
     try:
         if driver is not None:
             # REQ-583: free the heavy Chromium process; guarded so a teardown
@@ -1032,8 +1038,24 @@ async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
             from backend.headless_driver import surface_run_warnings
             surface_run_warnings(run, getattr(driver, "login_reason", None),
                                  getattr(driver, "walls", None))
+    except BaseException as exc:  # noqa: BLE001 — capture a cancellation / fatal from teardown
+        teardown_exc = exc
+        raise
     finally:
-        _finalize_run(run, record, db_run_id, run_id)
+        # Persistence MUST run (the durability invariant). If it ALSO raises a fatal
+        # signal while a teardown fatal (e.g. a CancelledError) is in flight, surface
+        # BOTH via a BaseExceptionGroup rather than letting the finalizer clobber the
+        # cancellation (AC#1: a fatal signal is never swallowed). REQ-485.
+        try:
+            _finalize_run(run, record, db_run_id, run_id)
+        except BaseException as fin_exc:  # noqa: BLE001
+            if teardown_exc is not None and fin_exc is not teardown_exc:
+                signals = []
+                for _e in (teardown_exc, fin_exc):
+                    signals.extend(_e.exceptions if isinstance(_e, BaseExceptionGroup) else [_e])
+                raise BaseExceptionGroup(
+                    "REQ-485: teardown and persistence both raised fatal signals", signals) from None
+            raise
 
 
 @app.post("/runs/start")
@@ -1462,7 +1484,7 @@ async def stream_run(run_id: str):
         # Initial snapshot — client gets full state without waiting for next event.
         snapshot = run.to_dict()
         yield f"data: {json.dumps(snapshot)}\n\n"
-        if snapshot.get("status") in ("completed", "aborted", "failed"):  # REQ-485
+        if run_status_is_terminal(snapshot.get("status")):  # REQ-485 shared predicate
             return  # already terminal; don't subscribe
 
         q = _run_event_queues.setdefault(run_id, asyncio.Queue())
@@ -1475,7 +1497,7 @@ async def stream_run(run_id: str):
                     yield ": keepalive\n\n"
                     continue
                 yield f"data: {json.dumps(event)}\n\n"
-                if event.get("status") in ("completed", "aborted", "failed"):  # REQ-485
+                if run_status_is_terminal(event.get("status")):  # REQ-485 shared predicate
                     break
         finally:
             # Best-effort: if no other consumers, drop the queue so the dict
