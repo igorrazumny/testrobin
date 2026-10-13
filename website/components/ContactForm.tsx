@@ -33,6 +33,9 @@ export default function ContactForm() {
     document.head.appendChild(s);
   }, []);
 
+  // If the reCAPTCHA script never loaded, the POST still goes out with an empty
+  // token and the mail function decides — identical semantics to the production
+  // 9robots.ai form; the error status surfaces any rejection loudly to the user.
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setStatus("sending");

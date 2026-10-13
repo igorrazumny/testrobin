@@ -1,8 +1,15 @@
 import type { Metadata } from "next";
-import { Lato } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 
-const lato = Lato({ weight: ["300", "400", "700"], subsets: ["latin"] });
+const lato = localFont({
+  display: "swap",
+  src: [
+    { path: "./fonts/lato-300.woff2", weight: "300", style: "normal" },
+    { path: "./fonts/lato-400.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/lato-700.woff2", weight: "700", style: "normal" },
+  ],
+});
 import SiteNav from "@/components/SiteNav";
 
 export const metadata: Metadata = {
