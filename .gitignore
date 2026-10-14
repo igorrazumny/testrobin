@@ -11,6 +11,10 @@ dist/
 package.json
 package-lock.json
 !dashboard/package.json
+# The website's build manifest must be in git: without it `make deploy-website` cannot
+# build from main or from any clone but the one it was written in (found 2026-10-13).
+!website/package.json
+!website/package-lock.json
 dashboard/app.compiled.js
 
 .idea/

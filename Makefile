@@ -62,5 +62,5 @@ publish-extension:
 
 # REQ-592: static website -> AWS Amplify Hosting (git-less zip deploy + verification)
 deploy-website:
-	cd website && npm run build
+	cd website && npm ci && npm run build
 	bash deploy/aws/deploy-website.sh

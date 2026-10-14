@@ -6,8 +6,12 @@ form-only contact on the shared mail function with no email address anywhere,
 indexable metadata, and the architecture copy's origin-shift + self-hosted-font
 fixes. The deploy script's live verification covers the served behavior.
 """
+import json
 import re
+import subprocess
 from pathlib import Path
+
+import pytest
 
 _W = Path(__file__).resolve().parents[2] / "website"
 _read = lambda p: (_W / p).read_text(encoding="utf-8")
@@ -82,3 +86,51 @@ def test_cache_and_security_headers_config():
 
 def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
+
+
+# --- the build manifest (REQ-592): the site must be buildable from the repository ---
+
+
+def _tracked(path):
+    """True or False from git; None when git cannot say (no checkout, or git itself fails)."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", str(_W.parent), "ls-files", "--error-unmatch", path],
+            capture_output=True, text=True, check=False,
+        )
+    except OSError:
+        return None
+    if r.returncode == 0:
+        return True
+    return False if "did not match" in r.stderr else None
+
+
+def test_build_manifest_is_in_the_repository():
+    # Found 2026-10-13: both files were gitignored and existed only in one
+    # clone, so `make deploy-website` could not build from main.
+    for name in ("website/package.json", "website/package-lock.json"):
+        assert (_W.parent / name).is_file(), f"{name} is missing"
+        state = _tracked(name)
+        if state is None:
+            pytest.skip("git cannot answer here, so tracking is not checked")
+        assert state, f"{name} exists but git does not track it (see .gitignore)"
+
+
+def test_gitignore_un_ignores_the_website_manifest():
+    lines = (_W.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert "!website/package.json" in lines
+    assert "!website/package-lock.json" in lines
+
+
+def test_manifest_has_the_build_script_the_makefile_runs():
+    assert json.loads(_read("package.json"))["scripts"]["build"] == "next build"
+    makefile = (_W.parent / "Makefile").read_text(encoding="utf-8")
+    # npm ci first: a clean checkout has no node_modules, and the lockfile decides the versions
+    assert "cd website && npm ci && npm run build" in makefile
+
+
+def test_lockfile_matches_the_manifest():
+    pkg = json.loads(_read("package.json"))
+    root = json.loads(_read("package-lock.json"))["packages"][""]
+    assert root.get("dependencies") == pkg.get("dependencies")
+    assert root.get("devDependencies") == pkg.get("devDependencies")
