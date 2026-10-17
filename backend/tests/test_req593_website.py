@@ -61,6 +61,39 @@ def test_indexable_metadata():
     assert (_W / "app/robots.ts").exists() and (_W / "app/sitemap.ts").exists()
 
 
+_PUBLIC_PAGES = ("/", "/documentation/", "/contact/", "/architecture/")
+
+
+def test_each_public_page_has_its_own_canonical_address_and_open_graph():
+    seo = _read("app/seo.ts")
+    assert "alternates: { canonical: path }" in seo and "url: path" in seo
+    assert "siteName" in seo and "type:" in seo
+    for page, path in (("app/contact/page.tsx", "/contact/"),
+                       ("app/documentation/page.tsx", "/documentation/")):
+        assert re.search(r'pageMetadata\(\s*"' + re.escape(path) + '"', _read(page)), page
+    # The home page's title, description and Open Graph are the root layout's.
+    assert 'alternates: { canonical: "/" }' in _read("app/page.tsx")
+    assert "canonical" not in _read("app/layout.tsx"), "the not-found page must not get a canonical"
+    arch = _read("public/architecture/index.html")
+    assert '<link rel="canonical" href="https://testrobin.ai/architecture/">' in arch
+    for prop in ("og:title", "og:description", "og:site_name", "og:type"):
+        assert f'property="{prop}"' in arch, prop
+    assert '<meta property="og:url" content="https://testrobin.ai/architecture/">' in arch
+
+
+def test_every_public_page_is_in_the_sitemap_and_robots_names_it():
+    sm = _read("app/sitemap.ts")
+    for path in _PUBLIC_PAGES:
+        assert f'"{path}"' in sm, path
+    assert 'sitemap: "https://testrobin.ai/sitemap.xml"' in _read("app/robots.ts")
+
+
+def test_the_tab_shows_the_testrobin_icon():
+    assert 'icons: { icon: "/assets/icon-32.png" }' in _read("app/layout.tsx")
+    assert '<link rel="icon" href="/assets/icon-32.png">' in _read("public/architecture/index.html")
+    assert (_W / "public/assets/icon-32.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
 def test_trailing_slash_policy_consistent():
     assert "trailingSlash: true" in _read("next.config.ts")
     sm = _read("app/sitemap.ts")
