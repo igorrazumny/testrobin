@@ -1,7 +1,7 @@
 @font-face{font-family:'Lato';font-style:normal;font-weight:400;font-display:swap;src:url('/architecture/fonts/lato-400.woff2') format('woff2')}
 @font-face{font-family:'Lato';font-style:normal;font-weight:700;font-display:swap;src:url('/architecture/fonts/lato-700.woff2') format('woff2')}
 /* TestRobin — Architecture page.
-   The .pd-* system is a 1:1 replication of 9robots-site/next/app/globals.css,
+   The .pd-* system is a 1:1 replication of the shared design system's styles,
    shared verbatim with the GlassHood architecture page so the family stays
    consistent. ONE content column: container --max:1120 + page text max-width:none
    (text, hero, cards and diagrams all span the same content column).
@@ -22,7 +22,7 @@ a:hover{text-decoration:underline}
 p{margin:0 0 1em}
 .container{max-width:var(--max);margin:0 auto;padding:24px}
 
-/* Button — 9robots .button */
+/* Button — the design system's .button */
 a.button{display:inline-block;padding:12px 20px;border-radius:12px;border:1px solid rgba(0,0,0,.12);
   background:transparent;color:var(--sub);font-weight:500;font-family:inherit;font-size:19px;cursor:pointer;
   transition:border-color .15s ease,color .15s ease,background .15s ease,box-shadow .15s ease}
@@ -31,7 +31,7 @@ a.button:hover{background:var(--orange);border-color:var(--orange);color:#fff;
 a.button:focus{outline:none}
 a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 
-/* Product-detail page system (.pd-*) — exact 9robots values */
+/* Product-detail page system (.pd-*) — exact design-system values */
 .pd-page{color:var(--text)}
 .pd-header{display:block;margin-bottom:16px}
 .pd-logo-link{display:inline-block;text-decoration:none}
@@ -47,7 +47,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .hero-diagram img{display:block;width:100%;height:auto;max-width:none;margin:0 auto}
 .diagram-caption{font-size:19px;line-height:1.5;color:var(--sub);max-width:none;margin:12px auto 0;text-align:center}
 
-/* Overview card grid — 2x2 (1-col mobile), exact 9robots */
+/* Overview card grid — 2x2 (1-col mobile), exact design-system values */
 .pd-cards{display:grid;grid-template-columns:1fr;gap:14px;margin-bottom:24px}
 @media(min-width:768px){.pd-cards{grid-template-columns:repeat(2,1fr);gap:20px}}
 .pd-card,.pd-card *{text-decoration:none!important}
@@ -77,7 +77,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .pd-hidden-until-reveal{display:none}
 .pd-page.revealed .pd-hidden-until-reveal{display:block}
 
-/* Detail sections — exact 9robots */
+/* Detail sections — exact design-system values */
 .pd-section{padding:36px 0;border-top:1px solid rgba(0,0,0,.06);scroll-margin-top:24px}
 .pd-section:first-of-type{border-top:none;padding-top:16px}
 .pd-section h2{font-size:22px;font-weight:700;color:var(--blue);margin:0 0 18px;letter-spacing:-.01em}
@@ -178,8 +178,8 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
    as-is, but the whole SVG scales to fill its container (viewBox width 800, rendered wider at
    desktop widths), so 1.2 SVG units render as MORE than 1.2 actual px — visibly thicker than the
    hero cards' exact 1px CSS border. Only matters on HOVER: highlighted, both are the same
-   clickable thing and should look the same; the default states need not match.
-   A viewport-dependent scale-factor magic number is fragile, found 2026-07-01 (a narrower
+   clickable thing and should look the same; the default states need not match. A
+   viewport-dependent scale-factor magic number is fragile, found 2026-07-01 (a narrower
    container scales the SVG down, thinning any fixed SVG-unit stroke-width proportionally) —
    `vector-effect:non-scaling-stroke` makes stroke-width mean literal device pixels regardless of
    the SVG's own scale, so `stroke-width:1` renders as an exact 1px on ANY viewport, matching the

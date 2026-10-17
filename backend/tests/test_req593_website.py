@@ -4,9 +4,12 @@ Source-level, dependency-free assertions (no npm build needed) locking the
 requirement's testable criteria: four surfaces, login to the app subdomain,
 form-only contact on the shared mail function with no email address anywhere,
 indexable metadata, and the architecture copy's origin-shift + self-hosted-font
-fixes. The deploy script's live verification covers the served behavior.
+fixes. The deploy script's live verification covers the served behavior; its
+refusal of a build that names 9robots is run here on a fake build, with a stub
+in place of the aws CLI.
 """
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -96,6 +99,49 @@ def test_no_unhashed_architecture_url_is_cached_immutable():
 
 def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
+
+
+# --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---
+
+
+def test_files_served_verbatim_do_not_name_9robots():
+    # public/ is copied into the build unchanged, comments included.
+    named = [str(f.relative_to(_W)) for f in (_W / "public").rglob("*")
+             if f.is_file() and b"9robots" in f.read_bytes().lower()]
+    assert not named, f"served files name 9robots: {named}"
+
+
+_DEPLOY = _W.parent / "deploy/aws/deploy-website.sh"
+
+
+def _run_deploy(tmp_path, out_files):
+    """Run deploy-website.sh on a fake build, with a stub `aws` that reports being reached."""
+    script = tmp_path / "repo/deploy/aws/deploy-website.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text(_DEPLOY.read_text(encoding="utf-8"), encoding="utf-8")
+    for rel, text in out_files.items():
+        f = tmp_path / "repo/website/out" / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+    stub = tmp_path / "bin/aws"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\necho REACHED-AWS >&2\nexit 97\n")
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+
+
+def test_deploy_refuses_a_build_that_names_9robots(tmp_path):
+    r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>",
+                               "architecture/styles.css": "/* from 9Robots */"})
+    assert r.returncode == 1, r.stderr
+    assert "name 9robots" in r.stderr and "architecture/styles.css" in r.stderr
+    assert "REACHED-AWS" not in r.stderr, "the check must run before anything touches AWS"
+
+
+def test_deploy_passes_a_clean_build_on_to_aws(tmp_path):
+    r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>"})
+    assert "REACHED-AWS" in r.stderr and r.returncode == 97, r.stderr
 
 
 # --- the build manifest (REQ-592): the site must be buildable from the repository ---
