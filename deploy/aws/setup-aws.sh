@@ -146,11 +146,22 @@ if aws iam put-role-policy --role-name "${PROJECT}-exec-role" --policy-name "${P
   --policy-document "$SSM_POL" >/dev/null 2>&1; then echo "ssm-read policy set"; else die "could not set ssm-read policy"; fi
 
 echo "### ALB ###"
+# Two availability zones is the fewest an ALB accepts. Each zone costs one public IPv4
+# address, so a third zone is paid for and adds nothing for a single task (REQ-587).
+# --- ALB subnets (REQ-587) ---
+# stdin: "zone<TAB>subnet" lines. stdout: one subnet for each of the first two zones.
+# AWS refuses two subnets of the same zone, so the choice is by zone, not by position.
+alb_subnets() { sort | awk -F'\t' '!seen[$1]++ && n < 2 { print $2; n++ }'; }
+# --- end ALB subnets ---
+ALB_SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" --region "$REGION" \
+  --query 'Subnets[].[AvailabilityZone,SubnetId]' --output text | alb_subnets | tr '\n' ' ')
+read -ra ALB_SUBNET_ARR <<< "$ALB_SUBNETS"
+[ "${#ALB_SUBNET_ARR[@]}" -eq 2 ] || die "an ALB needs subnets in two availability zones; found ${#ALB_SUBNET_ARR[@]} zone(s) in $VPC"
 ALB_ARN=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$REGION" \
   --query 'LoadBalancers[0].LoadBalancerArn' --output text 2>/dev/null)
 if [ "$ALB_ARN" = "None" ] || [ -z "$ALB_ARN" ]; then
   ALB_ARN=$(aws elbv2 create-load-balancer --name "${PROJECT}-alb" --type application \
-    --scheme internet-facing --subnets "${SUBNET_ARR[@]}" --security-groups "$ALB_SG" --region "$REGION" \
+    --scheme internet-facing --subnets "${ALB_SUBNET_ARR[@]}" --security-groups "$ALB_SG" --region "$REGION" \
     --query 'LoadBalancers[0].LoadBalancerArn' --output text)
 fi
 need "$ALB_ARN" "ALB arn"
