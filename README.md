@@ -11,7 +11,7 @@ The engine (`backend/agent_orchestrator.agent_execute_run`) is transport-agnosti
 
 - **Headless (DEFAULT):** an in-process Playwright Chromium page on the backend (`backend/headless_driver.py`). No install, runs server-side; this is what "Execute" uses by default + the live side-by-side view (REQ-585). A **No-Silent-Green guardrail** flags any wall it can't reach (login page with no session, popup/dialog/download, SSRF-blocked nav) with a "use the extension" message — never a silent pass.
 - **Extension (opt-in):** the Chrome extension over WebSocket — runs in the **user's own browser**, the only path to targets behind their login/session or on their internal network. Opt in via the dashboard "Use my own browser (extension)" toggle.
-- **Backend**: FastAPI — compiles scripts, runs the vision pipeline (screenshot → AI → coordinates), verifies results. Model routed via the platform (`AGENT_PROVIDER=platform`).
+- **Backend**: FastAPI — compiles scripts, runs the vision pipeline (screenshot → AI → coordinates), verifies results. Model routed via the platform (`AGENT_PROVIDER=platform`) by design. Since 2026-10-11 the AWS deployment calls OpenAI directly (`AGENT_PROVIDER=openai`, `AGENT_MODEL=gpt-5.4`) because the platform is switched off since 2026-10-03.
 - **Dashboard**: React 18 — script editor, live execution view, evidence reports.
 
 ## Key Principles
