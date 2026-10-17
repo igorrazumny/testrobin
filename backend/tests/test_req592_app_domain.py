@@ -33,6 +33,7 @@ case "$1 $2" in
       *) echo "${FAKE_CERT_STATUS:-ISSUED}" ;;
     esac ;;
   "route53 change-resource-record-sets") echo "/change/C1" ;;
+  "route53 wait") ;;
   "elbv2 describe-listener-certificates")
     if [ -f "$FAKE_DIR/attached" ]; then echo 1; else echo "${FAKE_ON:-0}"; fi ;;
   "elbv2 add-listener-certificates") touch "$FAKE_DIR/attached" ;;
@@ -145,8 +146,11 @@ def test_new_name_gets_certificate_listener_redirect_records_and_is_verified(tmp
     assert '[{"Field":"host-header","Values":["app.testrobin.ai"]}]' in log
     assert '"RedirectConfig":{"Protocol":"HTTPS","Port":"443","StatusCode":"HTTP_301"}' in log
     assert _ALIAS_A in log and _ALIAS_AAAA in log
-    # The name is published only after the certificate is on the listener.
+    # The name is published only after the certificate is on the listener, and it is
+    # looked up only once Route 53 serves it (no cached "no such name").
     assert log.index("add-listener-certificates") < log.index(_ALIAS_A)
+    wait = "AWS route53 wait resource-record-sets-changed --id /change/C1"
+    assert log.index(_ALIAS_A) < log.index(wait) < log.index("CURL ")
     for checked in ("https://app.testrobin.ai/health", "https://app.testrobin.ai/auth/login",
                     "http://app.testrobin.ai/"):
         assert checked in log
@@ -193,6 +197,27 @@ def test_rule_shared_with_another_host_stops_apply_before_any_change(tmp_path):
     assert "arn:rule:shared" in r.stderr and "nothing was changed" in r.stderr
     for change in _CHANGES:
         assert change not in log
+
+
+def test_app_redirect_to_another_target_is_not_adopted(tmp_path):
+    # Same host, protocol, port and status, but it sends visitors somewhere else.
+    elsewhere = dict(_REDIRECT, RedirectConfig=dict(_REDIRECT["RedirectConfig"], Host="example.com"))
+    rule = _host_rule("arn:rule:elsewhere", "11", ["app.testrobin.ai"], elsewhere)
+    for args in ((), ("--remove",)):
+        r, log = _run(tmp_path, *args, rules=[_DEFAULT, rule])
+        assert r.returncode != 0
+        assert "arn:rule:elsewhere" in r.stderr
+        for change in _CHANGES:
+            assert change not in log
+
+
+def test_app_redirect_that_drops_the_path_is_not_adopted(tmp_path):
+    to_root = dict(_REDIRECT, RedirectConfig=dict(_REDIRECT["RedirectConfig"], Path="/"))
+    rule = _host_rule("arn:rule:root", "11", ["app.testrobin.ai"], to_root)
+    r, log = _run(tmp_path, rules=[_DEFAULT, rule])
+    assert r.returncode != 0
+    assert "arn:rule:root" in r.stderr
+    assert "create-rule" not in log
 
 
 def test_app_rule_with_another_action_stops_apply_before_any_change(tmp_path):

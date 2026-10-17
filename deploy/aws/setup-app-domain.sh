@@ -55,7 +55,8 @@ trap 'rm -rf "$WORK"' EXIT
 
 # The :80 rules, read once before anything changes. Only this script's own redirect is ever
 # adopted or deleted: one host-header condition naming exactly DOMAIN and one redirect to
-# HTTPS:443 with 301. Any other rule that names DOMAIN (a shared host list, extra conditions,
+# HTTPS:443 with 301 that keeps the host, path and query (AWS's defaults, which this script
+# creates). Any other rule that names DOMAIN (a shared host list, extra conditions,
 # another action) stops the script here, before any change. Only host-header values are read,
 # since other condition types keep theirs elsewhere (HttpHeaderConfig, ...), and absent fields
 # count as empty. Prints "<own rule ARN or None> <first free priority from 11>".
@@ -75,7 +76,9 @@ for r in rules:
     rc = (acts[0].get("RedirectConfig") or {}) if len(acts) == 1 else {}
     if (len(conds) == 1 and hosts == [domain] and acts[0].get("Type") == "redirect"
             and rc.get("Protocol") == "HTTPS" and str(rc.get("Port")) == "443"
-            and rc.get("StatusCode") == "HTTP_301"):
+            and rc.get("StatusCode") == "HTTP_301"
+            and rc.get("Host", "#{host}") == "#{host}" and rc.get("Path", "/#{path}") == "/#{path}"
+            and rc.get("Query", "#{query}") == "#{query}"):
         own.append(r["RuleArn"])
     else:
         other.append(r["RuleArn"])
@@ -94,9 +97,9 @@ read -r RULE PRIORITY <<< "$RULEINFO"
 [ -n "${RULE:-}" ] || die "the :80 rule lookup returned nothing"
 case "${PRIORITY:-}" in ''|*[!0-9]*) die "no free :80 rule priority (got '${PRIORITY:-}')" ;; esac
 
-change() {  # $1 = change-batch file
+change() {  # $1 = change-batch file; prints the change id
   aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" \
-    --change-batch "file://$1" --query 'ChangeInfo.Id' --output text >/dev/null
+    --change-batch "file://$1" --query 'ChangeInfo.Id' --output text
 }
 
 if [ "$MODE" = remove ]; then
@@ -106,7 +109,7 @@ if [ "$MODE" = remove ]; then
     # Delete exactly what is stored, so the batch matches the live records.
     aws route53 list-resource-record-sets --hosted-zone-id "$ZONE_ID" \
       --query "{Changes: ${RECORDS}.{Action: 'DELETE', ResourceRecordSet: @}}" --output json > "$WORK/remove.json"
-    change "$WORK/remove.json"
+    change "$WORK/remove.json" >/dev/null
     echo "removed the ${DOMAIN} records ($N)"
   else
     echo "no ${DOMAIN} records to remove"
@@ -142,7 +145,7 @@ need "$VNAME" "validation record for ${DOMAIN}"
 need "$VVALUE" "validation value for ${DOMAIN}"
 printf '{"Changes":[{"Action":"UPSERT","ResourceRecordSet":{"Name":"%s","Type":"CNAME","TTL":300,"ResourceRecords":[{"Value":"%s"}]}}]}' \
   "$VNAME" "$VVALUE" > "$WORK/validation.json"
-change "$WORK/validation.json"
+change "$WORK/validation.json" >/dev/null
 
 ST=""
 for i in $(seq 1 "$TRIES"); do
@@ -183,8 +186,13 @@ alias_rr() {  # $1 = record type
     "$DOMAIN" "$1" "$ALB_ZONE" "$ALB_DNS"
 }
 printf '{"Changes":[%s,%s]}' "$(alias_rr A)" "$(alias_rr AAAA)" > "$WORK/alias.json"
-change "$WORK/alias.json"
+CHANGE_ID=$(change "$WORK/alias.json")
+need "$CHANGE_ID" "Route 53 change id"
 echo "${DOMAIN} -> ${ALB_DNS} (A + AAAA alias)"
+# Look the name up only once Route 53 serves it: an earlier lookup gets "no such name",
+# which resolvers then cache for the zone's negative TTL (15 minutes on Route 53).
+aws route53 wait resource-record-sets-changed --id "$CHANGE_ID"
+echo "records published (INSYNC)"
 
 echo "### verify https://${DOMAIN} (new DNS can take a minute) ###"
 OK=""
