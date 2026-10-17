@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # TestRobin AWS deploy (Fargate, ARM) — the frequent build/resize/redeploy step,
 # the AWS analog of deploy-cloudrun.sh. Reuses the existing ECR image unless --build.
-# Usage: deploy-fargate.sh [CPU] [MEM] [--build]
-#   CPU/MEM are Fargate units (MB). e.g. 1024 2048 = 1 vCPU / 2 GB ; 512 2048 = 0.5 vCPU / 2 GB
-#   --build may appear in any position; CPU/MEM are taken from the non-flag positional args.
+# Usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot]
+#   CPU/MEM are Fargate units (MB). e.g. 256 2048 = 0.25 vCPU / 2 GB ; 1024 2048 = 1 vCPU / 2 GB
+#   Flags may appear in any position; CPU/MEM are taken from the non-flag positional args.
+#   With no arguments the deploy uses the lean shape (REQ-587 as amended by REQ-594):
+#   0.25 vCPU / 2 GB on regular Fargate capacity. --spot uses spot capacity instead.
+#   Spot has no automatic fallback: if AWS takes the capacity back and has none spare,
+#   the service stays down until it returns or a plain deploy moves it to regular capacity.
+#   --on-demand is still accepted and means the default.
+#   AGENT_PROVIDER / AGENT_MODEL (environment) choose the agent's provider and model.
+#   The default is openai / gpt-5.4; another provider must be given with its model.
 # Prerequisite: setup-aws.sh has been run AND the external secrets it lists are set
 # (this script pre-flights both and refuses to deploy if anything is missing).
 set -uo pipefail
@@ -15,18 +22,36 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 die() { echo "FATAL: $*" >&2; exit 1; }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 
-# --- arg parsing: --build is a flag (any position); CPU/MEM are positional non-flags ---
-CPU=1024; MEM=2048; BUILD=0
+# --- deploy shape (REQ-587): flags in any position; CPU/MEM are positional non-flags ---
+# Defaults equal the lean shape: the smallest size that holds one headless Chromium run,
+# on regular capacity. REQ-594 parks the app by default, so it is up only when someone
+# wants it and an interruption is the wrong saving. Idle use is about 135 MB.
+CPU=256; MEM=2048; BUILD=0; CAPACITY=FARGATE; CAP_FLAG=""
 pos=()
 for a in "$@"; do
   case "$a" in
     --build) BUILD=1 ;;
-    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build])" ;;
+    --spot|--on-demand)
+      [ -z "$CAP_FLAG" ] || [ "$CAP_FLAG" = "$a" ] || die "--spot and --on-demand contradict each other; give one"
+      CAP_FLAG="$a"
+      if [ "$a" = "--spot" ]; then CAPACITY=FARGATE_SPOT; else CAPACITY=FARGATE; fi ;;
+    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot])" ;;
     *) pos+=("$a") ;;
   esac
 done
 [ "${#pos[@]}" -ge 1 ] && CPU="${pos[0]}"
 [ "${#pos[@]}" -ge 2 ] && MEM="${pos[1]}"
+# The agent's provider and model. The ColdVault Platform (provider "platform") was
+# stopped on 2026-10-03, so the default is OpenAI direct, as before REQ-541.
+# Only OpenAI has a default model. Another provider must come with its model: the
+# backend refuses to guess one (REQ-434), and so does this script.
+AGENT_PROVIDER="${AGENT_PROVIDER:-openai}"
+if [ -z "${AGENT_MODEL:-}" ]; then
+  [ "$AGENT_PROVIDER" = "openai" ] \
+    || die "AGENT_PROVIDER=${AGENT_PROVIDER} needs AGENT_MODEL as well: there is no default model outside openai"
+  AGENT_MODEL=gpt-5.4
+fi
+# --- end deploy shape ---
 
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws not configured"
 need "$ACCOUNT" "AWS account id"
@@ -68,8 +93,25 @@ fi
 echo "### CloudWatch log group + ECS cluster ###"
 aws logs create-log-group --log-group-name "/ecs/${PROJECT}" --region "$REGION" >/dev/null 2>&1 && echo "log group created" || echo "log group exists"
 aws ecs create-cluster --cluster-name "$PROJECT" --region "$REGION" >/dev/null 2>&1 && echo "cluster created" || echo "cluster exists"
+# --- capacity providers (REQ-587) ---
+# Both Fargate capacity providers on the cluster, so the service can run on spot or on demand.
+# put-cluster-capacity-providers replaces the cluster's whole provider set and its default,
+# so it runs only on a cluster that has none. Any other set is left alone and stops the deploy.
+CP_RAW=$(aws ecs describe-clusters --clusters "$PROJECT" --region "$REGION" \
+  --query 'clusters[0].capacityProviders' --output text) || die "could not read the cluster's capacity providers"
+CP_SET=$(printf '%s\n' "$CP_RAW" | tr '\t ' '\n\n' | grep -v -e '^$' -e '^None$' | sort | tr '\n' ' ' | sed 's/ $//')
+case "$CP_SET" in
+  "FARGATE FARGATE_SPOT") echo "capacity providers present" ;;
+  "")
+    aws ecs put-cluster-capacity-providers --cluster "$PROJECT" --capacity-providers FARGATE FARGATE_SPOT \
+      --default-capacity-provider-strategy capacityProvider=FARGATE,weight=1 --region "$REGION" >/dev/null \
+      || die "could not attach the Fargate capacity providers to the cluster"
+    echo "capacity providers attached" ;;
+  *) die "cluster ${PROJECT} has capacity providers [${CP_SET}]; this script only attaches FARGATE and FARGATE_SPOT to a cluster that has none. Attach both by hand, then deploy again" ;;
+esac
+# --- end capacity providers ---
 
-echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64) ###"
+echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64, ${CAPACITY}, agent ${AGENT_PROVIDER}/${AGENT_MODEL}) ###"
 EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text 2>/dev/null)
 need "$EXEC_ARN" "exec role ${PROJECT}-exec-role not found — run setup-aws.sh"
 P="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}"
@@ -92,8 +134,8 @@ cat > "$TASKDEF_JSON" <<JSON
     "environment": [
       {"name": "RUNROBIN_USE_DB", "value": "true"},
       {"name": "RUNROBIN_DEV_MODE", "value": "false"},
-      {"name": "AGENT_PROVIDER", "value": "platform"},
-      {"name": "AGENT_MODEL", "value": "anthropic-opus"},
+      {"name": "AGENT_PROVIDER", "value": "${AGENT_PROVIDER}"},
+      {"name": "AGENT_MODEL", "value": "${AGENT_MODEL}"},
       {"name": "HEADLESS_ENABLED", "value": "true"},
       {"name": "SCREENSHOT_MAX_EDGE", "value": "1280"},
       {"name": "AGENT_MAX_STEP_ITERS", "value": "18"},
@@ -127,8 +169,11 @@ echo "task def: $TD_ARN"
 echo "### resolve infra IDs ###"
 VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
 need "$VPC" "default VPC"
-SUBNETS=$(aws ec2 describe-subnets --filters Name=vpc-id,Values="$VPC" --region "$REGION" --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
-need "$SUBNETS" "subnets"
+# The task runs only in the load balancer's own subnets: the ALB does not route to a
+# target in an availability zone it is not enabled for, so a task placed elsewhere
+# would be unreachable. This also lets the ALB use two zones instead of three.
+SUBNETS=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$REGION" --query 'LoadBalancers[0].AvailabilityZones[].SubnetId' --output text | tr '\t' ',')
+need "$SUBNETS" "ALB subnets (run setup-aws.sh)"
 TASK_SG=$(aws ec2 describe-security-groups --filters Name=group-name,Values="${PROJECT}-task-sg" Name=vpc-id,Values="$VPC" --region "$REGION" --query 'SecurityGroups[0].GroupId' --output text)
 need "$TASK_SG" "task SG (run setup-aws.sh)"
 TG_ARN=$(aws elbv2 describe-target-groups --names "${PROJECT}-tg" --region "$REGION" --query 'TargetGroups[0].TargetGroupArn' --output text)
@@ -142,16 +187,18 @@ if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region
   # ALB-only SG correct even if the service config was manually drifted (REQ-587).
   if aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" \
     --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
+    --capacity-provider-strategy "capacityProvider=${CAPACITY},weight=1" \
     --force-new-deployment --region "$REGION" >/dev/null; then
     echo "service updated"
   else die "service update failed"; fi
 else
   # assignPublicIp=ENABLED is REQUIRED, not a security oversight (REQ-587): the tasks
   # run in PUBLIC subnets with NO NAT gateway, so they need a public IP for egress to ECR
-  # (image pull), SSM (secret injection) and the GCP ColdVault Platform. Inbound is already
+  # (image pull), SSM (secret injection) and the agent's model provider. Inbound is already
   # blocked to ALB-only by the task SG — do NOT disable this or deployments break.
   if aws ecs create-service --cluster "$PROJECT" --service-name "$PROJECT" \
-    --task-definition "$TD_ARN" --desired-count 1 --launch-type FARGATE \
+    --task-definition "$TD_ARN" --desired-count 1 \
+    --capacity-provider-strategy "capacityProvider=${CAPACITY},weight=1" \
     --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
     --load-balancers "targetGroupArn=${TG_ARN},containerName=${PROJECT},containerPort=8080" \
     --health-check-grace-period-seconds 180 --region "$REGION" >/dev/null; then
@@ -161,7 +208,7 @@ fi
 
 echo ""
 echo "============================================================"
-echo " TestRobin on AWS Fargate (ARM, ${CPU}cpu/${MEM}mb)"
+echo " TestRobin on AWS Fargate (ARM, ${CPU}cpu/${MEM}mb, ${CAPACITY})"
 echo " URL:    http://${ALB_DNS}"
 echo " Health: http://${ALB_DNS}/health"
 echo " Logs:   aws logs tail /ecs/${PROJECT} --region ${REGION} --follow"
