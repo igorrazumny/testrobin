@@ -17,6 +17,9 @@ Scenarios: normal wakes after --wake seconds; fail never becomes awake; sleeping
 in "going-to-sleep" for 5 s and runs a wake posted meanwhile as soon as the sleep ends.
 --edge-lag N keeps serving the waking page for N seconds after the status reads "awake",
 like an edge that has not caught up yet.
+--first-status changes only the first status request: hang-headers never answers,
+hang-body sends the headers and part of the body and then stops, late:N answers after
+N seconds with the state at that moment.
 GET /_mock/stats returns counters for tests: posts, wakes, status_checks, waking_pages,
 and page_times (seconds since start at which each waking page was served).
 """
@@ -31,11 +34,13 @@ from pathlib import Path
 
 PAGE = (Path(__file__).parent / "index.html").read_bytes()
 SLEEP_SECONDS = 5
+HANG_SECONDS = 600
 
 
 class Wake:
-    def __init__(self, scenario, wake_seconds, edge_lag):
+    def __init__(self, scenario, wake_seconds, edge_lag, first_status=None):
         self.lock = threading.Lock()
+        self.first_status = first_status
         self.scenario = scenario
         self.wake_seconds = wake_seconds
         self.edge_lag = edge_lag
@@ -75,6 +80,12 @@ class Wake:
             elif self.state == "going-to-sleep":
                 self.queued = True
             return self._json()
+
+    def take_first_status(self):
+        """The --first-status mode for the first status request; None after that."""
+        with self.lock:
+            mode, self.first_status = self.first_status, None
+            return mode
 
     def status(self):
         with self.lock:
@@ -117,6 +128,23 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/_wake/status":
+            mode = WAKE.take_first_status()
+            if mode == "hang-headers":
+                time.sleep(HANG_SECONDS)
+                return
+            if mode == "hang-body":
+                body = json.dumps(WAKE.status()).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body[:5])
+                self.wfile.flush()
+                time.sleep(HANG_SECONDS)
+                return
+            if mode and mode.startswith("late:"):
+                time.sleep(float(mode[5:]))
             self._json(200, WAKE.status())
         elif self.path == "/_mock/stats":
             self._json(200, WAKE.counters())
@@ -138,8 +166,11 @@ if __name__ == "__main__":
     parser.add_argument("--edge-lag", type=float, default=0,
                         help="seconds the waking page is still served after 'awake'")
     parser.add_argument("--scenario", choices=["normal", "fail", "sleeping"], default="normal")
+    parser.add_argument("--first-status", help="hang-headers, hang-body or late:SECONDS, for the first status request only")
     args = parser.parse_args()
-    WAKE = Wake(args.scenario, args.wake, args.edge_lag)
+    if args.first_status and args.first_status not in ("hang-headers", "hang-body") and not args.first_status.startswith("late:"):
+        parser.error("--first-status: hang-headers, hang-body or late:SECONDS")
+    WAKE = Wake(args.scenario, args.wake, args.edge_lag, args.first_status)
     print(f"mock app.testrobin.ai on http://127.0.0.1:{args.port} "
           f"({args.scenario}, wake {args.wake}s, edge lag {args.edge_lag}s)")
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
