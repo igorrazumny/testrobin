@@ -4,12 +4,10 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
-    "lint": "eslint"
+    "build": "next build"
   },
   "dependencies": {
-    "framer-motion": "^12.40.0",
-    "next": "16.1.7",
+    "next": "16.4.2",
     "react": "19.2.3",
     "react-dom": "19.2.3"
   },
