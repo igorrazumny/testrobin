@@ -134,6 +134,38 @@ def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
 
 
+# --- the app's state next to Log in (REQ-593; REQ-594 clause 1) ---
+
+_STATES = ("asleep", "waking", "awake", "going-to-sleep")
+
+
+def _labels(src):
+    block = src.split("LABELS", 1)[1].split("}", 1)[0]
+    return dict(re.findall(r"""["']?([a-z-]+)["']?:\s*["']([^"']+)["']""", block))
+
+
+def test_app_state_reads_the_status_endpoint_and_never_wakes_the_app():
+    for name in ("components/AppState.tsx", "public/architecture/app.js"):
+        src = _read(name)
+        assert "https://app.testrobin.ai/_wake/status" in src, name
+        assert "POST" not in src and "method" not in src, f"{name} must only read the state"
+        assert "credentials" not in src, f"{name} must not send cookies to the app"
+        assert "typeof state" in src, f"{name} must accept only a string state"
+
+
+def test_both_pages_use_the_same_state_labels():
+    nav, arch = _labels(_read("components/AppState.tsx")), _labels(_read("public/architecture/app.js"))
+    assert set(nav) == set(_STATES) and nav == arch, (nav, arch)
+
+
+def test_the_state_sits_with_log_in():
+    nav = _read("components/SiteNav.tsx")
+    wrapper = nav.split("<AppState />", 1)
+    assert len(wrapper) == 2 and 'href="https://app.testrobin.ai"' in wrapper[1].split("</div>", 1)[0]
+    arch = _read("public/architecture/index.html")
+    assert re.search(r'Launch TestRobin &rarr;</a><span id="app-state"[^>]*role="status"[^>]*hidden', arch)
+
+
 # --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---
 
 
