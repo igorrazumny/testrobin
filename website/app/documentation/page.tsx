@@ -1,10 +1,10 @@
-import type { Metadata } from "next";
+import { pageMetadata } from "@/app/seo";
 
-export const metadata: Metadata = {
-  title: "Documentation — TestRobin",
-  description:
-    "TestRobin architecture: a vision-only AI agent, plain-English test compilation, and tamper-evident GxP evidence — on AWS.",
-};
+export const metadata = pageMetadata(
+  "/documentation/",
+  "Documentation — TestRobin",
+  "TestRobin architecture: a vision-only AI agent, plain-English test compilation, and tamper-evident GxP evidence — on AWS.",
+);
 
 // Documentation currently serves the architecture reference directly (REQ-593);
 // this route exists so /documentation is a stable URL as docs grow beyond it.

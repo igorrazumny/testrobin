@@ -4,9 +4,12 @@ Source-level, dependency-free assertions (no npm build needed) locking the
 requirement's testable criteria: four surfaces, login to the app subdomain,
 form-only contact on the shared mail function with no email address anywhere,
 indexable metadata, and the architecture copy's origin-shift + self-hosted-font
-fixes. The deploy script's live verification covers the served behavior.
+fixes. The deploy script's live verification covers the served behavior; its
+refusal of a build that names 9robots is run here on a fake build, with a stub
+in place of the aws CLI.
 """
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -58,6 +61,39 @@ def test_indexable_metadata():
     assert (_W / "app/robots.ts").exists() and (_W / "app/sitemap.ts").exists()
 
 
+_PUBLIC_PAGES = ("/", "/documentation/", "/contact/", "/architecture/")
+
+
+def test_each_public_page_has_its_own_canonical_address_and_open_graph():
+    seo = _read("app/seo.ts")
+    assert "alternates: { canonical: path }" in seo and "url: path" in seo
+    assert "siteName" in seo and "type:" in seo
+    for page, path in (("app/contact/page.tsx", "/contact/"),
+                       ("app/documentation/page.tsx", "/documentation/")):
+        assert re.search(r'pageMetadata\(\s*"' + re.escape(path) + '"', _read(page)), page
+    # The home page's title, description and Open Graph are the root layout's.
+    assert 'alternates: { canonical: "/" }' in _read("app/page.tsx")
+    assert "canonical" not in _read("app/layout.tsx"), "the not-found page must not get a canonical"
+    arch = _read("public/architecture/index.html")
+    assert '<link rel="canonical" href="https://testrobin.ai/architecture/">' in arch
+    for prop in ("og:title", "og:description", "og:site_name", "og:type"):
+        assert f'property="{prop}"' in arch, prop
+    assert '<meta property="og:url" content="https://testrobin.ai/architecture/">' in arch
+
+
+def test_every_public_page_is_in_the_sitemap_and_robots_names_it():
+    sm = _read("app/sitemap.ts")
+    for path in _PUBLIC_PAGES:
+        assert f'"{path}"' in sm, path
+    assert 'sitemap: "https://testrobin.ai/sitemap.xml"' in _read("app/robots.ts")
+
+
+def test_the_tab_shows_the_testrobin_icon():
+    assert 'icons: { icon: "/assets/icon-32.png" }' in _read("app/layout.tsx")
+    assert '<link rel="icon" href="/assets/icon-32.png">' in _read("public/architecture/index.html")
+    assert (_W / "public/assets/icon-32.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
 def test_trailing_slash_policy_consistent():
     assert "trailingSlash: true" in _read("next.config.ts")
     sm = _read("app/sitemap.ts")
@@ -96,6 +132,81 @@ def test_no_unhashed_architecture_url_is_cached_immutable():
 
 def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
+
+
+# --- the app's state next to Log in (REQ-593; REQ-594 clause 1) ---
+
+_STATES = ("asleep", "waking", "awake", "going-to-sleep")
+
+
+def _labels(src):
+    block = src.split("LABELS", 1)[1].split("}", 1)[0]
+    return dict(re.findall(r"""["']?([a-z-]+)["']?:\s*["']([^"']+)["']""", block))
+
+
+def test_app_state_reads_the_status_endpoint_and_never_wakes_the_app():
+    for name in ("components/AppState.tsx", "public/architecture/app.js"):
+        src = _read(name)
+        assert "https://app.testrobin.ai/_wake/status" in src, name
+        assert "POST" not in src and "method" not in src, f"{name} must only read the state"
+        assert "credentials" not in src, f"{name} must not send cookies to the app"
+        assert "typeof state" in src, f"{name} must accept only a string state"
+
+
+def test_both_pages_use_the_same_state_labels():
+    nav, arch = _labels(_read("components/AppState.tsx")), _labels(_read("public/architecture/app.js"))
+    assert set(nav) == set(_STATES) and nav == arch, (nav, arch)
+
+
+def test_the_state_sits_with_log_in():
+    nav = _read("components/SiteNav.tsx")
+    wrapper = nav.split("<AppState />", 1)
+    assert len(wrapper) == 2 and 'href="https://app.testrobin.ai"' in wrapper[1].split("</div>", 1)[0]
+    arch = _read("public/architecture/index.html")
+    assert re.search(r'Launch TestRobin &rarr;</a><span id="app-state"[^>]*role="status"[^>]*hidden', arch)
+
+
+# --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---
+
+
+def test_files_served_verbatim_do_not_name_9robots():
+    # public/ is copied into the build unchanged, comments included.
+    named = [str(f.relative_to(_W)) for f in (_W / "public").rglob("*")
+             if f.is_file() and b"9robots" in f.read_bytes().lower()]
+    assert not named, f"served files name 9robots: {named}"
+
+
+_DEPLOY = _W.parent / "deploy/aws/deploy-website.sh"
+
+
+def _run_deploy(tmp_path, out_files):
+    """Run deploy-website.sh on a fake build, with a stub `aws` that reports being reached."""
+    script = tmp_path / "repo/deploy/aws/deploy-website.sh"
+    script.parent.mkdir(parents=True)
+    script.write_text(_DEPLOY.read_text(encoding="utf-8"), encoding="utf-8")
+    for rel, text in out_files.items():
+        f = tmp_path / "repo/website/out" / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text, encoding="utf-8")
+    stub = tmp_path / "bin/aws"
+    stub.parent.mkdir()
+    stub.write_text("#!/bin/sh\necho REACHED-AWS >&2\nexit 97\n")
+    stub.chmod(0o755)
+    env = dict(os.environ, PATH=f"{stub.parent}{os.pathsep}{os.environ['PATH']}")
+    return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
+
+
+def test_deploy_refuses_a_build_that_names_9robots(tmp_path):
+    r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>",
+                               "architecture/styles.css": "/* from 9Robots */"})
+    assert r.returncode == 1, r.stderr
+    assert "name 9robots" in r.stderr and "architecture/styles.css" in r.stderr
+    assert "REACHED-AWS" not in r.stderr, "the check must run before anything touches AWS"
+
+
+def test_deploy_passes_a_clean_build_on_to_aws(tmp_path):
+    r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>"})
+    assert "REACHED-AWS" in r.stderr and r.returncode == 97, r.stderr
 
 
 # --- the build manifest (REQ-592): the site must be buildable from the repository ---

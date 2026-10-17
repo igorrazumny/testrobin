@@ -1,3 +1,10 @@
+import type { Metadata } from "next";
+
+// Title, description and Open Graph come from the root layout, which holds the
+// home page's own (REQ-593); the canonical address is set here so that the
+// not-found page, which also uses the layout's, gets none.
+export const metadata: Metadata = { alternates: { canonical: "/" } };
+
 export default function Home() {
   return (
     <main className="mx-auto max-w-[1120px] px-6">

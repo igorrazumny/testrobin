@@ -3,6 +3,7 @@
 # Git-less CLI deploy: create-deployment -> upload zip -> start-deployment,
 # poll the job (fail fast on FAILED/CANCELLED), then verify every critical
 # route serves 200 and the served index matches the local build. Fail-loud.
+# A build whose files name 9robots is refused before the upload (REQ-593).
 set -euo pipefail
 
 APP_NAME="testrobin-website"
@@ -12,6 +13,15 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT="$ROOT/website/out"
 
 [ -d "$OUT" ] || { echo "ERROR: $OUT missing — run 'npm run build' in website/ first" >&2; exit 1; }
+
+# REQ-593: the site presents TestRobin on its own, so no file it serves may name
+# 9robots. Checked on the files about to be uploaded, before anything touches AWS.
+NAMED=0; grep -rqi -- "9robots" "$OUT" || NAMED=$?
+case "$NAMED" in
+  0) echo "ERROR: served files name 9robots (REQ-593):" >&2; grep -rli -- "9robots" "$OUT" >&2; exit 1 ;;
+  1) ;;
+  *) echo "ERROR: could not search $OUT for 9robots (grep exit $NAMED)" >&2; exit 1 ;;
+esac
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
