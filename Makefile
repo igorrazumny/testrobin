@@ -64,3 +64,8 @@ publish-extension:
 deploy-website:
 	cd website && npm ci && npm run build
 	bash deploy/aws/deploy-website.sh
+
+# REQ-592 criterion 4: app.testrobin.ai -> the current load balancer over HTTPS, verified.
+# A new public name: run only with authorization. Way back: make setup-app-domain ARGS=--remove
+setup-app-domain:
+	bash deploy/aws/setup-app-domain.sh $(ARGS)
