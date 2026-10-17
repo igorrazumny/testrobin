@@ -59,8 +59,13 @@ for ROUTE in "/" "/documentation/" "/contact/" "/architecture/" "/robots.txt" "/
   CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL$ROUTE")
   [ "$CODE" = "200" ] || { echo "ERROR: $URL$ROUTE returned $CODE (expected 200)" >&2; exit 1; }
 done
-CC=$(curl -sI "$URL/architecture/styles.css" | grep -i "^cache-control:" | tr -d "\r")
-echo "$CC" | grep -q "no-cache" || { echo "ERROR: /architecture/styles.css Cache-Control is '$CC' (expected no-cache)" >&2; exit 1; }
+# Un-hashed architecture assets, fonts included, must revalidate (REQ-592 c.8).
+# "|| true": with no header at all, grep fails, and under pipefail the script
+# would stop here without the error below.
+for ASSET in "/architecture/styles.css" "/architecture/fonts/lato-400.woff2"; do
+  CC=$(curl -sI "$URL$ASSET" | grep -i "^cache-control:" | tr -d "\r" || true)
+  echo "$CC" | grep -q "no-cache" || { echo "ERROR: $ASSET Cache-Control is '$CC' (expected no-cache)" >&2; exit 1; }
+done
 curl -s -o "$WORK/live_index.html" "$URL/"
 [ "$(SHA "$OUT/index.html")" = "$(SHA "$WORK/live_index.html")" ] || { echo "ERROR: served index differs from the local build" >&2; exit 1; }
 echo "Deployed + verified: $URL (job $JOB_ID; all routes 200; index hash match)"

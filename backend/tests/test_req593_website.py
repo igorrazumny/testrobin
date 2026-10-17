@@ -84,6 +84,16 @@ def test_cache_and_security_headers_config():
         assert h in y, f"security header {h} missing"
 
 
+def test_no_unhashed_architecture_url_is_cached_immutable():
+    # REQ-592 criterion 8: un-hashed URLs, the architecture fonts included,
+    # revalidate; only Next's content-hashed bundles may be immutable.
+    rules = _read("public/customHttp.yml").split("- pattern:")[1:]
+    for rule in rules:
+        pattern = rule.splitlines()[0].strip().strip('"')
+        if "immutable" in rule:
+            assert pattern.startswith("/_next/static/"), f"{pattern} is cached immutable"
+
+
 def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
 
