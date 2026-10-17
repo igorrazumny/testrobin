@@ -8,6 +8,8 @@
 # email is refused by the database (401; no real credentials are used), and plain HTTP
 # redirects to HTTPS. Idempotent: safe to re-run.
 # The way back: --remove deletes the app.testrobin.ai records and its HTTP redirect rule.
+# A :80 rule that names app.testrobin.ai but is not the script's own redirect stops both
+# modes before any change, so a rule shared with another host is never touched.
 # The certificate stays on the listener; without the records it has no effect.
 set -euo pipefail
 REGION=us-east-2
@@ -46,14 +48,51 @@ listener() {  # $1 = port
 HTTP_ARN=$(listener 80);   need "$HTTP_ARN" "HTTP:80 listener"
 HTTPS_ARN=$(listener 443); need "$HTTPS_ARN" "HTTPS:443 listener (setup-https.sh creates it)"
 
-http_rule() {  # the :80 redirect rule for DOMAIN, or None
-  aws elbv2 describe-rules --listener-arn "$HTTP_ARN" --region "$REGION" \
-    --query "Rules[?Conditions[?contains(Values, '${DOMAIN}')]].RuleArn | [0]" --output text
-}
 RECORDS="ResourceRecordSets[?Name=='${DOMAIN}.' && (Type=='A' || Type=='AAAA')]"
 
 WORK=$(mktemp -d) || die "mktemp"
 trap 'rm -rf "$WORK"' EXIT
+
+# The :80 rules, read once before anything changes. Only this script's own redirect is ever
+# adopted or deleted: one host-header condition naming exactly DOMAIN and one redirect to
+# HTTPS:443 with 301. Any other rule that names DOMAIN (a shared host list, extra conditions,
+# another action) stops the script here, before any change. Only host-header values are read,
+# since other condition types keep theirs elsewhere (HttpHeaderConfig, ...), and absent fields
+# count as empty. Prints "<own rule ARN or None> <first free priority from 11>".
+CLASSIFY='
+import json, os, sys
+domain = os.environ["DOMAIN"]
+rules = json.load(open(sys.argv[1])).get("Rules") or []
+own, other, used = [], [], set()
+for r in rules:
+    used.add(str(r.get("Priority")))
+    conds = r.get("Conditions") or []
+    hosts = [v for c in conds if c.get("Field") == "host-header"
+             for v in (c.get("Values") or (c.get("HostHeaderConfig") or {}).get("Values") or [])]
+    if domain not in hosts:
+        continue
+    acts = r.get("Actions") or []
+    rc = (acts[0].get("RedirectConfig") or {}) if len(acts) == 1 else {}
+    if (len(conds) == 1 and hosts == [domain] and acts[0].get("Type") == "redirect"
+            and rc.get("Protocol") == "HTTPS" and str(rc.get("Port")) == "443"
+            and rc.get("StatusCode") == "HTTP_301"):
+        own.append(r["RuleArn"])
+    else:
+        other.append(r["RuleArn"])
+if other or len(own) > 1:
+    sys.stderr.write("rules naming %s that are not one dedicated redirect: %s\n" % (domain, " ".join(other + own)))
+    sys.exit(3)
+p = 11
+while str(p) in used:
+    p += 1
+print(own[0] if own else "None", p)
+'
+aws elbv2 describe-rules --listener-arn "$HTTP_ARN" --region "$REGION" --output json > "$WORK/rules80.json"
+RULEINFO=$(DOMAIN="$DOMAIN" python3 -I -c "$CLASSIFY" "$WORK/rules80.json") \
+  || die "a :80 rule names ${DOMAIN} but is not this script's own redirect; nothing was changed. Resolve it by hand."
+read -r RULE PRIORITY <<< "$RULEINFO"
+[ -n "${RULE:-}" ] || die "the :80 rule lookup returned nothing"
+case "${PRIORITY:-}" in ''|*[!0-9]*) die "no free :80 rule priority (got '${PRIORITY:-}')" ;; esac
 
 change() {  # $1 = change-batch file
   aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" \
@@ -72,8 +111,7 @@ if [ "$MODE" = remove ]; then
   else
     echo "no ${DOMAIN} records to remove"
   fi
-  RULE=$(http_rule)
-  if [ -n "$RULE" ] && [ "$RULE" != "None" ]; then
+  if [ "$RULE" != "None" ]; then
     aws elbv2 delete-rule --rule-arn "$RULE" --region "$REGION" >/dev/null
     echo "removed the :80 redirect for ${DOMAIN}"
   fi
@@ -130,17 +168,12 @@ ON=$(on_listener)
 [ -n "$ON" ] && [ "$ON" != 0 ] || die "the certificate is not on the HTTPS:443 listener"
 echo "certificate on the HTTPS:443 listener"
 
-RULE=$(http_rule)
-if [ -z "$RULE" ] || [ "$RULE" = "None" ]; then
-  USED=" $(aws elbv2 describe-rules --listener-arn "$HTTP_ARN" --region "$REGION" \
-    --query 'Rules[].Priority' --output text | tr '\t\n' '  ') "
-  P=11
-  while case "$USED" in *" $P "*) true ;; *) false ;; esac; do P=$((P + 1)); done
+if [ "$RULE" = "None" ]; then
   printf '[{"Field":"host-header","Values":["%s"]}]' "$DOMAIN" > "$WORK/cond.json"
   printf '[{"Type":"redirect","RedirectConfig":{"Protocol":"HTTPS","Port":"443","StatusCode":"HTTP_301"}}]' > "$WORK/act.json"
-  aws elbv2 create-rule --listener-arn "$HTTP_ARN" --region "$REGION" --priority "$P" \
+  aws elbv2 create-rule --listener-arn "$HTTP_ARN" --region "$REGION" --priority "$PRIORITY" \
     --conditions "file://$WORK/cond.json" --actions "file://$WORK/act.json" >/dev/null
-  echo "added the :80 ${DOMAIN} -> HTTPS redirect (priority $P)"
+  echo "added the :80 ${DOMAIN} -> HTTPS redirect (priority $PRIORITY)"
 else
   echo ":80 redirect for ${DOMAIN} already present"
 fi

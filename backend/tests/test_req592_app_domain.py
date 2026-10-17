@@ -3,7 +3,11 @@
 The real script runs against stand-ins for aws and curl that record every call
 (and the contents of every file:// argument), so each test sees exactly which
 certificate, listener and DNS changes the script would make. Nothing reaches AWS.
+describe-rules answers with realistic AWS JSON, so the script's own rule check runs
+over the shapes AWS really returns: host-header conditions with and without the
+top-level Values, and condition types that keep their values elsewhere.
 """
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -32,8 +36,7 @@ case "$1 $2" in
   "elbv2 describe-listener-certificates")
     if [ -f "$FAKE_DIR/attached" ]; then echo 1; else echo "${FAKE_ON:-0}"; fi ;;
   "elbv2 add-listener-certificates") touch "$FAKE_DIR/attached" ;;
-  "elbv2 describe-rules")
-    case "$*" in *Priority*) printf '10\tdefault\n' ;; *) echo "${FAKE_RULE:-None}" ;; esac ;;
+  "elbv2 describe-rules") cat "$FAKE_RULES" ;;
   "elbv2 create-rule") echo "{}" ;;
   "elbv2 delete-rule") ;;
   "route53 list-resource-record-sets")
@@ -57,8 +60,41 @@ esac
 """
 
 
-def _run(tmp_path, *args, **fake):
+_REDIRECT = {"Type": "redirect", "Order": 1, "RedirectConfig": {
+    "Protocol": "HTTPS", "Port": "443", "Host": "#{host}", "Path": "/#{path}",
+    "Query": "#{query}", "StatusCode": "HTTP_301"}}
+_FORWARD = {"Type": "forward", "Order": 1, "TargetGroupArn": "arn:tg"}
+
+
+def _host_rule(arn, priority, hosts, action, top_level_values=True):
+    """A rule as describe-rules returns it; newer rules may lack the top-level Values."""
+    cond = {"Field": "host-header", "HostHeaderConfig": {"Values": hosts}}
+    if top_level_values:
+        cond["Values"] = hosts
+    return {"RuleArn": arn, "Priority": priority, "IsDefault": False,
+            "Conditions": [cond], "Actions": [action]}
+
+
+_DEFAULT = {"RuleArn": "arn:rule:default", "Priority": "default", "IsDefault": True,
+            "Conditions": [], "Actions": [_FORWARD]}
+_ARCH = _host_rule("arn:rule:arch", "10", ["architecture.testrobin.ai"], _REDIRECT)
+_HEADER = {"RuleArn": "arn:rule:hdr", "Priority": "12", "IsDefault": False,
+           "Conditions": [{"Field": "http-header",
+                           "HttpHeaderConfig": {"HttpHeaderName": "X-Probe", "Values": ["1"]}}],
+           "Actions": [{"Type": "fixed-response", "Order": 1,
+                        "FixedResponseConfig": {"StatusCode": "204"}}]}
+_OWN = _host_rule("arn:rule:app", "11", ["app.testrobin.ai"], _REDIRECT)
+_SHARED = _host_rule("arn:rule:shared", "11", ["testrobin.ai", "app.testrobin.ai"], _REDIRECT)
+_APP_FORWARD = _host_rule("arn:rule:appfwd", "11", ["app.testrobin.ai"], _FORWARD)
+
+_CHANGES = ("request-certificate", "change-resource-record-sets", "add-listener-certificates",
+            "create-rule", "delete-rule")
+
+
+def _run(tmp_path, *args, rules=None, **fake):
     """Run the script with the stand-ins first on PATH; return (result, call log)."""
+    rules_file = tmp_path / "rules.json"
+    rules_file.write_text(json.dumps({"Rules": rules or [_DEFAULT, _ARCH]}), encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
     for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL)):
@@ -68,7 +104,8 @@ def _run(tmp_path, *args, **fake):
     log = tmp_path / "calls.log"
     log.touch()
     env = dict(os.environ, PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-               FAKE_LOG=str(log), FAKE_DIR=str(tmp_path), SETUP_TRIES="2", SETUP_PAUSE="0")
+               FAKE_LOG=str(log), FAKE_DIR=str(tmp_path), FAKE_RULES=str(rules_file),
+               SETUP_TRIES="2", SETUP_PAUSE="0")
     env.update(fake)
     result = subprocess.run(["bash", str(_SCRIPT), *args], capture_output=True, text=True,
                             env=env, check=False)
@@ -94,7 +131,8 @@ def test_too_many_arguments_stop_before_any_call(tmp_path):
 
 
 def test_new_name_gets_certificate_listener_redirect_records_and_is_verified(tmp_path):
-    r, log = _run(tmp_path)
+    # An unrelated http-header rule keeps its values in HttpHeaderConfig, not in Values.
+    r, log = _run(tmp_path, rules=[_DEFAULT, _ARCH, _HEADER])
     assert r.returncode == 0, r.stderr
     assert "AWS acm request-certificate --domain-name app.testrobin.ai --validation-method DNS" in log
     assert ('{"Action":"UPSERT","ResourceRecordSet":{"Name":"_v.app.testrobin.ai.","Type":"CNAME",'
@@ -102,7 +140,7 @@ def test_new_name_gets_certificate_listener_redirect_records_and_is_verified(tmp
     assert "--hosted-zone-id ZTEST " in log
     assert ("AWS elbv2 add-listener-certificates --listener-arn arn:l443 --region us-east-2 "
             "--certificates CertificateArn=arn:cert:new") in log
-    # Priority 10 is taken by the architecture redirect, so the new rule takes the next free one.
+    # 10 and 12 are taken, so the new rule takes 11.
     assert "AWS elbv2 create-rule --listener-arn arn:l80 --region us-east-2 --priority 11" in log
     assert '[{"Field":"host-header","Values":["app.testrobin.ai"]}]' in log
     assert '"RedirectConfig":{"Protocol":"HTTPS","Port":"443","StatusCode":"HTTP_301"}' in log
@@ -128,10 +166,41 @@ def test_certificate_already_on_listener_is_not_added_again(tmp_path):
     assert "add-listener-certificates" not in log
 
 
-def test_existing_redirect_rule_is_not_duplicated(tmp_path):
-    r, log = _run(tmp_path, FAKE_RULE="arn:rule:app")
+def test_new_rule_skips_priorities_in_use(tmp_path):
+    www = _host_rule("arn:rule:www", "11", ["www.testrobin.ai"], _REDIRECT)
+    r, log = _run(tmp_path, rules=[_DEFAULT, _ARCH, www])
+    assert r.returncode == 0, r.stderr
+    assert "--priority 12" in log
+
+
+def test_own_redirect_rule_is_adopted_not_duplicated(tmp_path):
+    r, log = _run(tmp_path, rules=[_DEFAULT, _ARCH, _OWN, _HEADER])
     assert r.returncode == 0, r.stderr
     assert "create-rule" not in log
+    assert "already present" in r.stdout
+
+
+def test_own_rule_without_top_level_values_is_recognized(tmp_path):
+    own = _host_rule("arn:rule:app", "11", ["app.testrobin.ai"], _REDIRECT, top_level_values=False)
+    r, log = _run(tmp_path, rules=[_DEFAULT, own])
+    assert r.returncode == 0, r.stderr
+    assert "create-rule" not in log
+
+
+def test_rule_shared_with_another_host_stops_apply_before_any_change(tmp_path):
+    r, log = _run(tmp_path, rules=[_DEFAULT, _ARCH, _SHARED])
+    assert r.returncode != 0
+    assert "arn:rule:shared" in r.stderr and "nothing was changed" in r.stderr
+    for change in _CHANGES:
+        assert change not in log
+
+
+def test_app_rule_with_another_action_stops_apply_before_any_change(tmp_path):
+    r, log = _run(tmp_path, rules=[_DEFAULT, _APP_FORWARD])
+    assert r.returncode != 0
+    assert "arn:rule:appfwd" in r.stderr
+    for change in _CHANGES:
+        assert change not in log
 
 
 def test_failed_certificate_stops_before_listener_and_records(tmp_path):
@@ -174,7 +243,7 @@ def test_plain_http_not_redirected_fails(tmp_path):
 
 
 def test_remove_deletes_the_records_and_the_rule_only(tmp_path):
-    r, log = _run(tmp_path, "--remove", FAKE_RULE="arn:rule:app")
+    r, log = _run(tmp_path, "--remove", rules=[_DEFAULT, _ARCH, _OWN, _HEADER])
     assert r.returncode == 0, r.stderr
     assert '"Action":"DELETE"' in log
     assert "AWS elbv2 delete-rule --rule-arn arn:rule:app" in log
@@ -184,10 +253,19 @@ def test_remove_deletes_the_records_and_the_rule_only(tmp_path):
 
 
 def test_remove_with_nothing_there_changes_nothing(tmp_path):
-    r, log = _run(tmp_path, "--remove", FAKE_RR_COUNT="0")
+    r, log = _run(tmp_path, "--remove", FAKE_RR_COUNT="0", rules=[_DEFAULT, _ARCH, _HEADER])
     assert r.returncode == 0, r.stderr
     assert "change-resource-record-sets" not in log
     assert "delete-rule" not in log
+
+
+def test_remove_never_deletes_a_rule_shared_with_another_host(tmp_path):
+    r, log = _run(tmp_path, "--remove", rules=[_DEFAULT, _ARCH, _SHARED])
+    assert r.returncode != 0
+    assert "arn:rule:shared" in r.stderr and "nothing was changed" in r.stderr
+    # It stops before the DNS change too, so nothing is half removed.
+    for change in _CHANGES:
+        assert change not in log
 
 
 def test_makefile_runs_the_script_with_its_argument():
