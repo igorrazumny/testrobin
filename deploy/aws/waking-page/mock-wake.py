@@ -4,7 +4,7 @@ waking page (index.html, next to this file) in a browser. Not deployed: the real
 endpoints replace it.
 
 Usage:
-  python3 deploy/aws/waking-page/mock-wake.py [--port 8790] [--wake 20]
+  python3 deploy/aws/waking-page/mock-wake.py [--port 8790] [--wake 20] [--edge-lag 0]
                                                [--scenario normal|fail|sleeping]
 
 Contract:
@@ -15,7 +15,10 @@ stand-in app page that names the path, so a deep link can be followed end to end
 
 Scenarios: normal wakes after --wake seconds; fail never becomes awake; sleeping starts
 in "going-to-sleep" for 5 s and runs a wake posted meanwhile as soon as the sleep ends.
-GET /_mock/stats returns counters for tests: posts, wakes, status_checks.
+--edge-lag N keeps serving the waking page for N seconds after the status reads "awake",
+like an edge that has not caught up yet.
+GET /_mock/stats returns counters for tests: posts, wakes, status_checks, waking_pages,
+and page_times (seconds since start at which each waking page was served).
 """
 import argparse
 import html
@@ -31,14 +34,16 @@ SLEEP_SECONDS = 5
 
 
 class Wake:
-    def __init__(self, scenario, wake_seconds):
+    def __init__(self, scenario, wake_seconds, edge_lag):
         self.lock = threading.Lock()
         self.scenario = scenario
         self.wake_seconds = wake_seconds
-        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0}
+        self.edge_lag = edge_lag
+        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0, "waking_pages": 0}
+        self.page_times = []
         self.queued = False
         self.state = "going-to-sleep" if scenario == "sleeping" else "asleep"
-        self.since = time.time()
+        self.since = self.t0 = time.time()
 
     def _advance(self):  # the caller holds the lock
         t = time.time()
@@ -77,14 +82,19 @@ class Wake:
             self._advance()
             return self._json()
 
-    def is_awake(self):
+    def serves_app(self):
+        """True once the app is awake and the simulated edge has caught up."""
         with self.lock:
             self._advance()
-            return self.state == "awake"
+            if self.state == "awake" and time.time() - self.since >= self.edge_lag:
+                return True
+            self.stats["waking_pages"] += 1
+            self.page_times.append(round(time.time() - self.t0, 2))
+            return False
 
     def counters(self):
         with self.lock:
-            return dict(self.stats)
+            return dict(self.stats, page_times=list(self.page_times))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -110,7 +120,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, WAKE.status())
         elif self.path == "/_mock/stats":
             self._json(200, WAKE.counters())
-        elif WAKE.is_awake():
+        elif WAKE.serves_app():
             page = "<!doctype html><title>TestRobin app (mock)</title>" \
                    f"<h1>TestRobin app (mock)</h1><p id='path'>{html.escape(self.path)}</p>"
             self._send(200, page.encode(), "text/html; charset=utf-8")
@@ -125,8 +135,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8790)
     parser.add_argument("--wake", type=float, default=20, help="seconds a wake takes")
+    parser.add_argument("--edge-lag", type=float, default=0,
+                        help="seconds the waking page is still served after 'awake'")
     parser.add_argument("--scenario", choices=["normal", "fail", "sleeping"], default="normal")
     args = parser.parse_args()
-    WAKE = Wake(args.scenario, args.wake)
-    print(f"mock app.testrobin.ai on http://127.0.0.1:{args.port} ({args.scenario}, wake {args.wake}s)")
+    WAKE = Wake(args.scenario, args.wake, args.edge_lag)
+    print(f"mock app.testrobin.ai on http://127.0.0.1:{args.port} "
+          f"({args.scenario}, wake {args.wake}s, edge lag {args.edge_lag}s)")
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
