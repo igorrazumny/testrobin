@@ -169,8 +169,9 @@ def test_the_state_sits_with_log_in():
 # --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---
 
 
-# Every spelling the deploy check refuses: "9robots", "9Robots", "9 Robots", "9-robots".
-_NAMES_9ROBOTS = re.compile(rb"9[ \t_-]*robots", re.IGNORECASE)
+# Every spelling the deploy check refuses: "9robots", "9Robots", "9 Robots", "9-robots",
+# "Nine Robots". grep matches line by line, so its [[:space:]] is space, tab, CR, FF or VT.
+_NAMES_9ROBOTS = re.compile(rb"(?:9|nine)[ \t\r\f\v_-]*robots", re.IGNORECASE)
 
 
 def test_files_served_verbatim_do_not_name_9robots():
@@ -200,7 +201,8 @@ def _run_deploy(tmp_path, out_files):
     return subprocess.run(["bash", str(script)], capture_output=True, text=True, env=env)
 
 
-@pytest.mark.parametrize("spelling", ["9robots", "9Robots", "9 Robots", "9-robots", "9_ROBOTS"])
+@pytest.mark.parametrize("spelling", ["9robots", "9Robots", "9 Robots", "9-robots", "9_ROBOTS",
+                                      "9\tRobots", "Nine Robots", "nine-robots", "NINEROBOTS"])
 def test_deploy_refuses_a_build_that_names_9robots(tmp_path, spelling):
     r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>",
                                "architecture/styles.css": f"/* from {spelling} */"})

@@ -15,9 +15,9 @@ OUT="$ROOT/website/out"
 [ -d "$OUT" ] || { echo "ERROR: $OUT missing — run 'npm run build' in website/ first" >&2; exit 1; }
 
 # REQ-593: the site presents TestRobin on its own, so no file it serves may name
-# 9robots, in any spelling ("9robots", "9Robots", "9 Robots", "9-robots"). Checked on
-# the files about to be uploaded, before anything touches AWS.
-NAMES='9[[:space:]_-]*robots'
+# 9robots, in any spelling ("9robots", "9Robots", "9 Robots", "9-robots", "Nine Robots").
+# Checked on the files about to be uploaded, before anything touches AWS.
+NAMES='(9|nine)[[:space:]_-]*robots'
 NAMED=0; grep -rqiE -- "$NAMES" "$OUT" || NAMED=$?
 case "$NAMED" in
   0) echo "ERROR: served files name 9robots (REQ-593):" >&2; grep -rliE -- "$NAMES" "$OUT" >&2; exit 1 ;;
