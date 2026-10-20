@@ -166,6 +166,33 @@ def test_the_state_sits_with_log_in():
     assert re.search(r'Launch TestRobin &rarr;</a><span id="app-state"[^>]*role="status"[^>]*hidden', arch)
 
 
+# --- the look (REQ-593 Look clause, 2026-10-20); computed styles and edges: TC-REQ-593-12 ---
+
+
+def test_the_sites_own_styles_load_after_the_shared_design_system():
+    layout = _read("app/layout.tsx")
+    assert layout.index('import "./globals.css"') < layout.index('import "./site.css"')
+
+
+def test_every_page_ends_with_the_footer_and_it_holds_no_company_or_legal_text():
+    layout = _read("app/layout.tsx")
+    assert layout.index("{children}") < layout.index("<SiteFooter />")
+    footer = _read("components/SiteFooter.tsx")
+    for href in ('"/"', '"/documentation/"', '"/architecture/"', '"/contact/"', '"https://app.testrobin.ai"'):
+        assert f"href: {href}" in footer, href
+    for legal in ("©", "&copy;", "copyright", "rights reserved", "gmbh"):
+        assert legal not in footer.lower(), legal
+
+
+def test_the_masthead_marks_the_current_page():
+    assert "aria-current" in _read("components/SiteNav.tsx")
+
+
+def test_see_the_architecture_opens_the_reference_itself():
+    assert re.search(r'<a href="/architecture/" className="button">\s*See the architecture',
+                     _read("app/page.tsx"))
+
+
 # --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---
 
 
