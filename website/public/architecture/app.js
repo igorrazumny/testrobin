@@ -23,7 +23,7 @@
   });
 })();
 
-// The app's state next to "Launch TestRobin" (REQ-593; REQ-594 clause 1): the same
+// The app's state next to Log in in the masthead (REQ-593; REQ-594 clause 1): the same
 // endpoint, labels and rules as the site's nav (components/AppState.tsx). Reading it
 // never wakes the app; an error, a timeout or an unknown state shows nothing.
 (function () {

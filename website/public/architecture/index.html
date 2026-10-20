@@ -12,18 +12,27 @@
   <meta property="og:site_name" content="TestRobin">
   <meta property="og:type" content="website">
   <link rel="icon" href="/assets/icon-32.png">
-  <link rel="stylesheet" href="/architecture/styles.css?v=6">
+  <link rel="stylesheet" href="/architecture/styles.css?v=7">
 </head>
 <body>
+<!-- The site's masthead (REQ-593 Look clause): the same markup as components/SiteNav.tsx, Documentation current. -->
+<header class="masthead">
+  <div class="site-wrap masthead-row">
+    <a href="/" aria-label="TestRobin — home" class="masthead-logo"><img src="/assets/logo.png" alt="TestRobin"></a>
+    <nav class="masthead-links" aria-label="Primary">
+      <a href="/" class="masthead-link">Home</a>
+      <a href="/documentation/" class="masthead-link" aria-current="page">Documentation</a>
+      <a href="/contact/" class="masthead-link">Contact</a>
+    </nav>
+    <div class="masthead-entry"><span id="app-state" class="app-state" role="status" hidden><span class="app-state-dot" aria-hidden="true"></span><span class="app-state-label"></span></span><a href="https://app.testrobin.ai" class="login-button">Log in</a></div>
+  </div>
+</header>
 <div class="container">
   <div class="pd-page">
 
-    <!-- Header -->
+    <!-- Header: the page's title in the site's page-title style (REQ-593 Look clause) -->
     <div class="pd-header">
-      <a href="https://app.testrobin.ai" class="pd-logo-link" aria-label="TestRobin — open the live app">
-        <img src="/assets/logo.png" alt="TestRobin" class="pd-logo">
-      </a>
-      <p class="pd-eyebrow">Architecture reference</p>
+      <h1 class="page-title">Architecture reference</h1>
     </div>
 
     <!-- Hero — one clean sentence, engine-first -->
@@ -132,7 +141,7 @@
     </div>
 
     <!-- Launch CTA (mirrors architecture.coldvault.ai) -->
-    <p style="margin:26px 0 8px"><a class="button" href="https://app.testrobin.ai" target="_blank" rel="noopener noreferrer">Launch TestRobin &rarr;</a><span id="app-state" class="app-state" role="status" hidden><span class="app-state-dot" aria-hidden="true"></span><span class="app-state-label"></span></span></p>
+    <p style="margin:26px 0 8px"><a class="button" href="https://app.testrobin.ai" target="_blank" rel="noopener noreferrer">Launch TestRobin &rarr;</a></p>
 
     <!-- Detail sections (revealed on card click) -->
     <div class="pd-hidden-until-reveal">
@@ -389,6 +398,22 @@
 
   </div>
 </div>
-<script src="/architecture/app.js?v=2"></script>
+<!-- The site's footer (REQ-593 Look clause): the same markup as components/SiteFooter.tsx. -->
+<footer class="footer">
+  <div class="site-wrap site-footer-row">
+    <div class="site-footer-brand">
+      <img src="/assets/logo.png" alt="TestRobin">
+      <p>AI test execution with GxP evidence</p>
+    </div>
+    <nav class="site-footer-links" aria-label="Footer">
+      <a href="/" class="site-footer-link">Home</a>
+      <a href="/documentation/" class="site-footer-link">Documentation</a>
+      <a href="/architecture/" class="site-footer-link">Architecture</a>
+      <a href="/contact/" class="site-footer-link">Contact</a>
+      <a href="https://app.testrobin.ai" class="site-footer-link">Log in</a>
+    </nav>
+  </div>
+</footer>
+<script src="/architecture/app.js?v=3"></script>
 </body>
 </html>

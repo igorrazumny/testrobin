@@ -10,13 +10,14 @@
   --site-max: 1120px;
 }
 
+/* ==== masthead and footer: start ====
+   public/architecture/styles.css carries this block word for word, so the
+   architecture page has the same masthead and footer; a test keeps them equal. */
 .site-wrap {
   max-width: var(--site-max);
   margin: 0 auto;
   padding: 0 24px;
 }
-
-/* ---- Masthead ---- */
 .masthead {
   background-image: linear-gradient(to left, var(--border), transparent 95%);
   background-size: 100% 1px;
@@ -61,8 +62,7 @@
   margin-left: 28px;
   flex-shrink: 0;
 }
-
-/* Log in: 9robots.ai's button (gray text, light outline, orange when pointed at),
+/* Log in: the outlined button (gray text, light outline, orange when pointed at),
    sized for the masthead. */
 .login-button {
   display: inline-block;
@@ -82,7 +82,43 @@
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   text-decoration: none;
 }
-
+.page-title {
+  margin: 0 0 16px;
+  font-size: 28px;
+  line-height: 1.25;
+  font-weight: 700;
+  color: var(--blue);
+}
+.site-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-top: 40px;
+  padding-bottom: 40px;
+}
+.site-footer-brand img {
+  display: block;
+  height: 28px;
+  width: auto;
+  opacity: 0.5;
+}
+.site-footer-brand p {
+  margin: 10px 0 0;
+  font-size: 14px;
+  color: var(--nav-sub);
+}
+.site-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+}
+.site-footer-link {
+  font-size: 14px;
+  color: var(--nav-sub);
+  transition: color 0.15s ease;
+}
+.site-footer-link:hover { color: var(--orange); text-decoration: none; }
 /* Below 768 px the logo and Log in share the first row and the page links take a
    second, so nothing is squeezed; the app state sits under Log in. */
 @media (max-width: 767px) {
@@ -108,7 +144,9 @@
     gap: 4px;
     margin-left: auto;
   }
+  .site-footer-row { flex-direction: column; align-items: flex-start; }
 }
+/* ==== masthead and footer: end ==== */
 
 /* ---- Home ---- */
 .hero { position: relative; }
@@ -178,13 +216,6 @@
   padding-top: 64px;
   padding-bottom: 96px;
 }
-.page-title {
-  margin: 0 0 16px;
-  font-size: 28px;
-  line-height: 1.25;
-  font-weight: 700;
-  color: var(--blue);
-}
 .page-lead {
   margin: 0 0 32px;
   max-width: 760px;
@@ -223,38 +254,6 @@ a.form-note-link:hover { color: var(--orange); }
 }
 .form-status:empty { margin: 0; }
 
-/* ---- Footer ---- */
-.site-footer-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  padding-top: 40px;
-  padding-bottom: 40px;
-}
-.site-footer-brand img {
-  display: block;
-  height: 28px;
-  width: auto;
-  opacity: 0.5;
-}
-.site-footer-brand p {
-  margin: 10px 0 0;
-  font-size: 14px;
-  color: var(--nav-sub);
-}
-.site-footer-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 28px;
-}
-.site-footer-link {
-  font-size: 14px;
-  color: var(--nav-sub);
-  transition: color 0.15s ease;
-}
-.site-footer-link:hover { color: var(--orange); text-decoration: none; }
-
 @media (max-width: 900px) {
   .features { grid-template-columns: minmax(0, 1fr); }
 }
@@ -269,5 +268,4 @@ a.form-note-link:hover { color: var(--orange); }
   .hero-text { margin-bottom: 32px; }
   .features { padding-bottom: 64px; }
   .page { padding-top: 40px; padding-bottom: 64px; }
-  .site-footer-row { flex-direction: column; align-items: flex-start; }
 }
