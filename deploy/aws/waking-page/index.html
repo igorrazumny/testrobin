@@ -135,7 +135,8 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
   // blocked (it survives reloads in the same tab), so the deadline and the
   // pacing hold either way.
   // A stored attempt is used only if its times and count make sense; anything else
-  // (edited, truncated, from another version) starts a new attempt.
+  // (edited, truncated, from another version) starts a new attempt. A time up to 60 s
+  // ahead of now still counts: the device clock can be set back a little between loads.
   function valid(a) {
     var t = now();
     function time(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= t + 60000; }
