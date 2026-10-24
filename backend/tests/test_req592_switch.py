@@ -6,9 +6,13 @@ way Amplify was measured to behave on preview.testrobin.ai (OPERATIONS.md §1d):
 name's record once when the name is added, overwrites a record of the type it wants (the apex A),
 is blocked by any other type, and on disconnect deletes only the records it wrote. Route 53
 change batches are applied atomically and refused like AWS refuses them. Nothing reaches AWS.
+Time is a stand-in clock in a file: `date +%s` reads it, `sleep` advances it, and with FAKE_SLOW
+a failed request takes its whole -m limit. The curl stand-in can be an IPv6-first client
+(FAKE_PREFER_V6): without -4 it follows a name's AAAA record before its A record.
 """
 import json
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -71,6 +75,7 @@ elif cmd == "amplify get-app": print(json.dumps({"app": {"appId": "appx", "custo
 elif cmd == "amplify update-app": wr("rules.json", file_arg("--custom-rules"))
 elif cmd == "amplify list-domain-associations": print(json.dumps(dom))
 elif cmd in ("amplify create-domain-association", "amplify update-domain-association"):
+    if cmd == "amplify update-domain-association": open(os.path.join(D, "t_apex"), "w").write(open(os.path.join(D, "clock")).read())
     settings = file_arg("--sub-domain-settings"); old = [s["subDomainSetting"]["prefix"] for s in (dom or {}).get("subDomains", [])]
     wr("domain.json", domain(settings)); amplify_writes([s["prefix"] for s in settings if s["prefix"] not in old])
 elif cmd == "amplify delete-domain-association":
@@ -93,12 +98,14 @@ url = [x for x in a if x.startswith("http")][-1]; scheme, rest = url.split("://"
 recs = json.load(open(os.path.join(D, "records.json")))
 rules = json.load(open(os.path.join(D, "rules.json"))) if os.path.exists(os.path.join(D, "rules.json")) else []
 dom = json.load(open(os.path.join(D, "domain.json"))) if os.path.exists(os.path.join(D, "domain.json")) else None
-def lands():
+def lands():  # IPv4 with -4; an IPv6-first client (FAKE_PREFER_V6) follows the AAAA record first
     if "--connect-to" in a: return "amplify" if "cloudfront" in a[a.index("--connect-to") + 1] else "?"
-    for r in recs:
-        if r["Name"] == host + "." and r["Type"] in ("A", "CNAME"):
-            t = (r.get("AliasTarget") or {}).get("DNSName") or r["ResourceRecords"][0]["Value"]
-            return "alb" if "elb" in t else "amplify"
+    types = ("A", "CNAME") if "-4" in a or os.environ.get("FAKE_PREFER_V6") != "1" else ("AAAA", "A", "CNAME")
+    for rtype in types:
+        for r in recs:
+            if r["Name"] == host + "." and r["Type"] == rtype:
+                t = (r.get("AliasTarget") or {}).get("DNSName") or r["ResourceRecords"][0]["Value"]
+                return "alb" if "elb" in t else "amplify"
     return "?"
 def answer():
     if host.startswith("prod.appx"): return (200, "SITE") if os.environ.get("FAKE_SITE") != "down" else (404, "")
@@ -121,6 +128,9 @@ def answer():
     if scheme == "http": return (301, "", "https://%s/" % host)
     return (200, "SITE")
 res = answer()
+if res is None and os.environ.get("FAKE_SLOW") == "1":  # a failed request lasts until its (last) -m limit
+    m = [a[i + 1] for i, x in enumerate(a) if x == "-m"]
+    clock = os.path.join(D, "clock"); t = int(open(clock).read()) + int(m[-1]); open(clock, "w").write(str(t))
 code, body, loc = (0, "", "") if res is None else (res + ("",))[:3]
 if "-o" in a and a[a.index("-o") + 1] != "/dev/null": open(a[a.index("-o") + 1], "w").write(body)
 elif "-o" not in a: sys.stdout.write(body)
@@ -129,11 +139,18 @@ sys.exit(35 if res is None else 22 if code >= 400 and any(x.startswith("-f") for
 '''
 
 _FAKE_DIG = '#!/usr/bin/env bash\n[ "${FAKE_V6:-no}" = yes ] && echo "2600:9000::1"\nexit 0\n'
+_FAKE_DATE = '#!/usr/bin/env bash\ncase "$*" in *%s*) cat "$FAKE_DIR/clock" ;; *) echo 00:00:00Z ;; esac\n'
+_FAKE_SLEEP = '#!/usr/bin/env bash\necho $(( $(cat "$FAKE_DIR/clock") + ${1%.*} )) > "$FAKE_DIR/clock"\n'
 
 
 def _alb(name, rtype):
     return {"Name": name + ".", "Type": rtype, "AliasTarget": {
         "HostedZoneId": "ZALB", "DNSName": _ALB + ".", "EvaluateTargetHealth": False}}
+
+
+def _cloudfront(name, rtype, dist):
+    return {"Name": name + ".", "Type": rtype, "AliasTarget": {
+        "HostedZoneId": "Z2FDTNDATAQYW2", "DNSName": dist + ".", "EvaluateTargetHealth": False}}
 
 
 def _zone(**override):
@@ -145,7 +162,8 @@ def _zone(**override):
 
 
 def _world(tmp_path, records=None, domain=None, rules=None):
-    for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG)):
+    for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG),
+                       ("date", _FAKE_DATE), ("sleep", _FAKE_SLEEP)):
         (tmp_path / name).write_text(body)
         (tmp_path / name).chmod(0o755)
     (tmp_path / "records.json").write_text(json.dumps(records if records is not None else _zone()))
@@ -153,11 +171,12 @@ def _world(tmp_path, records=None, domain=None, rules=None):
         (tmp_path / "domain.json").write_text(json.dumps(domain))
     (tmp_path / "rules.json").write_text(json.dumps(rules or []))
     (tmp_path / "log").write_text("")
+    (tmp_path / "clock").write_text("1000000")
 
 
 def _run(tmp_path, *args, **fake):
     env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", FAKE_DIR=str(tmp_path),
-               SWITCH_TRIES=fake.pop("tries", "6"), SWITCH_PAUSE="0", **fake)
+               SWITCH_LIMIT=fake.pop("limit", "600"), SWITCH_PAUSE=fake.pop("pause", "5"), **fake)
     return subprocess.run(["bash", str(_SCRIPT), *args], env=env, capture_output=True, text=True, timeout=120)
 
 
@@ -197,12 +216,12 @@ def test_the_switch_moves_www_and_architecture_first_and_the_apex_last(tmp_path)
     move, apex = _index(log, '"Type": "CNAME"'), _index(log, "update-domain-association")
     assert rules < create < move < apex
     assert '"prefix": ""' not in log[create]  # the apex is not added with the first two names
-    assert "gap on testrobin.ai: 0 s" in r.stdout
+    assert "gap: 0 s" in r.stdout
 
 
 def test_www_and_architecture_move_only_once_the_new_hosting_answers(tmp_path):
     _world(tmp_path)
-    r = _run(tmp_path, FAKE_HOSTING="never")
+    r = _run(tmp_path, FAKE_HOSTING="never", limit="20")
     assert r.returncode == 1 and "no name was moved" in r.stderr
     assert not any("change-resource-record-sets" in line for line in _mutations(tmp_path))
     assert ("www.testrobin.ai.", "A") in _states(tmp_path)
@@ -212,13 +231,67 @@ def test_the_apex_gap_is_waited_out_and_reported(tmp_path):
     _world(tmp_path)
     r = _run(tmp_path, FAKE_GAP="3")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert r.stdout.count("testrobin.ai answered 000") == 3 and "gap on testrobin.ai:" in r.stdout
+    assert r.stdout.count("testrobin.ai answered 000") == 3  # one 5-second pause after each
+    assert "served the website 15 s after it was added; gap: 15 s" in r.stdout
 
 
 def test_a_gap_longer_than_the_limit_stops_with_the_way_back(tmp_path):
     _world(tmp_path)
-    r = _run(tmp_path, FAKE_GAP="99", tries="4")
+    r = _run(tmp_path, FAKE_GAP="99", limit="20")
     assert r.returncode == 1 and "does not serve the website" in r.stderr and "ARGS=--back" in r.stderr
+
+
+@pytest.mark.parametrize("limit,pause", [("600", "5"), ("60", "7")])
+def test_the_limit_on_testrobin_ai_is_clock_time_with_every_request_counted(tmp_path, limit, pause):
+    # 120 polls of up to 10 + 5 s ran for 1,800 s while the run said 600.
+    # Here every failed request takes its whole -m. The run still stops at the limit, including when
+    # the last request must be cut short (60/7), and reports the time it really took.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_GAP="999", FAKE_SLOW="1", limit=limit, pause=pause)
+    assert r.returncode == 1 and "ARGS=--back" in r.stderr, r.stdout + r.stderr
+    took = int((tmp_path / "clock").read_text()) - int((tmp_path / "t_apex").read_text())
+    said = re.search(r"does not serve the website (\d+) s after it was added \(limit (\d+) s\)", r.stderr)
+    assert said and int(said.group(1)) == took == int(limit) and said.group(2) == limit, (took, r.stderr)
+
+
+def test_an_ipv6_first_visitor_never_keeps_the_apex_on_the_load_balancer(tmp_path):
+    # After Amplify moved the A record, the apex AAAA still led to the load
+    # balancer, so an IPv6-first client kept getting the old app and the wait never ended. The AAAA
+    # now leaves the load balancer before the apex is added, and the apex checks run over IPv4.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_PREFER_V6="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = _log(tmp_path)
+    drop6 = next(i for i, line in enumerate(log)
+                 if '"Action": "DELETE"' in line and '"Name": "testrobin.ai.", "Type": "AAAA"' in line)
+    assert _index(log, '"Type": "CNAME"') < drop6 < _index(log, "update-domain-association")
+    assert ("testrobin.ai.", "AAAA") not in _states(tmp_path)
+    apex_checks = [line for line in log if line.startswith("CURL") and line.endswith(" https://testrobin.ai/")]
+    assert apex_checks and all(" -4 " in line for line in apex_checks if "--connect-to" not in line)
+
+
+_UNRELATED = "dunrelated.cloudfront.net"
+
+
+@pytest.mark.parametrize("case", ["www, no domain", "apex, no domain", "www, this app's domain"])
+def test_a_cloudfront_name_that_is_not_this_apps_stops_the_run_before_any_change(tmp_path, case):
+    # Any *.cloudfront.net counted as "moved by an earlier run", so the run
+    # went on and could take over another site's binding.
+    www_elsewhere = [{"Name": "www.testrobin.ai.", "Type": "CNAME", "TTL": 300, "ResourceRecords": [{"Value": _UNRELATED}]}]
+    domain = None
+    if case == "www, no domain":
+        records = _zone(**{"www.testrobin.ai": www_elsewhere})
+    elif case == "apex, no domain":
+        records = _zone(**{"testrobin.ai": [_cloudfront("testrobin.ai", "A", _UNRELATED), _alb("testrobin.ai", "AAAA")]})
+    else:  # this app's domain exists with its own distribution; www points at another one
+        records = _zone(**{"www.testrobin.ai": www_elsewhere})
+        domain = {"domainName": "testrobin.ai", "domainStatus": "AVAILABLE", "subDomains": [
+            {"subDomainSetting": {"prefix": p, "branchName": "prod"}, "dnsRecord": "%s CNAME %s" % (p, _DIST)}
+            for p in ("www", "architecture")]}
+    _world(tmp_path, records=records, domain=domain)
+    r = _run(tmp_path)
+    assert r.returncode == 1 and "nothing was changed" in r.stderr, r.stdout + r.stderr
+    assert _mutations(tmp_path) == []
 
 
 def test_ipv6_follows_the_new_hosting(tmp_path):
@@ -257,7 +330,7 @@ def test_a_failed_precondition_changes_nothing(tmp_path, case):
 
 def test_a_second_run_continues_where_the_first_stopped(tmp_path):
     _world(tmp_path)
-    assert _run(tmp_path, FAKE_GAP="99", tries="4").returncode == 1
+    assert _run(tmp_path, FAKE_GAP="99", limit="20").returncode == 1
     (tmp_path / "gap").write_text("0")
     (tmp_path / "log").write_text("")
     r = _run(tmp_path)

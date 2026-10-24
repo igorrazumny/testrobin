@@ -1,14 +1,17 @@
 """JSON helper for switch-website-domain.sh (REQ-592, "The switch"). Standard library only.
 
 It reads what the AWS CLI printed (as files) and prints plain text, or JSON for the next AWS call:
-  state RECORDS ALB          one line per name: "<name> <alb|moving|moved|other> <CloudFront name or ->"
+  state RECORDS ALB DIST     one line per name: "<name> <alb|alb4|moving|moved|other> <CloudFront name or ->";
+                             DIST is the CloudFront name of this app's own testrobin.ai domain ("-" if none)
   domain ASSOC               "<status> <CloudFront name or -> <prefixes>"; FOREIGN when it manages other names
   settings PREFIX...         the sub-domain settings for the prod branch ("@" is testrobin.ai itself)
   rules APP add|remove       the app's redirect rules with ours added or removed; exit 3 on a clash
   move RECORDS DIST NAME...  www/architecture: their A and AAAA records as stored -> one CNAME to DIST
+  noalb6 RECORDS ALB         testrobin.ai's AAAA record removed while it leads to the load balancer
   apex4 DIST                 testrobin.ai's A record -> DIST
   apex6 RECORDS DIST yes|no  testrobin.ai's AAAA record -> DIST (yes) or removed (no)
   back RECORDS ALB ZONE      the three names -> A + AAAA alias to the load balancer; empty when nothing to do
+Each change command prints nothing at all when there is nothing to change.
 """
 import json
 import sys
@@ -60,22 +63,29 @@ def cloudfront(name):
     return bool(name) and name.endswith(".cloudfront.net")
 
 
-def classify(name, s, alb):
+def classify(name, s, alb, dist):
+    """Where a name points. "moved" and "moving" count only this app's own distribution (dist):
+    a CloudFront name we can't tie to this app's testrobin.ai domain is someone else's, so "other"."""
     a, aaaa, cname = s.get("A"), s.get("AAAA"), s.get("CNAME")
     alias = lambda r: r is not None and bool(r.get("AliasTarget"))
+    ours = lambda r: dist != "-" and target(r) == dist
     if s.get("mixed"):
         return "other", "-"
-    if cname is None and alias(a) and alias(aaaa) and target(a) == alb and target(aaaa) == alb:
-        return "alb", "-"
-    if name != APEX:
-        if a is None and aaaa is None and cloudfront(target(cname)):
-            return "moved", target(cname)
-        return "other", "-"
-    if cname is None and alias(a) and cloudfront(target(a)):
-        if aaaa is None or (alias(aaaa) and target(aaaa) == target(a)):
-            return "moved", target(a)
+    if cname is None and alias(a) and target(a) == alb:
         if alias(aaaa) and target(aaaa) == alb:
-            return "moving", target(a)  # Amplify moved the A record; AAAA still leads to the load balancer
+            return "alb", "-"
+        if name == APEX and aaaa is None:
+            return "alb4", "-"  # still on the load balancer over IPv4; the run removed its IPv6 record
+        return "other", "-"
+    if name != APEX:
+        if a is None and aaaa is None and ours(cname):
+            return "moved", dist
+        return "other", "-"
+    if cname is None and alias(a) and ours(a):
+        if aaaa is None or (alias(aaaa) and ours(aaaa)):
+            return "moved", dist
+        if alias(aaaa) and target(aaaa) == alb:
+            return "moving", dist  # the A record moved; AAAA still leads to the load balancer
     return "other", "-"
 
 
@@ -91,9 +101,9 @@ def batch(changes):  # prints nothing at all when there is nothing to change
 
 def main(cmd, *args):
     if cmd == "state":
-        sets = by_name(load(args[0]))
+        sets, dist = by_name(load(args[0])), host(args[2]) if args[2] != "-" else "-"
         for n in NAMES:
-            print(n, *classify(n, sets[n], host(args[1])))
+            print(n, *classify(n, sets[n], host(args[1]), dist))
     elif cmd == "domain":
         d = load(args[0])
         if not d:
@@ -133,19 +143,24 @@ def main(cmd, *args):
             changes.append({"Action": "CREATE", "ResourceRecordSet": {
                 "Name": n + ".", "Type": "CNAME", "TTL": 300, "ResourceRecords": [{"Value": dist}]}})
         batch(changes)
+    elif cmd == "noalb6":
+        aaaa = by_name(load(args[0]))[APEX].get("AAAA")
+        if aaaa and aaaa.get("AliasTarget") and target(aaaa) == host(args[1]):
+            batch([{"Action": "DELETE", "ResourceRecordSet": aaaa}])
     elif cmd == "apex4":
         batch([{"Action": "UPSERT", "ResourceRecordSet": alias_rr(APEX, "A", host(args[0]), CF_ZONE)}])
     elif cmd == "apex6":
-        aaaa = by_name(load(args[0]))[APEX]["AAAA"]
+        aaaa, dist = by_name(load(args[0]))[APEX].get("AAAA"), host(args[1])
         if args[2] == "yes":
-            batch([{"Action": "UPSERT", "ResourceRecordSet": alias_rr(APEX, "AAAA", host(args[1]), CF_ZONE)}])
-        else:
+            if not (aaaa and aaaa.get("AliasTarget") and target(aaaa) == dist):
+                batch([{"Action": "UPSERT", "ResourceRecordSet": alias_rr(APEX, "AAAA", dist, CF_ZONE)}])
+        elif aaaa:
             batch([{"Action": "DELETE", "ResourceRecordSet": aaaa}])
     elif cmd == "back":
         sets, alb, zone = by_name(load(args[0])), host(args[1]), args[2]
         changes = []
         for n in NAMES:
-            if classify(n, sets[n], alb)[0] == "alb":
+            if classify(n, sets[n], alb, "-")[0] == "alb":
                 continue
             if sets[n].get("CNAME"):
                 changes.append({"Action": "DELETE", "ResourceRecordSet": sets[n]["CNAME"]})
