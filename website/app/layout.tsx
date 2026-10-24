@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
+import "./site.css";
 
 const lato = localFont({
   display: "swap",
@@ -11,6 +12,7 @@ const lato = localFont({
   ],
 });
 import SiteNav from "@/components/SiteNav";
+import SiteFooter from "@/components/SiteFooter";
 
 export const metadata: Metadata = {
   metadataBase: new URL("https://testrobin.ai"),
@@ -35,6 +37,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body className={lato.className}>
         <SiteNav />
         {children}
+        <SiteFooter />
       </body>
     </html>
   );

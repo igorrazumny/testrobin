@@ -162,8 +162,65 @@ def test_the_state_sits_with_log_in():
     nav = _read("components/SiteNav.tsx")
     wrapper = nav.split("<AppState />", 1)
     assert len(wrapper) == 2 and 'href="https://app.testrobin.ai"' in wrapper[1].split("</div>", 1)[0]
+    # The architecture page's state sits next to its masthead Log in (Look clause, 2026-10-20).
     arch = _read("public/architecture/index.html")
-    assert re.search(r'Launch TestRobin &rarr;</a><span id="app-state"[^>]*role="status"[^>]*hidden', arch)
+    assert re.search(r'<span id="app-state"[^>]*role="status"[^>]*hidden>(?:(?!</div>).)*?'
+                     r'<a href="https://app.testrobin.ai" class="login-button">Log in</a></div>', arch)
+    assert arch.count('id="app-state"') == 1
+
+
+# --- the look (REQ-593 Look clause, 2026-10-20); computed styles and edges: TC-REQ-593-12 ---
+
+
+def test_the_sites_own_styles_load_after_the_shared_design_system():
+    layout = _read("app/layout.tsx")
+    assert layout.index('import "./globals.css"') < layout.index('import "./site.css"')
+
+
+def test_every_page_ends_with_the_footer_and_it_holds_no_company_or_legal_text():
+    layout = _read("app/layout.tsx")
+    assert layout.index("{children}") < layout.index("<SiteFooter />")
+    footer = _read("components/SiteFooter.tsx")
+    for href in ('"/"', '"/documentation/"', '"/architecture/"', '"/contact/"', '"https://app.testrobin.ai"'):
+        assert f"href: {href}" in footer, href
+    for legal in ("©", "&copy;", "copyright", "rights reserved", "gmbh"):
+        assert legal not in footer.lower(), legal
+
+
+def test_the_masthead_marks_the_current_page():
+    assert "aria-current" in _read("components/SiteNav.tsx")
+
+
+def test_see_the_architecture_opens_the_reference_itself():
+    assert re.search(r'<a href="/architecture/" className="button">\s*See the architecture',
+                     _read("app/page.tsx"))
+
+
+def test_the_architecture_page_carries_the_sites_masthead_and_footer():
+    arch = _read("public/architecture/index.html")
+    masthead = arch.split('<header class="masthead">', 1)[1].split("</header>", 1)[0]
+    assert '<a href="/" aria-label="TestRobin — home" class="masthead-logo">' in masthead
+    for href, label in (("/", "Home"), ("/contact/", "Contact")):
+        assert f'<a href="{href}" class="masthead-link">{label}</a>' in masthead
+    assert '<a href="/documentation/" class="masthead-link" aria-current="page">Documentation</a>' in masthead
+    footer = arch.split('<footer class="footer">', 1)[1].split("</footer>", 1)[0]
+    for href in ("/", "/documentation/", "/architecture/", "/contact/", "https://app.testrobin.ai"):
+        assert f'<a href="{href}" class="site-footer-link">' in footer, href
+    assert '<h1 class="page-title">Architecture reference</h1>' in arch
+    # No logo opens the app: the only TestRobin logos are the masthead's (Home) and the footer's.
+    assert "pd-logo" not in arch and arch.count('alt="TestRobin"') == 2
+
+
+def _shared_block(css):
+    start = css.index("==== masthead and footer: start ====")
+    body = css[css.index("*/", start) + 2:css.index("/* ==== masthead and footer: end ====")]
+    return " ".join(re.sub(r"/\*.*?\*/", "", body, flags=re.S).split())
+
+
+def test_the_architecture_page_has_the_same_masthead_and_footer_styles():
+    site = _shared_block(_read("app/site.css"))
+    assert ".masthead-link" in site and ".site-footer-row" in site and ".page-title" in site
+    assert _shared_block(_read("public/architecture/styles.css")) == site
 
 
 # --- standalone service (REQ-593, amended 2026-10-17): no served file names 9robots ---

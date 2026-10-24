@@ -70,30 +70,41 @@ export default function ContactForm() {
     }
   }
 
-  const field =
-    "w-full rounded-xl border border-[#e0e2e8] bg-white px-4 py-3 text-[16.5px] text-[#1a1a2e] outline-none focus:border-[#000055]";
-
+  // 9robots.ai's form layout (REQ-593, Look clause): the shared .pd-form classes,
+  // a label above each field, name and email side by side where there is room.
   return (
-    <form onSubmit={handleSubmit} className="max-w-[560px] space-y-4">
-      <input required value={name} onChange={(e) => setName(e.target.value)} placeholder="Name" className={field} aria-label="Name" />
-      <input required type="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" className={field} aria-label="Email" />
-      <textarea required rows={6} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="How can we help?" className={field} aria-label="Message" />
-      <button
-        type="submit"
-        disabled={status === "sending"}
-        className="px-5 py-3 rounded-xl border border-black/10 text-[19px] text-[#555555] transition-all hover:bg-[#e75a1e] hover:border-[#e75a1e] hover:text-white hover:shadow-lg disabled:opacity-50"
-      >
+    <form onSubmit={handleSubmit} className="pd-form">
+      <div className="pd-form-row">
+        <div className="pd-form-field">
+          <label htmlFor="contact-name" className="pd-form-label pd-form-label-required">Name</label>
+          <input id="contact-name" required autoComplete="name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Your name" className="pd-form-input" />
+        </div>
+        <div className="pd-form-field">
+          <label htmlFor="contact-email" className="pd-form-label pd-form-label-required">Email</label>
+          <input id="contact-email" required type="email" autoComplete="email" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Your email" className="pd-form-input" />
+        </div>
+      </div>
+      <div className="pd-form-field">
+        <label htmlFor="contact-message" className="pd-form-label pd-form-label-required">Message</label>
+        <textarea id="contact-message" required rows={7} value={message} onChange={(e) => setMessage(e.target.value)} placeholder="How can we help?" className="pd-form-textarea" />
+      </div>
+      <p className="pd-form-help">
+        <span className="text-[#e75a1e]">*</span> Required fields
+      </p>
+      <button type="submit" disabled={status === "sending"} className="button self-start disabled:opacity-50">
         {status === "sending" ? "Sending…" : "Send message"}
       </button>
-      <p className="text-[13px] leading-[1.5] text-[#8a90a0]">
-        This site is protected by reCAPTCHA and the Google{" "}
-        <a href="https://policies.google.com/privacy" className="underline" target="_blank" rel="noopener noreferrer">Privacy Policy</a>{" "}and{" "}
-        <a href="https://policies.google.com/terms" className="underline" target="_blank" rel="noopener noreferrer">Terms of Service</a>{" "}apply.
-      </p>
-      <p role="status" className="text-[16px] text-[#555555] min-h-[24px]">
-        {status === "sent" && "Thanks — your message is on its way. We'll get back to you."}
-        {status === "error" && "Something went wrong sending your message — please try again."}
-      </p>
+      <div>
+        <p role="status" className="form-status">
+          {status === "sent" && "Thanks — your message is on its way. We'll get back to you."}
+          {status === "error" && "Something went wrong sending your message — please try again."}
+        </p>
+        <p className="form-note">
+          This site is protected by reCAPTCHA and the Google{" "}
+          <a href="https://policies.google.com/privacy" className="form-note-link" target="_blank" rel="noopener noreferrer">Privacy Policy</a>{" "}and{" "}
+          <a href="https://policies.google.com/terms" className="form-note-link" target="_blank" rel="noopener noreferrer">Terms of Service</a>{" "}apply.
+        </p>
+      </div>
     </form>
   );
 }

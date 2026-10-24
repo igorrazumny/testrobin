@@ -12,7 +12,11 @@
   --blue:#0c41cd; --navy:#000055; --orange:#e75a1e;
   --bg:#ffffff; --card:#f7f8fa; --text:#1a1a2e; --sub:#555555;
   --muted:#f0f1f4; --border:#e0e2e8; --max:1120px;
+  /* The site's masthead and footer (REQ-593 Look clause): the same values as the site. */
+  --nav-sub:#9a9a9a; --masthead-h:96px; --site-max:1120px;
 }
+@media(max-width:900px){:root{--masthead-h:84px}}
+@media(max-width:768px){:root{--masthead-h:72px}}
 *{box-sizing:border-box}
 html{overflow-y:scroll}
 body{margin:0;padding:0;background:var(--bg);color:var(--text);
@@ -20,7 +24,9 @@ body{margin:0;padding:0;background:var(--bg);color:var(--text);
 a{color:var(--navy);text-decoration:none}
 a:hover{text-decoration:underline}
 p{margin:0 0 1em}
-.container{max-width:var(--max);margin:0 auto;padding:24px}
+/* The page's column lines up with the site's pages: the title starts where theirs does. */
+.container{max-width:var(--max);margin:0 auto;padding:64px 24px 96px}
+@media(max-width:767px){.container{padding:40px 24px 64px}}
 
 /* Button — the design system's .button */
 a.button{display:inline-block;padding:12px 20px;border-radius:12px;border:1px solid rgba(0,0,0,.12);
@@ -123,9 +129,10 @@ details.detail-block>summary::before{content:"\25B8\00a0";color:var(--navy)}
 details.detail-block[open]>summary::before{content:"\25BE\00a0"}
 details.detail-block>div{padding:0 20px 20px}
 
-footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);font-size:17px;line-height:1.55;color:var(--sub);max-width:none}
+/* The site's footer band, as on the site's other pages. */
+.footer{margin:0;border-top:1px solid var(--border);background:var(--muted)}
 
-@media(max-width:768px){.container{padding:16px}.pd-logo{height:52px}}
+@media(max-width:768px){.pd-logo{height:52px}}
 
 /* --- Architecture-reference eyebrow + integrated diagrams (REQ-GHA-015 merge) --- */
 .pd-eyebrow{display:flex;align-items:center;gap:10px;font-size:12px;font-weight:700;
@@ -205,11 +212,149 @@ footer{margin:48px 0 36px;padding-top:20px;border-top:1px solid var(--border);fo
 .arch-diagram--detail a.cv-link-html:hover .cv-cta-html::before,
 .arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html::before{opacity:1}
 
-/* The app's state next to Launch TestRobin (REQ-593; REQ-594 clause 1), as in the site's nav. */
-.app-state{display:inline-flex;align-items:center;gap:6px;margin-left:16px;vertical-align:middle;
+/* The app's state next to Log in in the masthead (REQ-593; REQ-594 clause 1), as on the site's other pages. */
+.app-state{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;
   font-size:13px;color:var(--sub);white-space:nowrap}
 .app-state[hidden]{display:none}
 .app-state-dot{width:8px;height:8px;border-radius:50%;background:#9aa3b2}
 .app-state[data-state="waking"] .app-state-dot,
 .app-state[data-state="going-to-sleep"] .app-state-dot{background:var(--orange)}
 .app-state[data-state="awake"] .app-state-dot{background:#1f9d55}
+
+/* ==== masthead and footer: start ====
+   The same block as website/app/site.css, word for word: the site's masthead and
+   footer (REQ-593 Look clause). A test keeps the two equal. */
+.site-wrap {
+  max-width: var(--site-max);
+  margin: 0 auto;
+  padding: 0 24px;
+}
+.masthead {
+  background-image: linear-gradient(to left, var(--border), transparent 95%);
+  background-size: 100% 1px;
+  background-position: bottom;
+  background-repeat: no-repeat;
+}
+.masthead-row {
+  display: flex;
+  align-items: center;
+  height: var(--masthead-h);
+}
+.masthead-logo { display: block; flex-shrink: 0; }
+.masthead-logo img {
+  display: block;
+  height: 40px;
+  width: auto;
+  opacity: 0.5;
+  transition: opacity 0.2s ease;
+}
+.masthead-logo:hover img { opacity: 1; }
+.masthead-links {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  margin-left: auto;
+}
+.masthead-link {
+  padding: 6px 12px 4px;
+  border-bottom: 2px solid transparent;
+  color: var(--nav-sub);
+  font-size: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: color 0.15s ease;
+}
+.masthead-link:hover { color: var(--orange); text-decoration: none; }
+.masthead-link[aria-current="page"] { color: var(--blue); border-bottom-color: var(--blue); }
+.masthead-entry {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-left: 28px;
+  flex-shrink: 0;
+}
+/* Log in: the outlined button (gray text, light outline, orange when pointed at),
+   sized for the masthead. */
+.login-button {
+  display: inline-block;
+  padding: 8px 18px;
+  border: 1px solid rgba(0, 0, 0, 0.12);
+  border-radius: 12px;
+  color: var(--sub);
+  font-size: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
+}
+.login-button:hover {
+  background: var(--orange);
+  border-color: var(--orange);
+  color: #ffffff;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  text-decoration: none;
+}
+.page-title {
+  margin: 0 0 16px;
+  font-size: 28px;
+  line-height: 1.25;
+  font-weight: 700;
+  color: var(--blue);
+}
+.site-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding-top: 40px;
+  padding-bottom: 40px;
+}
+.site-footer-brand img {
+  display: block;
+  height: 28px;
+  width: auto;
+  opacity: 0.5;
+}
+.site-footer-brand p {
+  margin: 10px 0 0;
+  font-size: 14px;
+  color: var(--nav-sub);
+}
+.site-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+}
+.site-footer-link {
+  font-size: 14px;
+  color: var(--nav-sub);
+  transition: color 0.15s ease;
+}
+.site-footer-link:hover { color: var(--orange); text-decoration: none; }
+/* Below 768 px the logo and Log in share the first row and the page links take a
+   second, so nothing is squeezed; the app state sits under Log in. */
+@media (max-width: 767px) {
+  .masthead-row {
+    height: auto;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 10px;
+    padding-top: 14px;
+    padding-bottom: 8px;
+  }
+  .masthead-links {
+    order: 3;
+    width: 100%;
+    gap: 4px;
+    /* The first link's text lines up with the logo. */
+    margin-left: -10px;
+  }
+  .masthead-link { padding: 6px 10px 4px; }
+  .masthead-entry {
+    flex-direction: column-reverse;
+    align-items: flex-end;
+    gap: 4px;
+    margin-left: auto;
+  }
+  .site-footer-row { flex-direction: column; align-items: flex-start; }
+}
+/* ==== masthead and footer: end ==== */
