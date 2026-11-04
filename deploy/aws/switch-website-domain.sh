@@ -44,7 +44,13 @@ left() { local l=$((END - $(now))); [ "$l" -gt 0 ] && echo "$l" || echo 0; }
 cap() { local l; l=$(left); [ "$l" -ge 1 ] || l=1; [ "$l" -lt "$1" ] && echo "$l" || echo "$1"; }  # min($1, left), >= 1
 elapsed() { echo $(($(now) - START)); }
 pause() { [ "$(left)" -eq 0 ] || sleep "$(cap "$PAUSE")"; }
-awsb() { AWS_MAX_ATTEMPTS=1 aws "$@" --cli-connect-timeout "$(cap 10)" --cli-read-timeout "$(cap 10)"; }  # inside a wait
+# An AWS call inside a wait: the whole call, pagination and retries included, is killed when the time
+# left runs out (the CLI's own timeouts are per socket, not per call), and none starts after it.
+awsb() {
+  local l; l=$(left)
+  [ "$l" -gt 0 ] || return 124
+  AWS_MAX_ATTEMPTS=1 timeout "$l" aws "$@" --cli-connect-timeout "$(cap 10)" --cli-read-timeout "$(cap 10)"
+}
 
 MODE=apply
 [ $# -le 1 ] || die "too many arguments (usage: switch-website-domain.sh [--status|--back])"
@@ -134,6 +140,7 @@ fi
 
 echo "### preconditions (nothing changes unless all of them hold) ###"
 command -v dig >/dev/null || die "dig is needed (to see whether the new hosting answers over IPv6)"
+command -v timeout >/dev/null || die "timeout is needed (it bounds each AWS call near the end by the time left)"
 SITE="https://${BRANCH}.$(aws amplify get-app --region "$REGION" --app-id "$APP_ID" --query app.defaultDomain --output text)"
 for ROUTE in $ROUTES; do
   C=$(code "$SITE$ROUTE"); [ "$C" = "200 " ] || die "$SITE$ROUTE answered '$C', not 200"
@@ -193,8 +200,9 @@ case "$(field "$DOMAIN" 2)" in
     read -r _ _ PREFIXES <<< "$(domain awsb)"
     if [ "$PREFIXES" != "@,architecture,www" ]; then
       "${PY[@]}" settings @ www architecture > "$WORK/sub.json"
-      aws amplify update-domain-association --region "$REGION" --app-id "$APP_ID" --domain-name "$DOMAIN" \
-        --sub-domain-settings "file://$WORK/sub.json" >/dev/null
+      awsb amplify update-domain-association --region "$REGION" --app-id "$APP_ID" --domain-name "$DOMAIN" \
+        --sub-domain-settings "file://$WORK/sub.json" >/dev/null \
+        || die "adding ${DOMAIN} to Amplify did not finish within the limit ($(elapsed) s of ${LIMIT} s); $BACK"
       echo "added ${DOMAIN} to Amplify's domain at $(date -u +%H:%M:%SZ)"
     fi ;;
 esac

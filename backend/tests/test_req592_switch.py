@@ -34,6 +34,18 @@ def arg(flag): return a[a.index(flag) + 1]
 def file_arg(flag): return json.load(open(arg(flag)[len("file://"):]))
 with open(os.path.join(D, "log"), "a") as log:
     log.write("AWS " + " ".join(x if not x.startswith("file://") else open(x[7:]).read() for x in a) + "\n")
+# Slow AWS on the stand-in clock (FAKE_AWS_SLOW: seconds per command), in the apex window only: the
+# apex update itself and every call after it. A call longer than the limit the stand-in timeout gave
+# it is still running when it is killed: the clock moves to the limit, and nothing is done.
+clock = os.path.join(D, "clock"); now = int(open(clock).read())
+with open(os.path.join(D, "calls"), "a") as calls:
+    calls.write(f"{now} {cmd}\n")
+slow = json.loads(os.environ.get("FAKE_AWS_SLOW", "{}"))
+if cmd in slow and (cmd == "amplify update-domain-association" or os.path.exists(os.path.join(D, "t_apex"))):
+    took, limit = int(slow[cmd]), os.environ.get("FAKE_LIMIT")
+    if limit is not None and took > int(limit):
+        open(clock, "w").write(str(now + int(limit))); sys.exit(124)
+    open(clock, "w").write(str(now + took))
 recs, dom, rules = rd("records.json"), rd("domain.json"), rd("rules.json", [])
 key = lambda r: (r["Name"], r["Type"])
 def apply(changes):
@@ -141,6 +153,8 @@ sys.exit(35 if res is None else 22 if code >= 400 and any(x.startswith("-f") for
 _FAKE_DIG = '#!/usr/bin/env bash\n[ "${FAKE_V6:-no}" = yes ] && echo "2600:9000::1"\nexit 0\n'
 _FAKE_DATE = '#!/usr/bin/env bash\ncase "$*" in *%s*) cat "$FAKE_DIR/clock" ;; *) echo 00:00:00Z ;; esac\n'
 _FAKE_SLEEP = '#!/usr/bin/env bash\necho $(( $(cat "$FAKE_DIR/clock") + ${1%.*} )) > "$FAKE_DIR/clock"\n'
+# coreutils timeout on the stand-in clock: the command learns its limit (the fake aws enforces it).
+_FAKE_TIMEOUT = '#!/usr/bin/env bash\nsecs=$1; shift\nFAKE_LIMIT="$secs" exec "$@"\n'
 
 
 def _alb(name, rtype):
@@ -163,7 +177,7 @@ def _zone(**override):
 
 def _world(tmp_path, records=None, domain=None, rules=None):
     for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG),
-                       ("date", _FAKE_DATE), ("sleep", _FAKE_SLEEP)):
+                       ("date", _FAKE_DATE), ("sleep", _FAKE_SLEEP), ("timeout", _FAKE_TIMEOUT)):
         (tmp_path / name).write_text(body)
         (tmp_path / name).chmod(0o755)
     (tmp_path / "records.json").write_text(json.dumps(records if records is not None else _zone()))
@@ -252,6 +266,46 @@ def test_the_limit_on_testrobin_ai_is_clock_time_with_every_request_counted(tmp_
     took = int((tmp_path / "clock").read_text()) - int((tmp_path / "t_apex").read_text())
     said = re.search(r"does not serve the website (\d+) s after it was added \(limit (\d+) s\)", r.stderr)
     assert said and int(said.group(1)) == took == int(limit) and said.group(2) == limit, (took, r.stderr)
+
+
+def _calls_after(tmp_path, end):
+    return [line for line in (tmp_path / "calls").read_text().splitlines() if int(line.split()[0]) >= end]
+
+
+def test_slow_aws_reads_in_the_apex_window_are_cut_at_the_limit(tmp_path):
+    # Each Route 53 read after the apex update spent 19 s (connect
+    # and read just under their 10 s socket limits), so the run stopped at 603 s with a 600 s limit.
+    # Every AWS call there now runs under timeout <time left>, so the run stops at the limit itself.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_GAP="999", FAKE_SLOW="1",
+             FAKE_AWS_SLOW='{"route53 list-resource-record-sets": 19}')
+    assert r.returncode == 1 and "ARGS=--back" in r.stderr, r.stdout + r.stderr
+    start = int((tmp_path / "t_apex").read_text())
+    took = int((tmp_path / "clock").read_text()) - start
+    said = re.search(r"does not serve the website (\d+) s after it was added \(limit 600 s\)", r.stderr)
+    assert said and int(said.group(1)) == took == 600, (took, r.stderr)
+    assert _calls_after(tmp_path, start + 600) == []  # nothing was launched once the time was up
+
+
+def test_an_apex_update_still_running_at_the_limit_is_cut_and_stops_the_switch(tmp_path):
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_AWS_SLOW='{"amplify update-domain-association": 100000}')
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "adding testrobin.ai to Amplify did not finish within the limit (600 s of 600 s)" in r.stderr
+    assert "ARGS=--back" in r.stderr
+    calls = (tmp_path / "calls").read_text().splitlines()
+    update = next(int(c.split()[0]) for c in calls if c.endswith("amplify update-domain-association"))
+    assert int((tmp_path / "clock").read_text()) == update + 600  # killed at the limit, not after it
+    assert calls[-1].endswith("amplify update-domain-association")  # and nothing ran after it
+
+
+def test_an_aws_call_is_not_started_once_the_time_is_up(tmp_path):
+    # The update spends the whole budget; the reads that would follow it are not launched.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_AWS_SLOW='{"amplify update-domain-association": 600}')
+    assert r.returncode == 1 and "ARGS=--back" in r.stderr, r.stdout + r.stderr
+    start = int((tmp_path / "t_apex").read_text()) - 600
+    assert _calls_after(tmp_path, start + 600) == []
 
 
 def test_an_ipv6_first_visitor_never_keeps_the_apex_on_the_load_balancer(tmp_path):
