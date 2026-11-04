@@ -1,0 +1,283 @@
+"""REQ-064: TestRobin's A2A agent (backend/a2a_server.py).
+
+Tasks go through the official A2A SDK's own client, over HTTP, to mount() with a stand-in
+for the rest of the app. The engine is the same stand-in REQ-063's tests use (`World`,
+with the real ExecutionRun, StepResult and EvidenceRecord), so MCP and A2A can share one
+Runner here as they do in backend/asgi.py.
+"""
+import asyncio
+import logging
+import uuid
+
+import httpx
+import pytest
+from a2a.client import ClientConfig, create_client
+from a2a.helpers.proto_helpers import get_artifact_text, new_text_part
+from a2a.types import (AgentCard, CancelTaskRequest, GetTaskRequest, Message, Role,
+                       SendMessageConfiguration, SendMessageRequest, TaskState)
+from google.protobuf import json_format
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from backend import a2a_server, agent_runs, mcp_server
+from backend.orchestrator import ExecutionRun, RunStatus, StepStatus
+from backend.tests.test_req063_mcp import EMAIL, OPEN, ORG, Inner, World, _http, _step
+
+KEY = "Rk3_wQ9-zT1yVb6nLp0sXc8mHd2eFg4uJa5o"  # 36 URL-safe characters, made up
+BASE = "https://app.testrobin.ai"
+STATE = TaskState.Name
+
+
+@pytest.fixture(autouse=True)
+def fast(monkeypatch):
+    monkeypatch.setattr(a2a_server, "POLL_S", 0.02)
+
+
+def _mount(world, inner=None, key=KEY, email=EMAIL):
+    return a2a_server.mount(inner or Inner(), lambda e: world.runner, key=key, email=email, version="test")
+
+
+async def _client(http):
+    card = json_format.ParseDict((await http.get("/.well-known/agent-card.json")).json(), AgentCard())
+    return await create_client(card, ClientConfig(httpx_client=http, streaming=False))
+
+
+def _message(text):
+    return Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), parts=[new_text_part(text)])
+
+
+async def _send(client, text):
+    request = SendMessageRequest(message=_message(text),
+                                 configuration=SendMessageConfiguration(return_immediately=True))
+    async for response in client.send_message(request):
+        if response.HasField("task"):
+            return response.task
+    raise AssertionError("no task came back")
+
+
+async def _until(client, task_id, done=("TASK_STATE_COMPLETED", "TASK_STATE_FAILED", "TASK_STATE_CANCELED")):
+    for _ in range(300):
+        task = await client.get_task(GetTaskRequest(id=task_id))
+        if STATE(task.status.state) in done:
+            return task
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"task stayed {STATE(task.status.state)}")
+
+
+def _with_client(app, fn, key=KEY):
+    async def go(http):
+        http.headers["Authorization"] = f"Bearer {key}"
+        return await fn(await _client(http))
+    return _http(app, go)
+
+
+def _status_text(task):
+    return " ".join(p.text for p in task.status.message.parts)
+
+
+# --- the card ---
+
+
+def test_the_agent_card_is_public_parses_with_the_sdk_and_holds_no_key():
+    async def go(http):
+        return await http.get("/.well-known/agent-card.json")
+    r = _http(_mount(World()), go)
+    assert r.status_code == 200 and KEY not in r.text
+    card = json_format.ParseDict(r.json(), AgentCard())
+    assert card.name == "TestRobin" and card.version == "test"
+    (iface,) = card.supported_interfaces
+    assert (iface.url, iface.protocol_binding, iface.protocol_version) == (f"{BASE}/a2a", "JSONRPC", "1.0")
+    assert card.security_schemes["bearer"].http_auth_security_scheme.scheme == "Bearer"
+    assert list(card.security_requirements[0].schemes) == ["bearer"]
+    (skill,) = card.skills
+    assert skill.id == "run-ui-test" and "plain English" in skill.description and "at most 30" in skill.description
+    assert not card.capabilities.streaming and not card.capabilities.push_notifications
+
+
+# --- tasks ---
+
+
+def test_a_task_runs_the_test_and_completes_with_the_result():
+    w = World()
+
+    async def go(client):
+        task = await _send(client, f"{OPEN}\nClick 'More'")
+        first = (STATE(task.status.state), _status_text(task))
+        run = w.runs["run-1"]
+        run.results.append(_step(1, StepStatus.PASSED, OPEN, summary="The page loaded."))
+        run.results.append(_step(2, StepStatus.FAILED, "Click 'More'", error="No 'More' link"))
+        run.status = RunStatus.COMPLETED
+        return first, await _until(client, task.id)
+    (state, said), done = _with_client(_mount(w), go)
+    assert state == "TASK_STATE_WORKING" and "Started TestRobin test run-1 (2 steps)" in said
+    assert w.started[0][2:] == ("A2A test (2 steps)", f"{OPEN}\nClick 'More'", "Bearer t", "a2a")
+    assert STATE(done.status.state) == "TASK_STATE_COMPLETED"  # completed whatever the verdict
+    (artifact,) = done.artifacts
+    text = get_artifact_text(artifact)
+    assert f"1. passed: {OPEN} (The page loaded.)" in text and "2. failed: Click 'More' (No 'More' link)" in text
+    assert text.endswith(f"PDF evidence report: {BASE}/reports/run-1") and "base64" not in text
+    assert artifact.metadata["testrobin_run_id"] == "run-1"
+
+
+@pytest.mark.parametrize("text,why", [("", "no steps"), ("  \n ", "no steps"),
+                                      ("\n".join(f"Click 'B{i}'" for i in range(31)), "31 steps")])
+def test_no_steps_or_more_than_30_are_rejected_and_nothing_starts(text, why):
+    w = World()
+    task = _with_client(_mount(w), lambda client: _send(client, text))
+    assert STATE(task.status.state) == "TASK_STATE_REJECTED" and why in _status_text(task)
+    assert w.compiled == [] and w.started == []
+
+
+def test_one_test_at_a_time_across_mcp_and_a2a():
+    w = World()  # one Runner behind both ways in, as in backend/asgi.py
+
+    async def go(client):
+        a2a_task = await _send(client, OPEN)
+        async with create_connected_server_and_client_session(mcp_server.build(w.runner)) as mcp:
+            mcp_while_a2a = await mcp.call_tool("run_test", {"steps": OPEN})
+            w.runs["run-1"].status = RunStatus.COMPLETED
+            await _until(client, a2a_task.id)
+            mcp_after = await mcp.call_tool("run_test", {"steps": OPEN})
+            a2a_while_mcp = await _send(client, OPEN)
+        return mcp_while_a2a, mcp_after, a2a_while_mcp
+    mcp_while_a2a, mcp_after, a2a_while_mcp = _with_client(_mount(w), go)
+    assert mcp_while_a2a.isError and "already running" in mcp_while_a2a.content[0].text
+    assert not mcp_after.isError and [r[5] for r in w.started] == ["a2a", "mcp"]
+    assert STATE(a2a_while_mcp.status.state) == "TASK_STATE_REJECTED" and "already running" in _status_text(a2a_while_mcp)
+
+
+def test_a_test_that_could_not_run_fails_the_task():
+    w = World(register=False)  # the run never appears: its browser did not start
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        w.evidence["run-1"].finalize()
+        return await _until(client, task.id)
+    done = _with_client(_mount(w), go)
+    assert STATE(done.status.state) == "TASK_STATE_FAILED"
+    assert "did not start" in get_artifact_text(done.artifacts[0])
+
+
+def test_a_crashed_run_fails_the_task():
+    w = World()
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        w.runs["run-1"].status = RunStatus.FAILED
+        return await _until(client, task.id)
+    assert STATE(_with_client(_mount(w), go).status.state) == "TASK_STATE_FAILED"
+
+
+def test_cancelling_a_running_task_stops_the_test():
+    w = World()
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        canceled = await client.cancel_task(CancelTaskRequest(id=task.id))
+        return canceled, await client.get_task(GetTaskRequest(id=task.id))
+    canceled, later = _with_client(_mount(w), go)
+    assert STATE(later.status.state) == "TASK_STATE_CANCELED"
+    assert w.runs["run-1"].abort_requested is True
+
+
+def test_cancelling_while_the_browser_starts_stops_the_run_once_it_runs(monkeypatch):
+    w = World(register=False)
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        await client.cancel_task(CancelTaskRequest(id=task.id))
+        run = ExecutionRun("run-1", "agent-x", [], org_id=ORG)  # the browser is up; the run begins
+        run.headless, run.status, run.abort_requested = True, RunStatus.RUNNING, False
+        w.runs["run-1"] = run
+        for _ in range(40):
+            if run.abort_requested:
+                break
+            await asyncio.sleep(0.05)
+        return run.abort_requested
+    assert _with_client(_mount(w), go) is True
+
+
+def test_an_unknown_task_is_not_found():
+    async def go(client):
+        with pytest.raises(Exception) as caught:
+            await client.get_task(GetTaskRequest(id="nope"))
+        return str(caught.value)
+    assert "not found" in _with_client(_mount(World()), go).lower()
+
+
+# --- access ---
+
+
+@pytest.mark.parametrize("header", [None, "Bearer wrong", f"Bearer {KEY}x", f"Basic {KEY}", KEY, f"Bearer{KEY}"])
+def test_a_wrong_or_missing_key_is_refused_and_starts_nothing(header):
+    w = World()
+
+    async def go(http):
+        headers = {"Content-Type": "application/json"} | ({"Authorization": header} if header else {})
+        body = {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {
+            "role": "ROLE_USER", "messageId": "m1", "parts": [{"text": OPEN}]}}}
+        return await http.post("/a2a", headers=headers, json=body)
+    r = _http(_mount(w), go)
+    assert r.status_code == 401 and r.headers["www-authenticate"] == "Bearer"
+    assert w.compiled == [] and w.started == []
+
+
+def test_the_bearer_scheme_is_case_insensitive():
+    async def go(http):  # the key is accepted, so the answer is the protocol's own "not found"
+        return await http.post("/a2a", headers={"Authorization": f"bearer {KEY}", "A2A-Version": "1.0"},
+                               json={"jsonrpc": "2.0", "id": 1, "method": "GetTask", "params": {"id": "nope"}})
+    r = _http(_mount(World()), go)
+    assert r.status_code == 200 and "error" in r.json() and "not found" in r.text.lower()
+
+
+def test_no_key_means_no_card_and_no_a2a_address():
+    inner, called, records = Inner(), [], []
+    handler = logging.Handler()
+    handler.emit = records.append
+    log = logging.getLogger("testrobin")
+    log.addHandler(handler)
+    try:
+        assert a2a_server.mount(inner, called.append, key="", email=EMAIL) is inner
+    finally:
+        log.removeHandler(handler)
+    assert called == [] and records == []  # an ordinary setup: off, and quiet about it
+
+
+@pytest.mark.parametrize("key,email", [("too-short", EMAIL), (KEY[:31], EMAIL), (KEY[:-1] + "/", EMAIL), (KEY, "")])
+def test_a_bad_key_or_no_user_turns_a2a_off_loudly(key, email):
+    inner, called, records = Inner(), [], []
+    handler = logging.Handler()
+    handler.emit = records.append
+    log = logging.getLogger("testrobin")
+    log.addHandler(handler)
+    try:
+        assert a2a_server.mount(inner, called.append, key=key, email=email) is inner
+    finally:
+        log.removeHandler(handler)
+    assert called == [] and any(r.levelno == logging.ERROR and "A2A is OFF" in r.getMessage() for r in records)
+
+
+def test_every_other_request_reaches_the_app_unchanged():
+    inner = Inner()
+
+    async def go(http):
+        return [(await http.get(p)).json() for p in ("/health", "/", "/a2ax", "/.well-known/other.json")]
+    assert _http(_mount(World(), inner), go) == [{"inner": p} for p in ("/health", "/", "/a2ax", "/.well-known/other.json")]
+
+
+def test_the_key_never_reaches_the_logs():
+    w, records = World(), []
+    handler = logging.Handler(level=logging.DEBUG)
+    handler.emit = records.append
+    root, level = logging.getLogger(), logging.getLogger().level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        async def go(client):
+            task = await _send(client, OPEN)
+            w.runs["run-1"].status = RunStatus.COMPLETED
+            return await _until(client, task.id)
+        _with_client(_mount(w), go)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    assert records and not any(KEY in r.getMessage() for r in records)
