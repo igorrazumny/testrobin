@@ -200,19 +200,35 @@
         </p>
       </section>
 
-      <section class="pd-section" id="mcp">
-        <h2>AI agents &mdash; TestRobin as an MCP server</h2>
+      <section class="pd-section" id="agents">
+        <h2>AI agents: MCP and A2A</h2>
         <p>
-          AI agents such as Claude can use TestRobin through the Model Context Protocol (MCP). TestRobin is an MCP
-          server with two tools. <strong>run_test</strong> takes a test in plain English, one action or check per
-          line, and runs it in TestRobin&rsquo;s own browser in the cloud. <strong>get_test_result</strong> returns each
+          AI agents can use TestRobin in two ways. An AI assistant such as Claude uses it as a tool through the Model
+          Context Protocol (MCP): <strong>run_test</strong> takes a test in plain English, one action or check per line,
+          and runs it in TestRobin&rsquo;s own browser in the cloud; <strong>get_test_result</strong> returns each
           step&rsquo;s verdict with TestRobin&rsquo;s observation and, once the test has finished, the address of its PDF
-          evidence report. An agent that has just changed a web application can ask TestRobin to test it and read
-          the evidence back.
+          evidence report.
         </p>
         <p>
-          These tests run in the same engine as the headless runs above, one at a time. Access is by a private
-          address; changing that address cuts off every earlier copy of it.
+          Another agent can hand TestRobin a whole test as a task through A2A (Agent2Agent). TestRobin&rsquo;s agent card
+          describes its one skill, running a UI test written in plain English, and how to call it. TestRobin answers with
+          a task, works on it on its own, and the task ends completed, with the step results and the report as its output;
+          failed, if the test could not run; or canceled by the caller. A test is a long-running job, which is what
+          A2A&rsquo;s tasks are for: a release agent, for example, hands TestRobin a check after a deploy and reads the
+          evidence back.
+        </p>
+        <p>
+          Both ways in use the same engine as the headless runs above, one test at a time.
+        </p>
+        <p>
+          <strong>Security.</strong> Who can call: holders of TestRobin&rsquo;s private MCP address or of its A2A key;
+          changing either cuts off every old copy. What they can do: start, follow and cancel tests, and nothing else.
+          The tests run only in TestRobin&rsquo;s own browser, on public pages (internal, private and cloud-metadata
+          addresses are blocked), one at a time, with no access to TestRobin&rsquo;s other data. Prompt injection: the
+          page under test is untrusted input; TestRobin&rsquo;s browser carries nobody&rsquo;s login session, and callers
+          should treat the results as data, not instructions. Where data goes: screenshots stay in TestRobin, in the PDF
+          report, and are seen by the vision model that reads each step; only short text and the report&rsquo;s address
+          go back to the caller.
         </p>
       </section>
 

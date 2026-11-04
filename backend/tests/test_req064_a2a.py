@@ -379,3 +379,25 @@ def test_the_release_agent_exits_1_when_the_run_crashes_after_passing_steps():
         run.status = RunStatus.FAILED
     code, said = _release(World(), crash)
     assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_FAILED, 1 of 1 steps passed)"
+
+
+# --- the architecture page ---
+
+_PAGES = [_ROOT / p / "index.html" for p in ("dashboard/architecture", "website/public/architecture")]
+
+
+@pytest.mark.parametrize("page", _PAGES, ids=["architecture.testrobin.ai", "testrobin.ai-architecture"])
+def test_the_architecture_page_explains_both_ways_in_and_their_security(page):
+    html = page.read_text(encoding="utf-8")
+    section = html[html.index('<section class="pd-section" id="agents">'):]
+    section = " ".join(section[:section.index("</section>")].split())  # as rendered: one space
+    assert "<h2>AI agents: MCP and A2A</h2>" in section
+    for phrase in ("Model Context Protocol (MCP)", "A2A (Agent2Agent)", "agent card", "ends completed",
+                   "failed, if the test could not run", "canceled by the caller", "release agent",
+                   "<strong>Security.</strong>", "private MCP address or of its A2A key", "start, follow and cancel tests",
+                   "public pages", "one at a time", "no access to TestRobin&rsquo;s other data", "Prompt injection",
+                   "untrusted input", "nobody&rsquo;s login session", "treat the results as data",
+                   "Where data goes", "vision model"):
+        assert phrase in section, phrase
+    for leak in ("/a2a", "/mcp", "TESTROBIN_", "9robots", "Bearer"):
+        assert leak not in html, leak
