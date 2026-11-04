@@ -43,6 +43,8 @@ class View:
     text: str       # the short text an agent gets back
     finished: bool
     ran: bool       # False when TestRobin could not run the test (no browser, or the run crashed)
+    steps: int = 0  # the test's steps
+    passed: int = 0  # of them, the ones that passed
 
 
 def lines(text):
@@ -82,7 +84,7 @@ class Runner:
 
     def __init__(self, backend: Backend):
         self.backend = backend
-        self.started = {}          # run id -> org id, for the tests started through MCP or A2A
+        self.started = {}          # run id -> (org id, number of steps), for tests started through MCP or A2A
         self._lock = asyncio.Lock()  # one start at a time, so two calls can't both pass busy()
         self._stoppers = set()
 
@@ -123,7 +125,7 @@ class Runner:
             if self.busy():
                 raise Refused(BUSY)
             run_id = await self.backend.start(compiled, name, text, authorization, source)
-            self.started[run_id] = org_id
+            self.started[run_id] = (org_id, len(compiled))
         return run_id, len(todo)
 
     def view(self, run_id, org_id):
@@ -133,15 +135,18 @@ class Runner:
             if getattr(run, "org_id", None) != org_id:
                 return None
             status = _value(run.status)
-            return View(status, describe(run), run_status_is_terminal(run.status), status != "failed")
-        if self.started.get(run_id) != org_id:
+            passed = sum(1 for r in list(run.results) if _value(r.status) == "passed")
+            return View(status, describe(run), run_status_is_terminal(run.status), status != "failed",
+                        len(run.steps or []), passed)
+        owner, steps = self.started.get(run_id, (None, 0))
+        if owner != org_id:
             return None
         record = self.backend.evidence.get(run_id)
         if record is not None and record.finished_at is None:
             return View("pending", f"Test {run_id}: pending. TestRobin's browser is starting; "
-                                   "ask again in a few seconds.", False, True)
+                                   "ask again in a few seconds.", False, True, steps)
         return View("aborted", f"Test {run_id}: aborted before its first step: "
-                               "TestRobin's browser did not start.", True, False)
+                               "TestRobin's browser did not start.", True, False, steps)
 
     async def cancel(self, run_id):
         """Stop a test as the dashboard's Stop does; a test still starting stops once it runs."""

@@ -1,16 +1,17 @@
 """REQ-064: the release agent, a small A2A client agent that hands TestRobin a test.
 
 It finds TestRobin through its agent card, hands it a test as an A2A task, follows the
-task, and prints each step's result and the report address. It exits 0 when the task
-completed and every step passed, and 1 otherwise. `make a2a-release-check` runs it with
-the key from SSM in TESTROBIN_A2A_KEY, never on the command line.
+task, and prints each step's result and the report address. It exits 0 only when
+TestRobin ran the whole test to completion and every requested step passed, read from
+the result's status and step counts (REQ-064 clause 7), and 1 otherwise. `make
+a2a-release-check` runs it with the key from SSM in TESTROBIN_A2A_KEY, never on the
+command line.
 
     a2a_release_agent.py [--url https://app.testrobin.ai] [--steps FILE] [--timeout 600]
 """
 import argparse
 import asyncio
 import os
-import re
 import sys
 import uuid
 
@@ -75,10 +76,16 @@ async def run(url, steps, key, timeout_s=600, poll_s=5.0, transport=None, out=pr
     result = "\n".join(get_artifact_text(a) for a in task.artifacts)
     if result:
         out(result)
-    verdicts = re.findall(r"^\d+\. (\w+):", result, flags=re.MULTILINE)
-    passed = state == "TASK_STATE_COMPLETED" and bool(verdicts) and all(v == "passed" for v in verdicts)
-    out(f"Release check: {'PASSED' if passed else 'NOT PASSED'} ({state}, "
-        f"{verdicts.count('passed')} of {len(verdicts)} steps passed)")
+    meta = {}
+    for artifact in task.artifacts:
+        meta.update(json_format.MessageToDict(artifact.metadata))
+    status = meta.get("testrobin_status", "unknown")
+    total, done = int(meta.get("steps_total", 0)), int(meta.get("steps_passed", 0))
+    requested = len([line for line in steps.splitlines() if line.strip()])
+    passed = (state == "TASK_STATE_COMPLETED" and status == "completed"
+              and total == requested and done == total)
+    out(f"Release check: {'PASSED' if passed else 'NOT PASSED'} ({state}, test {status}, "
+        f"{done} of {total} steps passed" + ("" if total == requested else f", {requested} requested") + ")")
     return 0 if passed else 1
 
 

@@ -7,6 +7,11 @@ working or rejected with the reason; it then follows its run and ends the task a
 completed (its result is the same text MCP's get_test_result gives), failed (TestRobin
 could not run the test) or canceled. Built on the official A2A SDK. It shares
 backend.agent_runs' Runner with the MCP server, so one test runs at a time across both.
+
+Every request is answered as the configured user's organization, resolved again for
+each request, and a task belongs to the organization that created it: reading,
+cancelling or continuing it as another organization gets "not found".
+SendMessage always answers with the task at once, whatever the client asks for.
 """
 import asyncio
 import hmac
@@ -14,11 +19,12 @@ import logging
 import os
 import re
 
+from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_text_part
 from a2a.server.agent_execution import AgentExecutor, RequestContext
 from a2a.server.events import EventQueue
 from a2a.server.request_handlers import DefaultRequestHandler
-from a2a.server.routes import create_agent_card_routes, create_jsonrpc_routes
+from a2a.server.routes import DefaultServerCallContextBuilder, create_agent_card_routes, create_jsonrpc_routes
 from a2a.server.tasks import InMemoryTaskStore, TaskUpdater
 from a2a.types import (AgentCapabilities, AgentCard, AgentInterface, AgentSkill,
                        HTTPAuthSecurityScheme, SecurityRequirement, SecurityScheme, StringList,
@@ -71,6 +77,41 @@ def agent_card(version):
     )
 
 
+class OrgUser(User):
+    """The caller as the A2A SDK sees it: the configured user's organization. The SDK's
+    task store files every task under user_name, so a task stays with its organization."""
+
+    def __init__(self, org_id):
+        self.org_id = org_id
+
+    @property
+    def is_authenticated(self) -> bool:
+        return True
+
+    @property
+    def user_name(self) -> str:
+        return f"org:{self.org_id}"
+
+
+class OrgContext(DefaultServerCallContextBuilder):
+    """Resolves the configured user's organization for every request (the key was checked before)."""
+
+    def __init__(self, runner: Runner):
+        self.runner = runner
+
+    def build_user(self, request):
+        org_id, _ = self.runner.user()
+        return OrgUser(org_id)
+
+
+class AnswerAtOnce(DefaultRequestHandler):
+    """SendMessage answers with the task at once, whatever the client asks for (REQ-064 clause 2)."""
+
+    async def on_message_send(self, params, context):
+        params.configuration.return_immediately = True
+        return await super().on_message_send(params, context)
+
+
 class RunExecutor(AgentExecutor):
     """Turns an A2A task into a TestRobin run and follows it to the end."""
 
@@ -98,7 +139,7 @@ class RunExecutor(AgentExecutor):
         self.runs[context.task_id] = run_id
         await event_queue.enqueue_event(self._task(
             context, updater, TaskState.TASK_STATE_WORKING, f"Started TestRobin test {run_id} ({count} steps)."))
-        org_id, _ = self.runner.user()
+        org_id = context.call_context.user.org_id  # the organization the task was filed under
         said = None
         while True:
             view = self.runner.view(run_id, org_id)
@@ -115,7 +156,8 @@ class RunExecutor(AgentExecutor):
                 f"TestRobin lost test {run_id}.")]))
             return
         await updater.add_artifact([new_text_part(view.text)], name="TestRobin test result",
-                                   metadata={"testrobin_run_id": run_id})
+                                   metadata={"testrobin_run_id": run_id, "testrobin_status": view.status,
+                                             "steps_total": view.steps, "steps_passed": view.passed})
         head = updater.new_agent_message([new_text_part(view.text.splitlines()[0])])
         await (updater.complete(message=head) if view.ran else updater.failed(message=head))
 
@@ -142,10 +184,10 @@ def mount(inner, runner_factory, key=None, email=None, version="1"):
         logger.error("REQ-064: A2A is OFF: TESTROBIN_A2A_KEY must be at least %d URL-safe characters "
                      "and TESTROBIN_MCP_USER_EMAIL must name a TestRobin user", MIN_KEY_LEN)
         return inner
-    card = agent_card(version)
-    handler = DefaultRequestHandler(agent_executor=RunExecutor(runner_factory(email)),
-                                    task_store=InMemoryTaskStore(), agent_card=card)
-    a2a = Starlette(routes=create_agent_card_routes(card) + create_jsonrpc_routes(handler, RPC_PATH))
+    card, runner = agent_card(version), runner_factory(email)
+    handler = AnswerAtOnce(agent_executor=RunExecutor(runner), task_store=InMemoryTaskStore(), agent_card=card)
+    a2a = Starlette(routes=create_agent_card_routes(card)
+                    + create_jsonrpc_routes(handler, RPC_PATH, context_builder=OrgContext(runner)))
     expected = key.encode()
 
     def authorized(scope):

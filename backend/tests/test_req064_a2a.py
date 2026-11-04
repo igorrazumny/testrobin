@@ -7,6 +7,7 @@ Runner here as they do in backend/asgi.py.
 """
 import asyncio
 import logging
+import time
 import uuid
 
 import httpx
@@ -116,6 +117,9 @@ def test_a_task_runs_the_test_and_completes_with_the_result():
     assert f"1. passed: {OPEN} (The page loaded.)" in text and "2. failed: Click 'More' (No 'More' link)" in text
     assert text.endswith(f"PDF evidence report: {BASE}/reports/run-1") and "base64" not in text
     assert artifact.metadata["testrobin_run_id"] == "run-1"
+    # The test's own status and step counts, for a client to decide without parsing the text.
+    meta = json_format.MessageToDict(artifact.metadata)
+    assert (meta["testrobin_status"], meta["steps_total"], meta["steps_passed"]) == ("completed", 2, 1)
 
 
 @pytest.mark.parametrize("text,why", [("", "no steps"), ("  \n ", "no steps"),
@@ -202,6 +206,78 @@ def test_an_unknown_task_is_not_found():
             await client.get_task(GetTaskRequest(id="nope"))
         return str(caught.value)
     assert "not found" in _with_client(_mount(World()), go).lower()
+
+
+# --- Tasks stay with their organization; the task comes back at once ---
+
+
+async def _not_found(call):
+    with pytest.raises(Exception) as caught:
+        await call
+    return "not found" in str(caught.value).lower()
+
+
+def test_another_organization_can_neither_read_nor_continue_a_task():
+    # the configured user moves to another organization after the task ran.
+    w = World()
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        w.runs["run-1"].status = RunStatus.COMPLETED
+        await _until(client, task.id)
+        w.backend.user = lambda: ("org-2", "Bearer t")
+        read = await _not_found(client.get_task(GetTaskRequest(id=task.id)))
+        more = Message(role=Role.ROLE_USER, message_id=str(uuid.uuid4()), task_id=task.id, parts=[new_text_part(OPEN)])
+        continued = await _not_found(_first(client, SendMessageRequest(message=more)))
+        w.backend.user = lambda: (ORG, "Bearer t")
+        again = await client.get_task(GetTaskRequest(id=task.id))
+        return read, continued, again
+    read, continued, again = _with_client(_mount(w), go)
+    assert read and continued
+    assert STATE(again.status.state) == "TASK_STATE_COMPLETED"  # its own organization still reads it
+    assert len(w.started) == 1
+
+
+def test_another_organization_cannot_cancel_a_running_task():
+    w = World()
+
+    async def go(client):
+        task = await _send(client, OPEN)
+        w.backend.user = lambda: ("org-2", "Bearer t")
+        refused = await _not_found(client.cancel_task(CancelTaskRequest(id=task.id)))
+        stopped_by_other = w.runs["run-1"].abort_requested
+        w.backend.user = lambda: (ORG, "Bearer t")
+        await client.cancel_task(CancelTaskRequest(id=task.id))
+        return refused, stopped_by_other, await client.get_task(GetTaskRequest(id=task.id))
+    refused, stopped_by_other, later = _with_client(_mount(w), go)
+    assert refused and stopped_by_other is False
+    assert STATE(later.status.state) == "TASK_STATE_CANCELED" and w.runs["run-1"].abort_requested is True
+
+
+async def _first(client, request):
+    async for response in client.send_message(request):
+        if response.HasField("task"):
+            return response.task
+    raise AssertionError("no task came back")
+
+
+def test_a_default_request_gets_the_task_at_once():
+    # the SDK's default asks to wait for the result; TestRobin still answers with the task.
+    # Timed, not bounded with wait_for: a waiting request that is cancelled (or times out) hands
+    # back the still-working task, so only the time to the first answer tells the two apart.
+    w = World()
+
+    async def go(client):
+        began = time.monotonic()
+        task = await asyncio.wait_for(_first(client, SendMessageRequest(message=_message(OPEN))), 3)
+        took = time.monotonic() - began
+        first = STATE(task.status.state)
+        still_running = w.runs["run-1"].status == RunStatus.RUNNING
+        w.runs["run-1"].status = RunStatus.COMPLETED
+        return first, still_running, took, await _until(client, task.id)
+    first, still_running, took, done = _with_client(_mount(w), go)
+    assert first == "TASK_STATE_WORKING" and still_running and took < 0.5, took
+    assert STATE(done.status.state) == "TASK_STATE_COMPLETED"
 
 
 # --- access ---
@@ -349,13 +425,43 @@ def test_the_release_agent_finds_testrobin_hands_it_a_test_and_follows_it():
     assert said[0] == f"Found TestRobin at {BASE}/a2a (A2A 1.0): Run a UI test"
     assert said[1].startswith("Task ") and "TASK_STATE_WORKING: Started TestRobin test run-1 (5 steps)" in said[1]
     assert "5. passed: step 5 (done)" in "\n".join(said) and f"{BASE}/reports/run-1" in "\n".join(said)
-    assert said[-1] == "Release check: PASSED (TASK_STATE_COMPLETED, 5 of 5 steps passed)"
+    assert said[-1] == "Release check: PASSED (TASK_STATE_COMPLETED, test completed, 5 of 5 steps passed)"
     assert w.started[0][3] == release_agent.DEMO_TEST and w.started[0][5] == "a2a"
 
 
 def test_the_release_agent_exits_1_when_a_step_fails():
     code, said = _release(World(), _finish(True, False))
-    assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_COMPLETED, 1 of 2 steps passed)"
+    assert code == 1
+    assert said[-1] == "Release check: NOT PASSED (TASK_STATE_COMPLETED, test completed, 1 of 5 steps passed)"
+
+
+def test_the_release_agent_does_not_pass_an_aborted_incomplete_test():
+    # The task completes whatever the verdict, and the absent steps count.
+    def aborted(run):
+        run.results.append(_step(1, StepStatus.PASSED, "step 1", summary="done"))
+        run.status = RunStatus.ABORTED
+    code, said = _release(World(), aborted)
+    assert code == 1
+    assert said[-1] == "Release check: NOT PASSED (TASK_STATE_COMPLETED, test aborted, 1 of 5 steps passed)"
+
+
+def test_the_release_agent_does_not_pass_a_stopped_test_even_with_every_step_passed():
+    def stopped(run):
+        _finish(True, True, True, True, True)(run)
+        run.status = RunStatus.ABORTED
+    code, said = _release(World(), stopped)
+    assert code == 1
+    assert said[-1] == "Release check: NOT PASSED (TASK_STATE_COMPLETED, test aborted, 5 of 5 steps passed)"
+
+
+def test_the_release_agent_does_not_pass_a_test_with_fewer_steps_than_it_sent():
+    class Short(World):
+        def compile(self, text, title, authorization):  # a compiler that dropped the last line
+            return super().compile("\n".join(text.splitlines()[:-1]), title, authorization)
+    code, said = _release(Short(), _finish(True, True, True, True))
+    assert code == 1
+    assert said[-1] == ("Release check: NOT PASSED (TASK_STATE_COMPLETED, test completed, "
+                        "4 of 4 steps passed, 5 requested)")
 
 
 def test_the_release_agent_needs_the_key(monkeypatch, capsys):
@@ -378,7 +484,7 @@ def test_the_release_agent_exits_1_when_the_run_crashes_after_passing_steps():
         run.results.append(_step(1, StepStatus.PASSED, "step 1", summary="done"))
         run.status = RunStatus.FAILED
     code, said = _release(World(), crash)
-    assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_FAILED, 1 of 1 steps passed)"
+    assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_FAILED, test failed, 1 of 5 steps passed)"
 
 
 # --- the architecture page ---
