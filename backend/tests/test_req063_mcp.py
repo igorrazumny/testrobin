@@ -3,13 +3,18 @@
 The tools are called through the MCP SDK's own client, in memory, against a stand-in
 for the app's engine (`World`) that uses the real ExecutionRun, StepResult and
 EvidenceRecord. The secret address, the lifespan wiring and the "not found" answers are
-checked over HTTP against mount() with a stand-in for the rest of the app. The wiring to
+checked over HTTP against mount() with a stand-in for the rest of the app. The deploy's
+MCP block runs as itself against a stand-in for the aws command. The wiring to
 backend.main (main_backend) is not importable under test; the live check covers it.
 """
 import asyncio
 import io
+import json
 import logging
+import os
+import subprocess
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -366,3 +371,59 @@ def test_the_secret_never_reaches_the_access_log(mounted):
         access.setLevel(level)
     line = stream.getvalue()
     assert SECRET not in line and '"POST /mcp/<secret> HTTP/1.1" 200' in line
+
+
+# --- the deploy ---
+
+_DEPLOY = (Path(__file__).resolve().parents[2] / "deploy" / "aws" / "deploy-fargate.sh").read_text(encoding="utf-8")
+_MCP_START, _MCP_END = "# --- MCP settings (REQ-063) ---", "# --- end MCP settings ---"
+_P = "arn:aws:ssm:us-east-2:123456789012:parameter/testrobin"
+
+
+def _mcp_settings(found, fail=False):
+    """Run deploy-fargate.sh's own MCP block against a stand-in aws that finds `found` parameters."""
+    block = _DEPLOY[_DEPLOY.index(_MCP_START):_DEPLOY.index(_MCP_END)]
+    fake = 'aws() { echo "CALL: $*" >&2; [ -z "$FAKE_FAIL" ] || return 254; echo "$FAKE_FOUND"; }\n'
+    prog = ('die() { echo "FATAL: $*" >&2; exit 1; }\nPROJECT=testrobin; REGION=us-east-2\n'
+            f'P="{_P}"\n' + fake + block + '\nprintf "SECRETS<<%s>>" "$MCP_SECRETS"\n')
+    env = dict(os.environ, FAKE_FOUND=str(found), FAKE_FAIL="1" if fail else "")
+    return subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=env, check=False)
+
+
+def _secrets(r):
+    return r.stdout.split("SECRETS<<", 1)[1].rsplit(">>", 1)[0]
+
+
+def test_the_deploy_leaves_mcp_off_when_ssm_has_no_secret():
+    r = _mcp_settings(0)
+    assert r.returncode == 0, r.stderr
+    assert "MCP: off (no /testrobin/TESTROBIN_MCP_SECRET in SSM)" in r.stdout and _secrets(r) == ""
+    call = [line for line in r.stderr.splitlines() if line.startswith("CALL: ")]
+    assert call == ["CALL: ssm get-parameters --names /testrobin/TESTROBIN_MCP_SECRET "
+                    "/testrobin/TESTROBIN_MCP_USER_EMAIL --region us-east-2 --query length(Parameters) --output text"]
+
+
+def test_the_deploy_gives_the_task_both_mcp_settings_from_ssm():
+    r = _mcp_settings(2)
+    assert r.returncode == 0, r.stderr
+    assert "MCP: on" in r.stdout
+    # the task definition's secrets list, as the heredoc writes it
+    listed = json.loads('[{"name": "MOONSHOT_API_KEY", "valueFrom": "x"}' + _secrets(r) + "]")
+    assert listed[1:] == [{"name": "TESTROBIN_MCP_SECRET", "valueFrom": f"{_P}/TESTROBIN_MCP_SECRET"},
+                          {"name": "TESTROBIN_MCP_USER_EMAIL", "valueFrom": f"{_P}/TESTROBIN_MCP_USER_EMAIL"}]
+    assert '{"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${MCP_SECRETS}\n    ],' in _DEPLOY
+
+
+def test_one_mcp_setting_without_the_other_stops_the_deploy():
+    for found, why in ((1, "only one of /testrobin/TESTROBIN_MCP_SECRET and /testrobin/TESTROBIN_MCP_USER_EMAIL"),
+                       (0, "could not read the MCP parameters from SSM")):
+        r = _mcp_settings(found, fail=why.startswith("could"))
+        assert r.returncode == 1 and why in r.stderr, r.stdout + r.stderr
+        assert "SECRETS<<" not in r.stdout
+
+
+def test_the_deploy_never_reads_the_mcp_secret_itself():
+    block = _DEPLOY[_DEPLOY.index(_MCP_START):_DEPLOY.index(_MCP_END)]
+    assert "--with-decryption" not in block
+    # the block runs after P is set and before the task definition is written
+    assert _DEPLOY.index('P="arn:aws:ssm:') < _DEPLOY.index(_MCP_START) < _DEPLOY.index('cat > "$TASKDEF_JSON"')

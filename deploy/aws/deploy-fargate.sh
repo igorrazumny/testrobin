@@ -115,6 +115,21 @@ echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64, ${CAPACITY}, agent $
 EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text 2>/dev/null)
 need "$EXEC_ARN" "exec role ${PROJECT}-exec-role not found — run setup-aws.sh"
 P="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}"
+# --- MCP settings (REQ-063) ---
+# TestRobin's MCP address exists only when both parameters are in SSM (OPERATIONS.md §1e).
+# Both or neither: one without the other stops the deploy before anything changes.
+MCP_SECRETS=""
+MCP_FOUND=$(aws ssm get-parameters --names "/${PROJECT}/TESTROBIN_MCP_SECRET" "/${PROJECT}/TESTROBIN_MCP_USER_EMAIL" \
+  --region "$REGION" --query 'length(Parameters)' --output text) || die "could not read the MCP parameters from SSM"
+case "$MCP_FOUND" in
+  0) echo "MCP: off (no /${PROJECT}/TESTROBIN_MCP_SECRET in SSM)" ;;
+  2) MCP_SECRETS=",
+      {\"name\": \"TESTROBIN_MCP_SECRET\", \"valueFrom\": \"${P}/TESTROBIN_MCP_SECRET\"},
+      {\"name\": \"TESTROBIN_MCP_USER_EMAIL\", \"valueFrom\": \"${P}/TESTROBIN_MCP_USER_EMAIL\"}"
+     echo "MCP: on (the address holds /${PROJECT}/TESTROBIN_MCP_SECRET)" ;;
+  *) die "SSM has only one of /${PROJECT}/TESTROBIN_MCP_SECRET and /${PROJECT}/TESTROBIN_MCP_USER_EMAIL; set both or neither" ;;
+esac
+# --- end MCP settings ---
 TASKDEF_JSON="$(mktemp)" || die "mktemp failed"
 trap 'rm -f "$TASKDEF_JSON"' EXIT
 cat > "$TASKDEF_JSON" <<JSON
@@ -153,7 +168,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "OPENAI_API_KEY", "valueFrom": "${P}/OPENAI_API_KEY"},
       {"name": "REDPILL_API_KEY", "valueFrom": "${P}/REDPILL_API_KEY"},
       {"name": "DASHSCOPE_API_KEY", "valueFrom": "${P}/DASHSCOPE_API_KEY"},
-      {"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}
+      {"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${MCP_SECRETS}
     ],
     "logConfiguration": {
       "logDriver": "awslogs",
