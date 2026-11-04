@@ -298,11 +298,14 @@ def test_coldvault_box_is_linked():
     assert 'rel="noopener noreferrer"' in block, "ColdVault link needs rel=noopener noreferrer (tabnabbing hygiene)"
 
 
-def test_two_hero_cards_map_to_real_sections():
-    # REQ-589 (2026-06-29): consolidated to exactly TWO hero cards; each must link to a real
-    # reveal section (guards the progressive-disclosure anchors against the 4->2 consolidation).
-    targets = re.findall(r'class="pd-card" data-target="([a-z-]+)"', _HTML)
-    assert len(targets) == 2, f"expected exactly 2 hero cards, found {len(targets)}: {targets}"
+def test_hero_cards_map_to_real_sections():
+    # REQ-589 (2026-06-29): consolidated to TWO hero cards; REQ-064 clause 8, as amended
+    # 2026-11-04, adds a third that opens "AI agents: MCP and A2A" and spans the row.
+    # Each card must link to a real reveal section (guards the progressive-disclosure anchors).
+    targets = re.findall(r'class="pd-card(?: pd-card--wide)?" data-target="([a-z-]+)"', _HTML)
+    assert targets == ["grounding", "execution", "agents"], f"unexpected hero cards: {targets}"
+    cards = re.findall(r'class="pd-card(?:"| )', _HTML)  # a card's own class, not pd-cards / pd-card-*
+    assert len(cards) == len(targets), "every hero card must be matched above"
     ids = set(re.findall(r'<section class="pd-section" id="([a-z-]+)"', _HTML))
     for t in targets:
         assert t in ids, f"hero card data-target '{t}' has no matching reveal section (broken anchor)"
@@ -372,11 +375,11 @@ def test_detail_diagram_shows_build_ops_and_tls_locks():
 
 
 def _overview_svg():
-    """The overview diagram — the one remaining big diagram rendered as a single raw <svg>
-    (the verbatim design export). The detail diagram is plain HTML, not SVG."""
-    i = _HTML.index('viewBox="0 8 800 248"')
-    start = _HTML.rfind('<svg', 0, i)
-    end = _HTML.index('</svg>', i) + len('</svg>')
+    """The overview diagram — the one big diagram rendered as a single raw <svg> (the
+    design export, taller since REQ-064 added the agents' ways in, so it is found by its wrapper,
+    not by its viewBox). The detail diagram is plain HTML, not SVG."""
+    start = _HTML.index('<svg', _HTML.index('arch-diagram--overview'))
+    end = _HTML.index('</svg>', start) + len('</svg>')
     return _HTML[start:end]
 
 

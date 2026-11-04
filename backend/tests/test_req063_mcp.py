@@ -444,7 +444,7 @@ def test_the_architecture_page_explains_the_mcp_server_without_its_address(page)
     html = page.read_text(encoding="utf-8")
     section = html[html.index('<section class="pd-section" id="agents">'):]  # since REQ-064: MCP and A2A
     section = " ".join(section[:section.index("</section>")].split())  # as rendered: one space
-    for phrase in ("Model Context Protocol (MCP)", "<strong>run_test</strong>", "<strong>get_test_result</strong>",
+    for phrase in ("Model Context Protocol (MCP)", "<code>run_test</code>", "<code>get_test_result</code>",
                    "plain English", "PDF", "one at a time", "private"):
         assert phrase in section
     assert "/mcp" not in html and "TESTROBIN_MCP" not in html and "9robots" not in html.lower()

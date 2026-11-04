@@ -221,6 +221,21 @@ details.detail-block>div{padding:0 20px 20px}
 .app-state[data-state="going-to-sleep"] .app-state-dot{background:var(--orange)}
 .app-state[data-state="awake"] .app-state-dot{background:#1f9d55}
 
+/* AI agents (REQ-064 clause 8, amended 2026-11-04): the third hero card spans the row, tool names
+   read as code, the MCP-versus-A2A comparison (the .can-cannot geometry) and the A2A task sequence,
+   which scales to the column, with no sideways scroll, down to a phone. */
+@media(min-width:768px){.pd-card--wide{grid-column:1/-1}}
+.pd-section code{font-family:ui-monospace,"SF Mono",Menlo,Monaco,Consolas,monospace;font-size:.9em;color:var(--navy)}
+.agents-compare{display:grid;grid-template-columns:1fr;gap:14px;margin:10px 0 24px;max-width:none}
+@media(min-width:720px){.agents-compare{grid-template-columns:1fr 1fr}}
+.ac-col{padding:20px 22px;border-radius:8px;font-size:19px;line-height:1.55;background:rgba(12,65,205,.06);border:1px solid rgba(12,65,205,.18)}
+.ac-col h4{margin:0 0 10px;font-size:16px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--blue)}
+.ac-col ul{margin:0;padding-left:22px}
+.ac-col li{margin:7px 0;color:var(--text)}
+.pd-section p.seq-label{font-size:16px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--blue);margin:0 0 8px}
+.arch-sequence{margin:0 0 28px}
+.arch-sequence svg{display:block;width:100%;max-width:600px;height:auto;margin:0 auto}
+
 /* ==== masthead and footer: start ====
    The same block as website/app/site.css, word for word: the site's masthead and
    footer (REQ-593 Look clause). A test keeps the two equal. */
