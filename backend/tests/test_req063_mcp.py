@@ -1,0 +1,368 @@
+"""REQ-063: TestRobin's MCP server (backend/mcp_server.py).
+
+The tools are called through the MCP SDK's own client, in memory, against a stand-in
+for the app's engine (`World`) that uses the real ExecutionRun, StepResult and
+EvidenceRecord. The secret address, the lifespan wiring and the "not found" answers are
+checked over HTTP against mount() with a stand-in for the rest of the app. The wiring to
+backend.main (main_backend) is not importable under test; the live check covers it.
+"""
+import asyncio
+import io
+import logging
+import time
+
+import httpx
+import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
+from starlette.responses import JSONResponse
+
+from backend import mcp_server
+from backend.evidence import EvidenceRecord
+from backend.orchestrator import ExecutionRun, RunStatus, StepResult, StepStatus
+
+ORG = "org-1"
+SECRET = "Gq8x0_Zr2-LwQ7mN4kV9pT1sY6uB3dHc5eFa"  # 36 URL-safe characters, made up
+OPEN = "Open https://example.com"
+EMAIL = "igor@example.com"
+
+
+class World:
+    """Stands in for backend.main: compiles, starts headless runs, keeps runs and evidence."""
+
+    def __init__(self, compile_delay=0.0, register=True):
+        self.runs, self.evidence, self.compiled, self.started = {}, {}, [], []
+        self.compile_delay, self.register = compile_delay, register
+        self.backend = mcp_server.Backend(user=lambda: (ORG, "Bearer t"), compile=self.compile,
+                                          start=self.start, runs=self.runs, evidence=self.evidence)
+
+    def compile(self, text, title, authorization):
+        time.sleep(self.compile_delay)
+        self.compiled.append((text, title, authorization))
+        return [{"step_number": i, "description": t, "user_text": t} for i, t in enumerate(text.splitlines(), 1)]
+
+    async def start(self, steps, title, text, authorization):
+        run_id = f"run-{len(self.started) + 1}"
+        self.started.append((run_id, steps, title, text, authorization))
+        self.evidence[run_id] = EvidenceRecord(run_id, title, "mcp")
+        if self.register:  # False: the run's browser is still starting, so it is not in runs yet
+            run = ExecutionRun(run_id, "mcp-x", steps, title=title, org_id=ORG, script_text=text)
+            run.headless, run.status = True, RunStatus.RUNNING
+            self.runs[run_id] = run
+        return run_id
+
+
+def _session(world, fn):
+    async def go():
+        async with create_connected_server_and_client_session(mcp_server.build(world.backend)) as s:
+            return await fn(s)
+    return asyncio.run(go())
+
+
+async def _call(s, tool, **args):
+    r = await s.call_tool(tool, args)
+    return r.isError, r.content[0].text
+
+
+def _step(n, status, text, summary="", error=None):
+    r = StepResult(n)
+    r.status, r.action_sent, r.error = status, {"user_text": text}, error
+    r.result_data = {"status": "done", "step_summary": summary,
+                     "evidence": {"before_screenshot": "data:image/png;base64,iVBORw0KGgo="}}
+    return r
+
+
+# --- the tools ---
+
+
+def test_two_tools_whose_descriptions_teach_how_to_write_a_test():
+    tools = {t.name: t for t in _session(World(), lambda s: s.list_tools()).tools}
+    assert set(tools) == {"run_test", "get_test_result"}
+    doc = tools["run_test"].description
+    for phrase in ("plain English", "one action or check per line, at most 30 lines", "Open https://",
+                   "Never CSS selectors", "public web pages only", "One test runs at a time",
+                   "get_test_result"):
+        assert phrase in doc
+    assert tools["run_test"].inputSchema["required"] == ["steps"]
+    assert tools["get_test_result"].inputSchema["required"] == ["test_id"]
+    assert tools["get_test_result"].annotations.readOnlyHint is True
+
+
+def test_a_test_starts_with_the_compiled_steps_in_testrobins_browser():
+    w = World()
+    err, text = _session(w, lambda s: _call(s, "run_test", steps=f"\n {OPEN} \n\nClick 'More'\n", title="Demo"))
+    assert not err and "run-1" in text and "get_test_result" in text
+    assert w.compiled == [(f"{OPEN}\nClick 'More'", "Demo", "Bearer t")]
+    run_id, steps, title, script, authorization = w.started[0]
+    assert (title, script, authorization) == ("Demo", f"{OPEN}\nClick 'More'", "Bearer t")
+    assert [s["user_text"] for s in steps] == [OPEN, "Click 'More'"]
+
+
+def test_a_test_without_a_title_is_named_as_an_mcp_test():
+    w = World()
+    err, _ = _session(w, lambda s: _call(s, "run_test", steps=f"{OPEN}\nClick 'More'"))
+    assert not err and w.started[0][2] == "MCP test (2 steps)"
+
+
+def test_no_steps_or_more_than_30_are_refused_and_nothing_starts():
+    w = World()
+    many = "\n".join(f"Click 'Button {i}'" for i in range(31))
+
+    async def go(s):
+        return [await _call(s, "run_test", steps=x) for x in ("", " \n \n", many)]
+    empty, blank, too_many = _session(w, go)
+    assert empty[0] and blank[0] and "no steps" in empty[1] and "no steps" in blank[1]
+    assert too_many[0] and "31 steps" in too_many[1] and "at most 30" in too_many[1]
+    assert w.compiled == [] and w.started == []
+    err, _ = _session(w, lambda s: _call(s, "run_test", steps=many.rsplit("\n", 1)[0]))
+    assert not err and len(w.compiled[0][0].splitlines()) == 30
+
+
+def test_one_test_runs_at_a_time():
+    w = World()
+
+    async def go(s):
+        first = await _call(s, "run_test", steps=OPEN)
+        second = await _call(s, "run_test", steps=OPEN)
+        w.runs["run-1"].status = RunStatus.COMPLETED
+        third = await _call(s, "run_test", steps=OPEN)
+        return first, second, third
+    first, second, third = _session(w, go)
+    assert not first[0] and not third[0]
+    assert second[0] and "already running" in second[1]
+    assert [r[0] for r in w.started] == ["run-1", "run-2"]
+
+
+def test_a_dashboard_run_in_the_users_own_browser_does_not_block_a_test():
+    w = World()
+    run = ExecutionRun("ext-1", "session", [], org_id=ORG)
+    run.status = RunStatus.RUNNING  # headless is False: the extension drives the user's browser
+    w.runs["ext-1"] = run
+    err, _ = _session(w, lambda s: _call(s, "run_test", steps=OPEN))
+    assert not err
+
+
+def test_two_simultaneous_starts_start_one_test():
+    w = World(compile_delay=0.2)
+
+    async def go(s):
+        return await asyncio.gather(_call(s, "run_test", steps=OPEN), _call(s, "run_test", steps=OPEN))
+    results = _session(w, go)
+    assert sorted(err for err, _ in results) == [False, True]
+    assert len(w.started) == 1 and any("already running" in text for _, text in results)
+
+
+def test_preparing_the_steps_too_long_is_refused_in_time(monkeypatch):
+    monkeypatch.setattr(mcp_server, "COMPILE_TIMEOUT_S", 0.1)
+    w = World(compile_delay=1.0)
+
+    async def go(s):  # timed inside the session: asyncio.run later waits for the stray thread
+        began = time.monotonic()
+        return await _call(s, "run_test", steps=OPEN), time.monotonic() - began
+    (err, text), took = _session(w, go)
+    assert err and "took longer than" in text and w.started == []
+    assert took < 0.9
+
+
+def test_the_preparation_limit_keeps_a_start_under_30_seconds():
+    # REQ-063 clause 3: a start answers within 30 s; the rest of the start takes well under 5 s.
+    assert isinstance(mcp_server.COMPILE_TIMEOUT_S, (int, float)) and 0 < mcp_server.COMPILE_TIMEOUT_S <= 25
+
+
+def test_a_test_whose_browser_is_starting_is_pending_and_counts_as_running():
+    w = World(register=False)
+
+    async def go(s):
+        first = await _call(s, "run_test", steps=OPEN)
+        pending = await _call(s, "get_test_result", test_id="run-1")
+        second = await _call(s, "run_test", steps=OPEN)
+        w.evidence["run-1"].finalize()  # the browser did not start; the run was finalized
+        failed = await _call(s, "get_test_result", test_id="run-1")
+        third = await _call(s, "run_test", steps=OPEN)
+        return first, pending, second, failed, third
+    first, pending, second, failed, third = _session(w, go)
+    assert not first[0] and not pending[0] and "pending" in pending[1]
+    assert second[0] and "already running" in second[1]
+    assert not failed[0] and "aborted before its first step" in failed[1]
+    assert not third[0]
+
+
+def test_the_result_while_running_and_once_finished():
+    w = World()
+    steps = f"{OPEN}\nClick 'More'\nCheck that the page says 'IANA'"
+
+    async def go(s):
+        await _call(s, "run_test", steps=steps)
+        run = w.runs["run-1"]
+        run.results.append(_step(1, StepStatus.PASSED, OPEN, summary="The page\n  loaded."))
+        run.status_message = "Step 2/3: Click 'More'"
+        running = await _call(s, "get_test_result", test_id="run-1")
+        run.results.append(_step(2, StepStatus.FAILED, "Click 'More'", error="No 'More' link on the page"))
+        run.status, run.status_message = RunStatus.ABORTED, "Stopped after a failed step"
+        run.warnings = [{"type": "login_wall", "text": "Looks like a\nlogin wall."}]
+        finished = await _call(s, "get_test_result", test_id="run-1")
+        return running, finished
+    running, finished = _session(w, go)
+    assert not running[0] and not finished[0]
+    assert running[1].splitlines()[0] == "Test run-1 (MCP test (3 steps)): running. Step 2/3: Click 'More'"
+    assert f"1. passed: {OPEN} (The page loaded.)" in running[1]
+    assert "/reports/" not in running[1]
+    assert "Test run-1 (MCP test (3 steps)): aborted. Stopped after a failed step" in finished[1]
+    assert "2. failed: Click 'More' (No 'More' link on the page)" in finished[1]
+    assert "Warning: Looks like a login wall." in finished[1]
+    assert finished[1].endswith("PDF evidence report: https://app.testrobin.ai/reports/run-1")
+    assert "base64" not in running[1] + finished[1]
+
+
+def test_an_unknown_id_or_another_organizations_test_is_not_found():
+    w = World()
+    other = ExecutionRun("run-x", "session", [], org_id="org-2")
+    other.status = RunStatus.COMPLETED
+    w.runs["run-x"] = other
+
+    async def go(s):
+        return await _call(s, "get_test_result", test_id="nope"), await _call(s, "get_test_result", test_id="run-x")
+    for err, text in _session(w, go):
+        assert err and "Not found" in text
+
+
+# --- the address ---
+
+
+class Inner:
+    """Stands in for the rest of the app: records lifespan events and the requests it gets."""
+
+    def __init__(self):
+        self.events, self.paths = [], []
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                kind = message["type"].split(".")[1]
+                self.events.append(kind)
+                await send({"type": f"lifespan.{kind}.complete"})
+                if kind == "shutdown":
+                    return
+        self.paths.append(scope["path"])
+        await JSONResponse({"inner": scope["path"]})(scope, receive, send)
+
+
+H = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+
+
+def _rpc(method, params=None):
+    return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}}
+
+
+def _http(app, fn):
+    """Run the app's lifespan around fn(client), as uvicorn does."""
+    async def go():
+        to_app, from_app = asyncio.Queue(), asyncio.Queue()
+        life = asyncio.create_task(app({"type": "lifespan", "asgi": {"version": "3.0"}}, to_app.get, from_app.put))
+        await to_app.put({"type": "lifespan.startup"})
+        assert (await from_app.get())["type"] == "lifespan.startup.complete"
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="https://app.testrobin.ai") as client:
+                return await fn(client)
+        finally:
+            await to_app.put({"type": "lifespan.shutdown"})
+            await from_app.get()
+            await life
+    return asyncio.run(go())
+
+
+@pytest.fixture
+def mounted():
+    w, inner, emails = World(), Inner(), []
+    app = mcp_server.mount(inner, lambda email: emails.append(email) or w.backend,
+                           secret=SECRET, email=EMAIL)
+    yield w, inner, app, emails
+    access = logging.getLogger("uvicorn.access")
+    for f in [f for f in access.filters if isinstance(f, mcp_server._RedactSecret)]:
+        access.removeFilter(f)
+
+
+def test_the_secret_address_answers_mcp_as_the_configured_user(mounted):
+    w, inner, app, emails = mounted
+
+    async def go(c):
+        init = await c.post(f"/mcp/{SECRET}", headers=H, json=_rpc("initialize", {
+            "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))
+        tools = await c.post(f"/mcp/{SECRET}", headers=H, json=_rpc("tools/list"))
+        call = await c.post(f"/mcp/{SECRET}", headers=H, json=_rpc("tools/call", {
+            "name": "run_test", "arguments": {"steps": OPEN}}))
+        return init, tools, call
+    init, tools, call = _http(app, go)
+    assert emails == [EMAIL]
+    assert init.status_code == 200 and init.json()["result"]["serverInfo"]["name"] == "TestRobin"
+    assert {t["name"] for t in tools.json()["result"]["tools"]} == {"run_test", "get_test_result"}
+    assert call.json()["result"]["isError"] is False and "run-1" in call.json()["result"]["content"][0]["text"]
+    assert inner.events == ["startup", "shutdown"] and inner.paths == []
+
+
+def test_a_wrong_or_missing_secret_is_not_found_and_starts_nothing(mounted):
+    w, inner, app, _ = mounted
+    paths = (f"/mcp/{SECRET[:-1]}x", f"/mcp/{SECRET}x", f"/mcp/{SECRET}/", "/mcp", "/mcp/", f"/mcp/x/{SECRET}")
+
+    async def go(c):
+        out = []
+        for p in paths:
+            out.append(await c.post(p, headers=H, json=_rpc("tools/call", {"name": "run_test", "arguments": {"steps": OPEN}})))
+            out.append(await c.get(p))
+        return out
+    for r in _http(app, go):
+        assert r.status_code == 404 and r.json() == {"detail": "Not Found"}
+    assert w.started == [] and w.compiled == [] and inner.paths == []
+
+
+def test_every_other_request_reaches_the_app_unchanged(mounted):
+    _, inner, app, _ = mounted
+
+    async def go(c):
+        return [(await c.get(p)).json() for p in ("/health", "/", "/mcpx", "/architecture/")]
+    assert _http(app, go) == [{"inner": p} for p in ("/health", "/", "/mcpx", "/architecture/")]
+
+
+def test_no_secret_means_no_mcp_address():
+    inner, called = Inner(), []
+    assert mcp_server.mount(inner, called.append, secret="", email=EMAIL) is inner
+    assert called == []
+
+
+@pytest.mark.parametrize("secret,email", [
+    ("too-short", EMAIL),
+    (SECRET[:31], EMAIL),
+    (SECRET[:-1] + "/", EMAIL),
+    (SECRET, ""),
+])
+def test_a_bad_secret_or_no_user_turns_mcp_off_loudly(secret, email):
+    inner, called = Inner(), []
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    log = logging.getLogger("testrobin")
+    log.addHandler(handler)
+    try:
+        assert mcp_server.mount(inner, called.append, secret=secret, email=email) is inner
+    finally:
+        log.removeHandler(handler)
+    assert called == []
+    assert any(r.levelno == logging.ERROR and "MCP is OFF" in r.getMessage() for r in records)
+
+
+def test_the_secret_never_reaches_the_access_log(mounted):
+    from uvicorn.logging import AccessFormatter
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(AccessFormatter('%(client_addr)s - "%(request_line)s" %(status_code)s', use_colors=False))
+    access = logging.getLogger("uvicorn.access")
+    access.addHandler(handler)
+    level, access.level = access.level, logging.INFO
+    try:
+        access.info('%s - "%s %s HTTP/%s" %d', "203.0.113.5:4711", "POST", f"/mcp/{SECRET}", "1.1", 200)
+    finally:
+        access.removeHandler(handler)
+        access.setLevel(level)
+    line = stream.getvalue()
+    assert SECRET not in line and '"POST /mcp/<secret> HTTP/1.1" 200' in line
