@@ -21,7 +21,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 from starlette.responses import JSONResponse
 
-from backend import mcp_server
+from backend import agent_runs, mcp_server
 from backend.evidence import EvidenceRecord
 from backend.orchestrator import ExecutionRun, RunStatus, StepResult, StepStatus
 
@@ -37,17 +37,18 @@ class World:
     def __init__(self, compile_delay=0.0, register=True):
         self.runs, self.evidence, self.compiled, self.started = {}, {}, [], []
         self.compile_delay, self.register = compile_delay, register
-        self.backend = mcp_server.Backend(user=lambda: (ORG, "Bearer t"), compile=self.compile,
+        self.backend = agent_runs.Backend(user=lambda: (ORG, "Bearer t"), compile=self.compile,
                                           start=self.start, runs=self.runs, evidence=self.evidence)
+        self.runner = agent_runs.Runner(self.backend)
 
     def compile(self, text, title, authorization):
         time.sleep(self.compile_delay)
         self.compiled.append((text, title, authorization))
         return [{"step_number": i, "description": t, "user_text": t} for i, t in enumerate(text.splitlines(), 1)]
 
-    async def start(self, steps, title, text, authorization):
+    async def start(self, steps, title, text, authorization, source):
         run_id = f"run-{len(self.started) + 1}"
-        self.started.append((run_id, steps, title, text, authorization))
+        self.started.append((run_id, steps, title, text, authorization, source))
         self.evidence[run_id] = EvidenceRecord(run_id, title, "mcp")
         if self.register:  # False: the run's browser is still starting, so it is not in runs yet
             run = ExecutionRun(run_id, "mcp-x", steps, title=title, org_id=ORG, script_text=text)
@@ -58,7 +59,7 @@ class World:
 
 def _session(world, fn):
     async def go():
-        async with create_connected_server_and_client_session(mcp_server.build(world.backend)) as s:
+        async with create_connected_server_and_client_session(mcp_server.build(world.runner)) as s:
             return await fn(s)
     return asyncio.run(go())
 
@@ -97,8 +98,8 @@ def test_a_test_starts_with_the_compiled_steps_in_testrobins_browser():
     err, text = _session(w, lambda s: _call(s, "run_test", steps=f"\n {OPEN} \n\nClick 'More'\n", title="Demo"))
     assert not err and "run-1" in text and "get_test_result" in text
     assert w.compiled == [(f"{OPEN}\nClick 'More'", "Demo", "Bearer t")]
-    run_id, steps, title, script, authorization = w.started[0]
-    assert (title, script, authorization) == ("Demo", f"{OPEN}\nClick 'More'", "Bearer t")
+    run_id, steps, title, script, authorization, source = w.started[0]
+    assert (title, script, authorization, source) == ("Demo", f"{OPEN}\nClick 'More'", "Bearer t", "mcp")
     assert [s["user_text"] for s in steps] == [OPEN, "Click 'More'"]
 
 
@@ -157,7 +158,7 @@ def test_two_simultaneous_starts_start_one_test():
 
 
 def test_preparing_the_steps_too_long_is_refused_in_time(monkeypatch):
-    monkeypatch.setattr(mcp_server, "COMPILE_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(agent_runs, "COMPILE_TIMEOUT_S", 0.1)
     w = World(compile_delay=1.0)
 
     async def go(s):  # timed inside the session: asyncio.run later waits for the stray thread
@@ -170,7 +171,7 @@ def test_preparing_the_steps_too_long_is_refused_in_time(monkeypatch):
 
 def test_the_preparation_limit_keeps_a_start_under_30_seconds():
     # REQ-063 clause 3: a start answers within 30 s; the rest of the start takes well under 5 s.
-    assert isinstance(mcp_server.COMPILE_TIMEOUT_S, (int, float)) and 0 < mcp_server.COMPILE_TIMEOUT_S <= 25
+    assert isinstance(agent_runs.COMPILE_TIMEOUT_S, (int, float)) and 0 < agent_runs.COMPILE_TIMEOUT_S <= 25
 
 
 def test_a_test_whose_browser_is_starting_is_pending_and_counts_as_running():
@@ -280,7 +281,7 @@ def _http(app, fn):
 @pytest.fixture
 def mounted():
     w, inner, emails = World(), Inner(), []
-    app = mcp_server.mount(inner, lambda email: emails.append(email) or w.backend,
+    app = mcp_server.mount(inner, lambda email: emails.append(email) or w.runner,
                            secret=SECRET, email=EMAIL)
     yield w, inner, app, emails
     access = logging.getLogger("uvicorn.access")
@@ -445,3 +446,25 @@ def test_the_architecture_page_explains_the_mcp_server_without_its_address(page)
         assert phrase in section
     assert "/mcp" not in html and "TESTROBIN_MCP" not in html and "9robots" not in html.lower()
     assert html.index('id="state"') < html.index('id="mcp"') < html.index('id="implementation"')
+
+
+def test_the_secret_reaches_no_server_log_line_even_at_debug_level(mounted):
+    # The test's own HTTP client logs the address it calls; that is not the server.
+    w, _, app, _ = mounted
+    records = []
+    handler = logging.Handler(level=logging.DEBUG)
+    handler.emit = records.append
+    root, level = logging.getLogger(), logging.getLogger().level
+    root.addHandler(handler)
+    root.setLevel(logging.DEBUG)
+    try:
+        async def go(c):
+            for body in (_rpc("tools/list"), _rpc("tools/call", {"name": "run_test", "arguments": {"steps": OPEN}})):
+                await c.post(f"/mcp/{SECRET}", headers=H, json=body)
+        _http(app, go)
+    finally:
+        root.removeHandler(handler)
+        root.setLevel(level)
+    server = [r for r in records if not r.name.startswith(("httpx", "httpcore"))]
+    assert server and not any(SECRET in r.getMessage() for r in server)
+    assert w.started  # the calls really ran

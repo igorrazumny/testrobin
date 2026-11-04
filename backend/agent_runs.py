@@ -1,0 +1,215 @@
+"""REQ-063 / REQ-064: what TestRobin's MCP server and A2A agent share.
+
+One Runner per user serves both ways in, so one test runs at a time across MCP and
+A2A together. It starts a test the way the dashboard does (compile the plain-English
+steps, then a headless run) and reads a run back as short text. The engine is reached
+through an injected Backend, so this module never imports backend.main (which is not
+importable under test); main_backend() wires the real one, lazily, for backend/asgi.py.
+"""
+import asyncio
+import uuid
+from dataclasses import dataclass
+from typing import Awaitable, Callable
+
+from backend.orchestrator import run_status_is_terminal
+
+APP_URL = "https://app.testrobin.ai"
+MAX_STEPS = 30
+COMPILE_TIMEOUT_S = 25  # so a start answers within 30 s (REQ-063 clause 3, REQ-064 clause 2)
+STOP_WAIT_S = 180       # how long a cancel waits for a starting run to appear, then gives up
+
+
+class Refused(Exception):
+    """A test TestRobin will not start; the message says why, in plain words."""
+
+
+@dataclass
+class Backend:
+    """What the runner needs from the app; main_backend() provides the real one."""
+    user: Callable[[], tuple]                           # -> (org id, "Bearer <token>") of the agents' user
+    compile: Callable[[str, str, str], list]            # (text, title, authorization) -> steps; blocks
+    start: Callable[..., Awaitable]                     # (steps, title, text, authorization, source) -> run id
+    runs: dict                                          # run id -> ExecutionRun (orchestrator.active_runs)
+    evidence: dict                                      # run id -> EvidenceRecord (evidence.active_evidence)
+
+
+@dataclass
+class View:
+    """A run as an agent sees it."""
+    status: str     # pending, running, completed, aborted or failed, as TestRobin reports it
+    text: str       # the short text an agent gets back
+    finished: bool
+    ran: bool       # False when TestRobin could not run the test (no browser, or the run crashed)
+
+
+def lines(text):
+    """The steps as the dashboard's compiler reads them: one per non-empty line."""
+    return [line.strip() for line in (text or "").splitlines() if line.strip()]
+
+
+def one_line(text):
+    return " ".join(str(text or "").split())
+
+
+def _value(status):
+    return getattr(status, "value", status)
+
+
+def describe(run):
+    """A run as short text: status, one line per step that has run, warnings, report."""
+    head = f"Test {run.run_id} ({one_line(run.title)}): {_value(run.status)}"
+    if run.status_message and _value(run.status) != "completed":
+        head += f". {one_line(run.status_message)}"
+    out = [head]
+    for r in list(run.results):
+        sent, data = r.action_sent or {}, r.result_data or {}
+        orig = run.steps[r.step_number - 1] if 0 < r.step_number <= len(run.steps or []) else {}
+        text = sent.get("user_text") or orig.get("user_text") or orig.get("description") or ""
+        note = one_line(data.get("step_summary") or r.error or "")
+        out.append(f"{r.step_number}. {_value(r.status)}: {one_line(text)}" + (f" ({note})" if note else ""))
+    for w in getattr(run, "warnings", None) or []:
+        out.append("Warning: " + one_line(w.get("text") if isinstance(w, dict) else w))
+    if run_status_is_terminal(run.status):
+        out.append(f"PDF evidence report: {APP_URL}/reports/{run.run_id}")
+    return "\n".join(out)
+
+
+class Runner:
+    """Starts, reads and stops the tests that AI agents hand TestRobin, one at a time."""
+
+    def __init__(self, backend: Backend):
+        self.backend = backend
+        self.started = {}          # run id -> org id, for the tests started through MCP or A2A
+        self._lock = asyncio.Lock()  # one start at a time, so two calls can't both pass busy()
+        self._stoppers = set()
+
+    def user(self):
+        return self.backend.user()
+
+    def busy(self):
+        for run in list(self.backend.runs.values()):
+            if getattr(run, "headless", False) and not run_status_is_terminal(run.status):
+                return True
+        for run_id in list(self.started):  # browser still starting: not in runs yet
+            record = self.backend.evidence.get(run_id)
+            if run_id not in self.backend.runs and record is not None and record.finished_at is None:
+                return True
+        return False
+
+    async def start(self, steps, title, source):
+        """Start a test from `source` ("mcp" or "a2a"); returns (run id, number of steps) or raises Refused."""
+        todo = lines(steps)
+        if not todo:
+            raise Refused("Refused: no steps. Send at least one step, one per line.")
+        if len(todo) > MAX_STEPS:
+            raise Refused(f"Refused: {len(todo)} steps; a test has at most {MAX_STEPS}. "
+                          "Split it into smaller tests.")
+        async with self._lock:
+            if self.busy():
+                raise Refused("Refused: a test is already running in TestRobin's browser, and one runs "
+                              "at a time. Ask for its result, and start this one when it has finished.")
+            org_id, authorization = self.backend.user()
+            text, name = "\n".join(todo), one_line(title) or f"{source.upper()} test ({len(todo)} steps)"
+            try:
+                compiled = await asyncio.wait_for(
+                    asyncio.to_thread(self.backend.compile, text, name, authorization), COMPILE_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                raise Refused(f"Refused: preparing the steps took longer than {COMPILE_TIMEOUT_S} s. "
+                              "Try again, or with fewer steps.") from None
+            run_id = await self.backend.start(compiled, name, text, authorization, source)
+            self.started[run_id] = org_id
+        return run_id, len(todo)
+
+    def view(self, run_id, org_id):
+        """The run as short text, or None when that user has no such test."""
+        run = self.backend.runs.get(run_id)
+        if run is not None:
+            if getattr(run, "org_id", None) != org_id:
+                return None
+            status = _value(run.status)
+            return View(status, describe(run), run_status_is_terminal(run.status), status != "failed")
+        if self.started.get(run_id) != org_id:
+            return None
+        record = self.backend.evidence.get(run_id)
+        if record is not None and record.finished_at is None:
+            return View("pending", f"Test {run_id}: pending. TestRobin's browser is starting; "
+                                   "ask again in a few seconds.", False, True)
+        return View("aborted", f"Test {run_id}: aborted before its first step: "
+                               "TestRobin's browser did not start.", True, False)
+
+    async def cancel(self, run_id):
+        """Stop a test as the dashboard's Stop does; a test still starting stops once it runs."""
+        run = self.backend.runs.get(run_id)
+        if run is not None:
+            run.abort_requested = True
+            return
+        task = asyncio.get_running_loop().create_task(self._stop_when_running(run_id))
+        self._stoppers.add(task)
+        task.add_done_callback(self._stoppers.discard)
+
+    async def _stop_when_running(self, run_id):
+        for _ in range(STOP_WAIT_S):
+            run = self.backend.runs.get(run_id)
+            if run is not None:
+                run.abort_requested = True
+                return
+            record = self.backend.evidence.get(run_id)
+            if record is None or record.finished_at is not None:
+                return
+            await asyncio.sleep(1)
+
+
+_RUNNERS = {}
+
+
+def shared_runner(email):  # pragma: no cover - wires backend.main, which tests can't import
+    """One Runner per user for the whole app: MCP and A2A share it, and so one-at-a-time."""
+    if email not in _RUNNERS:
+        _RUNNERS[email] = Runner(main_backend(email))
+    return _RUNNERS[email]
+
+
+def _reason(out):
+    if isinstance(out, dict):
+        return one_line(out.get("error") or out)
+    body = getattr(out, "body", None)  # a JSONResponse
+    return one_line(body.decode("utf-8", "replace") if isinstance(body, bytes) else out)
+
+
+def main_backend(email):  # pragma: no cover - wires backend.main, which tests can't import
+    """The real Backend: backend.main's own handlers, called the way the dashboard calls them."""
+    from backend import main as m
+    from backend.auth_local import create_access_token, get_current_user
+    from backend.db import get_db, use_db
+    from backend.db.queries import get_user_by_email
+
+    def user():
+        token = "Bearer dev"  # without a database every route uses the dev user
+        if use_db():
+            db = next(get_db())
+            try:
+                u = get_user_by_email(db, email)
+            finally:
+                db.close()
+            if u is None or not u.is_active:
+                raise RuntimeError("TestRobin's agent user is not set up; ask TestRobin's operator.")
+            token = "Bearer " + create_access_token(u.id, u.org_id, u.email, u.role)
+        return get_current_user(token).org_id, token  # the user every route resolves from it
+
+    def compile_steps(text, title, authorization):
+        out = m.compile_text(m.CompileTextRequest(text=text, title=title), authorization=authorization)
+        if isinstance(out, dict) and out.get("steps"):
+            return out["steps"]
+        raise RuntimeError(f"TestRobin could not prepare the steps: {_reason(out)}")
+
+    async def start(steps, title, text, authorization, source):
+        out = await m.start_run(m.StartRunRequest(
+            session_id=f"agent-{uuid.uuid4().hex[:12]}", steps=steps, title=title,
+            source_file=source, script_text=text,
+            headless=True), authorization=authorization)
+        if isinstance(out, dict) and out.get("run_id"):
+            return out["run_id"]
+        raise RuntimeError(f"TestRobin did not start the test: {_reason(out)}")
+
+    return Backend(user=user, compile=compile_steps, start=start,
+                   runs=m.active_runs, evidence=m.active_evidence)
