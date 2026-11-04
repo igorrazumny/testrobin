@@ -216,3 +216,20 @@ def test_new_load_balancer_is_created_with_the_chosen_subnets():
     assert '--subnets "${ALB_SUBNET_ARR[@]}"' in _SETUP
     assert "Subnets[].[AvailabilityZone,SubnetId]" in _SETUP
     assert "SUBNET_ARR[@]:0:2" not in _SETUP
+
+
+# --- make deploy-app ---
+
+
+def test_make_deploy_app_runs_the_fargate_script_from_a_clean_main_only():
+    # GR#18: deploys go through make. `make deploy` is the retired Cloud Run path.
+    root = _AWS.parents[1]
+    mk = (root / "Makefile").read_text(encoding="utf-8")
+    block = mk[mk.index("\ndeploy-app:"):]
+    block = block[:block.index("\n\n")]
+    assert 'if [ "$$BRANCH" != "main" ]' in block and 'git status --porcelain' in block
+    # -n prints the recipe without running any of it
+    r = subprocess.run(["make", "-n", "deploy-app", "ARGS=--build --spot"], cwd=root,
+                       capture_output=True, text=True, check=False)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.strip().splitlines()[-1] == "bash deploy/aws/deploy-fargate.sh --build --spot"
