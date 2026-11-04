@@ -427,3 +427,21 @@ def test_the_deploy_never_reads_the_mcp_secret_itself():
     assert "--with-decryption" not in block
     # the block runs after P is set and before the task definition is written
     assert _DEPLOY.index('P="arn:aws:ssm:') < _DEPLOY.index(_MCP_START) < _DEPLOY.index('cat > "$TASKDEF_JSON"')
+
+
+# --- the architecture page ---
+
+_PAGES = [Path(__file__).resolve().parents[2] / p / "index.html"
+          for p in ("dashboard/architecture", "website/public/architecture")]
+
+
+@pytest.mark.parametrize("page", _PAGES, ids=["architecture.testrobin.ai", "testrobin.ai-architecture"])
+def test_the_architecture_page_explains_the_mcp_server_without_its_address(page):
+    html = page.read_text(encoding="utf-8")
+    section = html[html.index('<section class="pd-section" id="mcp">'):]
+    section = section[:section.index("</section>")]
+    for phrase in ("Model Context Protocol (MCP)", "<strong>run_test</strong>", "<strong>get_test_result</strong>",
+                   "plain English", "PDF", "one at a time", "private"):
+        assert phrase in section
+    assert "/mcp" not in html and "TESTROBIN_MCP" not in html and "9robots" not in html.lower()
+    assert html.index('id="state"') < html.index('id="mcp"') < html.index('id="implementation"')

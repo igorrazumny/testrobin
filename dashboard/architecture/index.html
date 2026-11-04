@@ -190,6 +190,22 @@
         </p>
       </section>
 
+      <section class="pd-section" id="mcp">
+        <h2>AI agents &mdash; TestRobin as an MCP server</h2>
+        <p>
+          AI agents such as Claude can use TestRobin through the Model Context Protocol (MCP). TestRobin is an MCP
+          server with two tools. <strong>run_test</strong> takes a test in plain English, one action or check per
+          line, and runs it in TestRobin&rsquo;s own browser in the cloud. <strong>get_test_result</strong> returns each
+          step&rsquo;s verdict with TestRobin&rsquo;s observation and, once the test has finished, the address of its PDF
+          evidence report. An agent that has just changed a web application can ask TestRobin to test it and read
+          the evidence back.
+        </p>
+        <p>
+          These tests run in the same engine as the headless runs above, one at a time. Access is by a private
+          address; changing that address cuts off every earlier copy of it.
+        </p>
+      </section>
+
       <section class="pd-section" id="implementation">
         <h2>Implementation details</h2>
         <p>
