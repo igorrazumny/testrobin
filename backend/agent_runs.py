@@ -17,6 +17,8 @@ APP_URL = "https://app.testrobin.ai"
 MAX_STEPS = 30
 COMPILE_TIMEOUT_S = 25  # so a start answers within 30 s (REQ-063 clause 3, REQ-064 clause 2)
 STOP_WAIT_S = 180       # how long a cancel waits for a starting run to appear, then gives up
+BUSY = ("Refused: a test is already running in TestRobin's browser, and one runs at a time. "
+        "Ask for its result, and start this one when it has finished.")
 
 
 class Refused(Exception):
@@ -31,6 +33,7 @@ class Backend:
     start: Callable[..., Awaitable]                     # (steps, title, text, authorization, source) -> run id
     runs: dict                                          # run id -> ExecutionRun (orchestrator.active_runs)
     evidence: dict                                      # run id -> EvidenceRecord (evidence.active_evidence)
+    reserved: Callable[[], bool]                        # a headless start, from any way in, holds the browser
 
 
 @dataclass
@@ -87,14 +90,12 @@ class Runner:
         return self.backend.user()
 
     def busy(self):
-        for run in list(self.backend.runs.values()):
-            if getattr(run, "headless", False) and not run_status_is_terminal(run.status):
-                return True
-        for run_id in list(self.started):  # browser still starting: not in runs yet
-            record = self.backend.evidence.get(run_id)
-            if run_id not in self.backend.runs and record is not None and record.finished_at is None:
-                return True
-        return False
+        """True while TestRobin's browser is taken: a headless start holds it, from any way in
+        (the dashboard's too, while its browser starts), or a headless run is still going."""
+        if self.backend.reserved():
+            return True
+        return any(getattr(run, "headless", False) and not run_status_is_terminal(run.status)
+                   for run in list(self.backend.runs.values()))
 
     async def start(self, steps, title, source):
         """Start a test from `source` ("mcp" or "a2a"); returns (run id, number of steps) or raises Refused."""
@@ -104,10 +105,11 @@ class Runner:
         if len(todo) > MAX_STEPS:
             raise Refused(f"Refused: {len(todo)} steps; a test has at most {MAX_STEPS}. "
                           "Split it into smaller tests.")
+        if self._lock.locked():  # another start is being prepared: refuse now, so no call waits
+            raise Refused(BUSY)
         async with self._lock:
             if self.busy():
-                raise Refused("Refused: a test is already running in TestRobin's browser, and one runs "
-                              "at a time. Ask for its result, and start this one when it has finished.")
+                raise Refused(BUSY)
             org_id, authorization = self.backend.user()
             text, name = "\n".join(todo), one_line(title) or f"{source.upper()} test ({len(todo)} steps)"
             try:
@@ -116,6 +118,10 @@ class Runner:
             except asyncio.TimeoutError:
                 raise Refused(f"Refused: preparing the steps took longer than {COMPILE_TIMEOUT_S} s. "
                               "Try again, or with fewer steps.") from None
+            # The dashboard may have started a headless test while the steps were prepared.
+            # From here to start_run creating its driver nothing awaits, so no other start slips in.
+            if self.busy():
+                raise Refused(BUSY)
             run_id = await self.backend.start(compiled, name, text, authorization, source)
             self.started[run_id] = org_id
         return run_id, len(todo)
@@ -178,6 +184,7 @@ def _reason(out):
 
 def main_backend(email):  # pragma: no cover - wires backend.main, which tests can't import
     """The real Backend: backend.main's own handlers, called the way the dashboard calls them."""
+    from backend import headless_driver
     from backend import main as m
     from backend.auth_local import create_access_token, get_current_user
     from backend.db import get_db, use_db
@@ -212,4 +219,5 @@ def main_backend(email):  # pragma: no cover - wires backend.main, which tests c
         raise RuntimeError(f"TestRobin did not start the test: {_reason(out)}")
 
     return Backend(user=user, compile=compile_steps, start=start,
-                   runs=m.active_runs, evidence=m.active_evidence)
+                   runs=m.active_runs, evidence=m.active_evidence,
+                   reserved=lambda: bool(headless_driver.RESERVED))

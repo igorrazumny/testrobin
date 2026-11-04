@@ -23,7 +23,7 @@ from starlette.responses import JSONResponse
 
 from backend import agent_runs, mcp_server
 from backend.evidence import EvidenceRecord
-from backend.orchestrator import ExecutionRun, RunStatus, StepResult, StepStatus
+from backend.orchestrator import ExecutionRun, RunStatus, StepResult, StepStatus, run_status_is_terminal
 
 ORG = "org-1"
 SECRET = "Gq8x0_Zr2-LwQ7mN4kV9pT1sY6uB3dHc5eFa"  # 36 URL-safe characters, made up
@@ -37,9 +37,23 @@ class World:
     def __init__(self, compile_delay=0.0, register=True):
         self.runs, self.evidence, self.compiled, self.started = {}, {}, [], []
         self.compile_delay, self.register = compile_delay, register
+        self.dashboard = set()  # headless starts from the dashboard whose browser is starting
         self.backend = agent_runs.Backend(user=lambda: (ORG, "Bearer t"), compile=self.compile,
-                                          start=self.start, runs=self.runs, evidence=self.evidence)
+                                          start=self.start, runs=self.runs, evidence=self.evidence,
+                                          reserved=self.reserved)
         self.runner = agent_runs.Runner(self.backend)
+
+    def reserved(self):
+        """As headless_driver.RESERVED: a headless start holds the browser until its run is over."""
+        if self.dashboard:
+            return True
+        for run_id, *_ in self.started:
+            run, record = self.runs.get(run_id), self.evidence.get(run_id)
+            over = ((run is not None and run_status_is_terminal(run.status))
+                    or (record is not None and record.finished_at is not None))
+            if not over:
+                return True
+        return False
 
     def compile(self, text, title, authorization):
         time.sleep(self.compile_delay)
@@ -190,6 +204,71 @@ def test_a_test_whose_browser_is_starting_is_pending_and_counts_as_running():
     assert second[0] and "already running" in second[1]
     assert not failed[0] and "aborted before its first step" in failed[1]
     assert not third[0]
+
+
+# --- One browser across every way in, and no start waits past its limit ---
+
+
+def test_a_dashboard_test_whose_browser_is_starting_blocks_an_agent_test():
+    # the dashboard's headless start holds the browser before its run appears in runs.
+    w = World()
+    w.dashboard.add("dash-1")
+
+    async def go(s):
+        refused = await _call(s, "run_test", steps=OPEN)
+        w.dashboard.clear()  # its run is over
+        return refused, await _call(s, "run_test", steps=OPEN)
+    refused, later = _session(w, go)
+    assert refused[0] and "already running" in refused[1]
+    assert not later[0] and [r[0] for r in w.started] == ["run-1"]
+
+
+def test_a_dashboard_test_started_while_the_steps_are_prepared_is_seen_before_starting():
+    # the check is repeated after the (slow) preparation, right before the start.
+    w = World(compile_delay=0.4)
+
+    async def go(s):
+        call = asyncio.create_task(_call(s, "run_test", steps=OPEN))
+        await asyncio.sleep(0.15)
+        w.dashboard.add("dash-1")  # the dashboard starts a headless test meanwhile
+        return await call
+    err, text = _session(w, go)
+    assert err and "already running" in text
+    assert len(w.compiled) == 1 and w.started == []  # prepared, but no second browser
+
+
+def test_a_second_start_while_one_is_prepared_is_refused_at_once(monkeypatch):
+    # no call waits for another's preparation, so each answers within its own limit.
+    monkeypatch.setattr(agent_runs, "COMPILE_TIMEOUT_S", 0.3)
+    w = World(compile_delay=0.6)
+
+    async def timed(s, delay):
+        await asyncio.sleep(delay)
+        began = time.monotonic()
+        err, text = await _call(s, "run_test", steps=OPEN)
+        return err, text, time.monotonic() - began
+
+    async def go(s):
+        return await asyncio.gather(timed(s, 0), timed(s, 0.05))
+    (err1, text1, took1), (err2, text2, took2) = _session(w, go)
+    assert err1 and "took longer than" in text1 and took1 < 0.55
+    assert err2 and "already running" in text2 and took2 < 0.15
+    assert len(w.compiled) <= 1 and w.started == []
+
+
+def test_a_real_driver_holds_the_browser_from_creation_until_stopped():
+    from backend import headless_driver
+    d = headless_driver.HeadlessDriver(run_id="reserve-check")
+    assert d in headless_driver.RESERVED
+    asyncio.run(d.stop())
+    assert d not in headless_driver.RESERVED
+    asyncio.run(d.stop())  # stopping twice stays a clean no-op
+    assert d not in headless_driver.RESERVED
+
+
+def test_the_app_counts_the_real_drivers():
+    import inspect
+    assert "reserved=lambda: bool(headless_driver.RESERVED)" in inspect.getsource(agent_runs.main_backend)
 
 
 def test_the_result_while_running_and_once_finished():

@@ -203,6 +203,14 @@ _SCROLL_JS = """
 """
 
 
+# REQ-063/064: a headless start reserves TestRobin's one browser from the
+# moment its driver exists until the driver is stopped, whichever way in started it (the
+# dashboard, MCP or A2A). main.start_run creates the driver before anything awaits and its
+# run's teardown always stops it. backend.agent_runs reads this so an agent never starts a
+# second browser while one is starting or running.
+RESERVED: set = set()
+
+
 class HeadlessDriver:
     """Server-side Playwright transport satisfying the extension's ws contract.
 
@@ -235,6 +243,7 @@ class HeadlessDriver:
         # teardown mid-dialog can cancel them instead of leaking a task that
         # acts on a closing Playwright context.
         self._bg_tasks: set = set()
+        RESERVED.add(self)
 
     async def start(self):
         # Imported lazily so this module is importable (and unit-testable with a
@@ -279,6 +288,12 @@ class HeadlessDriver:
         return self
 
     async def stop(self):
+        try:
+            await self._stop()
+        finally:  # the browser is free again, even if the teardown was cancelled
+            RESERVED.discard(self)
+
+    async def _stop(self):
         # REQ-586: cancel any pending dialog-dismiss tasks FIRST so a
         # teardown mid-dialog can't leave a task acting on a closing context.
         for t in list(self._bg_tasks):
