@@ -1,11 +1,12 @@
 // The footer on every page, as on 9robots.ai: a light gray band with the site's
 // links (REQ-593, Look clause; styles in app/site.css). No company or legal text:
-// that waits for a decision on the legal and privacy notices.
+// the Privacy page (REQ-593, Privacy page clause, 2026-11-04) holds it, linked here.
 const links = [
   { href: "/", label: "Home" },
   { href: "/documentation/", label: "Documentation" },
   { href: "/architecture/", label: "Architecture" },
   { href: "/contact/", label: "Contact" },
+  { href: "/privacy/", label: "Privacy" },
   { href: "https://app.testrobin.ai", label: "Log in" },
 ];
 

@@ -61,7 +61,7 @@ def test_indexable_metadata():
     assert (_W / "app/robots.ts").exists() and (_W / "app/sitemap.ts").exists()
 
 
-_PUBLIC_PAGES = ("/", "/documentation/", "/contact/", "/architecture/")
+_PUBLIC_PAGES = ("/", "/documentation/", "/contact/", "/architecture/", "/privacy/")
 
 
 def test_each_public_page_has_its_own_canonical_address_and_open_graph():
