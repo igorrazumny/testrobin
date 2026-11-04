@@ -377,48 +377,51 @@ def test_the_secret_never_reaches_the_access_log(mounted):
 # --- the deploy ---
 
 _DEPLOY = (Path(__file__).resolve().parents[2] / "deploy" / "aws" / "deploy-fargate.sh").read_text(encoding="utf-8")
-_MCP_START, _MCP_END = "# --- MCP settings (REQ-063) ---", "# --- end MCP settings ---"
+_MCP_START, _MCP_END = "# --- MCP and A2A settings (REQ-063, REQ-064) ---", "# --- end MCP and A2A settings ---"
 _P = "arn:aws:ssm:us-east-2:123456789012:parameter/testrobin"
+_PARAM = {"secret": "TESTROBIN_MCP_SECRET", "key": "TESTROBIN_A2A_KEY", "email": "TESTROBIN_MCP_USER_EMAIL"}
 
 
-def _mcp_settings(found, fail=False):
-    """Run deploy-fargate.sh's own MCP block against a stand-in aws that finds `found` parameters."""
+def agent_settings(*found, fail=False):
+    """Run deploy-fargate.sh's own MCP and A2A block against a stand-in aws that finds `found`."""
     block = _DEPLOY[_DEPLOY.index(_MCP_START):_DEPLOY.index(_MCP_END)]
-    fake = 'aws() { echo "CALL: $*" >&2; [ -z "$FAKE_FAIL" ] || return 254; echo "$FAKE_FOUND"; }\n'
+    fake = 'aws() { echo "CALL: $*" >&2; [ -z "$FAKE_FAIL" ] || return 254; printf "%s\\n" "$FAKE_FOUND"; }\n'
     prog = ('die() { echo "FATAL: $*" >&2; exit 1; }\nPROJECT=testrobin; REGION=us-east-2\n'
-            f'P="{_P}"\n' + fake + block + '\nprintf "SECRETS<<%s>>" "$MCP_SECRETS"\n')
-    env = dict(os.environ, FAKE_FOUND=str(found), FAKE_FAIL="1" if fail else "")
+            f'P="{_P}"\n' + fake + block + '\nprintf "SECRETS<<%s>>" "$AGENT_SECRETS"\n')
+    names = "\t".join(f"/testrobin/{_PARAM[f]}" for f in found)  # AWS lists them tab-separated
+    env = dict(os.environ, FAKE_FOUND=names, FAKE_FAIL="1" if fail else "")
     return subprocess.run(["bash", "-c", prog], capture_output=True, text=True, env=env, check=False)
 
 
-def _secrets(r):
-    return r.stdout.split("SECRETS<<", 1)[1].rsplit(">>", 1)[0]
+def task_settings(r):
+    """The task definition's secrets list, as the heredoc writes it after MOONSHOT_API_KEY."""
+    added = r.stdout.split("SECRETS<<", 1)[1].rsplit(">>", 1)[0]
+    return [d["name"] for d in json.loads('[{"name": "MOONSHOT_API_KEY", "valueFrom": "x"}' + added + "]")[1:]]
 
 
 def test_the_deploy_leaves_mcp_off_when_ssm_has_no_secret():
-    r = _mcp_settings(0)
+    r = agent_settings()
     assert r.returncode == 0, r.stderr
-    assert "MCP: off (no /testrobin/TESTROBIN_MCP_SECRET in SSM)" in r.stdout and _secrets(r) == ""
+    assert "MCP: off (no /testrobin/TESTROBIN_MCP_SECRET in SSM)" in r.stdout and task_settings(r) == []
     call = [line for line in r.stderr.splitlines() if line.startswith("CALL: ")]
-    assert call == ["CALL: ssm get-parameters --names /testrobin/TESTROBIN_MCP_SECRET "
-                    "/testrobin/TESTROBIN_MCP_USER_EMAIL --region us-east-2 --query length(Parameters) --output text"]
+    assert call == ["CALL: ssm get-parameters --names /testrobin/TESTROBIN_MCP_SECRET /testrobin/TESTROBIN_A2A_KEY "
+                    "/testrobin/TESTROBIN_MCP_USER_EMAIL --region us-east-2 --query Parameters[].Name --output text"]
 
 
 def test_the_deploy_gives_the_task_both_mcp_settings_from_ssm():
-    r = _mcp_settings(2)
+    r = agent_settings("email", "secret")  # in any order
     assert r.returncode == 0, r.stderr
-    assert "MCP: on" in r.stdout
-    # the task definition's secrets list, as the heredoc writes it
-    listed = json.loads('[{"name": "MOONSHOT_API_KEY", "valueFrom": "x"}' + _secrets(r) + "]")
-    assert listed[1:] == [{"name": "TESTROBIN_MCP_SECRET", "valueFrom": f"{_P}/TESTROBIN_MCP_SECRET"},
-                          {"name": "TESTROBIN_MCP_USER_EMAIL", "valueFrom": f"{_P}/TESTROBIN_MCP_USER_EMAIL"}]
-    assert '{"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${MCP_SECRETS}\n    ],' in _DEPLOY
+    assert "MCP: on" in r.stdout and "A2A: off" in r.stdout
+    assert task_settings(r) == ["TESTROBIN_MCP_SECRET", "TESTROBIN_MCP_USER_EMAIL"]
+    assert f'{{"name": "TESTROBIN_MCP_SECRET", "valueFrom": "{_P}/TESTROBIN_MCP_SECRET"}}' in r.stdout
+    assert '{"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${AGENT_SECRETS}\n    ],' in _DEPLOY
 
 
 def test_one_mcp_setting_without_the_other_stops_the_deploy():
-    for found, why in ((1, "only one of /testrobin/TESTROBIN_MCP_SECRET and /testrobin/TESTROBIN_MCP_USER_EMAIL"),
-                       (0, "could not read the MCP parameters from SSM")):
-        r = _mcp_settings(found, fail=why.startswith("could"))
+    for found, fail, why in ((("secret",), False, "but not /testrobin/TESTROBIN_MCP_USER_EMAIL"),
+                             (("email",), False, "but neither /testrobin/TESTROBIN_MCP_SECRET nor"),
+                             ((), True, "could not read the MCP and A2A parameters from SSM")):
+        r = agent_settings(*found, fail=fail)
         assert r.returncode == 1 and why in r.stderr, r.stdout + r.stderr
         assert "SECRETS<<" not in r.stdout
 

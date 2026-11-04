@@ -74,6 +74,13 @@ deploy-app:
 	@if [ -n "$$(git status --porcelain)" ]; then echo "ERROR: Working directory not clean. Commit or stash changes first."; exit 1; fi
 	bash deploy/aws/deploy-fargate.sh $(ARGS)
 
+# REQ-064: the release agent hands TestRobin a test through A2A and follows it. The key comes
+# from SSM into the environment, never the command line. ARGS passes the script's options,
+# e.g. make a2a-release-check ARGS="--steps my-test.txt"
+a2a-release-check:
+	@TESTROBIN_A2A_KEY="$$(aws ssm get-parameter --name /testrobin/TESTROBIN_A2A_KEY --with-decryption --region us-east-2 --query Parameter.Value --output text)" \
+	  .venv/bin/python scripts/a2a_release_agent.py $(ARGS)
+
 # REQ-592 criterion 4: app.testrobin.ai -> the current load balancer over HTTPS, verified.
 # A new public name: run only with authorization. Way back: make setup-app-domain ARGS=--remove
 setup-app-domain:

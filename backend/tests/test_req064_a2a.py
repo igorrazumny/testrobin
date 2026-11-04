@@ -281,3 +281,101 @@ def test_the_key_never_reaches_the_logs():
         root.removeHandler(handler)
         root.setLevel(level)
     assert records and not any(KEY in r.getMessage() for r in records)
+
+
+# --- the deploy ---
+
+from backend.tests.test_req063_mcp import agent_settings, task_settings  # noqa: E402
+
+
+def test_the_deploy_gives_the_task_the_a2a_key_with_the_user():
+    r = agent_settings("key", "email")
+    assert r.returncode == 0, r.stderr
+    assert "A2A: on (key /testrobin/TESTROBIN_A2A_KEY)" in r.stdout and "MCP: off" in r.stdout
+    assert task_settings(r) == ["TESTROBIN_A2A_KEY", "TESTROBIN_MCP_USER_EMAIL"]
+    both = agent_settings("email", "key", "secret")
+    assert both.returncode == 0 and "MCP: on" in both.stdout and "A2A: on" in both.stdout
+    assert task_settings(both) == ["TESTROBIN_MCP_SECRET", "TESTROBIN_A2A_KEY", "TESTROBIN_MCP_USER_EMAIL"]
+
+
+def test_the_a2a_key_without_the_user_stops_the_deploy():
+    r = agent_settings("key")
+    assert r.returncode == 1 and "but not /testrobin/TESTROBIN_MCP_USER_EMAIL" in r.stderr
+    assert "SECRETS<<" not in r.stdout
+
+
+# --- the release agent ---
+
+import importlib.util  # noqa: E402
+import subprocess  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+_ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("a2a_release_agent", _ROOT / "scripts" / "a2a_release_agent.py")
+release_agent = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(release_agent)
+
+
+def _release(world, finish):
+    """Run the release agent in-process against mount(); `finish(run)` plays TestRobin's part."""
+    app, said = _mount(world), []
+
+    async def go():
+        async def testrobin():
+            while "run-1" not in world.runs:
+                await asyncio.sleep(0.01)
+            finish(world.runs["run-1"])
+        helper = asyncio.create_task(testrobin())
+        code = await release_agent.run(BASE, release_agent.DEMO_TEST, KEY, timeout_s=10, poll_s=0.02,
+                                       transport=httpx.ASGITransport(app=app), out=said.append)
+        await helper
+        return code
+    return asyncio.run(go()), said
+
+
+def _finish(*verdicts):
+    def finish(run):
+        for n, v in enumerate(verdicts, 1):
+            run.results.append(_step(n, StepStatus.PASSED if v else StepStatus.FAILED, f"step {n}",
+                                     summary="done" if v else "", error=None if v else "not there"))
+        run.status = RunStatus.COMPLETED
+    return finish
+
+
+def test_the_release_agent_finds_testrobin_hands_it_a_test_and_follows_it():
+    w = World()
+    code, said = _release(w, _finish(True, True, True, True, True))
+    assert code == 0
+    assert said[0] == f"Found TestRobin at {BASE}/a2a (A2A 1.0): Run a UI test"
+    assert said[1].startswith("Task ") and "TASK_STATE_WORKING: Started TestRobin test run-1 (5 steps)" in said[1]
+    assert "5. passed: step 5 (done)" in "\n".join(said) and f"{BASE}/reports/run-1" in "\n".join(said)
+    assert said[-1] == "Release check: PASSED (TASK_STATE_COMPLETED, 5 of 5 steps passed)"
+    assert w.started[0][3] == release_agent.DEMO_TEST and w.started[0][5] == "a2a"
+
+
+def test_the_release_agent_exits_1_when_a_step_fails():
+    code, said = _release(World(), _finish(True, False))
+    assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_COMPLETED, 1 of 2 steps passed)"
+
+
+def test_the_release_agent_needs_the_key(monkeypatch, capsys):
+    monkeypatch.delenv("TESTROBIN_A2A_KEY", raising=False)
+    assert release_agent.main([]) == 2 and "TESTROBIN_A2A_KEY is not set" in capsys.readouterr().err
+
+
+def test_make_a2a_release_check_reads_the_key_from_ssm_into_the_environment():
+    mk = (_ROOT / "Makefile").read_text(encoding="utf-8")
+    block = mk[mk.index("\na2a-release-check:"):]
+    block = block[:block.index("\n\n")]
+    assert 'TESTROBIN_A2A_KEY="$$(aws ssm get-parameter --name /testrobin/TESTROBIN_A2A_KEY --with-decryption' in block
+    r = subprocess.run(["make", "-n", "a2a-release-check", "ARGS=--steps t.txt"], cwd=_ROOT,
+                       capture_output=True, text=True, check=False)  # -n prints, runs nothing
+    assert r.returncode == 0 and r.stdout.strip().endswith(".venv/bin/python scripts/a2a_release_agent.py --steps t.txt")
+
+
+def test_the_release_agent_exits_1_when_the_run_crashes_after_passing_steps():
+    def crash(run):
+        run.results.append(_step(1, StepStatus.PASSED, "step 1", summary="done"))
+        run.status = RunStatus.FAILED
+    code, said = _release(World(), crash)
+    assert code == 1 and said[-1] == "Release check: NOT PASSED (TASK_STATE_FAILED, 1 of 1 steps passed)"
