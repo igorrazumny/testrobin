@@ -18,3 +18,7 @@ PyJWT==2.10.1
 # imports it inside start()), so a deploy that omits the browser is unaffected
 # unless a run sets headless=true (which the current UI never does).
 playwright==1.60.0
+# REQ-063: the official MCP Python SDK (approved 2026-11-04). 1.27.2 is the newest
+# release that fits fastapi 0.115.8 (starlette <0.46). Install it together with this
+# file: `pip install mcp` on its own upgrades starlette past FastAPI's limit.
+mcp==1.27.2
