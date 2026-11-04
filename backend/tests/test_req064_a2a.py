@@ -433,6 +433,6 @@ def test_the_architecture_page_draws_both_ways_in_and_an_a2a_task(page):
     assert 'role="img" aria-label="Sequence of an A2A task:' in sequence
     drawn = sequence[sequence.index("<rect", sequence.index('aria-label="Sequence')):]  # past the accessible name
     steps = ("reads the agent card", "sends the test", "task: working", "TestRobin runs it in its browser",
-             "task: completed", "with the step results and the PDF report")
+             "asks for the task", "task: completed", "with the step results and the PDF report")
     assert [drawn.index(s) for s in steps] == sorted(drawn.index(s) for s in steps), "the steps in order"
     assert "planned" not in (overview + detail + section).lower()
