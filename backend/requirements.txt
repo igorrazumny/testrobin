@@ -22,3 +22,7 @@ playwright==1.60.0
 # release that fits fastapi 0.115.8 (starlette <0.46). Install it together with this
 # file: `pip install mcp` on its own upgrades starlette past FastAPI's limit.
 mcp==1.27.2
+# REQ-064: the official A2A (Agent2Agent) Python SDK with its HTTP server routes (approved
+# 2026-11-04); it speaks A2A protocol 1.0. Fits fastapi 0.115.8 as pinned. On
+# Python 3.11 it brings 13 supporting packages (protobuf, google-api-core, google-auth, ...).
+a2a-sdk[http-server]==1.3.0
