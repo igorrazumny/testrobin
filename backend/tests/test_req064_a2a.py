@@ -401,3 +401,38 @@ def test_the_architecture_page_explains_both_ways_in_and_their_security(page):
         assert phrase in section, phrase
     for leak in ("/a2a", "/mcp", "TESTROBIN_", "9robots", "Bearer"):
         assert leak not in html, leak
+
+
+@pytest.mark.parametrize("page", _PAGES, ids=["architecture.testrobin.ai", "testrobin.ai-architecture"])
+def test_the_architecture_page_draws_both_ways_in_and_an_a2a_task(page):
+    # Clause 8 as amended 2026-11-04: a hero card, both diagrams, a comparison and a sequence.
+    html = page.read_text(encoding="utf-8")
+    assert '<a href="#agents" class="pd-card pd-card--wide" data-target="agents">' in html
+    at = html.index("arch-diagram--overview")
+    overview = html[at:html.index("</svg>", at)]
+    for label in (">AI assistant<", ">e.g. Claude · MCP: tools<", ">Other agents<", ">A2A: tasks<"):
+        assert label in overview, label
+    assert overview.count(">gets text + PDF<") == 2, "both agent entries get text and the same PDF back"
+    at = html.index("arch-diagram--detail")
+    detail = html[at:html.index("</section>", at)]
+    for label in (">AI assistant (e.g. Claude)<", ">MCP: tools<", ">Other agents<", ">A2A: tasks<",
+                  ">MCP server<", "Streamable HTTP<br>tools run_test, get_test_result<br>private address",
+                  ">A2A agent<", "public agent card<br>tasks over JSON-RPC (A2A 1.0)<br>key required",
+                  ">Agent runner<", ">one test at a time<", ">drives<", ">Step results as text<", ">to the caller<"):
+        assert label in detail, label
+    assert detail.index(">AI agents<") < detail.index("AWS edge <span"), "agents come in through the edge"
+    section = html[html.index('<section class="pd-section" id="agents">'):]
+    section = " ".join(section[:section.index("</section>")].split())  # as rendered: one space
+    compare = section[section.index('<div class="agents-compare">'):section.index('<p class="seq-label">')]
+    for phrase in ("<h4>MCP</h4>", "For AI assistants", "TestRobin is a tool", "The caller stays in charge",
+                   "Start the test, then read its result", "<h4>A2A</h4>", "For other agents", "TestRobin is an agent",
+                   "It takes the whole test as a task and works on it on its own",
+                   "It is found through its agent card", "The task is working, then completed, failed or canceled"):
+        assert phrase in compare, phrase
+    sequence = section[section.index('<div class="arch-sequence">'):section.index("<strong>Security.</strong>")]
+    assert 'role="img" aria-label="Sequence of an A2A task:' in sequence
+    drawn = sequence[sequence.index("<rect", sequence.index('aria-label="Sequence')):]  # past the accessible name
+    steps = ("reads the agent card", "sends the test", "task: working", "TestRobin runs it in its browser",
+             "task: completed", "with the step results and the PDF report")
+    assert [drawn.index(s) for s in steps] == sorted(drawn.index(s) for s in steps), "the steps in order"
+    assert "planned" not in (overview + detail + section).lower()

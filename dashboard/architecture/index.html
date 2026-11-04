@@ -11,7 +11,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Lato:wght@100;300;400;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/architecture/styles.css?v=5">
+  <link rel="stylesheet" href="/architecture/styles.css?v=6">
 </head>
 <body>
 <div class="container">
@@ -33,79 +33,97 @@
     </p>
 
     <!-- High-level overview diagram — VERBATIM design export (REQ-589, 2026-06-29): TestRobin as a client of the linked ColdVault box. -->
-    <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: TestRobin is a client of ColdVault. A user writes a plain-English test; inside the TestRobin engine on AWS an AI agent runs an ACT then VERIFY loop, driving a headless browser by vision against the target web app and producing a tamper-evident SHA-256 PDF evidence report; all inference routes to ColdVault confidential AI inference on Google Cloud Platform.">
-      <svg viewBox="0 8 800 248" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
-        <!-- User (external, left upper) -->
-        <rect x="24" y="44" width="150" height="60" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+    <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: TestRobin is a client of ColdVault. A user writes a plain-English test, an AI assistant such as Claude sends one through MCP, or another agent hands one over as a task through A2A; inside the TestRobin engine on AWS an AI agent runs an ACT then VERIFY loop, driving a headless browser by vision against the target web app and producing a tamper-evident SHA-256 PDF evidence report; an AI assistant or agent gets each step's result back as text, with the same report; all inference routes to ColdVault confidential AI inference on Google Cloud Platform.">
+      <svg viewBox="0 8 800 372" width="100%" style="display:block;height:auto;font-family:'Lato',sans-serif" aria-hidden="true" focusable="false">
+        <!-- User (external, left: the first way in) -->
+        <rect x="24" y="48" width="150" height="52" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
         <text x="99" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">User</text>
         <text x="99" y="87" text-anchor="middle" font-size="11" fill="#7a818c">writes test · gets PDF</text>
 
-        <!-- Target web app (external, left middle) -->
+        <!-- AI assistant (external, left: the second way in, MCP; gets text and the same PDF back) -->
         <rect x="24" y="108" width="150" height="60" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
-        <text x="99" y="134" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Target web app</text>
-        <text x="99" y="150" text-anchor="middle" font-size="11" fill="#7a818c">system under test</text>
+        <text x="99" y="128" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">AI assistant</text>
+        <text x="99" y="144" text-anchor="middle" font-size="11" fill="#7a818c">e.g. Claude · MCP: tools</text>
+        <text x="99" y="158" text-anchor="middle" font-size="11" fill="#7a818c">gets text + PDF</text>
+
+        <!-- Other agents (external, left: the third way in, A2A; gets text and the same PDF back) -->
+        <rect x="24" y="176" width="150" height="60" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="196" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Other agents</text>
+        <text x="99" y="212" text-anchor="middle" font-size="11" fill="#7a818c">A2A: tasks</text>
+        <text x="99" y="226" text-anchor="middle" font-size="11" fill="#7a818c">gets text + PDF</text>
+
+        <!-- Target web app (external, left) -->
+        <rect x="24" y="244" width="150" height="52" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="266" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Target web app</text>
+        <text x="99" y="283" text-anchor="middle" font-size="11" fill="#7a818c">system under test</text>
 
         <!-- Test Evidence (external, left lower) -->
-        <rect x="24" y="172" width="150" height="64" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
-        <text x="99" y="192" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Test Evidence</text>
-        <text x="99" y="207" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Report in PDF</text>
-        <text x="99" y="223" text-anchor="middle" font-size="9.5" fill="#7a818c">SHA-256 · tamper-evident</text>
+        <rect x="24" y="304" width="150" height="56" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="99" y="323" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Test Evidence</text>
+        <text x="99" y="338" text-anchor="middle" font-size="13.5" font-weight="700" fill="#000055">Report in PDF</text>
+        <text x="99" y="352" text-anchor="middle" font-size="9.5" fill="#7a818c">SHA-256 · tamper-evident</text>
 
         <!-- TestRobin container -->
-        <rect x="212" y="20" width="372" height="222" rx="14" fill="rgba(12,65,205,0.02)" stroke="rgb(157,180,234)" stroke-width="1.4"></rect>
+        <rect x="212" y="20" width="372" height="346" rx="14" fill="rgba(12,65,205,0.02)" stroke="rgb(157,180,234)" stroke-width="1.4"></rect>
         <text x="230" y="40" font-size="15" font-weight="700" fill="#000055">TestRobin</text>
         <text x="312" y="40" font-size="11" fill="#7a818c">on AWS platform</text>
 
-        <!-- Plain-English (top-left inside) -->
-        <rect x="230" y="48" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
-        <text x="305" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Test script</text>
-        <text x="305" y="90" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">in plain English</text>
+        <!-- Plain-English (left inside; all three ways in feed it) -->
+        <rect x="230" y="48" width="150" height="188" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Test script</text>
+        <text x="305" y="156" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">in plain English</text>
 
-        <!-- Headless (mid-left inside) -->
-        <rect x="230" y="112" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
-        <text x="305" y="134" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Headless browser</text>
-        <text x="305" y="151" text-anchor="middle" font-size="10.5" fill="#7a818c">Playwright · by sight</text>
+        <!-- Headless (lower inside) -->
+        <rect x="230" y="244" width="150" height="52" rx="9" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+        <text x="305" y="266" text-anchor="middle" font-size="14" font-weight="700" fill="#000055">Headless browser</text>
+        <text x="305" y="283" text-anchor="middle" font-size="10.5" fill="#7a818c">Playwright · by sight</text>
 
         <!-- AI Agent (hero, tall right) -->
-        <rect x="404" y="48" width="160" height="180" rx="12" fill="rgba(12,65,205,0.06)" stroke="rgb(157,180,234)" stroke-width="1.6"></rect>
-        <text x="484" y="132" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
-        <text x="484" y="154" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c41cd">Act → Verify</text>
-        <text x="484" y="172" text-anchor="middle" font-size="10.5" fill="#7a818c">vision only · no DOM/selectors</text>
+        <rect x="404" y="48" width="160" height="300" rx="12" fill="rgba(12,65,205,0.06)" stroke="rgb(157,180,234)" stroke-width="1.6"></rect>
+        <text x="484" y="190" text-anchor="middle" font-size="18" font-weight="700" fill="#000055">AI Agent</text>
+        <text x="484" y="212" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c41cd">Act → Verify</text>
+        <text x="484" y="230" text-anchor="middle" font-size="10.5" fill="#7a818c">vision only · no DOM/selectors</text>
 
-        <!-- Client — TestRobin -->
+        <!-- User — TestRobin -->
         <line x1="174" y1="74" x2="230" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
 
-        <!-- Plain-English — AI Agent -->
-        <line x1="380" y1="74" x2="404" y2="74" stroke="#0c41cd" stroke-width="1.4"></line>
-
-        <!-- AI Agent — Headless -->
-        <line x1="380" y1="138" x2="404" y2="138" stroke="#0c41cd" stroke-width="1.4"></line>
-
-        <!-- AI Agent — Test Evidence (external output) -->
-        <line x1="174" y1="204" x2="404" y2="204" stroke="#0c41cd" stroke-width="1.4"></line>
-
-        <!-- Headless — Target -->
+        <!-- AI assistant (MCP) — TestRobin -->
         <line x1="174" y1="138" x2="230" y2="138" stroke="#0c41cd" stroke-width="1.4"></line>
 
+        <!-- Other agents (A2A) — TestRobin -->
+        <line x1="174" y1="206" x2="230" y2="206" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- Plain-English — AI Agent -->
+        <line x1="380" y1="142" x2="404" y2="142" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — Headless -->
+        <line x1="380" y1="270" x2="404" y2="270" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- AI Agent — Test Evidence (external output) -->
+        <line x1="174" y1="332" x2="404" y2="332" stroke="#0c41cd" stroke-width="1.4"></line>
+
+        <!-- Headless — Target -->
+        <line x1="174" y1="270" x2="230" y2="270" stroke="#0c41cd" stroke-width="1.4"></line>
+
         <!-- AI Agent — ColdVault -->
-        <line x1="564" y1="138" x2="622" y2="138" stroke="#0c41cd" stroke-width="1.6"></line>
+        <line x1="564" y1="198" x2="622" y2="198" stroke="#0c41cd" stroke-width="1.6"></line>
 
         <!-- ColdVault (external, gray, narrower) -->
         <a class="cv-link" href="https://architecture.coldvault.ai" target="_blank" rel="noopener noreferrer">
-          <rect class="cv-box" x="622" y="20" width="135" height="222" rx="14" fill="#fafbfc" stroke="#d8dbe2" stroke-width="1.2"></rect>
-          <g transform="translate(642,86)"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></g>
-          <text x="664" y="100" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
-          <text x="689" y="136" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
-          <text x="689" y="152" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
+          <rect class="cv-box" x="622" y="20" width="135" height="346" rx="14" fill="#fafbfc" stroke="#d8dbe2" stroke-width="1.2"></rect>
+          <g transform="translate(642,145)"><rect x="0" y="7" width="14" height="10" rx="2" fill="#7a818c"></rect><path d="M2.5 7 V4 a4.5 4.5 0 0 1 9 0 V7" fill="none" stroke="#7a818c" stroke-width="1.6"></path></g>
+          <text x="664" y="159" font-size="16" font-weight="700" fill="#000055">ColdVault</text>
+          <text x="689" y="195" text-anchor="middle" font-size="10" fill="#7a818c">confidential AI inference</text>
+          <text x="689" y="211" text-anchor="middle" font-size="9.5" fill="#9aa3b2">on Google Cloud Platform</text>
           <!-- MUST stay before .cv-cta in source order: SVG paints in document order, so this
                button background needs to render BEHIND the text it surrounds on hover. -->
-          <g class="cv-hover-btn"><rect x="627" y="186" width="125" height="28" rx="7" fill="#e75a1e"></rect></g>
-          <text class="cv-cta" x="689" y="204" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
+          <g class="cv-hover-btn"><rect x="627" y="245" width="125" height="28" rx="7" fill="#e75a1e"></rect></g>
+          <text class="cv-cta" x="689" y="263" text-anchor="middle" font-size="11.5" font-weight="700" fill="#7a818c">View architecture →</text>
         </a>
       </svg>
     </div>
 
-    <!-- Hero cards — two key architecture properties -->
+    <!-- Hero cards — two key architecture properties, and the AI agents' two ways in -->
     <div class="pd-cards">
       <a href="#grounding" class="pd-card" data-target="grounding">
         <span class="pd-card-icon">
@@ -125,6 +143,17 @@
         <div class="pd-card-body">
           <h4 class="pd-card-title">Plain English in, qualified GxP report out</h4>
           <p class="pd-card-summary">A test is written in natural language; the AI runs the execution and produces a qualified, tamper-evident GxP evidence report (PDF).</p>
+        </div>
+        <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
+      </a>
+
+      <a href="#agents" class="pd-card pd-card--wide" data-target="agents">
+        <span class="pd-card-icon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+        </span>
+        <div class="pd-card-body">
+          <h4 class="pd-card-title">AI agents: MCP and A2A</h4>
+          <p class="pd-card-summary">An AI assistant such as Claude uses TestRobin as a tool through MCP; another agent hands it a whole test as a task through A2A. Both get each step&rsquo;s result as text and the PDF evidence report.</p>
         </div>
         <span class="pd-card-overlay" aria-hidden="true"><span class="pd-card-overlay-text">Click to read the section &rarr;</span></span>
       </a>
@@ -194,8 +223,8 @@
         <h2>AI agents: MCP and A2A</h2>
         <p>
           AI agents can use TestRobin in two ways. An AI assistant such as Claude uses it as a tool through the Model
-          Context Protocol (MCP): <strong>run_test</strong> takes a test in plain English, one action or check per line,
-          and runs it in TestRobin&rsquo;s own browser in the cloud; <strong>get_test_result</strong> returns each
+          Context Protocol (MCP): <code>run_test</code> takes a test in plain English, one action or check per line,
+          and runs it in TestRobin&rsquo;s own browser in the cloud; <code>get_test_result</code> returns each
           step&rsquo;s verdict with TestRobin&rsquo;s observation and, once the test has finished, the address of its PDF
           evidence report.
         </p>
@@ -210,6 +239,58 @@
         <p>
           Both ways in use the same engine as the headless runs above, one test at a time.
         </p>
+        <div class="agents-compare">
+          <div class="ac-col">
+            <h4>MCP</h4>
+            <ul>
+              <li>For AI assistants</li>
+              <li>TestRobin is a tool</li>
+              <li>The caller stays in charge</li>
+              <li>Start the test, then read its result</li>
+            </ul>
+          </div>
+          <div class="ac-col">
+            <h4>A2A</h4>
+            <ul>
+              <li>For other agents</li>
+              <li>TestRobin is an agent</li>
+              <li>It takes the whole test as a task and works on it on its own</li>
+              <li>It is found through its agent card</li>
+              <li>The task is working, then completed, failed or canceled</li>
+            </ul>
+          </div>
+        </div>
+        <p class="seq-label">An A2A task</p>
+        <div class="arch-sequence">
+          <svg viewBox="0 0 520 296" role="img" aria-label="Sequence of an A2A task: a release agent reads TestRobin&rsquo;s agent card and sends the test; TestRobin answers with the task, working; TestRobin runs the test in its browser; the task ends completed, with the step results and the PDF report." style="font-family:'Lato',sans-serif">
+            <rect x="20" y="10" width="180" height="40" rx="10" fill="#ffffff" stroke="#d8dbe2" stroke-width="1.2"></rect>
+            <text x="110" y="36" text-anchor="middle" font-size="16" font-weight="700" fill="#000055">Release agent</text>
+            <rect x="320" y="10" width="180" height="40" rx="10" fill="rgba(12,65,205,0.06)" stroke="rgb(157,180,234)" stroke-width="1.4"></rect>
+            <text x="410" y="36" text-anchor="middle" font-size="16" font-weight="700" fill="#000055">TestRobin</text>
+            <line x1="110" y1="50" x2="110" y2="290" stroke="#c3c9d6" stroke-width="1.2" stroke-dasharray="4 4"></line>
+            <line x1="410" y1="50" x2="410" y2="290" stroke="#c3c9d6" stroke-width="1.2" stroke-dasharray="4 4"></line>
+            <rect x="404" y="170" width="12" height="108" rx="2" fill="rgba(12,65,205,0.10)" stroke="rgb(157,180,234)" stroke-width="1"></rect>
+
+            <text x="260" y="82" text-anchor="middle" font-size="14.5" fill="#1a1a2e">1&#160;&#160;reads the agent card</text>
+            <line x1="110" y1="92" x2="402" y2="92" stroke="#0c41cd" stroke-width="1.4"></line>
+            <path d="M410 92 L400 87 L400 97 Z" fill="#0c41cd"></path>
+
+            <text x="260" y="124" text-anchor="middle" font-size="14.5" fill="#1a1a2e">2&#160;&#160;sends the test</text>
+            <line x1="110" y1="134" x2="402" y2="134" stroke="#0c41cd" stroke-width="1.4"></line>
+            <path d="M410 134 L400 129 L400 139 Z" fill="#0c41cd"></path>
+
+            <text x="260" y="166" text-anchor="middle" font-size="14.5" fill="#1a1a2e">3&#160;&#160;task: working</text>
+            <line x1="404" y1="176" x2="118" y2="176" stroke="#0c41cd" stroke-width="1.4" stroke-dasharray="5 4"></line>
+            <path d="M110 176 L120 171 L120 181 Z" fill="#0c41cd"></path>
+
+            <text x="396" y="219" text-anchor="end" font-size="14.5" fill="#555555">4&#160;&#160;TestRobin runs it in its browser</text>
+
+            <text x="260" y="246" text-anchor="middle" font-size="14.5" fill="#1a1a2e">5&#160;&#160;task: completed</text>
+            <text x="260" y="263" text-anchor="middle" font-size="13" fill="#555555">with the step results and the PDF report</text>
+            <line x1="404" y1="273" x2="118" y2="273" stroke="#0c41cd" stroke-width="1.4" stroke-dasharray="5 4"></line>
+            <path d="M110 273 L120 268 L120 278 Z" fill="#0c41cd"></path>
+          </svg>
+        </div>
         <p>
           <strong>Security.</strong> Who can call: holders of TestRobin&rsquo;s private MCP address or of its A2A key;
           changing either cuts off every old copy. What they can do: start, follow and cancel tests, and nothing else.
@@ -237,21 +318,34 @@
 
         <h3 class="pd-detail-head" style="text-align:center;margin:54px 0 24px;font-size:22px;font-weight:700;color:var(--navy);letter-spacing:-.01em">Detailed TestRobin topology</h3>
         <!-- Detailed topology — borderless vertical flow; fits the column, no horizontal scroll (REQ-589 redesign) -->
-        <div class="arch-diagram arch-diagram--detail" role="group" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS, then CloudFront caching with AWS WAF and AWS Shield protection, then an application load balancer (ALB) terminating TLS — reaching the client zone (user browser, dashboard, optional extension) and the single-container AWS Fargate platform (JWT auth, FastAPI backend, the centerpiece AI agent driving a headless Chromium browser by sight, and a Build and Ops row of ECR images, IAM access and CloudWatch); outputs a tamper-evident PDF evidence report; drives the external target web app under test; all model inference routes to the external ColdVault Platform; state persists in PostgreSQL and a trace store.">
+        <div class="arch-diagram arch-diagram--detail" role="group" aria-label="Detailed topology: public traffic enters the AWS edge — Route 53 DNS, then CloudFront caching with AWS WAF and AWS Shield protection, then an application load balancer (ALB) terminating TLS — reaching the client zone (user browser, dashboard, optional extension, and AI agents: an AI assistant such as Claude through MCP and other agents through A2A, through the same edge as the browser) and the single-container AWS Fargate platform (JWT auth, FastAPI backend, an MCP server with the tools run_test and get_test_result and an A2A agent with a public agent card and tasks over JSON-RPC, both feeding one agent runner that runs one test at a time and drives the centerpiece AI agent driving a headless Chromium browser by sight, and a Build and Ops row of ECR images, IAM access and CloudWatch); outputs step results as text to the caller and a tamper-evident PDF evidence report; drives the external target web app under test; all model inference routes to the external ColdVault Platform; state persists in PostgreSQL and a trace store.">
           <div style="max-width:1070px;margin:0 auto">
 
       <!-- client -->
-      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;align-items:center;gap:15px">
-        <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">User <span style="font-weight:400;color:#7a818c">browser-side</span></div>
-        <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">User Browser</span><span style="font-size:16px;color:#555;white-space:nowrap">dashboard</span></div>
+      <div style="background:#f7f8fa;border:1px solid #e6e8ee;border-radius:16px;padding:8px 16px;display:flex;flex-direction:column;gap:8px">
+        <div style="display:flex;align-items:center;gap:15px">
+          <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">User <span style="font-weight:400;color:#7a818c">browser-side</span></div>
+          <div style="flex:1;display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">User Browser</span><span style="font-size:16px;color:#555;white-space:nowrap">dashboard</span></div>
+            </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Test Dashboard</span></div>
+            </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Browser Extension</span></div>
+            </div>
           </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Test Dashboard</span></div>
-          </div>
-          <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
-            <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Browser Extension</span></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:15px">
+          <div style="flex-shrink:0;width:126px;font-size:15px;font-weight:700;color:#5b6b8a;white-space:nowrap">AI agents</div>
+          <div style="flex:1;display:grid;grid-template-columns:repeat(2,1fr);gap:8px">
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">AI assistant (e.g. Claude)</span><span style="font-size:16px;color:#555;white-space:nowrap">MCP: tools</span></div>
+            </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:7px 15px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Other agents</span><span style="font-size:16px;color:#555;white-space:nowrap">A2A: tasks</span></div>
+            </div>
           </div>
         </div>
       </div>
@@ -312,11 +406,33 @@
             <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
               <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">FastAPI Backend</span></div>
             </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;box-sizing:border-box">
+              <div style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">MCP server</div>
+              <div style="font-size:15px;color:#555;margin-top:2px;line-height:1.4">Streamable HTTP<br>tools run_test, get_test_result<br>private address</div>
+            </div>
+            <div style="background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;box-sizing:border-box">
+              <div style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap">A2A agent</div>
+              <div style="font-size:15px;color:#555;margin-top:2px;line-height:1.4">public agent card<br>tasks over JSON-RPC (A2A 1.0)<br>key required</div>
+            </div>
+            <div style="text-align:center;color:#0c41cd;font-size:18px;line-height:1">↓</div>
+            <div style="text-align:center;color:#0c41cd;font-size:18px;line-height:1">↓</div>
+            <div style="grid-column:1 / -1;background:#fff;border:1px solid #e6e8ee;border-radius:11px;padding:7px 13px;height:34px;box-sizing:border-box;display:flex;align-items:center">
+              <div style="display:flex;align-items:baseline;gap:12px;flex-wrap:wrap"><span style="font-size:17.5px;font-weight:700;color:#000055;white-space:nowrap;flex-shrink:0">Agent runner</span><span style="font-size:16px;color:#555;white-space:nowrap">one test at a time</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- the agent runner drives the execution loop -->
+        <div style="display:flex;align-items:center;margin-top:4px">
+          <div style="flex-shrink:0;width:156px"></div>
+          <div style="flex:1;position:relative;text-align:center;padding-right:15px">
+            <span style="color:#0c41cd;font-size:20px;line-height:1">↓</span>
+            <span style="position:absolute;left:calc(50% + 6px);top:50%;transform:translateY(-50%);font-size:14px;font-weight:700;color:#0c41cd;white-space:nowrap">drives</span>
           </div>
         </div>
 
         <!-- execution loop -->
-        <div style="margin-top:8px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px">
+        <div style="margin-top:4px;background:#fff;border:1px solid #e6e8ee;border-radius:14px;padding:9px 14px">
           <div style="font-size:15px;font-weight:700;color:#5b6b8a">Execution loop · the centerpiece</div>
           <div style="display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);column-gap:10px;row-gap:8px;align-items:center;margin-top:6px">
             <div style="grid-column:1;grid-row:1 / span 2;align-self:stretch;background:rgba(12,65,205,0.06);border:1.5px solid #0c41cd;border-radius:13px;padding:10px 16px;display:flex;flex-direction:column;justify-content:center">
@@ -356,9 +472,16 @@
             </div>
           </div>
         </div>
-        <!-- Right side: PDF report is an output · Target Web App is the system under test, not an output -->
+        <!-- Right side: step results and the PDF report are outputs · Target Web App is the system under test, not an output -->
         <div style="flex-shrink:0;width:294px;display:flex;flex-direction:column;gap:8px">
-          <div style="display:flex;align-items:center;gap:8px;margin-top:118px">
+          <div style="display:flex;align-items:center;gap:8px;margin-top:123px">
+            <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">→</div>
+            <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
+              <div style="font-size:17.5px;font-weight:700;color:#000055">Step results as text</div>
+              <div style="font-size:15px;color:#555;margin-top:2px">to the caller</div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;margin-top:134px">
             <div style="flex:1;min-width:24px;text-align:center;color:#0c41cd;font-size:20px;line-height:1">→</div>
             <div style="flex-shrink:0;width:242px;background:#fff;border:1px solid #e6e8ee;border-radius:12px;padding:8px 14px">
               <div style="font-size:17.5px;font-weight:700;color:#000055">PDF Test Evidence Report</div>
