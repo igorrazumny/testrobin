@@ -22,7 +22,7 @@ export default function SiteNav() {
       <div className="site-wrap masthead-row">
         <a href="/" aria-label="TestRobin — home" className="masthead-logo">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/img/logo.png" alt="TestRobin" />
+          <img src="/img/logo-nav.png" alt="TestRobin" width={652} height={132} />
         </a>
         <nav className="masthead-links" aria-label="Primary">
           {links.map((l) => (

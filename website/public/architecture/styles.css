@@ -233,14 +233,14 @@ details.detail-block>div{padding:0 20px 20px}
   height: var(--masthead-h);
 }
 .masthead-logo { display: block; flex-shrink: 0; }
+/* The logo is 43 px tall, and 39 px below 768 px, as on the family's other sites. Its image is cut
+   so the icon and the word fill the same share of the height. It is always shown at full
+   strength, here and in the footer: never faded, not changed when pointed at. */
 .masthead-logo img {
   display: block;
-  height: 40px;
+  height: 43px;
   width: auto;
-  opacity: 0.5;
-  transition: opacity 0.2s ease;
 }
-.masthead-logo:hover img { opacity: 1; }
 .masthead-links {
   display: flex;
   align-items: center;
@@ -304,7 +304,6 @@ details.detail-block>div{padding:0 20px 20px}
   display: block;
   height: 28px;
   width: auto;
-  opacity: 0.5;
 }
 .site-footer-brand p {
   margin: 10px 0 0;
@@ -323,8 +322,10 @@ details.detail-block>div{padding:0 20px 20px}
 }
 .site-footer-link:hover { color: var(--orange); text-decoration: none; }
 /* Below 768 px the logo and Log in share the first row and the page links take a
-   second, so nothing is squeezed; the app state sits under Log in. */
+   second, so nothing is squeezed (the logo never shrinks); Log in keeps 24 px from the logo. */
 @media (max-width: 767px) {
+  .masthead-logo { margin-right: 24px; }
+  .masthead-logo img { height: 39px; }
   .masthead-row {
     height: auto;
     flex-wrap: wrap;
@@ -348,5 +349,11 @@ details.detail-block>div{padding:0 20px 20px}
     margin-left: auto;
   }
   .site-footer-row { flex-direction: column; align-items: flex-start; }
+}
+/* On phones up to 480 px Log in is a little smaller and keeps at least 12 px from the logo, so
+   the logo and Log in share the first row down to 320 px. */
+@media (max-width: 480px) {
+  .masthead-logo { margin-right: 12px; }
+  .login-button { padding: 6px 12px; font-size: 15px; }
 }
 /* ==== masthead and footer: end ==== */

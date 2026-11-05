@@ -315,3 +315,80 @@ def test_lockfile_matches_the_manifest():
     root = json.loads(_read("package-lock.json"))["packages"][""]
     assert root.get("dependencies") == pkg.get("dependencies")
     assert root.get("devDependencies") == pkg.get("devDependencies")
+
+
+# --- the masthead logo (REQ-593, second amendment of 2026-11-05, point 1) ---
+
+_NAV_LOGO = _W / "public/img/logo-nav.png"
+_NINEROBOTS_MARK, _NINEROBOTS_WORD = 943 / 982, 660 / 982  # 9robots.ai's logo: the mark and the word's share of the height
+
+
+def _png_rgba_rows(path):
+    """Width, height, bytes per pixel and decoded rows of an 8-bit, non-interlaced RGB(A) PNG."""
+    import struct
+    import zlib
+    data, pos, idat = path.read_bytes(), 8, b""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            assert depth == 8 and ctype in (2, 6) and interlace == 0
+            bpp = 4 if ctype == 6 else 3
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + length
+    raw, stride, prev, rows = zlib.decompress(idat), width * bpp, bytearray(width * bpp), []
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a, b = (line[i - bpp] if i >= bpp else 0), prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 1: line[i] = (line[i] + a) & 255
+            elif kind == 2: line[i] = (line[i] + b) & 255
+            elif kind == 3: line[i] = (line[i] + (a + b) // 2) & 255
+            elif kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line))
+        prev = line
+    return width, height, bpp, rows
+
+
+def _logo_shares(path):
+    """Width, height, and the shares of the height taken by the whole mark and by the word, where the
+    word is everything right of the widest empty column gap (the gap between icon and word)."""
+    width, height, bpp, rows = _png_rgba_rows(path)
+    seen = lambda row, x: ((row[x * bpp + 3] if bpp == 4 else 255) > 24 and sum(row[x * bpp:x * bpp + 3]) < 3 * 245)
+    cols = [any(seen(row, x) for row in rows) for x in range(width)]
+    gaps, start = [], None
+    for x, c in enumerate(cols + [True]):
+        if not c and start is None:
+            start = x
+        elif c and start is not None:
+            gaps.append((x - start, x)); start = None
+    word_from = max(g for g in gaps if g[1] < width)[1]
+    mark = [y for y, row in enumerate(rows) if any(seen(row, x) for x in range(width))]
+    word = [y for y, row in enumerate(rows) if any(seen(row, x) for x in range(word_from, width))]
+    return width, height, (mark[-1] - mark[0] + 1) / height, (word[-1] - word[0] + 1) / height
+
+
+def test_the_masthead_logo_is_as_tall_as_9robots_ai_and_never_faded():
+    # As on glasshood.ai: the box is 43 px (39 px below 768 px), the image cut so the icon and the word fill
+    # 9robots.ai's shares of the height, and neither the masthead nor the footer logo is faded or changes
+    # when pointed at. Home, Contact and the architecture page use the same image.
+    css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert ".masthead-logo img { display: block; height: 43px; width: auto; }" in css
+    assert ".masthead-logo { margin-right: 24px; } .masthead-logo img { height: 39px; }" in css
+    rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+    logo_rules = [(sel.strip(), body) for sel, body in rules if "masthead-logo" in sel or "site-footer-brand" in sel]
+    assert logo_rules and all("opacity" not in body for _, body in logo_rules)
+    assert not any(":hover" in sel for sel, _ in logo_rules)
+    assert '<img src="/img/logo-nav.png" alt="TestRobin" width={652} height={132} />' in _read("components/SiteNav.tsx")
+    assert 'class="masthead-logo"><img src="/img/logo-nav.png" alt="TestRobin" width="652" height="132"></a>' in _read("public/architecture/index.html")
+    width, height, mark, word = _logo_shares(_NAV_LOGO)
+    assert (width, height) == (652, 132)
+    assert abs(mark - _NINEROBOTS_MARK) < 0.01, f"the mark fills {mark:.3f} of the logo, 9robots.ai's {_NINEROBOTS_MARK:.3f}"
+    assert abs(word - _NINEROBOTS_WORD) < 0.01, f"the word fills {word:.3f} of the logo, 9robots.ai's {_NINEROBOTS_WORD:.3f}"
