@@ -4,8 +4,12 @@ The real script runs against stand-ins for aws, curl and dig that keep a small w
 the Route 53 zone, Amplify's domain and the app's redirect rules. The aws stand-in behaves the
 way Amplify was measured to behave on preview.testrobin.ai (OPERATIONS.md §1d): it writes a
 name's record once when the name is added, overwrites a record of the type it wants (the apex A),
-is blocked by any other type, and on disconnect deletes only the records it wrote. Route 53
-change batches are applied atomically and refused like AWS refuses them. Nothing reaches AWS.
+is blocked by any other type, and on disconnect deletes only the records it wrote. Its domain is
+AVAILABLE once every connected name points at its hosting (FAKE_AVAILABLE_AFTER seconds later), and
+it refuses to update the domain before that (seen live 2026-11-05). Redirect rules work as Amplify
+documents them: a domain rule has no path and gets the request's path and query appended; a domain
+rule with a path is ignored without an error. Route 53 change batches are applied atomically and
+refused like AWS refuses them. Nothing reaches AWS.
 Time is a stand-in clock in a file: `date +%s` reads it, `sleep` advances it, and with FAKE_SLOW
 a failed request takes its whole -m limit. The curl stand-in can be an IPv6-first client
 (FAKE_PREFER_V6): without -4 it follows a name's AAAA record before its A record.
@@ -78,6 +82,15 @@ def amplify_writes(prefixes):  # once, when a name is added: overwrite its own t
 def domain(settings):
     return {"domainName": "testrobin.ai", "domainStatus": os.environ.get("FAKE_STATUS", "AWAITING_APP_CNAME"),
             "subDomains": [{"subDomainSetting": s, "dnsRecord": "%s CNAME %s" % (s["prefix"], DIST)} for s in settings]}
+def status():  # FAKE_STATUS, or as seen live: AVAILABLE once every connected name points at the hosting
+    if os.environ.get("FAKE_STATUS") or not dom: return os.environ.get("FAKE_STATUS")
+    at = lambda r: ((r.get("AliasTarget") or {}).get("DNSName") or r["ResourceRecords"][0]["Value"]).rstrip(".")
+    for p in (s["subDomainSetting"]["prefix"] for s in dom["subDomains"]):
+        if not any(r["Name"] == (p + "." if p else "") + "testrobin.ai." and r["Type"] in ("A", "CNAME") and at(r) == DIST for r in recs):
+            return "AWAITING_APP_CNAME"
+    ready = os.path.join(D, "ready_at")
+    if not os.path.exists(ready): open(ready, "w").write(str(now))
+    return "AVAILABLE" if now >= int(open(ready).read()) + int(os.environ.get("FAKE_AVAILABLE_AFTER", "0")) else "PENDING_DEPLOYMENT"
 DIST = "dfake.cloudfront.net"
 if cmd == "route53 list-hosted-zones-by-name": print("/hostedzone/ZTEST")
 elif cmd == "elbv2 describe-load-balancers": print("fake-alb.us-east-2.elb.amazonaws.com\tZALB")
@@ -85,9 +98,11 @@ elif cmd == "amplify list-apps": print("appx")
 elif cmd == "amplify get-app" and "--query" in a: print("appx.amplifyapp.com")
 elif cmd == "amplify get-app": print(json.dumps({"app": {"appId": "appx", "customRules": rules}}))
 elif cmd == "amplify update-app": wr("rules.json", file_arg("--custom-rules"))
-elif cmd == "amplify list-domain-associations": print(json.dumps(dom))
+elif cmd == "amplify list-domain-associations": print(json.dumps(dict(dom, domainStatus=status()) if dom else dom))
 elif cmd in ("amplify create-domain-association", "amplify update-domain-association"):
-    if cmd == "amplify update-domain-association": open(os.path.join(D, "t_apex"), "w").write(open(os.path.join(D, "clock")).read())
+    if cmd == "amplify update-domain-association":
+        if status() != "AVAILABLE": sys.exit("BadRequestException: You cannot update a domain association that is not AVAILABLE")
+        open(os.path.join(D, "t_apex"), "w").write(open(os.path.join(D, "clock")).read())
     settings = file_arg("--sub-domain-settings"); old = [s["subDomainSetting"]["prefix"] for s in (dom or {}).get("subDomains", [])]
     wr("domain.json", domain(settings)); amplify_writes([s["prefix"] for s in settings if s["prefix"] not in old])
 elif cmd == "amplify delete-domain-association":
@@ -136,8 +151,9 @@ def answer():
         if n > 0: return None
     late = os.environ.get("FAKE_REDIRECTS")  # Amplify turns redirects on only once the domain is active
     for r in rules if not (late == "never" or (late == "late" and not os.path.exists(os.path.join(D, "t_apex")))) else []:
-        src = r["source"].replace("<*>", "")
-        if ("%s://%s%s" % (scheme, host, path)).startswith(src): return (int(r["status"]), "", r["target"].replace("<*>", path[1:]))
+        src_host, slash, _ = r["source"].partition("://")[2].partition("/")  # a domain rule with a path is ignored
+        if r["source"].startswith("https://") and not slash and scheme == "https" and host == src_host.lower():
+            return (int(r["status"]), "", r["target"].rstrip("/") + path)
     if scheme == "http": return (301, "", "https://%s/" % host)
     return (200, "SITE")
 res = answer()
@@ -375,8 +391,8 @@ def test_a_failed_precondition_changes_nothing(tmp_path, case):
     elif case == "domain":
         domain = {"domainName": "testrobin.ai", "domainStatus": "AVAILABLE", "subDomains": [
             {"subDomainSetting": {"prefix": "shop", "branchName": "prod"}, "dnsRecord": "shop CNAME " + _DIST}]}
-    else:
-        rules = [{"source": "https://www.testrobin.ai/<*>", "target": "https://elsewhere.example/", "status": "302"}]
+    else:  # another working rule for www (a domain rule has no path)
+        rules = [{"source": "https://www.testrobin.ai", "target": "https://elsewhere.example/", "status": "302"}]
     _world(tmp_path, records=records, domain=domain, rules=rules)
     r = _run(tmp_path, **fake)
     assert r.returncode == 1, r.stdout
@@ -433,9 +449,9 @@ def test_make_target_runs_the_script_with_args():
     assert "switch-website-domain:\n\tbash deploy/aws/switch-website-domain.sh $(ARGS)" in makefile
 
 
-def test_redirects_that_amplify_turns_on_late_do_not_hold_up_the_move(tmp_path):
-    # Seen live 2026-11-05: AWAITING_APP_CNAME, and the hosting answered www and architecture with the
-    # site (200) for 9 minutes, because Amplify turns the redirects on only once its domain is active.
+def test_redirects_that_apply_late_do_not_hold_up_the_move(tmp_path):
+    # Seen live 2026-11-05: the hosting answered www and architecture with the site (200), not the
+    # redirect (the rules then had a path, which Amplify ignores). The names still move; the end checks.
     _world(tmp_path)
     r = _run(tmp_path, FAKE_REDIRECTS="late")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -446,3 +462,39 @@ def test_redirects_that_never_come_stop_with_a_clear_message(tmp_path):
     _world(tmp_path)
     r = _run(tmp_path, FAKE_REDIRECTS="never", limit="30")
     assert r.returncode == 1 and "do not redirect" in r.stderr and "Nothing is broken" in r.stderr, r.stdout + r.stderr
+
+
+def test_the_redirect_rules_are_domain_rules_without_a_path(tmp_path):
+    # Amplify ignores a domain rule whose source has a path, without an error. Live on 2026-11-05,
+    # https://www.testrobin.ai/<*> did nothing for an hour; https://www.testrobin.ai worked at once.
+    app = tmp_path / "app.json"
+    app.write_text(json.dumps({"app": {"customRules": []}}))
+    helper = _ROOT / "deploy" / "aws" / "switch-website-domain.py"
+    out = subprocess.run(["python3", "-I", str(helper), "rules", str(app), "add"],
+                         capture_output=True, text=True, check=True).stdout
+    rules = json.loads(out)
+    assert {r["source"] for r in rules} == {"https://www.testrobin.ai", "https://architecture.testrobin.ai"}
+    assert all(re.fullmatch(r"https://[a-z0-9.-]+", r["source"]) for r in rules)
+
+
+def test_testrobin_ai_is_added_only_once_amplifys_domain_is_available(tmp_path):
+    # Seen live 2026-11-05 (run 2): Amplify refused to add testrobin.ai until its domain was
+    # AVAILABLE, which it became some minutes after www and architecture pointed at it.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_AVAILABLE_AFTER="120")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "is added once the domain is AVAILABLE" in r.stdout
+    ready = int((tmp_path / "ready_at").read_text())
+    calls = (tmp_path / "calls").read_text().splitlines()
+    update = next(int(c.split()[0]) for c in calls if c.endswith("amplify update-domain-association"))
+    assert update >= ready + 120
+
+
+def test_a_domain_that_never_becomes_available_stops_before_testrobin_ai_changes(tmp_path):
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_AVAILABLE_AFTER="99999", limit="30")
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "was not changed" in r.stderr and "ARGS=--back" in r.stderr
+    assert not any("update-domain-association" in line for line in _mutations(tmp_path))
+    s = _states(tmp_path)
+    assert s[("testrobin.ai.", "A")] == _ALB + "." and s[("testrobin.ai.", "AAAA")] == _ALB + "."

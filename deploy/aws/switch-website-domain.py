@@ -21,9 +21,11 @@ NAMES = [APEX, "www." + APEX, "architecture." + APEX]
 PREFIXES = {"@": "", "www": "www", "architecture": "architecture"}
 BRANCH = "prod"
 CF_ZONE = "Z2FDTNDATAQYW2"  # the hosted zone of every CloudFront distribution
+# Domain rules carry no path: Amplify appends the request's path and query to the target, and it
+# ignores a domain rule whose source has a path, without an error (AWS docs; measured 2026-11-05).
 RULES = [
-    {"source": "https://www.testrobin.ai/<*>", "target": "https://testrobin.ai/<*>", "status": "301"},
-    {"source": "https://architecture.testrobin.ai/<*>", "target": "https://testrobin.ai/architecture/",
+    {"source": "https://www.testrobin.ai", "target": "https://testrobin.ai", "status": "301"},
+    {"source": "https://architecture.testrobin.ai", "target": "https://testrobin.ai/architecture/",
      "status": "301"},
 ]
 

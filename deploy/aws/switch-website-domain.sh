@@ -167,9 +167,8 @@ fi
 
 echo "### 2. ${WWW} and ${ARCH}, once the new hosting answers for them (no gap) ###"
 via() { local n=$1 p=$2; shift 2; code "$@" --connect-to "$n:443:$DIST:443" "https://$n$p"; }  # the new hosting, before DNS
-# Amplify turns its redirect rules on only once the domain is active, and that needs these records first
-# (seen live 2026-11-05: AWAITING_APP_CNAME, the hosting answering 200 for 9 minutes). So the hosting is
-# ready for a name when it answers for it with its certificate: with the redirect, or with the site itself.
+# The hosting is ready for a name when it answers for it with its certificate: with the redirect, or with
+# the site itself. The redirects themselves are checked in step 4.
 ready_for() { case "$(via "$1" "$2" -m "$(cap 10)")" in "301 $3"|"200 ") return 0 ;; *) return 1 ;; esac; }
 deadline; READY=""
 while [ "$(left)" -gt 0 ]; do
@@ -190,6 +189,18 @@ if [ ${#MOVE[@]} -gt 0 ]; then
 fi
 
 echo "### 3. ${DOMAIN} ###"
+# Amplify refuses to change its domain until the domain is AVAILABLE, which it becomes some minutes after
+# www and architecture point at it (seen live 2026-11-05). Nothing about testrobin.ai changes before that.
+read -r ST _ PREFIXES <<< "$(domain)"
+if [ "$PREFIXES" != "@,architecture,www" ]; then
+  deadline
+  while [ "$ST" != AVAILABLE ] && [ "$(left)" -gt 0 ]; do
+    [ "$ST" != FAILED ] || die "Amplify could not connect ${DOMAIN}; $BACK"
+    echo "  Amplify: $ST; ${DOMAIN} is added once the domain is AVAILABLE (+$(elapsed) s)"; pause
+    if [ "$(left)" -gt 0 ] && D=$(domain awsb); then read -r ST _ PREFIXES <<< "$D"; fi
+  done
+  [ "$ST" = AVAILABLE ] || die "Amplify's domain is still $ST after $(elapsed) s; ${DOMAIN} was not changed. Run again later, or $BACK"
+fi
 # Its IPv6 record leaves the load balancer first. Once Amplify moves the IPv4 record, no IPv6 record may
 # lead to the load balancer: an IPv6-first visitor would keep reaching the old app.
 "${PY[@]}" noalb6 "$WORK/records.json" "$ALB_DNS" > "$WORK/noalb6.json"
@@ -251,14 +262,14 @@ case "$(code -4 "http://${DOMAIN}/")" in
   "301 https://${DOMAIN}/"|"301 https://${DOMAIN}:443/") ;;
   *) die "http://${DOMAIN}/ does not redirect to HTTPS; $BACK" ;;
 esac
-# www and architecture serve the website already; Amplify turns their redirects on once the domain is active.
+# www and architecture redirect to testrobin.ai. Amplify ignores a rule it cannot use without an error.
 deadline; REDIRECTS=""
 while [ "$(left)" -gt 0 ]; do
   if [ "$(code -4 -m "$(cap 10)" "https://${WWW}/documentation/")" = "301 https://${DOMAIN}/documentation/" ] \
      && [ "$(code -4 -m "$(cap 10)" "https://${ARCH}/")" = "301 https://${DOMAIN}/architecture/" ]; then REDIRECTS=1; break; fi
   echo "  ${WWW} and ${ARCH} serve the website; waiting for Amplify to turn their redirects on (+$(elapsed) s)"; pause
 done
-[ -n "$REDIRECTS" ] || die "${WWW} and ${ARCH} serve the website but do not redirect to ${DOMAIN} after $(elapsed) s. Amplify turns the redirects on once the domain is active (make switch-website-domain ARGS=--status). Nothing is broken; $BACK if you want the old state."
+[ -n "$REDIRECTS" ] || die "${WWW} and ${ARCH} serve the website but do not redirect to ${DOMAIN} after $(elapsed) s. Check the Amplify app's redirect rules: a domain rule with a path is ignored. Nothing is broken; $BACK if you want the old state."
 ok_health "https://app.${DOMAIN}" || die "https://app.${DOMAIN}/health stopped answering ok; $BACK"
 
 echo ""
