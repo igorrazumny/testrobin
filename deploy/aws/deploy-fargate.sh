@@ -115,6 +115,31 @@ echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64, ${CAPACITY}, agent $
 EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text 2>/dev/null)
 need "$EXEC_ARN" "exec role ${PROJECT}-exec-role not found — run setup-aws.sh"
 P="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}"
+# --- MCP and A2A settings (REQ-063, REQ-064) ---
+# MCP is on when SSM has TESTROBIN_MCP_SECRET, A2A when it has TESTROBIN_A2A_KEY (OPERATIONS.md §1e).
+# Either needs TESTROBIN_MCP_USER_EMAIL, the user both act as; that email alone is a mistake.
+# A mismatch stops the deploy before anything changes. The deploy never reads the values.
+AGENT_SECRETS=""
+FOUND=$(aws ssm get-parameters --names "/${PROJECT}/TESTROBIN_MCP_SECRET" "/${PROJECT}/TESTROBIN_A2A_KEY" \
+  "/${PROJECT}/TESTROBIN_MCP_USER_EMAIL" --region "$REGION" --query 'Parameters[].Name' --output text) \
+  || die "could not read the MCP and A2A parameters from SSM"
+FOUND=" $(printf '%s' "$FOUND" | tr '\t\n' '  ') "
+has() { case "$FOUND" in *" /${PROJECT}/$1 "*) return 0 ;; *) return 1 ;; esac; }
+if has TESTROBIN_MCP_SECRET || has TESTROBIN_A2A_KEY; then
+  has TESTROBIN_MCP_USER_EMAIL \
+    || die "SSM has the MCP secret or the A2A key but not /${PROJECT}/TESTROBIN_MCP_USER_EMAIL, the user they act as; set it"
+elif has TESTROBIN_MCP_USER_EMAIL; then
+  die "SSM has /${PROJECT}/TESTROBIN_MCP_USER_EMAIL but neither /${PROJECT}/TESTROBIN_MCP_SECRET nor /${PROJECT}/TESTROBIN_A2A_KEY; set one, or remove it"
+fi
+for n in TESTROBIN_MCP_SECRET TESTROBIN_A2A_KEY TESTROBIN_MCP_USER_EMAIL; do
+  if has "$n"; then AGENT_SECRETS="${AGENT_SECRETS},
+      {\"name\": \"$n\", \"valueFrom\": \"${P}/$n\"}"; fi
+done
+if has TESTROBIN_MCP_SECRET; then echo "MCP: on (the address holds /${PROJECT}/TESTROBIN_MCP_SECRET)"
+else echo "MCP: off (no /${PROJECT}/TESTROBIN_MCP_SECRET in SSM)"; fi
+if has TESTROBIN_A2A_KEY; then echo "A2A: on (key /${PROJECT}/TESTROBIN_A2A_KEY)"
+else echo "A2A: off (no /${PROJECT}/TESTROBIN_A2A_KEY in SSM)"; fi
+# --- end MCP and A2A settings ---
 TASKDEF_JSON="$(mktemp)" || die "mktemp failed"
 trap 'rm -f "$TASKDEF_JSON"' EXIT
 cat > "$TASKDEF_JSON" <<JSON
@@ -153,7 +178,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "OPENAI_API_KEY", "valueFrom": "${P}/OPENAI_API_KEY"},
       {"name": "REDPILL_API_KEY", "valueFrom": "${P}/REDPILL_API_KEY"},
       {"name": "DASHSCOPE_API_KEY", "valueFrom": "${P}/DASHSCOPE_API_KEY"},
-      {"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}
+      {"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${AGENT_SECRETS}
     ],
     "logConfiguration": {
       "logDriver": "awslogs",

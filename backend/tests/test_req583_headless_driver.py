@@ -461,6 +461,78 @@ def test_start_run_headless_start_failure_marks_run_aborted(monkeypatch):
     assert _FakeDriver.instances[-1].stopped is True      # finally still tore the driver down
 
 
+def test_a_failed_dashboard_start_leaves_the_browser_free_for_an_agent(monkeypatch):
+    # REQ-063/064: a dashboard start whose run row cannot be written fails
+    # before its run's task exists, and only that task stops a driver. The browser must stay
+    # free: an agent test then starts, and holds the browser from the moment start_run returns.
+    import backend.main as m
+    import backend.headless_driver as hd
+    from backend import agent_runs
+
+    class _Session:
+        def add(self, row):
+            pass
+
+        def commit(self):
+            raise RuntimeError("database down")
+
+        def close(self):
+            pass
+
+    async def fake_agent_execute_run(run, ws_send, queue, on_step_complete=None):
+        pass
+
+    async def fake_start(self):  # the real driver, without launching Chromium
+        return self
+
+    fake_user = types.SimpleNamespace(id="u", org_id="o")
+    monkeypatch.setenv("HEADLESS_ENABLED", "true")
+    monkeypatch.setattr(m, "agent_execute_run", fake_agent_execute_run)
+    monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: fake_user)
+    monkeypatch.setattr("backend.db.use_db", lambda: True)
+    monkeypatch.setattr("backend.db.get_db", lambda: iter([_Session()]))
+    monkeypatch.setattr("backend.applications.get_application", lambda *a, **k: None)
+    monkeypatch.setattr(hd.HeadlessDriver, "start", fake_start)
+    before, evidence, held = set(hd.RESERVED), set(m.active_evidence), []
+
+    async def agent_start(steps, title, text, authorization, source):  # as main_backend's start
+        out = await m.start_run(m.StartRunRequest(
+            session_id="agent-x", steps=steps, title=title, source_file=source,
+            script_text=text, headless=True), authorization=authorization)
+        held.append(bool(hd.RESERVED - before))  # nothing has awaited since the driver was made
+        return out["run_id"]
+
+    runner = agent_runs.Runner(agent_runs.Backend(
+        user=lambda: ("o", "Bearer t"), compile=lambda text, title, auth: [{"step_number": 1}],
+        start=agent_start, runs={}, evidence={}, reserved=lambda: bool(hd.RESERVED - before)))
+
+    async def go():
+        dashboard = m.StartRunRequest(session_id="dash-x", headless=True, app_id="app-1",
+                                      steps=[{"intent": "x"}], script_text="do x")
+        with pytest.raises(RuntimeError, match="database down"):
+            await m.start_run(dashboard, authorization=None)
+        free = not runner.busy()
+        monkeypatch.setattr("backend.db.use_db", lambda: False)  # the agent half needs no database
+        started = await runner.start("Open https://example.com", "after", "mcp")
+        for _ in range(200):  # let the agent's run end and stop its driver
+            if not hd.RESERVED - before:
+                break
+            await asyncio.sleep(0.01)
+        return free, started, not hd.RESERVED - before
+
+    try:
+        free, (run_id, steps), released = asyncio.run(go())
+    finally:  # never leave a driver or a record behind for later tests
+        for d in hd.RESERVED - before:
+            hd.RESERVED.discard(d)
+        for k in set(m.active_evidence) - evidence:
+            m.active_evidence.pop(k, None)
+    assert free, "a failed dashboard start must not leave TestRobin's browser reserved"
+    assert run_id and steps == 1
+    assert held == [True]  # the agent's start holds the browser as start_run returns
+    assert released         # and its run gives it back when it ends
+
+
 def test_headless_disabled_by_default_is_rejected(monkeypatch):
     import json
     from fastapi.responses import JSONResponse
