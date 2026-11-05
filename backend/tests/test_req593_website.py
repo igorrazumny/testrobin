@@ -443,3 +443,12 @@ def test_home_cards_open_their_sections_like_the_architecture_page():
     assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
     assert re.search(r"\.feature-overlay-text \{[^}]*background: var\(--blue\);", css)
     assert '.feature-link .feature-text::after { content: "Click to read the section →";' in css
+
+
+def test_the_architecture_pages_implementation_rows_fit_a_phone():
+    # REQ-593 phone rule: nothing overflows at 320 px, with every section open. The rows in Implementation
+    # details had a fixed 130 px label column, so a long word pushed them 14 px past a 320 px screen once the
+    # section was open; up to 480 px the label now sits above its text.
+    arch = _read("public/architecture/styles.css")
+    assert ".impl-item>strong{flex:0 0 130px;color:var(--navy)}" in arch
+    assert "@media(max-width:480px){.impl-item{flex-direction:column;gap:2px}.impl-item>strong{flex:none}}" in arch
