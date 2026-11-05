@@ -100,6 +100,10 @@ export default function ContactForm() {
           {status === "error" && "Something went wrong sending your message — please try again."}
         </p>
         <p className="form-note">
+          We use your name, email address and message only to answer you.{" "}
+          <a href="/privacy/" className="form-note-link">Privacy</a>
+        </p>
+        <p className="form-note">
           This site is protected by reCAPTCHA and the Google{" "}
           <a href="https://policies.google.com/privacy" className="form-note-link" target="_blank" rel="noopener noreferrer">Privacy Policy</a>{" "}and{" "}
           <a href="https://policies.google.com/terms" className="form-note-link" target="_blank" rel="noopener noreferrer">Terms of Service</a>{" "}apply.

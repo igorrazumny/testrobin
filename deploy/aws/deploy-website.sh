@@ -3,7 +3,8 @@
 # Git-less CLI deploy: create-deployment -> upload zip -> start-deployment,
 # poll the job (fail fast on FAILED/CANCELLED), then verify every critical
 # route serves 200 and the served index matches the local build. Fail-loud.
-# A build whose files name 9robots is refused before the upload (REQ-593).
+# A build in which any file but the Privacy page's names 9robots is refused before
+# the upload (REQ-593).
 set -euo pipefail
 
 APP_NAME="testrobin-website"
@@ -16,14 +17,28 @@ OUT="$ROOT/website/out"
 
 # REQ-593: the site presents TestRobin on its own, so no file it serves may name
 # 9robots, in any spelling ("9robots", "9Robots", "9 Robots", "9-robots", "Nine Robots").
+# The one exception (Privacy page clause, 2026-11-04) is the Privacy page's own files
+# under privacy/, which name the company responsible for the data.
 # Checked on the files about to be uploaded, before anything touches AWS.
 NAMES='(9|nine)[[:space:]_-]*robots'
-NAMED=0; grep -rqiE -- "$NAMES" "$OUT" || NAMED=$?
-case "$NAMED" in
-  0) echo "ERROR: served files name 9robots (REQ-593):" >&2; grep -rliE -- "$NAMES" "$OUT" >&2; exit 1 ;;
-  1) ;;
-  *) echo "ERROR: could not search $OUT for 9robots (grep exit $NAMED)" >&2; exit 1 ;;
+SEARCH=0; FOUND=$(grep -rliE -- "$NAMES" "$OUT") || SEARCH=$?
+case "$SEARCH" in
+  0|1) ;;
+  *) echo "ERROR: could not search $OUT for 9robots (grep exit $SEARCH)" >&2; exit 1 ;;
 esac
+OTHERS=""
+while IFS= read -r F; do
+  [ -n "$F" ] || continue
+  case "${F#"$OUT"/}" in
+    privacy/*) ;;
+    *) OTHERS="$OTHERS$F"$'\n' ;;
+  esac
+done <<< "$FOUND"
+if [ -n "$OTHERS" ]; then
+  echo "ERROR: served files name 9robots (REQ-593; only the Privacy page may):" >&2
+  printf '%s' "$OTHERS" >&2
+  exit 1
+fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
