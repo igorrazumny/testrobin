@@ -406,3 +406,40 @@ def test_no_wash_and_blue_when_pointed_at():
     assert "a.button:hover{background:var(--blue);border-color:var(--blue);color:#fff;" in arch
     assert ".pd-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06);border-color:var(--blue)}" in arch
     assert re.search(r"\.pd-card-overlay-text\{[^}]*background:var\(--blue\)", arch)
+
+
+_HOME_DETAILS = {
+    "vision": "The agent works from the rendered screenshot, the same pixels a human sees, and locates elements by sight, "
+              "not by CSS or XPath selectors, IDs or DOM queries. A refactor that renames a class, reshuffles the markup or "
+              "swaps a component framework is therefore far less likely to break a test: the test was never bound to the "
+              "markup. Locating happens on a two-level grid: the model first names a cell of a grid drawn over the "
+              "screenshot, then picks the precise spot on a finer grid over that cell. It is built for the hardest case, a "
+              "dense matrix form of checkboxes.",
+    "plain-english": "Tests are written in plain English, and a compiler turns the natural-language steps into structured, "
+                     "executable steps. Steps name a value and a target (“Click Rarely for the DCA question”), never a "
+                     "position, so a test survives columns being added or reordered. Each step runs in a two-phase loop: act "
+                     "(find the target, then click, type or select), then verify that the page changed as intended. The "
+                     "agent never advances on an unverified step; a step that did not take effect fails.",
+    "evidence": "Every run produces a tamper-evident, step-by-step GxP evidence report as a PDF, sealed with SHA-256 and "
+                "aligned to ALCOA+. A run streams from memory while it executes and is written through to PostgreSQL: runs, "
+                "steps, traces and the evidence record. A finished run's evidence is durable and can be reopened; the live "
+                "view and the permanent record are the same data, captured once.",
+}
+
+
+def test_home_cards_open_their_sections_like_the_architecture_page():
+    # REQ-593, second amendment of 2026-11-05, point 6: each card can be clicked as a whole; it then shows a
+    # section further down on Home with more about its topic and scrolls to it, in the approved text.
+    page = _read("app/page.tsx")
+    assert "<HomeCards cards={features} />" in page
+    for cid, detail in _HOME_DETAILS.items():
+        assert f'id: "{cid}"' in page and f"detail: {json.dumps(detail, ensure_ascii=False)}," in page, cid
+    cards = _read("components/HomeCards.tsx")
+    assert cards.startswith('"use client";')
+    assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen(true);" in cards
+    assert 'scrollIntoView({ behavior: "smooth", block: "start" })' in cards
+    assert '<div className="home-details" hidden={!open}>' in cards and "Click to read the section &rarr;" in cards
+    css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
+    assert re.search(r"\.feature-overlay-text \{[^}]*background: var\(--blue\);", css)
+    assert '.feature-link .feature-text::after { content: "Click to read the section →";' in css
