@@ -183,9 +183,74 @@ def test_preparing_the_steps_too_long_is_refused_in_time(monkeypatch):
     assert took < 0.9
 
 
-def test_the_preparation_limit_keeps_a_start_under_30_seconds():
-    # REQ-063 clause 3: a start answers within 30 s; the rest of the start takes well under 5 s.
-    assert isinstance(agent_runs.COMPILE_TIMEOUT_S, (int, float)) and 0 < agent_runs.COMPILE_TIMEOUT_S <= 25
+def test_the_whole_start_keeps_within_30_seconds():
+    # REQ-063 clause 3 as amended 2026-11-05: the budget covers the whole start, leaves room for the
+    # transport, and preparing the steps and the handoff fit inside it.
+    assert 0 < agent_runs.START_BUDGET_S <= 28
+    assert 0 < agent_runs.COMPILE_TIMEOUT_S <= agent_runs.START_BUDGET_S
+    assert 0 < agent_runs.HANDOFF_S < agent_runs.START_BUDGET_S
+
+
+def _budget(monkeypatch, start=0.6, prepare=0.5, handoff=0.05):
+    """The start's limits, scaled down from 28, 25 and 2 seconds."""
+    monkeypatch.setattr(agent_runs, "START_BUDGET_S", start)
+    monkeypatch.setattr(agent_runs, "COMPILE_TIMEOUT_S", prepare)
+    monkeypatch.setattr(agent_runs, "HANDOFF_S", handoff)
+
+
+def _slow_user(seconds):
+    def user():  # as a slow database: blocks whichever thread runs it
+        time.sleep(seconds)
+        return ORG, "Bearer t"
+    return user
+
+
+async def _timed_run_test(s):  # timed inside the session: asyncio.run later waits for stray threads
+    began = time.monotonic()
+    return await _call(s, "run_test", steps=OPEN), time.monotonic() - began
+
+
+def test_a_slow_user_lookup_and_preparation_together_are_refused_in_time(monkeypatch):
+    # The lookup (0.3 s) and the preparation (0.4 s of its 0.5 s)
+    # are each within limits, but together exceed the whole start's 0.6 s.
+    _budget(monkeypatch)
+    w = World(compile_delay=0.4)
+    w.backend.user = _slow_user(0.3)
+    (err, text), took = _session(w, _timed_run_test)
+    assert err and "within 30 seconds" in text and took < 0.85
+    assert len(w.compiled) == 1 and w.started == []  # the preparation ended later; nothing started from it
+
+
+def test_a_user_lookup_slower_than_the_whole_start_is_refused_in_time(monkeypatch):
+    _budget(monkeypatch)
+    w = World()
+    w.backend.user = _slow_user(0.9)
+    (err, text), took = _session(w, _timed_run_test)
+    assert err and "within 30 seconds" in text and took < 0.85
+    assert w.compiled == [] and w.started == []  # the lookup ended later; nothing was prepared or started
+
+
+def test_too_little_time_left_to_hand_the_test_over_is_refused(monkeypatch):
+    _budget(monkeypatch, handoff=0.3)
+    w = World(compile_delay=0.4)
+    (err, text), took = _session(w, _timed_run_test)
+    assert err and "within 30 seconds" in text and took < 0.6
+    assert len(w.compiled) == 1 and w.started == []
+
+
+def test_a_handoff_that_runs_late_stops_its_test(monkeypatch):
+    _budget(monkeypatch)
+    w = World()
+    start = w.backend.start
+
+    async def late_start(*args):
+        time.sleep(0.7)  # as a stalled database inside start_run, which blocks the event loop
+        return await start(*args)
+    w.backend.start = late_start
+    err, text = _session(w, lambda s: _call(s, "run_test", steps=OPEN))
+    assert err and "within 30 seconds" in text
+    assert [r[0] for r in w.started] == ["run-1"] and w.runs["run-1"].abort_requested  # handed over, then stopped
+    assert "run-1" not in w.runner.started
 
 
 def test_a_test_whose_browser_is_starting_is_pending_and_counts_as_running():

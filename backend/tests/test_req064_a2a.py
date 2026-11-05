@@ -131,6 +131,24 @@ def test_no_steps_or_more_than_30_are_rejected_and_nothing_starts(text, why):
     assert w.compiled == [] and w.started == []
 
 
+def test_the_callers_lookup_counts_against_a_starts_30_seconds(monkeypatch):
+    # A2A looks the caller up (OrgContext, synchronously) before
+    # the task reaches the runner, and that time counts too. Two 0.25 s lookups and 0.2 s of
+    # preparation exceed the whole start's 0.6 s, although each is within its own limit.
+    monkeypatch.setattr(agent_runs, "START_BUDGET_S", 0.6)
+    monkeypatch.setattr(agent_runs, "COMPILE_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(agent_runs, "HANDOFF_S", 0.05)
+    w = World(compile_delay=0.2)
+
+    def slow_user():
+        time.sleep(0.25)
+        return ORG, "Bearer t"
+    w.backend.user = slow_user
+    task = _with_client(_mount(w), lambda client: _send(client, OPEN))
+    assert STATE(task.status.state) == "TASK_STATE_REJECTED" and "within 30 seconds" in _status_text(task)
+    assert w.started == []  # and nothing started later, once the preparation ended
+
+
 def test_one_test_at_a_time_across_mcp_and_a2a():
     w = World()  # one Runner behind both ways in, as in backend/asgi.py
 

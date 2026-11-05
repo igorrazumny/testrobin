@@ -7,6 +7,7 @@ through an injected Backend, so this module never imports backend.main (which is
 importable under test); main_backend() wires the real one, lazily, for backend/asgi.py.
 """
 import asyncio
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Awaitable, Callable
@@ -15,10 +16,17 @@ from backend.orchestrator import run_status_is_terminal
 
 APP_URL = "https://app.testrobin.ai"
 MAX_STEPS = 30
-COMPILE_TIMEOUT_S = 25  # so a start answers within 30 s (REQ-063 clause 3, REQ-064 clause 2)
+# REQ-063 clause 3, REQ-064 clause 2 (amended 2026-11-05): the answer comes within 30 s of the request,
+# so the whole start (user lookups, preparing the steps, the handoff) has START_BUDGET_S, leaving room
+# for the transport; preparing the steps has at most COMPILE_TIMEOUT_S of it.
+START_BUDGET_S = 28
+COMPILE_TIMEOUT_S = 25
+HANDOFF_S = 2           # the handoff to the browser takes milliseconds; with less than this left, refuse
 STOP_WAIT_S = 180       # how long a cancel waits for a starting run to appear, then gives up
 BUSY = ("Refused: a test is already running in TestRobin's browser, and one runs at a time. "
         "Ask for its result, and start this one when it has finished.")
+TOO_SLOW = ("Refused: TestRobin could not start the test within 30 seconds, so it does not run it. "
+            "Try again in a minute.")
 
 
 class Refused(Exception):
@@ -99,8 +107,14 @@ class Runner:
         return any(getattr(run, "headless", False) and not run_status_is_terminal(run.status)
                    for run in list(self.backend.runs.values()))
 
-    async def start(self, steps, title, source):
-        """Start a test from `source` ("mcp" or "a2a"); returns (run id, number of steps) or raises Refused."""
+    async def start(self, steps, title, source, since=None):
+        """Start a test from `source` ("mcp" or "a2a"); returns (run id, number of steps) or raises Refused.
+
+        The whole start, from `since` (time.monotonic() when the request arrived; now by default) to
+        the answer, keeps within START_BUDGET_S. The lookups and the preparation run in threads, so a
+        slow one cannot hold up the answer; when the time is up it is left to finish and its result
+        is dropped, so nothing starts from it later."""
+        deadline = (time.monotonic() if since is None else since) + START_BUDGET_S
         todo = lines(steps)
         if not todo:
             raise Refused("Refused: no steps. Send at least one step, one per line.")
@@ -112,19 +126,32 @@ class Runner:
         async with self._lock:
             if self.busy():
                 raise Refused(BUSY)
-            org_id, authorization = self.backend.user()
+            try:
+                org_id, authorization = await asyncio.wait_for(
+                    asyncio.to_thread(self.backend.user), max(0.0, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                raise Refused(TOO_SLOW) from None
             text, name = "\n".join(todo), one_line(title) or f"{source.upper()} test ({len(todo)} steps)"
+            compile_by = time.monotonic() + COMPILE_TIMEOUT_S
             try:
                 compiled = await asyncio.wait_for(
-                    asyncio.to_thread(self.backend.compile, text, name, authorization), COMPILE_TIMEOUT_S)
+                    asyncio.to_thread(self.backend.compile, text, name, authorization),
+                    max(0.0, min(compile_by, deadline) - time.monotonic()))
             except asyncio.TimeoutError:
+                if compile_by > deadline:
+                    raise Refused(TOO_SLOW) from None
                 raise Refused(f"Refused: preparing the steps took longer than {COMPILE_TIMEOUT_S} s. "
                               "Try again, or with fewer steps.") from None
             # The dashboard may have started a headless test while the steps were prepared.
             # From here to start_run creating its driver nothing awaits, so no other start slips in.
             if self.busy():
                 raise Refused(BUSY)
+            if deadline - time.monotonic() < HANDOFF_S:
+                raise Refused(TOO_SLOW)
             run_id = await self.backend.start(compiled, name, text, authorization, source)
+            if time.monotonic() > deadline:  # the handoff itself ran late: stop the test, nobody waits for it
+                await self.cancel(run_id)
+                raise Refused(TOO_SLOW)
             self.started[run_id] = (org_id, len(compiled))
         return run_id, len(todo)
 

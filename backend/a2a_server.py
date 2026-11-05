@@ -18,6 +18,7 @@ import hmac
 import logging
 import os
 import re
+import time
 
 from a2a.auth.user import User
 from a2a.helpers.proto_helpers import new_text_part
@@ -79,10 +80,13 @@ def agent_card(version):
 
 class OrgUser(User):
     """The caller as the A2A SDK sees it: the configured user's organization. The SDK's
-    task store files every task under user_name, so a task stays with its organization."""
+    task store files every task under user_name, so a task stays with its organization.
+    `since` is when the request arrived (time.monotonic()), before that lookup: a start's
+    30 seconds count from there (REQ-064 clause 2 as amended 2026-11-05)."""
 
-    def __init__(self, org_id):
+    def __init__(self, org_id, since=None):
         self.org_id = org_id
+        self.since = since
 
     @property
     def is_authenticated(self) -> bool:
@@ -100,8 +104,9 @@ class OrgContext(DefaultServerCallContextBuilder):
         self.runner = runner
 
     def build_user(self, request):
+        since = time.monotonic()  # the SDK calls this synchronously, so the lookup counts against a start
         org_id, _ = self.runner.user()
-        return OrgUser(org_id)
+        return OrgUser(org_id, since)
 
 
 class AnswerAtOnce(DefaultRequestHandler):
@@ -128,7 +133,8 @@ class RunExecutor(AgentExecutor):
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         updater = TaskUpdater(event_queue, context.task_id, context.context_id)
         try:
-            run_id, count = await self.runner.start(context.get_user_input(), "", "a2a")
+            since = getattr(context.call_context.user, "since", None) if context.call_context else None
+            run_id, count = await self.runner.start(context.get_user_input(), "", "a2a", since=since)
         except Refused as refused:
             await event_queue.enqueue_event(self._task(context, updater, TaskState.TASK_STATE_REJECTED, str(refused)))
             return

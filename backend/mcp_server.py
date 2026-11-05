@@ -145,4 +145,3 @@ def mount(inner, runner_factory, secret=None, email=None):
 
     logger.info("REQ-063: MCP is on at /mcp/<secret>")
     return app
-
