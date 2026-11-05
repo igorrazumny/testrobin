@@ -37,7 +37,6 @@ export default function Home() {
   return (
     <main>
       <section className="hero">
-        <div className="hero-wash" aria-hidden="true" />
         <div className="site-wrap hero-body">
           <h1 className="hero-title">
             <span className="hero-title-first">Write a test in plain English.</span>{" "}

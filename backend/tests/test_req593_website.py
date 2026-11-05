@@ -392,3 +392,17 @@ def test_the_masthead_logo_is_as_tall_as_9robots_ai_and_never_faded():
     assert (width, height) == (652, 132)
     assert abs(mark - _NINEROBOTS_MARK) < 0.01, f"the mark fills {mark:.3f} of the logo, 9robots.ai's {_NINEROBOTS_MARK:.3f}"
     assert abs(word - _NINEROBOTS_WORD) < 0.01, f"the word fills {word:.3f} of the logo, 9robots.ai's {_NINEROBOTS_WORD:.3f}"
+
+
+def test_no_wash_and_blue_when_pointed_at():
+    # REQ-593, second amendment of 2026-11-05, points 3 and 5 (as on glasshood.ai): no colour wash behind
+    # the hero; buttons, Log in included, and the architecture page's top cards use the blue when pointed at.
+    assert "hero-wash" not in _read("app/page.tsx") and "hero-wash" not in _read("app/site.css")
+    site = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert "a.button:hover, button.button:hover, .cta a.button:hover { background: var(--blue); border-color: var(--blue); }" in site
+    for css in (site, " ".join(re.sub(r"/\*.*?\*/", "", _read("public/architecture/styles.css"), flags=re.S).split())):
+        assert ".login-button:hover { background: var(--blue); border-color: var(--blue);" in css
+    arch = _read("public/architecture/styles.css")
+    assert "a.button:hover{background:var(--blue);border-color:var(--blue);color:#fff;" in arch
+    assert ".pd-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06);border-color:var(--blue)}" in arch
+    assert re.search(r"\.pd-card-overlay-text\{[^}]*background:var\(--blue\)", arch)

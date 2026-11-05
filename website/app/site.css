@@ -62,7 +62,7 @@
   margin-left: 28px;
   flex-shrink: 0;
 }
-/* Log in: the outlined button (gray text, light outline, orange when pointed at),
+/* Log in: the outlined button (gray text, light outline, blue when pointed at),
    sized for the masthead. */
 .login-button {
   display: inline-block;
@@ -76,8 +76,8 @@
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .login-button:hover {
-  background: var(--orange);
-  border-color: var(--orange);
+  background: var(--blue);
+  border-color: var(--blue);
   color: #ffffff;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   text-decoration: none;
@@ -155,17 +155,17 @@
 }
 /* ==== masthead and footer: end ==== */
 
+/* Buttons fill with the blue when pointed at, as on glasshood.ai (REQ-593, second amendment of
+   2026-11-05); the shared design system in globals.css fills them orange. */
+a.button:hover,
+button.button:hover,
+.cta a.button:hover {
+  background: var(--blue);
+  border-color: var(--blue);
+}
+
 /* ---- Home ---- */
 .hero { position: relative; }
-/* The soft blue-and-orange wash in the top right corner, as on 9robots.ai. */
-.hero-wash {
-  position: absolute;
-  inset: 0 0 -160px 0;
-  pointer-events: none;
-  background:
-    radial-gradient(48% 62% at 100% 0%, rgba(12, 65, 205, 0.2) 0%, rgba(12, 65, 205, 0.06) 45%, rgba(12, 65, 205, 0) 72%),
-    radial-gradient(36% 48% at 94% 62%, rgba(231, 90, 30, 0.1) 0%, rgba(231, 90, 30, 0) 70%);
-}
 .hero-body {
   position: relative;
   padding-top: 104px;
@@ -249,12 +249,6 @@ a.form-note-link:hover { color: var(--orange); }
   .features { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px) {
-  /* On a phone the wash keeps to the corner, clear of the heading. */
-  .hero-wash {
-    background:
-      radial-gradient(60% 26% at 100% 0%, rgba(12, 65, 205, 0.16) 0%, rgba(12, 65, 205, 0) 72%),
-      radial-gradient(50% 22% at 100% 46%, rgba(231, 90, 30, 0.08) 0%, rgba(231, 90, 30, 0) 70%);
-  }
   .hero-body { padding-top: 56px; padding-bottom: 48px; }
   .hero-text { margin-bottom: 32px; }
   .features { padding-bottom: 64px; }
