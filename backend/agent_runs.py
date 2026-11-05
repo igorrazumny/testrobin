@@ -113,7 +113,8 @@ class Runner:
         The whole start, from `since` (time.monotonic() when the request arrived; now by default) to
         the answer, keeps within START_BUDGET_S. The lookups and the preparation run in threads, so a
         slow one cannot hold up the answer; when the time is up it is left to finish and its result
-        is dropped, so nothing starts from it later."""
+        is dropped, so nothing starts from it later. Only a hanging database in a synchronous step
+        (A2A's caller lookup, the handoff) can delay an answer, an accepted edge case (2026-11-05)."""
         deadline = (time.monotonic() if since is None else since) + START_BUDGET_S
         todo = lines(steps)
         if not todo:
@@ -148,10 +149,9 @@ class Runner:
                 raise Refused(BUSY)
             if deadline - time.monotonic() < HANDOFF_S:
                 raise Refused(TOO_SLOW)
+            # The handoff takes milliseconds. If TestRobin's own database hangs during it, the answer
+            # comes late but the test runs: a start is never refused and then run (2026-11-05).
             run_id = await self.backend.start(compiled, name, text, authorization, source)
-            if time.monotonic() > deadline:  # the handoff itself ran late: stop the test, nobody waits for it
-                await self.cancel(run_id)
-                raise Refused(TOO_SLOW)
             self.started[run_id] = (org_id, len(compiled))
         return run_id, len(todo)
 

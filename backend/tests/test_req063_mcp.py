@@ -238,19 +238,20 @@ def test_too_little_time_left_to_hand_the_test_over_is_refused(monkeypatch):
     assert len(w.compiled) == 1 and w.started == []
 
 
-def test_a_handoff_that_runs_late_stops_its_test(monkeypatch):
+def test_a_handoff_delayed_by_a_hanging_database_still_runs_its_test(monkeypatch):
+    # If TestRobin's database hangs, an answer may come late; a test handed to the
+    # browser runs, and a start is never refused and then run.
     _budget(monkeypatch)
     w = World()
     start = w.backend.start
 
     async def late_start(*args):
-        time.sleep(0.7)  # as a stalled database inside start_run, which blocks the event loop
+        time.sleep(0.7)  # as a hanging database inside start_run, which blocks the event loop
         return await start(*args)
     w.backend.start = late_start
     err, text = _session(w, lambda s: _call(s, "run_test", steps=OPEN))
-    assert err and "within 30 seconds" in text
-    assert [r[0] for r in w.started] == ["run-1"] and w.runs["run-1"].abort_requested  # handed over, then stopped
-    assert "run-1" not in w.runner.started
+    assert not err and "run-1" in text  # late, but the answer is the test's id
+    assert not getattr(w.runs["run-1"], "abort_requested", False) and "run-1" in w.runner.started
 
 
 def test_a_test_whose_browser_is_starting_is_pending_and_counts_as_running():
