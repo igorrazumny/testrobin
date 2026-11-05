@@ -5,7 +5,7 @@ import AppState from "@/components/AppState";
 
 const links = [
   { href: "/", label: "Home" },
-  { href: "/documentation/", label: "Documentation" },
+  { href: "/architecture/", label: "Architecture" },
   { href: "/contact/", label: "Contact" },
 ];
 

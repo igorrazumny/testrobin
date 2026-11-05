@@ -85,3 +85,9 @@ a2a-release-check:
 # A new public name: run only with authorization. Way back: make setup-app-domain ARGS=--remove
 setup-app-domain:
 	bash deploy/aws/setup-app-domain.sh $(ARGS)
+
+# REQ-592 "The switch": testrobin.ai, www and architecture.testrobin.ai -> the Amplify website.
+# Public names: run only with authorization, at a quiet hour. ARGS=--status reads only;
+# the way back: make switch-website-domain ARGS=--back
+switch-website-domain:
+	bash deploy/aws/switch-website-domain.sh $(ARGS)
