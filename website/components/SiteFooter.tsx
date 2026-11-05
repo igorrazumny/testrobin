@@ -3,7 +3,6 @@
 // that waits for a decision on the legal and privacy notices.
 const links = [
   { href: "/", label: "Home" },
-  { href: "/documentation/", label: "Documentation" },
   { href: "/architecture/", label: "Architecture" },
   { href: "/contact/", label: "Contact" },
   { href: "https://app.testrobin.ai", label: "Log in" },
