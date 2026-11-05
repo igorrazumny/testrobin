@@ -212,14 +212,6 @@ details.detail-block>div{padding:0 20px 20px}
 .arch-diagram--detail a.cv-link-html:hover .cv-cta-html::before,
 .arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html::before{opacity:1}
 
-/* The app's state next to Log in in the masthead (REQ-593; REQ-594 clause 1), as on the site's other pages. */
-.app-state{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;
-  font-size:13px;color:var(--sub);white-space:nowrap}
-.app-state[hidden]{display:none}
-.app-state-dot{width:8px;height:8px;border-radius:50%;background:#9aa3b2}
-.app-state[data-state="waking"] .app-state-dot,
-.app-state[data-state="going-to-sleep"] .app-state-dot{background:var(--orange)}
-.app-state[data-state="awake"] .app-state-dot{background:#1f9d55}
 
 /* ==== masthead and footer: start ====
    The same block as website/app/site.css, word for word: the site's masthead and

@@ -136,39 +136,21 @@ def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
 
 
-# --- the app's state next to Log in (REQ-593; REQ-594 clause 1) ---
-
-_STATES = ("asleep", "waking", "awake", "going-to-sleep")
+# --- no app state on the public pages (REQ-593, second amendment of 2026-11-05; REQ-594 clause 1) ---
 
 
-def _labels(src):
-    block = src.split("LABELS", 1)[1].split("}", 1)[0]
-    return dict(re.findall(r"""["']?([a-z-]+)["']?:\s*["']([^"']+)["']""", block))
-
-
-def test_app_state_reads_the_status_endpoint_and_never_wakes_the_app():
-    for name in ("components/AppState.tsx", "public/architecture/app.js"):
-        src = _read(name)
-        assert "https://app.testrobin.ai/_wake/status" in src, name
-        assert "POST" not in src and "method" not in src, f"{name} must only read the state"
-        assert "credentials" not in src, f"{name} must not send cookies to the app"
-        assert "typeof state" in src, f"{name} must accept only a string state"
-
-
-def test_both_pages_use_the_same_state_labels():
-    nav, arch = _labels(_read("components/AppState.tsx")), _labels(_read("public/architecture/app.js"))
-    assert set(nav) == set(_STATES) and nav == arch, (nav, arch)
-
-
-def test_the_state_sits_with_log_in():
-    nav = _read("components/SiteNav.tsx")
-    wrapper = nav.split("<AppState />", 1)
-    assert len(wrapper) == 2 and 'href="https://app.testrobin.ai"' in wrapper[1].split("</div>", 1)[0]
-    # The architecture page's state sits next to its masthead Log in (Look clause, 2026-10-20).
+def test_no_public_page_shows_the_app_state_or_contacts_the_app():
+    # The public pages do not show the app's state, and loading them never contacts the app or its
+    # wake controller (as on glasshood.ai).
+    assert not (_W / "components/AppState.tsx").exists()
+    served = [p for p in list((_W / "app").rglob("*")) + list((_W / "components").rglob("*")) + list((_W / "public").rglob("*"))
+              if p.is_file() and p.suffix in {".tsx", ".ts", ".js", ".html", ".css"}]
+    assert served
+    for path in served:
+        src = path.read_text(encoding="utf-8")
+        assert "_wake/status" not in src and "app-state" not in src and "AppState" not in src, path
     arch = _read("public/architecture/index.html")
-    assert re.search(r'<span id="app-state"[^>]*role="status"[^>]*hidden>(?:(?!</div>).)*?'
-                     r'<a href="https://app.testrobin.ai" class="login-button">Log in</a></div>', arch)
-    assert arch.count('id="app-state"') == 1
+    assert '<div class="masthead-entry"><a href="https://app.testrobin.ai" class="login-button">Log in</a></div>' in arch
 
 
 # --- the look (REQ-593 Look clause, 2026-10-20); computed styles and edges: TC-REQ-593-12 ---
