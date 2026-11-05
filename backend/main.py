@@ -1124,23 +1124,6 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # gates the headless guardrail banner on the run, not the live UI toggle.
     run.headless = bool(req.headless)
 
-    # REQ-583: choose the execution transport. Headless = an in-process
-    # Playwright driver that owns its own queue + ws_send (a "virtual
-    # extension"); extension = the live WebSocket session (unchanged).
-    # The browser is LAUNCHED inside _run_and_trace (below), NOT here,
-    # so its teardown is ALWAYS protected by that task's finally — setup code
-    # between this point and create_task() can no longer leak a Chromium.
-    driver = None
-    if req.headless:
-        from backend.headless_driver import HeadlessDriver
-        driver = HeadlessDriver(run_id=run_id)
-        queue = driver.queue
-    else:
-        queue = session_queues.get(req.session_id)
-        if not queue:
-            queue = asyncio.Queue()
-            session_queues[req.session_id] = queue
-
     # Create evidence record so /reports/{run_id} works
     title = req.title or f"Run {run_id[:8]}"
     source_file = req.source_file or "api"
@@ -1232,6 +1215,27 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                                detail={"app_id": req.app_id, "steps": len(req.steps)})
                 finally:
                     db.close()
+
+    # REQ-583: choose the execution transport. Headless = an in-process
+    # Playwright driver that owns its own queue + ws_send (a "virtual
+    # extension"); extension = the live WebSocket session (unchanged).
+    # The browser is LAUNCHED inside _run_and_trace (below), NOT here,
+    # so its teardown is ALWAYS protected by that task's finally — setup code
+    # between this point and create_task() can no longer leak a Chromium.
+    # REQ-063/064: the driver reserves TestRobin's browser until the
+    # run's task stops it, so it is created only here, after the steps that can fail
+    # (the run's database row above) and right before that task. start_run awaits
+    # nothing, so no other start can slip in between.
+    driver = None
+    if req.headless:
+        from backend.headless_driver import HeadlessDriver
+        driver = HeadlessDriver(run_id=run_id)
+        queue = driver.queue
+    else:
+        queue = session_queues.get(req.session_id)
+        if not queue:
+            queue = asyncio.Queue()
+            session_queues[req.session_id] = queue
 
     # Launch orchestrator in background task, save trace on completion
     _db_run_id = db_run_id  # capture for closure

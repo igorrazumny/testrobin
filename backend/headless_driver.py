@@ -205,8 +205,9 @@ _SCROLL_JS = """
 
 # REQ-063/064: a headless start reserves TestRobin's one browser from the
 # moment its driver exists until the driver is stopped, whichever way in started it (the
-# dashboard, MCP or A2A). main.start_run creates the driver before anything awaits and its
-# run's teardown always stops it. backend.agent_runs reads this so an agent never starts a
+# dashboard, MCP or A2A). main.start_run creates the driver right before the run's task,
+# after every step that can fail, and awaits nothing before it; that task's
+# teardown always stops it. backend.agent_runs reads this so an agent never starts a
 # second browser while one is starting or running.
 RESERVED: set = set()
 
