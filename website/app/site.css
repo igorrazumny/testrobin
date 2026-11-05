@@ -30,14 +30,14 @@
   height: var(--masthead-h);
 }
 .masthead-logo { display: block; flex-shrink: 0; }
+/* The logo is as tall as 9robots.ai's: 43 px, and 39 px below 768 px. Its image is cut so the
+   icon and the word have 9robots.ai's proportions and fill the same share of the height. It is
+   always shown at full strength, here and in the footer: never faded, not changed when pointed at. */
 .masthead-logo img {
   display: block;
-  height: 40px;
+  height: 43px;
   width: auto;
-  opacity: 0.5;
-  transition: opacity 0.2s ease;
 }
-.masthead-logo:hover img { opacity: 1; }
 .masthead-links {
   display: flex;
   align-items: center;
@@ -62,7 +62,7 @@
   margin-left: 28px;
   flex-shrink: 0;
 }
-/* Log in: the outlined button (gray text, light outline, orange when pointed at),
+/* Log in: the outlined button (gray text, light outline, blue when pointed at),
    sized for the masthead. */
 .login-button {
   display: inline-block;
@@ -76,8 +76,8 @@
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .login-button:hover {
-  background: var(--orange);
-  border-color: var(--orange);
+  background: var(--blue);
+  border-color: var(--blue);
   color: #ffffff;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   text-decoration: none;
@@ -101,7 +101,6 @@
   display: block;
   height: 28px;
   width: auto;
-  opacity: 0.5;
 }
 .site-footer-brand p {
   margin: 10px 0 0;
@@ -120,8 +119,10 @@
 }
 .site-footer-link:hover { color: var(--orange); text-decoration: none; }
 /* Below 768 px the logo and Log in share the first row and the page links take a
-   second, so nothing is squeezed; the app state sits under Log in. */
+   second, so nothing is squeezed (the logo never shrinks); Log in keeps 24 px from the logo. */
 @media (max-width: 767px) {
+  .masthead-logo { margin-right: 24px; }
+  .masthead-logo img { height: 39px; }
   .masthead-row {
     height: auto;
     flex-wrap: wrap;
@@ -146,19 +147,25 @@
   }
   .site-footer-row { flex-direction: column; align-items: flex-start; }
 }
+/* On phones up to 480 px Log in is a little smaller and keeps at least 12 px from the logo, so
+   the logo, as tall as 9robots.ai's, and Log in share the first row down to 320 px. */
+@media (max-width: 480px) {
+  .masthead-logo { margin-right: 12px; }
+  .login-button { padding: 6px 12px; font-size: 15px; }
+}
 /* ==== masthead and footer: end ==== */
+
+/* Buttons fill with the blue when pointed at, as on glasshood.ai (REQ-593, second amendment of
+   2026-11-05); the shared design system in globals.css fills them orange. */
+a.button:hover,
+button.button:hover,
+.cta a.button:hover {
+  background: var(--blue);
+  border-color: var(--blue);
+}
 
 /* ---- Home ---- */
 .hero { position: relative; }
-/* The soft blue-and-orange wash in the top right corner, as on 9robots.ai. */
-.hero-wash {
-  position: absolute;
-  inset: 0 0 -160px 0;
-  pointer-events: none;
-  background:
-    radial-gradient(48% 62% at 100% 0%, rgba(12, 65, 205, 0.2) 0%, rgba(12, 65, 205, 0.06) 45%, rgba(12, 65, 205, 0) 72%),
-    radial-gradient(36% 48% at 94% 62%, rgba(231, 90, 30, 0.1) 0%, rgba(231, 90, 30, 0) 70%);
-}
 .hero-body {
   position: relative;
   padding-top: 104px;
@@ -210,6 +217,83 @@
   line-height: 1.55;
   color: var(--sub);
 }
+/* Home's cards open their sections further down, as the architecture page's top cards do
+   (REQ-593, second amendment of 2026-11-05): the same pointer effects, in the blue. */
+.feature-link {
+  position: relative;
+  overflow: hidden;
+  display: block;
+  color: inherit;
+  cursor: pointer;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+.feature-link,
+.feature-link * { text-decoration: none !important; }
+.feature-link:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06);
+  border-color: var(--blue);
+}
+.feature-link:focus-visible { outline: 2px solid var(--navy); outline-offset: 2px; }
+.feature-link .pd-card-icon { transition: transform 0.18s ease; }
+.feature-link:hover .pd-card-icon { transform: scale(1.05); }
+.feature-link .feature-text::after {
+  content: "Click to read the section →";
+  display: block;
+  margin-top: 14px;
+  font-size: 17px;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.25);
+  transition: opacity 0.15s ease;
+}
+.feature-link:hover .feature-text::after { opacity: 0; }
+.feature-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  pointer-events: none;
+  border-radius: inherit;
+}
+.feature-link:hover .feature-overlay { opacity: 1; }
+.feature-overlay-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--blue);
+  color: #ffffff;
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 17px;
+  font-weight: 500;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
+}
+.home-cards.open .features { padding-bottom: 24px; }
+.home-details { padding-bottom: 96px; }
+.home-detail {
+  padding-top: 28px;
+  padding-bottom: 28px;
+  scroll-margin-top: 24px;
+}
+.home-detail h2 {
+  margin: 0 0 14px;
+  font-size: 22px;
+  line-height: 1.3;
+  font-weight: 700;
+  color: var(--blue);
+  letter-spacing: -0.01em;
+}
+.home-detail p {
+  margin: 0;
+  max-width: 760px;
+  font-size: 19px;
+  line-height: 1.55;
+  color: var(--sub);
+}
 
 /* ---- Contact ---- */
 .page {
@@ -242,14 +326,9 @@ a.form-note-link:hover { color: var(--orange); }
   .features { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 767px) {
-  /* On a phone the wash keeps to the corner, clear of the heading. */
-  .hero-wash {
-    background:
-      radial-gradient(60% 26% at 100% 0%, rgba(12, 65, 205, 0.16) 0%, rgba(12, 65, 205, 0) 72%),
-      radial-gradient(50% 22% at 100% 46%, rgba(231, 90, 30, 0.08) 0%, rgba(231, 90, 30, 0) 70%);
-  }
   .hero-body { padding-top: 56px; padding-bottom: 48px; }
   .hero-text { margin-bottom: 32px; }
   .features { padding-bottom: 64px; }
+  .home-details { padding-bottom: 64px; }
   .page { padding-top: 40px; padding-bottom: 64px; }
 }

@@ -136,39 +136,21 @@ def test_static_export_configured():
     assert 'output: "export"' in _read("next.config.ts")
 
 
-# --- the app's state next to Log in (REQ-593; REQ-594 clause 1) ---
-
-_STATES = ("asleep", "waking", "awake", "going-to-sleep")
+# --- no app state on the public pages (REQ-593, second amendment of 2026-11-05; REQ-594 clause 1) ---
 
 
-def _labels(src):
-    block = src.split("LABELS", 1)[1].split("}", 1)[0]
-    return dict(re.findall(r"""["']?([a-z-]+)["']?:\s*["']([^"']+)["']""", block))
-
-
-def test_app_state_reads_the_status_endpoint_and_never_wakes_the_app():
-    for name in ("components/AppState.tsx", "public/architecture/app.js"):
-        src = _read(name)
-        assert "https://app.testrobin.ai/_wake/status" in src, name
-        assert "POST" not in src and "method" not in src, f"{name} must only read the state"
-        assert "credentials" not in src, f"{name} must not send cookies to the app"
-        assert "typeof state" in src, f"{name} must accept only a string state"
-
-
-def test_both_pages_use_the_same_state_labels():
-    nav, arch = _labels(_read("components/AppState.tsx")), _labels(_read("public/architecture/app.js"))
-    assert set(nav) == set(_STATES) and nav == arch, (nav, arch)
-
-
-def test_the_state_sits_with_log_in():
-    nav = _read("components/SiteNav.tsx")
-    wrapper = nav.split("<AppState />", 1)
-    assert len(wrapper) == 2 and 'href="https://app.testrobin.ai"' in wrapper[1].split("</div>", 1)[0]
-    # The architecture page's state sits next to its masthead Log in (Look clause, 2026-10-20).
+def test_no_public_page_shows_the_app_state_or_contacts_the_app():
+    # The public pages do not show the app's state, and loading them never contacts the app or its
+    # wake controller (as on glasshood.ai).
+    assert not (_W / "components/AppState.tsx").exists()
+    served = [p for p in list((_W / "app").rglob("*")) + list((_W / "components").rglob("*")) + list((_W / "public").rglob("*"))
+              if p.is_file() and p.suffix in {".tsx", ".ts", ".js", ".html", ".css"}]
+    assert served
+    for path in served:
+        src = path.read_text(encoding="utf-8")
+        assert "_wake/status" not in src and "app-state" not in src and "AppState" not in src, path
     arch = _read("public/architecture/index.html")
-    assert re.search(r'<span id="app-state"[^>]*role="status"[^>]*hidden>(?:(?!</div>).)*?'
-                     r'<a href="https://app.testrobin.ai" class="login-button">Log in</a></div>', arch)
-    assert arch.count('id="app-state"') == 1
+    assert '<div class="masthead-entry"><a href="https://app.testrobin.ai" class="login-button">Log in</a></div>' in arch
 
 
 # --- the look (REQ-593 Look clause, 2026-10-20); computed styles and edges: TC-REQ-593-12 ---
@@ -333,3 +315,140 @@ def test_lockfile_matches_the_manifest():
     root = json.loads(_read("package-lock.json"))["packages"][""]
     assert root.get("dependencies") == pkg.get("dependencies")
     assert root.get("devDependencies") == pkg.get("devDependencies")
+
+
+# --- the masthead logo (REQ-593, second amendment of 2026-11-05, point 1) ---
+
+_NAV_LOGO = _W / "public/img/logo-nav.png"
+_NINEROBOTS_MARK, _NINEROBOTS_WORD = 943 / 982, 660 / 982  # 9robots.ai's logo: the mark and the word's share of the height
+
+
+def _png_rgba_rows(path):
+    """Width, height, bytes per pixel and decoded rows of an 8-bit, non-interlaced RGB(A) PNG."""
+    import struct
+    import zlib
+    data, pos, idat = path.read_bytes(), 8, b""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    while pos < len(data):
+        length, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", chunk)
+            assert depth == 8 and ctype in (2, 6) and interlace == 0
+            bpp = 4 if ctype == 6 else 3
+        elif kind == b"IDAT":
+            idat += chunk
+        pos += 12 + length
+    raw, stride, prev, rows = zlib.decompress(idat), width * bpp, bytearray(width * bpp), []
+    for y in range(height):
+        kind, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for i in range(stride):
+            a, b = (line[i - bpp] if i >= bpp else 0), prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            if kind == 1: line[i] = (line[i] + a) & 255
+            elif kind == 2: line[i] = (line[i] + b) & 255
+            elif kind == 3: line[i] = (line[i] + (a + b) // 2) & 255
+            elif kind == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        rows.append(bytes(line))
+        prev = line
+    return width, height, bpp, rows
+
+
+def _logo_shares(path):
+    """Width, height, and the shares of the height taken by the whole mark and by the word, where the
+    word is everything right of the widest empty column gap (the gap between icon and word)."""
+    width, height, bpp, rows = _png_rgba_rows(path)
+    seen = lambda row, x: ((row[x * bpp + 3] if bpp == 4 else 255) > 24 and sum(row[x * bpp:x * bpp + 3]) < 3 * 245)
+    cols = [any(seen(row, x) for row in rows) for x in range(width)]
+    gaps, start = [], None
+    for x, c in enumerate(cols + [True]):
+        if not c and start is None:
+            start = x
+        elif c and start is not None:
+            gaps.append((x - start, x)); start = None
+    word_from = max(g for g in gaps if g[1] < width)[1]
+    mark = [y for y, row in enumerate(rows) if any(seen(row, x) for x in range(width))]
+    word = [y for y, row in enumerate(rows) if any(seen(row, x) for x in range(word_from, width))]
+    return width, height, (mark[-1] - mark[0] + 1) / height, (word[-1] - word[0] + 1) / height
+
+
+def test_the_masthead_logo_is_as_tall_as_9robots_ai_and_never_faded():
+    # As on glasshood.ai: the box is 43 px (39 px below 768 px), the image cut so the icon and the word fill
+    # 9robots.ai's shares of the height, and neither the masthead nor the footer logo is faded or changes
+    # when pointed at. Home, Contact and the architecture page use the same image.
+    css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert ".masthead-logo img { display: block; height: 43px; width: auto; }" in css
+    assert ".masthead-logo { margin-right: 24px; } .masthead-logo img { height: 39px; }" in css
+    rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
+    logo_rules = [(sel.strip(), body) for sel, body in rules if "masthead-logo" in sel or "site-footer-brand" in sel]
+    assert logo_rules and all("opacity" not in body for _, body in logo_rules)
+    assert not any(":hover" in sel for sel, _ in logo_rules)
+    assert '<img src="/img/logo-nav.png" alt="TestRobin" width={652} height={132} />' in _read("components/SiteNav.tsx")
+    assert 'class="masthead-logo"><img src="/img/logo-nav.png" alt="TestRobin" width="652" height="132"></a>' in _read("public/architecture/index.html")
+    width, height, mark, word = _logo_shares(_NAV_LOGO)
+    assert (width, height) == (652, 132)
+    assert abs(mark - _NINEROBOTS_MARK) < 0.01, f"the mark fills {mark:.3f} of the logo, 9robots.ai's {_NINEROBOTS_MARK:.3f}"
+    assert abs(word - _NINEROBOTS_WORD) < 0.01, f"the word fills {word:.3f} of the logo, 9robots.ai's {_NINEROBOTS_WORD:.3f}"
+
+
+def test_no_wash_and_blue_when_pointed_at():
+    # REQ-593, second amendment of 2026-11-05, points 3 and 5 (as on glasshood.ai): no colour wash behind
+    # the hero; buttons, Log in included, and the architecture page's top cards use the blue when pointed at.
+    assert "hero-wash" not in _read("app/page.tsx") and "hero-wash" not in _read("app/site.css")
+    site = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert "a.button:hover, button.button:hover, .cta a.button:hover { background: var(--blue); border-color: var(--blue); }" in site
+    for css in (site, " ".join(re.sub(r"/\*.*?\*/", "", _read("public/architecture/styles.css"), flags=re.S).split())):
+        assert ".login-button:hover { background: var(--blue); border-color: var(--blue);" in css
+    arch = _read("public/architecture/styles.css")
+    assert "a.button:hover{background:var(--blue);border-color:var(--blue);color:#fff;" in arch
+    assert ".pd-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06);border-color:var(--blue)}" in arch
+    assert re.search(r"\.pd-card-overlay-text\{[^}]*background:var\(--blue\)", arch)
+
+
+_HOME_DETAILS = {
+    "vision": "The agent works from the rendered screenshot, the same pixels a human sees, and locates elements by sight, "
+              "not by CSS or XPath selectors, IDs or DOM queries. A refactor that renames a class, reshuffles the markup or "
+              "swaps a component framework is therefore far less likely to break a test: the test was never bound to the "
+              "markup. Locating happens on a two-level grid: the model first names a cell of a grid drawn over the "
+              "screenshot, then picks the precise spot on a finer grid over that cell. It is built for the hardest case, a "
+              "dense matrix form of checkboxes.",
+    "plain-english": "Tests are written in plain English, and a compiler turns the natural-language steps into structured, "
+                     "executable steps. Steps name a value and a target (“Click Rarely for the DCA question”), never a "
+                     "position, so a test survives columns being added or reordered. Each step runs in a two-phase loop: act "
+                     "(find the target, then click, type or select), then verify that the page changed as intended. The "
+                     "agent never advances on an unverified step; a step that did not take effect fails.",
+    "evidence": "Every run produces a tamper-evident, step-by-step GxP evidence report as a PDF, sealed with SHA-256 and "
+                "aligned to ALCOA+. A run streams from memory while it executes and is written through to PostgreSQL: runs, "
+                "steps, traces and the evidence record. A finished run's evidence is durable and can be reopened; the live "
+                "view and the permanent record are the same data, captured once.",
+}
+
+
+def test_home_cards_open_their_sections_like_the_architecture_page():
+    # REQ-593, second amendment of 2026-11-05, point 6: each card can be clicked as a whole; it then shows a
+    # section further down on Home with more about its topic and scrolls to it, in the approved text.
+    page = _read("app/page.tsx")
+    assert "<HomeCards cards={features} />" in page
+    for cid, detail in _HOME_DETAILS.items():
+        assert f'id: "{cid}"' in page and f"detail: {json.dumps(detail, ensure_ascii=False)}," in page, cid
+    cards = _read("components/HomeCards.tsx")
+    assert cards.startswith('"use client";')
+    assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen(true);" in cards
+    assert 'scrollIntoView({ behavior: "smooth", block: "start" })' in cards
+    assert '<div className="home-details" hidden={!open}>' in cards and "Click to read the section &rarr;" in cards
+    css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
+    assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
+    assert re.search(r"\.feature-overlay-text \{[^}]*background: var\(--blue\);", css)
+    assert '.feature-link .feature-text::after { content: "Click to read the section →";' in css
+
+
+def test_the_architecture_pages_implementation_rows_fit_a_phone():
+    # REQ-593 phone rule: nothing overflows at 320 px, with every section open. The rows in Implementation
+    # details had a fixed 130 px label column, so a long word pushed them 14 px past a 320 px screen once the
+    # section was open; up to 480 px the label now sits above its text.
+    arch = _read("public/architecture/styles.css")
+    assert ".impl-item>strong{flex:0 0 130px;color:var(--navy)}" in arch
+    assert "@media(max-width:480px){.impl-item{flex-direction:column;gap:2px}.impl-item>strong{flex:none}}" in arch

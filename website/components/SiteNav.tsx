@@ -1,7 +1,6 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import AppState from "@/components/AppState";
 
 const links = [
   { href: "/", label: "Home" },
@@ -15,8 +14,7 @@ const samePage = (a: string, b: string) => (a.replace(/\/+$/, "") || "/") === (b
 // The masthead as on 9robots.ai (REQ-593, Look clause; styles in app/site.css).
 // One row from 768 px up. Below that, the logo and Log in share the first row and
 // the page links wrap to a second, so nothing is squeezed (the logo never shrinks).
-// The app's state sits left of Log in from 768 px up, and under it below that; one
-// row needs about 670 px once the longest state label is shown.
+// The public pages show no app state (REQ-593, second amendment of 2026-11-05).
 export default function SiteNav() {
   const pathname = usePathname() ?? "";
   return (
@@ -24,7 +22,7 @@ export default function SiteNav() {
       <div className="site-wrap masthead-row">
         <a href="/" aria-label="TestRobin — home" className="masthead-logo">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/img/logo.png" alt="TestRobin" />
+          <img src="/img/logo-nav.png" alt="TestRobin" width={652} height={132} />
         </a>
         <nav className="masthead-links" aria-label="Primary">
           {links.map((l) => (
@@ -39,7 +37,6 @@ export default function SiteNav() {
           ))}
         </nav>
         <div className="masthead-entry">
-          <AppState />
           <a href="https://app.testrobin.ai" className="login-button">
             Log in
           </a>

@@ -32,7 +32,7 @@ p{margin:0 0 1em}
 a.button{display:inline-block;padding:12px 20px;border-radius:12px;border:1px solid rgba(0,0,0,.12);
   background:transparent;color:var(--sub);font-weight:500;font-family:inherit;font-size:19px;cursor:pointer;
   transition:border-color .15s ease,color .15s ease,background .15s ease,box-shadow .15s ease}
-a.button:hover{background:var(--orange);border-color:var(--orange);color:#fff;
+a.button:hover{background:var(--blue);border-color:var(--blue);color:#fff;
   box-shadow:0 4px 16px rgba(0,0,0,.12);text-decoration:none}
 a.button:focus{outline:none}
 a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
@@ -60,7 +60,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .pd-card{position:relative;overflow:hidden;display:flex;gap:18px;padding:24px;background:#fff;
   border:1px solid var(--border);border-radius:12px;color:inherit;cursor:pointer;
   transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease}
-.pd-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06);border-color:var(--orange)}
+.pd-card:hover{transform:translateY(-2px);box-shadow:0 6px 20px rgba(0,0,0,.06);border-color:var(--blue)}
 .pd-card-icon{flex:0 0 auto;width:52px;height:52px;border-radius:12px;background:rgba(0,0,85,.06);
   color:var(--blue);display:flex;align-items:center;justify-content:center;transition:transform .18s ease}
 .pd-card:hover .pd-card-icon{transform:scale(1.05)}
@@ -73,7 +73,7 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .pd-card-overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
   opacity:0;transition:opacity .18s ease;pointer-events:none;border-radius:inherit}
 .pd-card:hover .pd-card-overlay{opacity:1}
-.pd-card-overlay-text{display:inline-flex;align-items:center;gap:8px;background:var(--orange);color:#fff;
+.pd-card-overlay-text{display:inline-flex;align-items:center;gap:8px;background:var(--blue);color:#fff;
   padding:10px 14px;border-radius:12px;font-size:19px;font-weight:500;box-shadow:0 4px 16px rgba(0,0,0,.12);white-space:nowrap}
 
 /* Quiet live-view line */
@@ -120,6 +120,8 @@ pre.code{background:#f4f6fa;border-left:3px solid var(--blue);border-radius:4px;
 @media(min-width:680px){.impl-grid{grid-template-columns:1fr 1fr}}
 .impl-item{display:flex;gap:16px;padding:14px 18px;background:rgba(0,0,0,.025);border-radius:6px;font-size:19px;line-height:1.55}
 .impl-item>strong{flex:0 0 130px;color:var(--navy)}
+/* Up to 480 px the label sits above its text, so a long word cannot push a row past the screen. */
+@media(max-width:480px){.impl-item{flex-direction:column;gap:2px}.impl-item>strong{flex:none}}
 
 /* Collapsible "detail" block (identity mechanism) */
 details.detail-block{margin:16px 0;border:1px solid var(--border);border-radius:8px;background:#fff;max-width:none}
@@ -212,14 +214,6 @@ details.detail-block>div{padding:0 20px 20px}
 .arch-diagram--detail a.cv-link-html:hover .cv-cta-html::before,
 .arch-diagram--detail a.cv-link-html:focus-visible .cv-cta-html::before{opacity:1}
 
-/* The app's state next to Log in in the masthead (REQ-593; REQ-594 clause 1), as on the site's other pages. */
-.app-state{display:inline-flex;align-items:center;gap:6px;vertical-align:middle;
-  font-size:13px;color:var(--sub);white-space:nowrap}
-.app-state[hidden]{display:none}
-.app-state-dot{width:8px;height:8px;border-radius:50%;background:#9aa3b2}
-.app-state[data-state="waking"] .app-state-dot,
-.app-state[data-state="going-to-sleep"] .app-state-dot{background:var(--orange)}
-.app-state[data-state="awake"] .app-state-dot{background:#1f9d55}
 
 /* AI agents (REQ-064 clause 8, amended 2026-11-04): the third hero card spans the row, tool names
    read as code, the MCP-versus-A2A comparison (the .can-cannot geometry) and the A2A task sequence,
@@ -256,14 +250,14 @@ details.detail-block>div{padding:0 20px 20px}
   height: var(--masthead-h);
 }
 .masthead-logo { display: block; flex-shrink: 0; }
+/* The logo is 43 px tall, and 39 px below 768 px, as on the family's other sites. Its image is cut
+   so the icon and the word fill the same share of the height. It is always shown at full
+   strength, here and in the footer: never faded, not changed when pointed at. */
 .masthead-logo img {
   display: block;
-  height: 40px;
+  height: 43px;
   width: auto;
-  opacity: 0.5;
-  transition: opacity 0.2s ease;
 }
-.masthead-logo:hover img { opacity: 1; }
 .masthead-links {
   display: flex;
   align-items: center;
@@ -288,7 +282,7 @@ details.detail-block>div{padding:0 20px 20px}
   margin-left: 28px;
   flex-shrink: 0;
 }
-/* Log in: the outlined button (gray text, light outline, orange when pointed at),
+/* Log in: the outlined button (gray text, light outline, blue when pointed at),
    sized for the masthead. */
 .login-button {
   display: inline-block;
@@ -302,8 +296,8 @@ details.detail-block>div{padding:0 20px 20px}
   transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
 }
 .login-button:hover {
-  background: var(--orange);
-  border-color: var(--orange);
+  background: var(--blue);
+  border-color: var(--blue);
   color: #ffffff;
   box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
   text-decoration: none;
@@ -327,7 +321,6 @@ details.detail-block>div{padding:0 20px 20px}
   display: block;
   height: 28px;
   width: auto;
-  opacity: 0.5;
 }
 .site-footer-brand p {
   margin: 10px 0 0;
@@ -346,8 +339,10 @@ details.detail-block>div{padding:0 20px 20px}
 }
 .site-footer-link:hover { color: var(--orange); text-decoration: none; }
 /* Below 768 px the logo and Log in share the first row and the page links take a
-   second, so nothing is squeezed; the app state sits under Log in. */
+   second, so nothing is squeezed (the logo never shrinks); Log in keeps 24 px from the logo. */
 @media (max-width: 767px) {
+  .masthead-logo { margin-right: 24px; }
+  .masthead-logo img { height: 39px; }
   .masthead-row {
     height: auto;
     flex-wrap: wrap;
@@ -371,5 +366,11 @@ details.detail-block>div{padding:0 20px 20px}
     margin-left: auto;
   }
   .site-footer-row { flex-direction: column; align-items: flex-start; }
+}
+/* On phones up to 480 px Log in is a little smaller and keeps at least 12 px from the logo, so
+   the logo and Log in share the first row down to 320 px. */
+@media (max-width: 480px) {
+  .masthead-logo { margin-right: 12px; }
+  .login-button { padding: 6px 12px; font-size: 15px; }
 }
 /* ==== masthead and footer: end ==== */
