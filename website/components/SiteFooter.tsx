@@ -3,7 +3,6 @@
 // the Privacy page (REQ-593, Privacy page clause, 2026-11-04) holds it, linked here.
 const links = [
   { href: "/", label: "Home" },
-  { href: "/documentation/", label: "Documentation" },
   { href: "/architecture/", label: "Architecture" },
   { href: "/contact/", label: "Contact" },
   { href: "/privacy/", label: "Privacy" },

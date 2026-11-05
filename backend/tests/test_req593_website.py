@@ -29,9 +29,11 @@ def _all_source_text():
 
 
 def test_nav_has_exactly_the_four_surfaces():
+    # REQ-593 as amended 2026-11-05: Home · Architecture · Contact · Log in; no Documentation page for now.
     nav = _read("components/SiteNav.tsx")
-    for needle in ('href: "/"', '"/documentation/"', '"/contact/"', 'https://app.testrobin.ai'):
+    for needle in ('href: "/"', '{ href: "/architecture/", label: "Architecture" }', '"/contact/"', 'https://app.testrobin.ai'):
         assert needle in nav, f"nav missing {needle}"
+    assert "documentation" not in nav.lower()
     assert "register" not in nav.lower(), "no registration surface (REQ-593)"
 
 
@@ -61,15 +63,14 @@ def test_indexable_metadata():
     assert (_W / "app/robots.ts").exists() and (_W / "app/sitemap.ts").exists()
 
 
-_PUBLIC_PAGES = ("/", "/documentation/", "/contact/", "/architecture/", "/privacy/")
+_PUBLIC_PAGES = ("/", "/contact/", "/architecture/", "/privacy/")
 
 
 def test_each_public_page_has_its_own_canonical_address_and_open_graph():
     seo = _read("app/seo.ts")
     assert "alternates: { canonical: path }" in seo and "url: path" in seo
     assert "siteName" in seo and "type:" in seo
-    for page, path in (("app/contact/page.tsx", "/contact/"),
-                       ("app/documentation/page.tsx", "/documentation/")):
+    for page, path in (("app/contact/page.tsx", "/contact/"),):
         assert re.search(r'pageMetadata\(\s*"' + re.escape(path) + '"', _read(page)), page
     # The home page's title, description and Open Graph are the root layout's.
     assert 'alternates: { canonical: "/" }' in _read("app/page.tsx")
@@ -85,6 +86,7 @@ def test_every_public_page_is_in_the_sitemap_and_robots_names_it():
     sm = _read("app/sitemap.ts")
     for path in _PUBLIC_PAGES:
         assert f'"{path}"' in sm, path
+    assert '"/documentation/"' not in sm, "no Documentation page for now (REQ-593, amended 2026-11-05)"
     assert 'sitemap: "https://testrobin.ai/sitemap.xml"' in _read("app/robots.ts")
 
 
@@ -97,7 +99,7 @@ def test_the_tab_shows_the_testrobin_icon():
 def test_trailing_slash_policy_consistent():
     assert "trailingSlash: true" in _read("next.config.ts")
     sm = _read("app/sitemap.ts")
-    assert '"/documentation/"' in sm and '"/contact/"' in sm and '"/architecture/"' in sm
+    assert '"/contact/"' in sm and '"/architecture/"' in sm
 
 
 def test_architecture_copy_origin_fixes():
@@ -181,10 +183,21 @@ def test_every_page_ends_with_the_footer_and_it_holds_no_company_or_legal_text()
     layout = _read("app/layout.tsx")
     assert layout.index("{children}") < layout.index("<SiteFooter />")
     footer = _read("components/SiteFooter.tsx")
-    for href in ('"/"', '"/documentation/"', '"/architecture/"', '"/contact/"', '"https://app.testrobin.ai"'):
+    for href in ('"/"', '"/architecture/"', '"/contact/"', '"https://app.testrobin.ai"'):
         assert f"href: {href}" in footer, href
+    assert "documentation" not in footer.lower()
     for legal in ("©", "&copy;", "copyright", "rights reserved", "gmbh"):
         assert legal not in footer.lower(), legal
+
+
+def test_documentation_opens_the_architecture_reference():
+    # REQ-593 as amended 2026-11-05: a link to /documentation/ opens the architecture reference; the page
+    # is not indexed, its canonical address is the architecture page, and it is not in the sitemap.
+    page = _read("app/documentation/page.tsx")
+    assert '<meta httpEquiv="refresh" content="0; url=/architecture/" />' in page
+    assert "robots: { index: false, follow: true }" in page
+    assert 'alternates: { canonical: "https://testrobin.ai/architecture/" }' in page
+    assert '<a href="/architecture/">' in page and "pageMetadata" not in page
 
 
 def test_the_masthead_marks_the_current_page():
@@ -202,9 +215,10 @@ def test_the_architecture_page_carries_the_sites_masthead_and_footer():
     assert '<a href="/" aria-label="TestRobin — home" class="masthead-logo">' in masthead
     for href, label in (("/", "Home"), ("/contact/", "Contact")):
         assert f'<a href="{href}" class="masthead-link">{label}</a>' in masthead
-    assert '<a href="/documentation/" class="masthead-link" aria-current="page">Documentation</a>' in masthead
+    assert '<a href="/architecture/" class="masthead-link" aria-current="page">Architecture</a>' in masthead
     footer = arch.split('<footer class="footer">', 1)[1].split("</footer>", 1)[0]
-    for href in ("/", "/documentation/", "/architecture/", "/contact/", "https://app.testrobin.ai"):
+    assert "documentation" not in (masthead + footer).lower()
+    for href in ("/", "/architecture/", "/contact/", "https://app.testrobin.ai"):
         assert f'<a href="{href}" class="site-footer-link">' in footer, href
     assert '<h1 class="page-title">Architecture reference</h1>' in arch
     # No logo opens the app: the only TestRobin logos are the masthead's (Home) and the footer's.
