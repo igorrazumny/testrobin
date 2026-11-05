@@ -53,6 +53,17 @@ def test_the_footer_and_the_contact_form_link_to_it():
     assert 'href="/privacy/"' in _read("components/ContactForm.tsx")
 
 
+def test_the_architecture_pages_footer_links_to_it_too():
+    # "Every footer": the architecture page is a static file with its own copy of the footer
+    # (public/architecture/index.html), so it must list the same links as SiteFooter.
+    react = re.findall(r'\{ href: "([^"]+)", label: "([^"]+)" \}', _read("components/SiteFooter.tsx"))
+    page = _read("public/architecture/index.html")
+    nav = page[page.index('<nav class="site-footer-links"'):]
+    static = re.findall(r'<a href="([^"]+)" class="site-footer-link">([^<]+)</a>', nav[:nav.index("</nav>")])
+    assert ("/privacy/", "Privacy") in react
+    assert static == react
+
+
 def test_deploy_passes_a_build_whose_privacy_page_names_the_company(tmp_path):
     r = _run_deploy(tmp_path, {"index.html": "<p>TestRobin</p>",
                                "privacy/index.html": "<p>9RobotsAI GmbH, Switzerland</p>",
