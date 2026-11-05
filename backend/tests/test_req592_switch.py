@@ -134,7 +134,8 @@ def answer():
         n = int(open(os.path.join(D, "gap")).read()) if os.path.exists(os.path.join(D, "gap")) else int(os.environ.get("FAKE_GAP", "0"))
         open(os.path.join(D, "gap"), "w").write(str(max(n - 1, 0)))
         if n > 0: return None
-    for r in rules:
+    late = os.environ.get("FAKE_REDIRECTS")  # Amplify turns redirects on only once the domain is active
+    for r in rules if not (late == "never" or (late == "late" and not os.path.exists(os.path.join(D, "t_apex")))) else []:
         src = r["source"].replace("<*>", "")
         if ("%s://%s%s" % (scheme, host, path)).startswith(src): return (int(r["status"]), "", r["target"].replace("<*>", path[1:]))
     if scheme == "http": return (301, "", "https://%s/" % host)
@@ -430,3 +431,18 @@ def test_unknown_arguments_are_refused(tmp_path):
 def test_make_target_runs_the_script_with_args():
     makefile = (_ROOT / "Makefile").read_text(encoding="utf-8")
     assert "switch-website-domain:\n\tbash deploy/aws/switch-website-domain.sh $(ARGS)" in makefile
+
+
+def test_redirects_that_amplify_turns_on_late_do_not_hold_up_the_move(tmp_path):
+    # Seen live 2026-11-05: AWAITING_APP_CNAME, and the hosting answered www and architecture with the
+    # site (200) for 9 minutes, because Amplify turns the redirects on only once its domain is active.
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_REDIRECTS="late")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "redirect to it" in r.stdout
+
+
+def test_redirects_that_never_come_stop_with_a_clear_message(tmp_path):
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_REDIRECTS="never", limit="30")
+    assert r.returncode == 1 and "do not redirect" in r.stderr and "Nothing is broken" in r.stderr, r.stdout + r.stderr

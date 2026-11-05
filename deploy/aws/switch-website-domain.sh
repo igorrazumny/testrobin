@@ -167,12 +167,16 @@ fi
 
 echo "### 2. ${WWW} and ${ARCH}, once the new hosting answers for them (no gap) ###"
 via() { local n=$1 p=$2; shift 2; code "$@" --connect-to "$n:443:$DIST:443" "https://$n$p"; }  # the new hosting, before DNS
+# Amplify turns its redirect rules on only once the domain is active, and that needs these records first
+# (seen live 2026-11-05: AWAITING_APP_CNAME, the hosting answering 200 for 9 minutes). So the hosting is
+# ready for a name when it answers for it with its certificate: with the redirect, or with the site itself.
+ready_for() { case "$(via "$1" "$2" -m "$(cap 10)")" in "301 $3"|"200 ") return 0 ;; *) return 1 ;; esac; }
 deadline; READY=""
 while [ "$(left)" -gt 0 ]; do
   if D=$(domain awsb); then read -r ST DIST _ <<< "$D"; fi
   [ "$ST" != FAILED ] || die "Amplify could not connect ${DOMAIN}; $BACK"
-  if [ "$DIST" != "-" ] && [ "$(via "$WWW" /documentation/ -m "$(cap 10)")" = "301 https://${DOMAIN}/documentation/" ] \
-     && [ "$(via "$ARCH" / -m "$(cap 10)")" = "301 https://${DOMAIN}/architecture/" ]; then READY=1; break; fi
+  if [ "$DIST" != "-" ] && ready_for "$WWW" /documentation/ "https://${DOMAIN}/documentation/" \
+     && ready_for "$ARCH" / "https://${DOMAIN}/architecture/"; then READY=1; break; fi
   echo "  Amplify: $ST; its hosting does not answer for both names yet (+$(elapsed) s)"; pause
 done
 [ -n "$READY" ] || die "the new hosting does not answer for ${WWW} and ${ARCH} after $(elapsed) s; no name was moved. Run again later, or $BACK"
@@ -247,8 +251,14 @@ case "$(code -4 "http://${DOMAIN}/")" in
   "301 https://${DOMAIN}/"|"301 https://${DOMAIN}:443/") ;;
   *) die "http://${DOMAIN}/ does not redirect to HTTPS; $BACK" ;;
 esac
-[ "$(code -4 "https://${WWW}/documentation/")" = "301 https://${DOMAIN}/documentation/" ] || die "${WWW} does not redirect; $BACK"
-[ "$(code -4 "https://${ARCH}/")" = "301 https://${DOMAIN}/architecture/" ] || die "${ARCH} does not redirect; $BACK"
+# www and architecture serve the website already; Amplify turns their redirects on once the domain is active.
+deadline; REDIRECTS=""
+while [ "$(left)" -gt 0 ]; do
+  if [ "$(code -4 -m "$(cap 10)" "https://${WWW}/documentation/")" = "301 https://${DOMAIN}/documentation/" ] \
+     && [ "$(code -4 -m "$(cap 10)" "https://${ARCH}/")" = "301 https://${DOMAIN}/architecture/" ]; then REDIRECTS=1; break; fi
+  echo "  ${WWW} and ${ARCH} serve the website; waiting for Amplify to turn their redirects on (+$(elapsed) s)"; pause
+done
+[ -n "$REDIRECTS" ] || die "${WWW} and ${ARCH} serve the website but do not redirect to ${DOMAIN} after $(elapsed) s. Amplify turns the redirects on once the domain is active (make switch-website-domain ARGS=--status). Nothing is broken; $BACK if you want the old state."
 ok_health "https://app.${DOMAIN}" || die "https://app.${DOMAIN}/health stopped answering ok; $BACK"
 
 echo ""
