@@ -139,11 +139,9 @@ aws iam create-role --role-name "${PROJECT}-exec-role" --assume-role-policy-docu
 aws iam attach-role-policy --role-name "${PROJECT}-exec-role" \
   --policy-arn arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy >/dev/null 2>&1 \
   || die "could not attach AmazonECSTaskExecutionRolePolicy (IAM perms? role missing?)"
-# kms:Decrypt scoped to SSM-via-service only (REQ-587: '*' resource is over-broad).
-# SSM's managed key has a dynamic ARN, so we constrain by kms:ViaService instead of a key ARN.
-SSM_POL='{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["ssm:GetParameters","ssm:GetParameter"],"Resource":"arn:aws:ssm:'"$REGION"':'"$ACCOUNT"':parameter/'"$PROJECT"'/*"},{"Effect":"Allow","Action":["kms:Decrypt"],"Resource":"*","Condition":{"StringEquals":{"kms:ViaService":"ssm.'"$REGION"'.amazonaws.com"}}}]}'
-if aws iam put-role-policy --role-name "${PROJECT}-exec-role" --policy-name "${PROJECT}-ssm-read" \
-  --policy-document "$SSM_POL" >/dev/null 2>&1; then echo "ssm-read policy set"; else die "could not set ssm-read policy"; fi
+# Reading and decrypting TestRobin's own settings only (REQ-597 clause 3; kms:Decrypt through SSM and only
+# for /testrobin/ parameters, since SSM's managed key has a dynamic ARN), set and proved by its own script.
+bash "$(dirname "$0")/exec-role-policy.sh" || die "could not set the ssm-read policy"
 
 echo "### ALB ###"
 # Two availability zones is the fewest an ALB accepts. Each zone costs one public IPv4

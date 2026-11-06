@@ -93,6 +93,12 @@ setup-app-domain:
 setup-edge:
 	bash deploy/aws/setup-edge.sh $(ARGS)
 
+# REQ-597 clause 3: the role that starts the app reads and decrypts TestRobin's own settings only.
+# Sets that policy, reads it back and proves it with IAM's simulator; changes nothing else.
+# ARGS=--print shows the policy only. (Never re-run setup-aws.sh for this: it reopens port 80.)
+exec-role-policy:
+	bash deploy/aws/exec-role-policy.sh $(ARGS)
+
 # REQ-592 "The switch": testrobin.ai, www and architecture.testrobin.ai -> the Amplify website.
 # Public names: run only with authorization, at a quiet hour. ARGS=--status reads only;
 # the way back: make switch-website-domain ARGS=--back

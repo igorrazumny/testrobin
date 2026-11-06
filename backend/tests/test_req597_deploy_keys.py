@@ -1,0 +1,193 @@
+"""REQ-597 clauses 2 and 3 (clarified 2026-11-06): the app gets only the secrets it uses, and the role that
+starts it reads and decrypts TestRobin's own settings only.
+
+deploy/aws/deploy-fargate.sh runs as itself against a stand-in aws (no build), which records the pre-flight's
+SSM reads and the registered task definition. deploy/aws/exec-role-policy.sh runs against a stand-in aws whose
+simulate-principal-policy evaluates the stored policy as IAM would for these cases (an action, a resource
+pattern, StringEquals and StringLike conditions; a missing context key matches nothing).
+"""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "deploy" / "aws" / "deploy-fargate.sh"
+POLICY = ROOT / "deploy" / "aws" / "exec-role-policy.sh"
+BASE = ["DATABASE_URL", "RUNROBIN_JWT_SECRET", "RUNROBIN_SEED_PASSWORD", "OPENAI_API_KEY"]
+AGENTS = ["TESTROBIN_MCP_SECRET", "TESTROBIN_A2A_KEY", "TESTROBIN_MCP_USER_EMAIL"]
+UNUSED = ["COLDVAULT_API_KEY", "REDPILL_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY"]
+ACCOUNT = "123456789012"
+OWN = f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/"
+
+_FAKE_AWS = r'''#!/usr/bin/env python3
+import fnmatch, json, os, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2])
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+def args_after(flag):
+    out, i = [], a.index(flag) + 1
+    while i < len(a) and not a[i].startswith("--"): out.append(a[i]); i += 1
+    return out
+ssm = set(filter(None, os.environ.get("FAKE_SSM", "").split(",")))
+if cmd == "sts get-caller-identity": print("123456789012")
+elif cmd in ("ecr describe-repositories", "ecr describe-images", "logs create-log-group", "ecs create-cluster",
+             "ecs update-service"): pass
+elif cmd == "ssm get-parameter":
+    if arg("--name").split("/")[-1] not in ssm: sys.exit(254)
+elif cmd == "ssm get-parameters":
+    print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
+elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
+elif cmd == "iam get-role": print("arn:aws:iam::123456789012:role/testrobin-exec-role")
+elif cmd == "ecs register-task-definition":
+    with open(arg("--cli-input-json")[len("file://"):]) as src, open(os.path.join(D, "taskdef.json"), "w") as dst:
+        dst.write(src.read())
+    print("arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:99")
+elif cmd == "ec2 describe-vpcs": print("vpc-1")
+elif cmd == "elbv2 describe-load-balancers":
+    print("subnet-a\tsubnet-b" if "SubnetId" in (arg("--query") or "") else "testrobin-alb-1.us-east-2.elb.amazonaws.com")
+elif cmd == "ec2 describe-security-groups": print("sg-task")
+elif cmd == "elbv2 describe-target-groups": print("arn:tg")
+elif cmd == "ecs describe-services": print("ACTIVE")
+elif cmd == "iam put-role-policy":
+    with open(os.path.join(D, "policy.json"), "w") as f: f.write(arg("--policy-document"))
+elif cmd == "iam get-role-policy":
+    doc = json.load(open(os.path.join(D, "policy.json")))
+    if os.environ.get("FAKE_TAMPER"): doc["Statement"] = doc["Statement"][:1]
+    print(json.dumps(doc))
+elif cmd == "iam simulate-principal-policy":
+    # FAKE_OLD: evaluate the policy the role had before REQ-597 (decrypt through SSM for any parameter)
+    if os.environ.get("FAKE_OLD"):
+        doc = {"Statement": [{"Effect": "Allow", "Action": ["ssm:GetParameters", "ssm:GetParameter"],
+                              "Resource": "arn:aws:ssm:us-east-2:123456789012:parameter/testrobin/*"},
+                             {"Effect": "Allow", "Action": ["kms:Decrypt"], "Resource": "*",
+                              "Condition": {"StringEquals": {"kms:ViaService": "ssm.us-east-2.amazonaws.com"}}}]}
+    else:
+        doc = json.load(open(os.path.join(D, "policy.json")))
+    action, resource = arg("--action-names"), arg("--resource-arns")
+    ctx = {}
+    for e in (args_after("--context-entries") if "--context-entries" in a else []):
+        kv = dict(p.split("=", 1) for p in e.split(","))
+        ctx[kv["ContextKeyName"]] = kv["ContextKeyValues"]
+    def holds(cond):
+        for op, pairs in (cond or {}).items():
+            for k, v in pairs.items():
+                if k not in ctx: return False
+                if op == "StringEquals" and ctx[k] != v: return False
+                if op == "StringLike" and not fnmatch.fnmatchcase(ctx[k], v): return False
+        return True
+    allowed = any(s["Effect"] == "Allow" and action in s["Action"] and fnmatch.fnmatchcase(resource, s["Resource"])
+                  and holds(s.get("Condition")) for s in doc["Statement"])
+    print("allowed" if allowed else "implicitDeny")
+else:
+    print("stand-in aws: unhandled " + " ".join(a), file=sys.stderr); sys.exit(2)
+'''
+
+
+@pytest.fixture
+def fake(tmp_path):
+    d = tmp_path / "fake"
+    (d / "bin").mkdir(parents=True)
+    for name, body in (("aws", _FAKE_AWS), ("sleep", "#!/bin/sh\nexit 0\n")):
+        p = d / "bin" / name
+        p.write_text(body)
+        p.chmod(0o755)
+    return d
+
+
+def run(fake, script, *args, ssm=(), **env):
+    e = {"PATH": f"{fake / 'bin'}:/usr/bin:/bin", "FAKE_DIR": str(fake), "FAKE_SSM": ",".join(ssm),
+         "HOME": os.environ.get("HOME", "/tmp"), **env}
+    return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, env=e)
+
+
+def calls(fake):
+    path = fake / "calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def task_secrets(fake):
+    td = json.loads((fake / "taskdef.json").read_text())
+    return [s["name"] for s in td["containerDefinitions"][0]["secrets"]]
+
+
+def preflight_reads(fake):
+    return [c[c.index("--name") + 1].split("/")[-1] for c in calls(fake) if c[:2] == ["ssm", "get-parameter"]]
+
+
+# --- clause 2: the app gets only the secrets it uses ------------------------------------------------------
+
+def test_the_app_gets_openais_key_and_no_unused_provider_key(fake):
+    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS)  # the unused keys are not even in SSM
+    assert r.returncode == 0, r.stderr
+    assert task_secrets(fake) == BASE + AGENTS
+    assert preflight_reads(fake) == BASE  # a deploy needs only the secrets it gives
+    assert not set(UNUSED) & set(task_secrets(fake))
+
+
+@pytest.mark.parametrize("provider, key", [("dashscope", "DASHSCOPE_API_KEY"), ("redpill", "REDPILL_API_KEY"),
+                                           ("moonshot", "MOONSHOT_API_KEY"), ("platform", "COLDVAULT_API_KEY")])
+def test_another_agent_provider_adds_only_its_own_key(fake, provider, key):
+    r = run(fake, DEPLOY, ssm=BASE + [key], AGENT_PROVIDER=provider, AGENT_MODEL="some-model")
+    assert r.returncode == 0, r.stderr
+    assert task_secrets(fake) == BASE + [key]  # OpenAI's key stays: the vision checks call OpenAI directly
+    assert preflight_reads(fake) == BASE + [key]
+
+
+def test_a_missing_key_of_the_configured_provider_stops_the_deploy(fake):
+    r = run(fake, DEPLOY, ssm=BASE, AGENT_PROVIDER="dashscope", AGENT_MODEL="qwen")
+    assert r.returncode != 0 and "SSM /testrobin/DASHSCOPE_API_KEY" in r.stderr
+    assert not (fake / "taskdef.json").exists()
+
+
+def test_an_unknown_provider_stops_the_deploy_before_any_aws_call(fake):
+    r = run(fake, DEPLOY, ssm=BASE, AGENT_PROVIDER="nobody", AGENT_MODEL="x")
+    assert r.returncode != 0 and "is not a provider TestRobin knows" in r.stderr
+    assert calls(fake) == []
+
+
+def test_the_task_definition_is_valid_json_with_the_mcp_and_a2a_settings_last(fake):
+    assert run(fake, DEPLOY, ssm=BASE + AGENTS).returncode == 0
+    td = json.loads((fake / "taskdef.json").read_text())
+    entries = td["containerDefinitions"][0]["secrets"]
+    assert all(s["valueFrom"] == f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/{s['name']}" for s in entries)
+    assert [s["name"] for s in entries][-3:] == AGENTS
+
+
+# --- clause 3: the start role reads and decrypts TestRobin's own settings only ------------------------------
+
+def test_the_policy_reads_and_decrypts_only_testrobins_own_parameters(fake):
+    r = run(fake, POLICY, "--print")
+    assert r.returncode == 0, r.stderr
+    doc = json.loads(r.stdout)
+    read, decrypt = doc["Statement"]
+    assert read == {"Effect": "Allow", "Action": ["ssm:GetParameters", "ssm:GetParameter"], "Resource": OWN + "*"}
+    assert decrypt["Action"] == ["kms:Decrypt"] and decrypt["Condition"] == {
+        "StringEquals": {"kms:ViaService": "ssm.us-east-2.amazonaws.com"},
+        "StringLike": {"kms:EncryptionContext:PARAMETER_ARN": OWN + "*"}}
+    assert [c[:2] for c in calls(fake)] == [["sts", "get-caller-identity"]]  # --print changes nothing
+
+
+def test_the_policy_is_set_read_back_and_proved(fake):
+    r = run(fake, POLICY, POLICY_PAUSE="0")
+    assert r.returncode == 0, r.stderr
+    assert "proved with IAM's simulator" in r.stdout
+    put = [c for c in calls(fake) if c[:2] == ["iam", "put-role-policy"]]
+    assert len(put) == 1 and put[0][put[0].index("--role-name") + 1] == "testrobin-exec-role"
+    assert put[0][put[0].index("--policy-name") + 1] == "testrobin-ssm-read"
+    assert {c[:2][1] for c in calls(fake) if c[0] == "iam"} == {"put-role-policy", "get-role-policy",
+                                                                 "simulate-principal-policy"}  # nothing else
+
+
+def test_the_simulator_catches_a_role_that_can_decrypt_other_parameters(fake):
+    # The policy the role had before REQ-597: decrypt through SSM for any parameter. The proof must fail.
+    r = run(fake, POLICY, POLICY_PAUSE="0", POLICY_TRIES="2", FAKE_OLD="1")
+    assert r.returncode != 0 and "limited to testrobin's own settings" in r.stderr
+
+
+def test_a_policy_that_reads_back_different_stops(fake):
+    r = run(fake, POLICY, POLICY_PAUSE="0", FAKE_TAMPER="1")
+    assert r.returncode != 0 and "is not the policy just set" in r.stderr
