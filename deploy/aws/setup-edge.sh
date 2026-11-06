@@ -82,6 +82,13 @@ acl_tag() {  # $1 = arn, $2 = key
   aws wafv2 list-tags-for-resource --resource-arn "$1" --region "$EDGE_REGION" \
     --query "TagInfoForResource.TagList[?Key=='$2'].Value | [0]" --output text
 }
+acl_rules_mode() {  # $1 = the web ACL's id: count or block, read from its rules as AWS has them now; fails when
+  # the read fails or the rules neither all count nor all block. The rules, not a tag, are the truth: a tag
+  # write can fail after the change it describes.
+  aws wafv2 get-web-acl --name "$NAME" --scope CLOUDFRONT --id "$1" --region "$EDGE_REGION" --output json \
+    > "$WORK/acl-now.json" || return 1
+  "${PY[@]}" mode "$WORK/acl-now.json"
+}
 dist() {  # "<id> <arn> <domain> <status>" of the distribution that carries DOMAIN, or "None"
   aws cloudfront list-distributions --query \
     "DistributionList.Items[?Aliases.Items && contains(Aliases.Items, '${DOMAIN}')] | [0].[Id,ARN,DomainName,Status]" \
@@ -124,7 +131,8 @@ if [ "$MODE" = status ]; then
   aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --query Parameter.Name --output text >/dev/null 2>&1 \
     && echo "origin secret: in SSM" || echo "origin secret: none"
   read -r A_ID A_ARN _ <<< "$(acl)"
-  [ "${A_ID:-None}" = None ] && echo "web ACL: none" || echo "web ACL: ${NAME}, rules $(acl_tag "$A_ARN" testrobin:mode)"
+  [ "${A_ID:-None}" = None ] && echo "web ACL: none" \
+    || echo "web ACL: ${NAME}, rules $(acl_rules_mode "$A_ID" 2>/dev/null || echo 'unclear (read failed or mixed)')"
   read -r D_ID D_ARN D_DOMAIN D_STATUS <<< "$(dist)"
   if [ "${D_ID:-None}" = None ]; then echo "distribution: none"
   else echo "distribution: ${D_ID} ${D_DOMAIN} ${D_STATUS}; plan: $(plan "$D_ARN" "${A_ARN:-}")"; fi
@@ -277,10 +285,16 @@ check_edge() {  # REQ-574 phase A clause 6: the app answers through the distribu
   echo "edge checked through ${D_DOMAIN}: health, agent card, A2A 401, /traces 401, WebSocket 101"
 }
 
-current_mode() {  # the existing web ACL's rules mode; count for a new one. Only --block changes it.
-  local arn
-  read -r _ arn _ <<< "$(acl)"
-  if [ "${arn:-None}" != None ] && [ "$(acl_tag "$arn" testrobin:mode)" = block ]; then echo block; else echo count; fi
+current_mode() {  # the mode to build with: count for a new web ACL, else the mode its rules have now. Only --block
+  # changes it. A read that fails or is unclear stops the run before anything changes, so a rebuild never turns
+  # blocking rules into counting ones (REQ-574 phase A clause 3). It runs inside $(...), where bash 3.2
+  # does not apply set -e, so every failure is checked here, and the caller checks the status.
+  local out id
+  out=$(acl) || die "could not read the web ACLs; nothing was changed"
+  if [ "$out" = None ]; then echo count; return 0; fi
+  read -r id _ <<< "$out"
+  [ -n "${id:-}" ] && [ "$id" != None ] || die "could not read the web ACL ${NAME}; nothing was changed"
+  acl_rules_mode "$id" || die "could not tell whether the web ACL ${NAME} counts or blocks; nothing was changed"
 }
 
 build() {  # $1 = the rules' mode: count, or the existing web ACL's (current_mode)
@@ -406,7 +420,8 @@ subscribe() {  # the flat-rate Pro plan for the distribution and its web ACL (20
 
 case "$MODE" in
   build)
-    build "$(current_mode)"
+    RULES_MODE=$(current_mode) || exit 1
+    build "$RULES_MODE"
     echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
     ;;
   block)
@@ -416,7 +431,8 @@ case "$MODE" in
     echo "the web ACL's rules now block (REQ-574 phase A, clause 3)"
     ;;
   switch)
-    build "$(current_mode)"
+    RULES_MODE=$(current_mode) || exit 1
+    build "$RULES_MODE"
     point "$D_DOMAIN" "$CF_ZONE"
     echo "${DOMAIN} points at ${D_DOMAIN}; waiting for this machine to reach it through CloudFront"
     for _ in $(seq 1 "$TRIES"); do

@@ -117,6 +117,23 @@ def _lock_files(tmp_path, header, default, world443, world80, prefix):
     return files
 
 
+def _acl_file(tmp_path, rules):
+    p = tmp_path / "acl.json"
+    p.write_text(json.dumps({"WebACL": {"Name": "testrobin-app-edge", "Rules": rules}, "LockToken": "t"}))
+    return str(p)
+
+
+def test_the_mode_is_read_from_the_rules_and_never_guessed(tmp_path):
+    # A build keeps the mode the rules have now; anything unclear stops it.
+    count, block = json.loads(helper("rules", "count")), json.loads(helper("rules", "block"))
+    assert helper("mode", _acl_file(tmp_path, count)).strip() == "count"
+    assert helper("mode", _acl_file(tmp_path, block)).strip() == "block"
+    for unclear in (count[:4] + block[4:], [], [dict(count[4], Action={"Allow": {}})]):
+        out = subprocess.run(["python3", "-I", str(HELPER), "mode", _acl_file(tmp_path, unclear)],
+                             capture_output=True, text=True)
+        assert out.returncode != 0 and out.stdout == ""
+
+
 def test_the_load_balancer_state(tmp_path):
     assert helper("lock", *_lock_files(tmp_path, False, "forward", True, True, False), "pl-cf").strip() == "open"
     assert helper("lock", *_lock_files(tmp_path, True, "fixed-response", False, False, True), "pl-cf").strip() == "locked"

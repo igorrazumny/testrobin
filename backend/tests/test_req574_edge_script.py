@@ -8,6 +8,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "aws" / "setup-edge.sh"
 SECRET = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7"  # what the stand-in openssl makes
@@ -29,6 +31,10 @@ q = arg("--query") or ""
 def save(): json.dump(S, open(os.path.join(D, "state.json"), "w"))
 def out(*vals): print("\t".join("None" if v is None else str(v) for v in vals))
 def fail(msg): print(msg, file=sys.stderr); sys.exit(254)
+once = os.environ.get("FAKE_FAIL_ONCE")  # the first call of this command fails, as AWS throttling does
+if once == cmd and S.get("failed_once") != once:
+    S["failed_once"] = once; save()
+    fail("An error occurred (ThrottlingException) when calling the %s operation: Rate exceeded" % a[1])
 if cmd == "route53 list-hosted-zones-by-name": out("/hostedzone/ZTEST")
 elif cmd == "elbv2 describe-load-balancers": out("arn:alb", "testrobin-alb-1.us-east-2.elb.amazonaws.com", "ZALB", "sg-1")
 elif cmd == "elbv2 describe-listeners":
@@ -62,6 +68,10 @@ elif cmd == "ssm put-parameter":
     S["origin_value"] = open(arg("--value")[len("file://"):]).read().strip(); save()
 elif cmd == "wafv2 list-web-acls":
     acl = S["acl"]; out(acl["id"], acl["arn"], acl["token"]) if acl else out(None)
+elif cmd == "wafv2 get-web-acl":
+    acl = S["acl"]
+    print(json.dumps({"WebACL": {"Name": "testrobin-app-edge", "Id": acl["id"], "Rules": acl["rules"]},
+                      "LockToken": acl["token"]}))
 elif cmd == "wafv2 create-web-acl":
     S["acl"] = {"id": "acl1", "arn": "arn:acl", "token": "t1", "tags": {}, "rules": jfile("--rules"),
                 "protection": jfile("--data-protection-config"), "visibility": arg("--visibility-config")}; save(); out("arn:acl")
@@ -369,4 +379,39 @@ def test_an_existing_plan_that_is_not_pro_stops_with_a_clear_message(tmp_path):
     (d / "state.json").write_text(json.dumps(s))
     r = _run(d, "--switch")
     assert r.returncode != 0 and "not the Pro plan" in r.stderr and _state(d)["plan"]["tier"] == "BUSINESS"
+
+
+def _blocking(d):
+    rules = _state(d)["acl"]["rules"]
+    return (all(r["OverrideAction"] == {"None": {}} for r in rules[:4])
+            and all("Block" in r["Action"] for r in rules[4:]))
+
+
+@pytest.mark.parametrize("read", ["wafv2 list-web-acls", "wafv2 get-web-acl"])
+def test_a_failed_read_of_the_web_acl_stops_a_rebuild_before_it_changes_anything(tmp_path, read):
+    # A read that fails once (AWS throttling) must never turn blocking rules
+    # into counting ones; the rebuild stops before any change.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    before = len(_changes(d))
+    r = _run(d, FAKE_FAIL_ONCE=read)
+    assert r.returncode != 0 and "nothing was changed" in r.stderr and "built;" not in r.stdout
+    assert _changes(d)[before:] == [] and _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
+
+def test_a_failed_tag_read_keeps_the_rules_blocking(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    assert _run(d, FAKE_FAIL_ONCE="wafv2 list-tags-for-resource").returncode == 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
+
+def test_a_rebuild_takes_the_mode_from_the_rules_not_from_a_stale_tag(tmp_path):
+    # --block updated the rules, then its tag write failed: the tag still says count. A rebuild keeps blocking.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    assert _run(d, "--block", FAKE_FAIL_ONCE="wafv2 tag-resource").returncode != 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "count"  # the stale tag
+    assert _run(d).returncode == 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
 

@@ -13,6 +13,7 @@ taken as an argument, so it stays out of every process list.
   deny                           the listener's default action once locked: a plain 403
   lock LISTENER_RULES DEFAULT_ACTIONS SECURITY_GROUP PREFIX_LIST
                                  the load balancer's state: "open", "locked" or "mixed <why>"
+  mode ACL                       the web ACL's mode as get-web-acl prints it: count or block; exit 1 when unclear
   digest FILE                    a short hash of a JSON file's content, for the config tags
 """
 import hashlib
@@ -199,6 +200,19 @@ def lock(rules_file, default_file, sg_file, prefix_list):
     return "mixed " + ", ".join(why)
 
 
+def mode(acl_file):
+    """The web ACL's mode, read from its rules as get-web-acl prints them: count when every rule only counts
+    (Count overrides and actions), block when every rule acts (no override, Block actions). Anything else,
+    mixed, another action or no rules, is unclear: exit 1, so a build never guesses a mode."""
+    seen = set()
+    for r in (load(acl_file).get("WebACL") or {}).get("Rules") or []:
+        action = sorted(r.get("OverrideAction") or r.get("Action") or {})
+        seen.add("count" if action == ["Count"] else "block" if action in (["None"], ["Block"]) else "unclear")
+    if len(seen) != 1 or "unclear" in seen:
+        sys.exit("the web ACL's rules do not all count or all block: %s" % (", ".join(sorted(seen)) or "no rules"))
+    return seen.pop()
+
+
 def digest(path):
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -227,6 +241,8 @@ def main(cmd, *args):
         print(json.dumps(deny()))
     elif cmd == "lock":
         print(lock(*args))
+    elif cmd == "mode":
+        print(mode(*args))
     elif cmd == "digest":
         print(digest(*args))
     else:
