@@ -5,7 +5,8 @@ It reads what the AWS CLI printed (as files) and prints plain text, or JSON for 
                              DIST is the CloudFront name of this app's own testrobin.ai domain ("-" if none)
   domain ASSOC               "<status> <CloudFront name or -> <prefixes>"; FOREIGN when it manages other names
   settings PREFIX...         the sub-domain settings for the prod branch ("@" is testrobin.ai itself)
-  rules APP add|remove       the app's redirect rules with ours added or removed; exit 3 on a clash
+  rules APP add|remove       the app's rules with ours (the redirects first, the not-found page last) added or
+                             removed; exit 3 on a clash; a rule with a condition is never ours
   move RECORDS DIST NAME...  www/architecture: their A and AAAA records as stored -> one CNAME to DIST
   noalb6 RECORDS ALB         testrobin.ai's AAAA record removed while it leads to the load balancer
   apex4 DIST                 testrobin.ai's A record -> DIST
@@ -28,6 +29,9 @@ RULES = [
     {"source": "https://architecture.testrobin.ai", "target": "https://testrobin.ai/architecture/",
      "status": "301"},
 ]
+# An address the site does not have gets the site's own not-found page with status 404 (REQ-592, 2026-11-06).
+# Amplify applies a 404 rule only when no file matches, and applies rules top-down, so it goes after the redirects.
+NOT_FOUND = {"source": "/<*>", "target": "/404.html", "status": "404"}
 
 
 def host(name):
@@ -126,16 +130,24 @@ def main(cmd, *args):
     elif cmd == "rules":
         app = load(args[0])
         current = list((app.get("app") or app).get("customRules") or [])
-        same = lambda a, b: all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
+        # A rule's condition (Amplify's country codes) is part of it: a rule with one applies only to some
+        # visitors, so it is someone else's even with our source, target and status (REQ-592).
+        # Missing, null and "" all mean no condition; Amplify leaves the field out.
+        same = lambda a, b: (all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
+                             and (a.get("condition") or "") == (b.get("condition") or ""))
         if args[1] == "add":
+            # Every rule on an address we need must be ours. A different one, also one for some visitors only,
+            # stops the run before any change, whether or not ours is there too: ours from an earlier run must
+            # not hide it.
+            if any(c.get("source") == r["source"] and not same(c, r) for r in RULES + [NOT_FOUND] for c in current):
+                sys.exit(3)
             for r in reversed(RULES):
-                if any(same(c, r) for c in current):
-                    continue
-                if any(c.get("source") == r["source"] for c in current):
-                    sys.exit(3)
-                current.insert(0, dict(r))
+                if not any(same(c, r) for c in current):
+                    current.insert(0, dict(r))
+            if not any(same(c, NOT_FOUND) for c in current):
+                current.append(dict(NOT_FOUND))
         else:
-            current = [c for c in current if not any(same(c, r) for r in RULES)]
+            current = [c for c in current if not any(same(c, r) for r in RULES + [NOT_FOUND])]
         print(json.dumps(current))
     elif cmd == "move":
         sets, dist = by_name(load(args[0])), host(args[1])
