@@ -86,6 +86,13 @@ a2a-release-check:
 setup-app-domain:
 	bash deploy/aws/setup-app-domain.sh $(ARGS)
 
+# REQ-574 phase A: app.testrobin.ai behind TestRobin's CloudFront distribution with AWS WAF.
+# No ARGS builds and checks the edge and changes nothing users reach. ARGS=--switch (needs approval, an
+# hour he picks) moves app.testrobin.ai and locks the load balancer; ARGS=--block after the 3-day
+# count-mode review; ARGS=--status reads only; the way back: make setup-edge ARGS=--back
+setup-edge:
+	bash deploy/aws/setup-edge.sh $(ARGS)
+
 # REQ-592 "The switch": testrobin.ai, www and architecture.testrobin.ai -> the Amplify website.
 # Public names: run only with authorization, at a quiet hour. ARGS=--status reads only;
 # the way back: make switch-website-domain ARGS=--back
