@@ -1,0 +1,124 @@
+"""REQ-574 phase A: deploy/aws/setup-edge.py, the JSON helper of setup-edge.sh.
+
+What the edge is made of: the web ACL's seven rules (count and block mode), the distribution's
+config, the load balancer's lock condition and the state it reports.
+"""
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+HELPER = ROOT / "deploy" / "aws" / "setup-edge.py"
+SECRET = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7"  # a made-up origin secret
+ALB = "testrobin-alb-1.us-east-2.elb.amazonaws.com"
+
+
+def helper(*args):
+    out = subprocess.run(["python3", "-I", str(HELPER), *args], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    return out.stdout
+
+
+def secret_file(tmp_path, value=SECRET):
+    p = tmp_path / "secret"
+    p.write_text(value + "\n")
+    return str(p)
+
+
+# --- the helper ---------------------------------------------------------------------------------------
+
+def test_seven_rules_in_count_mode():
+    rules = json.loads(helper("rules", "count"))
+    assert [r["Name"] for r in rules] == [
+        "aws-CommonRuleSet", "aws-KnownBadInputsRuleSet", "aws-SQLiRuleSet", "aws-AmazonIpReputationList",
+        "rate-app", "rate-login", "rate-agents"]
+    assert [r["Priority"] for r in rules] == list(range(7)) and len(rules) <= 25  # the Pro plan's limit
+    for r in rules[:4]:
+        assert r["OverrideAction"] == {"Count": {}} and r["Statement"]["ManagedRuleGroupStatement"]["VendorName"] == "AWS"
+        assert "RuleActionOverrides" not in r["Statement"]["ManagedRuleGroupStatement"]
+    for r in rules[4:]:
+        assert r["Action"] == {"Count": {}}  # clause 3: counted, not blocked, until the logs are reviewed
+
+
+def test_rate_limits_per_address_over_five_minutes():
+    rules = {r["Name"]: r["Statement"]["RateBasedStatement"] for r in json.loads(helper("rules", "count"))[4:]}
+    assert {n: (s["Limit"], s["EvaluationWindowSec"], s["AggregateKeyType"]) for n, s in rules.items()} == {
+        "rate-app": (2000, 300, "IP"), "rate-login": (30, 300, "IP"), "rate-agents": (300, 300, "IP")}
+    assert "ScopeDownStatement" not in rules["rate-app"]
+    login = rules["rate-login"]["ScopeDownStatement"]["ByteMatchStatement"]
+    assert (login["SearchString"], login["PositionalConstraint"], login["FieldToMatch"]) == ("/auth/login", "STARTS_WITH", {"UriPath": {}})
+    agents = rules["rate-agents"]["ScopeDownStatement"]["OrStatement"]["Statements"]
+    assert [s["ByteMatchStatement"]["SearchString"] for s in agents] == ["/mcp/", "/a2a"]
+
+
+def test_block_mode_blocks_with_a_plain_answer_but_lets_document_uploads_through():
+    rules = json.loads(helper("rules", "block"))
+    bodies = json.loads(helper("bodies"))
+    for r in rules[:4]:
+        assert r["OverrideAction"] == {"None": {}}
+    common = rules[0]["Statement"]["ManagedRuleGroupStatement"]
+    assert common["RuleActionOverrides"] == [{"Name": "SizeRestrictions_BODY", "ActionToUse": {"Count": {}}}]  # uploads up to 5 MB
+    for r in rules[4:]:
+        response = r["Action"]["Block"]["CustomResponse"]
+        assert response["ResponseCode"] == 429 and bodies[response["CustomResponseBodyKey"]]["ContentType"] == "TEXT_PLAIN"
+
+
+def test_the_distribution_caches_nothing_and_passes_every_request_through(tmp_path):
+    c = json.loads(helper("distribution", "ref-1", ALB, "arn:cert", "arn:acl", secret_file(tmp_path)))
+    assert c["CallerReference"] == "ref-1" and c["Aliases"] == {"Quantity": 1, "Items": ["app.testrobin.ai"]}
+    origin = c["Origins"]["Items"][0]
+    assert origin["DomainName"] == ALB and origin["CustomOriginConfig"]["OriginProtocolPolicy"] == "https-only"
+    assert origin["CustomOriginConfig"]["OriginSslProtocols"]["Items"] == ["TLSv1.2"]
+    assert origin["CustomOriginConfig"]["OriginReadTimeout"] >= 60  # a start answers within 30 s; streams ping every 30 s
+    assert origin["CustomHeaders"]["Items"] == [{"HeaderName": "X-TestRobin-Origin", "HeaderValue": SECRET}]
+    b = c["DefaultCacheBehavior"]
+    assert b["CachePolicyId"] == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # CachingDisabled
+    assert b["OriginRequestPolicyId"] == "216adef6-5c7f-47e4-b989-5492eafa07d3"  # AllViewer
+    assert sorted(b["AllowedMethods"]["Items"]) == sorted(["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"])
+    assert b["ViewerProtocolPolicy"] == "redirect-to-https" and b["Compress"] is False
+    assert c["ViewerCertificate"]["ACMCertificateArn"] == "arn:cert" and c["ViewerCertificate"]["SSLSupportMethod"] == "sni-only"
+    assert c["WebACLId"] == "arn:acl" and c["IsIPV6Enabled"] is True and c["CacheBehaviors"] == {"Quantity": 0}
+
+
+@pytest.mark.parametrize("bad", ["short", "Z" * 64, ""])
+def test_the_origin_secret_must_be_long_and_hex(tmp_path, bad):
+    out = subprocess.run(["python3", "-I", str(HELPER), "conditions", secret_file(tmp_path, bad)],
+                         capture_output=True, text=True)
+    assert out.returncode != 0 and out.stdout == ""  # refused, and nothing (no secret) printed
+
+
+def test_the_digest_ignores_the_caller_reference(tmp_path):
+    a, b = tmp_path / "a.json", tmp_path / "b.json"
+    a.write_text(json.dumps({"CallerReference": "1", "x": 1}))
+    b.write_text(json.dumps({"CallerReference": "2", "x": 1}))
+    assert helper("digest", str(a)) == helper("digest", str(b))
+    b.write_text(json.dumps({"CallerReference": "2", "x": 2}))
+    assert helper("digest", str(a)) != helper("digest", str(b))
+
+
+def _lock_files(tmp_path, header, default, world443, world80, prefix):
+    rules = {"Rules": [{"Priority": "default", "Conditions": []}] + (
+        [{"Priority": "1", "Conditions": [{"Field": "http-header",
+                                           "HttpHeaderConfig": {"HttpHeaderName": "X-TestRobin-Origin", "Values": ["x"]}}]}]
+        if header else [])}
+    perms = []
+    if world443 or prefix:
+        perms.append({"FromPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}] if world443 else [],
+                      "PrefixListIds": [{"PrefixListId": "pl-cf"}] if prefix else []})
+    if world80:
+        perms.append({"FromPort": 80, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]})
+    files = []
+    for name, data in (("rules", rules), ("default", [{"Type": default}]),
+                       ("sg", {"SecurityGroups": [{"IpPermissions": perms}]})):
+        (tmp_path / name).write_text(json.dumps(data))
+        files.append(str(tmp_path / name))
+    return files
+
+
+def test_the_load_balancer_state(tmp_path):
+    assert helper("lock", *_lock_files(tmp_path, False, "forward", True, True, False), "pl-cf").strip() == "open"
+    assert helper("lock", *_lock_files(tmp_path, True, "fixed-response", False, False, True), "pl-cf").strip() == "locked"
+    mixed = helper("lock", *_lock_files(tmp_path, True, "fixed-response", True, False, True), "pl-cf")
+    assert mixed.startswith("mixed") and "443 open to the internet" in mixed
