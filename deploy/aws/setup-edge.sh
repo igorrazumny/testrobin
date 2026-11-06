@@ -152,10 +152,12 @@ certificate() {
   for _ in $(seq 1 "$TRIES"); do
     rec=$(aws acm describe-certificate --certificate-arn "$arn" --region "$EDGE_REGION" --query \
       'Certificate.DomainValidationOptions[0].ResourceRecord.[Name,Value]' --output text)
-    [ "$rec" != "None	None" ] && [ -n "$rec" ] && break
+    read -r RN RV <<< "$rec"
+    # Until ACM has made the record, the query prints a single None (the record is missing), not two values.
+    [ "${RN:-None}" != None ] && [ "${RV:-None}" != None ] && break
     sleep "$PAUSE"
   done
-  read -r RN RV <<< "$rec"; need "${RN:-}" "the certificate's validation record"
+  need "${RN:-}" "the certificate's validation record"; need "${RV:-}" "the certificate's validation record"
   printf '{"Changes":[{"Action":"UPSERT","ResourceRecordSet":{"Name":"%s","Type":"CNAME","TTL":300,"ResourceRecords":[{"Value":"%s"}]}}]}' \
     "$RN" "$RV" > "$WORK/validation.json"
   aws route53 change-resource-record-sets --hosted-zone-id "$ZONE_ID" --change-batch "file://$WORK/validation.json" >/dev/null

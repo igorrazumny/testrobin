@@ -52,6 +52,8 @@ elif cmd == "acm describe-certificate":
     if "Status" in q:
         if S["validation"]: S["cert"]["status"] = "ISSUED"; save()
         out(S["cert"]["status"])
+    elif os.environ.get("FAKE_RECORD_LATE") and not S.get("record_asked"):
+        S["record_asked"] = True; save(); print("None")  # ACM has not made the record yet: one None, as live
     else: out("_v.app.testrobin.ai.", "_v.acm-validations.aws.")
 elif cmd == "route53 change-resource-record-sets":
     for ch in jfile("--change-batch")["Changes"]:
@@ -379,6 +381,16 @@ def test_an_existing_plan_that_is_not_pro_stops_with_a_clear_message(tmp_path):
     (d / "state.json").write_text(json.dumps(s))
     r = _run(d, "--switch")
     assert r.returncode != 0 and "not the Pro plan" in r.stderr and _state(d)["plan"]["tier"] == "BUSINESS"
+
+
+def test_the_build_waits_for_the_certificates_validation_record(tmp_path):
+    # Live, 2026-11-06: right after request-certificate ACM has no validation record yet, and the query prints
+    # a single None, not "None<tab>None". The first build took that for the record and stopped at once.
+    d = _world(tmp_path)
+    r = _run(d, FAKE_RECORD_LATE="1", EDGE_TRIES="3")
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["record_asked"] and s["validation"] and s["cert"]["status"] == "ISSUED"
 
 
 def _blocking(d):
