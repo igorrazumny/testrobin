@@ -136,15 +136,15 @@ def main(cmd, *args):
         same = lambda a, b: (all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
                              and (a.get("condition") or "") == (b.get("condition") or ""))
         if args[1] == "add":
+            # Every rule on an address we need must be ours. A different one, also one for some visitors only,
+            # stops the run before any change, whether or not ours is there too: ours from an earlier run must
+            # not hide it.
+            if any(c.get("source") == r["source"] and not same(c, r) for r in RULES + [NOT_FOUND] for c in current):
+                sys.exit(3)
             for r in reversed(RULES):
-                if any(same(c, r) for c in current):
-                    continue
-                if any(c.get("source") == r["source"] for c in current):
-                    sys.exit(3)
-                current.insert(0, dict(r))
+                if not any(same(c, r) for c in current):
+                    current.insert(0, dict(r))
             if not any(same(c, NOT_FOUND) for c in current):
-                if any(c.get("source") == NOT_FOUND["source"] for c in current):
-                    sys.exit(3)
                 current.append(dict(NOT_FOUND))
         else:
             current = [c for c in current if not any(same(c, r) for r in RULES + [NOT_FOUND])]

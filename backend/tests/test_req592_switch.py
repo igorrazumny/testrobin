@@ -510,6 +510,29 @@ def test_a_rule_for_some_visitors_only_is_never_taken_for_ours(tmp_path):
         assert kept.returncode == 0 and json.loads(kept.stdout) == [foreign]
 
 
+def test_another_rule_on_one_of_our_addresses_stops_the_add_even_when_ours_is_there(tmp_path):
+    # Our not-found rule from an earlier run must not hide another rule on /<*>
+    # (here a redirect for some visitors only): adding stops (exit 3, nothing printed), in either order,
+    # and the way back keeps the other rule. The same holds for a redirect's address.
+    ours = json.loads(_rules(tmp_path, [], "add").stdout)
+    foreign = {"source": "/<*>", "target": "/contact/", "status": "302", "condition": "<US>"}
+    for existing in (ours + [foreign], [foreign] + ours):
+        out = _rules(tmp_path, existing, "add")
+        assert out.returncode == 3 and out.stdout == ""
+        assert json.loads(_rules(tmp_path, existing, "remove").stdout) == [foreign]
+    www = dict(next(r for r in ours if r["source"] == "https://www.testrobin.ai"), condition="<US>")
+    assert _rules(tmp_path, ours + [www], "add").returncode == 3
+
+
+def test_the_switch_changes_nothing_when_another_rule_shares_an_address_with_ours(tmp_path):
+    # On the real script: our three rules from an earlier run plus another rule on /<*>.
+    ours = json.loads(_rules(tmp_path, [], "add").stdout)
+    _world(tmp_path, rules=ours + [{"source": "/<*>", "target": "/contact/", "status": "302", "condition": "<US>"}])
+    r = _run(tmp_path)
+    assert r.returncode == 1 and "nothing was changed" in r.stderr, r.stdout + r.stderr
+    assert _mutations(tmp_path) == []
+
+
 @pytest.mark.parametrize("none", ["missing", None, ""])
 def test_our_rules_are_ours_however_amplify_writes_no_condition(tmp_path, none):
     # Live, Amplify's get-app leaves the field out (2026-11-06); null and "" mean the same.
