@@ -189,9 +189,13 @@ def test_batch_run_empty_ids(db_client):
 
 def test_batch_run_unknown_test_cases(db_client):
     """Batch run with nonexistent test case IDs returns 404."""
+    from backend import browser_sessions
+    from backend.auth_local import decode_access_token
     from backend.main import active_connections
-    # Temporarily add a fake session
+    # Temporarily add a fake session, registered by the caller's organization (REQ-597 clause 1)
     active_connections["test-session"] = True
+    token = db_client.headers["Authorization"][len("Bearer "):]
+    browser_sessions.owners["test-session"] = decode_access_token(token)["org_id"]
     try:
         resp = db_client.post("/runs/start-batch", json={
             "session_id": "test-session", "test_case_ids": ["fake-id-1"],
@@ -199,3 +203,4 @@ def test_batch_run_unknown_test_cases(db_client):
         assert resp.status_code == 404
     finally:
         active_connections.pop("test-session", None)
+        browser_sessions.owners.pop("test-session", None)

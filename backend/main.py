@@ -50,6 +50,7 @@ from backend.lora_pipeline import build_training_dataset, get_dataset_info, vali
 from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
                                   execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
+from backend import browser_sessions  # REQ-597 clause 1: /ws logins, sessions by organization
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
 from backend.report import generate_report
@@ -289,12 +290,14 @@ app.include_router(applications_router)
 
 
 @app.get("/sessions")
-def list_sessions():
-    """List active sessions with their type (extension/local)."""
+def list_sessions(authorization: str = Header(None)):
+    """List the caller's organization's active sessions with their type (extension/local) (REQ-597)."""
+    from backend.auth_local import get_current_user
+    org_id = get_current_user(authorization).org_id
     return {
         "sessions": [
             {"session_id": sid, "type": session_types.get(sid, "unknown")}
-            for sid in active_connections
+            for sid in active_connections if browser_sessions.owned_by(sid, org_id)
         ]
     }
 
@@ -507,7 +510,9 @@ async def websocket_endpoint(ws: WebSocket):
     """WebSocket endpoint for Chrome Extension communication.
 
     Protocol:
-    - Extension connects and sends {"type": "register", "session_id": "..."}
+    - Extension connects and sends {"type": "register", "session_id": "...",
+      "authorization": "Bearer <login>"}; without a valid login, or for a session name that
+      another organization registered, it is refused and closed (REQ-597, browser_sessions.py)
     - Backend sends commands: {"type": "execute_action", "step": N, "action": {...}}
     - Extension responds: {"type": "action_result", "step": N, "data": {...}}
     - REQ-528: the legacy DOM-summary message pair was retired with the
@@ -523,7 +528,16 @@ async def websocket_endpoint(ws: WebSocket):
             msg_type = msg.get("type", "unknown")
 
             if msg_type == "register":
-                session_id = msg.get("session_id", "default")
+                # REQ-597 clause 1: whatever kind of client it states, a registration needs a valid
+                # login, and a session's name stays with the organization that registered it first.
+                requested = msg.get("session_id", "default")
+                _org, why = await browser_sessions.claim(requested, msg.get("authorization"))
+                if why:
+                    logger.warning("REQ-597: registration of session %s refused: %s", requested, why)
+                    await ws.send_json({"type": "error", "error": browser_sessions.REFUSED})
+                    await ws.close(code=1008)
+                    return  # session_id stays as it was, so the owner's connection is left alone
+                session_id = requested
                 agent_type = msg.get("agent_type", "extension")
                 active_connections[session_id] = ws
                 session_types[session_id] = agent_type
@@ -806,7 +820,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     # REQ-583: headless runs drive an in-process Playwright browser and need NO
     # extension WebSocket session. The extension path is otherwise unchanged.
-    if not req.headless and req.session_id not in active_connections:
+    # REQ-597 clause 1: only a session of the caller's organization; another's is answered as not connected.
+    if not req.headless and (req.session_id not in active_connections
+                             or not browser_sessions.owned_by(req.session_id, user.org_id)):
         return {"error": f"No session connected: {req.session_id}"}
 
     if not req.steps:
@@ -1021,6 +1037,8 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
         return JSONResponse(status_code=501, content={"error": "DB not enabled"})
 
     user = get_current_user(authorization)
+    if not browser_sessions.owned_by(req.session_id, user.org_id):  # REQ-597 clause 1
+        return {"error": f"No session connected: {req.session_id}"}
     from backend.db.models import TestCase
     db = next(get_db())
     try:
@@ -1337,9 +1355,12 @@ class ParallelRunRequest(BaseModel):
 
 
 @app.post("/runs/parallel")
-async def start_parallel_run(req: ParallelRunRequest):
-    """Start parallel execution across multiple sessions."""
-    missing = [sid for sid in req.session_ids if sid not in active_connections]
+async def start_parallel_run(req: ParallelRunRequest, authorization: str = Header(None)):
+    """Start parallel execution across multiple sessions of the caller's organization (REQ-597)."""
+    from backend.auth_local import get_current_user
+    org_id = get_current_user(authorization).org_id
+    missing = [sid for sid in req.session_ids
+               if sid not in active_connections or not browser_sessions.owned_by(sid, org_id)]
     if missing:
         return {"error": f"Sessions not connected: {missing}"}
     if not req.steps:
