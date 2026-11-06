@@ -36,29 +36,34 @@ python3 -I -c 'import json, sys; sys.exit(json.loads(sys.argv[1]) != json.loads(
 
 # The proof: what the role may do now, as IAM evaluates every policy the role has.
 ROLE_ARN="arn:aws:iam::${ACCOUNT}:role/${ROLE}"
-decide() {  # $1 = action, $2 = resource, then context entries "key=value"; prints IAM's decision
-  local action=$1 resource=$2 entry
+decide() {  # $1 = action, $2 = resource, then context entries "key=value"; prints IAM's decision: allowed,
+  # implicitDeny or explicitDeny. A failed call, no decision or any other answer fails: only a
+  # decision IAM actually gave can count, so an error can never pass as a denial.
+  local action=$1 resource=$2 entry out
   shift 2
   if [ $# -eq 0 ]; then  # no context at all, as a direct call to KMS would have
-    aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
-      --resource-arns "$resource" --query 'EvaluationResults[0].EvalDecision' --output text
-    return
+    out=$(aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
+      --resource-arns "$resource" --query 'EvaluationResults[0].EvalDecision' --output text) || return 1
+  else
+    local ctx=()
+    for entry in "$@"; do ctx+=("ContextKeyName=${entry%%=*},ContextKeyValues=${entry#*=},ContextKeyType=string"); done
+    out=$(aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
+      --resource-arns "$resource" --context-entries "${ctx[@]}" \
+      --query 'EvaluationResults[0].EvalDecision' --output text) || return 1
   fi
-  local ctx=()
-  for entry in "$@"; do ctx+=("ContextKeyName=${entry%%=*},ContextKeyValues=${entry#*=},ContextKeyType=string"); done
-  aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
-    --resource-arns "$resource" --context-entries "${ctx[@]}" \
-    --query 'EvaluationResults[0].EvalDecision' --output text
+  case "$out" in allowed|implicitDeny|explicitDeny) echo "$out" ;; *) return 1 ;; esac
 }
+allows() { local d; d=$(decide "$@") || return 1; [ "$d" = allowed ]; }
+denies() { local d; d=$(decide "$@") || return 1; [ "$d" = implicitDeny ] || [ "$d" = explicitDeny ]; }
 VIA="kms:ViaService=ssm.${REGION}.amazonaws.com"
 OTHER="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/not-testrobin/x"
 ok=no
 for _ in $(seq 1 "$TRIES"); do
-  if [ "$(decide ssm:GetParameter "${OWN}DATABASE_URL")" = allowed ] \
-     && [ "$(decide ssm:GetParameter "$OTHER")" != allowed ] \
-     && [ "$(decide kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${OWN}DATABASE_URL")" = allowed ] \
-     && [ "$(decide kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${OTHER}")" != allowed ] \
-     && [ "$(decide kms:Decrypt '*')" != allowed ]; then
+  if allows ssm:GetParameter "${OWN}DATABASE_URL" \
+     && denies ssm:GetParameter "$OTHER" \
+     && allows kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${OWN}DATABASE_URL" \
+     && denies kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${OTHER}" \
+     && denies kms:Decrypt '*'; then
     ok=yes; break
   fi
   sleep "$PAUSE"

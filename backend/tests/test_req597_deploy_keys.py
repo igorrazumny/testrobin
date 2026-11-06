@@ -72,6 +72,16 @@ elif cmd == "iam simulate-principal-policy":
     for e in (args_after("--context-entries") if "--context-entries" in a else []):
         kv = dict(p.split("=", 1) for p in e.split(","))
         ctx[kv["ContextKeyName"]] = kv["ContextKeyValues"]
+    # FAKE_SIM_FAIL (the checks that must be denied) and FAKE_SIM_FAIL_POSITIVE (the ones that must be allowed):
+    # error = the call fails; none = no decision; unknown = an answer IAM never gives; explicit = explicitDeny
+    negative = ("not-testrobin" in resource or any("not-testrobin" in v for v in ctx.values())
+                or (action == "kms:Decrypt" and not ctx))
+    mode = os.environ.get("FAKE_SIM_FAIL" if negative else "FAKE_SIM_FAIL_POSITIVE", "")
+    if mode == "error":
+        print("An error occurred (Throttling) when calling the SimulatePrincipalPolicy operation: Rate exceeded",
+              file=sys.stderr); sys.exit(254)
+    if mode in ("none", "unknown", "explicit"):
+        print({"none": "None", "unknown": "maybe", "explicit": "explicitDeny"}[mode]); sys.exit(0)
     def holds(cond):
         for op, pairs in (cond or {}).items():
             for k, v in pairs.items():
@@ -186,6 +196,30 @@ def test_the_simulator_catches_a_role_that_can_decrypt_other_parameters(fake):
     # The policy the role had before REQ-597: decrypt through SSM for any parameter. The proof must fail.
     r = run(fake, POLICY, POLICY_PAUSE="0", POLICY_TRIES="2", FAKE_OLD="1")
     assert r.returncode != 0 and "limited to testrobin's own settings" in r.stderr
+
+
+@pytest.mark.parametrize("mode", ["error", "none", "unknown"])
+@pytest.mark.parametrize("broad", [True, False], ids=["broad role", "own-settings role"])
+def test_a_failed_or_unclear_simulation_never_counts_as_a_denial(fake, mode, broad):
+    # The checks for what must be denied fail, give no decision or an unknown one. Even
+    # with a role that can still decrypt other parameters, the script must never call that a proof.
+    env = {"POLICY_PAUSE": "0", "POLICY_TRIES": "2", "FAKE_SIM_FAIL": mode}
+    if broad:
+        env["FAKE_OLD"] = "1"
+    r = run(fake, POLICY, **env)
+    assert r.returncode != 0 and "proved" not in r.stdout
+    assert "limited to testrobin's own settings" in r.stderr
+
+
+@pytest.mark.parametrize("mode", ["error", "none", "unknown", "explicit"])
+def test_a_failed_or_unclear_simulation_of_what_must_be_allowed_stops_too(fake, mode):
+    r = run(fake, POLICY, POLICY_PAUSE="0", POLICY_TRIES="2", FAKE_SIM_FAIL_POSITIVE=mode)
+    assert r.returncode != 0 and "proved" not in r.stdout
+
+
+def test_an_explicit_denial_counts_as_a_denial(fake):
+    r = run(fake, POLICY, POLICY_PAUSE="0", FAKE_SIM_FAIL="explicit")
+    assert r.returncode == 0 and "proved with IAM's simulator" in r.stdout
 
 
 def test_a_policy_that_reads_back_different_stops(fake):
