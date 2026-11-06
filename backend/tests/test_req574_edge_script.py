@@ -63,8 +63,11 @@ elif cmd == "ssm put-parameter":
 elif cmd == "wafv2 list-web-acls":
     acl = S["acl"]; out(acl["id"], acl["arn"], acl["token"]) if acl else out(None)
 elif cmd == "wafv2 create-web-acl":
-    S["acl"] = {"id": "acl1", "arn": "arn:acl", "token": "t1", "tags": {}, "rules": jfile("--rules")}; save(); out("arn:acl")
-elif cmd == "wafv2 update-web-acl": S["acl"]["rules"] = jfile("--rules"); save()
+    S["acl"] = {"id": "acl1", "arn": "arn:acl", "token": "t1", "tags": {}, "rules": jfile("--rules"),
+                "protection": jfile("--data-protection-config"), "visibility": arg("--visibility-config")}; save(); out("arn:acl")
+elif cmd == "wafv2 update-web-acl":
+    S["acl"].update(rules=jfile("--rules"), protection=jfile("--data-protection-config"), visibility=arg("--visibility-config"))
+    save()
 elif cmd == "wafv2 tag-resource":
     for t in a[a.index("--tags") + 1:]:
         if not t.startswith("Key="): break
@@ -72,7 +75,7 @@ elif cmd == "wafv2 tag-resource":
     save()
 elif cmd == "wafv2 list-tags-for-resource":
     key = q.split("Key=='")[1].split("'")[0]; out(S["acl"]["tags"].get(key))
-elif cmd == "wafv2 put-logging-configuration": pass
+elif cmd == "wafv2 put-logging-configuration": S["waf_logging"] = jfile("--logging-configuration"); save()
 elif cmd == "logs create-log-group":
     if arg("--log-group-name") in S["groups"]: fail("ResourceAlreadyExistsException")
     S["groups"].append(arg("--log-group-name")); save()
@@ -80,7 +83,10 @@ elif cmd in ("logs put-retention-policy", "logs put-delivery-source"): pass
 elif cmd == "logs describe-log-groups": out("arn:aws:logs:us-east-1:1:log-group:" + arg("--log-group-name-prefix") + ":*")
 elif cmd == "logs put-delivery-destination": out("arn:dest")
 elif cmd == "logs describe-deliveries": out("d1" if S["delivery"] else None)
-elif cmd == "logs create-delivery": S["delivery"] = True; save()
+elif cmd in ("logs create-delivery", "logs update-delivery-configuration"):
+    i = a.index("--record-fields") + 1; fields = []
+    while i < len(a) and not a[i].startswith("--"): fields.append(a[i]); i += 1
+    S["delivery"] = True; S["delivery_fields"] = fields; save()
 elif cmd == "cloudfront list-distributions":
     d = S["dist"]; out(d["id"], d["arn"], d["domain"], "Deployed") if d else out(None)
 elif cmd == "cloudfront get-distribution-config": out(S["dist"]["ref"] if "CallerReference" in q else "E-TAG")
@@ -116,17 +122,25 @@ elif cmd == "ec2 describe-security-groups":
     print(json.dumps({"SecurityGroups": [{"IpPermissions": perms}]}))
 elif cmd in ("ec2 authorize-security-group-ingress", "ec2 revoke-security-group-ingress"):
     on = cmd.startswith("ec2 authorize")
-    if "--ip-permissions" in a: S["sg"]["pl443"] = on
-    else: S["sg"]["world" + arg("--port")] = on
-    save()
+    which = "pl443" if "--ip-permissions" in a else "world" + arg("--port")
+    if on and os.environ.get("FAKE_FAIL") in ("authorize-" + which, "authorize-" + which.rstrip("0123456789")):
+        fail("An error occurred (RulesPerSecurityGroupLimitExceeded) when calling the AuthorizeSecurityGroupIngress operation")
+    if on and S["sg"][which]: fail("An error occurred (InvalidPermission.Duplicate): the rule already exists")
+    if not on and not S["sg"][which]: fail("An error occurred (InvalidPermission.NotFound): the rule does not exist")
+    S["sg"][which] = on; save()
 elif cmd == "pricing-plan-manager list-subscriptions":
     p = S["plan"]
+    if p and p["status"] == "SYNC_IN_PROGRESS":
+        p["polls"] = p.get("polls", 0) + 1
+        if p["polls"] > int(os.environ.get("FAKE_PLAN_SYNC", "0")): p["status"] = "ACTIVE"
+        save()
     print(json.dumps({"subscriptionSummaries": [{"arn": p["arn"], "status": p["status"], "eTag": "e1",
-                                                 "resourceArns": p["resources"]}] if p else []}))
+                                                 "planTier": p["tier"], "resourceArns": p["resources"]}] if p else []}))
 elif cmd == "pricing-plan-manager create-subscription":
     S["plan"] = {"arn": "arn:plan", "status": "PENDING_APPROVAL", "resources": a[a.index("--resource-arns") + 1:][:2],
                  "tier": arg("--plan-tier")}; save()
-elif cmd == "pricing-plan-manager approve-paid-subscription": S["plan"]["status"] = "ACTIVE"; save()
+elif cmd == "pricing-plan-manager approve-paid-subscription":
+    S["plan"]["status"] = {"failed": "FAILED", "sync": "SYNC_IN_PROGRESS"}.get(os.environ.get("FAKE_PLAN"), "ACTIVE"); save()
 else: fail("stand-in aws: unhandled " + " ".join(a))
 '''
 
@@ -154,7 +168,11 @@ if not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken")))
     elif path == "/health": code, body = 200, '{"status": "ok"}'
     elif path == "/.well-known/agent-card.json": code, body = 200, "{}"
     elif path in ("/a2a", "/traces"): code, body = 401, ""
-    elif path == "/ws": code, body = (101 if headers.get("upgrade") == "websocket" else 400), ""
+    elif path == "/ws":
+        import base64, binascii
+        try: key_ok = len(base64.b64decode(headers.get("sec-websocket-key", ""), validate=True)) == 16
+        except (binascii.Error, ValueError): key_ok = False
+        code, body = (101 if headers.get("upgrade") == "websocket" and key_ok else 400), ""
     else: code, body = 200, "APP"
 if arg("-D"):
     open(arg("-D"), "w").write(f"HTTP/2 {code}\r\n" + ("via: 1.1 x.cloudfront.net (CloudFront)\r\n" if via_cloudfront else ""))
@@ -220,6 +238,10 @@ def test_building_the_edge_changes_nothing_users_reach(tmp_path):
     assert "edge checked through d111.cloudfront.net" in r.stdout and "still points at " + ALB in r.stdout
     dns_changes = [c for c in _changes(d) if c[2] == "change-resource-record-sets"]
     assert len(dns_changes) == 1  # only the certificate's validation record
+    # no credential reaches a log or a sample
+    assert "SampledRequestsEnabled=false" in s["acl"]["visibility"] and s["acl"]["protection"]["DataProtections"]
+    assert {"UriPath": {}} in s["waf_logging"]["RedactedFields"]
+    assert s["delivery_fields"] and "cs-uri-stem" not in s["delivery_fields"] and "cs-uri-query" not in s["delivery_fields"]
 
 
 def test_building_again_changes_nothing(tmp_path):
@@ -297,3 +319,54 @@ def test_the_origin_secret_never_appears_on_a_command_line(tmp_path):
     assert _state(d)["origin_value"] == SECRET
     leaked = [c for c in _calls(d) if any(SECRET in str(x) for x in c)]
     assert leaked == []
+
+
+def test_a_plain_rebuild_keeps_the_rules_blocking(tmp_path):
+    # Build, --block, build again: the rules must still block.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    assert _run(d).returncode == 0
+    s = _state(d)
+    assert s["acl"]["tags"]["testrobin:mode"] == "block" and all("Block" in r["Action"] for r in s["acl"]["rules"][4:])
+
+
+def test_a_failed_cloudfront_allowance_removes_nothing(tmp_path):
+    # if CloudFront's way in cannot be added, the open way in stays.
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_FAIL="authorize-pl443")
+    assert r.returncode != 0 and "nothing was removed" in r.stderr
+    assert _state(d)["sg"] == {"world443": True, "world80": True, "pl443": False}
+
+
+def test_a_failed_reopening_on_the_way_back_removes_nothing(tmp_path):
+    # if the open way in cannot be added back, CloudFront's way in stays.
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    r = _run(d, "--back", FAKE_FAIL="authorize-world")
+    assert r.returncode != 0 and "nothing was removed" in r.stderr
+    s = _state(d)
+    assert s["sg"]["pl443"] and s["dns"] == CF and s["header_rules"] == 1
+
+
+def test_a_failed_plan_is_not_reported_as_success(tmp_path):
+    # the switch ends only with an ACTIVE Pro plan; otherwise it says so.
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_PLAN="failed")
+    assert r.returncode != 0 and "FAILED" in r.stderr and "pay-as-you-go" in r.stderr and "switched:" not in r.stdout
+
+
+def test_the_switch_waits_for_the_plan_to_become_active(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_PLAN="sync", FAKE_PLAN_SYNC="1", EDGE_TRIES="4")
+    assert r.returncode == 0, r.stderr
+    assert "plan: Pro, ACTIVE" in r.stdout and _state(d)["plan"]["status"] == "ACTIVE"
+
+
+def test_an_existing_plan_that_is_not_pro_stops_with_a_clear_message(tmp_path):
+    d = _world(tmp_path)
+    s = json.loads((d / "state.json").read_text())
+    s["plan"] = {"arn": "arn:plan", "status": "ACTIVE", "tier": "BUSINESS", "resources": ["arn:dist", "arn:acl"]}
+    (d / "state.json").write_text(json.dumps(s))
+    r = _run(d, "--switch")
+    assert r.returncode != 0 and "not the Pro plan" in r.stderr and _state(d)["plan"]["tier"] == "BUSINESS"
+

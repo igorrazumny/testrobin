@@ -103,17 +103,20 @@ lock_state() {
   aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" --output json > "$WORK/sg.json"
   "${PY[@]}" lock "$WORK/rules.json" "$WORK/default.json" "$WORK/sg.json" "$PL"
 }
-plan() {  # "<arn> <status> <etag>" of the subscription that holds the distribution $1, or "None"
+plan() {  # "<arn> <status> <etag> <tier> <both|partial>" of the subscription that holds the distribution $1
+  # (both: it also holds the web ACL $2), or "None"
   aws pricing-plan-manager list-subscriptions --region "$EDGE_REGION" --output json > "$WORK/plans.json"
   python3 -I -c '
 import json, sys
 data = json.load(open(sys.argv[1]))
 for s in data.get("subscriptionSummaries") or []:
-    if sys.argv[2] in (s.get("resourceArns") or []):
-        print(s.get("arn"), s.get("status"), s.get("eTag") or s.get("etag") or "-")
+    arns = s.get("resourceArns") or []
+    if sys.argv[2] in arns:
+        print(s.get("arn"), s.get("status"), s.get("eTag") or "-", s.get("planTier") or "-",
+              "both" if sys.argv[3] in arns else "partial")
         break
 else:
-    print("None")' "$WORK/plans.json" "$1"
+    print("None")' "$WORK/plans.json" "$1" "${2:-}"
 }
 
 if [ "$MODE" = status ]; then
@@ -124,7 +127,7 @@ if [ "$MODE" = status ]; then
   [ "${A_ID:-None}" = None ] && echo "web ACL: none" || echo "web ACL: ${NAME}, rules $(acl_tag "$A_ARN" testrobin:mode)"
   read -r D_ID D_ARN D_DOMAIN D_STATUS <<< "$(dist)"
   if [ "${D_ID:-None}" = None ]; then echo "distribution: none"
-  else echo "distribution: ${D_ID} ${D_DOMAIN} ${D_STATUS}; plan: $(plan "$D_ARN")"; fi
+  else echo "distribution: ${D_ID} ${D_DOMAIN} ${D_STATUS}; plan: $(plan "$D_ARN" "${A_ARN:-}")"; fi
   echo "${DOMAIN} points at: $(dns_target)"
   echo "load balancer: $(lock_state)"
   exit 0
@@ -170,21 +173,24 @@ web_acl() {  # $1 = count or block; leaves ACL_ARN
   local id arn token want
   "${PY[@]}" rules "$1" > "$WORK/acl-rules.json"
   "${PY[@]}" bodies > "$WORK/acl-bodies.json"
-  python3 -I -c 'import json,sys; print(json.dumps({"rules": json.load(open(sys.argv[1])), "bodies": json.load(open(sys.argv[2]))}))' \
-    "$WORK/acl-rules.json" "$WORK/acl-bodies.json" > "$WORK/acl-all.json"
+  "${PY[@]}" protection > "$WORK/acl-protection.json"
+  python3 -I -c 'import json,sys; print(json.dumps([json.load(open(f)) for f in sys.argv[1:]]))' \
+    "$WORK/acl-rules.json" "$WORK/acl-bodies.json" "$WORK/acl-protection.json" > "$WORK/acl-all.json"
   want=$(shasum -a 256 "$WORK/acl-all.json" | cut -c1-16)
   read -r id arn token <<< "$(acl)"
   if [ "${id:-None}" = None ]; then
     arn=$(aws wafv2 create-web-acl --name "$NAME" --scope CLOUDFRONT --region "$EDGE_REGION" \
       --cli-binary-format raw-in-base64-out --default-action Allow={} \
-      --visibility-config "SampledRequestsEnabled=true,CloudWatchMetricsEnabled=true,MetricName=${NAME}" \
+      --visibility-config "SampledRequestsEnabled=false,CloudWatchMetricsEnabled=true,MetricName=${NAME}" \
       --rules "file://$WORK/acl-rules.json" --custom-response-bodies "file://$WORK/acl-bodies.json" \
+      --data-protection-config "file://$WORK/acl-protection.json" \
       --query Summary.ARN --output text)
   elif [ "$(acl_tag "$arn" testrobin:rules)" != "$want" ]; then
     aws wafv2 update-web-acl --name "$NAME" --scope CLOUDFRONT --region "$EDGE_REGION" --id "$id" --lock-token "$token" \
       --cli-binary-format raw-in-base64-out --default-action Allow={} \
-      --visibility-config "SampledRequestsEnabled=true,CloudWatchMetricsEnabled=true,MetricName=${NAME}" \
-      --rules "file://$WORK/acl-rules.json" --custom-response-bodies "file://$WORK/acl-bodies.json" >/dev/null
+      --visibility-config "SampledRequestsEnabled=false,CloudWatchMetricsEnabled=true,MetricName=${NAME}" \
+      --rules "file://$WORK/acl-rules.json" --custom-response-bodies "file://$WORK/acl-bodies.json" \
+      --data-protection-config "file://$WORK/acl-protection.json" >/dev/null
   fi
   aws wafv2 tag-resource --resource-arn "$arn" --region "$EDGE_REGION" \
     --tags "Key=testrobin:rules,Value=$want" "Key=testrobin:mode,Value=$1" >/dev/null
@@ -220,21 +226,28 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN
   aws cloudfront wait distribution-deployed --id "$D_ID"
 }
 
-edge_logs() {  # WAF log and CloudFront access log, both kept RETENTION days (clause 4)
-  local waf cf dest
+edge_logs() {  # WAF log and CloudFront access log, both kept RETENTION days (clause 4); neither may hold a
+  # credential (REQ-063/064): the WAF log redacts the URI path, query and credential headers and keeps only
+  # requests a rule matched; CloudFront's log has no URI, query, cookie or referer field
+  local waf cf dest id fields=()
   waf=$(log_group "aws-waf-logs-${NAME}")
+  "${PY[@]}" logging "$waf" "$ACL_ARN" > "$WORK/waf-logging.json"
   aws wafv2 put-logging-configuration --region "$EDGE_REGION" \
-    --logging-configuration "ResourceArn=${ACL_ARN},LogDestinationConfigs=${waf}" >/dev/null
+    --logging-configuration "file://$WORK/waf-logging.json" >/dev/null
   cf=$(log_group "/aws/cloudfront/${NAME}")
   aws logs put-delivery-source --name "$NAME" --resource-arn "$D_ARN" --log-type ACCESS_LOGS \
     --region "$EDGE_REGION" >/dev/null
   dest=$(aws logs put-delivery-destination --name "${NAME}-logs" --region "$EDGE_REGION" \
     --delivery-destination-configuration "destinationResourceArn=${cf}" --output-format json \
     --query deliveryDestination.arn --output text)
-  if [ -z "$(aws logs describe-deliveries --region "$EDGE_REGION" \
-      --query "deliveries[?deliverySourceName=='${NAME}'].id | [0]" --output text | grep -v None || true)" ]; then
+  IFS=, read -r -a fields <<< "$("${PY[@]}" cf-fields)"
+  id=$(aws logs describe-deliveries --region "$EDGE_REGION" \
+    --query "deliveries[?deliverySourceName=='${NAME}'].id | [0]" --output text)
+  if [ "${id:-None}" = None ]; then
     aws logs create-delivery --delivery-source-name "$NAME" --delivery-destination-arn "$dest" \
-      --region "$EDGE_REGION" >/dev/null
+      --record-fields "${fields[@]}" --region "$EDGE_REGION" >/dev/null
+  else
+    aws logs update-delivery-configuration --id "$id" --record-fields "${fields[@]}" --region "$EDGE_REGION" >/dev/null
   fi
 }
 
@@ -259,12 +272,18 @@ check_edge() {  # REQ-574 phase A clause 6: the app answers through the distribu
     || die "A2A without a key must get 401 through the edge"
   [ "$(via_edge /traces -o /dev/null -w '%{http_code}')" = 401 ] || die "/traces without a login must get 401 through the edge"
   [ "$(via_edge /ws -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
-      -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGVzdHJvYmluLWVkZ2UtMDE=' -m 5)" = 101 ] \
+      -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -m 5)" = 101 ] \
     || die "a WebSocket upgrade must pass through the edge"
   echo "edge checked through ${D_DOMAIN}: health, agent card, A2A 401, /traces 401, WebSocket 101"
 }
 
-build() {  # $1 = the rules' mode for a new web ACL; an existing one keeps its mode unless --block
+current_mode() {  # the existing web ACL's rules mode; count for a new one. Only --block changes it.
+  local arn
+  read -r _ arn _ <<< "$(acl)"
+  if [ "${arn:-None}" != None ] && [ "$(acl_tag "$arn" testrobin:mode)" = block ]; then echo block; else echo count; fi
+}
+
+build() {  # $1 = the rules' mode: count, or the existing web ACL's (current_mode)
   certificate
   origin_secret
   web_acl "$1"
@@ -274,6 +293,45 @@ build() {  # $1 = the rules' mode for a new web ACL; an existing one keeps its m
 }
 
 # --- the load balancer -----------------------------------------------------------------------------
+sg_has() {  # $1 = world443, world80 or pl443: "yes" when the security group allows it now
+  aws ec2 describe-security-groups --group-ids "$SG" --region "$REGION" --output json > "$WORK/sg-now.json"
+  python3 -I -c '
+import json, sys
+perms = (json.load(open(sys.argv[1])).get("SecurityGroups") or [{}])[0].get("IpPermissions") or []
+what, pl = sys.argv[2], sys.argv[3]
+port = 80 if what == "world80" else 443
+def match(p):
+    if p.get("FromPort") != port:
+        return False
+    if what == "pl443":
+        return any(x.get("PrefixListId") == pl for x in p.get("PrefixListIds") or [])
+    return any(r.get("CidrIp") == "0.0.0.0/0" for r in p.get("IpRanges") or [])
+print("yes" if any(match(p) for p in perms) else "no")' "$WORK/sg-now.json" "$1" "$PL"
+}
+sg_rule() {  # $1 = authorize or revoke, $2 = world443, world80 or pl443
+  if [ "$2" = pl443 ]; then
+    printf '[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"PrefixListIds":[{"PrefixListId":"%s"%s}]}]' "$PL" \
+      "$([ "$1" = authorize ] && echo ',"Description":"CloudFront only (REQ-574)"')" > "$WORK/sg-rule.json"
+    aws ec2 "$1-security-group-ingress" --group-id "$SG" --region "$REGION" --ip-permissions "file://$WORK/sg-rule.json"
+  else
+    aws ec2 "$1-security-group-ingress" --group-id "$SG" --region "$REGION" --protocol tcp --port "${2#world}" \
+      --cidr 0.0.0.0/0
+  fi
+}
+allow() {  # $1 = world443, world80 or pl443: authorized and checked; only "already there" may fail
+  local err
+  if ! err=$(sg_rule authorize "$1" 2>&1 >/dev/null); then
+    grep -q 'InvalidPermission.Duplicate' <<< "$err" || die "could not allow ${1} (${err}); nothing was removed"
+  fi
+  [ "$(sg_has "$1")" = yes ] || die "${1} is not allowed after authorizing it; nothing was removed"
+}
+disallow() {  # $1 = world443, world80 or pl443: revoked; only "not there" may fail
+  local err
+  if ! err=$(sg_rule revoke "$1" 2>&1 >/dev/null); then
+    grep -q 'InvalidPermission.NotFound' <<< "$err" || die "could not remove ${1} (${err}); check the security group"
+  fi
+}
+
 lock() {
   "${PY[@]}" conditions "$WORK/secret" > "$WORK/conditions.json"
   "${PY[@]}" forward "$TG" > "$WORK/forward.json"
@@ -288,27 +346,17 @@ lock() {
   alb_ip=$(dig +short A "$ALB_DNS" | head -1)
   [ "$(code --resolve "${DOMAIN}:443:${alb_ip}" "https://${DOMAIN}/health")" = 403 ] \
     || die "a direct request without the header must get 403; run --back"
-  printf '[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"PrefixListIds":[{"PrefixListId":"%s","Description":"CloudFront only (REQ-574)"}]}]' \
-    "$PL" > "$WORK/cloudfront-only.json"
-  aws ec2 authorize-security-group-ingress --group-id "$SG" --region "$REGION" \
-    --ip-permissions "file://$WORK/cloudfront-only.json" >/dev/null 2>&1 || true  # a duplicate is fine; lock_state decides
-  for port in 443 80; do
-    aws ec2 revoke-security-group-ingress --group-id "$SG" --region "$REGION" --protocol tcp --port "$port" \
-      --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
-  done
+  allow pl443  # CloudFront's way in exists before the open one goes
+  disallow world443
+  disallow world80
   [ "$(lock_state)" = locked ] || die "the load balancer is not locked as expected: $(lock_state); run --back"
 }
 
 unlock() {
   local rule
-  for port in 443 80; do
-    aws ec2 authorize-security-group-ingress --group-id "$SG" --region "$REGION" --protocol tcp --port "$port" \
-      --cidr 0.0.0.0/0 >/dev/null 2>&1 || true
-  done
-  printf '[{"IpProtocol":"tcp","FromPort":443,"ToPort":443,"PrefixListIds":[{"PrefixListId":"%s"}]}]' "$PL" \
-    > "$WORK/cloudfront-only.json"
-  aws ec2 revoke-security-group-ingress --group-id "$SG" --region "$REGION" \
-    --ip-permissions "file://$WORK/cloudfront-only.json" >/dev/null 2>&1 || true  # absent is fine; lock_state decides
+  allow world443  # the open way in exists before CloudFront's goes
+  allow world80
+  disallow pl443
   "${PY[@]}" forward "$TG" > "$WORK/forward.json"
   aws elbv2 modify-listener --listener-arn "$HTTPS" --region "$REGION" --default-actions "file://$WORK/forward.json" >/dev/null
   for rule in $(aws elbv2 describe-rules --listener-arn "$HTTPS" --region "$REGION" --query \
@@ -330,24 +378,35 @@ point() {  # $1 = DNS name, $2 = its hosted zone: DOMAIN's A and AAAA records al
   aws route53 wait resource-record-sets-changed --id "$id"
 }
 
-subscribe() {  # the flat-rate Pro plan for the distribution and its web ACL (2026-11-05)
-  local arn status etag
-  read -r arn status etag <<< "$(plan "$D_ARN")"
+subscribe() {  # the flat-rate Pro plan for the distribution and its web ACL (2026-11-05), ACTIVE
+  local arn status etag tier cover payg="the edge itself is switched and works, on pay-as-you-go pricing meanwhile"
+  read -r arn status etag tier cover <<< "$(plan "$D_ARN" "$ACL_ARN")"
+  if [ "${arn:-None}" != None ] && { [ "$tier" != PRO ] || [ "$cover" != both ]; }; then
+    die "the distribution already has a plan subscription (${tier}, ${cover}) that is not the Pro plan for it and its web ACL; ${payg}"
+  fi
   if [ "${arn:-None}" = None ]; then
     aws pricing-plan-manager create-subscription --region "$EDGE_REGION" --plan-family CloudFront --plan-tier PRO \
       --resource-arns "$D_ARN" "$ACL_ARN" >/dev/null
-    read -r arn status etag <<< "$(plan "$D_ARN")"
   fi
-  if [ "$status" = PENDING_APPROVAL ]; then
-    aws pricing-plan-manager approve-paid-subscription --region "$EDGE_REGION" --arn "$arn" --if-match "$etag" >/dev/null
-    read -r arn status etag <<< "$(plan "$D_ARN")"
-  fi
-  echo "plan: Pro, ${status}"
+  for _ in $(seq 1 "$TRIES"); do
+    read -r arn status etag tier cover <<< "$(plan "$D_ARN" "$ACL_ARN")"
+    case "$status" in
+      ACTIVE)
+        [ "$tier" = PRO ] && [ "$cover" = both ] || die "the active plan is ${tier} (${cover}), not Pro for both; ${payg}"
+        echo "plan: Pro, ACTIVE"; return ;;
+      PENDING_APPROVAL)
+        aws pricing-plan-manager approve-paid-subscription --region "$EDGE_REGION" --arn "$arn" --if-match "$etag" >/dev/null ;;
+      FAILED|CANCELLED|CANCELED|None|"")
+        die "the Pro plan subscription is ${status:-missing}; ${payg}" ;;
+    esac
+    sleep "$PAUSE"
+  done
+  die "the Pro plan subscription is still ${status} after ${TRIES} checks; ${payg}"
 }
 
 case "$MODE" in
   build)
-    build count
+    build "$(current_mode)"
     echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
     ;;
   block)
@@ -357,9 +416,7 @@ case "$MODE" in
     echo "the web ACL's rules now block (REQ-574 phase A, clause 3)"
     ;;
   switch)
-    read -r _ A_ARN _ <<< "$(acl)"
-    MODE_NOW=count; [ "${A_ARN:-None}" = None ] || MODE_NOW=$(acl_tag "$A_ARN" testrobin:mode)
-    build "${MODE_NOW/None/count}"
+    build "$(current_mode)"
     point "$D_DOMAIN" "$CF_ZONE"
     echo "${DOMAIN} points at ${D_DOMAIN}; waiting for this machine to reach it through CloudFront"
     for _ in $(seq 1 "$TRIES"); do

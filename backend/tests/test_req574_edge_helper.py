@@ -122,3 +122,39 @@ def test_the_load_balancer_state(tmp_path):
     assert helper("lock", *_lock_files(tmp_path, True, "fixed-response", False, False, True), "pl-cf").strip() == "locked"
     mixed = helper("lock", *_lock_files(tmp_path, True, "fixed-response", True, False, True), "pl-cf")
     assert mixed.startswith("mixed") and "443 open to the internet" in mixed
+
+
+# --- no credential reaches a log or a sample (REQ-063/064) ---------------------
+# A sentinel request: POST /mcp/<SENTINEL> (the MCP secret is in its address) with "Authorization: Bearer
+# <SENTINEL>" (logins and the A2A key). Every place WAF or CloudFront could write it down must lose it.
+
+def test_waf_never_samples_requests():
+    for r in json.loads(helper("rules", "count")) + json.loads(helper("rules", "block")):
+        assert r["VisibilityConfig"]["SampledRequestsEnabled"] is False  # samples would show the URI path
+    assert "SampledRequestsEnabled=false" in (ROOT / "deploy" / "aws" / "setup-edge.sh").read_text()
+
+
+def test_the_web_acls_data_protection_replaces_credential_headers_and_the_query():
+    p = json.loads(helper("protection"))["DataProtections"]
+    headers = next(x for x in p if x["Field"]["FieldType"] == "SINGLE_HEADER")
+    assert set(headers["Field"]["FieldKeys"]) >= {"authorization", "cookie", "referer"}
+    assert any(x["Field"]["FieldType"] == "QUERY_STRING" for x in p)
+    for x in p:  # applies to logs, samples, rule match details and rate-based details alike
+        assert x["Action"] == "SUBSTITUTION" and x["ExcludeRuleMatchDetails"] is False and x["ExcludeRateBasedDetails"] is False
+
+
+def test_the_waf_log_redacts_the_address_and_credentials_and_keeps_only_matched_requests():
+    c = json.loads(helper("logging", "arn:log", "arn:acl"))
+    assert c["ResourceArn"] == "arn:acl" and c["LogDestinationConfigs"] == ["arn:log"]
+    redacted = c["RedactedFields"]
+    assert {"UriPath": {}} in redacted and {"QueryString": {}} in redacted  # /mcp/<SENTINEL> is redacted
+    assert {"SingleHeader": {"Name": "authorization"}} in redacted          # Bearer <SENTINEL> is redacted
+    f = c["LoggingFilter"]
+    assert f["DefaultBehavior"] == "DROP"
+    assert {x["ActionCondition"]["Action"] for x in f["Filters"][0]["Conditions"]} == {"COUNT", "BLOCK", "EXCLUDED_AS_COUNT"}
+
+
+def test_the_cloudfront_log_has_no_field_that_can_carry_a_credential():
+    fields = helper("cf-fields").strip().split(",")
+    assert not {"cs-uri-stem", "cs-uri-query", "cs(Cookie)", "cs(Referer)", "viewer-request-log-data"} & set(fields)
+    assert {"date", "time", "c-ip", "cs-method", "sc-status", "x-edge-request-id"} <= set(fields)

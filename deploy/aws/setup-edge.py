@@ -4,6 +4,9 @@ Prints what the AWS CLI takes, or plain text. The origin secret is always read f
 taken as an argument, so it stays out of every process list.
   rules MODE                     the web ACL's seven rules; MODE is count (logged only) or block
   bodies                         the web ACL's custom response bodies
+  protection                     the web ACL's data protection: credentials replaced in its logs and samples
+  logging LOG ACL                the WAF log's configuration: credentials redacted, only requests a rule matched
+  cf-fields                      the CloudFront access log's fields: none that can carry a credential
   distribution REF ALB CERT ACL SECRET_FILE   the distribution's config
   conditions SECRET_FILE         the listener rule's condition: the origin header with the secret
   forward TG                     a listener action that forwards to target group TG
@@ -40,8 +43,20 @@ TOO_MANY = "too-many"
 DENY_TEXT = "TestRobin answers only through app.testrobin.ai."
 
 
+# Credentials must never reach a log or a sample (REQ-063/064: no secret in TestRobin's logs). The MCP
+# secret is part of its address (/mcp/<secret>), and logins and the A2A key travel in Authorization.
+# WAF can redact the URI path in its log but not in its request samples, so sampling is off.
+CREDENTIAL_HEADERS = ["authorization", "cookie", "referer"]
+SAFE_LOG_FIELDS = [  # CloudFront's access log: no URI, no query, no cookie, no referer
+    "timestamp", "DistributionId", "date", "time", "x-edge-location", "sc-bytes", "c-ip", "cs-method", "cs(Host)",
+    "sc-status", "cs(User-Agent)", "x-edge-result-type", "x-edge-request-id", "x-host-header", "cs-protocol",
+    "cs-bytes", "time-taken", "ssl-protocol", "ssl-cipher", "x-edge-response-result-type", "cs-protocol-version",
+    "c-port", "time-to-first-byte", "x-edge-detailed-result-type", "sc-content-type", "sc-content-len", "c-country",
+    "asn"]
+
+
 def visibility(name):
-    return {"SampledRequestsEnabled": True, "CloudWatchMetricsEnabled": True, "MetricName": name}
+    return {"SampledRequestsEnabled": False, "CloudWatchMetricsEnabled": True, "MetricName": name}
 
 
 def starts_with(path):
@@ -76,6 +91,24 @@ def rules(mode):
 def bodies():
     return {TOO_MANY: {"ContentType": "TEXT_PLAIN",
                        "Content": "Too many requests from your address. Try again in a few minutes."}}
+
+
+def protection():
+    keep = {"Action": "SUBSTITUTION", "ExcludeRuleMatchDetails": False, "ExcludeRateBasedDetails": False}
+    return {"DataProtections": [
+        dict(keep, Field={"FieldType": "SINGLE_HEADER", "FieldKeys": CREDENTIAL_HEADERS}),
+        dict(keep, Field={"FieldType": "QUERY_STRING"})]}
+
+
+def logging(log_arn, acl_arn):
+    """Only requests a rule matched are logged (what the count-mode review needs), and every part of a
+    request that can carry a credential is redacted."""
+    return {"ResourceArn": acl_arn, "LogDestinationConfigs": [log_arn],
+            "RedactedFields": [{"UriPath": {}}, {"QueryString": {}}] + [{"SingleHeader": {"Name": h}}
+                                                                      for h in CREDENTIAL_HEADERS],
+            "LoggingFilter": {"DefaultBehavior": "DROP", "Filters": [{
+                "Behavior": "KEEP", "Requirement": "MEETS_ANY",
+                "Conditions": [{"ActionCondition": {"Action": a}} for a in ("COUNT", "BLOCK", "EXCLUDED_AS_COUNT")]}]}}
 
 
 def secret(path):
@@ -178,6 +211,12 @@ def main(cmd, *args):
         print(json.dumps(rules(*args)))
     elif cmd == "bodies":
         print(json.dumps(bodies()))
+    elif cmd == "protection":
+        print(json.dumps(protection()))
+    elif cmd == "logging":
+        print(json.dumps(logging(*args)))
+    elif cmd == "cf-fields":
+        print(",".join(SAFE_LOG_FIELDS))
     elif cmd == "distribution":
         print(json.dumps(distribution(*args)))
     elif cmd == "conditions":
