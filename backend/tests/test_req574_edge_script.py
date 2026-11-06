@@ -1,0 +1,417 @@
+"""REQ-574 phase A: deploy/aws/setup-edge.sh, run as itself.
+
+Stand-ins for aws, curl, dig, openssl and sleep keep the account's state in a file
+(FAKE_DIR/state.json) and log every call (calls.jsonl), so the order of the changes, what each mode
+leaves alone and where the origin secret goes can be checked without AWS.
+"""
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "deploy" / "aws" / "setup-edge.sh"
+SECRET = "5ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7e75ec7"  # what the stand-in openssl makes
+ALB = "testrobin-alb-1.us-east-2.elb.amazonaws.com"
+CF = "d111.cloudfront.net"
+ALB_IP = "198.51.100.20"
+
+
+
+_FAKE_AWS = r'''#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2])
+S = json.load(open(os.path.join(D, "state.json")))
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["aws"] + a) + "\n")
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+def jfile(flag): return json.load(open(arg(flag)[len("file://"):]))
+q = arg("--query") or ""
+def save(): json.dump(S, open(os.path.join(D, "state.json"), "w"))
+def out(*vals): print("\t".join("None" if v is None else str(v) for v in vals))
+def fail(msg): print(msg, file=sys.stderr); sys.exit(254)
+once = os.environ.get("FAKE_FAIL_ONCE")  # the first call of this command fails, as AWS throttling does
+if once == cmd and S.get("failed_once") != once:
+    S["failed_once"] = once; save()
+    fail("An error occurred (ThrottlingException) when calling the %s operation: Rate exceeded" % a[1])
+if cmd == "route53 list-hosted-zones-by-name": out("/hostedzone/ZTEST")
+elif cmd == "elbv2 describe-load-balancers": out("arn:alb", "testrobin-alb-1.us-east-2.elb.amazonaws.com", "ZALB", "sg-1")
+elif cmd == "elbv2 describe-listeners":
+    if "--listener-arns" in a: print(json.dumps([{"Type": "forward", "TargetGroupArn": "arn:tg"}] if S["default"] == "forward"
+                                               else [{"Type": "fixed-response"}]))
+    else: out("arn:l443")
+elif cmd == "elbv2 describe-target-groups": out("arn:tg")
+elif cmd == "ec2 describe-managed-prefix-lists": out("pl-cf")
+elif cmd == "acm list-certificates":
+    c = S["cert"]
+    out(c["arn"] if c and (c["status"] == "ISSUED" or "PENDING_VALIDATION" in a) else None)
+elif cmd == "acm request-certificate":
+    S["cert"] = {"arn": "arn:cert-east-1", "status": "PENDING_VALIDATION"}; save(); out("arn:cert-east-1")
+elif cmd == "acm describe-certificate":
+    if "Status" in q:
+        if S["validation"]: S["cert"]["status"] = "ISSUED"; save()
+        out(S["cert"]["status"])
+    else: out("_v.app.testrobin.ai.", "_v.acm-validations.aws.")
+elif cmd == "route53 change-resource-record-sets":
+    for ch in jfile("--change-batch")["Changes"]:
+        rr = ch["ResourceRecordSet"]
+        if rr["Type"] == "CNAME": S["validation"] = True
+        elif rr["Type"] == "A": S["dns"] = rr["AliasTarget"]["DNSName"].rstrip(".")
+    save(); out("/change/C1") if q else print("{}")
+elif cmd == "route53 wait": pass
+elif cmd == "route53 list-resource-record-sets": out(S["dns"] + ".")
+elif cmd == "ssm get-parameter":
+    if not S["origin_value"]: fail("ParameterNotFound")
+    out(S["origin_value"] if "Value" in q else "/testrobin/EDGE_ORIGIN_SECRET")
+elif cmd == "ssm put-parameter":
+    S["origin_value"] = open(arg("--value")[len("file://"):]).read().strip(); save()
+elif cmd == "wafv2 list-web-acls":
+    acl = S["acl"]; out(acl["id"], acl["arn"], acl["token"]) if acl else out(None)
+elif cmd == "wafv2 get-web-acl":
+    acl = S["acl"]
+    print(json.dumps({"WebACL": {"Name": "testrobin-app-edge", "Id": acl["id"], "Rules": acl["rules"]},
+                      "LockToken": acl["token"]}))
+elif cmd == "wafv2 create-web-acl":
+    S["acl"] = {"id": "acl1", "arn": "arn:acl", "token": "t1", "tags": {}, "rules": jfile("--rules"),
+                "protection": jfile("--data-protection-config"), "visibility": arg("--visibility-config")}; save(); out("arn:acl")
+elif cmd == "wafv2 update-web-acl":
+    S["acl"].update(rules=jfile("--rules"), protection=jfile("--data-protection-config"), visibility=arg("--visibility-config"))
+    save()
+elif cmd == "wafv2 tag-resource":
+    for t in a[a.index("--tags") + 1:]:
+        if not t.startswith("Key="): break
+        k, v = t[4:].split(",Value="); S["acl"]["tags"][k] = v
+    save()
+elif cmd == "wafv2 list-tags-for-resource":
+    key = q.split("Key=='")[1].split("'")[0]; out(S["acl"]["tags"].get(key))
+elif cmd == "wafv2 put-logging-configuration": S["waf_logging"] = jfile("--logging-configuration"); save()
+elif cmd == "logs create-log-group":
+    if arg("--log-group-name") in S["groups"]: fail("ResourceAlreadyExistsException")
+    S["groups"].append(arg("--log-group-name")); save()
+elif cmd in ("logs put-retention-policy", "logs put-delivery-source"): pass
+elif cmd == "logs describe-log-groups": out("arn:aws:logs:us-east-1:1:log-group:" + arg("--log-group-name-prefix") + ":*")
+elif cmd == "logs put-delivery-destination": out("arn:dest")
+elif cmd == "logs describe-deliveries": out("d1" if S["delivery"] else None)
+elif cmd in ("logs create-delivery", "logs update-delivery-configuration"):
+    i = a.index("--record-fields") + 1; fields = []
+    while i < len(a) and not a[i].startswith("--"): fields.append(a[i]); i += 1
+    S["delivery"] = True; S["delivery_fields"] = fields; save()
+elif cmd == "cloudfront list-distributions":
+    d = S["dist"]; out(d["id"], d["arn"], d["domain"], "Deployed") if d else out(None)
+elif cmd == "cloudfront get-distribution-config": out(S["dist"]["ref"] if "CallerReference" in q else "E-TAG")
+elif cmd == "cloudfront create-distribution":
+    c = jfile("--distribution-config")
+    if os.environ.get("FAKE_ORIGIN") == "broken": c["broken"] = True
+    S["dist"] = {"id": "E1", "arn": "arn:dist", "domain": "d111.cloudfront.net", "ref": c["CallerReference"], "tags": {},
+                 "config": c}; save()
+    out("E1", "arn:dist", "d111.cloudfront.net")
+elif cmd == "cloudfront update-distribution": S["dist"]["config"] = jfile("--distribution-config"); save()
+elif cmd == "cloudfront tag-resource":
+    item = arg("--tags")[len("Items=[{"):-2]; k, v = item[4:].split(",Value="); S["dist"]["tags"][k] = v; save()
+elif cmd == "cloudfront list-tags-for-resource":
+    key = q.split("Key=='")[1].split("'")[0]; out(S["dist"]["tags"].get(key))
+elif cmd == "cloudfront wait": pass
+elif cmd == "elbv2 describe-rules":
+    rules = [{"RuleArn": "arn:rule-default", "Priority": "default", "Conditions": [], "IsDefault": True}] + [
+        {"RuleArn": "arn:rule-h", "Priority": "1", "Conditions": [{"Field": "http-header", "HttpHeaderConfig": {
+            "HttpHeaderName": "X-TestRobin-Origin", "Values": [S["origin_value"]]}}]} for _ in range(S["header_rules"])]
+    if q: out(*[r["RuleArn"] for r in rules[1:]]) if rules[1:] else print("")
+    else: print(json.dumps({"Rules": rules}, indent=4))
+elif cmd == "elbv2 create-rule":
+    S["header_rules"] += 1; S["header_value"] = jfile("--conditions")[0]["HttpHeaderConfig"]["Values"][0]; save()
+elif cmd == "elbv2 modify-listener":
+    S["default"] = "deny" if jfile("--default-actions")[0]["Type"] == "fixed-response" else "forward"; save()
+elif cmd == "elbv2 delete-rule": S["header_rules"] -= 1; save()
+elif cmd == "ec2 describe-security-groups":
+    perms = []
+    if S["sg"]["world443"] or S["sg"]["pl443"]:
+        perms.append({"FromPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}] if S["sg"]["world443"] else [],
+                      "PrefixListIds": [{"PrefixListId": "pl-cf"}] if S["sg"]["pl443"] else []})
+    if S["sg"]["world80"]: perms.append({"FromPort": 80, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]})
+    print(json.dumps({"SecurityGroups": [{"IpPermissions": perms}]}))
+elif cmd in ("ec2 authorize-security-group-ingress", "ec2 revoke-security-group-ingress"):
+    on = cmd.startswith("ec2 authorize")
+    which = "pl443" if "--ip-permissions" in a else "world" + arg("--port")
+    if on and os.environ.get("FAKE_FAIL") in ("authorize-" + which, "authorize-" + which.rstrip("0123456789")):
+        fail("An error occurred (RulesPerSecurityGroupLimitExceeded) when calling the AuthorizeSecurityGroupIngress operation")
+    if on and S["sg"][which]: fail("An error occurred (InvalidPermission.Duplicate): the rule already exists")
+    if not on and not S["sg"][which]: fail("An error occurred (InvalidPermission.NotFound): the rule does not exist")
+    S["sg"][which] = on; save()
+elif cmd == "pricing-plan-manager list-subscriptions":
+    p = S["plan"]
+    if p and p["status"] == "SYNC_IN_PROGRESS":
+        p["polls"] = p.get("polls", 0) + 1
+        if p["polls"] > int(os.environ.get("FAKE_PLAN_SYNC", "0")): p["status"] = "ACTIVE"
+        save()
+    print(json.dumps({"subscriptionSummaries": [{"arn": p["arn"], "status": p["status"], "eTag": "e1",
+                                                 "planTier": p["tier"], "resourceArns": p["resources"]}] if p else []}))
+elif cmd == "pricing-plan-manager create-subscription":
+    S["plan"] = {"arn": "arn:plan", "status": "PENDING_APPROVAL", "resources": a[a.index("--resource-arns") + 1:][:2],
+                 "tier": arg("--plan-tier")}; save()
+elif cmd == "pricing-plan-manager approve-paid-subscription":
+    S["plan"]["status"] = {"failed": "FAILED", "sync": "SYNC_IN_PROGRESS"}.get(os.environ.get("FAKE_PLAN"), "ACTIVE"); save()
+else: fail("stand-in aws: unhandled " + " ".join(a))
+'''
+
+_FAKE_CURL = r'''#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["curl"] + a) + "\n")
+S = json.load(open(os.path.join(D, "state.json")))
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+url = [x for x in a if x.startswith("https://")][0]
+path = "/" + url.split("/", 3)[3] if url.count("/") >= 3 else "/"
+resolve = arg("--resolve")
+ip = resolve.rsplit(":", 1)[1] if resolve else ("203.0.113.10" if S["dns"] == "d111.cloudfront.net" else "198.51.100.20")
+headers = {k.lower(): v for k, v in (h.split(": ", 1) for h in [a[i + 1] for i, x in enumerate(a) if x == "-H"])}
+via_cloudfront = ip == "203.0.113.10"
+if via_cloudfront:
+    if not S["dist"] or S["dist"]["config"].get("broken"): code, body = 502, ""
+    else: headers["x-testrobin-origin"] = S["origin_value"]
+if not via_cloudfront and not S["sg"]["world443"]: sys.exit(28)  # the security group drops it: a timeout
+if via_cloudfront and S["dist"] and not S["dist"]["config"].get("broken") and not (S["sg"]["world443"] or S["sg"]["pl443"]):
+    sys.exit(28)
+if not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken"))):
+    if S["default"] == "deny" and headers.get("x-testrobin-origin") != S.get("header_value"): code, body = 403, "denied"
+    elif path == "/health": code, body = 200, '{"status": "ok"}'
+    elif path == "/.well-known/agent-card.json": code, body = 200, "{}"
+    elif path in ("/a2a", "/traces"): code, body = 401, ""
+    elif path == "/ws":
+        import base64, binascii
+        try: key_ok = len(base64.b64decode(headers.get("sec-websocket-key", ""), validate=True)) == 16
+        except (binascii.Error, ValueError): key_ok = False
+        code, body = (101 if headers.get("upgrade") == "websocket" and key_ok else 400), ""
+    else: code, body = 200, "APP"
+if arg("-D"):
+    open(arg("-D"), "w").write(f"HTTP/2 {code}\r\n" + ("via: 1.1 x.cloudfront.net (CloudFront)\r\n" if via_cloudfront else ""))
+if arg("-o") == "/dev/null": sys.stdout.write(str(code) if arg("-w") else "")
+else: sys.stdout.write(body)
+'''
+
+_FAKE_DIG = r'''#!/usr/bin/env python3
+import sys
+name = sys.argv[-1]
+print({"d111.cloudfront.net": "203.0.113.10", "testrobin-alb-1.us-east-2.elb.amazonaws.com": "198.51.100.20"}.get(name, ""))
+'''
+
+
+def _world(tmp_path):
+    d = tmp_path / "fake"
+    (d / "bin").mkdir(parents=True)
+    for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG),
+                       ("openssl", f"#!/bin/sh\necho {SECRET}\n"), ("sleep", "#!/bin/sh\nexit 0\n")):
+        p = d / "bin" / name
+        p.write_text(body)
+        p.chmod(0o755)
+    (d / "state.json").write_text(json.dumps({
+        "dns": ALB, "cert": None, "validation": False, "origin_value": None, "acl": None, "dist": None, "groups": [],
+        "delivery": False, "header_rules": 0, "default": "forward",
+        "sg": {"world443": True, "world80": True, "pl443": False}, "plan": None}))
+    return d
+
+
+def _run(d, *args, **env):
+    e = {"PATH": f"{d / 'bin'}:/usr/bin:/bin", "FAKE_DIR": str(d), "EDGE_TRIES": "2", "EDGE_PAUSE": "0", **env}
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e)
+
+
+def _calls(d):
+    return [json.loads(line) for line in (d / "calls.jsonl").read_text().splitlines()] if (d / "calls.jsonl").exists() else []
+
+
+def _state(d):
+    return json.loads((d / "state.json").read_text())
+
+
+MUTATING = {"change-resource-record-sets", "create-rule", "modify-listener", "delete-rule", "authorize-security-group-ingress",
+            "revoke-security-group-ingress", "request-certificate", "put-parameter", "create-web-acl", "update-web-acl",
+            "tag-resource", "put-logging-configuration", "create-log-group", "put-retention-policy", "put-delivery-source",
+            "put-delivery-destination", "create-delivery", "create-distribution", "update-distribution",
+            "create-subscription", "approve-paid-subscription"}
+
+
+def _changes(d):
+    return [c for c in _calls(d) if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING]
+
+
+def test_building_the_edge_changes_nothing_users_reach(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["dns"] == ALB and s["default"] == "forward" and s["header_rules"] == 0  # DNS and the load balancer untouched
+    assert s["sg"] == {"world443": True, "world80": True, "pl443": False}
+    assert s["cert"]["status"] == "ISSUED" and s["origin_value"] == SECRET and s["acl"]["tags"]["testrobin:mode"] == "count"
+    assert s["dist"]["config"]["WebACLId"] == "arn:acl" and s["delivery"] and s["plan"] is None
+    assert "edge checked through d111.cloudfront.net" in r.stdout and "still points at " + ALB in r.stdout
+    dns_changes = [c for c in _changes(d) if c[2] == "change-resource-record-sets"]
+    assert len(dns_changes) == 1  # only the certificate's validation record
+    # no credential reaches a log or a sample
+    assert "SampledRequestsEnabled=false" in s["acl"]["visibility"] and s["acl"]["protection"]["DataProtections"]
+    assert {"UriPath": {}} in s["waf_logging"]["RedactedFields"]
+    assert s["delivery_fields"] and "cs-uri-stem" not in s["delivery_fields"] and "cs-uri-query" not in s["delivery_fields"]
+
+
+def test_building_again_changes_nothing(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    first = len(_calls(d))
+    assert _run(d).returncode == 0
+    again = [c[2] for c in _calls(d)[first:] if c[0] == "aws" and c[2] in MUTATING]
+    assert "create-web-acl" not in again and "update-web-acl" not in again
+    assert "create-distribution" not in again and "update-distribution" not in again and "create-delivery" not in again
+
+
+def test_a_broken_edge_stops_before_anything_moves(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_ORIGIN="broken")
+    assert r.returncode != 0 and "nothing users reach was changed" in r.stderr
+    s = _state(d)
+    assert s["dns"] == ALB and s["default"] == "forward" and s["sg"]["world443"] and s["plan"] is None
+
+
+def test_the_switch_moves_dns_then_locks_the_load_balancer_then_takes_the_plan(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, "--switch")
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["dns"] == CF and s["default"] == "deny" and s["header_rules"] == 1
+    assert s["sg"] == {"world443": False, "world80": False, "pl443": True}
+    assert s["plan"]["status"] == "ACTIVE" and s["plan"]["tier"] == "PRO" and s["plan"]["resources"] == ["arn:dist", "arn:acl"]
+    order = [c[2] for c in _changes(d)]
+    a_record = max(i for i, c in enumerate(_changes(d)) if c[2] == "change-resource-record-sets")
+    assert a_record < order.index("create-rule") < order.index("modify-listener") < order.index("authorize-security-group-ingress")
+    assert order.index("modify-listener") < order.index("create-subscription") < order.index("approve-paid-subscription")
+    direct = [c for c in _calls(d) if c[0] == "curl" and f"app.testrobin.ai:443:{ALB_IP}" in c]
+    assert direct, "the lock is checked with a direct request"
+
+
+def test_the_way_back_opens_the_load_balancer_before_dns_moves_back(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    before = len(_changes(d))
+    r = _run(d, "--back")
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["dns"] == ALB and s["default"] == "forward" and s["header_rules"] == 0
+    assert s["sg"] == {"world443": True, "world80": True, "pl443": False}
+    back = [c[2] for c in _changes(d)[before:]]
+    assert back.index("modify-listener") < back.index("change-resource-record-sets")
+    assert back.index("authorize-security-group-ingress") < back.index("change-resource-record-sets")
+
+
+def test_block_mode_switches_the_rules_and_a_later_build_keeps_it(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    assert _run(d, "--block").returncode == 0
+    s = _state(d)
+    assert s["acl"]["tags"]["testrobin:mode"] == "block" and s["acl"]["rules"][4]["Action"].get("Block")
+    assert _run(d, "--switch").returncode == 0
+    assert _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
+
+def test_status_only_reads(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    before = len(_changes(d))
+    r = _run(d, "--status")
+    assert r.returncode == 0, r.stderr
+    assert len(_changes(d)) == before
+    assert "load balancer: locked" in r.stdout and "app.testrobin.ai points at: " + CF in r.stdout
+
+
+def test_the_origin_secret_never_appears_on_a_command_line(tmp_path):
+    d = _world(tmp_path)
+    for args in ((), ("--switch",), ("--status",), ("--back",)):
+        assert _run(d, *args).returncode == 0
+    assert _state(d)["origin_value"] == SECRET
+    leaked = [c for c in _calls(d) if any(SECRET in str(x) for x in c)]
+    assert leaked == []
+
+
+def test_a_plain_rebuild_keeps_the_rules_blocking(tmp_path):
+    # Build, --block, build again: the rules must still block.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    assert _run(d).returncode == 0
+    s = _state(d)
+    assert s["acl"]["tags"]["testrobin:mode"] == "block" and all("Block" in r["Action"] for r in s["acl"]["rules"][4:])
+
+
+def test_a_failed_cloudfront_allowance_removes_nothing(tmp_path):
+    # if CloudFront's way in cannot be added, the open way in stays.
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_FAIL="authorize-pl443")
+    assert r.returncode != 0 and "nothing was removed" in r.stderr
+    assert _state(d)["sg"] == {"world443": True, "world80": True, "pl443": False}
+
+
+def test_a_failed_reopening_on_the_way_back_removes_nothing(tmp_path):
+    # if the open way in cannot be added back, CloudFront's way in stays.
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    r = _run(d, "--back", FAKE_FAIL="authorize-world")
+    assert r.returncode != 0 and "nothing was removed" in r.stderr
+    s = _state(d)
+    assert s["sg"]["pl443"] and s["dns"] == CF and s["header_rules"] == 1
+
+
+def test_a_failed_plan_is_not_reported_as_success(tmp_path):
+    # the switch ends only with an ACTIVE Pro plan; otherwise it says so.
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_PLAN="failed")
+    assert r.returncode != 0 and "FAILED" in r.stderr and "pay-as-you-go" in r.stderr and "switched:" not in r.stdout
+
+
+def test_the_switch_waits_for_the_plan_to_become_active(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_PLAN="sync", FAKE_PLAN_SYNC="1", EDGE_TRIES="4")
+    assert r.returncode == 0, r.stderr
+    assert "plan: Pro, ACTIVE" in r.stdout and _state(d)["plan"]["status"] == "ACTIVE"
+
+
+def test_an_existing_plan_that_is_not_pro_stops_with_a_clear_message(tmp_path):
+    d = _world(tmp_path)
+    s = json.loads((d / "state.json").read_text())
+    s["plan"] = {"arn": "arn:plan", "status": "ACTIVE", "tier": "BUSINESS", "resources": ["arn:dist", "arn:acl"]}
+    (d / "state.json").write_text(json.dumps(s))
+    r = _run(d, "--switch")
+    assert r.returncode != 0 and "not the Pro plan" in r.stderr and _state(d)["plan"]["tier"] == "BUSINESS"
+
+
+def _blocking(d):
+    rules = _state(d)["acl"]["rules"]
+    return (all(r["OverrideAction"] == {"None": {}} for r in rules[:4])
+            and all("Block" in r["Action"] for r in rules[4:]))
+
+
+@pytest.mark.parametrize("read", ["wafv2 list-web-acls", "wafv2 get-web-acl"])
+def test_a_failed_read_of_the_web_acl_stops_a_rebuild_before_it_changes_anything(tmp_path, read):
+    # A read that fails once (AWS throttling) must never turn blocking rules
+    # into counting ones; the rebuild stops before any change.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    before = len(_changes(d))
+    r = _run(d, FAKE_FAIL_ONCE=read)
+    assert r.returncode != 0 and "nothing was changed" in r.stderr and "built;" not in r.stdout
+    assert _changes(d)[before:] == [] and _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
+
+def test_a_failed_tag_read_keeps_the_rules_blocking(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0 and _run(d, "--block").returncode == 0
+    assert _run(d, FAKE_FAIL_ONCE="wafv2 list-tags-for-resource").returncode == 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
+
+def test_a_rebuild_takes_the_mode_from_the_rules_not_from_a_stale_tag(tmp_path):
+    # --block updated the rules, then its tag write failed: the tag still says count. A rebuild keeps blocking.
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    assert _run(d, "--block", FAKE_FAIL_ONCE="wafv2 tag-resource").returncode != 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "count"  # the stale tag
+    assert _run(d).returncode == 0
+    assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
+
