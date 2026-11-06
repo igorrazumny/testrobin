@@ -6,7 +6,7 @@ It reads what the AWS CLI printed (as files) and prints plain text, or JSON for 
   domain ASSOC               "<status> <CloudFront name or -> <prefixes>"; FOREIGN when it manages other names
   settings PREFIX...         the sub-domain settings for the prod branch ("@" is testrobin.ai itself)
   rules APP add|remove       the app's rules with ours (the redirects first, the not-found page last) added or
-                             removed; exit 3 on a clash
+                             removed; exit 3 on a clash; a rule with a condition is never ours
   move RECORDS DIST NAME...  www/architecture: their A and AAAA records as stored -> one CNAME to DIST
   noalb6 RECORDS ALB         testrobin.ai's AAAA record removed while it leads to the load balancer
   apex4 DIST                 testrobin.ai's A record -> DIST
@@ -130,7 +130,11 @@ def main(cmd, *args):
     elif cmd == "rules":
         app = load(args[0])
         current = list((app.get("app") or app).get("customRules") or [])
-        same = lambda a, b: all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
+        # A rule's condition (Amplify's country codes) is part of it: a rule with one applies only to some
+        # visitors, so it is someone else's even with our source, target and status (REQ-592).
+        # Missing, null and "" all mean no condition; Amplify leaves the field out.
+        same = lambda a, b: (all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
+                             and (a.get("condition") or "") == (b.get("condition") or ""))
         if args[1] == "add":
             for r in reversed(RULES):
                 if any(same(c, r) for c in current):

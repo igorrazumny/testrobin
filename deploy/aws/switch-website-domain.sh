@@ -97,7 +97,7 @@ change() {  # $1 = change-batch file; returns once Route 53 serves the change. W
 set_rules() {  # $1 = add|remove: our rules on the Amplify app (the redirects, the not-found page); others are kept
   aws amplify get-app --region "$REGION" --app-id "$APP_ID" --output json > "$WORK/app.json"
   "${PY[@]}" rules "$WORK/app.json" "$1" > "$WORK/rules.json" \
-    || die "the Amplify app has another rule for ${WWW} or ${ARCH}; nothing was changed"
+    || die "the Amplify app already has a different rule for ${WWW}, ${ARCH} or a missing page (/<*>), perhaps one for some visitors only; nothing was changed"
   aws amplify update-app --region "$REGION" --app-id "$APP_ID" --custom-rules "file://$WORK/rules.json" >/dev/null
 }
 

@@ -498,6 +498,28 @@ def test_a_missing_page_gets_the_sites_not_found_page_after_the_redirects(tmp_pa
     assert _rules(tmp_path, [{"source": "/<*>", "target": "/index.html", "status": "200"}], "add").returncode == 3
 
 
+def test_a_rule_for_some_visitors_only_is_never_taken_for_ours(tmp_path):
+    # Amplify's condition (country codes) is part of a rule. A rule with our source,
+    # target and status but a condition is someone else's: adding ours stops (exit 3, nothing is changed),
+    # and the way back keeps it.
+    for ours in ({"source": "/<*>", "target": "/404.html", "status": "404"},
+                 {"source": "https://www.testrobin.ai", "target": "https://testrobin.ai", "status": "301"}):
+        foreign = dict(ours, condition="<US>")
+        assert _rules(tmp_path, [foreign], "add").returncode == 3
+        kept = _rules(tmp_path, [foreign], "remove")
+        assert kept.returncode == 0 and json.loads(kept.stdout) == [foreign]
+
+
+@pytest.mark.parametrize("none", ["missing", None, ""])
+def test_our_rules_are_ours_however_amplify_writes_no_condition(tmp_path, none):
+    # Live, Amplify's get-app leaves the field out (2026-11-06); null and "" mean the same.
+    ours = json.loads(_rules(tmp_path, [], "add").stdout)
+    stored = [dict(r) if none == "missing" else dict(r, condition=none) for r in ours]
+    again = _rules(tmp_path, stored, "add")
+    assert again.returncode == 0 and json.loads(again.stdout) == stored  # nothing added twice
+    assert json.loads(_rules(tmp_path, stored, "remove").stdout) == []
+
+
 def test_the_switch_checks_the_not_found_page(tmp_path):
     _world(tmp_path)
     r = _run(tmp_path)
