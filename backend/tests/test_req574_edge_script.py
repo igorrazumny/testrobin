@@ -122,7 +122,8 @@ elif cmd == "elbv2 describe-rules":
     else: print(json.dumps({"Rules": rules}, indent=4))
 elif cmd == "elbv2 create-rule":
     S["header_rules"] += 1; S["header_value"] = jfile("--conditions")[0]["HttpHeaderConfig"]["Values"][0]; save()
-elif cmd == "elbv2 modify-listener":
+elif cmd == "elbv2 modify-listener":  # FAKE_LISTENER_LAG=N: the next N direct requests still get the old default
+    S["default_before"], S["lag"] = S["default"], int(os.environ.get("FAKE_LISTENER_LAG", "0"))
     S["default"] = "deny" if jfile("--default-actions")[0]["Type"] == "fixed-response" else "forward"; save()
 elif cmd == "elbv2 delete-rule": S["header_rules"] -= 1; save()
 elif cmd == "ec2 describe-security-groups":
@@ -175,8 +176,12 @@ if via_cloudfront:
 if not via_cloudfront and not S["sg"]["world443"]: sys.exit(28)  # the security group drops it: a timeout
 if via_cloudfront and S["dist"] and not S["dist"]["config"].get("broken") and not (S["sg"]["world443"] or S["sg"]["pl443"]):
     sys.exit(28)
+default = S["default"]
+if not via_cloudfront and S.get("lag", 0) > 0:  # a load balancer node that has not got the listener change yet
+    default = S["default_before"]; S["lag"] -= 1
+    json.dump(S, open(os.path.join(D, "state.json"), "w"))
 if not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken"))):
-    if S["default"] == "deny" and headers.get("x-testrobin-origin") != S.get("header_value"): code, body = 403, "denied"
+    if default == "deny" and headers.get("x-testrobin-origin") != S.get("header_value"): code, body = 403, "denied"
     elif path == "/health": code, body = 200, '{"status": "ok"}'
     elif path == "/.well-known/agent-card.json": code, body = 200, "{}"
     elif path in ("/a2a", "/traces"): code, body = 401, ""
@@ -427,3 +432,30 @@ def test_a_rebuild_takes_the_mode_from_the_rules_not_from_a_stale_tag(tmp_path):
     assert _run(d).returncode == 0
     assert _blocking(d) and _state(d)["acl"]["tags"]["testrobin:mode"] == "block"
 
+
+
+def test_the_lock_waits_for_the_listener_change_to_reach_the_load_balancer(tmp_path):
+    # Live, 2026-11-06: the first switch checked the lock right after changing the listener, got the old answer
+    # (200) from the load balancer and stopped; a minute later every node answered 403. The check now waits.
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_LISTENER_LAG="2", EDGE_TRIES="4")
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["default"] == "deny" and s["sg"] == {"world443": False, "world80": False, "pl443": True}
+    assert s["plan"]["status"] == "ACTIVE"
+
+
+def test_a_lock_that_never_takes_effect_stops_before_the_load_balancer_is_closed(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, "--switch", FAKE_LISTENER_LAG="99", EDGE_TRIES="3")
+    assert r.returncode != 0 and "must get 403" in r.stderr
+    assert _state(d)["sg"] == {"world443": True, "world80": True, "pl443": False} and _state(d)["plan"] is None
+
+
+def test_the_way_back_waits_for_the_listener_change_too(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    r = _run(d, "--back", FAKE_LISTENER_LAG="2", EDGE_TRIES="4")
+    assert r.returncode == 0, r.stderr
+    s = _state(d)
+    assert s["dns"] == ALB and s["default"] == "forward" and s["sg"]["world443"]

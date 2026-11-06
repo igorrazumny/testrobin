@@ -348,6 +348,22 @@ disallow() {  # $1 = world443, world80 or pl443: revoked; only "not there" may f
   fi
 }
 
+direct_all() {  # $1 = the status every node of the load balancer must give a direct request without the header.
+  # A listener change takes some seconds to reach every node (live 2026-11-06: the first switch checked at once,
+  # got the old answer and stopped), so this polls until all of them answer so; it fails after TRIES polls.
+  local ips ip all
+  for _ in $(seq 1 "$TRIES"); do
+    ips=$(dig +short A "$ALB_DNS" | grep -E '^[0-9.]+$' || true)
+    all=no; [ -z "$ips" ] || all=yes  # no address at all is no answer, never a pass
+    for ip in $ips; do
+      [ "$(code --resolve "${DOMAIN}:443:${ip}" "https://${DOMAIN}/health")" = "$1" ] || { all=no; break; }
+    done
+    [ "$all" = yes ] && return 0
+    sleep "$PAUSE"
+  done
+  return 1
+}
+
 lock() {
   "${PY[@]}" conditions "$WORK/secret" > "$WORK/conditions.json"
   "${PY[@]}" forward "$TG" > "$WORK/forward.json"
@@ -358,10 +374,7 @@ lock() {
       --conditions "file://$WORK/conditions.json" --actions "file://$WORK/forward.json" >/dev/null
   fi
   aws elbv2 modify-listener --listener-arn "$HTTPS" --region "$REGION" --default-actions "file://$WORK/deny.json" >/dev/null
-  local alb_ip
-  alb_ip=$(dig +short A "$ALB_DNS" | head -1)
-  [ "$(code --resolve "${DOMAIN}:443:${alb_ip}" "https://${DOMAIN}/health")" = 403 ] \
-    || die "a direct request without the header must get 403; run --back"
+  direct_all 403 || die "a direct request without the header must get 403; run --back"
   allow pl443  # CloudFront's way in exists before the open one goes
   disallow world443
   disallow world80
@@ -452,9 +465,7 @@ case "$MODE" in
     ;;
   back)
     unlock
-    alb_ip=$(dig +short A "$ALB_DNS" | head -1)
-    [ "$(code --resolve "${DOMAIN}:443:${alb_ip}" "https://${DOMAIN}/health")" = 200 ] \
-      || die "the load balancer does not answer directly yet"
+    direct_all 200 || die "the load balancer does not answer directly yet; ${DOMAIN} still points at the distribution, which reaches it"
     point "$ALB_DNS" "$ALB_ZONE"
     echo "back: ${DOMAIN} -> the load balancer, which accepts direct requests again; the distribution and its plan stay"
     ;;
