@@ -421,7 +421,7 @@ def test_no_wash_and_blue_when_pointed_at():
     assert re.search(r"\.pd-card-overlay-text\{[^}]*background:var\(--blue\)", arch)
 
 
-_HOME_DETAILS = {
+_HOW_IT_WORKS_PARTS = {  # Home's cards until 2026-11-06, now the parts of How it works
     "vision": "The agent works from the rendered screenshot, the same pixels a human sees, and locates elements by sight, "
               "not by CSS or XPath selectors, IDs or DOM queries. A refactor that renames a class, reshuffles the markup or "
               "swaps a component framework is therefore far less likely to break a test: the test was never bound to the "
@@ -438,20 +438,53 @@ _HOME_DETAILS = {
                 "steps, traces and the evidence record. A finished run's evidence is durable and can be reopened; the live "
                 "view and the permanent record are the same data, captured once.",
 }
+_HOW_IT_WORKS_TITLES = {"vision": "Vision-only execution", "plain-english": "Plain English in, qualified report out",
+                        "evidence": "Evidence built for regulated teams"}
+
+# REQ-593, fourth amendment of 2026-11-06: Home answers what TestRobin is, the problem it solves and how it works,
+# in the wording approved on 2026-11-06.
+_HOME_CARDS = {
+    "what-it-is": ("What it is",
+                   "AI test execution that reads your test cases, navigates your systems, and produces ALCOA+ audit-ready evidence — without code.",
+                   "TestRobin reads your test case, written in plain language. An AI agent then works through your application the way a "
+                   "person would: no selectors, no modelling project, no code. It finds each control by what it is, not by where it sits in "
+                   "the page's code, so a test keeps working when the interface changes. Every step becomes evidence as it happens — the "
+                   "screenshot, the timestamp and a cryptographic seal — not a recording made afterwards."),
+    "the-problem": ("The problem it solves",
+                    "Selector-based tests break on every UI change. Testers spend 20% of their time on screenshots and evidence write-ups instead of testing.",
+                    "Selector-based test suites break the moment a user interface changes, and regulated interfaces change constantly. Even "
+                    "when tests pass, testers spend roughly 20% of their time on screenshots, timestamps and evidence write-ups for "
+                    "qualification runs: clerical work, not testing. TestRobin survives layout, label and selector changes, captures the "
+                    "evidence while the test runs, and notices what a script would never check — unexpected popups, error banners, "
+                    "performance anomalies, layout regressions — even on steps that technically passed."),
+    "how-it-works": ("How it works",
+                     "A vision-only agent runs plain-English steps in a real browser, verifies each step before moving on, and seals every run as an evidence report.",
+                     None),
+}
 
 
-def test_home_cards_open_their_sections_like_the_architecture_page():
-    # REQ-593, second amendment of 2026-11-05, point 6: each card can be clicked as a whole; it then shows a
-    # section further down on Home with more about its topic and scrolls to it, in the approved text.
+def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
+    # Each card can be clicked as a whole; it then shows the sections further down on Home and scrolls to its own,
+    # as the architecture page's top cards do. How it works restates the architecture page and leads on to it.
     page = _read("app/page.tsx")
     assert "<HomeCards cards={features} />" in page
-    for cid, detail in _HOME_DETAILS.items():
-        assert f'id: "{cid}"' in page and f"detail: {json.dumps(detail, ensure_ascii=False)}," in page, cid
+    order = [page.index(f'id: "{cid}"') for cid in _HOME_CARDS]
+    assert order == sorted(order), "What it is, then The problem it solves, then How it works"
+    for cid, (title, text, detail) in _HOME_CARDS.items():
+        assert f'title: "{title}",' in page and f"text: {json.dumps(text, ensure_ascii=False)}," in page, cid
+        if detail:
+            assert f"detail: {json.dumps(detail, ensure_ascii=False)}," in page, cid
+    how = page[page.index('id: "how-it-works"'):]
+    for key, detail in _HOW_IT_WORKS_PARTS.items():
+        assert f"<h3>{_HOW_IT_WORKS_TITLES[key]}</h3>" in how and f"<p>{{{json.dumps(detail, ensure_ascii=False)}}}</p>" in how, key
+    assert '<a href="/architecture/" className="button">' in how and "See the architecture &rarr;" in how
+    assert "Where we are today" not in page
     cards = _read("components/HomeCards.tsx")
     assert cards.startswith('"use client";')
     assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen(true);" in cards
     assert 'scrollIntoView({ behavior: "smooth", block: "start" })' in cards
     assert '<div className="home-details" hidden={!open}>' in cards and "Click to read the section &rarr;" in cards
+    assert '{typeof c.detail === "string" ? <p>{c.detail}</p> : c.detail}' in cards
     css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
     assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
     assert re.search(r"\.feature-overlay-text \{[^}]*background: var\(--blue\);", css)
