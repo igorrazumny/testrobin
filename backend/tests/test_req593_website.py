@@ -465,3 +465,16 @@ def test_the_architecture_pages_implementation_rows_fit_a_phone():
     arch = _read("public/architecture/styles.css")
     assert ".impl-item>strong{flex:0 0 130px;color:var(--navy)}" in arch
     assert "@media(max-width:480px){.impl-item{flex-direction:column;gap:2px}.impl-item>strong{flex:none}}" in arch
+
+
+def test_a_mistyped_address_shows_the_sites_own_not_found_page():
+    # REQ-593, third amendment of 2026-11-06: the site's own not-found page, like glasshood.ai's (the masthead and
+    # the footer come from the layout), instead of Next's default page, whose own styles turn the page black when
+    # the visitor's system is in dark mode. Not indexed (Next marks not-found pages noindex) and no canonical.
+    page = _read("app/not-found.tsx")
+    assert '<h1 className="page-title">Page not found</h1>' in page
+    assert 'There is no page at this address. <a href="/">Go to the home page</a>.' in page
+    assert 'title: "Page not found — TestRobin"' in page
+    assert "canonical" not in page and "canonical" not in _read("app/layout.tsx")
+    css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css") + _read("app/globals.css"), flags=re.S).split())
+    assert "prefers-color-scheme" not in css, "the site has one white look, whatever the visitor's system setting"
