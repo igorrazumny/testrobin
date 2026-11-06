@@ -259,10 +259,11 @@ for ROUTE in $ROUTES; do
 done
 curl -4 -fsS -m 10 "https://${DOMAIN}/" -o "$WORK/apex.html" && [ "$(SUM "$WORK/apex.html")" = "$SITE_SUM" ] \
   || die "https://${DOMAIN}/ does not serve the website's index; $BACK"
-# An address the site does not have gets its not-found page with 404, not an empty answer (2026-11-06).
+# An address the site does not have gets its not-found page with 404 at that address: not an empty answer, and
+# not a redirect (2026-11-06; curl follows no redirect here, so a redirect shows as its 3xx code).
 NF=$(curl -4 -s -m 10 -o "$WORK/missing.html" -w '%{http_code}' "https://${DOMAIN}/no-such-page-$$/" 2>/dev/null || true)
 [ "$NF" = 404 ] && [ -s "$WORK/missing.html" ] \
-  || die "https://${DOMAIN}/no-such-page-$$/ answered '${NF}' with an empty body, not the site's not-found page. Check the Amplify app's not-found rule; nothing else is broken."
+  || die "https://${DOMAIN}/no-such-page-$$/ answered '${NF}' with an empty body or a redirect, not the site's not-found page. Check the Amplify app's not-found rule; nothing else is broken."
 case "$(code -4 "http://${DOMAIN}/")" in
   "301 https://${DOMAIN}/"|"301 https://${DOMAIN}:443/") ;;
   *) die "http://${DOMAIN}/ does not redirect to HTTPS; $BACK" ;;

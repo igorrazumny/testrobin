@@ -8,7 +8,9 @@ is blocked by any other type, and on disconnect deletes only the records it wrot
 AVAILABLE once every connected name points at its hosting (FAKE_AVAILABLE_AFTER seconds later), and
 it refuses to update the domain before that (seen live 2026-11-05). Redirect rules work as Amplify
 documents them: a domain rule has no path and gets the request's path and query appended; a domain
-rule with a path is ignored without an error. Route 53 change batches are applied atomically and
+rule with a path is ignored without an error. A not-found rule works as measured live on 2026-11-06:
+status 404 redirects (302) to its target, 404-200 serves it with status 404 at the address asked for.
+Route 53 change batches are applied atomically and
 refused like AWS refuses them. Nothing reaches AWS.
 Time is a stand-in clock in a file: `date +%s` reads it, `sleep` advances it, and with FAKE_SLOW
 a failed request takes its whole -m limit. The curl stand-in can be an IPv6-first client
@@ -155,9 +157,13 @@ def answer():
         if r["source"].startswith("https://") and not slash and scheme == "https" and host == src_host.lower():
             return (int(r["status"]), "", r["target"].rstrip("/") + path)
     if scheme == "http": return (301, "", "https://%s/" % host)
-    if "no-such-page" in path:  # not on the site: Amplify's empty 404, or the not-found rule's page
-        page = any(r.get("source") == "/<*>" and r.get("status") == "404" for r in rules)
-        return (404, "NOT FOUND" if page and os.environ.get("FAKE_NOT_FOUND") != "ignored" else "")
+    if "no-such-page" in path:  # not on the site: Amplify's empty 404, or what its not-found rule does, as measured
+        # live 2026-11-06: status 404 is a 404 redirect (302 to the target), 404-200 serves the target with 404
+        rule = next((r for r in rules if r.get("source") == "/<*>" and not r.get("condition")), None)
+        if rule and os.environ.get("FAKE_NOT_FOUND") != "ignored":
+            if rule["status"] == "404": return (302, "", "https://%s%s" % (host, rule["target"]))
+            if rule["status"] == "404-200": return (404, "NOT FOUND")
+        return (404, "")
     return (200, "SITE")
 res = answer()
 if res is None and os.environ.get("FAKE_SLOW") == "1":  # a failed request lasts until its (last) -m limit
@@ -492,7 +498,7 @@ def test_a_missing_page_gets_the_sites_not_found_page_after_the_redirects(tmp_pa
     # a 404 rule only when no file matches, and its rules top-down, so the rule goes after the redirects.
     foreign = {"source": "/old", "target": "/new", "status": "301"}
     rules = json.loads(_rules(tmp_path, [foreign], "add").stdout)
-    assert rules[-1] == {"source": "/<*>", "target": "/404.html", "status": "404"}
+    assert rules[-1] == {"source": "/<*>", "target": "/404.html", "status": "404-200"}  # the 404 rewrite
     assert [r["status"] for r in rules[:2]] == ["301", "301"] and foreign in rules
     assert json.loads(_rules(tmp_path, rules, "remove").stdout) == [foreign]  # the way back keeps others' rules
     assert _rules(tmp_path, [{"source": "/<*>", "target": "/index.html", "status": "200"}], "add").returncode == 3
@@ -502,7 +508,8 @@ def test_a_rule_for_some_visitors_only_is_never_taken_for_ours(tmp_path):
     # Amplify's condition (country codes) is part of a rule. A rule with our source,
     # target and status but a condition is someone else's: adding ours stops (exit 3, nothing is changed),
     # and the way back keeps it.
-    for ours in ({"source": "/<*>", "target": "/404.html", "status": "404"},
+    for ours in ({"source": "/<*>", "target": "/404.html", "status": "404-200"},
+                 {"source": "/<*>", "target": "/404.html", "status": "404"},  # the earlier run's form
                  {"source": "https://www.testrobin.ai", "target": "https://testrobin.ai", "status": "301"}):
         foreign = dict(ours, condition="<US>")
         assert _rules(tmp_path, [foreign], "add").returncode == 3
@@ -541,6 +548,34 @@ def test_our_rules_are_ours_however_amplify_writes_no_condition(tmp_path, none):
     again = _rules(tmp_path, stored, "add")
     assert again.returncode == 0 and json.loads(again.stdout) == stored  # nothing added twice
     assert json.loads(_rules(tmp_path, stored, "remove").stdout) == []
+
+
+_EARLIER = {"source": "/<*>", "target": "/404.html", "status": "404"}  # what an earlier run added: a 404 redirect
+
+
+def test_the_not_found_rule_an_earlier_run_added_is_ours_replaced_and_removed(tmp_path):
+    # Live since 2026-11-06 the app holds the earlier run's not-found rule, which redirects (302). It is the
+    # switch's own rule (REQ-592): adding replaces it with the 404 rewrite in its place at the end, the way back
+    # removes it, and others' rules stay where they are.
+    redirects = [r for r in json.loads(_rules(tmp_path, [], "add").stdout) if r["status"] == "301"]
+    foreign = {"source": "/old", "target": "/new", "status": "301"}
+    out = _rules(tmp_path, redirects + [foreign, _EARLIER], "add")
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout) == redirects + [foreign, {"source": "/<*>", "target": "/404.html", "status": "404-200"}]
+    assert json.loads(_rules(tmp_path, redirects + [_EARLIER, foreign], "remove").stdout) == [foreign]
+
+
+def test_a_later_run_replaces_the_redirecting_not_found_rule_and_its_check_passes(tmp_path):
+    # The live case: testrobin.ai already switched, with the earlier run's not-found rule (a 302 to /404.html,
+    # which the final check refused live). A run replaces it and ends with a missing page answering 404.
+    _world(tmp_path)
+    assert _run(tmp_path).returncode == 0
+    rules = json.loads((tmp_path / "rules.json").read_text())
+    (tmp_path / "rules.json").write_text(json.dumps(rules[:-1] + [_EARLIER]))
+    r = _run(tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert json.loads((tmp_path / "rules.json").read_text())[-1]["status"] == "404-200"
+    assert "redirect to it" in r.stdout
 
 
 def test_the_switch_checks_the_not_found_page(tmp_path):

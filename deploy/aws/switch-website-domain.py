@@ -6,7 +6,8 @@ It reads what the AWS CLI printed (as files) and prints plain text, or JSON for 
   domain ASSOC               "<status> <CloudFront name or -> <prefixes>"; FOREIGN when it manages other names
   settings PREFIX...         the sub-domain settings for the prod branch ("@" is testrobin.ai itself)
   rules APP add|remove       the app's rules with ours (the redirects first, the not-found page last) added or
-                             removed; exit 3 on a clash; a rule with a condition is never ours
+                             removed; exit 3 on a clash; a rule with a condition is never ours; the not-found
+                             rule an earlier run added (EARLIER) is ours too: replaced by add, removed by remove
   move RECORDS DIST NAME...  www/architecture: their A and AAAA records as stored -> one CNAME to DIST
   noalb6 RECORDS ALB         testrobin.ai's AAAA record removed while it leads to the load balancer
   apex4 DIST                 testrobin.ai's A record -> DIST
@@ -29,9 +30,13 @@ RULES = [
     {"source": "https://architecture.testrobin.ai", "target": "https://testrobin.ai/architecture/",
      "status": "301"},
 ]
-# An address the site does not have gets the site's own not-found page with status 404 (REQ-592, 2026-11-06).
-# Amplify applies a 404 rule only when no file matches, and applies rules top-down, so it goes after the redirects.
-NOT_FOUND = {"source": "/<*>", "target": "/404.html", "status": "404"}
+# An address the site does not have gets the site's own not-found page with status 404, at the address the visitor
+# typed (REQ-592, 2026-11-06). That is Amplify's status 404-200, the 404 rewrite; its status 404 is a 404 *redirect*
+# (302 to the target), measured live on 2026-11-06. Amplify applies such a rule only when no file matches, and
+# applies rules top-down, so it goes after the redirects.
+NOT_FOUND = {"source": "/<*>", "target": "/404.html", "status": "404-200"}
+# The not-found rule an earlier run added (2026-11-06, the redirect). It is ours: add replaces it, remove removes it.
+EARLIER = [{"source": "/<*>", "target": "/404.html", "status": "404"}]
 
 
 def host(name):
@@ -135,19 +140,22 @@ def main(cmd, *args):
         # Missing, null and "" all mean no condition; Amplify leaves the field out.
         same = lambda a, b: (all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
                              and (a.get("condition") or "") == (b.get("condition") or ""))
+        ours = RULES + [NOT_FOUND] + EARLIER
         if args[1] == "add":
-            # Every rule on an address we need must be ours. A different one, also one for some visitors only,
-            # stops the run before any change, whether or not ours is there too: ours from an earlier run must
-            # not hide it.
-            if any(c.get("source") == r["source"] and not same(c, r) for r in RULES + [NOT_FOUND] for c in current):
+            # Every rule on an address we need must be ours (an earlier run's included). A different one, also one
+            # for some visitors only, stops the run before any change, whether or not ours is there too: ours from
+            # an earlier run must not hide it.
+            if any(c.get("source") == r["source"] and not any(same(c, o) for o in ours)
+                   for r in RULES + [NOT_FOUND] for c in current):
                 sys.exit(3)
+            current = [c for c in current if not any(same(c, e) for e in EARLIER)]  # replaced by NOT_FOUND below
             for r in reversed(RULES):
                 if not any(same(c, r) for c in current):
                     current.insert(0, dict(r))
             if not any(same(c, NOT_FOUND) for c in current):
                 current.append(dict(NOT_FOUND))
         else:
-            current = [c for c in current if not any(same(c, r) for r in RULES + [NOT_FOUND])]
+            current = [c for c in current if not any(same(c, r) for r in ours)]
         print(json.dumps(current))
     elif cmd == "move":
         sets, dist = by_name(load(args[0])), host(args[1])
