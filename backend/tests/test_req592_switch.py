@@ -155,6 +155,9 @@ def answer():
         if r["source"].startswith("https://") and not slash and scheme == "https" and host == src_host.lower():
             return (int(r["status"]), "", r["target"].rstrip("/") + path)
     if scheme == "http": return (301, "", "https://%s/" % host)
+    if "no-such-page" in path:  # not on the site: Amplify's empty 404, or the not-found rule's page
+        page = any(r.get("source") == "/<*>" and r.get("status") == "404" for r in rules)
+        return (404, "NOT FOUND" if page and os.environ.get("FAKE_NOT_FOUND") != "ignored" else "")
     return (200, "SITE")
 res = answer()
 if res is None and os.environ.get("FAKE_SLOW") == "1":  # a failed request lasts until its (last) -m limit
@@ -411,7 +414,7 @@ def test_a_second_run_continues_where_the_first_stopped(tmp_path):
 
 
 def test_the_way_back_restores_the_load_balancer_before_disconnecting(tmp_path):
-    other = {"source": "/<*>", "target": "/404.html", "status": "404"}
+    other = {"source": "/old-page", "target": "/new-page/", "status": "301"}  # someone else's rule stays
     _world(tmp_path, rules=[other])
     assert _run(tmp_path).returncode == 0
     (tmp_path / "log").write_text("")
@@ -472,9 +475,36 @@ def test_the_redirect_rules_are_domain_rules_without_a_path(tmp_path):
     helper = _ROOT / "deploy" / "aws" / "switch-website-domain.py"
     out = subprocess.run(["python3", "-I", str(helper), "rules", str(app), "add"],
                          capture_output=True, text=True, check=True).stdout
-    rules = json.loads(out)
-    assert {r["source"] for r in rules} == {"https://www.testrobin.ai", "https://architecture.testrobin.ai"}
-    assert all(re.fullmatch(r"https://[a-z0-9.-]+", r["source"]) for r in rules)
+    redirects = [r for r in json.loads(out) if r["status"] == "301"]
+    assert {r["source"] for r in redirects} == {"https://www.testrobin.ai", "https://architecture.testrobin.ai"}
+    assert all(re.fullmatch(r"https://[a-z0-9.-]+", r["source"]) for r in redirects)
+
+
+def _rules(tmp_path, existing, mode):
+    app = tmp_path / "app.json"
+    app.write_text(json.dumps({"app": {"customRules": existing}}))
+    helper = _ROOT / "deploy" / "aws" / "switch-website-domain.py"
+    return subprocess.run(["python3", "-I", str(helper), "rules", str(app), mode], capture_output=True, text=True)
+
+
+def test_a_missing_page_gets_the_sites_not_found_page_after_the_redirects(tmp_path):
+    # A mistyped testrobin.ai address answered 404 with an empty body. Amplify applies
+    # a 404 rule only when no file matches, and its rules top-down, so the rule goes after the redirects.
+    foreign = {"source": "/old", "target": "/new", "status": "301"}
+    rules = json.loads(_rules(tmp_path, [foreign], "add").stdout)
+    assert rules[-1] == {"source": "/<*>", "target": "/404.html", "status": "404"}
+    assert [r["status"] for r in rules[:2]] == ["301", "301"] and foreign in rules
+    assert json.loads(_rules(tmp_path, rules, "remove").stdout) == [foreign]  # the way back keeps others' rules
+    assert _rules(tmp_path, [{"source": "/<*>", "target": "/index.html", "status": "200"}], "add").returncode == 3
+
+
+def test_the_switch_checks_the_not_found_page(tmp_path):
+    _world(tmp_path)
+    r = _run(tmp_path)
+    assert r.returncode == 0, r.stderr
+    _world(tmp_path)
+    r = _run(tmp_path, FAKE_NOT_FOUND="ignored")
+    assert r.returncode != 0 and "not the site's not-found page" in r.stderr and "nothing else is broken" in r.stderr
 
 
 def test_testrobin_ai_is_added_only_once_amplifys_domain_is_available(tmp_path):

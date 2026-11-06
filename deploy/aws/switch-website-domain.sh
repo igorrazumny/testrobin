@@ -16,7 +16,8 @@
 #   switch-website-domain.sh           the switch; a second run continues where the first stopped
 #   switch-website-domain.sh --status  read-only: the Amplify domain and the three names
 #   switch-website-domain.sh --back    the way back: the three names to testrobin-alb in one Route 53
-#                                      change first, then disconnect and remove the two redirects
+#                                      change first, then disconnect and remove our rules (the two redirects
+#                                      and the not-found page)
 set -euo pipefail
 REGION=us-east-2
 APP_NAME=testrobin-website
@@ -24,7 +25,7 @@ BRANCH=prod
 DOMAIN=testrobin.ai
 WWW=www.testrobin.ai
 ARCH=architecture.testrobin.ai
-ROUTES="/ /documentation/ /contact/ /architecture/ /robots.txt /sitemap.xml"
+ROUTES="/ /documentation/ /contact/ /architecture/ /privacy/ /robots.txt /sitemap.xml"
 LIMIT="${SWITCH_LIMIT:-600}"   # seconds on the clock for each wait: testrobin.ai has 10 minutes (REQ-592)
 PAUSE="${SWITCH_PAUSE:-5}"     # seconds between checks
 PY=(python3 -I "$(cd "$(dirname "$0")" && pwd)/switch-website-domain.py")
@@ -93,7 +94,7 @@ change() {  # $1 = change-batch file; returns once Route 53 serves the change. W
   need "$id" "Route 53 change id"
   [ -n "${2:-}" ] || aws route53 wait resource-record-sets-changed --id "$id"
 }
-set_rules() {  # $1 = add|remove: our two redirects on the Amplify app; other rules are kept
+set_rules() {  # $1 = add|remove: our rules on the Amplify app (the redirects, the not-found page); others are kept
   aws amplify get-app --region "$REGION" --app-id "$APP_ID" --output json > "$WORK/app.json"
   "${PY[@]}" rules "$WORK/app.json" "$1" > "$WORK/rules.json" \
     || die "the Amplify app has another rule for ${WWW} or ${ARCH}; nothing was changed"
@@ -258,6 +259,10 @@ for ROUTE in $ROUTES; do
 done
 curl -4 -fsS -m 10 "https://${DOMAIN}/" -o "$WORK/apex.html" && [ "$(SUM "$WORK/apex.html")" = "$SITE_SUM" ] \
   || die "https://${DOMAIN}/ does not serve the website's index; $BACK"
+# An address the site does not have gets its not-found page with 404, not an empty answer (2026-11-06).
+NF=$(curl -4 -s -m 10 -o "$WORK/missing.html" -w '%{http_code}' "https://${DOMAIN}/no-such-page-$$/" 2>/dev/null || true)
+[ "$NF" = 404 ] && [ -s "$WORK/missing.html" ] \
+  || die "https://${DOMAIN}/no-such-page-$$/ answered '${NF}' with an empty body, not the site's not-found page. Check the Amplify app's not-found rule; nothing else is broken."
 case "$(code -4 "http://${DOMAIN}/")" in
   "301 https://${DOMAIN}/"|"301 https://${DOMAIN}:443/") ;;
   *) die "http://${DOMAIN}/ does not redirect to HTTPS; $BACK" ;;

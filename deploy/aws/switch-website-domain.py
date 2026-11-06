@@ -5,7 +5,8 @@ It reads what the AWS CLI printed (as files) and prints plain text, or JSON for 
                              DIST is the CloudFront name of this app's own testrobin.ai domain ("-" if none)
   domain ASSOC               "<status> <CloudFront name or -> <prefixes>"; FOREIGN when it manages other names
   settings PREFIX...         the sub-domain settings for the prod branch ("@" is testrobin.ai itself)
-  rules APP add|remove       the app's redirect rules with ours added or removed; exit 3 on a clash
+  rules APP add|remove       the app's rules with ours (the redirects first, the not-found page last) added or
+                             removed; exit 3 on a clash
   move RECORDS DIST NAME...  www/architecture: their A and AAAA records as stored -> one CNAME to DIST
   noalb6 RECORDS ALB         testrobin.ai's AAAA record removed while it leads to the load balancer
   apex4 DIST                 testrobin.ai's A record -> DIST
@@ -28,6 +29,9 @@ RULES = [
     {"source": "https://architecture.testrobin.ai", "target": "https://testrobin.ai/architecture/",
      "status": "301"},
 ]
+# An address the site does not have gets the site's own not-found page with status 404 (REQ-592, 2026-11-06).
+# Amplify applies a 404 rule only when no file matches, and applies rules top-down, so it goes after the redirects.
+NOT_FOUND = {"source": "/<*>", "target": "/404.html", "status": "404"}
 
 
 def host(name):
@@ -134,8 +138,12 @@ def main(cmd, *args):
                 if any(c.get("source") == r["source"] for c in current):
                     sys.exit(3)
                 current.insert(0, dict(r))
+            if not any(same(c, NOT_FOUND) for c in current):
+                if any(c.get("source") == NOT_FOUND["source"] for c in current):
+                    sys.exit(3)
+                current.append(dict(NOT_FOUND))
         else:
-            current = [c for c in current if not any(same(c, r) for r in RULES)]
+            current = [c for c in current if not any(same(c, r) for r in RULES + [NOT_FOUND])]
         print(json.dumps(current))
     elif cmd == "move":
         sets, dist = by_name(load(args[0])), host(args[1])
