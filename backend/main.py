@@ -541,7 +541,9 @@ async def websocket_endpoint(ws: WebSocket):
                 agent_type = msg.get("agent_type", "extension")
                 active_connections[session_id] = ws
                 session_types[session_id] = agent_type
-                session_queues[session_id] = asyncio.Queue()
+                # REQ-578: a reconnect keeps the session's queue, which a running run holds, so the run
+                # continues across the drop (a new queue here orphaned it).
+                session_queues.setdefault(session_id, asyncio.Queue())
                 logger.info("%s registered: %s", agent_type.title(), session_id)
                 await ws.send_json({"type": "registered", "session_id": session_id})
 
@@ -630,12 +632,11 @@ async def websocket_endpoint(ws: WebSocket):
     except Exception as e:
         logger.error("WebSocket error: %s", e)
     finally:
-        if session_id and session_id in active_connections:
+        # REQ-578: remove only this connection's own entries; a reconnect under the same name may already
+        # have replaced them. The session keeps its queue until a restart, so a run outlives a drop.
+        if session_id and active_connections.get(session_id) is ws:
             del active_connections[session_id]
-        if session_id and session_id in session_types:
-            del session_types[session_id]
-        if session_id and session_id in session_queues:
-            del session_queues[session_id]
+            session_types.pop(session_id, None)
 
 
 async def send_to_session(session_id: str, message: dict) -> bool:
