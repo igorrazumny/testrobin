@@ -539,7 +539,7 @@ def agent_settings(*found, fail=False):
 
 
 def task_settings(r):
-    """The task definition's secrets list, as the heredoc writes it after MOONSHOT_API_KEY."""
+    """The settings the block adds to the task definition's secrets list (after a stand-in first entry)."""
     added = r.stdout.split("SECRETS<<", 1)[1].rsplit(">>", 1)[0]
     return [d["name"] for d in json.loads('[{"name": "MOONSHOT_API_KEY", "valueFrom": "x"}' + added + "]")[1:]]
 
@@ -559,7 +559,8 @@ def test_the_deploy_gives_the_task_both_mcp_settings_from_ssm():
     assert "MCP: on" in r.stdout and "A2A: off" in r.stdout
     assert task_settings(r) == ["TESTROBIN_MCP_SECRET", "TESTROBIN_MCP_USER_EMAIL"]
     assert f'{{"name": "TESTROBIN_MCP_SECRET", "valueFrom": "{_P}/TESTROBIN_MCP_SECRET"}}' in r.stdout
-    assert '{"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${AGENT_SECRETS}\n    ],' in _DEPLOY
+    # The MCP and A2A settings follow the secrets the app always gets (REQ-597 clause 2 builds that list).
+    assert '"secrets": [${SECRETS_JSON}${AGENT_SECRETS}\n    ],' in _DEPLOY
 
 
 def test_one_mcp_setting_without_the_other_stops_the_deploy():
