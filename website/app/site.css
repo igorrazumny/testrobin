@@ -295,6 +295,16 @@ button.button:hover,
   line-height: 1.55;
   color: var(--sub);
 }
+/* How it works holds parts, each under its own heading, and ends with the button to the architecture page. */
+.home-detail h3 {
+  margin: 22px 0 6px;
+  font-size: 18px;
+  line-height: 1.35;
+  font-weight: 700;
+  color: var(--navy);
+}
+.home-detail h2 + h3 { margin-top: 0; }
+.home-detail-cta { margin-top: 26px; }
 
 /* ---- Contact ---- */
 .page {

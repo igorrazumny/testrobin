@@ -2,7 +2,8 @@
 
 import { useEffect, useState } from "react";
 
-export type HomeCard = { id: string; icon: React.ReactNode; title: string; text: string; detail: string };
+// A section is one paragraph (a string) or richer content, such as How it works with its parts and button.
+export type HomeCard = { id: string; icon: React.ReactNode; title: string; text: string; detail: React.ReactNode };
 
 // Home's cards open their sections further down, as the architecture page's top cards do
 // (REQ-593, second amendment of 2026-11-05): the whole card is a link; clicking it shows the
@@ -43,7 +44,7 @@ export default function HomeCards({ cards }: { cards: HomeCard[] }) {
         {cards.map((c) => (
           <section key={c.id} id={c.id} className="site-wrap home-detail">
             <h2>{c.title}</h2>
-            <p>{c.detail}</p>
+            {typeof c.detail === "string" ? <p>{c.detail}</p> : c.detail}
           </section>
         ))}
       </div>
