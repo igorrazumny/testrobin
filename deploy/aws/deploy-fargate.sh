@@ -53,13 +53,30 @@ if [ -z "${AGENT_MODEL:-}" ]; then
 fi
 # --- end deploy shape ---
 
+# --- provider keys (REQ-597 clause 2) ---
+# The app gets only the secrets it uses. OpenAI's key in every case: the vision checks
+# (backend/grounding.py) and the compiling of an application's context (backend/applications.py)
+# call OpenAI directly. The agent's provider's key as well when that is another provider (the
+# names of backend/inference_provider.py). Other keys may stay in SSM; the app never gets them.
+case "$AGENT_PROVIDER" in
+  openai) PROVIDER_KEY=OPENAI_API_KEY ;;
+  dashscope) PROVIDER_KEY=DASHSCOPE_API_KEY ;;
+  redpill) PROVIDER_KEY=REDPILL_API_KEY ;;
+  moonshot) PROVIDER_KEY=MOONSHOT_API_KEY ;;
+  platform) PROVIDER_KEY=COLDVAULT_API_KEY ;;
+  *) die "AGENT_PROVIDER=${AGENT_PROVIDER} is not a provider TestRobin knows (openai, dashscope, redpill, moonshot, platform)" ;;
+esac
+SECRET_NAMES=(DATABASE_URL RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY)
+[ "$PROVIDER_KEY" = OPENAI_API_KEY ] || SECRET_NAMES+=("$PROVIDER_KEY")
+# --- end provider keys ---
+
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws not configured"
 need "$ACCOUNT" "AWS account id"
 ECR="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/${PROJECT}"
 IMAGE="${ECR}:${IMAGE_TAG}"
 
 echo "### pre-flight: ECR repo + required SSM secrets ###"
-REQUIRED=(DATABASE_URL COLDVAULT_API_KEY RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY REDPILL_API_KEY DASHSCOPE_API_KEY MOONSHOT_API_KEY)
+REQUIRED=("${SECRET_NAMES[@]}")  # REQ-597 clause 2: exactly what the app gets
 missing=()
 aws ecr describe-repositories --repository-names "$PROJECT" --region "$REGION" >/dev/null 2>&1 \
   || missing+=("ECR repo '${PROJECT}' — run setup-aws.sh")
@@ -140,6 +157,11 @@ else echo "MCP: off (no /${PROJECT}/TESTROBIN_MCP_SECRET in SSM)"; fi
 if has TESTROBIN_A2A_KEY; then echo "A2A: on (key /${PROJECT}/TESTROBIN_A2A_KEY)"
 else echo "A2A: off (no /${PROJECT}/TESTROBIN_A2A_KEY in SSM)"; fi
 # --- end MCP and A2A settings ---
+SECRETS_JSON=""  # REQ-597 clause 2: the task's secrets are exactly SECRET_NAMES, then the MCP and A2A ones
+for n in "${SECRET_NAMES[@]}"; do
+  SECRETS_JSON="${SECRETS_JSON:+${SECRETS_JSON},}
+      {\"name\": \"$n\", \"valueFrom\": \"${P}/$n\"}"
+done
 TASKDEF_JSON="$(mktemp)" || die "mktemp failed"
 trap 'rm -f "$TASKDEF_JSON"' EXIT
 cat > "$TASKDEF_JSON" <<JSON
@@ -170,15 +192,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
       {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}
     ],
-    "secrets": [
-      {"name": "DATABASE_URL", "valueFrom": "${P}/DATABASE_URL"},
-      {"name": "COLDVAULT_API_KEY", "valueFrom": "${P}/COLDVAULT_API_KEY"},
-      {"name": "RUNROBIN_JWT_SECRET", "valueFrom": "${P}/RUNROBIN_JWT_SECRET"},
-      {"name": "RUNROBIN_SEED_PASSWORD", "valueFrom": "${P}/RUNROBIN_SEED_PASSWORD"},
-      {"name": "OPENAI_API_KEY", "valueFrom": "${P}/OPENAI_API_KEY"},
-      {"name": "REDPILL_API_KEY", "valueFrom": "${P}/REDPILL_API_KEY"},
-      {"name": "DASHSCOPE_API_KEY", "valueFrom": "${P}/DASHSCOPE_API_KEY"},
-      {"name": "MOONSHOT_API_KEY", "valueFrom": "${P}/MOONSHOT_API_KEY"}${AGENT_SECRETS}
+    "secrets": [${SECRETS_JSON}${AGENT_SECRETS}
     ],
     "logConfiguration": {
       "logDriver": "awslogs",
