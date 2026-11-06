@@ -346,7 +346,8 @@ details.detail-block>div{padding:0 20px 20px}
   .masthead-row {
     height: auto;
     flex-wrap: wrap;
-    align-items: flex-start;
+    /* The first row is centred, so Log in sits on the logo icon's centre line. */
+    align-items: center;
     row-gap: 10px;
     padding-top: 14px;
     padding-bottom: 8px;
