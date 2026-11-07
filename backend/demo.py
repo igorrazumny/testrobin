@@ -417,7 +417,7 @@ async def decide(body, now=None):
         return refuse(UNAVAILABLE, status=503), body
     if data.get("headless") is not True:
         return refuse(ONLY_PREFILLED), body
-    _, app = _match(apps, data.get("script_text"), data.get("app_id"))
+    app_id, app = _match(apps, data.get("script_text"), data.get("app_id"))
     if app is None:
         return refuse(ONLY_PREFILLED), body
     if app["prepared"] is None:
@@ -427,7 +427,12 @@ async def decide(body, now=None):
     when = open_again(times, now or datetime.now(timezone.utc))
     if when is not None:
         return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body
-    forward = {**data, "steps": app["prepared"], "script_text": app["script"], "title": app["title"]}
+    # The body the app gets is built here from the matched test, never from the visitor's fields (F-BG-1,
+    # A start without app_id was forwarded without one, and the app writes the run
+    # row, which the caps count and the ownership check reads, only when app_id is set). The visitor's
+    # session name stays: the dashboard's headless runs carry one.
+    forward = {"session_id": str(data.get("session_id") or ""), "steps": app["prepared"], "app_id": app_id,
+               "title": app["title"], "script_text": app["script"], "headless": True}
     return None, json.dumps(forward).encode("utf-8")
 
 

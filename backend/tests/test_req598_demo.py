@@ -410,6 +410,28 @@ def test_a_demo_start_must_be_headless_of_a_demo_test_as_written(guard, stand_in
     assert r.status_code == 403
 
 
+def test_a_start_the_guard_lets_through_is_the_matched_test_with_its_id_and_nothing_of_the_visitors(guard, stand_in):
+    """F-BG-1: a start whose body omitted app_id passed the guard and
+    was forwarded without one; backend.main.start_run writes the Run row only when app_id is set, so such a run
+    was neither counted by the caps (run_times) nor owned (run_org). The guard now builds the forwarded body
+    from the matched test: the visitor's fields, app_id included, never reach the app."""
+    app, inner = guard
+    canonical = {**GOOD_START, "steps": PREPARED_FORM}
+    without_id = {k: v for k, v in GOOD_START.items() if k != "app_id"}
+    r = call(app, "POST", "/runs/start", auth=DEMO, body=without_id)
+    assert r.json() == {"inner": True} and json.loads(inner.calls[-1][2]) == canonical
+    visitors = {**without_id, "test_case_id": "t-of-another-org", "app_url": "https://elsewhere.example",
+                "source_file": "x", "title": "the visitor's", "steps": [{"n": 9}], "extra": {"a": 1}}
+    r = call(app, "POST", "/runs/start", auth=DEMO, body=visitors)
+    assert r.json() == {"inner": True} and json.loads(inner.calls[-1][2]) == canonical
+    before = len(inner.calls)
+    for body in ({**without_id, "script_text": FORM + "\nClick 'Pay'"}, {**without_id, "script_text": ""},
+                 {**GOOD_START, "app_id": 123}, {**GOOD_START, "app_id": ["app-form"]}):
+        r = call(app, "POST", "/runs/start", auth=DEMO, body=body)
+        assert (r.status_code, r.json()) == (403, {"error": demo.ONLY_PREFILLED}), body
+    assert len(inner.calls) == before
+
+
 def test_the_caps_hold_over_all_visitors_and_say_when_the_demo_opens(guard, stand_in):
     app, inner = guard
     now = datetime.now(timezone.utc)
