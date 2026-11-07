@@ -1,24 +1,254 @@
-"""TestRobin PDF Report Generator - ALCOA+ compliant evidence documents."""
+"""REQ-573 (amended 2026-11-07): the PDF evidence report as a validation record.
 
+What a validation lead gets: page 1 the record (test case and revision, application, who
+initiated, what executed, when, the outcome, the evidence state, the review state); page 2 the
+execution summary (exceptions first, the deterministic sentence and counts, the ledger of every
+step with its result from the vocabulary, the narrative labeled as TestRobin's); then one section
+per step with what TestRobin did, the criterion, the observation, the method, the times and the
+pictures under their true labels (Before and After with capture times, Checked for a checking
+step, a missing picture stated, an older run's single picture declared the after-state, the marker
+only for a step that did not pass); a legend; the manifest of hashes. Captions never part from
+their pictures; pictures are 120 mm wide; every page's footer carries the report id, the run id
+and the page; bookmarks lead to every step. The report of a finished run is the same bytes every
+time it is generated (REQ-582's narrative is part of the record once attached).
+"""
 import base64
-import logging
+import hashlib
+import io
 import os
-import tempfile
+import struct
 from datetime import datetime, timezone
 
 from fpdf import FPDF
 
 from backend.evidence import EvidenceRecord
 
-logger = logging.getLogger("testrobin")
-
-# DejaVu Sans font paths (Debian/Ubuntu package: fonts-dejavu-core)
 _FONT_PATHS = {
     "": "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     "B": "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
 }
-_HAS_UNICODE = os.path.isfile(_FONT_PATHS[""])
+_HAS_UNICODE = all(os.path.isfile(p) for p in _FONT_PATHS.values())
 _F = "DejaVu" if _HAS_UNICODE else "Helvetica"
+
+APP_URL = "https://app.testrobin.ai"
+PICTURE_W = 120           # mm, clause 5: stacked, legible, zoomable (the original stays embedded)
+TEXT_W = 190              # mm between the margins
+BOTTOM = 297 - 22         # mm, the last line a block may end on (the footer is below)
+DEMO_EMAIL = "demo@testrobin.ai"
+CHANGE_DATE = "2026-11-07"
+
+# clause 3: the vocabulary; (word, colour)
+PASSED, FAILED, ERROR, NOT_RUN, INCONCLUSIVE = "Passed", "Failed", "Execution error", "Not run", "Inconclusive"
+COLOURS = {PASSED: (25, 135, 84), FAILED: (220, 53, 69), ERROR: (220, 53, 69),
+           NOT_RUN: (108, 117, 125), INCONCLUSIVE: (176, 110, 0)}
+METHODS = {
+    "agent_done_pass": "automated visual assessment by TestRobin",
+    "agent_done_fail": "automated visual assessment by TestRobin",
+    "agent_stuck": "TestRobin reported it could not continue",
+    "optimistic_focus": "click performed; the focus is not visually verifiable (REQ-035)",
+    "screenshot_timeout": "no screenshot from the browser",
+    "ai_error": "the AI call failed",
+    "aborted_by_user": "stopped by the user",
+    "padded_skipped": "not run",
+    "padded_passed": "not run",
+}
+
+
+def _s(text):
+    """Text as the font can print it (latin-1 without the unicode font)."""
+    text = "" if text is None else str(text)
+    if _HAS_UNICODE:
+        return text
+    return text.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _iso(ts):
+    if not ts:
+        return "Not recorded"
+    return datetime.fromtimestamp(float(ts), timezone.utc).isoformat(timespec="seconds")
+
+
+def _clock(ts):
+    return datetime.fromtimestamp(float(ts), timezone.utc).strftime("%H:%M:%S") if ts else "-"
+
+
+def _duration(a, b):
+    if not a or not b:
+        return "Not recorded"
+    d = max(0.0, float(b) - float(a))
+    return f"{d:.1f}s" if d < 60 else f"{int(d // 60)}m {d % 60:.0f}s"
+
+
+def _or_not_recorded(value):
+    return str(value).strip() if value and str(value).strip() else "Not recorded"
+
+
+# --- what the record says ------------------------------------------------------------------------
+
+def result_word(step):
+    """Clause 3: Passed, Failed, Execution error, Not run or Inconclusive; never 'done'."""
+    status = (step.actual_status or "").lower()
+    method = step.verification_method or ""
+    if getattr(step, "not_run", False) or status in ("skipped", "pending", "not_run"):
+        return NOT_RUN
+    if status == "error" or method in ("screenshot_timeout", "ai_error"):
+        return ERROR
+    if status in ("done", "passed"):
+        return PASSED
+    if status in ("failed", "element_not_found"):
+        return FAILED
+    return INCONCLUSIVE
+
+
+def method_words(step):
+    method = step.verification_method or ""
+    return METHODS.get(method) or (method.replace("_", " ") if method else "Not recorded")
+
+
+def criterion(step):
+    """Clause 2: the acceptance criterion when the script gives one, else 'as instructed'."""
+    return step.expected_result.strip() if step.expected_result and step.expected_result.strip() else "as instructed"
+
+
+def observed(step):
+    if step.step_summary and step.step_summary.strip():
+        return step.step_summary.strip()
+    if step.error:
+        return str(step.error)
+    return "Not recorded"
+
+
+def did(step):
+    """Clause 4: what TestRobin did, from the engine's list of the step's page actions."""
+    acts = getattr(step, "actions_done", None) or []
+    if not acts:
+        return "no page action (a check of the page)" if result_word(step) != NOT_RUN else "nothing: not run"
+    parts = []
+    for a in acts:
+        args = a.get("args") or {}
+        tool = a.get("tool", "action")
+        where = f" at ({args.get('x')}, {args.get('y')})" if args.get("x") is not None else ""
+        what = f" '{args['text']}'" if tool == "type_text" and args.get("text") is not None else ""
+        if tool == "navigate" and args.get("url"):
+            what = f" {args['url']}"
+        parts.append(f"{tool}{what}{where} -> {a.get('result', '')}")
+    return "; ".join(parts)
+
+
+def pictures(step):
+    """Clause 4: [(caption, data_url or None, note)] for the step, under their true labels."""
+    word = result_word(step)
+    if word == NOT_RUN:
+        return []
+    legacy = getattr(step, "capture_semantics", None) is None
+    missing = getattr(step, "missing", None)
+    acts = getattr(step, "actions", None)
+    out = []
+    if legacy:
+        shot = step.before_screenshot or step.after_screenshot
+        out.append((f"After (recorded before {CHANGE_DATE} as the step's only picture; no Before picture exists)",
+                    shot, None if shot else "no picture was recorded"))
+        return out
+    if acts == 0:
+        out.append(("Checked" + (f" - captured {_iso(step.before_at)}" if step.before_at else ""),
+                    step.before_screenshot, None if step.before_screenshot else f"no picture: {missing or 'not recorded'}"))
+        return out
+    out.append(("Before" + (f" - captured {_iso(step.before_at)}" if step.before_at else ""),
+                step.before_screenshot, None if step.before_screenshot else f"no Before picture: {missing or 'not recorded'}"))
+    out.append(("After" + (f" - captured {_iso(step.after_at)}" if step.after_at else ""),
+                step.after_screenshot, None if step.after_screenshot else f"no After picture: {missing or 'not recorded'}"))
+    return out
+
+
+def evidence_state(record):
+    """Clause 1: 'complete' when every run step has the pictures its meaning requires."""
+    for step in record.steps:
+        if result_word(step) == NOT_RUN:
+            continue
+        if getattr(step, "capture_semantics", None) is None:  # an older run: no Before picture exists
+            return "incomplete, review required"
+        if any(shot is None for _, shot, _ in pictures(step)):
+            return "incomplete, review required"
+    return "complete"
+
+
+def outcome(record):
+    words = [result_word(s) for s in record.steps]
+    if not words:
+        return "NO STEPS"
+    if ERROR in words:
+        return "EXECUTION ERROR"
+    if FAILED in words:
+        return "FAILED"
+    if all(w == PASSED for w in words):
+        return "PASSED"
+    return "INCONCLUSIVE"
+
+
+def counts(record):
+    words = [result_word(s) for s in record.steps]
+    return {w: words.count(w) for w in (PASSED, FAILED, ERROR, INCONCLUSIVE, NOT_RUN)}
+
+
+def summary_sentence(record):
+    c = counts(record)
+    return (f"{len(record.steps)} steps: {c[PASSED]} passed, {c[FAILED]} failed, {c[ERROR]} execution errors, "
+            f"{c[INCONCLUSIVE]} inconclusive, {c[NOT_RUN]} not run. Outcome: {outcome(record)}.")
+
+
+def report_id(record):
+    return f"TR-{record.run_id[:8]}-1"
+
+
+def script_sha256(record):
+    text = getattr(record, "script_text", "") or ""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+
+
+def manifest_rows(record):
+    """Clause 6: every picture and the script with its full SHA-256 and the file it covers."""
+    rows = []
+    for s in record.steps:
+        for phase, shot in (("before", s.before_screenshot), ("after", s.after_screenshot),
+                            ("marker", s.marker_screenshot)):
+            if shot:
+                rows.append((f"Step {s.step_number} {phase}" + (" (derived image)" if phase == "marker" else ""),
+                             s.screenshot_hashes.get(phase) or _sha(shot),
+                             f"{APP_URL}/evidence/{record.run_id}/screenshots/{s.step_number}/{phase}"))
+    if script_sha256(record):
+        rows.append(("The script as run", script_sha256(record), "the record's script_text"))
+    return rows
+
+
+def record_hash(record):
+    h = hashlib.sha256()
+    for _, digest, _ in manifest_rows(record):
+        h.update(digest.encode("ascii"))
+    return h.hexdigest()
+
+
+def _sha(data_url):
+    try:
+        return hashlib.sha256(base64.b64decode(data_url.split(",", 1)[1])).hexdigest()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _png_size(data_url):
+    """(width, height) in pixels from the PNG header, without decoding the picture."""
+    try:
+        head = base64.b64decode(data_url.split(",", 1)[1][:64])
+        if head[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h = struct.unpack(">II", head[16:24])
+            return w, h
+    except Exception:  # noqa: BLE001
+        pass
+    return 1280, 1024
+
+
+# --- the document (the rendering of 2026-06, replaced by the next commit) ---------------------
+
+import tempfile
 
 STATUS_COLORS = {
     "done": (25, 135, 84), "passed": (25, 135, 84),
@@ -26,16 +256,6 @@ STATUS_COLORS = {
     "element_not_found": (220, 53, 69),
     "skipped": (108, 117, 125), "pending": (108, 117, 125),
 }
-
-
-def _s(text):
-    """Make text safe for PDF output."""
-    if not text:
-        return ""
-    text = str(text)
-    if _HAS_UNICODE:
-        return text
-    return text.encode("latin-1", errors="replace").decode("latin-1")
 
 
 class TestRobinPDF(FPDF):
