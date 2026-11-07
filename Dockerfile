@@ -27,6 +27,11 @@ COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY --from=jsx-build /build/app.compiled.js /app/dashboard/app.compiled.js
 COPY VERSION /app/
+# REQ-573 (amended 2026-11-07): the evidence report names the version the image was built from. The
+# deploy passes <UTC date>.<short sha of main>, which replaces the repository file's number; without
+# the argument (a local build) the file's value stands.
+ARG TESTROBIN_VERSION=""
+RUN if [ -n "$TESTROBIN_VERSION" ]; then printf '%s\n' "$TESTROBIN_VERSION" > /app/VERSION; fi
 # REQ-450 (2026-05-26): ship Alembic config + migrations into the image
 # so the startup hook in backend/db/__init__.py can run pending
 # migrations against the live Cloud SQL DB. Without this, new columns
