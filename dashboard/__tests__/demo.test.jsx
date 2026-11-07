@@ -1,0 +1,70 @@
+/**
+ * REQ-598: the live demo's visitor in the dashboard. The demo user's login carries the role
+ * "demo"; the dashboard then shows the Live demo mark, hides what the server would refuse and
+ * keeps the pre-filled test case read-only, with Execute still there.
+ */
+import { render, screen, waitFor } from '@testing-library/react';
+import { vi, describe, test, expect } from 'vitest';
+
+import '../app.jsx';
+
+const { App, ScriptEditorPanel } = globalThis;
+
+const APPS = [{ id: 'a1', name: 'Practice shop (Swag Labs)', url: 'https://www.saucedemo.com/',
+                description: 'The practice shop', test_case_count: 0, document_count: 0 }];
+
+function signedIn(role) {
+  localStorage.setItem('runrobin_token', 'a-token');
+  localStorage.setItem('runrobin_user', JSON.stringify({ email: 'x@example.com', role }));
+}
+
+function dbFetch(url) {
+  const routes = {
+    '/health': { status: 'ok', version: 'test', db_mode: true },
+    '/sessions': { sessions: [] },
+    '/applications': { applications: APPS },
+  };
+  const match = Object.keys(routes).find(k => String(url).includes(k));
+  return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(match ? routes[match] : {}) });
+}
+
+const editorProps = { onExecute: vi.fn(), appId: 'a1', text: 'Open https://www.saucedemo.com/', onTextChange: vi.fn(),
+                      title: 'Buy a backpack', onTitleChange: vi.fn(), sessionCount: 0 };
+
+describe('REQ-598 the live demo visitor', () => {
+  test('sees the Live demo mark and the applications, but no way to add, edit or delete one', async () => {
+    signedIn('demo');
+    globalThis.fetch = vi.fn(dbFetch);
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('Practice shop (Swag Labs)')).toBeDefined());
+    expect(screen.getByText('Live demo')).toBeDefined();
+    expect(screen.queryByText('New Application')).toBeNull();
+    expect(screen.queryByText('Edit')).toBeNull();
+    expect(screen.queryByText('Delete')).toBeNull();
+  });
+
+  test('gets a read-only script editor with Execute and without import, save or the own-browser option', () => {
+    signedIn('demo');
+    render(<ScriptEditorPanel {...editorProps} />);
+    expect(screen.getByDisplayValue('Open https://www.saucedemo.com/').readOnly).toBe(true);
+    expect(screen.getByDisplayValue('Buy a backpack').readOnly).toBe(true);
+    expect(screen.queryByText('Import')).toBeNull();
+    expect(screen.queryByText(/Save/)).toBeNull();
+    expect(screen.queryByText(/Use my own browser/)).toBeNull();
+    expect(screen.getByText('Execute').disabled).toBe(false);
+    expect(screen.getByText(/this test case is read-only/)).toBeDefined();
+  });
+
+  test('a signed-in user keeps every control', async () => {
+    signedIn('admin');
+    globalThis.fetch = vi.fn(dbFetch);
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('New Application')).toBeDefined());
+    expect(screen.queryByText('Live demo')).toBeNull();
+    expect(screen.getByText('Delete')).toBeDefined();
+    render(<ScriptEditorPanel {...editorProps} />);
+    expect(screen.getByDisplayValue('Open https://www.saucedemo.com/').readOnly).toBe(false);
+    expect(screen.getByText('Import')).toBeDefined();
+    expect(screen.getByText(/Use my own browser/)).toBeDefined();
+  });
+});

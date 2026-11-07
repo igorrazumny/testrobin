@@ -25,6 +25,9 @@
     .btn-login:hover { opacity:0.85; }
     .btn-login:disabled { opacity:0.5; cursor:not-allowed; }
     .error { color:#dc3545; font-size:13px; margin-top:12px; text-align:center; }
+    /* REQ-598: the way into the live demo, worded as on glasshood.ai. */
+    .demo-link { display:block; text-align:center; margin-top:16px; color:#0056b3; font-size:14px; text-decoration:none; }
+    .demo-link:hover { text-decoration:underline; }
   </style>
 </head>
 <body>
@@ -53,6 +56,7 @@
       <button type="submit" class="btn-login" id="loginBtn">Sign In</button>
       <div class="error" id="error"></div>
     </form>
+    <a class="demo-link" href="/demo">Live demo &rarr;</a>
   </div>
   <script>
     const form = document.getElementById("loginForm");

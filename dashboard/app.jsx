@@ -81,6 +81,11 @@ function handleSignOut() {
   window.location.href = "/login.html";
 }
 
+// REQ-598: the live demo's visitor (role "demo"): the server refuses its changes; the dashboard hides them.
+function isDemo() {
+  try { return ((JSON.parse(localStorage.getItem("runrobin_user") || "null") || {}).role === "demo"); } catch (_) { return false; }
+}
+
 function App() {
   const [steps, setSteps] = useState(null);
   const [title, setTitle] = useState("");
@@ -132,7 +137,7 @@ function App() {
         console.log("[REQ-442] wrote scriptText:", (scriptText || "").length, "chars");
       }
       catch (e) { console.warn("[REQ-442] write scriptText failed:", e); }
-      if (selectedApp?.id) {
+      if (selectedApp?.id && !isDemo()) {  // REQ-598: the demo's drafts are the server's, read-only
         authFetch(`${API_BASE}/applications/${selectedApp.id}/draft`, {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
@@ -393,6 +398,8 @@ function App() {
               <span className="topbar-app-name" style={{ color: "#0056b3", fontWeight: 600 }}>{selectedApp.name}</span>
             </div>
           )}
+          {isDemo() && <span className="topbar-demo" title="A shared, read-only demo account: run its pre-filled tests, at most 3 an hour."
+            style={{ fontSize: "11px", fontWeight: 600, color: "#856404", background: "rgba(255,193,7,0.2)", padding: "2px 8px", borderRadius: "10px", whiteSpace: "nowrap" }}>Live demo</span>}
         </div>
         <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
           <span className="topbar-session" title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: sessionCount > 0 ? "#198754" : "#999" }}>
@@ -419,8 +426,8 @@ function App() {
           <div className="tab-bar">
             <button className={`tab-btn ${activeTab === "script" ? "active" : ""}`}
               onClick={() => setActiveTab("script")}>Script Editor</button>
-            <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`}
-              onClick={() => setActiveTab("generate")}>Generate from Requirements</button>
+            {!isDemo() && <button className={`tab-btn ${activeTab === "generate" ? "active" : ""}`}
+              onClick={() => setActiveTab("generate")}>Generate from Requirements</button>}
             {selectedApp && <button className={`tab-btn ${activeTab === "cases" ? "active" : ""}`}
               onClick={() => setActiveTab("cases")}>Test Cases</button>}
             {steps && <button className={`tab-btn ${activeTab === "execution" ? "active" : ""}`}
@@ -1118,9 +1125,9 @@ function AppDocuments({ appId }) {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer" }} onClick={() => setExpanded(!expanded)}>
         <h2 style={{ margin: 0 }}>Documents ({docs.length})</h2>
         <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-          <button className="btn btn-primary" style={{ padding: "3px 10px", fontSize: "12px" }} onClick={(e) => { e.stopPropagation(); fileRef.current?.click(); }} disabled={uploading}>
+          {!isDemo() && <button className="btn btn-primary" style={{ padding: "3px 10px", fontSize: "12px" }} onClick={(e) => { e.stopPropagation(); fileRef.current?.click(); }} disabled={uploading}>
             {uploading ? "Uploading..." : "Upload"}
-          </button>
+          </button>}
           <span style={{ color: "#999" }}>{expanded ? "\u25BE" : "\u25B8"}</span>
         </div>
       </div>
@@ -1136,7 +1143,7 @@ function AppDocuments({ appId }) {
                 <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>{doc.doc_type}</span>
                 {doc.file_size_bytes && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>{fmtSize(doc.file_size_bytes)}</span>}
               </div>
-              <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id, doc.filename)}>Remove</button>
+              {!isDemo() && <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(doc.id, doc.filename)}>Remove</button>}
             </div>
           ))}
         </div>
@@ -1247,7 +1254,7 @@ function TestCasePanel({ appId, onLoadCase }) {
     <div className="card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
         <h2>Test Cases ({cases.length})</h2>
-        {selected.size > 0 && (
+        {selected.size > 0 && !isDemo() && (
           <button className="btn btn-primary" style={{ padding: "4px 14px", fontSize: "12px" }} onClick={handleBatchRun}>Run Selected ({selected.size})</button>
         )}
       </div>
@@ -1266,11 +1273,11 @@ function TestCasePanel({ appId, onLoadCase }) {
                 </div>
               </div>
               <div>
-                <button className="btn" style={{ padding: "2px 8px", fontSize: "11px", marginRight: "6px", background: "#e9ecef", color: "#333" }} onClick={() => setEditingId(editingId === tc.id ? null : tc.id)}>{editingId === tc.id ? "Close" : "Edit"}</button>
+                {!isDemo() && <button className="btn" style={{ padding: "2px 8px", fontSize: "11px", marginRight: "6px", background: "#e9ecef", color: "#333" }} onClick={() => setEditingId(editingId === tc.id ? null : tc.id)}>{editingId === tc.id ? "Close" : "Edit"}</button>}
                 {tc.compiled_actions && (
                   <button className="btn btn-primary" style={{ padding: "2px 10px", fontSize: "11px", marginRight: "6px" }} onClick={() => onLoadCase && onLoadCase(tc)}>Load</button>
                 )}
-                <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(tc.id)}>Delete</button>
+                {!isDemo() && <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={() => handleDelete(tc.id)}>Delete</button>}
               </div>
             </div>
             {editingId === tc.id && (
@@ -1487,7 +1494,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
     <div className="card">
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
         <h2 style={{ margin: 0 }}>Script Editor</h2>
-        <div style={{ display: "flex", gap: "6px" }}>
+        {!isDemo() && <div style={{ display: "flex", gap: "6px" }}>
           <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
             onClick={handleImport} disabled={uploading}>
             {uploading ? "Loading..." : "Import"}
@@ -1501,13 +1508,16 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
           <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
             onChange={(e) => { if (e.target.files[0]) handleFileUploadFallback(e.target.files[0]); e.target.value = ""; }}
             style={{ display: "none" }} />
-        </div>
+        </div>}
       </div>
-      <p className="file-info" style={{ marginBottom: "8px" }}>Write test steps in plain text, or import a file. Click Execute to run.</p>
+      <p className="file-info" style={{ marginBottom: "8px" }}>{isDemo()
+        ? "Live demo: this test case is read-only. Click Execute to run it in TestRobin's browser and watch it live."
+        : "Write test steps in plain text, or import a file. Click Execute to run."}</p>
       <input
         className="step-edit"
         placeholder="Script title (e.g., 'Monthly Report Generation')"
         value={title}
+        readOnly={isDemo()}
         onChange={(e) => onTitleChange(e.target.value)}
         style={{ marginBottom: "8px" }}
       />
@@ -1521,6 +1531,7 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
         <textarea
           ref={textareaRef}
           value={text}
+          readOnly={isDemo()}
           onChange={(e) => onTextChange(e.target.value)}
           onScroll={handleScroll}
           placeholder={"1. Navigate to https://example.com\n2. Click on the login button\n3. Type username in the email field\n4. Type password in the password field\n5. Click Sign In\n6. Verify the dashboard loads"}
@@ -1536,12 +1547,12 @@ function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitl
           title={(!headless && sessionCount < 1) ? "Connect the extension, or uncheck 'Use my own browser' to run headless" : ""}>
           {executing ? "Starting..." : (headless ? "Execute" : "Execute (extension)")}
         </button>
-        <label style={{ marginLeft: "10px", fontSize: "12px", color: "#333", cursor: "pointer", userSelect: "none" }}
+        {!isDemo() && <label style={{ marginLeft: "10px", fontSize: "12px", color: "#333", cursor: "pointer", userSelect: "none" }}
           title="REQ-586: runs headless by default (server-side, no install). Check this to drive your OWN browser via the extension — needed for sites behind your login or on your internal network.">
           <input type="checkbox" checked={!headless} onChange={(e) => setHeadless(!e.target.checked)}
             style={{ marginRight: "4px", verticalAlign: "middle" }} />
           Use my own browser (extension)
-        </label>
+        </label>}
         {!headless && sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
       </div>
     </div>
@@ -1592,9 +1603,9 @@ function ApplicationList({ onSelect }) {
       <div className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <h2>Applications</h2>
-          <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
+          {!isDemo() && <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
             {showCreate ? "Cancel" : "New Application"}
-          </button>
+          </button>}
         </div>
       </div>
 
@@ -1617,10 +1628,10 @@ function ApplicationList({ onSelect }) {
                   {app.document_count != null && <span>{app.document_count} doc{app.document_count !== 1 ? "s" : ""}</span>}
                 </div>
               </div>
-              <div style={{ display: "flex", gap: "4px" }} onClick={(e) => e.stopPropagation()}>
+              {!isDemo() && <div style={{ display: "flex", gap: "4px" }} onClick={(e) => e.stopPropagation()}>
                 <button className="btn btn-secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleEditClick(e, app)}>Edit</button>
                 <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleDelete(e, app.id, app.name)}>Delete</button>
-              </div>
+              </div>}
               <span style={{ color: "#999", fontSize: "18px" }}>{"\u25B8"}</span>
             </div>
           </div>
