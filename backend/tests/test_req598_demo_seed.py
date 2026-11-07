@@ -60,7 +60,36 @@ def test_the_seed_is_idempotent_and_restores_the_content(sqlite_db):
     assert (user2.id, user2.role, user2.is_active) == (user.id, "demo", True)
     assert user2.password_hash is None
     assert demo.demo_org_id(db) == org.id
-    assert demo.demo_scripts(db, org.id) == {ids[0]: demo.normalize(SHOP), ids[1]: demo.normalize(FORM)}
+    assert demo.demo_apps(db, org.id) == {ids[0]: {"script": SHOP, "title": demo.APPS[0]["title"]},
+                                          ids[1]: {"script": FORM, "title": demo.APPS[1]["title"]}}
+
+
+def test_the_seed_never_touches_a_foreign_account_with_the_demos_address(sqlite_db, monkeypatch, capsys):
+    from backend.db.models import Application, Organization, User
+    db = sqlite_db
+    customer = Organization(name="A customer", slug="customer")
+    db.add(customer)
+    db.commit()
+    theirs = User(org_id=customer.id, email=demo.EMAIL, name="Their admin", role="admin", is_active=True)
+    theirs.password_hash = SOME_HASH
+    db.add(theirs)
+    db.commit()
+    with pytest.raises(demo.DemoSeedError, match="outside the demo organization"):
+        demo.seed_demo(db)
+    db.expire_all()
+    again = db.query(User).filter_by(email=demo.EMAIL).one()
+    assert (again.id, again.org_id, again.role, again.is_active) == (theirs.id, customer.id, "admin", True)
+    assert again.password_hash == SOME_HASH
+    assert db.query(Organization).filter_by(slug=demo.ORG_SLUG).count() == 0
+    assert db.query(Application).count() == 0
+    # make demo-seed says so and exits non-zero; the app's start logs it and goes on without a demo
+    import backend.db as bdb
+    monkeypatch.setattr(bdb, "_get_db_url", lambda: "sqlite://")
+    monkeypatch.setattr(bdb, "init_db", lambda: None)
+    monkeypatch.setattr(bdb, "get_db", lambda: iter([db]))
+    with pytest.raises(SystemExit) as stop:
+        demo.main()
+    assert "outside the demo organization" in str(stop.value) and "in place" not in capsys.readouterr().out
 
 
 def test_run_times_are_the_newest_of_the_demo_only(sqlite_db):

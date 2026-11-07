@@ -5,15 +5,19 @@ type, one button enters the app as the demo user of the demo organization, which
 pre-filled practice tests (APPS below). The demo user runs those tests headless, with the live
 view, and reads their reports; it changes nothing. A request with the demo user's login (its
 token carries the role "demo") may only: read what the demo shows (the demo organization's
-applications, test cases, runs, reports and evidence, which the app scopes to it), prepare and
-start one of the pre-filled tests, headless and as written, within the caps (HOURLY an hour and
-DAILY a day over all visitors together, one at a time), and stop a run. Everything else is
-refused with a short message. A request without that login passes through unchanged, so real
-users and the agents' ways in are not touched.
+applications and test cases, which the app scopes to it, and the demo's own runs, reports and
+evidence, checked here by run id), prepare and start one of the pre-filled tests, headless and
+as stored here (the stored script and title are what the app receives, whatever the visitor
+sent, so the compile cache holds and a run is always the pre-filled test), within the caps
+(HOURLY an hour and DAILY a day over all visitors together, one at a time), and stop one of the
+demo's own runs. Everything else is refused with a short message. A request without that login
+passes through unchanged, so real users and the agents' ways in are not touched.
 
 The content lives here. seed_demo() creates or restores it; the app runs it at every start
 (backend.main, next to the first user's seed) and `make demo-seed` runs it by hand against the
-database DATABASE_URL names, so a deploy neither loses nor duplicates the demo.
+database DATABASE_URL names, so a deploy neither loses nor duplicates the demo. It never touches
+an account that is not the demo's: a user with the demo's address outside the demo organization
+stops the seed with an error.
 
 Mounted in backend/asgi.py like backend.login_guard, because backend/main.py is at the
 file-size cap.
@@ -41,9 +45,10 @@ HOURLY, DAILY = 3, 12              # runs over all visitors together
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 PAGE = Path(__file__).resolve().parent.parent / "dashboard" / "demo.html"
 STOP = re.compile(r"/runs/[^/]+/stop")
-# What the demo user may read: the routes the dashboard needs, each scoped by the app to the
-# caller's organization (or public by run id). /traces (every organization's trace export, REQ-596)
-# and /training are not in the demo.
+RUN_PATH = re.compile(r"/(?:runs|reports|evidence)/([^/]+)(?:/.*)?")   # a run, by id, however it is read
+# What the demo user may read: the routes the dashboard needs. The app scopes applications and test
+# cases to the caller's organization; a run, report or evidence is checked here against the demo's
+# own runs. /traces (every organization's trace export, REQ-596) and /training are not in the demo.
 READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence", "/consumption")
 
 READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with Execute, or sign in "
@@ -98,6 +103,10 @@ APPS = [
 ]
 
 
+class DemoSeedError(Exception):
+    """The demo cannot be seeded without touching an account that is not the demo's."""
+
+
 def normalize(text):
     """A script as the compiler reads it: one step per non-empty line, without surrounding blanks."""
     return "\n".join(line.strip() for line in str(text or "").splitlines() if line.strip())
@@ -110,23 +119,28 @@ def seed_demo(db):
 
     The user has no password (no password login exists for the demo; /demo/enter mints its
     login) and the role "demo". Each application's script and title are set back to APPS, and a
-    soft-deleted one is active again. Nothing else in the database is touched."""
+    soft-deleted one is active again. Nothing else in the database is touched: a user with the
+    demo's address that is not in the demo organization is never changed; the seed raises
+    DemoSeedError and leaves everything as it was."""
     from backend.db.models import Application, Organization, User
 
     org = db.query(Organization).filter_by(slug=ORG_SLUG).first()
+    user = db.query(User).filter_by(email=EMAIL).first()
+    if user is not None and (org is None or user.org_id != org.id):
+        raise DemoSeedError(f"REQ-598: a user with the demo's address {EMAIL} exists outside the demo "
+                            "organization; the demo was not seeded and nothing was changed")
     if org is None:
         org = Organization(name=ORG_NAME, slug=ORG_SLUG)
         db.add(org)
         db.commit()
         db.refresh(org)
         logger.info("REQ-598: seeded the demo organization")
-    user = db.query(User).filter_by(email=EMAIL).first()
     if user is None:
         user = User(org_id=org.id, email=EMAIL, name=NAME, role=ROLE, password_hash=None)
         db.add(user)
         logger.info("REQ-598: seeded the demo user")
     else:
-        user.org_id, user.role, user.password_hash, user.is_active = org.id, ROLE, None, True
+        user.role, user.password_hash, user.is_active = ROLE, None, True
     db.commit()
     apps = []
     for spec in APPS:
@@ -154,7 +168,10 @@ def main():
     init_db()
     db = next(get_db())
     try:
-        org, user, apps = seed_demo(db)
+        try:
+            org, user, apps = seed_demo(db)
+        except DemoSeedError as exc:
+            raise SystemExit(str(exc)) from None
         print(f"REQ-598: the live demo is in place in {where}")
         print(f"  organization {org.name} ({org.slug}), user {user.email} (role {user.role}, no password)")
         for app in apps:
@@ -195,7 +212,7 @@ def enter():
         db.close()
 
 
-# --- what the demo may run, and how often --------------------------------------------------------
+# --- what the demo may read and run, and how often ---------------------------------------------
 
 def demo_org_id(db):
     from backend.db.models import Organization
@@ -203,11 +220,11 @@ def demo_org_id(db):
     return org.id if org else None
 
 
-def demo_scripts(db, org_id):
-    """{application id: its script, normalized} for the demo's active applications."""
+def demo_apps(db, org_id):
+    """{application id: {"script", "title"}} as stored, for the demo's active applications."""
     from backend.db.models import Application
     rows = db.query(Application).filter_by(org_id=org_id, is_active=True).all()
-    return {a.id: normalize(a.draft_script) for a in rows}
+    return {a.id: {"script": a.draft_script or "", "title": a.draft_title or ""} for a in rows}
 
 
 def run_times(db, org_id):
@@ -216,6 +233,13 @@ def run_times(db, org_id):
     rows = (db.query(Run.created_at).filter_by(org_id=org_id)
             .order_by(Run.created_at.desc()).limit(DAILY).all())
     return [_utc(r[0]) for r in rows if r[0] is not None]
+
+
+def run_org(db, run_id):
+    """The organization a run belongs to, from its row; None for a run the database does not know."""
+    from backend.db.models import Run
+    row = db.query(Run.org_id).filter_by(id=run_id).first()
+    return row[0] if row else None
 
 
 def browser_busy():
@@ -229,14 +253,25 @@ def _utc(dt):
 
 
 def _lookups():
-    """The demo's scripts and run times in one database session (a worker thread)."""
+    """The demo's applications and run times in one database session (a worker thread)."""
     from backend.db import get_db
     db = next(get_db())
     try:
         org_id = demo_org_id(db)
         if org_id is None:
             return {}, []
-        return demo_scripts(db, org_id), run_times(db, org_id)
+        return demo_apps(db, org_id), run_times(db, org_id)
+    finally:
+        db.close()
+
+
+def _owned(run_id):
+    """True when the run is one of the demo's own (a worker thread)."""
+    from backend.db import get_db
+    db = next(get_db())
+    try:
+        org_id = demo_org_id(db)
+        return org_id is not None and run_org(db, run_id) == org_id
     finally:
         db.close()
 
@@ -259,8 +294,20 @@ def refuse(message, status=403):
     return JSONResponse(status_code=status, content={"error": message})
 
 
+def _match(apps, text, app_id=None):
+    """The (id, app) whose stored script is `text` as the compiler reads it; of `app_id` when given."""
+    wanted = normalize(text)
+    for aid, app in apps.items():
+        if wanted and normalize(app["script"]) == wanted and (app_id is None or aid == app_id):
+            return aid, app
+    return None, None
+
+
 async def decide(path, body, now=None):
-    """(refusal, body) for a demo compile or start: the refusal, or None and the body to pass on."""
+    """(refusal, body) for a demo compile or start: the refusal, or None and the body to pass on.
+
+    The body passed on carries the stored script and title, so the app compiles the same text every
+    time (one compile-cache entry per test, REQ-438) and runs exactly the pre-filled test."""
     try:
         data = json.loads(body or b"{}")
     except ValueError:
@@ -268,28 +315,32 @@ async def decide(path, body, now=None):
     if not isinstance(data, dict):
         return refuse(ONLY_PREFILLED), body
     try:
-        scripts, times = await run_in_threadpool(_lookups)
+        apps, times = await run_in_threadpool(_lookups)
     except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
         logger.warning("REQ-598: the demo's lookups failed: %r", exc)
         return refuse(UNAVAILABLE, status=503), body
+    when = open_again(times, now or datetime.now(timezone.utc))
     if path == "/test-cases/compile-text":
-        text = normalize(data.get("text"))
-        if not text or text not in scripts.values():
+        _, app = _match(apps, data.get("text"))
+        if app is None:
             return refuse(ONLY_PREFILLED), body
-        # The app records a test case for a compile that names an application; the demo's
-        # content is fixed, so the demo's compile names none and only prepares the steps.
-        return None, json.dumps({**data, "app_id": ""}).encode("utf-8")
+        if when is not None:  # preparing a test is the first half of a run: the same caps apply
+            return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body
+        # The app records a test case for a compile that names an application; the demo's content
+        # is fixed, so the demo's compile names none and only prepares the steps.
+        forward = {**data, "text": app["script"], "title": app["title"], "app_id": ""}
+        return None, json.dumps(forward).encode("utf-8")
     if data.get("headless") is not True:
         return refuse(ONLY_PREFILLED), body
-    script = scripts.get(data.get("app_id"))
-    if not script or script != normalize(data.get("script_text")):
+    _, app = _match(apps, data.get("script_text"), data.get("app_id"))
+    if app is None:
         return refuse(ONLY_PREFILLED), body
     if browser_busy():
         return refuse(BUSY), body
-    when = open_again(times, now or datetime.now(timezone.utc))
     if when is not None:
         return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body
-    return None, body
+    forward = {**data, "script_text": app["script"], "title": app["title"]}
+    return None, json.dumps(forward).encode("utf-8")
 
 
 # --- the ASGI wrapper ----------------------------------------------------------------------------
@@ -332,7 +383,7 @@ def _replay(body):
 
 def mount(inner, page=PAGE):
     """Wrap the app: /demo and /demo/enter exist, and a request with the demo user's login may only
-    read what the demo shows, prepare and start a pre-filled test within the caps, and stop a run."""
+    read what the demo shows, prepare and start a pre-filled test within the caps, and stop its own run."""
     lock = asyncio.Lock()  # one demo start at a time, so the count the cap reads includes the last start
 
     async def app(scope, receive, send):
@@ -349,23 +400,30 @@ def mount(inner, page=PAGE):
         if demo_claims(_authorization(scope)) is None:
             await inner(scope, receive, send)
             return
-        if method in ("GET", "HEAD", "OPTIONS"):
-            await (inner if _reads(path) else refuse(NOT_IN_DEMO))(scope, receive, send)
-            return
-        if method == "POST" and STOP.fullmatch(path):
-            await inner(scope, receive, send)
-            return
-        if method == "POST" and path == "/test-cases/compile-text":
-            refusal, body = await decide(path, await _read_body(receive))
-            await (refusal or inner)(scope, _replay(body), send)
-            return
         if method == "POST" and path == "/runs/start":
             body = await _read_body(receive)
             async with lock:
                 refusal, body = await decide(path, body)
                 await (refusal or inner)(scope, _replay(body), send)
             return
-        await refuse(READ_ONLY)(scope, receive, send)
+        if method == "POST" and path == "/test-cases/compile-text":
+            refusal, body = await decide(path, await _read_body(receive))
+            await (refusal or inner)(scope, _replay(body), send)
+            return
+        if method not in ("GET", "HEAD", "OPTIONS") and not (method == "POST" and STOP.fullmatch(path)):
+            await refuse(READ_ONLY)(scope, receive, send)
+            return
+        run = RUN_PATH.fullmatch(path)
+        if run is not None:  # a run, report or evidence by id: only the demo's own runs, also for a stop
+            try:
+                owned = await run_in_threadpool(_owned, run.group(1))
+            except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
+                logger.warning("REQ-598: the demo's run lookup failed: %r", exc)
+                await refuse(UNAVAILABLE, status=503)(scope, receive, send)
+                return
+            await (inner if owned else refuse(NOT_IN_DEMO))(scope, receive, send)
+            return
+        await (inner if _reads(path) else refuse(NOT_IN_DEMO))(scope, receive, send)
 
     return app
 
