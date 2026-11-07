@@ -458,6 +458,19 @@ _HOME_CARDS = {
 }
 
 
+
+def test_the_hero_shows_live_demo_and_see_the_architecture_as_on_glasshood_ai():
+    # REQ-593, second amendment of 2026-11-07 (and REQ-598 clause 1): glasshood.ai's two hero buttons, in its order;
+    # Log in stays in the masthead alone.
+    page = _read("app/page.tsx")
+    start = page.index('<section className="hero">')
+    hero = page[start:page.index("</section>", start)]
+    buttons = re.findall(r'<a href="([^"]+)" className="button">\s*([^<]+?)\s*</a>', hero)
+    assert buttons == [("https://app.testrobin.ai/demo", "Live demo &rarr;"), ("/architecture/", "See the architecture &rarr;")]
+    assert "Log in" not in hero
+    nav = _read("components/SiteNav.tsx")
+    assert "Log in" in nav and "Live demo" not in nav and "app.testrobin.ai/demo" not in nav
+
 def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
     # Each card can be clicked as a whole; it then shows the sections further down on Home and scrolls to its own,
     # as the architecture page's top cards do. How it works restates the architecture page and leads on to it.

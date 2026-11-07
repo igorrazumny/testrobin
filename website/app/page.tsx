@@ -56,7 +56,8 @@ const features: HomeCard[] = [
   },
 ];
 
-// The hero is built like 9robots.ai's (REQ-593, Look clause; styles in app/site.css).
+// The hero is built like 9robots.ai's (REQ-593, Look clause; styles in app/site.css). Its buttons are glasshood.ai's,
+// in its order: Live demo, then See the architecture; Log in is in the masthead only (REQ-593, second amendment of 2026-11-07).
 export default function Home() {
   return (
     <main>
@@ -73,11 +74,11 @@ export default function Home() {
             tamper-evident evidence report as a PDF.
           </p>
           <div className="cta">
+            <a href="https://app.testrobin.ai/demo" className="button">
+              Live demo &rarr;
+            </a>
             <a href="/architecture/" className="button">
               See the architecture &rarr;
-            </a>
-            <a href="https://app.testrobin.ai" className="button">
-              Log in
             </a>
           </div>
         </div>
