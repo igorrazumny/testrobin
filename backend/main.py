@@ -115,11 +115,13 @@ from backend.db import use_db as _use_db
 if _use_db():
     from backend.db import init_db
     from backend.db.seed import seed_defaults
+    from backend.demo import seed_demo  # REQ-598: the live demo's content, restored at every start
     from backend.db import get_db as _get_db_startup
     init_db()
     _startup_db = next(_get_db_startup())
     try:
         seed_defaults(_startup_db)
+        seed_demo(_startup_db)
     finally:
         _startup_db.close()
     logger.info("Database initialized with seed data")

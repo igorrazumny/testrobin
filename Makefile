@@ -99,6 +99,12 @@ setup-edge:
 exec-role-policy:
 	bash deploy/aws/exec-role-policy.sh $(ARGS)
 
+# REQ-598: seed or restore the live demo (its organization, user, applications and test cases) in the
+# database DATABASE_URL names; safe to repeat. The app does the same at every start, so a deploy seeds
+# the live database, which only the app can reach (RDS is not public).
+demo-seed:
+	.venv/bin/python -m backend.demo
+
 # REQ-592 "The switch": testrobin.ai, www and architecture.testrobin.ai -> the Amplify website.
 # Public names: run only with authorization, at a quiet hour. ARGS=--status reads only;
 # the way back: make switch-website-domain ARGS=--back

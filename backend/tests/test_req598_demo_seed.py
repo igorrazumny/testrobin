@@ -1,0 +1,101 @@
+"""REQ-598 clause 5: the demo's content lives in the repo; seed_demo() creates or restores it and
+`make demo-seed` (backend.demo.main) runs it against the database DATABASE_URL names. The seeder
+runs against a real SQLite database here.
+"""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from backend import demo
+
+NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
+SHOP, FORM = demo.APPS[0]["script"], demo.APPS[1]["script"]
+SOME_HASH = "$2b$12$" + "x" * 53  # the shape of a bcrypt hash, never a real one
+
+
+@pytest.fixture
+def sqlite_db():
+    from backend.db.models import Base
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    yield db
+    db.close()
+    engine.dispose()
+
+
+def test_the_seed_is_idempotent_and_restores_the_content(sqlite_db):
+    from backend.db.models import Application, Organization, User
+    db = sqlite_db
+    other = Organization(name="Other", slug="other")
+    db.add(other)
+    db.commit()
+    theirs = Application(org_id=other.id, name="Practice shop (Swag Labs)", draft_script="theirs")
+    db.add(theirs)
+    db.commit()
+
+    org, user, apps = demo.seed_demo(db)
+    demo.seed_demo(db)
+    assert db.query(Organization).filter_by(slug=demo.ORG_SLUG).count() == 1
+    assert db.query(User).filter_by(email=demo.EMAIL).count() == 1
+    assert (user.org_id, user.role, user.is_active) == (org.id, "demo", True)
+    assert user.password_hash is None  # no password login exists for the demo
+    assert db.query(Application).filter_by(org_id=org.id).count() == 2
+    assert [(a.name, a.draft_title, a.url) for a in apps] == [(s["name"], s["title"], s["url"]) for s in demo.APPS]
+    assert [demo.normalize(a.draft_script) for a in apps] == [demo.normalize(s["script"]) for s in demo.APPS]
+    assert db.query(Application).filter_by(id=theirs.id).one().draft_script == "theirs"  # another organization's
+
+    ids = [a.id for a in apps]
+    apps[0].draft_script, apps[0].draft_title, apps[1].is_active = "changed by someone", "x", False
+    user.role, user.is_active = "admin", False
+    user.password_hash = SOME_HASH
+    db.commit()
+    _, user2, apps2 = demo.seed_demo(db)
+    assert [a.id for a in apps2] == ids
+    assert demo.normalize(apps2[0].draft_script) == demo.normalize(SHOP) and apps2[0].draft_title == demo.APPS[0]["title"]
+    assert apps2[1].is_active is True
+    assert (user2.id, user2.role, user2.is_active) == (user.id, "demo", True)
+    assert user2.password_hash is None
+    assert demo.demo_org_id(db) == org.id
+    assert demo.demo_scripts(db, org.id) == {ids[0]: demo.normalize(SHOP), ids[1]: demo.normalize(FORM)}
+
+
+def test_run_times_are_the_newest_of_the_demo_only(sqlite_db):
+    from backend.db.models import Organization, Run
+    db = sqlite_db
+    org, _, apps = demo.seed_demo(db)
+    other = Organization(name="Other", slug="other")
+    db.add(other)
+    db.commit()
+    for i in range(15):
+        db.add(Run(org_id=org.id, app_id=apps[0].id, status="completed",
+                   created_at=NOW.replace(tzinfo=None) - timedelta(minutes=i)))
+    db.add(Run(org_id=other.id, status="completed", created_at=NOW.replace(tzinfo=None)))
+    db.commit()
+    times = demo.run_times(db, org.id)
+    assert len(times) == demo.DAILY and times == sorted(times, reverse=True)
+    assert times[0] == NOW and all(t.tzinfo is not None for t in times)
+    assert demo.run_times(db, other.id) == [NOW]
+
+
+def test_make_demo_seed_seeds_the_named_database_and_hides_its_password(sqlite_db, monkeypatch, capsys):
+    import backend.db as db
+    monkeypatch.setattr(db, "_get_db_url", lambda: "postgresql://runrobin:hunter2@db.example:5432/runrobin")
+    monkeypatch.setattr(db, "init_db", lambda: None)
+    monkeypatch.setattr(db, "get_db", lambda: iter([sqlite_db]))
+    demo.main()
+    out = capsys.readouterr().out
+    assert "db.example" in out and "hunter2" not in out and demo.EMAIL in out
+    assert "13 steps" in out and "8 steps" in out
+    from backend.db.models import User
+    assert sqlite_db.query(User).filter_by(email=demo.EMAIL).one().role == "demo"
+
+
+def test_the_scripts_are_the_baseline_practice_tests():
+    assert [a["name"] for a in demo.APPS] == ["Practice shop (Swag Labs)", "Practice web form (Selenium)"]
+    assert SHOP.startswith("Open https://www.saucedemo.com/") and SHOP.endswith("'Thank you for your order!'")
+    assert FORM.startswith("Open https://www.selenium.dev/selenium/web/web-form.html") and FORM.endswith("'Form submitted'")
+    assert demo.normalize("  a \n\n b\n") == "a\nb" and demo.normalize(None) == ""
