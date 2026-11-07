@@ -14,6 +14,14 @@ logger = logging.getLogger("testrobin")
 # awaiting it — no orphaned thread can later mutate the record. Keep these linked if either changes.
 _NARRATIVE_CALL_TIMEOUT_S = 15.0
 _NARRATIVE_ATTACH_TIMEOUT_S = 30.0
+# REQ-573 (amended 2026-11-08) clause 6: a run's report is served once its record is complete, which
+# includes REQ-582's narrative, attached after the run within this wait or given up; a narrative that
+# arrives after the wait is discarded, so a served report never changes.
+NARRATIVE_WAIT_S = 60.0
+
+
+def _overview_enabled():
+    return os.getenv("TESTROBIN_GENERATE_OVERVIEW", "true").lower() not in ("false", "0", "no")
 assert _NARRATIVE_CALL_TIMEOUT_S < _NARRATIVE_ATTACH_TIMEOUT_S, \
     "REQ-582: the provider-call timeout must be < the attach wait_for timeout (the worker thread " \
     "must die on its own timeout before wait_for stops awaiting it, so it can't mutate the record)"
@@ -170,6 +178,10 @@ class EvidenceRecord:
         # Set to a deterministic fallback at finalize(); the rich model-written narrative is
         # generated in a background thread by the caller and overwrites it (best-effort).
         self.execution_summary = ""
+        # REQ-573 clause 6: "pending" between finalize and the narrative's arrival or the end of the wait;
+        # "settled" once the report may be served and will not change.
+        self.narrative_state = "settled"
+        self.narrative_deadline = None
 
     def add_step_evidence(self, step: dict, result_data: dict) -> StepEvidence:
         """Record evidence for a completed step.
@@ -235,9 +247,14 @@ class EvidenceRecord:
         self.steps.append(ev)
         return ev
 
-    def finalize(self):
-        """Mark the record as complete and compute overall status."""
+    def finalize(self, narrative_pending: bool = False):
+        """Mark the record as complete and compute overall status.
+
+        narrative_pending: the caller will attach REQ-582's narrative next (the run path does; the batch
+        path does not), so the report waits for it, bounded by NARRATIVE_WAIT_S (REQ-573 clause 6)."""
         self.finished_at = time.time()
+        self.narrative_state = "pending" if narrative_pending and _overview_enabled() else "settled"
+        self.narrative_deadline = self.finished_at + NARRATIVE_WAIT_S if self.narrative_state == "pending" else None
         if not self.steps:
             self.overall_status = "no_steps"
         else:
@@ -373,11 +390,26 @@ class EvidenceRecord:
         from main.py so this guard is unit-testable (backend.main isn't importable in the minimal
         test env; this method is)."""
         try:
-            self.execution_summary = await asyncio.wait_for(
+            text = await asyncio.wait_for(
                 asyncio.to_thread(self.generate_execution_summary_narrative),
                 timeout=timeout)
+            if self.report_ready():  # REQ-573 clause 6: the report was served meanwhile; it does not change
+                logger.warning("REQ-573: the narrative for %s arrived after the wait; discarded", self.run_id)
+            else:
+                self.execution_summary = text
         except Exception as exc:  # noqa: BLE001 — narrative is best-effort, must never break finalize
             logger.warning("REQ-582 narrative attach failed, keeping fallback: %s", exc, exc_info=True)
+        finally:
+            self.narrative_state = "settled"
+
+    def report_ready(self) -> bool:
+        """REQ-573 clause 6: the report may be served once the record is complete: finalized, and the
+        narrative attached or given up. Once this returns True it stays True, and the record no longer changes."""
+        if self.finished_at is None:
+            return False
+        if self.narrative_state == "pending" and self.narrative_deadline is not None and time.time() > self.narrative_deadline:
+            self.narrative_state = "settled"  # given up: the deterministic summary stands
+        return self.narrative_state == "settled"
 
     def to_dict(self) -> dict:
         return {

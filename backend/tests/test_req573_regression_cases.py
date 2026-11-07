@@ -259,3 +259,50 @@ def test_a_legacy_record_claims_no_capture_date():
     rec = _record([({"step_number": 1, "user_text": "Open"}, {"status": "done", "evidence": {"before_screenshot": _url("green")}})])
     captions = [c for c, _, _ in report.pictures(rec.steps[0])]
     assert captions == [report.LEGACY_SINGLE] and "2026" not in report.LEGACY_SINGLE and "legacy" in report.LEGACY_SINGLE
+
+
+def test_the_report_waits_for_the_narrative_bounded_and_never_changes_once_served(monkeypatch):
+    """Clause 6 as amended 2026-11-08: 202 while the narrative is pending within the
+    wait; 200 and the same bytes once attached; after the wait the deterministic summary is served and a late
+    narrative is discarded; an unfinished run and a run with the overview off."""
+    import asyncio
+    import time as _time
+    import httpx
+    from backend import main
+    monkeypatch.setenv("TESTROBIN_GENERATE_OVERVIEW", "true")
+    rec = _record([({"step_number": 1, "user_text": "Open the page"},
+                    {"status": "done", "started_at": T0, "finished_at": T0 + 1, "step_summary": "Opened.", "verification_method": "agent_done_pass",
+                     "evidence": {"capture_semantics": 2, "actions": 0, "before_screenshot": _url("white"), "before_at": T0}})])
+    rec.finalize(narrative_pending=True)
+    assert rec.narrative_state == "pending" and not rec.report_ready()
+    main.active_evidence[rec.run_id] = rec
+
+    async def get():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t") as c:
+            return await c.get(f"/reports/{rec.run_id}")
+    try:
+        r = asyncio.run(get())
+        assert r.status_code == 202 and r.headers.get("retry-after") == "3" and "being completed" in r.json()["message"]
+        monkeypatch.setattr(rec, "generate_execution_summary_narrative", lambda: "The narrative.")
+        asyncio.run(rec.attach_narrative_async())
+        assert rec.report_ready() and rec.execution_summary == "The narrative."
+        r1, r2 = asyncio.run(get()), asyncio.run(get())
+        assert r1.status_code == 200 and r1.content[:5] == b"%PDF-" and r1.content == r2.content
+        rec.finalize(narrative_pending=True)
+        rec.narrative_deadline = _time.time() - 1  # the wait has passed without a narrative
+        assert rec.report_ready() and rec.narrative_state == "settled"
+        served = asyncio.run(get()).content
+        monkeypatch.setattr(rec, "generate_execution_summary_narrative", lambda: "Too late.")
+        asyncio.run(rec.attach_narrative_async())
+        assert rec.execution_summary != "Too late." and asyncio.run(get()).content == served
+    finally:
+        main.active_evidence.pop(rec.run_id, None)
+    unfinished = EvidenceRecord("r-unfinished", "t", "s")
+    assert not unfinished.report_ready()
+    monkeypatch.setenv("TESTROBIN_GENERATE_OVERVIEW", "false")
+    off = EvidenceRecord("r-off", "t", "s")
+    off.finalize(narrative_pending=True)
+    assert off.narrative_state == "settled" and off.report_ready()  # nothing to wait for
+    batch = EvidenceRecord("r-batch", "t", "s")
+    batch.finalize()
+    assert batch.report_ready()  # the batch path attaches no narrative

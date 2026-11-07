@@ -730,7 +730,8 @@ def _finalize_run(run, record, db_run_id, run_id):
             logger.error("REQ-485 finalize step %s raised %r", label, exc, exc_info=True)
             fatal_signals.append(exc)
 
-    _step("record.finalize", record.finalize)
+    # REQ-573 clause 6: the run path attaches REQ-582's narrative next, so the report waits for it (bounded)
+    _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
     _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
     _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
@@ -1316,6 +1317,11 @@ def get_report(run_id: str):
             status_code=404,
             content={"error": f"No evidence record for run: {run_id}"},
         )
+    if not record.report_ready():  # REQ-573 (amended 2026-11-08) clause 6: never serve a report that would change
+        message = ("The report is being completed: TestRobin is writing the execution narrative. Try again in a few seconds."
+                   if record.finished_at else "The run has not finished; the report is available once it has.")
+        return JSONResponse(status_code=202, headers={"Retry-After": "3"},
+                            content={"status": "completing", "message": message, "retry_after_s": 3})
 
     try:
         pdf_bytes = generate_report(record)
