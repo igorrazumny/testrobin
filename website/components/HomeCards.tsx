@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 
 // A section is one paragraph (a string) or richer content, such as How it works with its parts and button.
-export type HomeCard = { id: string; icon: React.ReactNode; title: string; text: string; detail: React.ReactNode };
+export type HomeCard = { id: string; title: string; text: string; detail: React.ReactNode };
 
 // Home's cards open their sections further down, as the architecture page's top cards do
 // (REQ-593, second amendment of 2026-11-05): the whole card is a link; clicking it shows the
@@ -31,7 +31,6 @@ export default function HomeCards({ cards }: { cards: HomeCard[] }) {
               setTarget({ id: c.id, at: Date.now() });
             }}
           >
-            {c.icon}
             <h2 className="feature-title">{c.title}</h2>
             <p className="feature-text">{c.text}</p>
             <span className="feature-overlay" aria-hidden="true">
