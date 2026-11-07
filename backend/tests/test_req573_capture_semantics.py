@@ -149,7 +149,8 @@ def test_the_evidence_record_keeps_the_pictures_meaning_the_method_and_the_argum
     d = ev.to_dict()
     assert (d["before_at"], d["after_at"], d["actions"], d["capture_semantics"]) == (100.0, 103.5, 1, 2)
     assert d["verification_method"] == "agent_done_pass" and d["tool_args"]["result"] == "pass"
-    assert d["actions_done"][0]["args"]["text"] == "hello" and d["actions_done"][0]["at"] == 103.0
+    assert d["actions_done"][0]["args"] == {"x": 5, "y": 5, "text_chars": 5}  # the typed text itself never enters the record
+    assert d["actions_done"][0]["at"] == 103.0 and "hello" not in str(d["actions_done"])
     assert d["missing"] is None and d["not_run"] is False
     assert set(d["screenshot_hashes"]) == {"before", "after"} and d["screenshot_hashes"]["before"] != d["screenshot_hashes"]["after"]
     missing = rec.add_step_evidence({"step_number": 5, "user_text": "Click 'Go'"},

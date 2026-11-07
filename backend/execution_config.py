@@ -19,19 +19,40 @@ def testrobin_version():
     return _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else "dev"
 
 
+def _model(role):
+    """The model that answers for `role` (agent or compile), resolved as backend.inference_provider._resolve
+    does: the configured name, else the provider layer's documented default for OpenAI, else unresolved."""
+    model = os.getenv(f"{role.upper()}_MODEL", "").strip()
+    if model:
+        return model
+    provider = os.getenv(f"{role.upper()}_PROVIDER", "openai").lower().strip()
+    return "gpt-5.4" if provider == "openai" else "unresolved: no model configured for this provider"
+
+
 def describe():
-    """Everything that decides how this process executes a test, with the model names included.
-    Internal: it goes to the task's log, never into the report."""
+    """Everything that decides how this process executes a test, with the resolved model names and the
+    engine's effective settings (capture retries, frame-difference thresholds, AI-call retries, the loop
+    bounds). Internal: it goes to the task's log, never into the report."""
     from backend import agent_orchestrator as ao
     return {
         "testrobin_version": testrobin_version(),
         "agent_provider": os.getenv("AGENT_PROVIDER", "openai").lower().strip(),
-        "agent_model": os.getenv("AGENT_MODEL", "").strip() or "default",
+        "agent_model": _model("agent"),
         "compile_provider": os.getenv("COMPILE_PROVIDER", "openai").lower().strip(),
-        "compile_model": os.getenv("COMPILE_MODEL", "").strip() or "default",
+        "compile_model": _model("compile"),
         "agent_system_prompt": hashlib.sha256(ao.AGENT_SYSTEM.encode("utf-8")).hexdigest()[:16],
         "max_step_iters": ao.MAX_STEP_ITERS,
         "screenshot_max_edge": ao.SCREENSHOT_MAX_EDGE,
+        "engine": {  # the effective values, as the module resolved them from the environment
+            "capture_retries": ao.CAPTURE_RETRIES,
+            "ai_call_max_retries": ao.AI_CALL_MAX_RETRIES,
+            "ai_call_retry_base_s": ao.AI_CALL_RETRY_BASE_S,
+            "frame_diff_intensity": ao.FRAME_DIFF_INTENSITY,
+            "frame_diff_fraction_tol": ao.FRAME_DIFF_FRACTION_TOL,
+            "scroll_stable_max_frames": ao.SCROLL_STABLE_MAX_FRAMES,
+            "scroll_stable_interval_s": ao.SCROLL_STABLE_INTERVAL_S,
+            "pointer_dwell_s": ao.POINTER_DWELL_S,
+        },
         "generate_overview": os.getenv("TESTROBIN_GENERATE_OVERVIEW", "true").lower() not in ("false", "0", "no"),
     }
 

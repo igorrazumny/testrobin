@@ -889,7 +889,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-561 Option A: NO pre-click confirm/gating — the next (clean) screenshot
                 # + REQ-044 state-change check verify.
                 iteration += 1
-                shots.acted_on = cur["b64"]  # REQ-573: the page the AI chose its target on (the marker's base)
+                if (tool_name in ("click", "type_text") and isinstance(tool_args, dict)
+                        and tool_args.get("x") is not None and tool_args.get("y") is not None):
+                    # REQ-573: the marker's picture and coordinates belong to the same aimed action
+                    shots.aim = {"b64": cur["b64"], "args": dict(tool_args)}
                 try:
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
@@ -908,6 +911,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-035: optimistic focus pass for non-mergeable click-on-input.
                 if (attempt == 0 and tool_name == "click" and tool_result == "done"
                         and _is_click_on_input(step_text)):
+                    # REQ-573: the click is a page action and its After is captured, or stated missing
+                    iteration += 1
+                    focus_cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+                    shots.actions += 1
+                    if focus_cap is None:
+                        shots.after, shots.after_at = None, None
+                        shots.missing = "the browser returned no screenshot after the focus click"
+                    else:
+                        shots.after, shots.after_at = focus_cap["b64"], focus_cap.get("at") or time.time()
                     _record_step(
                         run, step_idx, step_text[:40], tool_args,
                         StepStatus.PASSED, on_step_complete, shots,
@@ -938,6 +950,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if cap is None:
                     logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
                     shots.actions += 1
+                    shots.after, shots.after_at = None, None  # an earlier action's picture is not this After
                     shots.missing = f"the browser returned no screenshot after {tool_name}"
                     _record_step(run, step_idx, "no_screenshot", {},
                                  StepStatus.FAILED, on_step_complete, shots,
@@ -995,15 +1008,16 @@ class StepShots:
 
     before:   the page captured when the step started, before any action (what the AI read first).
     after:    the page captured after the step's last action, on which the result was assessed.
-    acted_on: the capture the AI chose its last target on (the base of the marker overlay).
+    aim:      {"b64", "args"}: the capture the AI chose its last click or typing on, with those
+              coordinates, so the marker overlay is drawn on the page the coordinates belong to.
     actions:  how many page actions the step made; 0 is a checking step (one picture, "Checked").
     missing:  why a picture is missing, when the browser returned none.
     Each goes into the evidence under its own label with its capture time, never under another's."""
 
-    __slots__ = ("before", "before_at", "after", "after_at", "acted_on", "actions", "missing", "did")
+    __slots__ = ("before", "before_at", "after", "after_at", "aim", "actions", "missing", "did")
 
     def __init__(self):
-        self.before = self.before_at = self.after = self.after_at = self.acted_on = self.missing = None
+        self.before = self.before_at = self.after = self.after_at = self.aim = self.missing = None
         self.actions = 0
         self.did = []  # each page action: {"tool", "args", "result", "at"}, in order, for the record
 
@@ -1095,6 +1109,10 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
         "action_type": tool_name,
         "user_text": _orig.get("user_text") or _orig.get("description") or "",
+        # REQ-573 clause 2: the compiled step's expected result is the compiler's reading, so the record
+        # marks it inferred; the report never shows it as an approved criterion.
+        "expected_result": _orig.get("expected_result") or "",
+        "criterion_source": "inferred" if _orig.get("expected_result") else "",
     }
     step_result = StepResult(step_number=iteration + 1)
     # REQ-576: real per-step duration — started_at is when the step BEGAN (stamped on `run`
@@ -1115,7 +1133,8 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         shots.after, shots.after_at, shots.actions = legacy, time.time(), 1
     if shots is not None:
         step_result.result_data["evidence"] = shots.evidence()
-        base = shots.acted_on or shots.before or shots.after  # the page the AI aimed on
+        aim_rec = shots.aim if isinstance(shots.aim, dict) and shots.aim.get("b64") else None
+        base = (aim_rec or {}).get("b64") or shots.before or shots.after  # the page the AI aimed on
         # REQ-420: prefer the LIVE marker-visible screenshot (from REQ-052
         # confirmation loop) over the synthetic red-dot overlay. The live
         # marker shows the actual rendered position on the actual page,
@@ -1124,11 +1143,8 @@ def _record_step(run, iteration, tool_name, tool_args, status,
         # when no live marker is available.
         # REQ-573 (amended 2026-11-07): the step's last click or typing, with its coordinates, is
         # where the AI aimed; the agent loop records a step under its instruction, not its tool.
-        aim = next((d for d in reversed(shots.did) if d.get("tool") in ("click", "type_text")
-                    and isinstance(d.get("args"), dict) and d["args"].get("x") is not None
-                    and d["args"].get("y") is not None), None)
-        if aim is not None and not marker_screenshot_b64 and tool_name not in ("click", "type_text"):
-            tool_name_for_marker, tool_args = "click", aim["args"]
+        if aim_rec is not None and not marker_screenshot_b64 and tool_name not in ("click", "type_text"):
+            tool_name_for_marker, tool_args = "click", aim_rec["args"]  # the coordinates of the picture in `base`
         else:
             tool_name_for_marker = tool_name
         if marker_screenshot_b64:

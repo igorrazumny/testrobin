@@ -37,6 +37,19 @@ def _looks_like_refusal(text: str) -> bool:
     return any(m in low for m in _REFUSAL_MARKERS)
 
 
+def _redact_action(action):
+    """REQ-573 (amended 2026-11-07) clause 7: typed text never enters the record. A password typed into a
+    field would otherwise reach the readable report and the evidence JSON.
+    The action keeps its tool, coordinates, result and time, and the text's length."""
+    a = dict(action or {})
+    args = dict(a.get("args") or {}) if isinstance(a.get("args"), dict) else {}
+    if a.get("tool") == "type_text" and "text" in args:
+        text = args.pop("text")
+        args["text_chars"] = len(text) if isinstance(text, str) else 0
+    a["args"] = args
+    return a
+
+
 class StepEvidence:
     """Evidence for a single executed step."""
 
@@ -48,7 +61,7 @@ class StepEvidence:
                  "screenshot_hashes", "hitl_intervention", "step_summary",
                  # REQ-573 (amended 2026-11-07): what the pictures are and how the step was judged
                  "before_at", "after_at", "actions", "capture_semantics", "missing", "not_run",
-                 "verification_method", "tool_args", "actions_done")
+                 "verification_method", "tool_args", "actions_done", "criterion_source")
 
     def __init__(self, step_number: int):
         self.step_number = step_number
@@ -91,7 +104,8 @@ class StepEvidence:
         self.not_run = False
         self.verification_method = ""   # REQ-036's closed set, as the engine recorded it
         self.tool_args = None           # the arguments of the call that closed the step (done/stuck)
-        self.actions_done = []          # the page actions the step made, in order: tool, args, result, at
+        self.actions_done = None        # the page actions the step made, in order (tool, args, result, at); None: not recorded
+        self.criterion_source = ""      # "inferred" when the expected result is the compiler's reading, "user" when the user wrote it
 
     def to_dict(self) -> dict:
         return {
@@ -123,6 +137,7 @@ class StepEvidence:
             "verification_method": self.verification_method,
             "tool_args": self.tool_args,
             "actions_done": self.actions_done,
+            "criterion_source": self.criterion_source,
         }
 
 
@@ -194,7 +209,10 @@ class EvidenceRecord:
         ev.capture_semantics = evidence.get("capture_semantics")
         ev.missing = evidence.get("missing")
         ev.not_run = bool(evidence.get("not_run"))
-        ev.actions_done = list(evidence.get("actions_done") or [])
+        ev.criterion_source = step.get("criterion_source", "") or ""
+        acts = evidence.get("actions_done")  # None for an older record: the report says "Not recorded"
+        ev.actions_done = ([_redact_action(a) for a in acts] if acts is not None
+                           else ([] if evidence.get("capture_semantics") == 2 else None))
         # REQ-420: marker_screenshot — preferred source is REQ-052's live
         # marker-visible screenshot (set by orchestrator from
         # cr["last_screenshot_b64"]); falls back to REQ-049's synthetic

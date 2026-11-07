@@ -34,6 +34,7 @@ APP_URL = "https://app.testrobin.ai"
 PICTURE_W = 120           # mm, clause 5: stacked, legible, zoomable (the original stays embedded)
 TEXT_W = 190              # mm between the margins
 BOTTOM = 297 - 22         # mm, the last line a block may end on (the footer is below)
+MAX_PICTURE_H = 236       # mm, the tallest picture that fits one page below the header with its caption and hash line
 DEMO_EMAIL = "demo@testrobin.ai"
 CHANGE_DATE = "2026-11-07"
 
@@ -106,8 +107,17 @@ def method_words(step):
 
 
 def criterion(step):
-    """Clause 2: the acceptance criterion when the script gives one, else 'as instructed'."""
-    return step.expected_result.strip() if step.expected_result and step.expected_result.strip() else "as instructed"
+    """Clause 2: the acceptance criterion when the script gives one, else 'as instructed'; an expectation
+    TestRobin inferred is marked inferred, never shown as an approved criterion."""
+    text = (step.expected_result or "").strip()
+    if not text:
+        return "as instructed"
+    source = getattr(step, "criterion_source", "") or ""
+    if source == "user":
+        return text
+    if source == "inferred":
+        return f"inferred by TestRobin, not an approved criterion: {text}"
+    return f"{text} (source not recorded)"
 
 
 def observed(step):
@@ -118,18 +128,31 @@ def observed(step):
     return "Not recorded"
 
 
+def observed_line(step, limit=160):
+    """Clause 2: the ledger carries the observation in one line; the step's section has the full text."""
+    full = observed(step)
+    first = next((l.strip() for l in full.splitlines() if l.strip()), full)
+    return first if len(first) <= limit else first[:limit - 3].rstrip() + "..."
+
+
 def did(step):
-    """Clause 4: what TestRobin did, from the engine's list of the step's page actions."""
-    acts = getattr(step, "actions_done", None) or []
+    """Clause 4: what TestRobin did, from the engine's list of the step's page actions. Typed text is never
+    printed (clause 7); an older record without the list reads Not recorded."""
+    acts = getattr(step, "actions_done", None)
+    if acts is None:
+        return "Not recorded"
     if not acts:
         return "no page action (a check of the page)" if result_word(step) != NOT_RUN else "nothing: not run"
     parts = []
     for a in acts:
-        args = a.get("args") or {}
+        args = a.get("args") if isinstance(a.get("args"), dict) else {}
         tool = a.get("tool", "action")
         where = f" at ({args.get('x')}, {args.get('y')})" if args.get("x") is not None else ""
-        what = f" '{args['text']}'" if tool == "type_text" and args.get("text") is not None else ""
-        if tool == "navigate" and args.get("url"):
+        what = ""
+        if tool == "type_text":
+            n = args.get("text_chars", len(args["text"]) if isinstance(args.get("text"), str) else None)
+            what = f" ({n} characters typed)" if n is not None else ""
+        elif tool == "navigate" and args.get("url"):
             what = f" {args['url']}"
         parts.append(f"{tool}{what}{where} -> {a.get('result', '')}")
     return "; ".join(parts)
@@ -144,11 +167,16 @@ def pictures(step):
     missing = getattr(step, "missing", None)
     acts = getattr(step, "actions", None)
     out = []
-    if legacy:
-        shot = step.before_screenshot or step.after_screenshot
-        out.append((f"After (recorded before {CHANGE_DATE} as the step's only picture; no Before picture exists)",
-                    shot, None if shot else "no picture was recorded"))
-        return out
+    if legacy:  # an older record: what it has is shown as it is, and what is unknown is said to be unknown
+        note = f"recorded before {CHANGE_DATE}; capture times not recorded"
+        if step.before_screenshot and step.after_screenshot:
+            return [(f"Before ({note})", step.before_screenshot, None), (f"After ({note})", step.after_screenshot, None)]
+        if step.before_screenshot:  # the engine of that time kept its one post-action picture under this slot
+            return [(f"After (recorded before {CHANGE_DATE} as the step's only picture; no Before picture exists)",
+                     step.before_screenshot, None)]
+        if step.after_screenshot:
+            return [(f"After ({note}; no Before picture exists)", step.after_screenshot, None)]
+        return [("After", None, "no picture was recorded")]
     if acts == 0:
         out.append(("Checked" + (f" - captured {_iso(step.before_at)}" if step.before_at else ""),
                     step.before_screenshot, None if step.before_screenshot else f"no picture: {missing or 'not recorded'}"))
@@ -162,6 +190,8 @@ def pictures(step):
 
 def evidence_state(record):
     """Clause 1: 'complete' when every run step has the pictures its meaning requires."""
+    if not record.steps:  # nothing was executed, so nothing is evidenced
+        return "incomplete, review required"
     for step in record.steps:
         if result_word(step) == NOT_RUN:
             continue
@@ -174,8 +204,8 @@ def evidence_state(record):
 
 def outcome(record):
     words = [result_word(s) for s in record.steps]
-    if not words:
-        return "NO STEPS"
+    if not words:  # the run ended before its first step (the browser did not start, for example)
+        return "EXECUTION ERROR"
     if ERROR in words:
         return "EXECUTION ERROR"
     if FAILED in words:
@@ -373,6 +403,8 @@ def _first_page(pdf, record):
     exceptions = len(record.steps) - c[PASSED]
     pdf.cell(0, 6, _s(f"{c[PASSED]} of {len(record.steps)} steps passed; {exceptions} exception"
                       f"{'' if exceptions == 1 else 's'}."), new_x="LMARGIN", new_y="NEXT")
+    if not record.steps:
+        pdf.cell(0, 6, "No step was executed: the run ended before its first step.", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
     _row(pdf, cw, "Evidence state", evidence_state(record), bold_value=True)
     _row(pdf, cw, "Review state", "Review: not recorded in TestRobin")
@@ -400,7 +432,7 @@ def _summary_page(pdf, record, step_pages):
         pdf.cell(0, 6, "None.", new_x="LMARGIN", new_y="NEXT")
     for s in exceptions:
         pdf.multi_cell(0, 5, _s(f"E-{s.step_number}: step {s.step_number}, \"{s.user_text or s.intent}\"; "
-                                f"criterion: {criterion(s)}; observed: {observed(s)}; result: {result_word(s)}."),
+                                f"criterion: {criterion(s)}; observed: {observed_line(s)}; result: {result_word(s)}."),
                        new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
     pdf.set_font(_F, "B", 11)
@@ -432,7 +464,7 @@ def _ledger(pdf, record, step_pages):
     for s in record.steps:
         word = result_word(s)
         page = step_pages.get(s.step_number)
-        cells = [str(s.step_number), s.user_text or s.intent or "", criterion(s), observed(s), word,
+        cells = [str(s.step_number), s.user_text or s.intent or "", criterion(s), observed_line(s), word,
                  method_words(s), _clock(s.finished_at or s.started_at), f"p. {page}" if page else "p. --"]
         pdf.set_font(_F, "", fs)
         n = max(max(1, len(pdf.multi_cell(w, lh, _s(text), dry_run=True, output="LINES")))
@@ -458,6 +490,10 @@ def _ledger(pdf, record, step_pages):
         for _, w in cols:
             pdf.rect(x, y0, w, lh * n)
             x += w
+    pdf.set_font(_F, "", 7)
+    pdf.set_text_color(90, 90, 90)
+    pdf.cell(0, 5, "Observations are shown in one line here; each step's section has the full text.", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_text_color(0, 0, 0)
 
 
 def _execution_overview(pdf, record):
@@ -481,10 +517,21 @@ def _picture_height(data_url, width=PICTURE_W):
     return width * h / max(1, w)
 
 
+def _fit(data_url):
+    """(width, height) in mm: 120 mm wide by default; narrower only when the picture would otherwise be
+    taller than one page (clause 5: a caption and its picture are never parted; the embedded picture
+    keeps its full pixels, so the reader zooms)."""
+    h = _picture_height(data_url)
+    if h <= MAX_PICTURE_H:
+        return PICTURE_W, h
+    return PICTURE_W * MAX_PICTURE_H / h, MAX_PICTURE_H
+
+
 def _block_height(pdf, caption, shot):
     """The height a caption and its picture (or its missing-note) take together."""
     if shot:
-        return 6 + _picture_height(shot) + 5
+        w, h = _fit(shot)
+        return 6 + h + 5 + (4 if w < PICTURE_W else 0)
     return 6 + 6
 
 
@@ -539,9 +586,10 @@ def _step_section(pdf, step):
 
 
 def _picture(pdf, data_url):
+    w, _h = _fit(data_url)
     try:
         img = io.BytesIO(base64.b64decode(data_url.split(",", 1)[1]))
-        pdf.image(img, w=PICTURE_W)
+        pdf.image(img, w=w)
     except Exception as exc:  # noqa: BLE001
         pdf.set_font(_F, "", 8)
         pdf.cell(0, 5, _s(f"(picture error: {exc})"), new_x="LMARGIN", new_y="NEXT")
@@ -549,6 +597,9 @@ def _picture(pdf, data_url):
     pdf.set_font(_F, "", 6)
     pdf.set_text_color(130, 130, 130)
     pdf.cell(0, 4, f"SHA-256 {_sha(data_url)}", new_x="LMARGIN", new_y="NEXT")
+    if w < PICTURE_W:
+        pdf.cell(0, 4, "Shown at a reduced width so that it fits one page with its caption; the embedded picture keeps its full pixels.",
+                 new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(0, 0, 0)
 
 

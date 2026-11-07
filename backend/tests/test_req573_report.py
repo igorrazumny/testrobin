@@ -128,7 +128,7 @@ def test_pictures_carry_their_true_labels_and_a_missing_one_is_stated():
     assert "After (recorded before 2026-11-07 as the step's only picture; no Before picture exists):" in text
     assert text.count("Target overlay, derived image: where TestRobin aimed") == 1  # step 3 only, not the passed step 1
     assert "Not run: the step was not executed, so there is no evidence of it." in text
-    assert "What TestRobin did type_text 'hello' at (5, 7) -> done" in text
+    assert "What TestRobin did type_text (5 characters typed) at (5, 7) -> done" in text  # never the text itself (clause 7)
     assert "What TestRobin did no page action (a check of the page)" in text
     assert "SHA-256 " in text
 
