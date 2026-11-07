@@ -6,12 +6,17 @@ pre-filled practice tests (APPS below). The demo user runs those tests headless,
 view, and reads their reports; it changes nothing. A request with the demo user's login (its
 token carries the role "demo") may only: read what the demo shows (the demo organization's
 applications and test cases, which the app scopes to it, and the demo's own runs, reports and
-evidence, checked here by run id), prepare and start one of the pre-filled tests, headless and
-as stored here (the stored script and title are what the app receives, whatever the visitor
-sent, so the compile cache holds and a run is always the pre-filled test), within the caps
+evidence, checked here by run id), prepare and start one of the pre-filled tests within the caps
 (HOURLY an hour and DAILY a day over all visitors together, one at a time), and stop one of the
 demo's own runs. Everything else is refused with a short message. A request without that login
 passes through unchanged, so real users and the agents' ways in are not touched.
+
+Preparing a demo test never depends on the visitor's text or on the compiler's best-effort cache:
+the guard compiles the stored script itself, once, under its lock, keeps the compiled steps with
+the application (Application.settings["demo_prepared"], keyed by the script's hash) and serves
+them to every later visitor; a start runs exactly those steps with the stored script and title.
+The model is called only for a test not yet prepared, at most HOURLY times an hour and DAILY a day
+in this process (ATTEMPTS), whatever the visitors do.
 
 The content lives here. seed_demo() creates or restores it; the app runs it at every start
 (backend.main, next to the first user's seed) and `make demo-seed` runs it by hand against the
@@ -23,6 +28,7 @@ Mounted in backend/asgi.py like backend.login_guard, because backend/main.py is 
 file-size cap.
 """
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -41,11 +47,13 @@ ORG_NAME = "TestRobin live demo"
 EMAIL = "demo@testrobin.ai"
 NAME = "Live demo visitor"
 ROLE = "demo"                      # the demo user's role; its login token carries it
-HOURLY, DAILY = 3, 12              # runs over all visitors together
+HOURLY, DAILY = 3, 12              # runs, and model calls for preparing, over all visitors together
 HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 PAGE = Path(__file__).resolve().parent.parent / "dashboard" / "demo.html"
 STOP = re.compile(r"/runs/[^/]+/stop")
 RUN_PATH = re.compile(r"/(?:runs|reports|evidence)/([^/]+)(?:/.*)?")   # a run, by id, however it is read
+PREPARED = "demo_prepared"         # Application.settings key: {"hash": ..., "steps": [...]}
+ATTEMPTS = []                      # when this process called the model to prepare a demo test (aware UTC)
 # What the demo user may read: the routes the dashboard needs. The app scopes applications and test
 # cases to the caller's organization; a run, report or evidence is checked here against the demo's
 # own runs. /traces (every organization's trace export, REQ-596) and /training are not in the demo.
@@ -55,12 +63,15 @@ READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with
              "with your own account to change anything.")
 NOT_IN_DEMO = "This is the live demo: that part of TestRobin is not in it. Sign in with your own account to use it."
 ONLY_PREFILLED = "This is the live demo: only its pre-filled tests can run, headless, as they are."
+NOT_PREPARED = "This is the live demo: this test is not prepared yet. Click Execute again in a minute."
 BUSY = ("This is the live demo: a test is running in TestRobin's browser right now, and one runs at a time. "
         "Try again in a minute.")
 LIMIT = ("This is the live demo: it runs at most {hourly} tests an hour and {daily} a day for all "
          "visitors together. It is open again at {when} UTC.")
+PREPARING_PAUSED = "This is the live demo: its tests could not be prepared for now. Try again at {when} UTC."
 NOT_SET_UP = "The live demo is not set up on this TestRobin."
 UNAVAILABLE = "The live demo could not check its limits; try again in a minute."
+NOT_PREPARABLE = "The live demo could not prepare the test; try again in a minute."
 
 APPS = [
     {
@@ -112,6 +123,16 @@ def normalize(text):
     return "\n".join(line.strip() for line in str(text or "").splitlines() if line.strip())
 
 
+def script_hash(script):
+    return hashlib.sha256(normalize(script).encode("utf-8")).hexdigest()
+
+
+def parsed_steps(script):
+    """A script's steps as the app's compile route parses them (backend.main.compile_text)."""
+    return [{"step_number": i, "description": re.sub(r"^\d+[\.\)]\s*", "", line)}
+            for i, line in enumerate(normalize(script).splitlines(), 1)]
+
+
 # --- the content -------------------------------------------------------------------------------
 
 def seed_demo(db):
@@ -119,8 +140,9 @@ def seed_demo(db):
 
     The user has no password (no password login exists for the demo; /demo/enter mints its
     login) and the role "demo". Each application's script and title are set back to APPS, and a
-    soft-deleted one is active again. Nothing else in the database is touched: a user with the
-    demo's address that is not in the demo organization is never changed; the seed raises
+    soft-deleted one is active again; prepared steps stay (they are keyed by the script's hash,
+    so a changed script is prepared again). Nothing else in the database is touched: a user with
+    the demo's address that is not in the demo organization is never changed; the seed raises
     DemoSeedError and leaves everything as it was."""
     from backend.db.models import Application, Organization, User
 
@@ -221,10 +243,31 @@ def demo_org_id(db):
 
 
 def demo_apps(db, org_id):
-    """{application id: {"script", "title"}} as stored, for the demo's active applications."""
+    """{application id: {"script", "title", "prepared"}} for the demo's active applications; "prepared"
+    is the stored compiled steps when they belong to the stored script, else None."""
     from backend.db.models import Application
-    rows = db.query(Application).filter_by(org_id=org_id, is_active=True).all()
-    return {a.id: {"script": a.draft_script or "", "title": a.draft_title or ""} for a in rows}
+    out = {}
+    for a in db.query(Application).filter_by(org_id=org_id, is_active=True).all():
+        kept = (a.settings or {}).get(PREPARED) or {}
+        prepared = kept.get("steps") if kept.get("hash") == script_hash(a.draft_script) else None
+        out[a.id] = {"script": a.draft_script or "", "title": a.draft_title or "", "prepared": prepared or None}
+    return out
+
+
+def store_prepared(db, app_id, script, steps):
+    """Keep a demo test's compiled steps with its application, keyed by the script's hash."""
+    from backend.db.models import Application
+    app = db.query(Application).filter_by(id=app_id).first()
+    if app is None:
+        raise LookupError(f"REQ-598: no application {app_id} to keep the prepared steps with")
+    app.settings = {**(app.settings or {}), PREPARED: {"hash": script_hash(script), "steps": steps}}
+    db.commit()
+
+
+def compile_script(script):
+    """The app's own compiler on the stored script (a model call; the compile cache may hit)."""
+    from backend.compiler import compile_steps
+    return compile_steps(parsed_steps(script))
 
 
 def run_times(db, org_id):
@@ -276,11 +319,22 @@ def _owned(run_id):
         db.close()
 
 
-def open_again(times, now):
-    """None when a run may start now; else when the demo is open again (aware UTC).
+def _keep(app_id, script, steps):
+    """Store a demo test's prepared steps (a worker thread)."""
+    from backend.db import get_db
+    db = next(get_db())
+    try:
+        store_prepared(db, app_id, script, steps)
+    finally:
+        db.close()
 
-    `times` are the starts of the newest runs. The caps hold over sliding windows: with HOURLY
-    runs in the last hour, the next one may start when the oldest of those leaves the hour."""
+
+def open_again(times, now):
+    """None when one more may happen now; else when the window is open again (aware UTC).
+
+    `times` are the newest events (runs started, or model calls made). The caps hold over sliding
+    windows: with HOURLY events in the last hour, the next may happen when the oldest of those
+    leaves the hour."""
     when = None
     for limit, window in ((HOURLY, HOUR), (DAILY, DAY)):
         recent = sorted((_utc(t) for t in times if now - _utc(t) < window), reverse=True)
@@ -303,43 +357,77 @@ def _match(apps, text, app_id=None):
     return None, None
 
 
-async def decide(path, body, now=None):
-    """(refusal, body) for a demo compile or start: the refusal, or None and the body to pass on.
-
-    The body passed on carries the stored script and title, so the app compiles the same text every
-    time (one compile-cache entry per test, REQ-438) and runs exactly the pre-filled test."""
+def _data(body):
     try:
         data = json.loads(body or b"{}")
     except ValueError:
-        data = None
-    if not isinstance(data, dict):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+async def prepare(body, now=None):
+    """The answer to a demo compile: the stored title and the prepared steps of the pre-filled test the
+    visitor's text names, or a refusal. Called under the guard's lock.
+
+    A test not yet prepared is compiled from the stored script, once, and kept; the model is called
+    at most HOURLY times an hour and DAILY a day for this, whatever the visitors send."""
+    data = _data(body)
+    if data is None:
+        return refuse(ONLY_PREFILLED)
+    try:
+        apps, times = await run_in_threadpool(_lookups)
+    except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
+        logger.warning("REQ-598: the demo's lookups failed: %r", exc)
+        return refuse(UNAVAILABLE, status=503)
+    now = now or datetime.now(timezone.utc)
+    app_id, app = _match(apps, data.get("text"))
+    if app is None:
+        return refuse(ONLY_PREFILLED)
+    when = open_again(times, now)
+    if when is not None:  # preparing a test is the first half of a run: the same caps apply
+        return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M")))
+    if app["prepared"] is None:
+        paused = open_again(ATTEMPTS, now)
+        if paused is not None:
+            return refuse(PREPARING_PAUSED.format(when=paused.strftime("%H:%M")), status=503)
+        ATTEMPTS.append(now)
+        try:
+            steps = await run_in_threadpool(compile_script, app["script"])
+        except Exception as exc:  # noqa: BLE001 - the model or the compiler failed; the attempt counts
+            logger.warning("REQ-598: preparing the demo test %s failed: %r", app_id, exc)
+            return refuse(NOT_PREPARABLE, status=503)
+        try:
+            await run_in_threadpool(_keep, app_id, app["script"], steps)
+        except Exception as exc:  # noqa: BLE001 - the answer stands; the next compile prepares again, bounded
+            logger.warning("REQ-598: keeping the prepared demo test %s failed: %r", app_id, exc)
+        app["prepared"] = steps
+    return JSONResponse({"title": app["title"], "steps": app["prepared"]})
+
+
+async def decide(body, now=None):
+    """(refusal, body) for a demo start: the refusal, or None and the body to pass on, which carries
+    the stored script and title and the prepared steps, so the app runs exactly the pre-filled test."""
+    data = _data(body)
+    if data is None:
         return refuse(ONLY_PREFILLED), body
     try:
         apps, times = await run_in_threadpool(_lookups)
     except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
         logger.warning("REQ-598: the demo's lookups failed: %r", exc)
         return refuse(UNAVAILABLE, status=503), body
-    when = open_again(times, now or datetime.now(timezone.utc))
-    if path == "/test-cases/compile-text":
-        _, app = _match(apps, data.get("text"))
-        if app is None:
-            return refuse(ONLY_PREFILLED), body
-        if when is not None:  # preparing a test is the first half of a run: the same caps apply
-            return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body
-        # The app records a test case for a compile that names an application; the demo's content
-        # is fixed, so the demo's compile names none and only prepares the steps.
-        forward = {**data, "text": app["script"], "title": app["title"], "app_id": ""}
-        return None, json.dumps(forward).encode("utf-8")
     if data.get("headless") is not True:
         return refuse(ONLY_PREFILLED), body
     _, app = _match(apps, data.get("script_text"), data.get("app_id"))
     if app is None:
         return refuse(ONLY_PREFILLED), body
+    if app["prepared"] is None:
+        return refuse(NOT_PREPARED), body
     if browser_busy():
         return refuse(BUSY), body
+    when = open_again(times, now or datetime.now(timezone.utc))
     if when is not None:
         return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body
-    forward = {**data, "script_text": app["script"], "title": app["title"]}
+    forward = {**data, "steps": app["prepared"], "script_text": app["script"], "title": app["title"]}
     return None, json.dumps(forward).encode("utf-8")
 
 
@@ -384,7 +472,8 @@ def _replay(body):
 def mount(inner, page=PAGE):
     """Wrap the app: /demo and /demo/enter exist, and a request with the demo user's login may only
     read what the demo shows, prepare and start a pre-filled test within the caps, and stop its own run."""
-    lock = asyncio.Lock()  # one demo start at a time, so the count the cap reads includes the last start
+    lock = asyncio.Lock()  # one demo compile or start at a time: one preparation per test, and the
+    #                        count the caps read includes the last start
 
     async def app(scope, receive, send):
         if scope["type"] != "http":
@@ -400,15 +489,17 @@ def mount(inner, page=PAGE):
         if demo_claims(_authorization(scope)) is None:
             await inner(scope, receive, send)
             return
+        if method == "POST" and path == "/test-cases/compile-text":
+            body = await _read_body(receive)
+            async with lock:
+                answer = await prepare(body)
+            await answer(scope, _replay(body), send)  # the demo's compile never reaches the app
+            return
         if method == "POST" and path == "/runs/start":
             body = await _read_body(receive)
             async with lock:
-                refusal, body = await decide(path, body)
+                refusal, body = await decide(body)
                 await (refusal or inner)(scope, _replay(body), send)
-            return
-        if method == "POST" and path == "/test-cases/compile-text":
-            refusal, body = await decide(path, await _read_body(receive))
-            await (refusal or inner)(scope, _replay(body), send)
             return
         if method not in ("GET", "HEAD", "OPTIONS") and not (method == "POST" and STOP.fullmatch(path)):
             await refuse(READ_ONLY)(scope, receive, send)

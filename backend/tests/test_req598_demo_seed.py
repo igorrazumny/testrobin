@@ -60,8 +60,8 @@ def test_the_seed_is_idempotent_and_restores_the_content(sqlite_db):
     assert (user2.id, user2.role, user2.is_active) == (user.id, "demo", True)
     assert user2.password_hash is None
     assert demo.demo_org_id(db) == org.id
-    assert demo.demo_apps(db, org.id) == {ids[0]: {"script": SHOP, "title": demo.APPS[0]["title"]},
-                                          ids[1]: {"script": FORM, "title": demo.APPS[1]["title"]}}
+    assert demo.demo_apps(db, org.id) == {ids[0]: {"script": SHOP, "title": demo.APPS[0]["title"], "prepared": None},
+                                          ids[1]: {"script": FORM, "title": demo.APPS[1]["title"], "prepared": None}}
 
 
 def test_the_seed_never_touches_a_foreign_account_with_the_demos_address(sqlite_db, monkeypatch, capsys):
@@ -90,6 +90,27 @@ def test_the_seed_never_touches_a_foreign_account_with_the_demos_address(sqlite_
     with pytest.raises(SystemExit) as stop:
         demo.main()
     assert "outside the demo organization" in str(stop.value) and "in place" not in capsys.readouterr().out
+
+
+def test_prepared_steps_are_kept_with_the_application_and_follow_its_script(sqlite_db):
+    from backend.db.models import Application
+    db = sqlite_db
+    org, _, apps = demo.seed_demo(db)
+    shop = apps[0].id
+    assert demo.demo_apps(db, org.id)[shop]["prepared"] is None
+    steps = [{"step_number": 1, "action_type": "navigate", "target": "https://www.saucedemo.com/"}]
+    demo.store_prepared(db, shop, SHOP, steps)
+    db.expire_all()
+    assert demo.demo_apps(db, org.id)[shop]["prepared"] == steps
+    assert db.query(Application).filter_by(id=shop).one().settings[demo.PREPARED]["hash"] == demo.script_hash(SHOP)
+    demo.seed_demo(db)  # a seed keeps the preparation: the script is the same
+    assert demo.demo_apps(db, org.id)[shop]["prepared"] == steps
+    app = db.query(Application).filter_by(id=shop).one()
+    app.draft_script = SHOP + "\nClick 'Logout'"  # a changed script is prepared again
+    db.commit()
+    assert demo.demo_apps(db, org.id)[shop]["prepared"] is None
+    with pytest.raises(LookupError):
+        demo.store_prepared(db, "no-such-app", SHOP, steps)
 
 
 def test_run_times_are_the_newest_of_the_demo_only(sqlite_db):
