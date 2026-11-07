@@ -30,12 +30,13 @@
   height: var(--masthead-h);
 }
 .masthead-logo { display: block; flex-shrink: 0; }
-/* The logo is as tall as 9robots.ai's: 43 px, and 39 px below 768 px. Its image is cut so the
-   icon and the word have 9robots.ai's proportions and fill the same share of the height. It is
-   always shown at full strength, here and in the footer: never faded, not changed when pointed at. */
+/* The logo is the designer's, sized by its word: "TestRobin" is as tall as "GlassHood" in
+   glasshood.ai's masthead (65 px, and 59 px below 768 px); the cube keeps the designer's
+   proportions. It is always shown at full strength, here and in the footer: never faded, not
+   changed when pointed at. */
 .masthead-logo img {
   display: block;
-  height: 43px;
+  height: 65px;
   width: auto;
 }
 .masthead-links {
@@ -122,7 +123,7 @@
    second, so nothing is squeezed (the logo never shrinks); Log in keeps 24 px from the logo. */
 @media (max-width: 767px) {
   .masthead-logo { margin-right: 24px; }
-  .masthead-logo img { height: 39px; }
+  .masthead-logo img { height: 59px; }
   .masthead-row {
     height: auto;
     flex-wrap: wrap;
@@ -149,7 +150,7 @@
   .site-footer-row { flex-direction: column; align-items: flex-start; }
 }
 /* On phones up to 480 px Log in is a little smaller and keeps at least 12 px from the logo, so
-   the logo, as tall as 9robots.ai's, and Log in share the first row down to 320 px. */
+   the logo and Log in share the first row down to 320 px. */
 @media (max-width: 480px) {
   .masthead-logo { margin-right: 12px; }
   .login-button { padding: 6px 12px; font-size: 15px; }

@@ -317,15 +317,14 @@ def test_lockfile_matches_the_manifest():
     assert root.get("devDependencies") == pkg.get("devDependencies")
 
 
-# --- the masthead logo (REQ-593, amended 2026-11-06) ---
-# The masthead shows the designer's TestRobin logo (public/img/logo.png), only scaled, so that its icon has the
-# share and place of the icon in 9robots.ai's logo image (/img/9robots-logo.png, 4535 x 982: rows 29 to 971 at
-# half coverage, 943/982 of the height from 29/982). In the 43 px box (39 px below 768 px) the icon is as tall as
-# 9robots.ai's, and the word keeps the designer's proportions, smaller than "9robots".
+# --- the masthead logo (REQ-593, amended 2026-11-07) ---
+# The masthead shows the designer's TestRobin logo (public/img/logo.png) unchanged, sized by its word: "TestRobin" is
+# as tall as "GlassHood" in glasshood.ai's masthead. GlassHood's masthead image (glasshood-logo-nav.png, 581 x 132)
+# has its word on rows 35 to 95 at half coverage, 61/132 of its height, in a 43 px box (39 px below 768 px): the
+# word is 19.87 px tall (18.02 px). The cube keeps the designer's proportions, so it is taller than GlassHood's icon.
 
-_NAV_LOGO = _W / "public/img/logo-nav.png"
 _DESIGNER_LOGO = _W / "public/img/logo.png"
-_NINEROBOTS_ICON, _NINEROBOTS_ICON_TOP = 943 / 982, 29 / 982
+_GLASSHOOD_WORD_PX = {"desktop": 61 / 132 * 43, "phone": 61 / 132 * 39}
 
 
 def _png_rgba_rows(path):
@@ -381,31 +380,27 @@ def _logo_rows(path):
     return width, height, (icon[0], icon[-1]), (word[0], word[-1])
 
 
-def test_the_masthead_shows_the_designers_logo_with_its_icon_as_tall_as_9robots_ai_and_never_faded():
-    # The box is 43 px (39 px below 768 px), as on glasshood.ai; the image is the designer's logo, scaled so its
-    # icon has 9robots.ai's share and place; neither the masthead nor the footer logo is faded or changes when
-    # pointed at. Home, Contact and the architecture page use the same image.
+def test_the_masthead_shows_the_designers_logo_sized_by_its_word_and_never_faded():
+    # The box is 65 px (59 px below 768 px), so that the word is as tall as GlassHood's on glasshood.ai; the image is
+    # the designer's logo itself; neither the masthead nor the footer logo is faded or changes when pointed at. Home,
+    # Contact and the architecture page use the same image, and the old cut (logo-nav.png) is gone.
     css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
-    assert ".masthead-logo img { display: block; height: 43px; width: auto; }" in css
-    assert ".masthead-logo { margin-right: 24px; } .masthead-logo img { height: 39px; }" in css
+    assert ".masthead-logo img { display: block; height: 65px; width: auto; }" in css
+    assert ".masthead-logo { margin-right: 24px; } .masthead-logo img { height: 59px; }" in css
     rules = re.findall(r"([^{}]+)\{([^{}]*)\}", css)
     logo_rules = [(sel.strip(), body) for sel, body in rules if "masthead-logo" in sel or "site-footer-brand" in sel]
     assert logo_rules and all("opacity" not in body for _, body in logo_rules)
     assert not any(":hover" in sel for sel, _ in logo_rules)
-    assert '<img src="/img/logo-nav.png" alt="TestRobin" width={357} height={132} />' in _read("components/SiteNav.tsx")
-    assert 'class="masthead-logo"><img src="/img/logo-nav.png" alt="TestRobin" width="357" height="132"></a>' in _read("public/architecture/index.html")
-    width, height, icon, word = _logo_rows(_NAV_LOGO)
-    assert (width, height) == (357, 132)
-    ih = icon[1] - icon[0] + 1
-    assert abs(ih / height - _NINEROBOTS_ICON) < 0.005, f"the icon fills {ih / height:.4f} of the logo, 9robots.ai's {_NINEROBOTS_ICON:.4f}"
-    assert abs(icon[0] / height - _NINEROBOTS_ICON_TOP) < 0.005, "the icon starts where 9robots.ai's does"
-    # The designer's proportions: the word's height and place against the icon, and the logo's width.
-    dw, dh, dicon, dword = _logo_rows(_DESIGNER_LOGO)
-    dih = dicon[1] - dicon[0] + 1
-    assert abs((word[1] - word[0] + 1) / ih - (dword[1] - dword[0] + 1) / dih) < 0.01, "the word keeps the designer's height"
-    assert abs((word[0] - icon[0]) / ih - (dword[0] - dicon[0]) / dih) < 0.01, "the word keeps the designer's place"
-    assert abs((width / ih) / (dw / dih) - 1) < 0.01, "the logo is neither stretched nor squeezed"
-
+    assert '<img src="/img/logo.png" alt="TestRobin" width={1146} height={416} />' in _read("components/SiteNav.tsx")
+    assert 'class="masthead-logo"><img src="/img/logo.png" alt="TestRobin" width="1146" height="416"></a>' in _read("public/architecture/index.html")
+    assert not (_W / "public/img/logo-nav.png").exists()
+    width, height, icon, word = _logo_rows(_DESIGNER_LOGO)
+    assert (width, height) == (1146, 416)
+    share = (word[1] - word[0] + 1) / height
+    for box, key in ((65, "desktop"), (59, "phone")):
+        assert abs(share * box - _GLASSHOOD_WORD_PX[key]) < 0.3, f"{key}: TestRobin's word {share * box:.2f} px, GlassHood's {_GLASSHOOD_WORD_PX[key]:.2f} px"
+    # The cube is the taller part, as in the designer's logo: it runs almost the full height of the image.
+    assert (icon[1] - icon[0] + 1) / height > 0.97
 
 def test_no_wash_and_blue_when_pointed_at():
     # REQ-593, second amendment of 2026-11-05, points 3 and 5 (as on glasshood.ai): no colour wash behind
