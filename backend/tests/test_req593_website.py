@@ -416,47 +416,49 @@ def test_no_wash_and_blue_when_pointed_at():
     assert re.search(r"\.pd-card-overlay-text\{[^}]*background:var\(--blue\)", arch)
 
 
-_HOW_IT_WORKS_PARTS = {  # Home's cards until 2026-11-06, now the parts of How it works
-    "vision": "The agent works from the rendered screenshot, the same pixels a human sees, and locates elements by sight, "
-              "not by CSS or XPath selectors, IDs or DOM queries. A refactor that renames a class, reshuffles the markup or "
-              "swaps a component framework is therefore far less likely to break a test: the test was never bound to the "
-              "markup. Locating happens on a two-level grid: the model first names a cell of a grid drawn over the "
-              "screenshot, then picks the precise spot on a finer grid over that cell. It is built for the hardest case, a "
-              "dense matrix form of checkboxes.",
-    "plain-english": "Tests are written in plain English, and a compiler turns the natural-language steps into structured, "
-                     "executable steps. Steps name a value and a target (“Click Rarely for the DCA question”), never a "
-                     "position, so a test survives columns being added or reordered. Each step runs in a two-phase loop: act "
-                     "(find the target, then click, type or select), then verify that the page changed as intended. The "
-                     "agent never advances on an unverified step; a step that did not take effect fails.",
-    "evidence": "Every run produces a tamper-evident, step-by-step GxP evidence report as a PDF, sealed with SHA-256 and "
-                "aligned to ALCOA+. A run streams from memory while it executes and is written through to PostgreSQL: runs, "
-                "steps, traces and the evidence record. A finished run's evidence is durable and can be reopened; the live "
-                "view and the permanent record are the same data, captured once.",
-}
-_HOW_IT_WORKS_TITLES = {"vision": "Vision-only execution", "plain-english": "Plain English in, qualified report out",
-                        "evidence": "Evidence built for regulated teams"}
+# REQ-593, third amendment of 2026-11-07: Home is the short version, in the words of the product deck "9robots Overview and
+# Products" of 2026-11-07; the longer texts are on 9robots.ai's TestRobin page.
+_PAIN_POINTS = [
+    "Testers and Quality are overloaded when AI can do 50–90% of manual testing and evidence collection currently done by human testers.",
+    "Regression testing needs to be executed in hours after an outage while human testing takes days to weeks.",
+    "Minor UI changes and internal UI ID changes (for example Angular problem) create script maintenance effort for non-AI-based test automation.",
+]
+_HOW_IT_WORKS_POINTS = [
+    "Test cases are written in plain language, with no scripts or selectors to maintain.",
+    "An AI agent runs them in a real browser, reading the screen like a person and choosing each next step.",
+    "It also flags what a script would miss: unexpected popups, error banners, layout problems.",
+    "Every action is recorded as it runs: screenshot, timestamp and cryptographic hash.",
+    "Each run produces a step-by-step evidence report.",
+]
 
-# REQ-593, fourth amendment of 2026-11-06: Home answers what TestRobin is, the problem it solves and how it works,
-# in the wording approved on 2026-11-06.
+# REQ-593, fourth amendment of 2026-11-06, and third amendment of 2026-11-07: Home answers what TestRobin is, the pain
+# it solves and how it works; the cards' texts are the deck's (How it works keeps its card text, What it is its section).
 _HOME_CARDS = {
     "what-it-is": ("What it is",
-                   "AI test execution that reads your test cases, navigates your systems, and produces ALCOA+ audit-ready evidence — without code.",
+                   "AI UI vision-only and AI API test execution from test cases written in plain language.",
                    "TestRobin reads your test case, written in plain language. An AI agent then works through your application the way a "
                    "person would: no selectors, no modelling project, no code. It finds each control by what it is, not by where it sits in "
                    "the page's code, so a test keeps working when the interface changes. Every step becomes evidence as it happens — the "
                    "screenshot, the timestamp and a cryptographic seal — not a recording made afterwards."),
-    "the-problem": ("The problem it solves",
-                    "Selector-based tests break on every UI change. Testers spend 20% of their time on screenshots and evidence write-ups instead of testing.",
-                    "Selector-based test suites break the moment a user interface changes, and regulated interfaces change constantly. Even "
-                    "when tests pass, testers spend roughly 20% of their time on screenshots, timestamps and evidence write-ups for "
-                    "qualification runs: clerical work, not testing. TestRobin survives layout, label and selector changes, captures the "
-                    "evidence while the test runs, and notices what a script would never check — unexpected popups, error banners, "
-                    "performance anomalies, layout regressions — even on steps that technically passed."),
+    "the-problem": ("The pain it solves", _PAIN_POINTS[0], None),
     "how-it-works": ("How it works",
                      "A vision-only agent runs plain-English steps in a real browser, verifies each step before moving on, and seals every run as an evidence report.",
                      None),
 }
 
+
+
+def test_the_hero_shows_live_demo_and_see_the_architecture_as_on_glasshood_ai():
+    # REQ-593, second amendment of 2026-11-07 (and REQ-598 clause 1): glasshood.ai's two hero buttons, in its order;
+    # Log in stays in the masthead alone.
+    page = _read("app/page.tsx")
+    start = page.index('<section className="hero">')
+    hero = page[start:page.index("</section>", start)]
+    buttons = re.findall(r'<a href="([^"]+)" className="button">\s*([^<]+?)\s*</a>', hero)
+    assert buttons == [("https://app.testrobin.ai/demo", "Live demo &rarr;"), ("/architecture/", "See the architecture &rarr;")]
+    assert "Log in" not in hero
+    nav = _read("components/SiteNav.tsx")
+    assert "Log in" in nav and "Live demo" not in nav and "app.testrobin.ai/demo" not in nav
 
 def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
     # Each card can be clicked as a whole; it then shows the sections further down on Home and scrolls to its own,
@@ -469,13 +471,19 @@ def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
         assert f'title: "{title}",' in page and f"text: {json.dumps(text, ensure_ascii=False)}," in page, cid
         if detail:
             assert f"detail: {json.dumps(detail, ensure_ascii=False)}," in page, cid
+    pain = page[page.index('id: "the-problem"'):page.index('id: "how-it-works"')]
+    assert re.findall(r'<li>\{(".*?")\}</li>', pain) == [json.dumps(x, ensure_ascii=False) for x in _PAIN_POINTS]
     how = page[page.index('id: "how-it-works"'):]
-    for key, detail in _HOW_IT_WORKS_PARTS.items():
-        assert f"<h3>{_HOW_IT_WORKS_TITLES[key]}</h3>" in how and f"<p>{{{json.dumps(detail, ensure_ascii=False)}}}</p>" in how, key
+    assert re.findall(r'<li>\{(".*?")\}</li>', how) == [json.dumps(x, ensure_ascii=False) for x in _HOW_IT_WORKS_POINTS]
+    assert "<h3>" not in how
+    # The hero is the deck's title; the cards carry no icon.
+    assert '<span className="hero-title-first">AI test execution</span>{" "}' in page
+    assert '<span className="hero-title-rest">with evidence captured as it runs.</span>' in page
+    assert "icon(" not in page and "pd-card-icon" not in page
     assert '<a href="/architecture/" className="button">' in how and "See the architecture &rarr;" in how
     assert "Where we are today" not in page
     cards = _read("components/HomeCards.tsx")
-    assert cards.startswith('"use client";')
+    assert cards.startswith('"use client";') and "icon" not in cards
     assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen(true);" in cards
     assert 'scrollIntoView({ behavior: "smooth", block: "start" })' in cards
     assert '<div className="home-details" hidden={!open}>' in cards and "Click to read the section &rarr;" in cards
@@ -484,6 +492,10 @@ def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
     assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
     assert re.search(r"\.feature-overlay-text \{[^}]*background: var\(--blue\);", css)
     assert '.feature-link .feature-text::after { content: "Click to read the section →";' in css
+    # glasshood.ai's text smoothing and its rules for the sections' lists (REQ-593, third amendment of 2026-11-07).
+    assert "body { -webkit-font-smoothing: antialiased; }" in css
+    assert ".home-detail ul { margin: 0; padding-left: 24px; max-width: 760px; list-style: disc; }" in css
+    assert ".home-detail li { font-size: 19px; line-height: 1.55; color: var(--sub); } .home-detail li + li { margin-top: 8px; }" in css
 
 
 def test_the_architecture_pages_implementation_rows_fit_a_phone():
