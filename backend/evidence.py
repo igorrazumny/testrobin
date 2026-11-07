@@ -45,7 +45,10 @@ class StepEvidence:
                  "before_screenshot", "after_screenshot", "marker_screenshot",
                  "before_dom_summary", "after_dom_summary",
                  "started_at", "finished_at",
-                 "screenshot_hashes", "hitl_intervention", "step_summary")
+                 "screenshot_hashes", "hitl_intervention", "step_summary",
+                 # REQ-573 (amended 2026-11-07): what the pictures are and how the step was judged
+                 "before_at", "after_at", "actions", "capture_semantics", "missing", "not_run",
+                 "verification_method", "tool_args", "actions_done")
 
     def __init__(self, step_number: int):
         self.step_number = step_number
@@ -75,6 +78,20 @@ class StepEvidence:
         # REQ-582: the agent's own per-step observation from done(summary="what happened").
         # Audit-grade input for the run-level execution-summary narrative.
         self.step_summary = ""
+        # REQ-573 (amended 2026-11-07). capture_semantics 2: before_screenshot is the page before
+        # the step's first action and after_screenshot the page the result was assessed on, each
+        # with its capture time; actions is the step's page-action count (0: a checking step);
+        # missing says why a picture is absent; not_run marks a padded step. None (older records):
+        # the single picture under before_screenshot is in fact the state after the step.
+        self.before_at = None
+        self.after_at = None
+        self.actions = None
+        self.capture_semantics = None
+        self.missing = None
+        self.not_run = False
+        self.verification_method = ""   # REQ-036's closed set, as the engine recorded it
+        self.tool_args = None           # the arguments of the call that closed the step (done/stuck)
+        self.actions_done = []          # the page actions the step made, in order: tool, args, result, at
 
     def to_dict(self) -> dict:
         return {
@@ -97,6 +114,15 @@ class StepEvidence:
             "screenshot_hashes": self.screenshot_hashes,
             "hitl_intervention": self.hitl_intervention,
             "step_summary": self.step_summary,
+            "before_at": self.before_at,
+            "after_at": self.after_at,
+            "actions": self.actions,
+            "capture_semantics": self.capture_semantics,
+            "missing": self.missing,
+            "not_run": self.not_run,
+            "verification_method": self.verification_method,
+            "tool_args": self.tool_args,
+            "actions_done": self.actions_done,
         }
 
 
@@ -141,11 +167,21 @@ class EvidenceRecord:
         status = result_data.get("status", "unknown")
         ev.actual_status = status
         ev.error = result_data.get("error")
+        ev.verification_method = result_data.get("verification_method") or ""
+        ev.tool_args = result_data.get("args")
 
         # Extract evidence from extension response
-        evidence = result_data.get("evidence", {})
+        evidence = result_data.get("evidence", {}) or {}
         ev.before_screenshot = evidence.get("before_screenshot")
         ev.after_screenshot = evidence.get("after_screenshot")
+        # REQ-573 (amended 2026-11-07): the pictures' times and meaning, when the engine recorded them
+        ev.before_at = evidence.get("before_at")
+        ev.after_at = evidence.get("after_at")
+        ev.actions = evidence.get("actions")
+        ev.capture_semantics = evidence.get("capture_semantics")
+        ev.missing = evidence.get("missing")
+        ev.not_run = bool(evidence.get("not_run"))
+        ev.actions_done = list(evidence.get("actions_done") or [])
         # REQ-420: marker_screenshot — preferred source is REQ-052's live
         # marker-visible screenshot (set by orchestrator from
         # cr["last_screenshot_b64"]); falls back to REQ-049's synthetic

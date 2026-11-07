@@ -877,6 +877,9 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             "finished_at": result.finished_at,
             # REQ-582: route the agent's per-step done(summary) observation into the evidence.
             "step_summary": (result.result_data or {}).get("step_summary", ""),
+            # REQ-573 (amended 2026-11-07): how the step was judged and what the engine did
+            "verification_method": (result.result_data or {}).get("verification_method", ""),
+            "args": (result.result_data or {}).get("args"),
         }
         # Preserve extension evidence (screenshots, DOM) if available
         if result.result_data:
