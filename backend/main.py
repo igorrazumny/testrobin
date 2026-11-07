@@ -42,6 +42,7 @@ logger.info("REQ-538 testrobin logger initialized at INFO with direct stderr han
 
 from backend.brainstorm import ask_brainstorm
 from backend.grounding import vision_locate
+from backend import execution_config  # REQ-573: the execution-configuration id the report names
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
 from backend.gap_analysis import analyze_gaps
@@ -91,6 +92,8 @@ _version_file = Path(__file__).resolve().parent.parent / "VERSION"
 APP_VERSION = _version_file.read_text().strip() if _version_file.exists() else "dev"
 
 app = FastAPI(title="RunRobin", version=APP_VERSION)
+# REQ-573 (amended 2026-11-07): the log resolves the execution-configuration id a report names.
+logger.info("%s", execution_config.startup_line())
 
 # CORS — allow dashboard and extension origins
 ALLOWED_ORIGINS = os.getenv(
@@ -838,6 +841,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     # Load compiled application context from DB if available
     app_context = ""
+    app_name = app_url_known = ""  # REQ-573: the application under test, for the report's first page
     if req.app_id:
         from backend.db import use_db, get_db
         if use_db():
@@ -847,6 +851,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 _app = get_application(_db, user.org_id, req.app_id)
                 if _app and _app.compiled_context:
                     app_context = _app.compiled_context
+                if _app:
+                    app_name, app_url_known = _app.name or "", _app.url or ""
             finally:
                 _db.close()
 
@@ -862,7 +868,16 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     # Create evidence record so /reports/{run_id} works
     title = req.title or f"Run {run_id[:8]}"
     source_file = req.source_file or "api"
-    record = EvidenceRecord(run_id=run_id, title=title, source_file=source_file)
+    # REQ-573 (amended 2026-11-07): the record knows who initiated the run, what executes it (TestRobin's
+    # version and this process's execution configuration), the script as run and the application under test.
+    record = EvidenceRecord(run_id=run_id, title=title, source_file=source_file,
+                            initiated_by=getattr(user, "email", "") or "",
+                            mode="headless" if req.headless else "extension",
+                            config_id=execution_config.config_id(), testrobin_version=APP_VERSION,
+                            script_text=req.script_text or "", app_name=app_name,
+                            app_url=req.app_url or app_url_known)
+    if not req.headless:
+        record.browser = "the user's browser (TestRobin extension)"
     active_evidence[run_id] = record
 
     def _on_step_complete(step, result):
@@ -989,6 +1004,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             if driver is not None:
                 try:
                     await driver.start()
+                    # REQ-573: the browser the report names (a stand-in driver may not describe itself)
+                    record.browser = getattr(driver, "describe", lambda: "TestRobin's own browser (headless)")()
                 except Exception as _start_exc:  # noqa: BLE001
                     # start() failure is ASYNC here (start_run already
                     # returned "started"). Mark the run ABORTED so the client/DB
@@ -1090,7 +1107,11 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
             run = ExecutionRun(run_id=child_id, session_id=req.session_id,
                                steps=tc["steps"], app_url=req.app_url,
                                org_id=user.org_id)
-            record = EvidenceRecord(run_id=child_id, title=tc["title"], source_file="batch")
+            record = EvidenceRecord(run_id=child_id, title=tc["title"], source_file="batch",
+                                    initiated_by=getattr(user, "email", "") or "", mode="extension",
+                                    config_id=execution_config.config_id(), testrobin_version=APP_VERSION,
+                                    app_url=req.app_url or "")
+            record.browser = "the user's browser (TestRobin extension)"
             active_evidence[child_id] = record
             try:
                 await execute_run(run, _safe_send, queue)

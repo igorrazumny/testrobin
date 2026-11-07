@@ -129,13 +129,26 @@ class StepEvidence:
 class EvidenceRecord:
     """Full evidence record for a test execution run."""
 
-    def __init__(self, run_id: str, title: str, source_file: str):
+    def __init__(self, run_id: str, title: str, source_file: str, initiated_by: str = "",
+                 mode: str = "", config_id: str = "", testrobin_version: str = "", script_text: str = "",
+                 app_name: str = "", app_url: str = ""):
         self.run_id = run_id
         self.title = title
         self.source_file = source_file
         self.created_at = time.time()
         self.finished_at = None
-        self.executed_by = "TestRobin Agent v0.1.0"
+        # REQ-573 (amended 2026-11-07), clause 1: who initiated the run and what executed it. A value
+        # the caller did not record stays "" and the report prints "Not recorded".
+        self.initiated_by = initiated_by
+        self.mode = mode                      # "headless" (TestRobin's browser) or "extension" (the user's)
+        self.browser = ""                     # set once the browser is up, e.g. "Chromium 141.0, 1280x1024"
+        self.config_id = config_id            # backend.execution_config.config_id() of this process
+        self.testrobin_version = testrobin_version
+        self.script_text = script_text        # the script as run; its digest is the test case's revision
+        self.app_name = app_name
+        self.app_url = app_url
+        self.executed_by = (f"TestRobin automation, version {testrobin_version or 'dev'}"
+                            + (f", configuration {config_id}" if config_id else ""))
         self.steps: list[StepEvidence] = []
         self.overall_status = "pending"
         # REQ-582: a verbal overview of the WHOLE test set for the PDF Execution Summary.
@@ -354,6 +367,14 @@ class EvidenceRecord:
             "title": self.title,
             "source_file": self.source_file,
             "executed_by": self.executed_by,
+            "initiated_by": self.initiated_by,
+            "mode": self.mode,
+            "browser": self.browser,
+            "config_id": self.config_id,
+            "testrobin_version": self.testrobin_version,
+            "script_sha256": hashlib.sha256((self.script_text or "").encode("utf-8")).hexdigest() if self.script_text else "",
+            "app_name": self.app_name,
+            "app_url": self.app_url,
             "created_at": self.created_at,
             "finished_at": self.finished_at,
             "overall_status": self.overall_status,

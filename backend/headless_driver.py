@@ -288,6 +288,11 @@ class HeadlessDriver:
                     self.run_id, self.vw, self.vh)
         return self
 
+    def describe(self):
+        """REQ-573 (amended 2026-11-07): the browser as the evidence report names it."""
+        version = getattr(self._browser, "version", None) or "unknown version"
+        return f"Chromium {version}, viewport {self.vw}x{self.vh}"
+
     async def stop(self):
         try:
             await self._stop()
