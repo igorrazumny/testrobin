@@ -87,7 +87,7 @@ def test_an_acting_step_records_before_and_after_with_their_times(monkeypatch):
     assert ev["after_screenshot"] == f"data:image/png;base64,{TYPED}" and ev["after_at"] == 103.5
     assert (ev["actions"], ev["capture_semantics"]) == (1, 2) and "missing" not in ev and "not_run" not in ev
     assert rd["verification_method"] == "agent_done_pass"
-    assert [(d["tool"], d["args"]["text"], d["result"]) for d in ev["actions_done"]] == [("type_text", "hello", "done")]
+    assert [(d["tool"], d["args"]["text_chars"], d["result"]) for d in ev["actions_done"]] == [("type_text", 5, "done")]  # never the text
     assert ev["actions_done"][0]["at"] >= 0
     assert ev["marker_screenshot"].startswith("data:image/png;base64,")  # drawn on the page the AI aimed on
     assert run.status == RunStatus.COMPLETED

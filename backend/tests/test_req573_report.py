@@ -125,7 +125,7 @@ def test_pictures_carry_their_true_labels_and_a_missing_one_is_stated():
     assert f"Before - captured {ISO(T0 + 0.2)}:" in text and f"After - captured {ISO(T0 + 2.9)}:" in text
     assert f"Checked - captured {ISO(T0 + 3.3)}:" in text
     assert "no After picture: the browser returned no screenshot after click" in text
-    assert "After (recorded before 2026-11-07 as the step's only picture; no Before picture exists):" in text
+    assert report.LEGACY_SINGLE + ":" in text
     assert text.count("Target overlay, derived image: where TestRobin aimed") == 1  # step 3 only, not the passed step 1
     assert "Not run: the step was not executed, so there is no evidence of it." in text
     assert "What TestRobin did type_text (5 characters typed) at (5, 7) -> done" in text  # never the text itself (clause 7)
@@ -135,7 +135,7 @@ def test_pictures_carry_their_true_labels_and_a_missing_one_is_stated():
 
 def test_a_caption_is_never_parted_from_its_picture():
     data, doc = _pdf(_record())
-    captions = ("Before - captured", "After - captured", "Checked - captured", "Target overlay", "After (recorded before")
+    captions = ("Before - captured", "After - captured", "Checked - captured", "Target overlay", "After (legacy record")
     seen = 0
     for page in doc.pages:
         images = page.images
@@ -190,4 +190,4 @@ def test_an_older_record_still_renders_with_not_recorded_fields():
     text = _text(doc)
     assert "Initiated by Not recorded" in text and "Browser Not recorded" in text and "PASSED" in text
     assert "Evidence state incomplete, review required" in text  # an older run's single picture is not a Before/After pair
-    assert "recorded before 2026-11-07 as the step's only picture" in text
+    assert report.LEGACY_SINGLE in text

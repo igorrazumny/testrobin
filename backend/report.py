@@ -36,7 +36,9 @@ TEXT_W = 190              # mm between the margins
 BOTTOM = 297 - 22         # mm, the last line a block may end on (the footer is below)
 MAX_PICTURE_H = 236       # mm, the tallest picture that fits one page below the header with its caption and hash line
 DEMO_EMAIL = "demo@testrobin.ai"
-CHANGE_DATE = "2026-11-07"
+# An older record carries no capture metadata; the report says what it has and nothing about when (clause 4)
+LEGACY_NOTE = "legacy capture metadata; capture times not recorded"
+LEGACY_SINGLE = "After (legacy record with one picture, kept as the state after the step; no Before picture exists)"
 
 # clause 3: the vocabulary; (word, colour)
 PASSED, FAILED, ERROR, NOT_RUN, INCONCLUSIVE = "Passed", "Failed", "Execution error", "Not run", "Inconclusive"
@@ -128,11 +130,15 @@ def observed(step):
     return "Not recorded"
 
 
+def _one_line(text, limit):
+    """Clause 2 and 5: a bounded reference for the ledger and the exceptions; the step's section has the full text."""
+    first = next((l.strip() for l in (text or "").splitlines() if l.strip()), text or "")
+    return first if len(first) <= limit else first[:limit - 3].rstrip() + "..."
+
+
 def observed_line(step, limit=160):
     """Clause 2: the ledger carries the observation in one line; the step's section has the full text."""
-    full = observed(step)
-    first = next((l.strip() for l in full.splitlines() if l.strip()), full)
-    return first if len(first) <= limit else first[:limit - 3].rstrip() + "..."
+    return _one_line(observed(step), limit)
 
 
 def did(step):
@@ -168,14 +174,12 @@ def pictures(step):
     acts = getattr(step, "actions", None)
     out = []
     if legacy:  # an older record: what it has is shown as it is, and what is unknown is said to be unknown
-        note = f"recorded before {CHANGE_DATE}; capture times not recorded"
         if step.before_screenshot and step.after_screenshot:
-            return [(f"Before ({note})", step.before_screenshot, None), (f"After ({note})", step.after_screenshot, None)]
+            return [(f"Before ({LEGACY_NOTE})", step.before_screenshot, None), (f"After ({LEGACY_NOTE})", step.after_screenshot, None)]
         if step.before_screenshot:  # the engine of that time kept its one post-action picture under this slot
-            return [(f"After (recorded before {CHANGE_DATE} as the step's only picture; no Before picture exists)",
-                     step.before_screenshot, None)]
+            return [(LEGACY_SINGLE, step.before_screenshot, None)]
         if step.after_screenshot:
-            return [(f"After ({note}; no Before picture exists)", step.after_screenshot, None)]
+            return [(f"After ({LEGACY_NOTE}; no Before picture exists)", step.after_screenshot, None)]
         return [("After", None, "no picture was recorded")]
     if acts == 0:
         out.append(("Checked" + (f" - captured {_iso(step.before_at)}" if step.before_at else ""),
@@ -431,8 +435,8 @@ def _summary_page(pdf, record, step_pages):
     if not exceptions:
         pdf.cell(0, 6, "None.", new_x="LMARGIN", new_y="NEXT")
     for s in exceptions:
-        pdf.multi_cell(0, 5, _s(f"E-{s.step_number}: step {s.step_number}, \"{s.user_text or s.intent}\"; "
-                                f"criterion: {criterion(s)}; observed: {observed_line(s)}; result: {result_word(s)}."),
+        pdf.multi_cell(0, 5, _s(f"E-{s.step_number}: step {s.step_number}, \"{_one_line(s.user_text or s.intent, 120)}\"; "
+                                f"criterion: {_one_line(criterion(s), 120)}; observed: {observed_line(s)}; result: {result_word(s)}."),
                        new_x="LMARGIN", new_y="NEXT")
     pdf.ln(3)
     pdf.set_font(_F, "B", 11)
@@ -464,8 +468,9 @@ def _ledger(pdf, record, step_pages):
     for s in record.steps:
         word = result_word(s)
         page = step_pages.get(s.step_number)
-        cells = [str(s.step_number), s.user_text or s.intent or "", criterion(s), observed_line(s), word,
-                 method_words(s), _clock(s.finished_at or s.started_at), f"p. {page}" if page else "p. --"]
+        cells = [str(s.step_number), _one_line(s.user_text or s.intent or "", 120), _one_line(criterion(s), 120),
+                 observed_line(s), word, method_words(s), _clock(s.finished_at or s.started_at),
+                 f"p. {page}" if page else "p. --"]  # bounded references: a row always fits one page (clause 5)
         pdf.set_font(_F, "", fs)
         n = max(max(1, len(pdf.multi_cell(w, lh, _s(text), dry_run=True, output="LINES")))
                 for (_, w), text in zip(cols, cells))
@@ -492,7 +497,8 @@ def _ledger(pdf, record, step_pages):
             x += w
     pdf.set_font(_F, "", 7)
     pdf.set_text_color(90, 90, 90)
-    pdf.cell(0, 5, "Observations are shown in one line here; each step's section has the full text.", new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 5, "Instruction, criterion and observation are shown in one line here; each step's section has the full text.",
+             new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(0, 0, 0)
 
 

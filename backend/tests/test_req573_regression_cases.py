@@ -144,7 +144,7 @@ def test_the_ledger_carries_the_observation_in_one_line_and_the_step_the_full_te
     assert len(line) == 160 and line.endswith("...") and "END-OF-OBSERVATION" not in line
     pages = _pages(rec)
     summary_page = next(t for t, _ in pages if "Execution ledger" in t)  # exceptions and ledger: one line each
-    assert "END-OF-OBSERVATION" not in summary_page and "Observations are shown in one line here" in summary_page
+    assert "END-OF-OBSERVATION" not in summary_page and "shown in one line here" in summary_page
     assert summary_page.count("...") >= 2  # the exception entry and the ledger row both end the line honestly
     assert any("END-OF-OBSERVATION" in t and "Step 1:" in t for t, _ in pages)  # the full text in the step's section
 
@@ -175,10 +175,10 @@ def test_unknown_history_reads_not_recorded_and_an_older_pair_keeps_both_picture
                     {"status": "done", "started_at": T0 + 1, "finished_at": T0 + 2, "evidence": {"before_screenshot": _url("green")}})])
     assert rec.steps[0].actions_done is None and report.did(rec.steps[0]) == "Not recorded"
     captions = [c for c, shot, _ in report.pictures(rec.steps[0])]
-    assert captions == ["Before (recorded before 2026-11-07; capture times not recorded)",
-                        "After (recorded before 2026-11-07; capture times not recorded)"]
+    assert captions == [f"Before ({report.LEGACY_NOTE})",
+                        f"After ({report.LEGACY_NOTE})"]
     assert [c for c, _, _ in report.pictures(rec.steps[1])] == [
-        "After (recorded before 2026-11-07 as the step's only picture; no Before picture exists)"]
+        report.LEGACY_SINGLE]
     assert report.criterion(rec.steps[0]) == "The page opens (source not recorded)"
     text = _text(rec)
     assert "What TestRobin did Not recorded" in text and "no page action" not in text
@@ -208,3 +208,54 @@ def test_the_empty_record_is_an_execution_error_with_incomplete_evidence():
     assert report.outcome(rec) == "EXECUTION ERROR" and report.evidence_state(rec) == "incomplete, review required"
     text = _text(rec)
     assert "No step was executed: the run ended before its first step." in text and "EXECUTION ERROR" in text
+
+
+def test_typed_text_never_leaves_the_engine_in_any_record(monkeypatch):
+    """The engine's own result dict (the run's results, their stream, the traces, GET /runs/<id>) carried the
+    raw action list; the redaction now happens where the action is recorded."""
+    import asyncio
+    import httpx
+    from backend import main
+    typed_value = "Tr0ub4dor&3-run-response"
+    _harness(monkeypatch, replies=[_tool("type_text", json.dumps({"x": 5, "y": 5, "text": typed_value})),
+                                   _tool("done", '{"result": "pass", "summary": "entered the value"}')],
+             captures=[_cap(EMPTY, 1.0), _cap(TYPED, 2.0)])
+    run = _run(["Enter the value from the approved account into the field"])
+    assert typed_value not in json.dumps(run.to_dict())
+    assert run.results[0].result_data["evidence"]["actions_done"][0]["args"] == {"x": 5, "y": 5, "text_chars": len(typed_value)}
+    main.active_runs[run.run_id] = run
+    try:
+        async def go():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://t") as c:
+                return await c.get(f"/runs/{run.run_id}")
+        r = asyncio.run(go())
+    finally:
+        main.active_runs.pop(run.run_id, None)
+    assert r.status_code == 200 and typed_value not in r.text and "text_chars" in r.text
+    # an older caller recording a type_text directly: neither the arguments nor the intent carry the text
+    from backend.orchestrator import ExecutionRun
+    direct = ExecutionRun(run_id="d", session_id="s", steps=[{"step_number": 1, "description": "type"}])
+    ao._record_step(direct, 0, "type_text", {"x": 1, "y": 2, "text": typed_value}, StepStatus.PASSED, None, screenshot_b64=TYPED)
+    assert typed_value not in json.dumps(direct.to_dict()) and direct.results[0].result_data["args"]["text_chars"] == len(typed_value)
+
+
+def test_a_ledger_row_stays_whole_whatever_the_length_of_its_fields():
+    crit = "CRITERION-FIRST " + "Required condition continues. " * 100 + " CRITERION-END"
+    instr = "INSTRUCTION-FIRST " + "and then the next part of the instruction " * 60 + " INSTRUCTION-END"
+    rec = _record([({"step_number": 1, "user_text": instr, "expected_result": crit, "criterion_source": "user"},
+                    {"status": "done", "started_at": T0, "finished_at": T0 + 2, "step_summary": "ok", "verification_method": "agent_done_pass",
+                     "evidence": {"capture_semantics": 2, "actions": 1, "before_screenshot": _url("white"), "before_at": T0,
+                                  "after_screenshot": _url("blue"), "after_at": T0 + 1}})])
+    pages = _pages(rec)
+    ledger = [t for t, _ in pages if "Execution ledger" in t]
+    assert len(ledger) == 1, "the ledger and its row fit one page"
+    assert "INSTRUCTION-FIRST" in ledger[0] and "CRITERION-FIRST" in ledger[0] and "Passed" in ledger[0]
+    assert "CRITERION-END" not in ledger[0] and "INSTRUCTION-END" not in ledger[0]
+    assert any("CRITERION-END" in t for t, _ in pages) and any("INSTRUCTION-END" in t for t, _ in pages)  # the full fields in the step's section
+    assert report._one_line("a\nb", 10) == "a" and report._one_line("x" * 20, 10) == "xxxxxxx..."
+
+
+def test_a_legacy_record_claims_no_capture_date():
+    rec = _record([({"step_number": 1, "user_text": "Open"}, {"status": "done", "evidence": {"before_screenshot": _url("green")}})])
+    captions = [c for c, _, _ in report.pictures(rec.steps[0])]
+    assert captions == [report.LEGACY_SINGLE] and "2026" not in report.LEGACY_SINGLE and "legacy" in report.LEGACY_SINGLE
