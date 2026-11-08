@@ -5,20 +5,19 @@ import { useEffect, useState } from "react";
 // A section is one paragraph (a string) or richer content, such as How it works with its parts and button.
 export type HomeCard = { id: string; title: string; text: string; detail: React.ReactNode };
 
-// Home's cards open their sections further down, as the architecture page's top cards do
-// (REQ-593, second amendment of 2026-11-05): the whole card is a link; clicking it shows the
-// sections and scrolls to the card's own. The sections are in the page from the start, hidden.
+// Home's cards lead to their sections further down (REQ-593, amended 2026-11-08): the whole
+// card is a link; clicking it scrolls to the card's own section. The sections are visible from
+// the start; nothing is hidden until a click.
 export default function HomeCards({ cards }: { cards: HomeCard[] }) {
-  const [open, setOpen] = useState(false);
   const [target, setTarget] = useState<{ id: string; at: number } | null>(null);
 
-  // Scroll once the sections are shown, so the target has its place on the page.
+  // Scroll to the card's section.
   useEffect(() => {
     if (target) document.getElementById(target.id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   }, [target]);
 
   return (
-    <div className={open ? "home-cards open" : "home-cards"}>
+    <div className="home-cards open">
       <section className="site-wrap features" aria-label="What TestRobin does">
         {cards.map((c) => (
           <a
@@ -27,7 +26,6 @@ export default function HomeCards({ cards }: { cards: HomeCard[] }) {
             className="feature feature-link"
             onClick={(e) => {
               e.preventDefault();
-              setOpen(true);
               setTarget({ id: c.id, at: Date.now() });
             }}
           >
@@ -39,7 +37,7 @@ export default function HomeCards({ cards }: { cards: HomeCard[] }) {
           </a>
         ))}
       </section>
-      <div className="home-details" hidden={!open}>
+      <div className="home-details">
         {cards.map((c) => (
           <section key={c.id} id={c.id} className="site-wrap home-detail">
             <h2>{c.title}</h2>

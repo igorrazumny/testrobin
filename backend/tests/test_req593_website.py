@@ -461,8 +461,8 @@ def test_the_hero_shows_live_demo_and_see_the_architecture_as_on_glasshood_ai():
     assert "Log in" in nav and "Live demo" not in nav and "app.testrobin.ai/demo" not in nav
 
 def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
-    # Each card can be clicked as a whole; it then shows the sections further down on Home and scrolls to its own,
-    # as the architecture page's top cards do. How it works restates the architecture page and leads on to it.
+    # Each card can be clicked as a whole; it scrolls to its section further down on Home (the sections are visible
+    # from the start since 2026-11-08). How it works restates the architecture page and leads on to it.
     page = _read("app/page.tsx")
     assert "<HomeCards cards={features} />" in page
     order = [page.index(f'id: "{cid}"') for cid in _HOME_CARDS]
@@ -484,9 +484,9 @@ def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
     assert "Where we are today" not in page
     cards = _read("components/HomeCards.tsx")
     assert cards.startswith('"use client";') and "icon" not in cards
-    assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen(true);" in cards
+    assert 'href={`#${c.id}`}' in cards and "e.preventDefault();" in cards and "setOpen" not in cards
     assert 'scrollIntoView({ behavior: "smooth", block: "start" })' in cards
-    assert '<div className="home-details" hidden={!open}>' in cards and "Click to read the section &rarr;" in cards
+    assert '<div className="home-details">' in cards and "hidden={" not in cards and "Click to read the section &rarr;" in cards
     assert '{typeof c.detail === "string" ? <p>{c.detail}</p> : c.detail}' in cards
     css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css"), flags=re.S).split())
     assert ".feature-link:hover { transform: translateY(-2px); box-shadow: 0 6px 20px rgba(0, 0, 0, 0.06); border-color: var(--blue); }" in css
@@ -548,3 +548,13 @@ def test_the_architecture_page_shows_status_evidence_report_and_api_testing():
     assert "step-by-step evidence report" in arch and "step-by-step evidence record" not in arch
     section = re.search(r'<section class="pd-section" id="api-testing">(.*?)</section>', arch, re.S).group(1)
     assert "<h2>API testing</h2>" in section and "step-by-step evidence report" in section
+
+
+def test_sections_are_visible_on_load():
+    # REQ-593 amended 2026-11-08: hero cards stay as navigation; nothing is hidden until a click.
+    root = Path(__file__).resolve().parents[2] / "website"
+    site_css = (root / "app" / "globals.css").read_text(encoding="utf-8")
+    arch_css = (root / "public" / "architecture" / "styles.css").read_text(encoding="utf-8")
+    block = site_css.split(".pd-hidden-until-reveal {", 1)[1].split("}", 1)[0]
+    assert "display: block" in block and "display: none" not in block
+    assert ".pd-hidden-until-reveal{display:block}" in arch_css and ".pd-hidden-until-reveal{display:none}" not in arch_css
