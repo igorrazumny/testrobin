@@ -46,8 +46,11 @@ function FolderPanel({ request, report, demo, onOpenApplication }) {
     if (!Array.isArray(data.folders)) throw new Error("Folders could not be loaded.");
     setFolders(data.folders);
   }
+  const latestLoad = React.useRef({});
   async function loadCases(id) {
+    const load = latestLoad.current[id] = (latestLoad.current[id] || 0) + 1;
     const data = await json("/folders/" + id + "/cases");
+    if (latestLoad.current[id] !== load) return;  // a newer load started: this older answer may predate a move
     if (!Array.isArray(data.test_cases)) throw new Error("Test cases could not be loaded.");
     setCasesBy(by => ({ ...by, [id]: data.test_cases }));
   }

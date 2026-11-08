@@ -134,6 +134,29 @@ test('a busy browser is a notice with a manual try again, never an alert or an a
   expect(screen.queryByRole('status')).toBeNull();
 });
 
+test('an older, slower load never puts a moved case back in its folder',async()=>{
+  let hold=false, release;
+  const slow=(url,opts)=>{
+    if(hold&&url==='/folders/f1/cases'){
+      hold=false;
+      const stale=cases.filter(c=>c.folder_id==='f1');
+      return new Promise(done=>{release=()=>done({ok:true,status:200,json:()=>Promise.resolve({test_cases:stale})});});
+    }
+    return request(url,opts);
+  };
+  await openMixed({request:vi.fn(slow)});
+  fireEvent.click(screen.getByRole('button',{name:/Mixed/}));
+  await waitFor(()=>expect(screen.queryByText('Case one')).toBeNull());
+  hold=true;
+  fireEvent.click(screen.getByRole('button',{name:/Mixed/}));
+  await screen.findByText('Case one');
+  fireEvent.change(screen.getByLabelText('Move Case one to folder'),{target:{value:'f3'}});
+  await waitFor(()=>expect(screen.queryByText('Case one')).toBeNull());
+  release();
+  await new Promise(r=>setTimeout(r,30));
+  expect(screen.queryByText('Case one')).toBeNull();
+});
+
 test('failed loading is visible instead of an empty successful view',async()=>{
   render(<FolderPanel request={()=>response(503,{detail:'Service unavailable'})} demo={false}/>);
   expect((await screen.findByRole('alert')).textContent).toContain('Service unavailable');
