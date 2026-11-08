@@ -41,7 +41,9 @@ describe('REQ-598 the live demo visitor', () => {
     render(<App />);
     await waitFor(() => expect(screen.getByText('Proprietary solutions')).toBeDefined());
     expect(screen.getByText('Live demo')).toBeDefined();
-    expect(screen.queryByText('New Application')).toBeNull();
+    expect(screen.queryByText('New System')).toBeNull();
+    expect(screen.queryByText('Folders')).toBeNull();
+    expect(screen.queryByText('Systems')).toBeNull();
     expect(screen.queryByText('Edit')).toBeNull();
     expect(screen.queryByText('Delete')).toBeNull();
   });
@@ -60,6 +62,7 @@ describe('REQ-598 the live demo visitor', () => {
       return dbFetch(url);
     });
     render(<App />);
+    fireEvent.click(await screen.findByText('Systems'));
     fireEvent.click(await screen.findByText('Practice shop (Swag Labs)'));
     fireEvent.click(await waitFor(() => { const b = screen.getByText('Execute'); expect(b.disabled).toBe(false); return b; }));
     const notice = await screen.findByRole('status');
@@ -89,12 +92,13 @@ describe('REQ-598 the live demo visitor', () => {
     signedIn('admin');
     globalThis.fetch = vi.fn(dbFetch);
     render(<App />);
-    await waitFor(() => expect(screen.getByText('New Application')).toBeDefined());
+    fireEvent.click(await screen.findByText('Systems'));
+    await waitFor(() => expect(screen.getByText('New System')).toBeDefined());
     expect(screen.queryByText('Live demo')).toBeNull();
     expect(screen.getByText('Delete')).toBeDefined();
     render(<ScriptEditorPanel {...editorProps} />);
     expect(screen.getByDisplayValue('Open https://www.saucedemo.com/').readOnly).toBe(false);
     expect(screen.getByText('Import')).toBeDefined();
-    expect(screen.getByText(/Use my own browser/)).toBeDefined();
+    expect(screen.getAllByText(/Use my own browser/).length).toBeGreaterThan(0);
   });
 });

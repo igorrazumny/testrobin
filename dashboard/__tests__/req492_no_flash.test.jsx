@@ -74,6 +74,7 @@ describe('REQ-492 the gate', () => {
     globalThis.fetch = server();
     const { container } = render(<App />);
     expect(container.textContent).not.toContain('Application A');  // first frame: the loading state only
+    fireEvent.click(await screen.findByText('Systems'));
     await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
     expect(container.textContent).not.toContain(LEFTOVER);
     expect(localStorage.getItem('testrobin.scriptDraft')).toBeNull();
@@ -110,10 +111,11 @@ describe('REQ-492 drafts belong to their application', () => {
     localStorage.setItem('runrobin_token', 'good-token');
     globalThis.fetch = server({ drafts: { 'app-a': { script: 'A-SCRIPT', title: 'A title' } } });
     const { container } = render(<App />);
+    fireEvent.click(await screen.findByText('Systems'));
     await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
     fireEvent.click(screen.getByText('Application A'));
     await waitFor(() => expect(screen.getByDisplayValue('A-SCRIPT')).toBeDefined());
-    fireEvent.click(container.querySelector('.topbar-breadcrumb-prefix'));
+    fireEvent.click(container.querySelector('.path span button'));
     await waitFor(() => expect(screen.getByText('Application B')).toBeDefined());
     fireEvent.click(screen.getByText('Application B'));
     await waitFor(() => expect(calls.some(c => c.url.endsWith('/applications/app-b/draft'))).toBe(true));
@@ -137,6 +139,8 @@ describe('REQ-492 failed answers keep everything shut', () => {
     });
   }
   async function openApp(container, name) {
+    const systems = await waitFor(() => { const b = container.querySelector('.tree-head .link-row button:last-child'); expect(b).toBeTruthy(); return b; });
+    if (!systems.closest('[hidden]')) fireEvent.click(systems);
     await waitFor(() => expect(screen.getByText(name)).toBeDefined());
     fireEvent.click(screen.getByText(name));
   }
@@ -189,7 +193,7 @@ describe('REQ-492 failed answers keep everything shut', () => {
     await waitFor(() => expect(screen.getByDisplayValue('A-SCRIPT')).toBeDefined());
     fireEvent.change(screen.getByDisplayValue('A-SCRIPT'), { target: { value: 'COMMON-DRAFT' } });
     await waitFor(() => expect(calls.some(c => c.method === 'PUT' && c.url.includes('app-a'))).toBe(true), { timeout: 2000 });
-    fireEvent.click(container.querySelector('.topbar-breadcrumb-prefix'));
+    fireEvent.click(container.querySelector('.path span button'));
     await openApp(container, 'Application B');
     await waitFor(() => expect(screen.getByDisplayValue('B-SCRIPT')).toBeDefined());
     fireEvent.change(screen.getByDisplayValue('B-SCRIPT'), { target: { value: 'COMMON-DRAFT' } });
@@ -220,6 +224,7 @@ describe('REQ-492 an edit made while a save is unanswered is saved too', () => {
       return base(url, o);
     });
     const { container } = render(<App />);
+    fireEvent.click(await screen.findByText('Systems'));
     await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
     fireEvent.click(screen.getByText('Application A'));
     await waitFor(() => expect(screen.getByDisplayValue('ORIGINAL')).toBeDefined());
@@ -267,6 +272,7 @@ describe('REQ-492 a later edit is saved whatever happened to an earlier save', (
       return respond(200, {});
     });
     const { container } = render(<App />);
+    fireEvent.click(await screen.findByText('Systems'));
     await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
     fireEvent.click(screen.getByText('Application A'));
     await waitFor(() => expect(screen.getByDisplayValue('ORIGINAL')).toBeDefined());
@@ -275,7 +281,7 @@ describe('REQ-492 a later edit is saved whatever happened to an earlier save', (
     fireEvent.change(screen.getByDisplayValue('FIRST-EDIT'), { target: { value: 'FINAL-EDIT' } });
     await new Promise(r => setTimeout(r, 700));  // FINAL-EDIT has waited past the save delay
     if (leaveForB) {
-      fireEvent.click(container.querySelector('.topbar-breadcrumb-prefix'));
+      fireEvent.click(container.querySelector('.path span button'));
       await waitFor(() => expect(screen.getByText('Application B')).toBeDefined());
       fireEvent.click(screen.getByText('Application B'));
       await waitFor(() => expect(screen.getByDisplayValue('B-SCRIPT')).toBeDefined());
