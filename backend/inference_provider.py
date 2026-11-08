@@ -132,6 +132,20 @@ def _resolve(role: str) -> tuple[dict[str, str], str, str]:
     return cfg, model, api_key
 
 
+REASONING_EFFORTS = ("none", "low", "medium", "high")
+
+
+def reasoning_effort(role: str) -> str | None:
+    """REQ-599: the reasoning effort the deploy set for `role` ({ROLE}_REASONING_EFFORT), or None for the
+    provider's default. A value outside REASONING_EFFORTS raises loudly (No Silent Defaults)."""
+    raw = os.getenv(f"{role.upper()}_REASONING_EFFORT", "").strip().lower()
+    if not raw:
+        return None
+    if raw not in REASONING_EFFORTS:
+        raise RuntimeError(f"REQ-599: {role.upper()}_REASONING_EFFORT={raw!r} is not one of {REASONING_EFFORTS}")
+    return raw
+
+
 def call_chat(
     role: str,
     messages: list[dict[str, Any]],
@@ -177,6 +191,10 @@ def call_chat(
 
     if tools is not None:
         body["tools"] = tools
+
+    effort = reasoning_effort(role)  # REQ-599: only when the deploy set it; unset keeps the provider's default
+    if effort is not None:
+        body["reasoning_effort"] = effort
 
     if is_openai:
         # Prefer max_completion_tokens (new style) when present; otherwise

@@ -11,6 +11,8 @@
 #   --on-demand is still accepted and means the default.
 #   AGENT_PROVIDER / AGENT_MODEL (environment) choose the agent's provider and model.
 #   The default is openai / gpt-5.4; another provider must be given with its model.
+#   AGENT_REASONING_EFFORT / COMPILE_REASONING_EFFORT (environment, REQ-599): none, low, medium or high;
+#   unset leaves the provider's default (the task gets the variable only when it is set).
 # Prerequisite: setup-aws.sh has been run AND the external secrets it lists are set
 # (this script pre-flights both and refuses to deploy if anything is missing).
 set -uo pipefail
@@ -51,6 +53,19 @@ if [ -z "${AGENT_MODEL:-}" ]; then
     || die "AGENT_PROVIDER=${AGENT_PROVIDER} needs AGENT_MODEL as well: there is no default model outside openai"
   AGENT_MODEL=gpt-5.4
 fi
+# REQ-599: the reasoning effort of the agent's and the compiler's calls, only when set (unset keeps the
+# provider's default); a value the backend would refuse stops the deploy before any AWS call.
+EFFORT_ENV=""
+for EFFORT_VAR in AGENT_REASONING_EFFORT COMPILE_REASONING_EFFORT; do
+  EFFORT_VAL="${!EFFORT_VAR:-}"
+  [ -z "$EFFORT_VAL" ] && continue
+  case "$EFFORT_VAL" in
+    none|low|medium|high) ;;
+    *) die "${EFFORT_VAR}=${EFFORT_VAL} is not one of none, low, medium, high" ;;
+  esac
+  EFFORT_ENV="${EFFORT_ENV},
+      {\"name\": \"${EFFORT_VAR}\", \"value\": \"${EFFORT_VAL}\"}"
+done
 # --- end deploy shape ---
 
 # --- provider keys (REQ-597 clause 2) ---
@@ -133,7 +148,7 @@ case "$CP_SET" in
 esac
 # --- end capacity providers ---
 
-echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64, ${CAPACITY}, agent ${AGENT_PROVIDER}/${AGENT_MODEL}) ###"
+echo "### register task def (${CPU} cpu / ${MEM} mb, ARM64, ${CAPACITY}, agent ${AGENT_PROVIDER}/${AGENT_MODEL}, reasoning effort ${AGENT_REASONING_EFFORT:-provider default}) ###"
 EXEC_ARN=$(aws iam get-role --role-name "${PROJECT}-exec-role" --query 'Role.Arn' --output text 2>/dev/null)
 need "$EXEC_ARN" "exec role ${PROJECT}-exec-role not found — run setup-aws.sh"
 P="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}"
@@ -187,7 +202,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "RUNROBIN_USE_DB", "value": "true"},
       {"name": "RUNROBIN_DEV_MODE", "value": "false"},
       {"name": "AGENT_PROVIDER", "value": "${AGENT_PROVIDER}"},
-      {"name": "AGENT_MODEL", "value": "${AGENT_MODEL}"},
+      {"name": "AGENT_MODEL", "value": "${AGENT_MODEL}"}${EFFORT_ENV},
       {"name": "HEADLESS_ENABLED", "value": "true"},
       {"name": "SCREENSHOT_MAX_EDGE", "value": "1280"},
       {"name": "AGENT_MAX_STEP_ITERS", "value": "18"},
