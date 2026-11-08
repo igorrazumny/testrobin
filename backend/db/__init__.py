@@ -84,8 +84,13 @@ def init_db():
     fix). create_all() still runs as a safety net for first-time setups.
     """
     from backend.db.models import Base
-    Base.metadata.create_all(bind=_get_engine())
-    logger.info("Database tables created (engine: %s)", _get_db_url().split("?")[0])
+    from sqlalchemy import inspect as sa_inspect
+    # REQ-606: do not pre-create future tables in a versioned historical schema.
+    # Alembic must apply 002/003/etc. itself; otherwise create_all creates compile_cache
+    # before 003 and the folder migration is stranded behind a duplicate-table error.
+    if "alembic_version" not in sa_inspect(_get_engine()).get_table_names():
+        Base.metadata.create_all(bind=_get_engine())
+        logger.info("Database tables created")
 
     # REQ-450/451: run pending Alembic migrations on startup.
     #

@@ -14,9 +14,16 @@ depends_on = None
 
 
 def upgrade():
-    op.add_column("applications", sa.Column("draft_script", sa.Text(), nullable=True))
-    op.add_column("applications", sa.Column("draft_title", sa.String(255), nullable=True))
-    op.add_column("applications", sa.Column("draft_updated_at", sa.DateTime(), nullable=True))
+    # REQ-606 prerequisite: older create_all startups stamped at 003 even when these
+    # columns already existed. Preserve them and apply only missing parts, so 005 runs.
+    columns = {c["name"]: c for c in sa.inspect(op.get_bind()).get_columns("applications")}
+    for name, kind in (("draft_script", sa.Text()), ("draft_title", sa.String(255)),
+                       ("draft_updated_at", sa.DateTime())):
+        if name in columns:
+            if not isinstance(columns[name]["type"], type(kind)):
+                raise RuntimeError("Unexpected existing type for applications." + name)
+        else:
+            op.add_column("applications", sa.Column(name, kind, nullable=True))
 
 
 def downgrade():
