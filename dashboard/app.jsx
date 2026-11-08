@@ -84,8 +84,10 @@ function clearBrowserState() {
 
 function handleSignOut() {
   _signingOut = true;
+  const demo = isDemo(), token = localStorage.getItem("runrobin_token");  // REQ-612: a demo sign-out ends the sandbox
+  if (demo && token) fetch(`${API_BASE}/demo/leave`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, keepalive: true }).catch(() => {});
   clearBrowserState();
-  window.location.replace("/login.html");
+  window.location.replace(demo ? "/demo" : "/login.html");
 }
 
 // REQ-598: the live demo's visitor (role "demo"): the server refuses its changes; the dashboard hides them.
@@ -101,6 +103,20 @@ function runOutcome(run) {
   if (words.includes("Failed")) return "failed";
   if (run.status === "failed") return "error";
   return words.length === run.total_steps && words.every(w => w === "Passed") ? "passed" : "inconclusive";
+}
+
+// REQ-612: a demo visitor's pictures need the visitor's login, which an <img> cannot send; no address is a credential
+function RunImage({ src, ...rest }) {
+  const demo = isDemo();
+  const [shown, setShown] = useState(demo ? null : src);
+  useEffect(() => {
+    if (!demo) { setShown(src); return; }
+    setShown(null);  // never the previous picture under a new step's address
+    let url = null, live = true;
+    authFetch(src).then(r => r.ok ? r.blob() : null).then(b => { if (b && live) { url = URL.createObjectURL(b); setShown(url); } }).catch(() => {});
+    return () => { live = false; if (url) URL.revokeObjectURL(url); };
+  }, [src]);
+  return shown ? <img src={shown} {...rest} /> : null;
 }
 
 function App() {
@@ -398,7 +414,7 @@ function App() {
       }, 500);
     };
 
-    if (typeof EventSource !== "undefined") {
+    if (typeof EventSource !== "undefined" && !isDemo()) {  // REQ-612: a stream cannot send the visitor's login; the demo polls
       try {
         es = new EventSource(`${API_BASE}/runs/${runId}/stream`);
         es.onmessage = (event) => {
@@ -738,7 +754,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                     <div className="ev-shots">
                       {ev.has_before_screenshot && (
                         <div className="ev-shot"><div className="ev-label">{ev.actions === 0 ? "Checked" : "Before"}</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
                             style={{ cursor: "pointer" }}
                             onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
                       )}
@@ -747,13 +763,13 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                           REQ-049 synthetic red-dot overlay fallback. */}
                       {ev.has_marker_screenshot && (
                         <div className="ev-shot"><div className="ev-label">Marker</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`} alt="Marker"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`} alt="Marker"
                             style={{ cursor: "pointer" }}
                             onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`)} /></div>
                       )}
                       {ev.has_after_screenshot && (
                         <div className="ev-shot"><div className="ev-label">After</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"
                             style={{ cursor: "pointer" }}
                             onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`)} /></div>
                       )}
@@ -776,7 +792,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                 Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStepNo}` : isDone ? " · done" : ""}
               </div>
               {liveSrc
-                ? <img className="exec-live-img" src={liveSrc} alt="Live headless screen"
+                ? <RunImage className="exec-live-img" src={liveSrc} alt="Live headless screen"
                        title="Click for fullscreen" onClick={() => setLightboxSrc(liveSrc)} />
                 : <div className="exec-live-empty">{isRunning ? "Starting headless browser…" : "No frame yet"}</div>}
             </div>
@@ -813,7 +829,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
             background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center",
             justifyContent: "center", zIndex: 9999, cursor: "pointer", padding: "20px",
             overflow: lightboxZoomed ? "auto" : "hidden" }}>
-          <img src={lightboxSrc} alt="Screenshot"
+          <RunImage src={lightboxSrc} alt="Screenshot"
             title={lightboxZoomed ? "Click to fit" : "Click for native resolution"}
             style={lightboxZoomed
               ? { maxWidth: "none", maxHeight: "none", borderRadius: "4px",
@@ -1835,5 +1851,5 @@ if (_rootEl) ReactDOM.createRoot(_rootEl).render(<ErrorBoundary><App /></ErrorBo
 
 // Expose components for testing (in browser, top-level functions are already on window)
 if (typeof globalThis !== 'undefined') {
-  Object.assign(globalThis, { App, runOutcome, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
+  Object.assign(globalThis, { App, RunImage, runOutcome, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
 }

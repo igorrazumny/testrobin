@@ -159,7 +159,8 @@ def test_demo_folder_caps_apply_per_case_across_visitors(engine, monkeypatch):
                 for s in demo.parsed_steps(demo.APPS[0]["script"])]
     demo.store_prepared(session, aid, demo.APPS[0]["script"], prepared)
     session.close()
-    auth = "Bearer " + auth_local.create_access_token(uid, oid, demo.EMAIL, "demo")
+    from backend import demo_visitors
+    auth = "Bearer " + auth_local.create_access_token(uid, oid, demo.EMAIL, "demo", extra={"visitor": demo_visitors.register()})
     def current(header):
         if header != auth:
             raise HTTPException(401, "Sign in")

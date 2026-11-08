@@ -633,7 +633,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
     run.started_at = time.time()
     run._step_started_at = run.started_at  # REQ-576: defined before the loop so abort/padding
     # paths (which call _record_step outside a step iteration) never read an unset attribute.
-    run.abort_requested = False
+    run.abort_requested = getattr(run, "revoked", False)  # REQ-612: a visitor who left does not start again
     active_runs[run.run_id] = run
 
     # Build step list from raw script or compiled steps

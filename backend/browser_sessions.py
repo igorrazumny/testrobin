@@ -31,6 +31,8 @@ async def claim(session_id, authorization, check=None):
         user = await run_in_threadpool(check, authorization)  # it may read the user from the database
     except HTTPException:
         return None, "no valid login"
+    if getattr(user, "role", None) == "demo":  # REQ-612: visitors run only in TestRobin's browser, so no shared channel
+        return None, "the live demo does not connect a browser"
     org = str(user.org_id)
     if owners.setdefault(session_id, org) != org:
         return None, "the session belongs to another organization"

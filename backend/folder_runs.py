@@ -12,7 +12,7 @@ import time
 import uuid
 
 from fastapi import HTTPException
-from backend import execution_slots
+from backend import demo_visitors, execution_slots
 from backend.orchestrator import active_runs, run_status_is_terminal, MAX_ACTIVE_RUNS
 
 RUNS = {}
@@ -184,6 +184,7 @@ def start(folder_id, user, cases, authorization, headless=True, session_id=""):
             break
         if old["status"] == "completed":
             RUNS.pop(old_id, None)
+    job["stop_requested"] = demo_visitors.claim_job(run_id)  # REQ-612: its visitor's before it can be read
     RUNS[run_id] = job
     try:
         task = asyncio.create_task(_execute(job, deepcopy(cases), authorization, headless, session_id, lease))

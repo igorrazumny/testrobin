@@ -28,7 +28,7 @@ def verify_password(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
 
 
-def create_access_token(user_id: str, org_id: str, email: str, role: str) -> str:
+def create_access_token(user_id: str, org_id: str, email: str, role: str, extra: dict = None) -> str:
     """Create a signed JWT access token."""
     payload = {
         "sub": user_id,
@@ -37,6 +37,7 @@ def create_access_token(user_id: str, org_id: str, email: str, role: str) -> str
         "role": role,
         "iat": int(time.time()),
         "exp": int(time.time()) + JWT_EXPIRY_SECONDS,
+        **(extra or {}),  # REQ-612: the demo visitor's own id
     }
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 

@@ -51,7 +51,7 @@ from backend.lora_pipeline import build_training_dataset, get_dataset_info, vali
 from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
                                   execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
-from backend import execution_slots
+from backend import demo_visitors, execution_slots
 from backend import browser_sessions  # REQ-597 clause 1: /ws logins, sessions by organization
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -720,6 +720,10 @@ def _mirror_run_status_to_db(run, db_run_id):
         db.close()
 
 
+def _trace_unless_demo(run):
+    return None if demo_visitors.owner(run.run_id) else save_trace(run.to_dict())  # REQ-612: nothing of a visitor is kept
+
+
 def _finalize_run(run, record, db_run_id, run_id):
     """REQ-485/REQ-582: durably finalize a run's terminal status.
 
@@ -745,8 +749,8 @@ def _finalize_run(run, record, db_run_id, run_id):
     # REQ-573 clause 6: the run path attaches REQ-582's narrative next, so the report waits for it (bounded)
     _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
-    _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
-    _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
+    _step("db_mirror", lambda: None if demo_visitors.owner(run_id) else _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
     # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
     # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
     # always defined. Do NOT run this service on <3.11.
@@ -817,6 +821,7 @@ async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
 
 
 @app.post("/runs/start")
+@demo_visitors.settles
 async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     """Start executing compiled steps on a connected extension or agent.
 
@@ -881,6 +886,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        title=req.title or f"Run {run_id[:8]}",
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
+    demo_visitors.claim(run)  # REQ-612: a visitor's from this moment, before anything of it can be read
     # REQ-586: record the run's OWN execution mode so the dashboard
     # gates the headless guardrail banner on the run, not the live UI toggle.
     run.headless = bool(req.headless)
@@ -925,7 +931,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
         # Persist RunStep to DB for ALCOA+ audit trail
-        if db_run_id:
+        if db_run_id and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
             try:
                 from backend.db import use_db, get_db
                 if use_db():
@@ -1054,7 +1060,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
 
-    execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id])
+    demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))
