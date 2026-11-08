@@ -160,7 +160,8 @@ def did(step):
             what = f" ({n} characters typed)" if n is not None else ""
         elif tool == "navigate" and args.get("url"):
             what = f" {args['url']}"
-        parts.append(f"{tool}{what}{where} -> {a.get('result', '')}")
+        # clause 3 (amended 2026-11-08): every action with its result and its time
+        parts.append(f"{tool}{what}{where} -> {a.get('result', '')} at {_iso(a.get('at'))}")
     return "; ".join(parts)
 
 

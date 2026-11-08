@@ -306,3 +306,21 @@ def test_the_report_waits_for_the_narrative_bounded_and_never_changes_once_serve
     batch = EvidenceRecord("r-batch", "t", "s")
     batch.finalize()
     assert batch.report_ready()  # the batch path attaches no narrative
+
+
+def test_every_action_is_listed_with_its_result_and_its_time():
+    """Clause 3 as amended 2026-11-08: the step's section lists every page action with its result and time; a
+    first attempt that failed stays next to the one that succeeded; an unknown time reads Not recorded."""
+    t1, t2 = T0 + 3.0, T0 + 9.0
+    rec = _record([({"step_number": 1, "user_text": "Click 'Submit'"},
+                    {"status": "done", "started_at": T0, "finished_at": T0 + 12, "step_summary": "Submitted.", "verification_method": "agent_done_pass",
+                     "evidence": {"capture_semantics": 2, "actions": 3, "before_screenshot": _url("white"), "before_at": T0,
+                                  "after_screenshot": _url("blue"), "after_at": T0 + 11,
+                                  "actions_done": [{"tool": "click", "args": {"x": 1, "y": 2}, "result": "failed", "at": t1},
+                                                   {"tool": "click", "args": {"x": 1, "y": 2}, "result": "done", "at": t2},
+                                                   {"tool": "wait", "args": {}, "result": "done"}]}})])
+    line = report.did(rec.steps[0])
+    assert line == (f"click at (1, 2) -> failed at {report._iso(t1)}; click at (1, 2) -> done at {report._iso(t2)}; "
+                    f"wait -> done at Not recorded")
+    text = _text(rec)
+    assert report._iso(t1) in text and report._iso(t2) in text and "-> failed at" in text
