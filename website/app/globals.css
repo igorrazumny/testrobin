@@ -495,7 +495,8 @@ a.button.primary:hover:visited { color: #ffffff; }
    accordions) — content exists for users; users access it by clicking.
    See ARCH-008. */
 .pd-hidden-until-reveal {
-  display: none;
+  /* REQ-593 (2026-11-08): sections are visible on load; the cards scroll to them. */
+  display: block;
 }
 
 /* Footer link cluster — discovery doormat per ARCH-009. */

@@ -80,8 +80,8 @@ a.button:focus-visible{outline:2px solid var(--navy);outline-offset:2px}
 .live-view-note{font-size:19px;line-height:1.55;color:var(--sub);max-width:none;margin:22px 0 0}
 
 /* Progressive disclosure */
-.pd-hidden-until-reveal{display:none}
-.pd-page.revealed .pd-hidden-until-reveal{display:block}
+/* Sections are visible on load (REQ-593, 2026-11-08); the cards scroll to them. */
+.pd-hidden-until-reveal{display:block}
 
 /* Detail sections — exact design-system values */
 .pd-section{padding:36px 0;border-top:1px solid rgba(0,0,0,.06);scroll-margin-top:24px}
