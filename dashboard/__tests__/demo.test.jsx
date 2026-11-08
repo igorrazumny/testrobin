@@ -95,7 +95,7 @@ describe('REQ-598 the live demo visitor', () => {
 
   describe('saved-case results in this visit', () => {
     function world(starts) {
-      const held = {}, snap = (id, results, status = 'completed') => ({ run_id: id, status, total_steps: results.length, results, started_at: 100, finished_at: 112 });
+      const held = {}, asked = {}, snap = (id, results, status = 'completed') => ({ run_id: id, status, total_steps: results.length, results, started_at: 100, finished_at: 112 });
       const cases = ['A', 'B'].map(id => ({ id, title: 'Case ' + id, app_id: 'a1', application_name: 'Sys', folder_id: 'f1', version: 1, steps: [{ description: 'Go' }] }));
       const json = v => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(v) });
       let n = 0;
@@ -104,13 +104,14 @@ describe('REQ-598 the live demo visitor', () => {
         if (/\/folders$/.test(u)) return json({ folders: [{ id: 'f1', name: 'Suite', parent_id: null, test_count: 2 }] });
         if (u.endsWith('/folders/f1/cases')) return json({ test_cases: cases });
         const c = u.match(/\/test-cases\/([AB])(\/prepare)?$/);
+        if (c && c[2] && held.prepare) { const p = held.prepare; held.prepare = null; return p; }
         if (c) return c[2] ? json({ title: 'x', steps: [{ intent: 'x' }], version: 1 }) : json(cases.find(x => x.id === c[1]));
-        if (u.includes('/runs/start')) return json(starts[n++]);
+        if (u.includes('/runs/start')) { const s = starts[n++]; return s.then ? s.then(json) : json(s); }
         const r = u.match(/\/runs\/(r\d)$/);
-        if (r) return held[r[1]] ? held[r[1]].promise : json(snap(r[1], [{ status: 'done' }]));
+        if (r) { asked[r[1]] = (asked[r[1]] || 0) + 1; return held[r[1]] ? held[r[1]].promise : json(snap(r[1], [{ status: 'done' }])); }
         return dbFetch(url);
       });
-      return { held, snap };
+      return { held, snap, asked };
     }
     async function runRow(container, id) {
       if (!screen.queryByLabelText('Run Case A')) fireEvent.click(await screen.findByRole('button', { name: /^Suite/ }));
@@ -134,6 +135,55 @@ describe('REQ-598 the live demo visitor', () => {
       await new Promise(r => setTimeout(r, 1200));
       back(container);
       await waitFor(() => { expect(row('A')).toContain('Failed'); expect(row('B')).toContain('Passed'); });
+    });
+
+    test('a run is polled one request at a time', async () => {
+      signedIn('admin');
+      const { held, asked } = world([{ run_id: 'r1' }]);
+      held.r1 = { promise: new Promise(() => {}) };
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      await waitFor(() => expect(asked.r1).toBeGreaterThan(0));
+      back(container);  // the execution screen polls too; after leaving it only the result tracker remains
+      await new Promise(r => setTimeout(r, 50));
+      const before = asked.r1;
+      await new Promise(r => setTimeout(r, 1300));
+      expect(asked.r1).toBe(before);
+    });
+
+    test('an older attempt answering late never replaces a newer one', async () => {
+      signedIn('admin');
+      let release; const first = new Promise(r => { release = r; });
+      const { snap, held } = world([first, { run_id: 'r2' }]);
+      held.r1 = { promise: Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(snap('r1', [{ status: 'failed' }], 'aborted')) }) };
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await waitFor(() => expect(row('A')).toContain('Passed'));
+      release({ run_id: 'r1' });
+      await new Promise(r => setTimeout(r, 60));
+      expect(row('A')).toContain('Passed');
+    });
+
+    test('a preparation answering after the user left neither replaces a newer result nor starts a run', async () => {
+      signedIn('admin');
+      const { held } = world([{ run_id: 'r1' }]);
+      let release; held.prepare = new Promise(r => { release = r; });
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await waitFor(() => expect(row('A')).toContain('Passed'));
+      release({ ok: false, status: 403, json: () => Promise.resolve({ error: 'Refused late' }) });
+      await new Promise(r => setTimeout(r, 60));
+      expect(row('A')).toContain('Passed');
     });
 
     test('a refused later attempt reads Not run with its reason, not the earlier success', async () => {

@@ -249,7 +249,8 @@ test('running links the run to this case and revision',async()=>{
   expect(seen.some(c=>c.url==='/test-cases/c1/prepare')).toBe(true);
   const a=onRun.mock.calls[0];
   expect(a[4]).toBe(true);
-  expect(a[5]).toEqual({app_id:'a1',test_case_id:'c1',label:'System: System A, revision 3'});
+  expect(a[5]).toEqual(expect.objectContaining({app_id:'a1',test_case_id:'c1',label:'System: System A, revision 3'}));
+  expect(a[5].attempt).toBeGreaterThan(0);
 });
 
 test('a title-only save sends no steps, and an edit keeps the whole saved step of each unchanged line',async()=>{

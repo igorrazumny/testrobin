@@ -113,16 +113,15 @@ function App() {
   const noteCase = (id, entry) => setCaseResults(r => r[id] && (r[id].order || 0) > entry.order ? r : { ...r, [id]: entry });
   // REQ-610 clause 4: each run of a saved case is followed by itself, bound to its own ids, whatever the page shows
   const followCaseRun = (caseId, id, order) => {
-    const tick = async () => {
+    const tick = async () => {  // one request at a time, so an older answer can never arrive after a newer one
       try {
         const d = await (await authFetch(`${API_BASE}/runs/${id}`)).json();
-        if (d.run_id !== id) { clearInterval(timer); noteCase(caseId, { status: "inconclusive", order, reason: "This run's record is no longer available." }); return; }
+        if (d.run_id !== id) { noteCase(caseId, { status: "inconclusive", order, reason: "This run's record is no longer available." }); return; }
         const status = runOutcome(d);
         noteCase(caseId, { status, run_id: id, order, started: d.started_at ? d.started_at * 1000 : null, finished: status !== "running" && d.finished_at ? d.finished_at * 1000 : null });
-        if (status !== "running") clearInterval(timer);
-      } catch (e) { if (_signingOut) clearInterval(timer); }
+        if (status === "running") setTimeout(tick, 1000);
+      } catch (e) { if (!_signingOut) setTimeout(tick, 1000); }
     };
-    const timer = setInterval(tick, 1000);
     noteCase(caseId, { status: "running", run_id: id, order, started: null, finished: null });
     tick();
   };
@@ -322,10 +321,10 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: link?.app_id ?? (selectedApp?.id || ""), test_case_id: link?.test_case_id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
-      if (data.error && !data.busy && link?.test_case_id) noteCase(link.test_case_id, { status: "not_run", order: Date.now(), reason: data.error });
+      if (data.error && !data.busy && link?.test_case_id) noteCase(link.test_case_id, { status: "not_run", order: link.attempt, reason: data.error });
       if (data.busy) { setBusyRetry([tcTitle, tcSteps, sessionId, rawScript, headless, link]); setRunHeadless(false); return; }
       if (data.error) { setError(data.error); setRunHeadless(false); return; }
-      if (link?.test_case_id) followCaseRun(link.test_case_id, data.run_id, Date.now());
+      if (link?.test_case_id) followCaseRun(link.test_case_id, data.run_id, link.attempt);
       setRunId(data.run_id);
     } catch (e) {
       setRunHeadless(false);  // REQ-585: don't leave the live view armed on a failed start
@@ -515,7 +514,7 @@ function App() {
         ? <UnifiedStepView title={title} sourceFile={sourceFile} steps={steps} runId={runId} runStatus={runStatus} headless={runHeadless}
             onExecute={handleExecute} onReset={handleBackToEditor} onBackToEditor={handleBackToEditor} />
         : <CasePage key={openCase.id} caseId={openCase.id} request={authFetch} demo={isDemo()} sessionCount={sessionCount} onRun={handleScriptExecute} autoRun={openCase.autoRun} onAutoRan={() => setOpenCase(c => ({ ...c, autoRun: null }))}
-            onRefused={(reason) => noteCase(openCase.id, { status: "not_run", order: Date.now(), reason })}
+            onRefused={(reason, attempt) => noteCase(openCase.id, { status: "not_run", order: attempt, reason })}
             onSaved={(tc) => { setOpenCase(c => ({ ...c, title: tc.title })); setTreeVersion(v => v + 1); }} />
       ) : systemsView ? <ApplicationList onSelect={(a) => { setSelectedApp(a); setActiveTab("script"); }} /> : null}
       </div>

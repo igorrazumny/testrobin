@@ -8,6 +8,10 @@ function BusyNotice({ onRetry, disabled }) {
   </div>;
 }
 
+// REQ-610 clause 4: attempts are numbered when the user starts them, so a late answer never makes an older one newer
+let attempts = 0;
+const nextAttempt = () => ++attempts;
+
 function stepText(step) { return step.description || step.user_text || step.intent || ""; }
 
 // An unchanged line keeps its whole saved step, found by position (never by text alone, since steps can repeat);
@@ -49,7 +53,8 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved, aut
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
   const [ownBrowser, setOwnBrowser] = React.useState(!!(autoRun && autoRun.own));
-  const runNow = React.useRef(null);
+  const runNow = React.useRef(null), gone = React.useRef(false);
+  React.useEffect(() => () => { gone.current = true; }, []);
   function show(data) {
     setTc(data); setTitle(data.title); setText((data.steps || []).map(stepText).join("\n"));
   }
@@ -79,7 +84,7 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved, aut
     const fresh = await readJson(request, "/test-cases/" + caseId);
     show(fresh); onSaved(data);
   });
-  const run = () => act(async () => {
+  const run = () => { const attempt = nextAttempt(); return act(async () => {
     const post = (url, value) => readJson(request, url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
     // the demo's guard answers its own compile from the stored script; a saved case is prepared as itself
     let ready;
@@ -97,9 +102,10 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved, aut
       if (!sessions.length) throw new Error("No browser session connected. Open the extension and click Connect.");
       session = sessions[0].session_id;
     }
+    if (gone.current) return;  // the user left while this was being prepared: it must not start behind their back
     onRun(tc.title, ready.steps, session, saved, !ownBrowser,
-          { app_id: tc.app_id || "", test_case_id: tc.id, label: "System: " + tc.application_name + ", revision " + tc.version });
-  }, onRefused);
+          { app_id: tc.app_id || "", test_case_id: tc.id, attempt, label: "System: " + tc.application_name + ", revision " + tc.version });
+  }, reason => onRefused && onRefused(reason, attempt)); };
   runNow.current = (saved.trim() && !busy) ? run : null;
   const system = "System: " + tc.application_name + " · Revision " + (tc.version ?? "not recorded");
   return <div className="plain-surface" style={{ overflowWrap: "anywhere" }}>
@@ -162,6 +168,7 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const [headless, setHeadless] = React.useState(true);
   const [sessions, setSessions] = React.useState([]);
   const [session, setSession] = React.useState("");
+  const jobAttempts = React.useRef({});
   const remaining = React.useRef(null);  // the rest of a page-level Run all tests
   const labels = { pending: "Waiting", running: "Running", passed: "Passed", failed: "Failed",
     error: "Execution error", not_run: "Not run", inconclusive: "Inconclusive" };
@@ -248,7 +255,7 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
         const was = now[c.id]?.job === run.id ? now[c.id] : null;
         const done = !["pending", "running"].includes(c.status);
         next[c.id] = { job: run.id, status: c.status, run_id: c.run_id, reason: c.reason,
-          order: was?.order || Date.now(), started: was?.started || (c.status === "running" ? Date.now() : null), finished: was?.finished || (done ? Date.now() : null) };
+          order: jobAttempts.current[run.id], started: was?.started || (c.status === "running" ? Date.now() : null), finished: was?.finished || (done ? Date.now() : null) };
       }
       return next;
     });
@@ -307,8 +314,11 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   function startFolder(id) {
     perform(async () => {
       setBusyFolder(null);
+      const attempt = nextAttempt();
       try {
-        setRun(await json("/folders/" + id + "/run", body({ headless, session_id: headless ? "" : session })));
+        const job = await json("/folders/" + id + "/run", body({ headless, session_id: headless ? "" : session }));
+        jobAttempts.current[job.id] = attempt;
+        setRun(job);
       } catch (e) {
         remaining.current = null;  // a refused start ends the sequence: nothing is queued or retried by itself
         if (e.status === 409) { setBusyFolder(id); return; }  // the browser is held: temporary, and the visitor decides when to retry
