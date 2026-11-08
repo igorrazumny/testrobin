@@ -458,7 +458,7 @@ def test_one_at_a_time_a_busy_browser_refuses_a_demo_start_with_its_own_message(
     good = {"session_id": "h", "steps": [{}], "app_id": "app-shop", "script_text": SHOP, "headless": True}
     stand_in.busy = True
     r = call(app, "POST", "/runs/start", auth=DEMO, body=good)
-    assert (r.status_code, r.json()) == (403, {"error": demo.BUSY}) and inner.calls == []
+    assert (r.status_code, r.json()) == (403, {"error": demo.BUSY, "busy": True}) and inner.calls == []
     assert call(app, "POST", "/runs/start", auth=USER, body=good).json() == {"inner": True}
     stand_in.busy = False
     assert call(app, "POST", "/runs/start", auth=DEMO, body=good).json() == {"inner": True}
