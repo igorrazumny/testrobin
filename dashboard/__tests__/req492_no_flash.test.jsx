@@ -200,6 +200,50 @@ describe('REQ-492 failed answers keep everything shut', () => {
   });
 });
 
+describe('REQ-492 an edit made while a save is unanswered is saved too', () => {
+  // a draft endpoint that keeps what it was sent; the first PUT is committed at once but answered only on release
+  async function undoCase(holdFirst) {
+    localStorage.setItem('runrobin_token', 'good-token');
+    let stored = { script: 'ORIGINAL', title: '' }, release = () => {}, n = 0;
+    const base = server();
+    globalThis.fetch = vi.fn((url, o = {}) => {
+      const u = String(url), m = o.method || 'GET';
+      if (u.endsWith('/applications/app-a/draft')) {
+        calls.push({ method: m, url: u, body: o.body });
+        if (m === 'GET') return respond(200, stored);
+        stored = { script: JSON.parse(o.body).script, title: '' };
+        const ok = { ok: true, status: 200, json: () => Promise.resolve({}) };
+        if (holdFirst && n++ === 0) return new Promise(res => { release = () => res(ok); });
+        return Promise.resolve(ok);
+      }
+      return base(url, o);
+    });
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
+    fireEvent.click(screen.getByText('Application A'));
+    await waitFor(() => expect(screen.getByDisplayValue('ORIGINAL')).toBeDefined());
+    fireEvent.change(screen.getByDisplayValue('ORIGINAL'), { target: { value: 'EDITED' } });
+    await waitFor(() => expect(calls.some(c => c.method === 'PUT')).toBe(true), { timeout: 2000 });
+    fireEvent.change(screen.getByDisplayValue('EDITED'), { target: { value: 'ORIGINAL' } });  // the undo
+    await new Promise(r => setTimeout(r, 700));
+    release();
+    await new Promise(r => setTimeout(r, 700));
+    return { puts: calls.filter(c => c.method === 'PUT').map(c => JSON.parse(c.body).script), stored, container };
+  }
+
+  test('TC-08e an undo while the edit\'s save is unanswered reaches the server', async () => {
+    const { puts, stored } = await undoCase(true);
+    expect(puts).toEqual(['EDITED', 'ORIGINAL']);
+    expect(stored.script).toBe('ORIGINAL');
+  });
+
+  test('TC-08f control: the same undo with the save answered at once', async () => {
+    const { puts, stored } = await undoCase(false);
+    expect(puts).toEqual(['EDITED', 'ORIGINAL']);
+    expect(stored.script).toBe('ORIGINAL');
+  });
+});
+
 describe('REQ-492 the sign-in page', () => {
   const html = fs.readFileSync(path.resolve(__dirname, '../login.html'), 'utf8');
   const body = html.slice(html.indexOf('<body>') + 6, html.lastIndexOf('<script>'));
