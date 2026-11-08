@@ -111,6 +111,7 @@ function RunImage({ src, ...rest }) {
   const [shown, setShown] = useState(demo ? null : src);
   useEffect(() => {
     if (!demo) { setShown(src); return; }
+    setShown(null);  // never the previous picture under a new step's address
     let url = null, live = true;
     authFetch(src).then(r => r.ok ? r.blob() : null).then(b => { if (b && live) { url = URL.createObjectURL(b); setShown(url); } }).catch(() => {});
     return () => { live = false; if (url) URL.revokeObjectURL(url); };

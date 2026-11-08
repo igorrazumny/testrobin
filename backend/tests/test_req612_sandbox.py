@@ -232,6 +232,39 @@ def test_stored_steps_are_removed_and_only_the_bare_rows_of_a_day_stay(tmp_path,
     s.close(); db.reset_engine()
 
 
+def test_a_write_from_a_draining_old_worker_is_cleared_by_the_repeating_purge(tmp_path, monkeypatch):
+    from backend import db
+    from backend.db.models import Organization, Run, RunStep
+    monkeypatch.setenv("DATABASE_URL", "sqlite:///" + str(tmp_path / "e.db"))
+    monkeypatch.setenv("RUNROBIN_USE_DB", "true")
+    db.reset_engine(); db.init_db()
+    s = next(db.get_db())
+    s.add_all([Organization(id="d", name="Demo", slug="testrobin-demo"), Organization(id="c", name="Customer", slug="c")]); s.flush()
+    s.add_all([Run(id="late", org_id="d", status="completed", result_summary={"passed": 1}),
+               Run(id="real", org_id="c", status="completed", result_summary={"passed": 1})]); s.flush()
+    s.add_all([RunStep(run_id="late", step_order=1, action_type="click", result={"shot": "x"}),
+               RunStep(run_id="real", step_order=1, action_type="click", result={"shot": "y"})]); s.commit(); s.close()
+    dv.clean_stored()
+    s = next(db.get_db())
+    assert [r.run_id for r in s.query(RunStep).all()] == ["real"]
+    assert s.query(Run).filter_by(id="late").one().result_summary is None
+    assert s.query(Run).filter_by(id="real").one().result_summary == {"passed": 1}
+    s.close(); db.reset_engine()
+
+
+def test_a_visitors_run_is_not_mirrored_to_the_database(monkeypatch):
+    from backend import main
+    a = dv.register()
+    dv.add_run(a, "mine")
+    calls = []
+    monkeypatch.setattr(main, "_mirror_run_status_to_db", lambda *x: calls.append(x))
+    monkeypatch.setattr(main, "push_run_event", lambda r: None)
+    record = SimpleNamespace(finalize=lambda **k: None)
+    run = SimpleNamespace(run_id="mine", to_dict=lambda: {})
+    main._finalize_run(run, record, "mine", "mine")
+    assert calls == []
+
+
 def test_entering_twice_makes_two_visitors(monkeypatch):
     user = SimpleNamespace(id="u", org_id="o", email="e", role="demo", is_active=True, to_dict=lambda: {"id": "u"})
     import backend.db, backend.db.queries, backend.audit

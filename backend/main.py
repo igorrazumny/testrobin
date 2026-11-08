@@ -750,7 +750,7 @@ def _finalize_run(run, record, db_run_id, run_id):
     _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
     _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
-    _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    _step("db_mirror", lambda: None if demo_visitors.owner(run_id) else _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
     # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
     # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
     # always defined. Do NOT run this service on <3.11.
@@ -931,7 +931,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
         # Persist RunStep to DB for ALCOA+ audit trail
-        if db_run_id:
+        if db_run_id and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
             try:
                 from backend.db import use_db, get_db
                 if use_db():

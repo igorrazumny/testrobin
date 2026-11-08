@@ -521,13 +521,13 @@ def mount(inner, page=PAGE):
         if scope["type"] != "http":
             await inner(scope, receive, send)
             return
+        demo_visitors.ensure_sweeper()  # health checks alone keep it running, visitors or not
         path, method = scope.get("path", ""), (scope.get("method") or "GET").upper()
         if path == "/demo" and method in ("GET", "HEAD"):
             await FileResponse(str(page))(scope, receive, send)
             return
         if path == "/demo/enter" and method == "POST":
             await (await run_in_threadpool(enter))(scope, receive, send)
-            demo_visitors.ensure_sweeper()
             return
         claims = demo_claims(_authorization(scope))
         visitor = claims.get("visitor") if claims else None

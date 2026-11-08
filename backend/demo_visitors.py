@@ -222,17 +222,31 @@ def purge_stored(db, org_id):
     db.commit()
 
 
+def clean_stored():
+    """Nothing of a visitor is written here any more; a task of the previous version, still draining in a
+    rolling deploy, may write after this process's startup purge. So the purge repeats for as long as it runs."""
+    from backend.db import get_db, use_db
+    from backend.db.models import Organization
+    if not use_db():
+        return
+    db = next(get_db())
+    try:
+        org = db.query(Organization).filter_by(slug="testrobin-demo").first()
+        if org is not None:
+            purge_stored(db, org.id)
+    finally:
+        db.close()
+
+
 async def _periodic():
     from starlette.concurrency import run_in_threadpool
-    pending = []
     while True:
         await asyncio.sleep(SWEEP_SECONDS)
-        pending += sweep()
+        sweep()
         try:
-            await run_in_threadpool(scrub, pending)
-            pending = []
-        except Exception as exc:  # noqa: BLE001 - kept and tried again at the next sweep
-            logger.warning("REQ-612: clearing finished demo visitors failed: %r", exc)
+            await run_in_threadpool(clean_stored)
+        except Exception as exc:  # noqa: BLE001 - tried again at the next sweep
+            logger.warning("REQ-612: clearing stored demo data failed: %r", exc)
 
 
 def ensure_sweeper():
