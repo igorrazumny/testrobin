@@ -36,16 +36,16 @@ def current_problem(case, org_id):
     try:
         current = db.query(TestCase).filter_by(id=case["id"], org_id=org_id).first()
         if current is None:
-            return "The test case was deleted after this folder run started."
+            return "The test case was deleted after this suite execution started."
         for key in ("app_id", "title", "version", "steps", "compiled_actions"):
             if (getattr(current, key) or [] if key == "steps" else getattr(current, key)) != case.get(key):
-                return "The test case changed after this folder run started; run its new version separately."
+                return "The test case changed after this suite execution started; run its new version separately."
         if case["app_id"]:
             app = db.query(Application).filter_by(id=case["app_id"], org_id=org_id, is_active=True).first()
             if app is None:
                 return "The application's record is no longer available."
             if (app.url or "") != case["application_url"]:
-                return "The application's URL changed after this folder run started."
+                return "The application's URL changed after this suite execution started."
     finally:
         db.close()
 
@@ -154,7 +154,7 @@ async def _execute(job, cases, authorization, headless, session_id, lease):
     finally:
         for result in job["cases"]:
             if result["status"] in ("pending", "running"):
-                result.update(status="not_run", reason="The folder run was interrupted.")
+                result.update(status="not_run", reason="The suite execution was interrupted.")
         job["status"] = "completed"
         job["finished_at"] = time.time()
         execution_slots.release(lease)

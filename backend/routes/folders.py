@@ -27,7 +27,8 @@ def list_folders(authorization: str = Header(None)):
     with folders.organization_db(authorization) as (db, user):
         folders.assign_missing(db, user.org_id)
         rows = folders.all_folders(db, user.org_id)
-        return {"folders": [f.to_dict() for f in rows]}
+        counts = folders.recursive_counts(db, user.org_id, rows)  # REQ-609 clause 3: what Run all tests would run
+        return {"folders": [{**f.to_dict(), "test_count": counts[f.id]} for f in rows]}
 
 
 @router.post("/folders")
@@ -70,6 +71,27 @@ def folder_cases(folder_id: str, authorization: str = Header(None)):
         cases = db.query(TestCase).filter_by(org_id=user.org_id, folder_id=folder.id).order_by(
             TestCase.title, TestCase.id).all()
         return {"folder": folder.to_dict(), "test_cases": [folders.case_data(db, user.org_id, c) for c in cases]}
+
+
+class CaseCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=500)
+    app_id: str = Field(min_length=1)
+
+
+@router.post("/folders/{folder_id}/cases")
+def create_case(folder_id: str, req: CaseCreate, authorization: str = Header(None)):
+    """REQ-609 clause 8: a new test case in a suite, for a system of the caller's organization."""
+    from fastapi import HTTPException
+    from backend.db.models import Application
+    with folders.organization_db(authorization) as (db, user):
+        folders.writable(user)
+        folder = folders.get_folder(db, user.org_id, folder_id)
+        if db.query(Application).filter_by(id=req.app_id, org_id=user.org_id, is_active=True).first() is None:
+            raise HTTPException(404, "System not found")
+        case = TestCase(org_id=user.org_id, app_id=req.app_id, folder_id=folder.id,
+                        title=folders.named(req.title), steps=[], source="manual")
+        db.add(case); db.flush()
+        return folders.case_data(db, user.org_id, case)
 
 
 @router.put("/test-cases/{case_id}/folder")

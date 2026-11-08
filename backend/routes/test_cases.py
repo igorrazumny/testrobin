@@ -58,7 +58,34 @@ def get_test_case(test_case_id: str, authorization: str = Header(None)):
         ).first()
         if not tc:
             return JSONResponse(status_code=404, content={"error": "Test case not found"})
-        return tc.to_dict()
+        from backend.folders import case_data
+        return case_data(db, user.org_id, tc)  # REQ-609: the page names the case's system and revision
+    finally:
+        db.close()
+
+
+@router.post("/test-cases/{test_case_id}/prepare")
+def prepare_test_case(test_case_id: str, authorization: str = Header(None)):
+    """REQ-609 clause 5: the executable steps of exactly this saved test case; never creates another case."""
+    from backend.db import use_db, get_db
+    from backend.auth_local import get_current_user
+    if not use_db():
+        return JSONResponse(status_code=501, content={"error": "DB not enabled"})
+
+    user = get_current_user(authorization)
+    from backend.db.models import TestCase
+    db = next(get_db())
+    try:
+        tc = db.query(TestCase).filter_by(id=test_case_id, org_id=user.org_id).first()
+        if not tc:
+            return JSONResponse(status_code=404, content={"error": "Test case not found"})
+        if not tc.steps:
+            return JSONResponse(status_code=400, content={"error": "This test case has no test steps yet."})
+        if not tc.compiled_actions:
+            tc.compiled_actions = compile_steps(tc.steps)
+            tc.status = "compiled"
+            db.commit()
+        return {"title": tc.title, "steps": tc.compiled_actions, "version": tc.version}
     finally:
         db.close()
 
@@ -96,6 +123,9 @@ def update_test_case(test_case_id: str, req: UpdateTestCaseRequest,
                 compiled = compile_steps(req.steps)
                 tc.compiled_actions = compiled
                 tc.status = "compiled"
+            else:  # REQ-609 clause 5: never run an older compilation of changed steps
+                tc.compiled_actions = None
+                tc.status = "draft"
         tc.version = (tc.version or 1) + 1
         db.commit()
         db.refresh(tc)

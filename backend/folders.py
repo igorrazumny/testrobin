@@ -1,5 +1,5 @@
 """REQ-606: tenant-scoped folder operations and immutable run selections."""
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from contextlib import contextmanager
 from copy import deepcopy
 
@@ -119,7 +119,7 @@ def remove_folder(db, org_id, folder_id):
 def case_data(db, org_id, case):
     app = db.query(Application).filter_by(id=case.app_id, org_id=org_id).first() if case.app_id else None
     return {
-        **case.to_dict(), "application_name": app.name if app else "No application",
+        **case.to_dict(), "application_name": app.name if app else "No system",
         "application_url": app.url or "" if app else "",
         "steps": deepcopy(case.steps or []), "compiled_actions": deepcopy(case.compiled_actions),
     }
@@ -132,6 +132,17 @@ def snapshot(db, org_id, folder_id):
     cases = db.query(TestCase).filter(TestCase.org_id == org_id, TestCase.folder_id.in_(ids)).all()
     cases.sort(key=lambda c: (order[c.folder_id], c.title.casefold(), c.id))
     return [case_data(db, org_id, c) for c in cases]
+
+
+def recursive_counts(db, org_id, rows):
+    """{folder id: test cases in it and in its subfolders}; a damaged hierarchy never loops."""
+    direct = Counter(fid for (fid,) in db.query(TestCase.folder_id).filter_by(org_id=org_id).all())
+    children = defaultdict(list)
+    for f in rows:
+        children[f.parent_id].append(f.id)
+    def total(fid, path):
+        return direct[fid] + sum(total(c, path | {c}) for c in children[fid] if c not in path)
+    return {f.id: total(f.id, {f.id}) for f in rows}
 
 
 def validate_case_start(org_id, case_id, app_id):
