@@ -31,3 +31,6 @@ dist/
 website/node_modules/
 website/out/
 website/.next/
+
+# REQ-606: generated alongside app.compiled.js at build time
+dashboard/folders.compiled.js

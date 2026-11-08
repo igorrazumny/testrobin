@@ -51,6 +51,7 @@ from backend.lora_pipeline import build_training_dataset, get_dataset_info, vali
 from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
                                   execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
+from backend import execution_slots
 from backend import browser_sessions  # REQ-597 clause 1: /ws logins, sessions by organization
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -475,6 +476,9 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
 from backend.routes.test_cases import router as test_cases_router
 app.include_router(test_cases_router)
 
+from backend.routes.folders import router as folders_router  # REQ-606
+app.include_router(folders_router)
+
 
 class BrainstormRequest(BaseModel):
     step_description: str
@@ -836,6 +840,13 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
         return JSONResponse(status_code=403,
                             content={"error": "Headless execution is not permitted."})
 
+    # REQ-606: include preparations/folder sequences and every driver's teardown in admission.
+    if execution_slots.blocked() or (req.headless and execution_slots.busy()):
+        return JSONResponse(status_code=409, content={"error": "TestRobin's browser is in use."})
+    if req.test_case_id:
+        from backend.folders import validate_case_start
+        validate_case_start(user.org_id, req.test_case_id, req.app_id)
+
     # REQ-583: headless runs drive an in-process Playwright browser and need NO
     # extension WebSocket session. The extension path is otherwise unchanged.
     # REQ-597 clause 1: only a session of the caller's organization; another's is answered as not connected.
@@ -956,7 +967,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     # Persist run to DB if DB mode active (must happen before async task)
     db_run_id = None
-    if req.app_id:
+    if req.app_id or req.test_case_id:
         from backend.db import use_db, get_db
         if use_db():
             if user:
@@ -964,7 +975,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 db = next(get_db())
                 try:
                     db_run = Run(
-                        id=run_id, org_id=user.org_id, app_id=req.app_id,
+                        id=run_id, org_id=user.org_id, app_id=req.app_id or None,
                         test_case_id=req.test_case_id or None,
                         triggered_by=user.id, trigger_type="manual",
                         status="running",
@@ -1043,7 +1054,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
 
-    asyncio.get_event_loop().create_task(_run_and_trace())
+    execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id])
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))
@@ -1074,6 +1085,8 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
     user = get_current_user(authorization)
     if not browser_sessions.owned_by(req.session_id, user.org_id):  # REQ-597 clause 1
         return {"error": f"No session connected: {req.session_id}"}
+    if execution_slots.blocked():
+        return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})
     from backend.db.models import TestCase
     db = next(get_db())
     try:
@@ -1133,7 +1146,7 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
         await _safe_send({"type": "batch_complete", "batch_id": batch_id,
                           "child_run_ids": child_run_ids})
 
-    asyncio.get_event_loop().create_task(_run_batch())
+    execution_slots.spawn(_run_batch(), [req.session_id])
     logger.info("Batch %s started: %d test cases on session %s",
                 batch_id, len(case_data), req.session_id)
     return {"batch_id": batch_id, "status": "started", "test_case_count": len(case_data)}
@@ -1410,6 +1423,8 @@ async def start_parallel_run(req: ParallelRunRequest, authorization: str = Heade
     if not req.steps:
         return {"error": "No steps to execute"}
 
+    if execution_slots.blocked():
+        return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})
     run_id = str(uuid.uuid4())
     prun = ParallelRun(run_id=run_id, session_ids=req.session_ids, steps=req.steps)
 
@@ -1420,7 +1435,7 @@ async def start_parallel_run(req: ParallelRunRequest, authorization: str = Heade
         await execute_parallel_run(prun, senders, queues)
         save_trace(prun.to_dict())
 
-    asyncio.get_event_loop().create_task(_run_parallel())
+    execution_slots.spawn(_run_parallel(), req.session_ids)
     return {"run_id": run_id, "status": "started", "sessions": len(req.session_ids)}
 
 

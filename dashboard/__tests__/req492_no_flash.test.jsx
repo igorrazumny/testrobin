@@ -29,6 +29,7 @@ function server({ me = 200, user = { id: 'u1', role: 'admin', email: 'a@example.
     if (u.includes('/auth/me')) return me === 200 ? respond(200, { user }) : respond(me, { detail: 'refused' });
     const d = u.match(/\/applications\/([^/]+)\/draft$/);
     if (d) return method === 'PUT' ? respond(200, {}) : respond(200, drafts[d[1]] || { script: '', title: '' });
+    if (u.includes('/folders')) return respond(200, { folders: [{ id: 'f1', name: 'Demo folder', parent_id: null }] });
     if (u.includes('/applications')) return respond(200, { applications: APPS });
     if (u.includes('/sessions')) return respond(200, { sessions: [] });
     return respond(200, {});
@@ -90,7 +91,7 @@ describe('REQ-492 the gate', () => {
     const { container } = render(<App />);
     expect(screen.getByText(/Checking your sign-in/)).toBeDefined();
     expect(container.querySelector('textarea')).toBeNull();  // no editor of another view first
-    await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
+    await waitFor(() => expect(screen.getByText('Demo folder')).toBeDefined());
     expect(screen.getByText('Live demo')).toBeDefined();
     expect(screen.queryByText('New Application')).toBeNull();
   });

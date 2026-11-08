@@ -4,9 +4,10 @@ import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text,
+    Boolean, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint,
 )
 from sqlalchemy.orm import declarative_base, relationship
+from backend.db.folders import case_folder_default
 
 Base = declarative_base()
 
@@ -96,8 +97,28 @@ class ApplicationDocument(Base):
         }
 
 
+class TestFolder(Base):
+    """REQ-606: folders belong to an organization, independently of applications."""
+    __tablename__ = "test_folders"
+    __table_args__ = (UniqueConstraint("org_id", "default_key", name="uq_folder_default"),)
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    org_id = Column(String(36), ForeignKey("organizations.id"), nullable=False)
+    parent_id = Column(String(36), ForeignKey("test_folders.id"), nullable=True)
+    name = Column(String(255), nullable=False)
+    default_key = Column(String(100), nullable=True)
+    created_at = Column(DateTime, default=_now)
+
+    def to_dict(self):
+        return {"id": self.id, "name": self.name, "parent_id": self.parent_id}
+
+
 class TestCase(Base):
     __tablename__ = "test_cases"
+    # Nullable for additive migration of old SQLite tables; every app insert has this
+    # connection-bound default, and the migration backfills every existing case.
+    folder_id = Column(String(36), ForeignKey("test_folders.id", name="fk_case_folder"),
+                       default=case_folder_default, nullable=True)
 
     id = Column(String(36), primary_key=True, default=_uuid)
     app_id = Column(String(36), ForeignKey("applications.id"), nullable=True)
@@ -115,7 +136,7 @@ class TestCase(Base):
 
     def to_dict(self):
         return {
-            "id": self.id, "app_id": self.app_id, "org_id": self.org_id,
+            "id": self.id, "app_id": self.app_id, "org_id": self.org_id, "folder_id": self.folder_id,
             "title": self.title, "steps": self.steps or [],
             "compiled_actions": self.compiled_actions,
             "source": self.source, "status": self.status, "version": self.version,

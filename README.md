@@ -27,6 +27,7 @@ The engine (`backend/agent_orchestrator.agent_execute_run`) is transport-agnosti
 2. Create an application, write test steps in plain English in the Script Editor
 3. Click **Execute** — runs **headless** by default (server-side, no install); watch the live side-by-side view + click pointer
 4. To test something behind your login or on your internal network, tick **"Use my own browser (extension)"** first (load the extension unpacked from `extension/`, click Connect)
+5. Use **Folders** to organize saved cases independently of their applications. Create nested folders, move cases, and choose **Run folder** to execute descendants sequentially with individual results and reports.
 
 ## Deploy
 

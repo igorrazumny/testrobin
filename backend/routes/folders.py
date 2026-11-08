@@ -1,0 +1,113 @@
+"""REQ-606: folders and case moves; every lookup is scoped to the caller's organization."""
+from fastapi import APIRouter, Header
+from pydantic import BaseModel, Field
+
+from backend import folders
+from backend.db.models import TestCase, TestFolder
+
+router = APIRouter()
+
+
+class FolderCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    parent_id: str | None = None
+
+
+class FolderUpdate(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=255)
+    parent_id: str | None = None
+
+
+class CaseMove(BaseModel):
+    folder_id: str = Field(min_length=1)
+
+
+@router.get("/folders")
+def list_folders(authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.assign_missing(db, user.org_id)
+        rows = folders.all_folders(db, user.org_id)
+        return {"folders": [f.to_dict() for f in rows]}
+
+
+@router.post("/folders")
+def create_folder(req: FolderCreate, authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.writable(user)
+        if req.parent_id:
+            folders.get_folder(db, user.org_id, req.parent_id)
+        folder = TestFolder(org_id=user.org_id, name=folders.named(req.name), parent_id=req.parent_id)
+        db.add(folder); db.flush()
+        return folder.to_dict()
+
+
+@router.put("/folders/{folder_id}")
+def update_folder(folder_id: str, req: FolderUpdate, authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.writable(user)
+        folder = folders.get_folder(db, user.org_id, folder_id)
+        if req.name is not None:
+            folder.name = folders.named(req.name)
+        if "parent_id" in req.model_fields_set:
+            folders.change_parent(db, user.org_id, folder, req.parent_id)
+        db.flush()
+        return folder.to_dict()
+
+
+@router.delete("/folders/{folder_id}")
+def delete_folder(folder_id: str, authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.writable(user)
+        destination = folders.remove_folder(db, user.org_id, folder_id)
+        return {"deleted": True, "cases_moved_to": destination}
+
+
+@router.get("/folders/{folder_id}/cases")
+def folder_cases(folder_id: str, authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.assign_missing(db, user.org_id)
+        folder = folders.get_folder(db, user.org_id, folder_id)
+        cases = db.query(TestCase).filter_by(org_id=user.org_id, folder_id=folder.id).order_by(
+            TestCase.title, TestCase.id).all()
+        return {"folder": folder.to_dict(), "test_cases": [folders.case_data(db, user.org_id, c) for c in cases]}
+
+
+@router.put("/test-cases/{case_id}/folder")
+def move_case(case_id: str, req: CaseMove, authorization: str = Header(None)):
+    with folders.organization_db(authorization) as (db, user):
+        folders.writable(user)
+        folder = folders.get_folder(db, user.org_id, req.folder_id)
+        case = db.query(TestCase).filter_by(id=case_id, org_id=user.org_id).first()
+        if case is None:
+            from fastapi import HTTPException
+            raise HTTPException(404, "Test case not found")
+        case.folder_id = folder.id
+        db.flush()
+        return case.to_dict()
+
+
+class FolderRunRequest(BaseModel):
+    headless: bool = True
+    session_id: str = ""
+
+
+@router.post("/folders/{folder_id}/run")
+async def run_folder(folder_id: str, req: FolderRunRequest, authorization: str = Header(None)):
+    from backend import folder_runs
+    with folders.organization_db(authorization) as (db, user):
+        selection = folders.snapshot(db, user.org_id, folder_id)
+    return folder_runs.start(folder_id, user, selection, authorization, req.headless, req.session_id)
+
+
+@router.get("/folder-runs/{run_id}")
+async def get_folder_run(run_id: str, authorization: str = Header(None)):
+    from backend import folder_runs
+    with folders.organization_db(authorization) as (_db, user):
+        return folder_runs.view(run_id, user.org_id)
+
+
+@router.post("/folder-runs/{run_id}/stop")
+async def stop_folder_run(run_id: str, authorization: str = Header(None)):
+    from backend import folder_runs
+    with folders.organization_db(authorization) as (_db, user):
+        return folder_runs.stop(run_id, user.org_id)

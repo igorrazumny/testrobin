@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import re
+from weakref import WeakKeyDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -52,13 +53,26 @@ HOUR, DAY = timedelta(hours=1), timedelta(days=1)
 PAGE = Path(__file__).resolve().parent.parent / "dashboard" / "demo.html"
 STOP = re.compile(r"/runs/[^/]+/stop")
 RUN_PATH = re.compile(r"/(?:runs|reports|evidence)/([^/]+)(?:/.*)?")   # a run, by id, however it is read
+FOLDER_START = re.compile(r"/folders/[^/]+/run")
+FOLDER_STOP = re.compile(r"/folder-runs/[^/]+/stop")
+_LOCKS = WeakKeyDictionary()
+
+
+def operation_lock():
+    """REQ-606: public and folder-driven demo starts share one lock per server loop."""
+    loop = asyncio.get_running_loop()
+    if loop not in _LOCKS:
+        _LOCKS[loop] = asyncio.Lock()
+    return _LOCKS[loop]
+
+
 PREPARED = "demo_prepared"         # Application.settings key: {"hash": ..., "steps": [...]}
 ATTEMPTS = []                      # when this process called the model to prepare a demo test (aware UTC)
 # What the demo user may read: the routes the dashboard needs. The app scopes applications and test
 # cases to the caller's organization; a run, report or evidence is checked here against the demo's
 # own runs. /traces (every organization's trace export, REQ-596) and /training are not in the demo.
 READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence", "/consumption",
-         "/auth/me")  # REQ-492: the dashboard confirms the login before it shows anything
+         "/auth/me", "/folders", "/folder-runs")  # REQ-492/606: the dashboard confirms the login before it shows anything
 
 READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with Execute, or sign in "
              "with your own account to change anything.")
@@ -115,6 +129,23 @@ APPS = [
 ]
 
 
+# REQ-606: entry/reading checks only; no question submission, private login or model comparison.
+APPS.extend([
+    {"name": "GlassHood", "url": "https://app.glasshood.ai/demo", "group": "Our solutions",
+     "description": "Enter the public read-only monitoring demo.",
+     "title": "Open the GlassHood read-only demo",
+     "script": "\n".join(["Open https://app.glasshood.ai/demo",
+         "Click 'Live demo'",
+         "Check that the page shows 'Read-only' and 'All systems'"])},
+    {"name": "ColdVault", "url": "https://coldvault.ai/", "group": "Our solutions",
+     "description": "Open the anonymous entry screen without sending a question.",
+     "title": "Open the ColdVault anonymous workspace",
+     "script": "\n".join(["Open https://coldvault.ai/",
+         "If a security confirmation dialog is shown, choose 'Continue to ColdVault'",
+         "Check that the page shows 'Multiple AIs. One answer. Encrypted.' and an empty question field"])},
+])
+
+
 class DemoSeedError(Exception):
     """The demo cannot be seeded without touching an account that is not the demo's."""
 
@@ -169,8 +200,8 @@ def seed_demo(db):
     for spec in APPS:
         app = db.query(Application).filter_by(org_id=org.id, name=spec["name"]).first()
         if app is None:
-            app = Application(org_id=org.id, name=spec["name"])
-            db.add(app)
+            from backend.demo_folders import new_application
+            app = new_application(db, org.id, spec["name"])
         app.url, app.description = spec["url"], spec["description"]
         app.draft_script, app.draft_title = spec["script"], spec["title"]
         app.draft_updated_at = datetime.now(timezone.utc)
@@ -179,6 +210,8 @@ def seed_demo(db):
     db.commit()
     for app in apps:
         db.refresh(app)
+    from backend.demo_folders import seed_cases
+    seed_cases(db, org, apps, APPS)
     return org, user, apps
 
 
@@ -289,7 +322,8 @@ def run_org(db, run_id):
 def browser_busy():
     """True while a headless run holds TestRobin's one browser (from any way in)."""
     from backend import headless_driver
-    return bool(headless_driver.RESERVED)
+    from backend import execution_slots
+    return bool(headless_driver.RESERVED) or execution_slots.blocked()
 
 
 def _utc(dt):
@@ -478,8 +512,6 @@ def _replay(body):
 def mount(inner, page=PAGE):
     """Wrap the app: /demo and /demo/enter exist, and a request with the demo user's login may only
     read what the demo shows, prepare and start a pre-filled test within the caps, and stop its own run."""
-    lock = asyncio.Lock()  # one demo compile or start at a time: one preparation per test, and the
-    #                        count the caps read includes the last start
 
     async def app(scope, receive, send):
         if scope["type"] != "http":
@@ -495,15 +527,19 @@ def mount(inner, page=PAGE):
         if demo_claims(_authorization(scope)) is None:
             await inner(scope, receive, send)
             return
+        if method == "POST" and (FOLDER_START.fullmatch(path) or FOLDER_STOP.fullmatch(path)):
+            # The folder route checks organization ownership; every child passes prepare/decide.
+            await inner(scope, receive, send)
+            return
         if method == "POST" and path == "/test-cases/compile-text":
             body = await _read_body(receive)
-            async with lock:
+            async with operation_lock():
                 answer = await prepare(body)
             await answer(scope, _replay(body), send)  # the demo's compile never reaches the app
             return
         if method == "POST" and path == "/runs/start":
             body = await _read_body(receive)
-            async with lock:
+            async with operation_lock():
                 refusal, body = await decide(body)
                 await (refusal or inner)(scope, _replay(body), send)
             return
