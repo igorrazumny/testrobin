@@ -155,15 +155,26 @@
     .hist-item:hover { background:rgba(0,86,179,0.05); }
     .app-card { padding:16px; background:#f0f2f5; border-radius:8px; margin-bottom:8px; cursor:pointer; transition:background 0.15s; }
     .app-card:hover { background:rgba(0,86,179,0.06); }
-    /* REQ-606 amendment: the folder tree, numbers and wrapped lines inside their card, a busy browser as a temporary condition */
-    .folder-row { display:flex; align-items:center; gap:8px; width:100%; text-align:left; padding:12px; margin-bottom:6px; background:#f0f2f5; border:1px solid #d5d9dd; border-radius:8px; font:inherit; color:#333; cursor:pointer; }
-    .folder-row:hover { background:rgba(0,86,179,0.06); }
-    .folder-chevron { color:#777; width:12px; flex-shrink:0; }
-    .folder-children { margin:0 0 10px 12px; padding-left:14px; border-left:2px solid #e3e6ea; }
-    .case-card { cursor:default; }
-    .case-card summary { cursor:pointer; }
-    .case-steps { margin-top:10px; padding-left:28px; line-height:1.5; }
+    /* REQ-609: one plain surface, text, spacing and indentation; REQ-606: steps inside their row */
+    .plain-surface { background:#fff; border-radius:8px; padding:24px; margin-bottom:16px; }
+    .plain-surface h2 { color:#0056b3; font-size:18px; }
+    .tree-head { display:flex; justify-content:space-between; align-items:baseline; gap:12px; flex-wrap:wrap; margin-bottom:6px; }
+    .link-action { background:none; border:none; padding:0; font:inherit; font-size:13px; color:#0056b3; cursor:pointer; text-decoration:none; }
+    .link-action:hover { text-decoration:underline; }
+    .link-action:disabled { color:#aaa; cursor:not-allowed; text-decoration:none; }
+    .link-action.danger { color:#b02a37; }
+    .link-row { display:flex; gap:16px; flex-wrap:wrap; align-items:center; margin:6px 0 10px; }
+    .suite-row { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:9px 0; }
+    .suite-toggle { display:flex; align-items:center; gap:8px; background:none; border:none; padding:0; font:inherit; font-size:15px; font-weight:600; color:#333; cursor:pointer; text-align:left; min-width:0; }
+    .chevron { font-size:16px; line-height:1; width:18px; flex-shrink:0; color:#333; }
+    .suite-children { padding-left:22px; }
+    .case-row { padding:5px 0; }
+    .case-row summary { cursor:pointer; }
+    .case-steps { margin-top:8px; padding-left:28px; line-height:1.5; font-size:14px; }
     .case-steps li { padding-left:4px; margin-bottom:2px; }
+    .path { font-size:13px; color:#666; margin-bottom:14px; overflow-wrap:anywhere; }
+    .result-row { padding:8px 0; }
+    .case-title-line { margin-bottom:4px; }
     .notice-busy { background:#fff8ec; border-left:4px solid #ff9800; border-radius:6px; padding:14px 16px; margin-bottom:12px; color:#5c3d00; }
     .notice-busy p { margin:6px 0 10px; font-size:14px; }
   </style>

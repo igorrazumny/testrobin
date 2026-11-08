@@ -94,8 +94,11 @@ function isDemo() {
 }
 
 function App() {
-  const FolderUI = globalThis.FolderPanel;
-  const [folderView, setFolderView] = useState(false);
+  const FolderUI = globalThis.FolderPanel, CasePage = globalThis.TestCasePage;
+  const [systemsView, setSystemsView] = useState(false);  // REQ-609: the Applications page, as Systems
+  const [openCase, setOpenCase] = useState(null);         // REQ-609: { id, title, trail: [suite names] }
+  const [treeVersion, setTreeVersion] = useState(0);
+  const treeScroll = useRef(0);
   const [steps, setSteps] = useState(null);
   const [title, setTitle] = useState("");
   const [sourceFile, setSourceFile] = useState("");
@@ -275,9 +278,9 @@ function App() {
     setSteps(tcSteps);
   }, []);
 
-  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId, rawScript, headless) => {
+  const handleScriptExecute = useCallback(async (tcTitle, tcSteps, sessionId, rawScript, headless, link) => {
     setTitle(tcTitle);
-    setSourceFile("script");
+    setSourceFile(link?.label || "script");
     setSteps(tcSteps);
     setActiveTab("execution");
     setError(null);
@@ -289,10 +292,10 @@ function App() {
       const resp = await authFetch(`${API_BASE}/runs/start`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
+        body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: link?.app_id ?? (selectedApp?.id || ""), test_case_id: link?.test_case_id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
-      if (data.busy) { setBusyRetry([tcTitle, tcSteps, sessionId, rawScript, headless]); setRunHeadless(false); return; }
+      if (data.busy) { setBusyRetry([tcTitle, tcSteps, sessionId, rawScript, headless, link]); setRunHeadless(false); return; }
       if (data.error) { setError(data.error); setRunHeadless(false); return; }
       setRunId(data.run_id);
     } catch (e) {
@@ -393,6 +396,16 @@ function App() {
     };
   }, [runId]);
 
+  // REQ-609: the tree stays mounted behind the other pages, so coming back finds it as it was left, scroll included
+  const onTree = dbMode && !selectedApp && !openCase && !systemsView;
+  const scroller = () => document.body.classList.contains("embed") ? document.querySelector(".app") : document.scrollingElement;
+  useEffect(() => { if (onTree && scroller()) scroller().scrollTop = treeScroll.current; }, [onTree]);
+  const leaveTree = () => { if (onTree && scroller()) treeScroll.current = scroller().scrollTop; };
+  const goHome = () => { setSelectedApp(null); setOpenCase(null); setSystemsView(false); handleReset(); setTreeVersion(v => v + 1); };  // a draft run under Systems can add a test case
+  const path = !dbMode || onTree ? null : openCase
+    ? [...openCase.trail.map(name => [name, goHome]), [openCase.title]]
+    : selectedApp ? [["Systems", () => { setSelectedApp(null); handleReset(); }], [selectedApp.name]] : [["Systems"]];
+
   if (!authOk) {  // REQ-492: a neutral loading state, nothing of TestRobin's content
     return (
       <div className="app" style={{ textAlign: "center", paddingTop: "120px", color: "#888" }}>
@@ -410,14 +423,7 @@ function App() {
           dashboard/index.html can compact the bar at narrow widths. */}
       <div className="topbar" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
         <div className="topbar-left" style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <img className="topbar-logo" src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }} />
-          {selectedApp && (
-            <div className="topbar-breadcrumb" style={{ display: "flex", alignItems: "center", gap: "6px", fontSize: "14px" }}>
-              <span className="topbar-breadcrumb-prefix" style={{ color: "#999", cursor: "pointer" }} onClick={() => { setSelectedApp(null); handleReset(); }}>Apps</span>
-              <span className="topbar-breadcrumb-sep" style={{ color: "#999" }}>/</span>
-              <span className="topbar-app-name" style={{ color: "#0056b3", fontWeight: 600 }}>{selectedApp.name}</span>
-            </div>
-          )}
+          <img className="topbar-logo" src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={goHome} />
           {isDemo() && <span className="topbar-demo" title="A shared, read-only demo account: run its pre-filled tests, at most 3 an hour."
             style={{ fontSize: "11px", fontWeight: 600, color: "#856404", background: "rgba(255,193,7,0.2)", padding: "2px 8px", borderRadius: "10px", whiteSpace: "nowrap" }}>Live demo</span>}
         </div>
@@ -428,8 +434,6 @@ function App() {
           </span>
           <span className="topbar-divider" style={{ color: "#ddd" }}>|</span>
           <span className="topbar-version" style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
-          {dbMode && <button className="btn btn-secondary" onClick={() => { setSelectedApp(null); handleReset(); setFolderView(true); }}>Folders</button>}
-          {dbMode && !isDemo() && folderView && <button className="btn btn-secondary" onClick={() => { setSelectedApp(null); handleReset(); setFolderView(false); }}>Applications</button>}
           {dbMode && <button className="btn btn-secondary topbar-signout" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
       </div>
@@ -441,14 +445,12 @@ function App() {
       )}
       {busyRetry && <globalThis.BusyNotice onRetry={() => handleScriptExecute(...busyRetry)} />}
 
-      {dbMode && !selectedApp ? (
-        (isDemo() || folderView) ? <FolderUI request={authFetch} report={fetchReport} demo={isDemo()}
-          onOpenApplication={async (id) => {
-            try { const r = await authFetch("/applications/" + id); if (!r.ok) throw new Error("Application unavailable");
-              setSelectedApp(await r.json()); setActiveTab("script"); }
-            catch (e) { setError(e.message); }
-          }} /> : <ApplicationList onSelect={setSelectedApp} />
-      ) : (
+      {path && <nav className="path" aria-label="Path"><button className="link-action" onClick={goHome}>Test suites</button>
+        {path.map(([name, go], i) => <span key={i}> / {go ? <button className="link-action" onClick={go}>{name}</button> : <span>{name}</span>}</span>)}</nav>}
+      {dbMode && <div hidden={!onTree}><FolderUI request={authFetch} report={fetchReport} demo={isDemo()} version={treeVersion}
+        onSystems={() => { leaveTree(); setSystemsView(true); }}
+        onOpenCase={(tc, trail) => { leaveTree(); handleReset(); setOpenCase({ id: tc.id, title: tc.title, trail }); setActiveTab("script"); }} /></div>}
+      {!dbMode || selectedApp ? (
         <>
           {selectedApp && !steps && <AppDocuments appId={selectedApp.id} />}
           <div className="tab-bar">
@@ -483,7 +485,12 @@ function App() {
             <TestCasePanel appId={selectedApp.id} onLoadCase={(tc) => { setScriptText(tc.source_text || ""); setScriptTitle(tc.title); setActiveTab("script"); }} />
           ) : null}
         </>
-      )}
+      ) : openCase ? (steps && activeTab === "execution"
+        ? <UnifiedStepView title={title} sourceFile={sourceFile} steps={steps} runId={runId} runStatus={runStatus} headless={runHeadless}
+            onExecute={handleExecute} onReset={handleBackToEditor} onBackToEditor={handleBackToEditor} />
+        : <CasePage key={openCase.id} caseId={openCase.id} request={authFetch} demo={isDemo()} sessionCount={sessionCount} onRun={handleScriptExecute}
+            onSaved={(tc) => { setOpenCase(c => ({ ...c, title: tc.title })); setTreeVersion(v => v + 1); }} />
+      ) : systemsView ? <ApplicationList onSelect={(a) => { setSelectedApp(a); setActiveTab("script"); }} /> : null}
     </div>
   );
 }
@@ -615,7 +622,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
             <h2 style={{ marginBottom: "4px" }}>{title}</h2>
-            <p className="file-info">Source: {sourceFile} | {steps.length} steps</p>
+            <p className="file-info">{sourceFile.startsWith("System: ") ? sourceFile : `Source: ${sourceFile}`} | {steps.length} steps</p>
           </div>
           {isDone && summary && (
             <span className={`status-badge ${summary.failed > 0 ? "failed" : "passed"}`}>
@@ -1172,7 +1179,7 @@ function AppDocuments({ appId }) {
       {expanded && (
         <div style={{ marginTop: "12px" }}>
           {docs.length === 0 ? (
-            <p style={{ color: "#999", fontSize: "13px" }}>No documents yet. Upload architecture docs, requirements, or specs to give AI context about this application.</p>
+            <p style={{ color: "#999", fontSize: "13px" }}>No documents yet. Upload architecture docs, requirements, or specs to give AI context about this system.</p>
           ) : docs.map((doc) => (
             <div key={doc.id} className="step-item" style={{ marginBottom: "4px" }}>
               <div className="step-desc">
@@ -1639,9 +1646,9 @@ function ApplicationList({ onSelect }) {
     <>
       <div className="card">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <h2>Applications</h2>
+          <h2>Systems</h2>
           {!isDemo() && <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
-            {showCreate ? "Cancel" : "New Application"}
+            {showCreate ? "Cancel" : "New System"}
           </button>}
         </div>
       </div>
@@ -1649,7 +1656,7 @@ function ApplicationList({ onSelect }) {
       {showCreate && <CreateApplicationForm onCreated={handleCreated} onCancel={() => setShowCreate(false)} />}
 
       {apps.length === 0 && !showCreate && (
-        <div className="card"><p style={{ color: "#999" }}>No applications yet. Create one to start testing.</p></div>
+        <div className="card"><p style={{ color: "#999" }}>No systems yet. Create one to start testing.</p></div>
       )}
 
       {apps.map((app) => (
@@ -1711,7 +1718,7 @@ function EditApplicationForm({ app, onSaved, onCancel }) {
 
   return (
     <div className="card" style={{ borderLeft: "3px solid #0056b3" }}>
-      <h2>Edit Application</h2>
+      <h2>Edit System</h2>
       <form onSubmit={handleSubmit}>
         <div style={{ marginBottom: "12px" }}>
           <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
@@ -1765,7 +1772,7 @@ function CreateApplicationForm({ onCreated, onCancel }) {
 
   return (
     <div className="card">
-      <h2>New Application</h2>
+      <h2>New System</h2>
       <form onSubmit={handleSubmit}>
         <div style={{ marginBottom: "12px" }}>
           <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
