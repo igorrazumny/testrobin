@@ -356,6 +356,10 @@ test('a case first seen finished shows no invented duration',async()=>{
   expect(screen.queryByText(/0\.0 s/)).toBeNull();
 });
 
+test('the count pill keeps the white number readable',()=>{
+  expect(fs.readFileSync('index.html','utf8')).toMatch(/\.pill-on \{[^}]*background:rgba\(0,0,0,\.22\)/);
+});
+
 test('the shell scopes its primary button so other pages keep theirs',()=>{
   const css=fs.readFileSync('index.html','utf8');
   expect(css.slice(css.indexOf('REQ-610'))).not.toMatch(/\.btn-primary/);
