@@ -129,7 +129,7 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved, aut
 const svg = (size, children, extra = {}) => <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" {...extra}>{children}</svg>;
 const Chevron = ({ open }) => svg(16, <path d="M6 3.5 10.5 8 6 12.5" />, { className: "chevron" + (open ? " open" : "") });
 const Play = ({ size }) => svg(size, <path d="M4 2.5v11l9-5.5z" fill="currentColor" stroke="none" />);
-const Arrow = () => svg(14, <path d="M3 8h10M9 4l4 4-4 4" />);
+const Arrow = ({ size = 14 }) => svg(size, <path d="M3 8h10M9 4l4 4-4 4" />);
 const CHIPS = () => ({  // built on use: React is a browser global, absent while the test setup loads this file
   passed: ["Passed", "passed", <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />],
   failed: ["Failed", "failed", <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />],
@@ -155,6 +155,7 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const [folders, setFolders] = React.useState([]);
   const [open, setOpen] = React.useState(() => new Set());
   const [openCases, setOpenCases] = React.useState(() => new Set());
+  const [allSteps, setAllSteps] = React.useState(() => new Set());
   const [casesBy, setCasesBy] = React.useState({});
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
@@ -358,8 +359,10 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   function caseRow(tc, depth) {
     const expanded = openCases.has(tc.id), result = resultOf(tc.id), status = result ? result.status : "not_run";
     const finished = result && !["pending", "running"].includes(status);
+    const steps = tc.steps || [], shown = allSteps.has(tc.id) ? steps : steps.slice(0, 8);
+    const openCaseButton = <button className="btn-outline btn-28" onClick={() => onOpenCase(tc, trailOf(byId.get(tc.folder_id)))}>Open test case</button>;
     return <div key={tc.id} data-testid={"folder-case-" + tc.id}>
-      <div className="test-row" style={{ paddingLeft: 20 + depth * 16 }}>
+      <div className={"test-row" + (expanded ? " open" : "")} style={{ paddingLeft: 20 + depth * 16 }}>
         <button className="row-toggle" aria-expanded={expanded} aria-label={(expanded ? "Collapse " : "Expand ") + tc.title} onClick={() => toggleCase(tc.id)}>
           <span className="icon-slot"><Chevron open={expanded} /></span>
           <span className="row-title"><strong title={tc.title}>{tc.title}</strong><span className="meta">{tc.application_name}</span></span>
@@ -371,25 +374,31 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
           <button className="btn-outline btn-28" aria-label={"Run " + tc.title} disabled={busy || running || noBrowser} onClick={() => onRunCase(tc, trailOf(byId.get(tc.folder_id)), !headless)}><Play size={10} />Run</button>
         </div>
       </div>
-      {expanded && <div className="detail" style={{ paddingLeft: 56 + depth * 16 }}>
-        <div className="stats">
-          <div className="stat"><span className="eyebrow">Last result</span><span className={"stat-value result-" + (status === "passed" ? "good" : status === "failed" || status === "error" ? "bad" : "none")}>{result ? RESULT_WORDS[status] || status : "—"}</span></div>
-          <div className="stat"><span className="eyebrow">Duration</span><span className="stat-value">{seconds(result)}</span></div>
-          <div className="stat"><span className="eyebrow">Last run</span><span className="stat-value">{ago(result)}</span></div>
-          <div className="stat"><span className="eyebrow">Evidence</span><span className="stat-value">{result && result.run_id && finished ? "Evidence report" : "—"}</span></div>
-          {result && result.run_id && finished && <button className="btn-outline stat-action" disabled={busy} onClick={() => download(result.run_id)}>Open evidence report<Arrow /></button>}
-        </div>
+      {expanded && <div className="detail-flat" style={{ paddingLeft: 56 + depth * 16, "--rail": (31 + depth * 16) + "px" }}>
+        {result && (result.run_id || status === "running") ? <div className="summary-line">
+          <div className="pairs">
+            <span><span className="pair-label">Last result</span> <span className={"pair-value result-" + (status === "passed" ? "good" : status === "failed" || status === "error" ? "bad" : "none")}>{RESULT_WORDS[status] || status}</span></span>
+            <span><span className="pair-label">Duration</span> <span className="pair-value">{seconds(result)}</span></span>
+            <span><span className="pair-label">Last run</span> <span className="pair-value">{ago(result)}</span></span>
+            <span><span className="pair-label">Evidence</span> <span className="pair-value">{finished ? "Available" : "—"}</span></span>
+          </div>
+          <div className="summary-actions">
+            {openCaseButton}
+            {finished && <button className="btn-outline btn-28" disabled={busy} onClick={() => download(result.run_id)}>Evidence report<Arrow size={12} /></button>}
+          </div>
+        </div> : <div className="summary-line"><span className="meta">Not run yet — run the test to collect a result and evidence.</span><div className="summary-actions">{openCaseButton}</div></div>}
         {result && result.reason && <p className="meta reason">{result.reason}</p>}
-        <ol className="case-steps">
-          {(tc.steps || []).map((s,i) => <li key={i}>{stepText(s) || "No instruction recorded"}</li>)}
-        </ol>
-        <div className="link-row">
-          <button className="quiet" onClick={() => onOpenCase(tc, trailOf(byId.get(tc.folder_id)))}>Open test case</button>
-          {!demo && <label className="meta">Move to <select className="field-inline" aria-label={"Move " + tc.title + " to suite"} value={tc.folder_id}
-            disabled={busy} onChange={e => moveCase(tc, e.target.value)}>
-            {folders.map(f => <option key={f.id} value={f.id}>{pathName(f)}</option>)}
-          </select></label>}
+        <div className="steps-block">
+          <span className="eyebrow">{"Steps \u00B7 " + steps.length}</span>
+          <ol className="flat-steps">
+            {shown.map((s,i) => <li key={i}><span className="step-no">{i + 1}</span><span>{stepText(s) || "No instruction recorded"}</span></li>)}
+          </ol>
+          {shown.length < steps.length && <button className="quiet" onClick={() => setAllSteps(now => new Set(now).add(tc.id))}>{"Show all " + steps.length + " steps"}</button>}
         </div>
+        {!demo && <label className="meta move-to">Move to <select className="field-inline" aria-label={"Move " + tc.title + " to suite"} value={tc.folder_id}
+          disabled={busy} onChange={e => moveCase(tc, e.target.value)}>
+          {folders.map(f => <option key={f.id} value={f.id}>{pathName(f)}</option>)}
+        </select></label>}
       </div>}
     </div>;
   }
