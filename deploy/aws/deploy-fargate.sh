@@ -101,7 +101,12 @@ if [ "$BUILD" = "1" ]; then
   echo "### build + push arm64 image ###"
   aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com" >/dev/null \
     || die "ECR docker login failed"
-  docker build --platform linux/arm64 -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT" || die "docker build failed"
+  # REQ-573 (amended 2026-11-07): the image carries the version the evidence report names,
+  # <UTC date>.<short sha of the commit built>, in place of the repository file's stale number.
+  SHA="$(git -C "$ROOT" rev-parse --short=7 HEAD)" || die "cannot read the commit for the version stamp"
+  STAMP="$(date -u +%Y.%m.%d).${SHA}"
+  echo "version stamp ${STAMP}"
+  docker build --platform linux/arm64 --build-arg "TESTROBIN_VERSION=${STAMP}" -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT" || die "docker build failed"
   docker push "$IMAGE" || die "docker push failed"
 else
   echo "### reusing existing image $IMAGE (pass --build to rebuild) ###"

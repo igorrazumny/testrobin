@@ -288,7 +288,7 @@ def test_req035_record_step_accepts_extra_metadata():
     run = ExecutionRun(run_id="t", session_id="s", steps=[{"step_number": 1}])
     _record_step(
         run, 0, "click", {"x": 100, "y": 200},
-        StepStatus.PASSED, None, screenshot_b64=None,
+        StepStatus.PASSED, None, shots=None,
         extra={"verification_method": "optimistic_focus", "click_x": 100, "click_y": 200},
     )
     assert len(run.results) == 1
@@ -628,7 +628,8 @@ def test_req049_record_step_attaches_ai_target_screenshot():
 
     assert len(captured) == 1
     evidence = captured[0].result_data.get("evidence", {})
-    assert "before_screenshot" in evidence
+    # REQ-573 (amended 2026-11-07): an older caller's one picture is the state after the step.
+    assert "after_screenshot" in evidence and "before_screenshot" not in evidence
     # REQ-049: the annotated screenshot must be attached when coords present.
     assert "ai_target_screenshot" in evidence
     assert evidence["ai_target_screenshot"].startswith("data:image/png;base64,")

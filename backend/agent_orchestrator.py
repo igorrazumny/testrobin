@@ -565,6 +565,7 @@ async def _capture_screenshot(ws_send, ws_receive_queue, run, step_num, keep_mar
         "b64": b64, "image_width": iw, "image_height": ih,
         "viewport_width": vw, "viewport_height": vh,
         "viewport_dpr": dpr, "scroll_x": sx, "scroll_y": sy,
+        "at": time.time(),  # REQ-573 (amended 2026-11-07): the capture time goes into the evidence
     }
 
 
@@ -660,7 +661,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 run.run_id, len(step_texts), AGENT_MODEL)
 
     completed_history = []  # what was done so far (text summaries)
-    last_screenshot_b64 = None
+    shots = StepShots()  # REQ-573 (amended 2026-11-07): the current step's pictures; replaced at each step start
     # REQ-420: track the live marker-visible screenshot from the most recent
     # REQ-052 confirmation loop. _record_step uses it as evidence so the
     # dashboard's "Marker" thumbnail shows where the AI was targeting on
@@ -675,7 +676,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
         for step_idx, step_text in enumerate(step_texts):
             if run.abort_requested:
                 _pad_remaining_steps(
-                    run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                    run, StepStatus.FAILED, on_step_complete, None,
                     verification_method="aborted_by_user",
                 )
                 run.status = RunStatus.ABORTED
@@ -688,6 +689,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             # REQ-576: stamp when this step BEGAN so the report shows a real duration
             # (previously _record_step set started_at and finished_at back-to-back -> 0ms).
             run._step_started_at = time.time()
+            shots = StepShots()  # REQ-573: this step's Before, After, their times and its action count
 
             step_done = False
 
@@ -704,14 +706,15 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
             if cap is None:
                 logger.warning("Step %d: initial screenshot failed", step_idx + 1)
+                shots.missing = "the browser returned no screenshot at the start of the step"
                 _record_step(run, step_idx, "no_screenshot", {},
-                             StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                             StepStatus.FAILED, on_step_complete, shots,
                              None, verification_method="screenshot_timeout")
-                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                 run.status = RunStatus.ABORTED
                 run.status_message = f"Step {step_idx + 1}: no screenshot from extension"
                 break
-            last_screenshot_b64 = cap["b64"]
+            shots.before, shots.before_at = cap["b64"], cap.get("at") or time.time()
             cur = cap
             ss_id = 1
 
@@ -724,7 +727,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             for attempt in range(MAX_STEP_ITERS):
                 if run.abort_requested:
                     _pad_remaining_steps(
-                        run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                        run, StepStatus.FAILED, on_step_complete, None,
                         verification_method="aborted_by_user",
                     )
                     run.status = RunStatus.ABORTED
@@ -755,7 +758,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 if data is None:
                     if run.abort_requested:
                         _pad_remaining_steps(
-                            run, StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                            run, StepStatus.FAILED, on_step_complete, None,
                             verification_method="aborted_by_user")
                         run.status = RunStatus.ABORTED
                         run.status_message = "Stopped by user"
@@ -765,9 +768,9 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     # don't assert a fixed attempt count here (a fail-fast 4xx makes only one).
                     logger.error("Step %d AI call failed: %s", step_idx + 1, ai_exc)
                     _record_step(run, step_idx, "ai_error", {"error": str(ai_exc)},
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                                 StepStatus.FAILED, on_step_complete, shots,
                                  verification_method="ai_error")
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"AI call failed: {ai_exc}"
                     step_done = True
@@ -825,7 +828,7 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     summary = tool_args.get("summary", "")
                     if result == "pass":
                         _record_step(run, step_idx, step_text[:40], tool_args,
-                                     StepStatus.PASSED, on_step_complete, last_screenshot_b64, reasoning,
+                                     StepStatus.PASSED, on_step_complete, shots, reasoning,
                                      extra={"step_summary": summary},  # REQ-582
                                      verification_method="agent_done_pass",
                                      marker_screenshot_b64=None)
@@ -833,11 +836,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                         step_done = True
                         break
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
+                                 StepStatus.FAILED, on_step_complete, shots, reasoning,
                                  extra={"step_summary": summary},  # REQ-582
                                  verification_method="agent_done_fail",
                                  marker_screenshot_b64=None)
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} failed: {summary}"
                     step_done = True
@@ -845,11 +848,11 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
 
                 if tool_name == "stuck":
                     _record_step(run, step_idx, step_text[:40], tool_args,
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64, reasoning,
+                                 StepStatus.FAILED, on_step_complete, shots, reasoning,
                                  extra={"step_summary": tool_args.get("reason", "")},  # REQ-582
                                  verification_method="agent_stuck",
                                  marker_screenshot_b64=None)
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Stuck at step {step_idx + 1}: {tool_args.get('reason', '')}"
                     step_done = True
@@ -886,6 +889,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 # REQ-561 Option A: NO pre-click confirm/gating — the next (clean) screenshot
                 # + REQ-044 state-change check verify.
                 iteration += 1
+                if (tool_name in ("click", "type_text") and isinstance(tool_args, dict)
+                        and tool_args.get("x") is not None and tool_args.get("y") is not None):
+                    # REQ-573: the marker's picture and coordinates belong to the same aimed action
+                    shots.aim = {"b64": cur["b64"], "args": dict(tool_args)}
                 try:
                     tool_result = await _execute_tool(
                         tool_name, tool_args, ws_send, ws_receive_queue, run, iteration,
@@ -898,13 +905,24 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                 except Exception as exc:
                     logger.error("Step %d tool %s failed: %s", step_idx + 1, tool_name, exc)
                     tool_result = "failed"
+                shots.did.append({"tool": tool_name, "args": _public_args(tool_name, tool_args), "result": tool_result,
+                                  "at": time.time()})  # REQ-573: what the step did, for the record; typed text stays out
 
                 # REQ-035: optimistic focus pass for non-mergeable click-on-input.
                 if (attempt == 0 and tool_name == "click" and tool_result == "done"
                         and _is_click_on_input(step_text)):
+                    # REQ-573: the click is a page action and its After is captured, or stated missing
+                    iteration += 1
+                    focus_cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
+                    shots.actions += 1
+                    if focus_cap is None:
+                        shots.after, shots.after_at = None, None
+                        shots.missing = "the browser returned no screenshot after the focus click"
+                    else:
+                        shots.after, shots.after_at = focus_cap["b64"], focus_cap.get("at") or time.time()
                     _record_step(
                         run, step_idx, step_text[:40], tool_args,
-                        StepStatus.PASSED, on_step_complete, last_screenshot_b64,
+                        StepStatus.PASSED, on_step_complete, shots,
                         reasoning="REQ-035: focus state not visually verifiable; passing after successful click",
                         extra={"click_x": tool_args.get("x"), "click_y": tool_args.get("y")},
                         verification_method="optimistic_focus",
@@ -931,15 +949,19 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                     cap = await _capture_screenshot(ws_send, ws_receive_queue, run, iteration)
                 if cap is None:
                     logger.warning("Step %d: post-action screenshot failed", step_idx + 1)
+                    shots.actions += 1
+                    shots.after, shots.after_at = None, None  # an earlier action's picture is not this After
+                    shots.missing = f"the browser returned no screenshot after {tool_name}"
                     _record_step(run, step_idx, "no_screenshot", {},
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                                 StepStatus.FAILED, on_step_complete, shots,
                                  None, verification_method="screenshot_timeout")
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1}: no screenshot after {tool_name}"
                     step_done = True
                     break
-                last_screenshot_b64 = cap["b64"]
+                shots.after, shots.after_at = cap["b64"], cap.get("at") or time.time()
+                shots.actions += 1
                 cur = cap
                 ss_id += 1
                 # REQ-561 #7: on a hard page navigation, RESET the visual
@@ -958,10 +980,10 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
             else:
                 if not step_done:
                     _record_step(run, step_idx, step_text[:40], {},
-                                 StepStatus.FAILED, on_step_complete, last_screenshot_b64,
+                                 StepStatus.FAILED, on_step_complete, shots,
                                  verification_method="max_attempts",
                                  marker_screenshot_b64=None)
-                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, last_screenshot_b64)
+                    _pad_remaining_steps(run, StepStatus.FAILED, on_step_complete, None)
                     run.status = RunStatus.ABORTED
                     run.status_message = f"Step {step_idx + 1} exceeded max attempts"
                     break
@@ -981,9 +1003,58 @@ async def agent_execute_run(run: ExecutionRun, ws_send, ws_receive_queue,
                      run.run_id, run.status.value, len(run.results))
 
 
+def _public_args(tool_name, args):
+    """REQ-573 (amended 2026-11-07) clause 7: what a type_text action typed never leaves the engine. Every
+    record of the action (the run's results and their stream, the traces, the evidence record, the report)
+    keeps the tool, the coordinates and the text's length only."""
+    if not isinstance(args, dict):
+        return args
+    if tool_name == "type_text" and "text" in args:
+        text = args.get("text")
+        return {**{k: v for k, v in args.items() if k != "text"}, "text_chars": len(text) if isinstance(text, str) else 0}
+    return dict(args)
+
+
+class StepShots:
+    """REQ-573 (amended 2026-11-07): one step's pictures, as the engine saw them.
+
+    before:   the page captured when the step started, before any action (what the AI read first).
+    after:    the page captured after the step's last action, on which the result was assessed.
+    aim:      {"b64", "args"}: the capture the AI chose its last click or typing on, with those
+              coordinates, so the marker overlay is drawn on the page the coordinates belong to.
+    actions:  how many page actions the step made; 0 is a checking step (one picture, "Checked").
+    missing:  why a picture is missing, when the browser returned none.
+    Each goes into the evidence under its own label with its capture time, never under another's."""
+
+    __slots__ = ("before", "before_at", "after", "after_at", "aim", "actions", "missing", "did")
+
+    def __init__(self):
+        self.before = self.before_at = self.after = self.after_at = self.aim = self.missing = None
+        self.actions = 0
+        self.did = []  # each page action: {"tool", "args", "result", "at"}, in order, for the record
+
+    def evidence(self):
+        """What evidence.py reads: capture_semantics 2 means the pictures carry their true labels."""
+        ev = {"capture_semantics": 2, "actions": self.actions}
+        if self.before:
+            ev["before_screenshot"] = f"data:image/png;base64,{self.before}"
+            ev["before_at"] = self.before_at
+        if self.after:
+            ev["after_screenshot"] = f"data:image/png;base64,{self.after}"
+            ev["after_at"] = self.after_at
+        if self.missing:
+            ev["missing"] = self.missing
+        if self.did:
+            ev["actions_done"] = list(self.did)
+        return ev
+
+
 def _pad_remaining_steps(run, terminal_status, on_step_complete=None,
                          last_screenshot_b64=None, verification_method=None):
     """Pad run.results so every compiled step has a result for the dashboard.
+
+    REQ-573 (amended 2026-11-07): a padded step was not run, so it carries no picture; the
+    `last_screenshot_b64` parameter is kept for older callers and ignored.
 
     REQ-036: each padded step records a verification_method drawn from the
     closed enumeration. Default chosen from terminal_status:
@@ -1007,21 +1078,22 @@ def _pad_remaining_steps(run, terminal_status, on_step_complete=None,
         pad.status = pad_status
         pad.started_at = time.time()
         pad.finished_at = time.time()
-        pad.result_data = {"status": pad_data_status, "verification_method": verification_method}
-        if last_screenshot_b64:
-            pad.result_data["evidence"] = {
-                "before_screenshot": f"data:image/png;base64,{last_screenshot_b64}",
-            }
+        pad.result_data = {"status": pad_data_status, "verification_method": verification_method,
+                           "evidence": {"capture_semantics": 2, "actions": 0, "not_run": True}}
         run.results.append(pad)
         if on_step_complete:
             on_step_complete(step_dict, pad)
 
 
 def _record_step(run, iteration, tool_name, tool_args, status,
-                 on_step_complete, screenshot_b64=None, reasoning=None,
+                 on_step_complete, shots=None, reasoning=None,
                  extra=None, verification_method=None,
-                 marker_screenshot_b64=None):
+                 marker_screenshot_b64=None, screenshot_b64=None):
     """Record a step result with full evidence.
+
+    shots: the step's StepShots (REQ-573, amended 2026-11-07): Before, After, their capture times,
+    the action count and a missing-picture reason go into the evidence under their own labels. An
+    older caller may still pass one base64 picture; it is recorded as the state after the step.
 
     verification_method: one of VERIFICATION_METHODS (REQ-036). Recorded in
     result_data so ALCOA+ auditors can see HOW each step was verified.
@@ -1044,11 +1116,16 @@ def _record_step(run, iteration, tool_name, tool_args, status,
     # wording, not this synthesized tool-call intent. Guarded — runs from raw script_text
     # may have no run.steps entry.
     _orig = run.steps[iteration] if (run.steps and iteration < len(run.steps)) else {}
+    public_args = _public_args(tool_name, tool_args)  # REQ-573 clause 7: no typed text in any record of the step
     step_dict = {
         "step_number": iteration + 1,
-        "intent": f"{tool_name}({json.dumps(tool_args)[:60]})",
+        "intent": f"{tool_name}({json.dumps(public_args)[:60]})",
         "action_type": tool_name,
         "user_text": _orig.get("user_text") or _orig.get("description") or "",
+        # REQ-573 clause 2: the compiled step's expected result is the compiler's reading, so the record
+        # marks it inferred; the report never shows it as an approved criterion.
+        "expected_result": _orig.get("expected_result") or "",
+        "criterion_source": "inferred" if _orig.get("expected_result") else "",
     }
     step_result = StepResult(step_number=iteration + 1)
     # REQ-576: real per-step duration — started_at is when the step BEGAN (stamped on `run`
@@ -1059,25 +1136,35 @@ def _record_step(run, iteration, tool_name, tool_args, status,
     step_result.action_sent = step_dict
     step_result.result_data = {
         "tool": tool_name,
-        "args": tool_args,
+        "args": public_args,
         "status": "done" if status == StepStatus.PASSED else "failed",
     }
-    # Store screenshot in evidence format so evidence.py can find it
-    if screenshot_b64:
-        step_result.result_data["evidence"] = {
-            "before_screenshot": f"data:image/png;base64,{screenshot_b64}",
-        }
+    if shots is None and screenshot_b64:  # an older caller's keyword for the one picture
+        shots = screenshot_b64
+    if isinstance(shots, str):  # an older caller with one picture: the state after the step
+        legacy, shots = shots, StepShots()
+        shots.after, shots.after_at, shots.actions = legacy, time.time(), 1
+    if shots is not None:
+        step_result.result_data["evidence"] = shots.evidence()
+        aim_rec = shots.aim if isinstance(shots.aim, dict) and shots.aim.get("b64") else None
+        base = (aim_rec or {}).get("b64") or shots.before or shots.after  # the page the AI aimed on
         # REQ-420: prefer the LIVE marker-visible screenshot (from REQ-052
         # confirmation loop) over the synthetic red-dot overlay. The live
         # marker shows the actual rendered position on the actual page,
         # capturing any layout shifts that happened between the AI's
         # screenshot and the click. Fall back to REQ-049 synthetic overlay
         # when no live marker is available.
+        # REQ-573 (amended 2026-11-07): the step's last click or typing, with its coordinates, is
+        # where the AI aimed; the agent loop records a step under its instruction, not its tool.
+        if aim_rec is not None and not marker_screenshot_b64 and tool_name not in ("click", "type_text"):
+            tool_name_for_marker, tool_args = "click", aim_rec["args"]  # the coordinates of the picture in `base`
+        else:
+            tool_name_for_marker = tool_name
         if marker_screenshot_b64:
             step_result.result_data["evidence"]["marker_screenshot"] = (
                 f"data:image/png;base64,{marker_screenshot_b64}"
             )
-        elif tool_name in ("click", "type_text") and isinstance(tool_args, dict):
+        elif tool_name_for_marker in ("click", "type_text") and base and isinstance(tool_args, dict):
             # REQ-049: synthetic red-ring overlay at the AI's raw click
             # coords. Only for click/type_text steps with explicit x/y
             # (including 0, which is a valid pixel position even if rare
@@ -1090,7 +1177,7 @@ def _record_step(run, iteration, tool_name, tool_args, status,
             if ax is not None and ay is not None:
                 try:
                     annotated = _overlay_target_dot(
-                        base64.b64decode(screenshot_b64), ax, ay)
+                        base64.b64decode(base), ax, ay)
                     annotated_b64 = base64.b64encode(annotated).decode("ascii")
                     overlay_url = f"data:image/png;base64,{annotated_b64}"
                     # REQ-420: unified under marker_screenshot so the

@@ -460,6 +460,13 @@ function App() {
   );
 }
 
+// REQ-573 (amended 2026-11-07) clause 8: the report's vocabulary from the engine's result (status and verification method), as backend/report.py reads it
+const resultWord = (r) => { const s = String(r?.status || "").toLowerCase(), m = r?.result_data?.verification_method || r?.verification_method || ""; if (["skipped", "pending", "not_run"].includes(s)) return "Not run"; if (s === "error" || ["screenshot_timeout", "ai_error"].includes(m)) return "Execution error"; if (["done", "passed"].includes(s)) return "Passed"; if (["failed", "element_not_found"].includes(s)) return "Failed"; return "Inconclusive"; };
+const RESULT_COLORS = { "Passed": "#28a745", "Failed": "#dc3545", "Execution error": "#dc3545", "Not run": "#6c757d", "Inconclusive": "#b06e00" };
+// REQ-573 (amended 2026-11-08) clause 6: the report answers 202 while its narrative is being completed (at most about a minute); wait and retry, bounded
+const fetchReport = async (runId) => { let resp = await authFetch(`${API_BASE}/reports/${runId}`); for (let i = 0; i < 25 && resp.status === 202; i++) { await new Promise(r => setTimeout(r, 3000)); resp = await authFetch(`${API_BASE}/reports/${runId}`); } return resp; };
+const REPORT_COMPLETING = "The report is still being completed; try again in a minute.";
+
 function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless, onExecute, onReset, onBackToEditor }) {
   const [sessionId, setSessionId] = useState("");
   const [sessionConnected, setSessionConnected] = useState(false);
@@ -560,7 +567,8 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
   const handleDownload = async () => {
     setDownloading(true);
     try {
-      const resp = await authFetch(`${API_BASE}/reports/${runId}`);
+      const resp = await fetchReport(runId);
+      if (resp.status === 202) { alert(REPORT_COMPLETING); return; }
       if (!resp.ok) { alert("Report failed"); return; }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
@@ -639,8 +647,9 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
             const result = getStepResult(i);
             const ev = result ? getStepEv(i, result.step_number) : null;
             const hasShots = ev && (ev.has_before_screenshot || ev.has_after_screenshot);
-            const stepStatus = result ? (result.status === "passed" || result.status === "done" ? "passed" : result.status === "skipped" ? "pending" : "failed") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
-            const statusColor = stepStatus === "passed" ? "#28a745" : stepStatus === "failed" ? "#dc3545" : stepStatus === "running" ? "#0056b3" : "#ccc";
+            const word = result ? resultWord(result) : null;  // REQ-573 clause 8
+            const stepStatus = word ? (word === "Passed" ? "passed" : word === "Failed" || word === "Execution error" ? "failed" : "other") : (isRunning && runStatus.current_step === i + 1 ? "running" : "pending");
+            const statusColor = word ? RESULT_COLORS[word] : stepStatus === "running" ? "#0056b3" : "#ccc";
             return (
               <li key={i} className="step-item"
                   data-step-index={i}
@@ -653,15 +662,14 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                   {step.expected_result && <div className="file-info">Expected: {step.expected_result}</div>}
                   {result?.error && <div style={{ color: "#dc3545", fontSize: "12px" }}>{result.error}</div>}
                 </div>
-                {stepStatus === "passed" && <span style={{ color: "#28a745", fontWeight: 600, fontSize: "13px" }}>PASS</span>}
-                {stepStatus === "failed" && <span style={{ color: "#dc3545", fontWeight: 600, fontSize: "13px" }}>FAIL</span>}
+                {word && <span style={{ color: statusColor, fontWeight: 600, fontSize: "13px" }}>{word}</span>}
                 {stepStatus === "running" && <span style={{ color: "#0056b3", fontSize: "12px" }}>running...</span>}
                 {hasShots && <span className="ev-icon" title="Click to view screenshots">[img]</span>}
                 {expandedStep === i && ev && (
                   <div className="ev-detail" onClick={e => e.stopPropagation()}>
                     <div className="ev-shots">
                       {ev.has_before_screenshot && (
-                        <div className="ev-shot"><div className="ev-label">Before</div>
+                        <div className="ev-shot"><div className="ev-label">{ev.actions === 0 ? "Checked" : "Before"}</div>
                           <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
                             style={{ cursor: "pointer" }}
                             onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
@@ -1022,7 +1030,8 @@ function RunHistoryPanel({ appId }) {
   const handleDownload = async (runId) => {
     setDownloadingId(runId);
     try {
-      const resp = await authFetch(`${API_BASE}/reports/${runId}`);
+      const resp = await fetchReport(runId);
+      if (resp.status === 202) { alert(REPORT_COMPLETING); return; }
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         alert(err.error || `Report failed (${resp.status})`);
