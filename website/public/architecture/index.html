@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Architecture - TestRobin</title>
-  <meta name="description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
+  <meta name="description" content="TestRobin runs plain-English UI and API tests: for the UI, an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and every run produces a tamper-evident, step-by-step evidence report.">
   <link rel="canonical" href="https://testrobin.ai/architecture/">
   <meta property="og:title" content="Architecture - TestRobin">
-  <meta property="og:description" content="TestRobin runs plain-English web tests: an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and produces a tamper-evident, step-by-step evidence record.">
+  <meta property="og:description" content="TestRobin runs plain-English UI and API tests: for the UI, an autonomous agent drives a real browser by sight — locating elements on the rendered screen through a grid rather than by CSS/XPath selectors — and every run produces a tamper-evident, step-by-step evidence report.">
   <meta property="og:url" content="https://testrobin.ai/architecture/">
   <meta property="og:site_name" content="TestRobin">
   <meta property="og:type" content="website">
@@ -37,10 +37,11 @@
 
     <!-- Hero — one clean sentence, engine-first -->
     <p class="pd-hero">
-      TestRobin is an AI test-execution engine &mdash; you write a test in plain English, and an
-      autonomous agent drives a real browser based on vision only. After execution,
-      it produces a step-by-step evidence record as a PDF.
+      TestRobin is an AI test-execution engine for UI and API testing &mdash; you write a test in plain English, and an
+      autonomous agent drives a real browser based on vision only or executes the API test. After execution,
+      it produces a step-by-step evidence report as a PDF.
     </p>
+    <p class="pd-hero"><strong>Where we are.</strong> Live and operational: try it at <a href="https://testrobin.ai/demo">testrobin.ai/demo</a></p>
 
     <!-- High-level overview diagram — VERBATIM design export (REQ-589, 2026-06-29): TestRobin as a client of the linked ColdVault box. -->
     <div class="arch-diagram arch-diagram--overview" role="img" aria-label="Overview pipeline: TestRobin is a client of ColdVault. A user writes a plain-English test, an AI assistant such as Claude sends one through MCP, or another agent hands one over as a task through A2A; inside the TestRobin engine on AWS an AI agent runs an ACT then VERIFY loop, driving a headless browser by vision against the target web app and producing a tamper-evident SHA-256 PDF evidence report; an AI assistant or agent gets each step's result back as text, with the same report; all inference routes to ColdVault confidential AI inference on Google Cloud Platform.">
@@ -206,6 +207,15 @@
           target, then click / type / select) followed by VERIFY (confirm the page actually
           changed the way the step intended). It does not advance on an unverified step &mdash; a step that didn&rsquo;t
           take effect is a failed step, not a silently-skipped one.
+        </p>
+      </section>
+
+      <section class="pd-section" id="api-testing">
+        <h2>API testing</h2>
+        <p>
+          AI API tests are written the same way as UI tests: a test case in plain language says what to call and what to
+          expect. The AI agent executes each step and checks the result. Every step is recorded as it runs, and each run
+          produces a step-by-step evidence report.
         </p>
       </section>
 
