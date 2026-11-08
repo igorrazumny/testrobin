@@ -25,7 +25,7 @@ def new_application(db, org_id, name):
 def seed_cases(db, org, apps, specs):
     from backend.demo import parsed_steps
     groups = {}
-    for key, name in (("own", "Our solutions"), ("external", "External solutions")):
+    for key, name in (("own", "Proprietary solutions"), ("external", "External solutions")):
         fid = ensure_folder(db.connection(), org.id, "demo:" + key, name)
         folder = db.query(TestFolder).filter_by(id=fid, org_id=org.id).one()
         folder.name, folder.parent_id = name, None

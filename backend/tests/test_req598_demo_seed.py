@@ -160,7 +160,7 @@ def test_req606_demo_folders_cases_are_stable_and_keep_legacy_content(sqlite_db)
     assert len(cases) == 4
     before = {c.app_id: c.id for c in cases}
     roots = db.query(Folder).filter_by(org_id=org.id, parent_id=None).all()
-    assert {f.name for f in roots} == {"Our solutions", "External solutions"}
+    assert {f.name for f in roots} == {"Proprietary solutions", "External solutions"}
     groups = {f.name: f.id for f in roots}
     for case in cases:
         index = [a.id for a in apps].index(case.app_id)
@@ -219,3 +219,17 @@ def test_req606_entry_correction_reseeds_once_without_rewriting_failed_evidence(
     assert failed.status == evidence.status == "failed"
     assert (failed.result_summary, evidence.action_detail, evidence.result) == original
     assert {c.id: (c.steps, c.version) for c in db.query(Case) if c.id != case.id} == neighbors
+
+
+def test_req606_the_seed_renames_our_solutions_and_keeps_the_folder(sqlite_db):
+    from backend.db.models import TestCase as Case, TestFolder as Folder
+    db = sqlite_db
+    org, _user, _apps = demo.seed_demo(db)
+    own = db.query(Folder).filter_by(org_id=org.id, name="Proprietary solutions").one()
+    before_id, before_cases = own.id, {c.id for c in db.query(Case).filter_by(org_id=org.id, folder_id=own.id)}
+    own.name = "Our solutions"; db.commit()
+    demo.seed_demo(db)
+    db.refresh(own)
+    assert own.name == "Proprietary solutions" and own.id == before_id
+    assert {c.id for c in db.query(Case).filter_by(org_id=org.id, folder_id=own.id)} == before_cases and before_cases
+    assert db.query(Folder).filter_by(org_id=org.id, name="Our solutions").count() == 0

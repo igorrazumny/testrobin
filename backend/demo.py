@@ -79,8 +79,8 @@ READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with
 NOT_IN_DEMO = "This is the live demo: that part of TestRobin is not in it. Sign in with your own account to use it."
 ONLY_PREFILLED = "This is the live demo: only its pre-filled tests can run, headless, as they are."
 NOT_PREPARED = "This is the live demo: this test is not prepared yet. Click Execute again in a minute."
-BUSY = ("This is the live demo: a test is running in TestRobin's browser right now, and one runs at a time. "
-        "Try again in a minute.")
+BUSY = ("TestRobin's browser is busy with another test, so this test did not start. Nothing is wrong with this "
+        "test. One test runs at a time on this browser; start it again once the browser is free.")
 LIMIT = ("This is the live demo: it runs at most {hourly} tests an hour and {daily} a day for all "
          "visitors together. It is open again at {when} UTC.")
 PREPARING_PAUSED = "This is the live demo: its tests could not be prepared for now. Try again at {when} UTC."
@@ -131,14 +131,14 @@ APPS = [
 
 # REQ-606: entry/reading checks only; no question submission, private login or model comparison.
 APPS.extend([
-    {"name": "GlassHood", "url": "https://app.glasshood.ai/demo", "group": "Our solutions",
+    {"name": "GlassHood", "url": "https://app.glasshood.ai/demo", "group": "Proprietary solutions",
      "description": "Enter the public read-only monitoring demo.",
      "title": "Open the GlassHood read-only demo",
      "script": "\n".join(["Open https://app.glasshood.ai/demo",
          "If the entry page shows 'Live demo', click it; if the read-only workspace is already open "
          "with 'Read-only' and 'All systems', do not click anything",
          "Check that the page shows 'Read-only' and 'All systems'"])},
-    {"name": "ColdVault", "url": "https://coldvault.ai/", "group": "Our solutions",
+    {"name": "ColdVault", "url": "https://coldvault.ai/", "group": "Proprietary solutions",
      "description": "Open the anonymous entry screen without sending a question.",
      "title": "Open the ColdVault anonymous workspace",
      "script": "\n".join(["Open https://coldvault.ai/",
@@ -458,8 +458,8 @@ async def decide(body, now=None):
         return refuse(ONLY_PREFILLED), body
     if app["prepared"] is None:
         return refuse(NOT_PREPARED), body
-    if browser_busy():
-        return refuse(BUSY), body
+    if browser_busy():  # "busy" tells the dashboard this is a temporary condition, not an error (REQ-606 clause 5)
+        return JSONResponse(status_code=403, content={"error": BUSY, "busy": True}), body
     when = open_again(times, now or datetime.now(timezone.utc))
     if when is not None:
         return refuse(LIMIT.format(hourly=HOURLY, daily=DAILY, when=when.strftime("%H:%M"))), body

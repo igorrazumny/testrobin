@@ -842,7 +842,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     # REQ-606: include preparations/folder sequences and every driver's teardown in admission.
     if execution_slots.blocked() or (req.headless and execution_slots.busy()):
-        return JSONResponse(status_code=409, content={"error": "TestRobin's browser is in use."})
+        return JSONResponse(status_code=409, content={"error": "TestRobin's browser is in use.", "busy": True})
     if req.test_case_id:
         from backend.folders import validate_case_start
         validate_case_start(user.org_id, req.test_case_id, req.app_id)
