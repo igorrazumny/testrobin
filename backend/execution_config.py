@@ -40,6 +40,9 @@ def describe():
         "agent_model": _model("agent"),
         "compile_provider": os.getenv("COMPILE_PROVIDER", "openai").lower().strip(),
         "compile_model": _model("compile"),
+        # REQ-599: the reasoning effort each role's calls carry ("provider default" when the deploy set none)
+        "agent_reasoning_effort": os.getenv("AGENT_REASONING_EFFORT", "").strip().lower() or "provider default",
+        "compile_reasoning_effort": os.getenv("COMPILE_REASONING_EFFORT", "").strip().lower() or "provider default",
         "agent_system_prompt": hashlib.sha256(ao.AGENT_SYSTEM.encode("utf-8")).hexdigest()[:16],
         "max_step_iters": ao.MAX_STEP_ITERS,
         "screenshot_max_edge": ao.SCREENSHOT_MAX_EDGE,
