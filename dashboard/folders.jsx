@@ -45,16 +45,30 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
     try { await action(); } catch (e) { setError(String(e.message)); } finally { setBusy(false); }
   }
   const save = () => act(async () => {
-    const data = await readJson(request, "/test-cases/" + caseId, { method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ title: title.trim(), steps: lines.map((description, i) => ({ step_number: i + 1, description })) }) });
+    const change = { title: title.trim() };
+    if (text !== saved) {  // an unchanged line keeps its whole saved step; a rewritten line is a new step
+      const spare = [...(tc.steps || [])];
+      change.steps = lines.map((description, i) => {
+        const at = spare.findIndex(s => stepText(s).trim() === description);
+        return at >= 0 ? { ...spare.splice(at, 1)[0], step_number: i + 1 } : { step_number: i + 1, description };
+      });
+    }
+    const data = await readJson(request, "/test-cases/" + caseId, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) });
     const fresh = await readJson(request, "/test-cases/" + caseId);
     show(fresh); onSaved(data);
   });
   const run = () => act(async () => {
     const post = (url, value) => readJson(request, url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
     // the demo's guard answers its own compile from the stored script; a saved case is prepared as itself
-    const ready = demo ? await post("/test-cases/compile-text", { text: saved, title: tc.title, app_id: tc.app_id })
-                       : await post("/test-cases/" + caseId + "/prepare", {});
+    let ready;
+    try {
+      ready = demo ? await post("/test-cases/compile-text", { text: saved, title: tc.title, app_id: tc.app_id })
+                   : await post("/test-cases/" + caseId + "/prepare", {});
+      if (!demo && ready.version !== tc.version) throw Object.assign(new Error("This test case changed since it was opened. Review it and run it again."), { status: 409 });
+    } catch (e) {
+      if (e.status === 409) show(await readJson(request, "/test-cases/" + caseId));  // never mix one revision's steps with another's label
+      throw e;
+    }
     let session = "headless-" + Date.now();
     if (ownBrowser) {
       const sessions = (await readJson(request, "/sessions")).sessions || [];

@@ -61,3 +61,16 @@ def test_saving_changed_steps_touches_only_this_case_and_never_runs_the_old_comp
     assert c.post("/test-cases/c1/prepare").json()["steps"] == [{"intent": "Changed"}]
     after = row("c2")
     assert (after.title, after.steps, after.version) == (before.title, before.steps, before.version)
+
+
+def test_a_compilation_is_never_published_over_a_newer_revision(environment, monkeypatch):
+    c = environment
+    def edit_during_compile(steps):
+        assert c.put("/test-cases/c1", json={"steps": [{"step_number": 1, "description": "New"}]}).status_code == 200
+        return [{"intent": steps[0]["description"]}]
+    monkeypatch.setattr(test_cases, "compile_steps", edit_during_compile)
+    r = c.post("/test-cases/c1/prepare")
+    assert r.status_code == 409 and "changed" in r.json()["error"]
+    assert row("c1").compiled_actions is None and row("c1").steps[0]["description"] == "New"
+    monkeypatch.setattr(test_cases, "compile_steps", lambda steps: [{"intent": steps[0]["description"]}])
+    assert c.post("/test-cases/c1/prepare").json()["steps"] == [{"intent": "New"}]

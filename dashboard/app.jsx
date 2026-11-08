@@ -401,7 +401,7 @@ function App() {
   const scroller = () => document.body.classList.contains("embed") ? document.querySelector(".app") : document.scrollingElement;
   useEffect(() => { if (onTree && scroller()) scroller().scrollTop = treeScroll.current; }, [onTree]);
   const leaveTree = () => { if (onTree && scroller()) treeScroll.current = scroller().scrollTop; };
-  const goHome = () => { setSelectedApp(null); setOpenCase(null); setSystemsView(false); handleReset(); };
+  const goHome = () => { setSelectedApp(null); setOpenCase(null); setSystemsView(false); handleReset(); setTreeVersion(v => v + 1); };  // a draft run under Systems can add a test case
   const path = !dbMode || onTree ? null : openCase
     ? [...openCase.trail.map(name => [name, goHome]), [openCase.title]]
     : selectedApp ? [["Systems", () => { setSelectedApp(null); handleReset(); }], [selectedApp.name]] : [["Systems"]];

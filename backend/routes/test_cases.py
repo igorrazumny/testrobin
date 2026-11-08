@@ -19,6 +19,7 @@ from backend.generator import generate_test_cases
 logger = logging.getLogger("testrobin")
 
 router = APIRouter()
+CHANGED = "This test case changed while it was being prepared. Review it and run it again."
 
 
 @router.get("/applications/{app_id}/test-cases")
@@ -81,11 +82,19 @@ def prepare_test_case(test_case_id: str, authorization: str = Header(None)):
             return JSONResponse(status_code=404, content={"error": "Test case not found"})
         if not tc.steps:
             return JSONResponse(status_code=400, content={"error": "This test case has no test steps yet."})
-        if not tc.compiled_actions:
-            tc.compiled_actions = compile_steps(tc.steps)
-            tc.status = "compiled"
-            db.commit()
-        return {"title": tc.title, "steps": tc.compiled_actions, "version": tc.version}
+        if tc.compiled_actions:
+            return {"title": tc.title, "steps": tc.compiled_actions, "version": tc.version}
+        title, steps, seen = tc.title, tc.steps, tc.version
+        db.rollback()  # no transaction is held during the model call
+        compiled = compile_steps(steps)
+        # A compilation belongs only to the revision it was made from; never publish it over a newer one.
+        same = TestCase.version == seen if seen is not None else TestCase.version.is_(None)
+        stored = db.query(TestCase).filter(TestCase.id == test_case_id, TestCase.org_id == user.org_id, same).update(
+            {"compiled_actions": compiled, "status": "compiled"}, synchronize_session=False)
+        db.commit()
+        if not stored:
+            return JSONResponse(status_code=409, content={"error": CHANGED})
+        return {"title": title, "steps": compiled, "version": seen}
     finally:
         db.close()
 

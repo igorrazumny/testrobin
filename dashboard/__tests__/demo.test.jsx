@@ -76,6 +76,22 @@ describe('REQ-598 the live demo visitor', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
+  test('coming back from Systems refreshes the suite counts', async () => {
+    signedIn('admin');
+    let count = 1, reads = 0;
+    globalThis.fetch = vi.fn((url) => {
+      if (/\/folders$/.test(String(url))) { reads += 1; return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ folders: [{ id: 'f1', name: 'Suite', parent_id: null, test_count: count }] }) }); }
+      return dbFetch(url);
+    });
+    const { container } = render(<App />);
+    await screen.findByText('Run all tests (1)');
+    fireEvent.click(await screen.findByText('Systems'));
+    count = 2;
+    fireEvent.click(container.querySelector('.topbar-logo'));
+    await screen.findByText('Run all tests (2)');
+    expect(reads).toBeGreaterThan(1);
+  });
+
   test('gets a read-only script editor with Execute and without import, save or the own-browser option', () => {
     signedIn('demo');
     render(<ScriptEditorPanel {...editorProps} />);

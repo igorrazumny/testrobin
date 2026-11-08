@@ -249,6 +249,39 @@ test('running links the run to this case and revision',async()=>{
   expect(a[5]).toEqual({app_id:'a1',test_case_id:'c1',label:'System: System A, revision 3'});
 });
 
+test('a title-only save sends no steps, and an edit keeps the whole saved step of each unchanged line',async()=>{
+  const rich={step_number:7,description:'Keep this',expected_result:'It shows',test_data:'x',user_text:'Keep this'};
+  const first=casePage({}, {steps:[rich,{step_number:8,description:'Old line',expected_result:'Stale'}]});
+  fireEvent.change(await screen.findByLabelText('Test case title'),{target:{value:'Renamed'}});
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(()=>expect(first.onSaved).toHaveBeenCalledTimes(1));
+  expect(first.seen.find(c=>c.method==='PUT').body).toEqual({title:'Renamed'});
+  await waitFor(()=>expect(screen.getByLabelText('Test case title').value).toBe('Renamed'));
+  fireEvent.change(screen.getByLabelText('Test steps'),{target:{value:'New line\nKeep this'}});
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(()=>expect(first.onSaved).toHaveBeenCalledTimes(2));
+  expect(first.seen.filter(c=>c.method==='PUT')[1].body.steps).toEqual([{step_number:1,description:'New line'},{...rich,step_number:2}]);
+});
+
+test('a revision that changed since opening is reloaded, never run under the old label',async()=>{
+  let version=3;
+  const steps=[{description:'Old saved'}];
+  const seen=[];
+  const req=(url,opts={})=>{
+    seen.push(url);
+    if(url==='/test-cases/c1/prepare'){version=4;steps[0]={description:'New saved'};return response(200,{title:'Case one',steps:[{intent:'new'}],version:4});}
+    return response(200,{id:'c1',title:'Case one',app_id:'a1',application_name:'System A',version,steps:[...steps]});
+  };
+  const onRun=vi.fn();
+  render(<globalThis.TestCasePage caseId="c1" request={req} demo={false} sessionCount={0} onRun={onRun} onSaved={vi.fn()}/>);
+  await screen.findByRole('heading',{name:'Case one'});
+  fireEvent.click(screen.getByText('Run test'));
+  expect((await screen.findByRole('alert')).textContent).toContain('changed');
+  expect(onRun).not.toHaveBeenCalled();
+  await waitFor(()=>expect(screen.getByText(/System A/).textContent).toContain('Revision 4'));
+  expect(screen.getByLabelText('Test steps').value).toBe('New saved');
+});
+
 test('the demo page is read-only and runs through the demo path',async()=>{
   const {seen,onRun}=casePage({demo:true});
   await screen.findByText('Check the first system');
