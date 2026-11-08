@@ -45,6 +45,14 @@ PROVIDERS: dict[str, dict[str, str]] = {
         "url": "https://api.openai.com/v1/chat/completions",
         "key_env": "OPENAI_API_KEY",
     },
+    "anthropic": {
+        # REQ-605: Anthropic's Claude direct, through Anthropic's OpenAI-compatible chat-completions
+        # endpoint (same messages with image_url parts, same function tools, choices[0].message.tool_calls
+        # back; Bearer key). Probed 2026-11-08 with the agent's call shape: claude-opus-5-5 answered with
+        # the done tool. Limits are sent as max_tokens (the non-OpenAI branch of call_chat).
+        "url": "https://api.anthropic.com/v1/chat/completions",
+        "key_env": "ANTHROPIC_API_KEY",
+    },
     "dashscope": {
         # Alibaba Cloud DashScope, Singapore region, OpenAI-compat mode.
         # Same payload shape as OpenAI for chat + vision (image_url content).
