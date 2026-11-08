@@ -15,6 +15,7 @@
 #
 #   switch-website-domain.sh           the switch; a second run continues where the first stopped
 #   switch-website-domain.sh --status  read-only: the Amplify domain and the three names
+#   switch-website-domain.sh --rules   only our rules on the Amplify app (a site already switched); no DNS change
 #   switch-website-domain.sh --back    the way back: the three names to testrobin-alb in one Route 53
 #                                      change first, then disconnect and remove our rules (the two redirects
 #                                      and the not-found page)
@@ -54,12 +55,13 @@ awsb() {
 }
 
 MODE=apply
-[ $# -le 1 ] || die "too many arguments (usage: switch-website-domain.sh [--status|--back])"
+[ $# -le 1 ] || die "too many arguments (usage: switch-website-domain.sh [--status|--back|--rules])"
 case "${1:-}" in
   "") ;;
   --status) MODE=status ;;
   --back) MODE=back ;;
-  *) die "unknown argument: $1 (usage: switch-website-domain.sh [--status|--back])" ;;
+  --rules) MODE=rules ;;
+  *) die "unknown argument: $1 (usage: switch-website-domain.sh [--status|--back|--rules])" ;;
 esac
 
 WORK=$(mktemp -d) || die "mktemp"
@@ -105,6 +107,21 @@ if [ "$MODE" = status ]; then
   D=$(domain); echo "Amplify domain ${DOMAIN}: $D"
   read -r _ DIST _ <<< "$D"
   records
+  exit 0
+fi
+
+# --rules (REQ-593, 2026-11-08, second): only our rules on the Amplify app (the redirects, the demo, the not-found
+# page), for a site already switched; DNS and the domain are not touched. Then the demo address is checked.
+if [ "$MODE" = rules ]; then
+  set_rules add
+  echo "the Amplify app has our rules"
+  deadline; OK=""
+  while [ "$(left)" -gt 0 ]; do
+    if [ "$(code "https://${DOMAIN}/demo")" = "302 https://app.${DOMAIN}/demo" ]; then OK=1; break; fi
+    echo "  waiting for https://${DOMAIN}/demo to lead to the demo (+$(elapsed) s)"; pause
+  done
+  [ -n "$OK" ] || die "https://${DOMAIN}/demo does not lead to https://app.${DOMAIN}/demo after $(elapsed) s"
+  echo "https://${DOMAIN}/demo leads to https://app.${DOMAIN}/demo"
   exit 0
 fi
 

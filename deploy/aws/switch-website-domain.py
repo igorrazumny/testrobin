@@ -35,6 +35,13 @@ RULES = [
 # (302 to the target), measured live on 2026-11-06. Amplify applies such a rule only when no file matches, and
 # applies rules top-down, so it goes after the redirects.
 NOT_FOUND = {"source": "/<*>", "target": "/404.html", "status": "404-200"}
+# The live demo at the website's own address (REQ-593, 2026-11-08, second): /demo, /demo/ and anything below it lead
+# to the app's demo with a temporary redirect, as glasshood.ai/demo does. Path rules, so they go after the domain
+# rules and before the not-found rule; www.testrobin.ai/demo reaches them through the www domain rule.
+DEMO = [
+    {"source": "/demo", "target": "https://app.testrobin.ai/demo", "status": "302"},
+    {"source": "/demo/<*>", "target": "https://app.testrobin.ai/demo", "status": "302"},
+]
 # The not-found rule an earlier run added (2026-11-06, the redirect). It is ours: add replaces it, remove removes it.
 EARLIER = [{"source": "/<*>", "target": "/404.html", "status": "404"}]
 
@@ -140,18 +147,23 @@ def main(cmd, *args):
         # Missing, null and "" all mean no condition; Amplify leaves the field out.
         same = lambda a, b: (all(a.get(k) == b.get(k) for k in ("source", "target", "status"))
                              and (a.get("condition") or "") == (b.get("condition") or ""))
-        ours = RULES + [NOT_FOUND] + EARLIER
+        ours = RULES + DEMO + [NOT_FOUND] + EARLIER
         if args[1] == "add":
             # Every rule on an address we need must be ours (an earlier run's included). A different one, also one
             # for some visitors only, stops the run before any change, whether or not ours is there too: ours from
             # an earlier run must not hide it.
             if any(c.get("source") == r["source"] and not any(same(c, o) for o in ours)
-                   for r in RULES + [NOT_FOUND] for c in current):
+                   for r in RULES + DEMO + [NOT_FOUND] for c in current):
                 sys.exit(3)
             current = [c for c in current if not any(same(c, e) for e in EARLIER)]  # replaced by NOT_FOUND below
             for r in reversed(RULES):
                 if not any(same(c, r) for c in current):
                     current.insert(0, dict(r))
+            # the demo's path rules right after the last domain rule, also when the domain rules were there already
+            at = 1 + max(i for i, c in enumerate(current) if any(same(c, r) for r in RULES))
+            for r in reversed(DEMO):
+                if not any(same(c, r) for c in current):
+                    current.insert(at, dict(r))
             if not any(same(c, NOT_FOUND) for c in current):
                 current.append(dict(NOT_FOUND))
         else:

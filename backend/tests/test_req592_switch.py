@@ -157,6 +157,11 @@ def answer():
         if r["source"].startswith("https://") and not slash and scheme == "https" and host == src_host.lower():
             return (int(r["status"]), "", r["target"].rstrip("/") + path)
     if scheme == "http": return (301, "", "https://%s/" % host)
+    for r in rules if late != "never" else []:  # a path rule (REQ-593's demo): "/x" exactly, "/x/<*>" anything below
+        s = r["source"]
+        if s.startswith("/") and s != "/<*>" and not r.get("condition") and (
+                path == s or (s.endswith("/<*>") and path.startswith(s[:-3]))):
+            return (int(r["status"]), "", r["target"])
     if "no-such-page" in path:  # not on the site: Amplify's empty 404, or what its not-found rule does, as measured
         # live 2026-11-06: status 404 is a 404 redirect (302 to the target), 404-200 serves the target with 404
         rule = next((r for r in rules if r.get("source") == "/<*>" and not r.get("condition")), None)
@@ -561,7 +566,7 @@ def test_the_not_found_rule_an_earlier_run_added_is_ours_replaced_and_removed(tm
     foreign = {"source": "/old", "target": "/new", "status": "301"}
     out = _rules(tmp_path, redirects + [foreign, _EARLIER], "add")
     assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == redirects + [foreign, {"source": "/<*>", "target": "/404.html", "status": "404-200"}]
+    assert json.loads(out.stdout) == redirects + _DEMO + [foreign, {"source": "/<*>", "target": "/404.html", "status": "404-200"}]
     assert json.loads(_rules(tmp_path, redirects + [_EARLIER, foreign], "remove").stdout) == [foreign]
 
 
@@ -608,3 +613,68 @@ def test_a_domain_that_never_becomes_available_stops_before_testrobin_ai_changes
     assert not any("update-domain-association" in line for line in _mutations(tmp_path))
     s = _states(tmp_path)
     assert s[("testrobin.ai.", "A")] == _ALB + "." and s[("testrobin.ai.", "AAAA")] == _ALB + "."
+
+
+# REQ-593, amended 2026-11-08 (second): testrobin.ai/demo leads to the app's demo, as glasshood.ai/demo does.
+_DEMO = [{"source": "/demo", "target": "https://app.testrobin.ai/demo", "status": "302"},
+         {"source": "/demo/<*>", "target": "https://app.testrobin.ai/demo", "status": "302"}]
+
+
+def test_the_demo_rules_go_after_the_domain_rules_and_before_the_not_found_page(tmp_path):
+    foreign = {"source": "/old", "target": "/new", "status": "301"}
+    rules = json.loads(_rules(tmp_path, [foreign], "add").stdout)
+    assert [r["status"] for r in rules[:2]] == ["301", "301"] and rules[2:4] == _DEMO
+    assert rules[4] == foreign and rules[-1]["source"] == "/<*>"
+    assert json.loads(_rules(tmp_path, rules, "add").stdout) == rules  # a second add changes nothing
+    assert json.loads(_rules(tmp_path, rules, "remove").stdout) == [foreign]  # the way back removes them too
+    other = {"source": "/demo", "target": "https://elsewhere.example/", "status": "302"}
+    assert _rules(tmp_path, [other], "add").returncode == 3  # someone else's /demo rule stops the add
+
+
+def _switched(tmp_path, rules_before):
+    _world(tmp_path)
+    assert _run(tmp_path).returncode == 0
+    (tmp_path / "rules.json").write_text(json.dumps(rules_before))
+    (tmp_path / "log").write_text("")
+    return _states(tmp_path)
+
+
+def test_rules_mode_adds_the_demo_rules_and_changes_nothing_in_dns(tmp_path):
+    # The live case: testrobin.ai switched on 2026-11-05/06, its rules from then, no demo rule yet.
+    before = _switched(tmp_path, [])
+    _world_rules = [r for r in json.loads(_rules(tmp_path, [], "add").stdout) if r not in _DEMO]
+    (tmp_path / "rules.json").write_text(json.dumps(_world_rules))
+    r = _run(tmp_path, "--rules")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "https://testrobin.ai/demo leads to https://app.testrobin.ai/demo" in r.stdout
+    assert all("update-app" in line for line in _mutations(tmp_path)) and len(_mutations(tmp_path)) == 1
+    assert _states(tmp_path) == before
+    rules = json.loads((tmp_path / "rules.json").read_text())
+    assert rules[2:4] == _DEMO and rules[-1]["status"] == "404-200"
+
+
+def test_rules_mode_stops_on_someone_elses_demo_rule_without_a_change(tmp_path):
+    other = {"source": "/demo", "target": "https://elsewhere.example/", "status": "302"}
+    _switched(tmp_path, [other])
+    r = _run(tmp_path, "--rules")
+    assert r.returncode == 1 and "nothing was changed" in r.stderr and _mutations(tmp_path) == []
+
+
+def test_rules_mode_reports_a_demo_address_that_never_leads_to_the_demo(tmp_path):
+    _switched(tmp_path, [])
+    r = _run(tmp_path, "--rules", FAKE_REDIRECTS="never", limit="20")
+    assert r.returncode == 1 and "does not lead to https://app.testrobin.ai/demo" in r.stderr
+
+
+def test_the_demo_address_also_works_from_www_and_with_a_slash(tmp_path):
+    _switched(tmp_path, [])
+    assert _run(tmp_path, "--rules").returncode == 0
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}", FAKE_DIR=str(tmp_path))
+    def code(url):
+        return subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code} %{redirect_url}", url],
+                              env=env, capture_output=True, text=True).stdout
+    assert code("https://testrobin.ai/demo") == "302 https://app.testrobin.ai/demo"
+    assert code("https://testrobin.ai/demo/") == "302 https://app.testrobin.ai/demo"
+    assert code("https://www.testrobin.ai/demo") == "301 https://testrobin.ai/demo"  # then the rule above
+    assert code("https://testrobin.ai/no-such-page") == "404 "
+    assert code("https://testrobin.ai/") == "200 "

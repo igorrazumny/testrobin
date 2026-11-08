@@ -107,6 +107,7 @@ demo-seed:
 
 # REQ-592 "The switch": testrobin.ai, www and architecture.testrobin.ai -> the Amplify website.
 # Public names: run only with authorization, at a quiet hour. ARGS=--status reads only;
-# the way back: make switch-website-domain ARGS=--back
+# the way back: make switch-website-domain ARGS=--back. ARGS=--rules (REQ-593, 2026-11-08) sets only the
+# Amplify app's rules (the redirects, the live demo at testrobin.ai/demo, the not-found page); no DNS change.
 switch-website-domain:
 	bash deploy/aws/switch-website-domain.sh $(ARGS)
