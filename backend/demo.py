@@ -57,7 +57,8 @@ ATTEMPTS = []                      # when this process called the model to prepa
 # What the demo user may read: the routes the dashboard needs. The app scopes applications and test
 # cases to the caller's organization; a run, report or evidence is checked here against the demo's
 # own runs. /traces (every organization's trace export, REQ-596) and /training are not in the demo.
-READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence", "/consumption")
+READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence", "/consumption",
+         "/auth/me")  # REQ-492: the dashboard confirms the login before it shows anything
 
 READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with Execute, or sign in "
              "with your own account to change anything.")
