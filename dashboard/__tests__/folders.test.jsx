@@ -377,6 +377,18 @@ test('the header and footer share one column and the footer has no top border',(
   expect(css).not.toMatch(/\.tr-footer \{[^}]*border-top/);
 });
 
+test('a test still being prepared counts as a run, without an evidence button',async()=>{
+  const req=(url,opts={})=>{
+    if(url==='/folder-runs/job') return response(200,{id:'job',status:'running',summary:{},cases:[{id:'c1',title:'Case one',application_name:'A',version:1,status:'running',run_id:null,reason:''}]});
+    return request(url,opts);
+  };
+  await openMixed({request:vi.fn(req)});
+  fireEvent.click(screen.getByLabelText('Run all tests in Mixed'));
+  await screen.findByText('Last result');
+  expect(screen.queryByText(/Not run yet/)).toBeNull();
+  expect(screen.queryByText('Evidence report')).toBeNull();
+});
+
 test('an unknown result reads Not run with dashes and no Report',async()=>{
   await openMixed();
   expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);

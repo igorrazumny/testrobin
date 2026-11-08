@@ -375,7 +375,7 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
         </div>
       </div>
       {expanded && <div className="detail-flat" style={{ paddingLeft: 56 + depth * 16, "--rail": (31 + depth * 16) + "px" }}>
-        {result && result.run_id ? <div className="summary-line">
+        {result && (result.run_id || status === "running") ? <div className="summary-line">
           <div className="pairs">
             <span><span className="pair-label">Last result</span> <span className={"pair-value result-" + (status === "passed" ? "good" : status === "failed" || status === "error" ? "bad" : "none")}>{RESULT_WORDS[status] || status}</span></span>
             <span><span className="pair-label">Duration</span> <span className="pair-value">{seconds(result)}</span></span>
