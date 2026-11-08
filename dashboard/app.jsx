@@ -392,9 +392,11 @@ function App() {
 
     let pollHandle = null;
     let es = null;
+    let settled = false;  // REQ-612: polls overlap, so an older answer can land after the final one; nothing moves a finished run back
 
     const onSnapshot = (data) => {
-      if (!data || data.error) return;
+      if (settled || !data || data.error) return;
+      settled = ["completed", "aborted", "failed"].includes(data.status);
       setRunStatus(data);
     };
 
@@ -440,6 +442,7 @@ function App() {
     }
 
     return () => {
+      settled = true;
       if (es) es.close();
       if (pollHandle) clearInterval(pollHandle);
     };

@@ -76,6 +76,34 @@ describe('REQ-598 the live demo visitor', () => {
     await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
+  test('an older poll answering after the finished one never puts the run back to running', async () => {
+    signedIn('admin');
+    const done = { status: 'completed', total_steps: 1, current_step: 1, results: [{ step_number: 1, status: 'pass' }], summary: { passed: 1, failed: 0 } };
+    const running = { status: 'running', total_steps: 1, current_step: 1, results: [] };
+    const answer = v => ({ ok: true, status: 200, json: () => Promise.resolve(v) });
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    let polls = 0, releaseOld;
+    const old = new Promise(r => { releaseOld = () => r(answer(running)); });
+    globalThis.fetch = vi.fn(url => {
+      const u = String(url), json = v => Promise.resolve(answer(v));
+      if (u.includes('/compile-text')) return json({ title: 'T', steps: [{ intent: 'Open the shop' }] });
+      if (u.includes('/runs/start')) return json({ run_id: 'r1' });
+      if (u.endsWith('/runs/r1')) { polls += 1; return polls === 1 ? old : json(done); }
+      if (u.includes('/evidence/')) return json({ steps: [] });
+      if (u.includes('/draft')) return json({ script: 'Open the shop', title: 'T' });
+      return dbFetch(url);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText('Systems'));
+    fireEvent.click(await screen.findByText('Practice shop (Swag Labs)'));
+    fireEvent.click(await waitFor(() => { const b = screen.getByText('Execute'); expect(b.disabled).toBe(false); return b; }));
+    await screen.findByText('ALL PASSED', {}, { timeout: 3000 });
+    releaseOld();
+    await new Promise(r => setTimeout(r, 50));
+    expect(screen.queryByText('ALL PASSED')).not.toBeNull();
+    expect(screen.queryByText(/Running step/)).toBeNull();
+  });
+
   test('coming back from Systems refreshes the suite counts', async () => {
     signedIn('admin');
     let count = 1, reads = 0;
