@@ -175,3 +175,47 @@ def test_req606_demo_folders_cases_are_stable_and_keep_legacy_content(sqlite_db)
     assert old.parent_id == groups["External solutions"] and legacy.folder_id == old.id
     assert {c.app_id: c.id for c in db.query(Case).filter_by(org_id=org.id, source="demo")} == before
     assert db.query(Case).filter_by(id=legacy.id).one().title == "Historical case"
+
+
+def test_req606_entry_correction_reseeds_once_without_rewriting_failed_evidence(sqlite_db, monkeypatch):
+    """A revised fixture invalidates its old preparation, not the result that exposed it."""
+    from copy import deepcopy
+    from backend.db.models import Run, RunStep, TestCase as Case
+
+    db = sqlite_db
+    current = deepcopy(demo.APPS)
+    previous = deepcopy(current)
+    glass_spec = next(s for s in previous if s["name"] == "GlassHood")
+    glass_spec["script"] = "\n".join([
+        "Open https://app.glasshood.ai/demo", "Click 'Live demo'",
+        "Check that the page shows 'Read-only' and 'All systems'"])
+    with monkeypatch.context() as old:
+        old.setattr(demo, "APPS", previous)
+        org, _, apps = demo.seed_demo(db)
+    app = next(a for a in apps if a.name == "GlassHood")
+    case = db.query(Case).filter_by(app_id=app.id, source="demo").one()
+    old_steps = demo.parsed_steps(glass_spec["script"])
+    case.compiled_actions, case.status = old_steps, "compiled"
+    demo.store_prepared(db, app.id, glass_spec["script"], old_steps)
+    failed = Run(org_id=org.id, app_id=app.id, test_case_id=case.id, status="failed",
+                 result_summary={"failed": 1, "script": glass_spec["script"]})
+    db.add(failed); db.flush()
+    evidence = RunStep(run_id=failed.id, step_order=2, action_type="click", status="failed",
+                       action_detail={"user_text": "Click 'Live demo'"},
+                       result={"summary": "Live demo was not visible; workspace already open"})
+    db.add(evidence); db.commit()
+    case_id, folder_id, version = case.id, case.folder_id, case.version
+    original = (deepcopy(failed.result_summary), deepcopy(evidence.action_detail), deepcopy(evidence.result))
+    neighbors = {c.id: (deepcopy(c.steps), c.version) for c in db.query(Case) if c.id != case.id}
+
+    demo.seed_demo(db)
+    demo.seed_demo(db)
+    db.expire_all()
+    revised = next(s for s in current if s["name"] == "GlassHood")["script"]
+    assert case.id == case_id and case.folder_id == folder_id and case.version == version + 1
+    assert case.steps == demo.parsed_steps(revised) and app.draft_script == revised
+    assert case.compiled_actions is None and case.status == "draft"
+    assert demo.demo_apps(db, org.id)[app.id]["prepared"] is None
+    assert failed.status == evidence.status == "failed"
+    assert (failed.result_summary, evidence.action_detail, evidence.result) == original
+    assert {c.id: (c.steps, c.version) for c in db.query(Case) if c.id != case.id} == neighbors
