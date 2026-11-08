@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from backend.orchestrator import run_status_is_terminal
+from backend import execution_slots
 
 APP_URL = "https://app.testrobin.ai"
 MAX_STEPS = 30
@@ -102,12 +103,19 @@ class Runner:
     def busy(self):
         """True while TestRobin's browser is taken: a headless start holds it, from any way in
         (the dashboard's too, while its browser starts), or a headless run is still going."""
-        if self.backend.reserved():
+        if execution_slots.blocked() or self.backend.reserved():
             return True
         return any(getattr(run, "headless", False) and not run_status_is_terminal(run.status)
                    for run in list(self.backend.runs.values()))
 
     async def start(self, steps, title, source, since=None):
+        try:
+            with execution_slots.reservation():
+                return await self._start(steps, title, source, since)
+        except execution_slots.Busy as exc:
+            raise Refused(BUSY) from exc
+
+    async def _start(self, steps, title, source, since=None):
         """Start a test from `source` ("mcp" or "a2a"); returns (run id, number of steps) or raises Refused.
 
         The whole start, from `since` (time.monotonic() when the request arrived; now by default) to

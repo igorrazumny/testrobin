@@ -839,6 +839,14 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
         return JSONResponse(status_code=403,
                             content={"error": "Headless execution is not permitted."})
 
+    # REQ-606: include preparations/folder sequences and every driver's teardown in admission.
+    from backend import execution_slots
+    if execution_slots.blocked() or (req.headless and execution_slots.busy()):
+        return JSONResponse(status_code=409, content={"error": "TestRobin's browser is in use."})
+    if req.test_case_id:
+        from backend.folders import validate_case_start
+        validate_case_start(user.org_id, req.test_case_id, req.app_id)
+
     # REQ-583: headless runs drive an in-process Playwright browser and need NO
     # extension WebSocket session. The extension path is otherwise unchanged.
     # REQ-597 clause 1: only a session of the caller's organization; another's is answered as not connected.
@@ -959,7 +967,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
 
     # Persist run to DB if DB mode active (must happen before async task)
     db_run_id = None
-    if req.app_id:
+    if req.app_id or req.test_case_id:
         from backend.db import use_db, get_db
         if use_db():
             if user:
@@ -967,7 +975,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 db = next(get_db())
                 try:
                     db_run = Run(
-                        id=run_id, org_id=user.org_id, app_id=req.app_id,
+                        id=run_id, org_id=user.org_id, app_id=req.app_id or None,
                         test_case_id=req.test_case_id or None,
                         triggered_by=user.id, trigger_type="manual",
                         status="running",

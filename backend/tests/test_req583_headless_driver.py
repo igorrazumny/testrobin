@@ -51,6 +51,14 @@ class _Keyboard:
         self._calls.append(("press", key))
 
 
+@pytest.fixture(autouse=True)
+def isolated_browser_reservations(monkeypatch):
+    # Protocol-only tests construct drivers without starting/stopping Chromium.
+    # REQ-606 makes admission consult RESERVED, so each fixture owns its own set.
+    import backend.headless_driver as hd
+    monkeypatch.setattr(hd, "RESERVED", set())
+
+
 class MockPage:
     def __init__(self, *, screenshot_bytes=b"\x89PNG\r\n\x1a\nMOCKDATA",
                  viewport=None, scroll_result=None, screenshot_exc=None,

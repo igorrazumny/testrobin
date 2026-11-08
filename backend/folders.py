@@ -132,3 +132,17 @@ def snapshot(db, org_id, folder_id):
     cases = db.query(TestCase).filter(TestCase.org_id == org_id, TestCase.folder_id.in_(ids)).all()
     cases.sort(key=lambda c: (order[c.folder_id], c.title.casefold(), c.id))
     return [case_data(db, org_id, c) for c in cases]
+
+
+def validate_case_start(org_id, case_id, app_id):
+    """A child run must never link to another organization's case or another application."""
+    from backend.db import get_db, use_db
+    if not use_db():
+        return
+    db = next(get_db())
+    try:
+        case = db.query(TestCase).filter_by(id=case_id, org_id=org_id).first()
+        if case is None or (case.app_id or "") != (app_id or ""):
+            raise HTTPException(404, "Test case not found in this application")
+    finally:
+        db.close()
