@@ -125,6 +125,81 @@ describe('REQ-492 drafts belong to their application', () => {
   });
 });
 
+describe('REQ-492 failed answers keep everything shut', () => {
+  // the same server, with one route answered differently
+  function serverWith(route, handler, opts) {
+    const base = server(opts);
+    return vi.fn((url, o = {}) => {
+      const r = handler(String(url), o.method || 'GET', o);
+      if (r) { calls.push({ method: o.method || 'GET', url: String(url), body: o.body }); return r; }
+      return base(url, o);
+    });
+  }
+  async function openApp(container, name) {
+    await waitFor(() => expect(screen.getByText(name)).toBeDefined());
+    fireEvent.click(screen.getByText(name));
+  }
+
+  test('TC-08a /health answers an error with JSON: no content, no leftover draft, the neutral message', async () => {
+    localStorage.setItem('testrobin.scriptDraft', LEFTOVER);
+    globalThis.fetch = serverWith('/health', (u) => u.includes('/health') ? respond(503, { detail: 'temporarily unavailable' }) : null);
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText(/cannot be reached/)).toBeDefined());
+    expect(container.textContent).not.toContain(LEFTOVER);
+    expect(container.querySelector('textarea')).toBeNull();
+  });
+
+  test('TC-08b /health without a stated mode, and /auth/me without a user: the gate stays shut', async () => {
+    localStorage.setItem('runrobin_token', 'good-token');
+    localStorage.setItem('testrobin.scriptDraft', LEFTOVER);
+    globalThis.fetch = serverWith('/health', (u) => u.includes('/health') ? respond(200, { status: 'ok' }) : null);
+    let r = render(<App />);
+    await waitFor(() => expect(screen.getByText(/cannot be reached/)).toBeDefined());
+    expect(r.container.textContent).not.toContain(LEFTOVER);
+    expect(r.container.querySelector('textarea')).toBeNull();
+    r.unmount();
+
+    globalThis.fetch = serverWith('/auth/me', (u) => u.includes('/auth/me') ? respond(200, {}) : null);
+    r = render(<App />);
+    await waitFor(() => expect(screen.getByText(/cannot be reached/)).toBeDefined());
+    expect(r.container.textContent).not.toContain('Application A');
+  });
+
+  test('TC-08c a failed draft load: typing saves nothing over the draft the server may still hold', async () => {
+    localStorage.setItem('runrobin_token', 'good-token');
+    globalThis.fetch = serverWith('draft', (u, m) => (u.endsWith('/applications/app-a/draft') && m === 'GET') ? respond(500, { detail: 'boom' }) : null);
+    const { container } = render(<App />);
+    await openApp(container, 'Application A');
+    await waitFor(() => expect(calls.some(c => c.method === 'GET' && c.url.endsWith('/applications/app-a/draft'))).toBe(true));
+    const editor = await waitFor(() => { const t = container.querySelector('textarea'); expect(t).not.toBeNull(); return t; });
+    fireEvent.change(editor, { target: { value: 'TYPED-AFTER-A-FAILED-LOAD' } });
+    await new Promise(r => setTimeout(r, 700));
+    expect(calls.filter(c => c.method === 'PUT')).toEqual([]);
+  });
+
+  test('TC-08d a late save answer from application A does not stop B\'s own save', async () => {
+    localStorage.setItem('runrobin_token', 'good-token');
+    let releaseA;
+    const heldA = new Promise(res => { releaseA = () => res({ ok: true, status: 200, json: () => Promise.resolve({}) }); });
+    globalThis.fetch = serverWith('put-a', (u, m) => (m === 'PUT' && u.endsWith('/applications/app-a/draft')) ? heldA : null,
+      { drafts: { 'app-a': { script: 'A-SCRIPT', title: '' }, 'app-b': { script: 'B-SCRIPT', title: '' } } });
+    const { container } = render(<App />);
+    await openApp(container, 'Application A');
+    await waitFor(() => expect(screen.getByDisplayValue('A-SCRIPT')).toBeDefined());
+    fireEvent.change(screen.getByDisplayValue('A-SCRIPT'), { target: { value: 'COMMON-DRAFT' } });
+    await waitFor(() => expect(calls.some(c => c.method === 'PUT' && c.url.includes('app-a'))).toBe(true), { timeout: 2000 });
+    fireEvent.click(container.querySelector('.topbar-breadcrumb-prefix'));
+    await openApp(container, 'Application B');
+    await waitFor(() => expect(screen.getByDisplayValue('B-SCRIPT')).toBeDefined());
+    fireEvent.change(screen.getByDisplayValue('B-SCRIPT'), { target: { value: 'COMMON-DRAFT' } });
+    releaseA();                     // A's answer arrives before B's save delay ends
+    await new Promise(r => setTimeout(r, 700));
+    const putsB = calls.filter(c => c.method === 'PUT' && c.url.includes('app-b'));
+    expect(putsB.length).toBe(1);
+    expect(JSON.parse(putsB[0].body).script).toBe('COMMON-DRAFT');
+  });
+});
+
 describe('REQ-492 the sign-in page', () => {
   const html = fs.readFileSync(path.resolve(__dirname, '../login.html'), 'utf8');
   const body = html.slice(html.indexOf('<body>') + 6, html.lastIndexOf('<script>'));

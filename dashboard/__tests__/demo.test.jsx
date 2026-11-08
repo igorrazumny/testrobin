@@ -23,6 +23,8 @@ function dbFetch(url) {
     '/health': { status: 'ok', version: 'test', db_mode: true },
     '/sessions': { sessions: [] },
     '/applications': { applications: APPS },
+    // REQ-492: the server confirms the login with its user (the dashboard opens only on a confirmed user)
+    '/auth/me': { user: { id: 'u1', ...JSON.parse(localStorage.getItem('runrobin_user') || '{}') } },
   };
   const match = Object.keys(routes).find(k => String(url).includes(k));
   return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(match ? routes[match] : {}) });

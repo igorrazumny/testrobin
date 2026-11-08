@@ -110,7 +110,10 @@
     const stored = localStorage.getItem("runrobin_token");
     if (stored) {
       fetch("/auth/me", { headers: { "Authorization": "Bearer " + stored } })
-        .then(r => { if (r.ok) window.location.replace("/"); else if (r.status === 401) clearBrowserState(); })
+        .then(r => {  // on only with a user the server confirmed, the same rule as the dashboard's gate
+          if (r.status === 401) { clearBrowserState(); return; }
+          if (r.ok) return r.json().then(me => { if (me && me.user && me.user.id) window.location.replace("/"); });
+        })
         .catch(() => { /* the server cannot be reached: stay on the sign-in page */ });
     }
   </script>

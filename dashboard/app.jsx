@@ -115,7 +115,9 @@ function App() {
   const [scriptText, setScriptText] = useState("");
   const [scriptTitle, setScriptTitle] = useState("");
   const [draftFor, setDraftFor] = useState(null);       // the application whose draft the editor holds
-  const synced = useRef({ text: "", title: "" });       // what that application's draft is on the server
+  // what that application's draft is on the server; `load` marks one load of one application, so a save answered
+  // after the editor moved on (another application, or the same one loaded again) never changes the current baseline
+  const synced = useRef({ load: null, text: "", title: "" });
 
   // REQ-449/492: edits are saved to the editor's own application only, once its draft has loaded and the text
   // differs from the server's; without a database (REQ-438) they are kept in the browser instead.
@@ -130,12 +132,15 @@ function App() {
       const appId = selectedApp?.id;
       if (!appId || draftFor !== appId || isDemo()) return;  // REQ-598: the demo's drafts are the server's, read-only
       if (scriptText === synced.current.text && scriptTitle === synced.current.title) return;
-      const sent = { text: scriptText || "", title: scriptTitle || "" };
+      const load = synced.current.load;
+      if (!load) return;
+      const seq = ++load.seq;  // only the newest save of this load may move the baseline
+      const sent = { load, text: scriptText || "", title: scriptTitle || "" };
       authFetch(`${API_BASE}/applications/${appId}/draft`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ script: sent.text, title: sent.title }),
-      }).then(r => { if (r.ok) synced.current = sent; })
+      }).then(r => { if (r.ok && synced.current.load === load && load.seq === seq) synced.current = sent; })
         .catch((e) => console.warn("[REQ-449] PUT draft failed:", e));
     }, 500);
     return () => clearTimeout(t);
@@ -147,15 +152,17 @@ function App() {
     if (!selectedApp?.id) return;
     const appId = selectedApp.id;
     setScriptText(""); setScriptTitle("");
-    synced.current = { text: "", title: "" };
+    synced.current = { load: null, text: "", title: "" };
     let cancelled = false;
+    // only a valid answer is a draft (an empty one included); a failed or malformed answer leaves the editor unsaved,
+    // so it can never replace a draft the server still holds
     authFetch(`${API_BASE}/applications/${appId}/draft`)
-      .then(r => r.ok ? r.json() : null)
+      .then(r => r.ok ? r.json() : Promise.reject(new Error(`draft ${r.status}`)))
       .then(d => {
         if (cancelled) return;
-        const text = (d && d.script) || "", title = (d && d.title) || "";
-        synced.current = { text, title };
-        setScriptText(text); setScriptTitle(title); setDraftFor(appId);
+        if (!d || typeof d.script !== "string" || typeof d.title !== "string") throw new Error("draft answer without script and title");
+        synced.current = { load: { seq: 0 }, text: d.script, title: d.title };
+        setScriptText(d.script); setScriptTitle(d.title); setDraftFor(appId);
       })
       .catch((e) => { if (!cancelled) console.warn("[REQ-449] GET draft failed; edits stay unsaved rather than overwrite it:", e); });
     return () => { cancelled = true; };
@@ -174,12 +181,14 @@ function App() {
   // REQ-492: the gate. Version and mode from /health; with a database, the login must be confirmed by the server
   // (GET /auth/me) before anything is drawn; no login or a refused one goes to sign-in without any content.
   useEffect(() => {
+    // only a valid /health answer that states the mode opens anything; an error or an unknown answer keeps the gate shut
     fetch(`${API_BASE}/health`)
-      .then(r => r.json())
+      .then(r => r.ok ? r.json() : Promise.reject(new Error(`health ${r.status}`)))
       .then(d => {
+        if (!d || typeof d.db_mode !== "boolean") throw new Error("health answer without its mode");
         setAppVersion(d.version || "unknown");
-        setDbMode(!!d.db_mode);
-        if (!d.db_mode) {  // a local run without a database has no logins; its draft is kept in this browser
+        setDbMode(d.db_mode);
+        if (d.db_mode === false) {  // a local run without a database has no logins; its draft is kept in this browser
           try { setScriptText(localStorage.getItem("testrobin.scriptDraft") || ""); setScriptTitle(localStorage.getItem("testrobin.scriptTitle") || ""); } catch (_) { /* none */ }
           setAuthOk(true);
           return;
@@ -187,7 +196,8 @@ function App() {
         if (!localStorage.getItem("runrobin_token")) { handleSignOut(); return; }
         return authFetch(`${API_BASE}/auth/me`).then(r => r.ok ? r.json() : Promise.reject(new Error(`login check ${r.status}`)))
           .then(me => {
-            if (me && me.user) localStorage.setItem("runrobin_user", JSON.stringify(me.user));  // the role as the server sees it
+            if (!me || !me.user || !me.user.id) throw new Error("login check without a user");
+            localStorage.setItem("runrobin_user", JSON.stringify(me.user));  // the role as the server sees it
             ["testrobin.scriptDraft", "testrobin.scriptTitle"].forEach(k => localStorage.removeItem(k));  // drafts of older versions
             setAuthOk(true);
           });
