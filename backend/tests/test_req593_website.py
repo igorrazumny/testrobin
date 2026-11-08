@@ -421,7 +421,7 @@ def test_no_wash_and_blue_when_pointed_at():
 _PAIN_POINTS = [
     "Testers and Quality are overloaded when AI can do 50–90% of manual testing and evidence collection currently done by human testers.",
     "Regression testing needs to be executed in hours after an outage while human testing takes days to weeks.",
-    "Minor UI changes and internal UI ID changes (for example Angular problem) create script maintenance effort for non-AI-based test automation.",
+    "Minor UI changes and internal UI ID changes (for example, generated identifiers in Angular applications that can change between builds) create script maintenance effort for non-AI-based test automation.",
 ]
 _HOW_IT_WORKS_POINTS = [
     "Test cases are written in plain language, with no scripts or selectors to maintain.",

@@ -24,7 +24,7 @@ const features: HomeCard[] = [
       <ul>
         <li>{"Testers and Quality are overloaded when AI can do 50–90% of manual testing and evidence collection currently done by human testers."}</li>
         <li>{"Regression testing needs to be executed in hours after an outage while human testing takes days to weeks."}</li>
-        <li>{"Minor UI changes and internal UI ID changes (for example Angular problem) create script maintenance effort for non-AI-based test automation."}</li>
+        <li>{"Minor UI changes and internal UI ID changes (for example, generated identifiers in Angular applications that can change between builds) create script maintenance effort for non-AI-based test automation."}</li>
       </ul>
     ),
   },
