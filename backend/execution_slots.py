@@ -5,6 +5,8 @@ An agent start holds it while compiling and handing off to the driver. Once a
 single run starts, HeadlessDriver.RESERVED covers startup through teardown.
 The slot is process-local, like the single-worker browser/run registries.
 """
+import asyncio
+from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -59,3 +61,32 @@ def reservation():
             yield
     finally:
         release(lease)
+
+
+_sessions = Counter()
+_tasks = set()
+
+
+def session_busy(session_id):
+    return _sessions[session_id] > 0
+
+
+def spawn(coroutine, session_ids=()):
+    """Register sessions before scheduling; the done callback also covers early cancellation."""
+    ids = set(session_ids)
+    _sessions.update(ids)
+    def finished(task):
+        _tasks.discard(task)
+        for sid in ids:
+            _sessions[sid] -= 1
+            if _sessions[sid] == 0:
+                del _sessions[sid]
+    try:
+        task = asyncio.create_task(coroutine)
+    except BaseException:
+        finished(None)
+        coroutine.close()
+        raise
+    _tasks.add(task)
+    task.add_done_callback(finished)
+    return task
