@@ -100,14 +100,14 @@ async def run_folder(folder_id: str, req: FolderRunRequest, authorization: str =
 
 
 @router.get("/folder-runs/{run_id}")
-def get_folder_run(run_id: str, authorization: str = Header(None)):
+async def get_folder_run(run_id: str, authorization: str = Header(None)):
     from backend import folder_runs
     with folders.organization_db(authorization) as (_db, user):
         return folder_runs.view(run_id, user.org_id)
 
 
 @router.post("/folder-runs/{run_id}/stop")
-def stop_folder_run(run_id: str, authorization: str = Header(None)):
+async def stop_folder_run(run_id: str, authorization: str = Header(None)):
     from backend import folder_runs
     with folders.organization_db(authorization) as (_db, user):
         return folder_runs.stop(run_id, user.org_id)

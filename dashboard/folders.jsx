@@ -185,7 +185,7 @@ function FolderPanel({ request, report, demo, onOpenApplication }) {
         })}>{run.stop_requested ? "Stopping..." : "Stop folder run"}</button>}
       {run.cases.length === 0 && <p>No cases were selected; nothing was run.</p>}
       {run.cases.map((c,i) => <div key={c.id} className="app-card">
-        <strong>{i + 1}. {c.title}</strong><span className="file-info"> — {c.application_name}, revision {c.version || 1}</span>
+        <strong>{i + 1}. {c.title}</strong><span className="file-info"> — {c.application_name}, revision {c.version ?? "not recorded"}</span>
         <p style={{ marginTop: "6px", color: c.status === "passed" ? "#198754" : c.status === "failed" || c.status === "error" ? "#b02a37" : "#666" }}>{labels[c.status] || c.status}</p>
         {c.reason && <p className="file-info">{c.reason}</p>}
         {c.run_id && !["pending","running"].includes(c.status) &&

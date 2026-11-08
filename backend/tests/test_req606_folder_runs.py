@@ -192,3 +192,34 @@ def test_edit_during_preparation_is_explicit_and_starts_no_browser(engine, monke
     assert result["cases"][0]["status"] == "not_run"
     assert "changed" in result["cases"][0]["reason"]
     assert events == []
+
+
+def test_stop_during_preparation_never_starts_a_browser(engine, monkeypatch):
+    client, events, _records, _runs = engine
+    root = create(client, "Stop preparation")
+    client.put("/test-cases/c1/folder", json={"folder_id": root})
+    from backend import compiler
+    def stop_while_compiling(steps):
+        for job in folder_runs.RUNS.values():
+            job["stop_requested"] = True
+        return [{"step_number": 1, "intent": "Prepared but stopped"}]
+    monkeypatch.setattr(compiler, "compile_steps", stop_while_compiling)
+    result = asyncio.run(run_to_end(main.app, root))
+    assert result["cases"][0]["status"] == "not_run"
+    assert "Stopped" in result["cases"][0]["reason"]
+    assert events == [] and execution_slots._holder is None
+
+
+def test_finished_folder_handles_follow_existing_run_registry_capacity(engine, monkeypatch):
+    client, _events, _records, _runs = engine
+    root = create(client, "Empty")
+    monkeypatch.setattr(folder_runs, "MAX_ACTIVE_RUNS", 2)
+    async def go():
+        ids = []
+        for _ in range(3):
+            result = folder_runs.start(root, SimpleNamespace(org_id="o1", role="admin"), [], "one")
+            ids.append(result["id"])
+            await asyncio.gather(*list(folder_runs.TASKS))
+        assert len(folder_runs.RUNS) == 2 and ids[0] not in folder_runs.RUNS
+        assert all(folder_runs.view(rid, "o1")["status"] == "completed" for rid in ids[1:])
+    asyncio.run(go())

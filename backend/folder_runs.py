@@ -13,7 +13,7 @@ import uuid
 
 from fastapi import HTTPException
 from backend import execution_slots
-from backend.orchestrator import active_runs, run_status_is_terminal
+from backend.orchestrator import active_runs, run_status_is_terminal, MAX_ACTIVE_RUNS
 
 RUNS = {}
 TASKS = set()
@@ -60,7 +60,7 @@ def _response_error(response):
         return "TestRobin could not start this case."
 
 
-async def start_child(case, authorization, headless, session_id):
+async def start_child(case, authorization, headless, session_id, stopped=lambda: False):
     from backend import main, demo
     from backend.auth_local import get_current_user
     from backend.compiler import compile_steps
@@ -77,12 +77,16 @@ async def start_child(case, authorization, headless, session_id):
             raise NotRun(demo.ONLY_PREFILLED)
         # Same lock and policies as public demo compile/start: every child is capped.
         async with demo.operation_lock():
+            if stopped():
+                raise NotRun("Stopped by the user.")
             prepared = await demo.prepare(json.dumps({"text": text}).encode())
             if prepared.status_code != 200:
                 raise NotRun(_response_error(prepared))
             refusal, body = await demo.decide(json.dumps(payload).encode())
             if refusal is not None:
                 raise NotRun(_response_error(refusal))
+            if stopped():
+                raise NotRun("Stopped by the user.")
             problem = current_problem(case, user.org_id)
             if problem:
                 raise NotRun(problem)
@@ -92,6 +96,8 @@ async def start_child(case, authorization, headless, session_id):
             out = await main.start_run(main.StartRunRequest(**trusted), authorization=authorization)
     else:
         payload["steps"] = case["compiled_actions"] or await asyncio.to_thread(compile_steps, case["steps"])
+        if stopped():
+            raise NotRun("Stopped by the user.")
         problem = current_problem(case, user.org_id)
         if problem:
             raise NotRun(problem)
@@ -136,7 +142,8 @@ async def _execute(job, cases, authorization, headless, session_id, lease):
                     if problem:
                         raise NotRun(problem)
                     result["status"] = "running"
-                    child = await start_child(case, authorization, headless, session_id)
+                    child = await start_child(case, authorization, headless, session_id,
+                                              stopped=lambda: job["stop_requested"])
                     result["run_id"] = child
                     result.update(await await_child(child, job))
                 except NotRun as exc:
@@ -171,6 +178,12 @@ def start(folder_id, user, cases, authorization, headless=True, session_id=""):
                {"id": c["id"], "title": c["title"], "app_id": c["app_id"],
                 "application_name": c["application_name"], "version": c["version"],
                 "status": "pending", "run_id": None, "reason": ""} for c in cases]}
+    # Match the existing run registry's memory policy; never retire an active folder run.
+    for old_id, old in list(RUNS.items()):
+        if len(RUNS) < MAX_ACTIVE_RUNS:
+            break
+        if old["status"] == "completed":
+            RUNS.pop(old_id, None)
     RUNS[run_id] = job
     try:
         task = asyncio.create_task(_execute(job, deepcopy(cases), authorization, headless, session_id, lease))
