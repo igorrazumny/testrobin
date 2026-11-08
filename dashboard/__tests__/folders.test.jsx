@@ -80,7 +80,7 @@ test('recursive run renders failures and not-run cases separately with per-case 
   expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);
   expect(screen.getByText('Demo allowance reached')).toBeDefined();
   expect(screen.getAllByText('Download evidence report')).toHaveLength(1);
-  expect(screen.getByText('Open evidence report')).toBeDefined();
+  expect(screen.getByText('Evidence report')).toBeDefined();
   expect(screen.getAllByText('Report')).toHaveLength(1);
   expect(screen.queryByText('Passed')).toBeNull();
   expect(calls.find(c=>c.url==='/folders/f1/run').value).toEqual({headless:true,session_id:''});
@@ -118,8 +118,10 @@ test('folders open in place, several at once, with subfolders under their parent
 
 test('numbered steps carry the class whose rule insets them inside the card',async()=>{
   await openMixed();
-  expect(screen.getByText('Check the first system').closest('ol').className).toBe('case-steps');
+  expect(screen.getByText('Check the first system').closest('ol').className).toBe('flat-steps');
+  expect(screen.getByText('Steps \u00B7 1')).toBeDefined();
   const css=fs.readFileSync('index.html','utf8');
+  expect(css).toMatch(/\.flat-steps \{[^}]*list-style:none/);
   expect(css).toMatch(/\.case-steps \{[^}]*padding-left:28px/);
 });
 
@@ -360,12 +362,29 @@ test('the shell scopes its primary button so other pages keep theirs',()=>{
   expect(css).toMatch(/body\.embed \.app-body:not\(\.on-tree\)/);
 });
 
+test('more than eight steps show eight and expand in place',async()=>{
+  cases[0]={...cases[0],steps:Array.from({length:13},(_,i)=>({description:'Step '+(i+1)}))};
+  await openMixed();
+  expect(screen.queryByText('Step 9')).toBeNull();
+  fireEvent.click(screen.getByText('Show all 13 steps'));
+  expect(screen.getByText('Step 13')).toBeDefined();
+  expect(screen.queryByText('Show all 13 steps')).toBeNull();
+});
+
+test('the header and footer share one column and the footer has no top border',()=>{
+  const css=fs.readFileSync('index.html','utf8');
+  expect(css).toMatch(/\.tr-inner \{[^}]*max-width:1024px/);
+  expect(css).not.toMatch(/\.tr-footer \{[^}]*border-top/);
+});
+
 test('an unknown result reads Not run with dashes and no Report',async()=>{
   await openMixed();
   expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);
   expect(screen.queryByText('Report')).toBeNull();
-  expect(screen.queryByText('Open evidence report')).toBeNull();
-  expect(screen.getAllByText('—').length).toBeGreaterThan(3);
+  expect(screen.queryByText('Evidence report')).toBeNull();
+  expect(screen.getByText('Not run yet — run the test to collect a result and evidence.')).toBeDefined();
+  expect(screen.queryByText('Last result')).toBeNull();
+  expect(screen.getByText('Open test case').className).toContain('btn-outline');
 });
 
 test('a row Run starts that case and does not toggle the row',async()=>{

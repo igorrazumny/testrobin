@@ -448,7 +448,7 @@ function App() {
   return (
     <div className="app">
       {/* REQ-610: the shared header */}
-      <header className="tr-header">
+      <header className="tr-header"><div className="tr-inner">
         <a className="brand topbar-logo" href="/" onClick={(e) => { e.preventDefault(); goHome(); }}>
           <img src="assets/icon-32.png" alt="" height="28" />
           <span>TestRobin</span>
@@ -459,7 +459,7 @@ function App() {
           <span className={sessionCount > 0 ? "session-dot on" : "session-dot"} />{sessionCount > 0 ? "Session active" : "No active session"}
         </span>
         {dbMode && <button className="btn-outline" onClick={handleSignOut}>Sign out</button>}
-      </header>
+      </div></header>
       <div className={onTree ? "app-body on-tree" : "app-body"}>
 
       {error && (
@@ -518,7 +518,7 @@ function App() {
             onSaved={(tc) => { setOpenCase(c => ({ ...c, title: tc.title })); setTreeVersion(v => v + 1); }} />
       ) : systemsView ? <ApplicationList onSelect={(a) => { setSelectedApp(a); setActiveTab("script"); }} /> : null}
       </div>
-      <footer className="tr-footer"><span>TestRobin</span><span className="mono">v{appVersion}</span></footer>
+      <footer className="tr-footer"><div className="tr-inner"><span>TestRobin</span><span className="mono">v{appVersion}</span></div></footer>
     </div>
   );
 }
