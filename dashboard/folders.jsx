@@ -10,6 +10,26 @@ function BusyNotice({ onRetry, disabled }) {
 
 function stepText(step) { return step.description || step.user_text || step.intent || ""; }
 
+// An unchanged line keeps its whole saved step, found by position (never by text alone, since steps can repeat);
+// a rewritten line is a new step, without the old line's criterion. What cannot be told apart is refused, not guessed.
+const AMBIGUOUS_EDIT = "Several test steps have the same text, so this edit is ambiguous. Change those lines one at a time, or reword them first.";
+function mergeSteps(old, lines) {
+  const texts = old.map(s => stepText(s).trim());
+  let head = 0, tail = 0;
+  while (head < old.length && head < lines.length && texts[head] === lines[head]) head += 1;
+  while (tail < old.length - head && tail < lines.length - head && texts[old.length - 1 - tail] === lines[lines.length - 1 - tail]) tail += 1;
+  const midOld = old.slice(head, old.length - tail), midTexts = texts.slice(head, old.length - tail), midNew = lines.slice(head, lines.length - tail);
+  const kept = [...texts.slice(0, head), ...texts.slice(old.length - tail)];
+  if (midNew.length < midOld.length && midTexts.some(t => kept.includes(t))) throw new Error(AMBIGUOUS_EDIT);
+  const same = (list, t) => list.filter(x => x === t).length;
+  const middle = midNew.map(line => {
+    const found = same(midTexts, line);
+    if (found > 1 || (found === 1 && same(midNew, line) > 1)) throw new Error(AMBIGUOUS_EDIT);
+    return found === 1 ? midOld[midTexts.indexOf(line)] : { description: line };
+  });
+  return [...old.slice(0, head), ...middle, ...old.slice(old.length - tail)].map((s, i) => ({ ...s, step_number: i + 1 }));
+}
+
 async function readJson(request, url, opts) {
   const response = await request(url, opts);
   const data = await response.json();
@@ -46,12 +66,8 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
   }
   const save = () => act(async () => {
     const change = { title: title.trim() };
-    if (text !== saved) {  // an unchanged line keeps its whole saved step; a rewritten line is a new step
-      const spare = [...(tc.steps || [])];
-      change.steps = lines.map((description, i) => {
-        const at = spare.findIndex(s => stepText(s).trim() === description);
-        return at >= 0 ? { ...spare.splice(at, 1)[0], step_number: i + 1 } : { step_number: i + 1, description };
-      });
+    if (text !== saved) {
+      change.steps = mergeSteps(tc.steps || [], lines);
     }
     const data = await readJson(request, "/test-cases/" + caseId, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) });
     const fresh = await readJson(request, "/test-cases/" + caseId);

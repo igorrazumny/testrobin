@@ -263,6 +263,23 @@ test('a title-only save sends no steps, and an edit keeps the whole saved step o
   expect(first.seen.filter(c=>c.method==='PUT')[1].body.steps).toEqual([{step_number:1,description:'New line'},{...rich,step_number:2}]);
 });
 
+test('an unchanged repeated step keeps its own criterion, and an edit that cannot be told apart is refused',async()=>{
+  const one={step_number:1,description:'Click Next',expected_result:'Page two'}, two={step_number:2,description:'Click Next',expected_result:'Page three'};
+  const {seen,onSaved}=casePage({}, {steps:[one,two]});
+  fireEvent.change(await screen.findByLabelText('Test steps'),{target:{value:'Open navigation\nClick Next'}});
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(()=>expect(onSaved).toHaveBeenCalled());
+  expect(seen.find(c=>c.method==='PUT').body.steps).toEqual([{step_number:1,description:'Open navigation'},two]);
+});
+
+test('removing one of two identical steps is refused instead of guessed',async()=>{
+  const {seen}=casePage({}, {steps:[{step_number:1,description:'Click Next',expected_result:'A'},{step_number:2,description:'Click Next',expected_result:'B'}]});
+  fireEvent.change(await screen.findByLabelText('Test steps'),{target:{value:'Click Next'}});
+  fireEvent.click(screen.getByText('Save'));
+  expect((await screen.findByRole('alert')).textContent).toContain('ambiguous');
+  expect(seen.some(c=>c.method==='PUT')).toBe(false);
+});
+
 test('a revision that changed since opening is reloaded, never run under the old label',async()=>{
   let version=3;
   const steps=[{description:'Old saved'}];
