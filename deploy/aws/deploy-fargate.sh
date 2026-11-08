@@ -11,6 +11,9 @@
 #   --on-demand is still accepted and means the default.
 #   AGENT_PROVIDER / AGENT_MODEL (environment) choose the agent's provider and model.
 #   The default is openai / gpt-5.4; another provider must be given with its model.
+#   COMPILE_PROVIDER / COMPILE_MODEL (environment, REQ-605) choose the compiler's the same way; unset, the
+#   task gets neither and the compiler stays on openai / gpt-5.4. Providers: openai, anthropic (Claude),
+#   dashscope, redpill, moonshot, platform.
 #   AGENT_REASONING_EFFORT / COMPILE_REASONING_EFFORT (environment, REQ-599): none, low, medium or high;
 #   unset leaves the provider's default (the task gets the variable only when it is set).
 # Prerequisite: setup-aws.sh has been run AND the external secrets it lists are set
@@ -53,6 +56,20 @@ if [ -z "${AGENT_MODEL:-}" ]; then
     || die "AGENT_PROVIDER=${AGENT_PROVIDER} needs AGENT_MODEL as well: there is no default model outside openai"
   AGENT_MODEL=gpt-5.4
 fi
+# REQ-605: the compiler's provider and model, passed to the task only when chosen (unset: as before)
+COMPILE_ENV=""
+if [ -n "${COMPILE_PROVIDER:-}" ]; then
+  if [ -z "${COMPILE_MODEL:-}" ]; then
+    [ "$COMPILE_PROVIDER" = "openai" ] \
+      || die "COMPILE_PROVIDER=${COMPILE_PROVIDER} needs COMPILE_MODEL as well: there is no default model outside openai"
+    COMPILE_MODEL=gpt-5.4
+  fi
+  COMPILE_ENV=",
+      {\"name\": \"COMPILE_PROVIDER\", \"value\": \"${COMPILE_PROVIDER}\"},
+      {\"name\": \"COMPILE_MODEL\", \"value\": \"${COMPILE_MODEL}\"}"
+elif [ -n "${COMPILE_MODEL:-}" ]; then
+  die "COMPILE_MODEL=${COMPILE_MODEL} needs COMPILE_PROVIDER as well"
+fi
 # REQ-599: the reasoning effort of the agent's and the compiler's calls, only when set (unset keeps the
 # provider's default); a value the backend would refuse stops the deploy before any AWS call.
 EFFORT_ENV=""
@@ -71,18 +88,26 @@ done
 # --- provider keys (REQ-597 clause 2) ---
 # The app gets only the secrets it uses. OpenAI's key in every case: the vision checks
 # (backend/grounding.py) and the compiling of an application's context (backend/applications.py)
-# call OpenAI directly. The agent's provider's key as well when that is another provider (the
-# names of backend/inference_provider.py). Other keys may stay in SSM; the app never gets them.
-case "$AGENT_PROVIDER" in
-  openai) PROVIDER_KEY=OPENAI_API_KEY ;;
-  dashscope) PROVIDER_KEY=DASHSCOPE_API_KEY ;;
-  redpill) PROVIDER_KEY=REDPILL_API_KEY ;;
-  moonshot) PROVIDER_KEY=MOONSHOT_API_KEY ;;
-  platform) PROVIDER_KEY=COLDVAULT_API_KEY ;;
-  *) die "AGENT_PROVIDER=${AGENT_PROVIDER} is not a provider TestRobin knows (openai, dashscope, redpill, moonshot, platform)" ;;
-esac
+# call OpenAI directly. The agent's and the compiler's providers' keys as well when those are other
+# providers (the names of backend/inference_provider.py). Other keys may stay in SSM; the app never gets them.
+provider_key() {  # $1 the variable's name, $2 the provider
+  case "$2" in
+    openai) echo OPENAI_API_KEY ;;
+    anthropic) echo ANTHROPIC_API_KEY ;;
+    dashscope) echo DASHSCOPE_API_KEY ;;
+    redpill) echo REDPILL_API_KEY ;;
+    moonshot) echo MOONSHOT_API_KEY ;;
+    platform) echo COLDVAULT_API_KEY ;;
+    *) die "$1=$2 is not a provider TestRobin knows (openai, anthropic, dashscope, redpill, moonshot, platform)" ;;
+  esac
+}
 SECRET_NAMES=(DATABASE_URL RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY)
+PROVIDER_KEY=$(provider_key AGENT_PROVIDER "$AGENT_PROVIDER") || exit 1
 [ "$PROVIDER_KEY" = OPENAI_API_KEY ] || SECRET_NAMES+=("$PROVIDER_KEY")
+if [ -n "${COMPILE_PROVIDER:-}" ]; then
+  COMPILE_KEY=$(provider_key COMPILE_PROVIDER "$COMPILE_PROVIDER") || exit 1
+  case " ${SECRET_NAMES[*]} " in *" $COMPILE_KEY "*) ;; *) SECRET_NAMES+=("$COMPILE_KEY") ;; esac
+fi
 # --- end provider keys ---
 
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws not configured"
@@ -202,7 +227,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "RUNROBIN_USE_DB", "value": "true"},
       {"name": "RUNROBIN_DEV_MODE", "value": "false"},
       {"name": "AGENT_PROVIDER", "value": "${AGENT_PROVIDER}"},
-      {"name": "AGENT_MODEL", "value": "${AGENT_MODEL}"}${EFFORT_ENV},
+      {"name": "AGENT_MODEL", "value": "${AGENT_MODEL}"}${COMPILE_ENV}${EFFORT_ENV},
       {"name": "HEADLESS_ENABLED", "value": "true"},
       {"name": "SCREENSHOT_MAX_EDGE", "value": "1280"},
       {"name": "AGENT_MAX_STEP_ITERS", "value": "18"},
