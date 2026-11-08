@@ -84,11 +84,12 @@ describe('REQ-598 the live demo visitor', () => {
       return dbFetch(url);
     });
     const { container } = render(<App />);
-    await screen.findByText('Run all tests (1)');
+    await screen.findByLabelText('Run all tests in Suite');
+    expect(screen.getAllByText('1').length).toBeGreaterThan(0);
     fireEvent.click(await screen.findByText('Systems'));
     count = 2;
     fireEvent.click(container.querySelector('.topbar-logo'));
-    await screen.findByText('Run all tests (2)');
+    await screen.findAllByText('2');
     expect(reads).toBeGreaterThan(1);
   });
 

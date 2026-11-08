@@ -42,9 +42,10 @@ function request(url, opts={}) {
 }
 async function openMixed(props={}) {
   render(<FolderPanel request={vi.fn(request)} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()} {...props}/>);
-  await screen.findByRole('button',{name:/Mixed/});
-  if(!props.demo) fireEvent.click(screen.getByRole('button',{name:/Mixed/}));
+  await screen.findByRole('button',{name:/^Mixed/});
+  if(!props.demo) fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));
   await screen.findByText('Case one');
+  fireEvent.click(screen.getByLabelText('Expand Case one'));
 }
 
 test('creates a nested folder and renames/removes without deleting cases',async()=>{
@@ -52,12 +53,12 @@ test('creates a nested folder and renames/removes without deleting cases',async(
   fireEvent.click(screen.getByText('New subsuite'));
   fireEvent.change(screen.getByLabelText('Suite name'),{target:{value:'New child'}});
   fireEvent.click(screen.getByText('Create suite'));
-  await screen.findByRole('button',{name:/New child/});
+  await screen.findByRole('button',{name:/^New child/});
   expect(calls.find(c=>c.method==='POST').value).toEqual({name:'New child',parent_id:'f1'});
   fireEvent.click(screen.getByText('Rename suite'));
   fireEvent.change(screen.getByLabelText('Suite name'),{target:{value:'Renamed'}});
   fireEvent.click(screen.getByText('Save name'));
-  await screen.findByRole('button',{name:/Renamed/});
+  await screen.findByRole('button',{name:/^Renamed/});
   fireEvent.click(screen.getByText('Remove suite'));
   await waitFor(()=>expect(calls.some(c=>c.url==='/folders/f1'&&c.method==='DELETE')).toBe(true));
   expect(calls.some(c=>c.method==='DELETE'&&c.url.startsWith('/test-cases/'))).toBe(false);
@@ -73,12 +74,14 @@ test('moves only the folder, preserving the case application',async()=>{
 
 test('recursive run renders failures and not-run cases separately with per-case reports',async()=>{
   await openMixed();
-  fireEvent.click(screen.getByText('Run all tests (1)'));
+  fireEvent.click(screen.getByLabelText('Run all tests in Mixed'));
   await screen.findByText('Suite execution completed');
-  expect(screen.getByText('Failed')).toBeDefined();
-  expect(screen.getByText('Not run')).toBeDefined();
+  expect(screen.getAllByText('Failed').length).toBeGreaterThan(0);
+  expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);
   expect(screen.getByText('Demo allowance reached')).toBeDefined();
   expect(screen.getAllByText('Download evidence report')).toHaveLength(1);
+  expect(screen.getByText('Open evidence report')).toBeDefined();
+  expect(screen.getAllByText('Report')).toHaveLength(1);
   expect(screen.queryByText('Passed')).toBeNull();
   expect(calls.find(c=>c.url==='/folders/f1/run').value).toEqual({headless:true,session_id:''});
 });
@@ -88,14 +91,14 @@ test('demo shows cases and running but no mutation or own-browser controls',asyn
   for(const text of ['New suite','Rename suite','Remove suite','Use my own browser (extension)'])
     expect(screen.queryByText(text)).toBeNull();
   expect(screen.queryByLabelText('Move Case one to suite')).toBeNull();
-  expect(screen.getByText('Run all tests (1)')).toBeDefined();
+  expect(screen.getByLabelText('Run all tests in Mixed')).toBeDefined();
 });
 
 test('own-browser folder run carries the selected session',async()=>{
   await openMixed();
   fireEvent.click(screen.getByRole('checkbox'));
   await screen.findByRole('option',{name:'browser-one'});
-  fireEvent.click(screen.getByText('Run all tests (1)'));
+  fireEvent.click(screen.getByLabelText('Run all tests in Mixed'));
   await waitFor(()=>expect(calls.some(c=>c.url.endsWith('/run'))).toBe(true));
   expect(calls.find(c=>c.url.endsWith('/run')).value).toEqual({headless:false,session_id:'browser-one'});
 });
@@ -104,12 +107,12 @@ test('folders open in place, several at once, with subfolders under their parent
   await openMixed();
   expect(screen.queryByText('Open →')).toBeNull();
   expect(screen.queryByText('All folders')).toBeNull();
-  fireEvent.click(screen.getByRole('button',{name:/Archive/}));
-  fireEvent.click(screen.getByRole('button',{name:/Nested/}));
-  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(3));
+  fireEvent.click(screen.getByRole('button',{name:/^Archive/}));
+  fireEvent.click(screen.getByRole('button',{name:/^Nested/}));
+  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(4));
   expect(screen.getByText('Case one')).toBeDefined();
-  fireEvent.click(screen.getByRole('button',{name:/Archive/}));
-  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(2));
+  fireEvent.click(screen.getByRole('button',{name:/^Archive/}));
+  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(3));
   expect(screen.getByText('Check the first system')).toBeDefined();
 });
 
@@ -123,7 +126,7 @@ test('numbered steps carry the class whose rule insets them inside the card',asy
 test('a busy browser is a notice with a manual try again, never an alert or an automatic retry',async()=>{
   runBusy=true;
   await openMixed();
-  fireEvent.click(screen.getByText('Run all tests (1)'));
+  fireEvent.click(screen.getByLabelText('Run all tests in Mixed'));
   const notice=await screen.findByRole('status');
   expect(notice.textContent).toContain('did not start');
   expect(screen.queryByRole('alert')).toBeNull();
@@ -146,10 +149,10 @@ test('an older, slower load never puts a moved case back in its folder',async()=
     return request(url,opts);
   };
   await openMixed({request:vi.fn(slow)});
-  fireEvent.click(screen.getByRole('button',{name:/Mixed/}));
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));
   await waitFor(()=>expect(screen.queryByText('Case one')).toBeNull());
   hold=true;
-  fireEvent.click(screen.getByRole('button',{name:/Mixed/}));
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));
   await screen.findByText('Case one');
   fireEvent.change(screen.getByLabelText('Move Case one to suite'),{target:{value:'f3'}});
   await waitFor(()=>expect(screen.queryByText('Case one')).toBeNull());
@@ -160,12 +163,12 @@ test('an older, slower load never puts a moved case back in its folder',async()=
 
 test('Run all tests is on the suite line even when collapsed, with its count, and is separate from expanding',async()=>{
   render(<FolderPanel request={vi.fn(request)} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()}/>);
-  const run=await screen.findByText('Run all tests (1)');
+  const run=await screen.findByLabelText('Run all tests in Mixed');
   expect(screen.getByRole('heading',{name:'Test suites'})).toBeDefined();
-  expect(screen.getByRole('button',{name:/Mixed/}).getAttribute('aria-expanded')).toBe('false');
+  expect(screen.getByRole('button',{name:/^Mixed/}).getAttribute('aria-expanded')).toBe('false');
   fireEvent.click(run);
   await waitFor(()=>expect(calls.some(c=>c.url==='/folders/f1/run')).toBe(true));
-  expect(screen.getByRole('button',{name:/Mixed/}).getAttribute('aria-expanded')).toBe('false');
+  expect(screen.getByRole('button',{name:/^Mixed/}).getAttribute('aria-expanded')).toBe('false');
 });
 
 test('Open test case opens that exact case with its suite path',async()=>{
@@ -179,8 +182,8 @@ test('Open test case opens that exact case with its suite path',async()=>{
 test('the demo starts with its suites open and its cases closed, without Systems',async()=>{
   render(<FolderPanel request={vi.fn(request)} report={vi.fn()} demo={true} onOpenCase={vi.fn()} onSystems={vi.fn()}/>);
   await screen.findByText('Case one');
-  expect(screen.getByRole('button',{name:/Mixed/}).getAttribute('aria-expanded')).toBe('true');
-  expect(screen.getByTestId('folder-case-c1').open).toBe(false);
+  expect(screen.getByRole('button',{name:/^Mixed/}).getAttribute('aria-expanded')).toBe('true');
+  expect(screen.getByLabelText('Expand Case one').getAttribute('aria-expanded')).toBe('false');
   expect(screen.queryByText('Systems')).toBeNull();
 });
 
@@ -331,6 +334,47 @@ test('the demo page is read-only and runs through the demo path',async()=>{
   await waitFor(()=>expect(onRun).toHaveBeenCalled());
   expect(seen.some(c=>c.url==='/test-cases/compile-text')).toBe(true);
   expect(seen.some(c=>c.url.endsWith('/prepare'))).toBe(false);
+});
+
+test('an unknown result reads Not run with dashes and no Report',async()=>{
+  await openMixed();
+  expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);
+  expect(screen.queryByText('Report')).toBeNull();
+  expect(screen.queryByText('Open evidence report')).toBeNull();
+  expect(screen.getAllByText('—').length).toBeGreaterThan(3);
+});
+
+test('a row Run starts that case and does not toggle the row',async()=>{
+  const onRunCase=vi.fn();
+  await openMixed({onRunCase});
+  fireEvent.click(screen.getByLabelText('Run Case one'));
+  expect(onRunCase.mock.calls[0][0].id).toBe('c1');
+  expect(onRunCase.mock.calls[0][1]).toEqual(['Mixed']);
+  expect(screen.getByLabelText('Collapse Case one')).toBeDefined();
+});
+
+test('Run all tests runs the top-level suites one after another and stops when one is refused',async()=>{
+  folders=[{id:'f1',name:'Mixed',parent_id:null,test_count:1},{id:'f3',name:'Archive',parent_id:null,test_count:1},{id:'f4',name:'Zed',parent_id:null,test_count:1}];
+  let n=0;
+  const req=(url,opts={})=>{
+    if(url.endsWith('/run')){calls.push({url,method:'POST'});n+=1;return n===3?response(409,{detail:'in use'}):response(200,{id:'job'+n,status:'pending',cases:[],summary:{}});}
+    if(url.startsWith('/folder-runs/')) return response(200,{id:url.split('/')[2],status:'completed',cases:[],summary:{}});
+    return request(url,opts);
+  };
+  render(<FolderPanel request={vi.fn(req)} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()} onRunCase={vi.fn()}/>);
+  await screen.findByLabelText('Run all tests in Mixed');
+  fireEvent.click(screen.getByText('Run all tests'));
+  await screen.findByRole('status');
+  expect(calls.filter(c=>c.url.endsWith('/run')).map(c=>c.url)).toEqual(['/folders/f3/run','/folders/f1/run','/folders/f4/run']);
+  await new Promise(r=>setTimeout(r,30));
+  expect(calls.filter(c=>c.url.endsWith('/run'))).toHaveLength(3);
+});
+
+test('a row Run on the case page runs once and is consumed',async()=>{
+  const onAutoRan=vi.fn();
+  const {onRun}=casePage({autoRun:{own:false},onAutoRan});
+  await waitFor(()=>expect(onRun).toHaveBeenCalledTimes(1));
+  expect(onAutoRan).toHaveBeenCalledTimes(1);
 });
 
 test('failed loading is visible instead of an empty successful view',async()=>{

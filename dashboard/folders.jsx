@@ -42,13 +42,14 @@ async function readJson(request, url, opts) {
 }
 
 // REQ-609 clause 5: one saved test case, run and edited as itself.
-function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
+function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved, autoRun, onAutoRan }) {
   const [tc, setTc] = React.useState(null);
   const [title, setTitle] = React.useState("");
   const [text, setText] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState("");
-  const [ownBrowser, setOwnBrowser] = React.useState(false);
+  const [ownBrowser, setOwnBrowser] = React.useState(!!(autoRun && autoRun.own));
+  const runNow = React.useRef(null);
   function show(data) {
     setTc(data); setTitle(data.title); setText((data.steps || []).map(stepText).join("\n"));
   }
@@ -58,6 +59,9 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
       .catch(e => { if (!cancelled) setError(String(e.message)); });
     return () => { cancelled = true; };
   }, [caseId]);
+  React.useEffect(() => {  // REQ-610 clause 5: a row's Run, once, as Run test on this page
+    if (tc && autoRun && runNow.current) { onAutoRan(); runNow.current(); }
+  }, [tc]);
   if (!tc) return <div className="plain-surface">{error ? <p role="alert" style={{ color: "#b02a37" }}>{error}</p> : "Loading the test case..."}</div>;
   const saved = (tc.steps || []).map(stepText).join("\n");
   const dirty = title !== tc.title || text !== saved;
@@ -96,6 +100,7 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
     onRun(tc.title, ready.steps, session, saved, !ownBrowser,
           { app_id: tc.app_id || "", test_case_id: tc.id, label: "System: " + tc.application_name + ", revision " + tc.version });
   });
+  runNow.current = (saved.trim() && !busy) ? run : null;
   const system = "System: " + tc.application_name + " · Revision " + (tc.version ?? "not recorded");
   return <div className="plain-surface" style={{ overflowWrap: "anywhere" }}>
     <h2 className="case-title-line">{tc.title}</h2>
@@ -114,9 +119,36 @@ function TestCasePage({ caseId, request, demo, sessionCount, onRun, onSaved }) {
   </div>;
 }
 
-function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) {
+// REQ-610: inline icons; the glyphs ▼ ▶ are gone.
+const svg = (size, children, extra = {}) => <svg aria-hidden="true" width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" {...extra}>{children}</svg>;
+const Chevron = ({ open }) => svg(16, <path d="M6 3.5 10.5 8 6 12.5" />, { className: "chevron" + (open ? " open" : "") });
+const Play = ({ size }) => svg(size, <path d="M4 2.5v11l9-5.5z" fill="currentColor" stroke="none" />);
+const Arrow = () => svg(14, <path d="M3 8h10M9 4l4 4-4 4" />);
+const CHIPS = () => ({  // built on use: React is a browser global, absent while the test setup loads this file
+  passed: ["Passed", "passed", <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />],
+  failed: ["Failed", "failed", <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />],
+  error: ["Error", "failed", <path d="M4.5 4.5l7 7M11.5 4.5l-7 7" />],
+  running: ["Running", "running", <path d="M8 2.5a5.5 5.5 0 1 1-5.5 5.5" />],
+  pending: ["Waiting", "not-run", <circle cx="8" cy="8" r="5.5" strokeDasharray="2.5 2.5" />],
+  not_run: ["Not run", "not-run", <circle cx="8" cy="8" r="5.5" strokeDasharray="2.5 2.5" />],
+  inconclusive: ["Unclear", "not-run", <circle cx="8" cy="8" r="5.5" strokeDasharray="2.5 2.5" />],
+});
+const RESULT_WORDS = { passed: "Passed", failed: "Failed", error: "Execution error", running: "Running", pending: "Waiting", not_run: "Not run", inconclusive: "Inconclusive" };
+function StatusChip({ status }) {
+  const chips = CHIPS(), [label, kind, icon] = chips[status] || chips.not_run;
+  return <span className={"chip chip-" + kind}>{svg(14, icon, { className: kind === "running" ? "spin" : "" })}{label}</span>;
+}
+const seconds = r => r && r.started && r.finished ? ((r.finished - r.started) / 1000).toFixed(1) + " s" : "—";
+function ago(r) {
+  if (!r || !r.finished) return "—";
+  const minutes = Math.floor((Date.now() - r.finished) / 60000);
+  return minutes < 1 ? "just now" : minutes < 60 ? minutes + " min ago" : Math.floor(minutes / 60) + " h ago";
+}
+
+function FolderPanel({ request, report, demo, version, sessionless, caseResults, onOpenCase, onRunCase, onSystems }) {
   const [folders, setFolders] = React.useState([]);
   const [open, setOpen] = React.useState(() => new Set());
+  const [openCases, setOpenCases] = React.useState(() => new Set());
   const [casesBy, setCasesBy] = React.useState({});
   const [loading, setLoading] = React.useState(true);
   const [busy, setBusy] = React.useState(false);
@@ -126,9 +158,11 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
   const [name, setName] = React.useState("");
   const [newCase, setNewCase] = React.useState(null);  // { suite, title, app_id, systems }
   const [run, setRun] = React.useState(null);
+  const [known, setKnown] = React.useState({});  // REQ-610 clause 4: what this visit's suite executions showed
   const [headless, setHeadless] = React.useState(true);
   const [sessions, setSessions] = React.useState([]);
   const [session, setSession] = React.useState("");
+  const remaining = React.useRef(null);  // the rest of a page-level Run all tests
   const labels = { pending: "Waiting", running: "Running", passed: "Passed", failed: "Failed",
     error: "Execution error", not_run: "Not run", inconclusive: "Inconclusive" };
   const byId = new Map(folders.map(f => [f.id, f]));
@@ -161,6 +195,9 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
     setOpen(now => { const next = new Set(now); opening ? next.add(id) : next.delete(id); return next; });
     if (opening) { setError(""); loadCases(id).catch(e => setError(String(e.message))); }
   }
+  function toggleCase(id) {
+    setOpenCases(now => { const next = new Set(now); next.has(id) ? next.delete(id) : next.add(id); return next; });
+  }
   async function refresh() {  // after a change: the tree, and what every open suite holds
     await reload();
     await Promise.all([...open].map(id => loadCases(id).catch(e => { if (e.status !== 404) throw e; })));
@@ -177,7 +214,7 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
       .finally(() => { if (!cancelled) setLoading(false); });
     return () => { cancelled = true; };
   }, []);
-  React.useEffect(() => {  // a test case was saved on its own page
+  React.useEffect(() => {  // a test case was saved on its own page, or the user came back to the tree
     if (version) refresh().catch(e => setError(String(e.message)));
   }, [version]);
   React.useEffect(() => {
@@ -201,6 +238,24 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
     poll();
     const timer = setInterval(poll, 500);
     return () => { cancelled = true; clearInterval(timer); };
+  }, [run?.id, run?.status]);
+  React.useEffect(() => {  // times come from this page's polling, so they are close to the run's, not its record
+    if (!run) return;
+    setKnown(now => {
+      const next = { ...now };
+      for (const c of run.cases || []) {
+        const was = now[c.id]?.job === run.id ? now[c.id] : null;
+        const done = !["pending", "running"].includes(c.status);
+        next[c.id] = { job: run.id, status: c.status, run_id: c.run_id, reason: c.reason,
+          started: was?.started || (c.status === "pending" ? null : Date.now()), finished: was?.finished || (done ? Date.now() : null) };
+      }
+      return next;
+    });
+  }, [run]);
+  React.useEffect(() => {  // REQ-610 clause 5: the next top-level suite once this one has finished
+    if (!run || run.status !== "completed" || !remaining.current) return;
+    if (run.stop_requested || !remaining.current.length) { remaining.current = null; return; }
+    startFolder(remaining.current.shift());
   }, [run?.id, run?.status]);
   async function perform(action) {
     setBusy(true); setError("");
@@ -254,10 +309,17 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
       try {
         setRun(await json("/folders/" + id + "/run", body({ headless, session_id: headless ? "" : session })));
       } catch (e) {
+        remaining.current = null;  // a refused start ends the sequence: nothing is queued or retried by itself
         if (e.status === 409) { setBusyFolder(id); return; }  // the browser is held: temporary, and the visitor decides when to retry
         throw e;
       }
     });
+  }
+  function runEverything() {
+    const roots = childrenOf(null).filter(f => f.test_count);
+    if (!roots.length) return;
+    remaining.current = roots.slice(1).map(f => f.id);
+    startFolder(roots[0].id);
   }
   function download(runId) {
     perform(async () => {
@@ -271,102 +333,133 @@ function FolderPanel({ request, report, demo, version, onOpenCase, onSystems }) 
     });
   }
   const running = run && run.status !== "completed";
-  const nameForm = <form onSubmit={saveFolder} style={{ margin: "8px 0", display: "flex", gap: "8px", flexWrap: "wrap" }}>
-    <input className="step-edit" style={{ flex: "1 1 200px", minWidth: 0 }} aria-label="Suite name" maxLength={255} value={name} onChange={e => setName(e.target.value)} autoFocus />
-    <button className="btn btn-primary" disabled={busy || !name.trim()}>{form && form.id ? "Save name" : "Create suite"}</button>
-    <button type="button" className="link-action" onClick={() => setForm(null)}>Cancel</button>
-  </form>;
-  function caseRow(tc) {
-    return <details key={tc.id} className="case-row" data-testid={"folder-case-" + tc.id}>
-      <summary><strong>{tc.title}</strong><span className="file-info"> — {tc.application_name}</span></summary>
-      <ol className="case-steps">
-        {(tc.steps || []).map((s,i) => <li key={i}>{stepText(s) || "No instruction recorded"}</li>)}
-      </ol>
-      <div className="link-row" style={{ paddingLeft: "28px" }}>
-        <button className="link-action" onClick={() => onOpenCase(tc, trailOf(byId.get(tc.folder_id)))}>Open test case</button>
-        {!demo && <label style={{ fontSize: "13px", color: "#666", maxWidth: "100%" }}>Move to <select style={{ border: "none", background: "none", font: "inherit", color: "#0056b3", maxWidth: "100%" }} aria-label={"Move " + tc.title + " to suite"} value={tc.folder_id}
-          disabled={busy} onChange={e => moveCase(tc, e.target.value)}>
-          {folders.map(f => <option key={f.id} value={f.id}>{pathName(f)}</option>)}
-        </select></label>}
-      </div>
-    </details>;
+  const noBrowser = !headless && !session;
+  const total = childrenOf(null).reduce((n, f) => n + (f.test_count || 0), 0);
+  function resultOf(id) {  // the newest thing this visit knows about a test case
+    const a = known[id], b = (caseResults || {})[id];
+    return !a ? b : !b ? a : (b.started || 0) > (a.started || 0) ? b : a;
   }
-  function folderNode(folder, seen) {
+  const nameForm = <form className="inline-form" onSubmit={saveFolder}>
+    <input className="field" aria-label="Suite name" maxLength={255} value={name} onChange={e => setName(e.target.value)} autoFocus />
+    <button className="btn-outline" disabled={busy || !name.trim()}>{form && form.id ? "Save name" : "Create suite"}</button>
+    <button type="button" className="quiet" onClick={() => setForm(null)}>Cancel</button>
+  </form>;
+  function caseRow(tc, depth) {
+    const expanded = openCases.has(tc.id), result = resultOf(tc.id), status = result ? result.status : "not_run";
+    const stop = event => event.stopPropagation();
+    const finished = result && !["pending", "running"].includes(status);
+    return <div key={tc.id} data-testid={"folder-case-" + tc.id}>
+      <div className="test-row" style={{ paddingLeft: 20 + depth * 16 }} onClick={() => toggleCase(tc.id)}>
+        <button className="icon-btn" aria-expanded={expanded} aria-label={(expanded ? "Collapse " : "Expand ") + tc.title} onClick={e => { stop(e); toggleCase(tc.id); }}><Chevron open={expanded} /></button>
+        <div className="row-title"><strong title={tc.title}>{tc.title}</strong><span className="meta">{tc.application_name}</span></div>
+        <div className="row-right" onClick={stop}>
+          <span className="slot-chip"><StatusChip status={status} /></span>
+          <span className="slot-time meta">{result && finished ? seconds(result) + " · " + ago(result) : "—"}</span>
+          {result && result.run_id && finished && <button className="quiet report-link" disabled={busy} onClick={() => download(result.run_id)}>Report</button>}
+          <button className="btn-outline btn-28" aria-label={"Run " + tc.title} disabled={busy || running || noBrowser} onClick={() => onRunCase(tc, trailOf(byId.get(tc.folder_id)), !headless)}><Play size={10} />Run</button>
+        </div>
+      </div>
+      {expanded && <div className="detail" style={{ paddingLeft: 56 + depth * 16 }}>
+        <div className="stats">
+          <div className="stat"><span className="eyebrow">Last result</span><span className={"stat-value result-" + (status === "passed" ? "good" : status === "failed" || status === "error" ? "bad" : "none")}>{result ? RESULT_WORDS[status] || status : "—"}</span></div>
+          <div className="stat"><span className="eyebrow">Duration</span><span className="stat-value">{seconds(result)}</span></div>
+          <div className="stat"><span className="eyebrow">Last run</span><span className="stat-value">{ago(result)}</span></div>
+          <div className="stat"><span className="eyebrow">Evidence</span><span className="stat-value">{result && result.run_id && finished ? "Evidence report" : "—"}</span></div>
+          {result && result.run_id && finished && <button className="btn-outline stat-action" disabled={busy} onClick={() => download(result.run_id)}>Open evidence report<Arrow /></button>}
+        </div>
+        {result && result.reason && <p className="meta reason">{result.reason}</p>}
+        <ol className="case-steps">
+          {(tc.steps || []).map((s,i) => <li key={i}>{stepText(s) || "No instruction recorded"}</li>)}
+        </ol>
+        <div className="link-row">
+          <button className="quiet" onClick={() => onOpenCase(tc, trailOf(byId.get(tc.folder_id)))}>Open test case</button>
+          {!demo && <label className="meta">Move to <select className="field-inline" aria-label={"Move " + tc.title + " to suite"} value={tc.folder_id}
+            disabled={busy} onChange={e => moveCase(tc, e.target.value)}>
+            {folders.map(f => <option key={f.id} value={f.id}>{pathName(f)}</option>)}
+          </select></label>}
+        </div>
+      </div>}
+    </div>;
+  }
+  function folderNode(folder, seen, depth) {
     if (seen.has(folder.id)) return null;  // the server refuses cycles; a tree must still never loop on one
     const path = new Set(seen).add(folder.id), expanded = open.has(folder.id), cases = casesBy[folder.id];
     const count = folder.test_count || 0;
     return <div key={folder.id}>
-      <div className="suite-row">
-        <button className="suite-toggle" aria-expanded={expanded} onClick={() => toggle(folder.id)}>
-          <span aria-hidden="true" className="chevron">{expanded ? "▼" : "▶"}</span>
-          <span>{folder.name}</span>
+      <div className="group-row" style={{ paddingLeft: 16 + depth * 16 }}>
+        <button className="group-toggle" aria-expanded={expanded} onClick={() => toggle(folder.id)}>
+          <Chevron open={expanded} />
+          <span className="section-label">{folder.name}</span>
+          <span className="pill">{count}</span>
         </button>
-        <button className="link-action" disabled={busy || running || !count || (!headless && !session)} onClick={() => startFolder(folder.id)}>{"Run all tests (" + count + ")"}</button>
+        <button className="ghost btn-28" aria-label={"Run all tests in " + folder.name} disabled={busy || running || !count || noBrowser} onClick={() => startFolder(folder.id)}><Play size={10} />Run all</button>
       </div>
-      {busyFolder === folder.id && <BusyNotice disabled={busy || running} onRetry={() => startFolder(folder.id)} />}
-      {expanded && <div className="suite-children">
-        {!demo && <div className="link-row">
-          <button className="link-action" disabled={busy} onClick={() => startCreate(folder)}>New test case</button>
-          <button className="link-action" disabled={busy} onClick={() => { setName(""); setForm({ parent: folder.id }); }}>New subsuite</button>
-          <button className="link-action" disabled={busy} onClick={() => { setName(folder.name); setForm({ id: folder.id }); }}>Rename suite</button>
-          <button className="link-action danger" disabled={busy} onClick={() => removeFolder(folder)}>Remove suite</button>
+      {busyFolder === folder.id && <div className="group-note"><BusyNotice disabled={busy || running} onRetry={() => startFolder(folder.id)} /></div>}
+      {expanded && <>
+        {!demo && <div className="link-row group-note" style={{ paddingLeft: 20 + depth * 16 }}>
+          <button className="quiet" disabled={busy} onClick={() => startCreate(folder)}>New test case</button>
+          <button className="quiet" disabled={busy} onClick={() => { setName(""); setForm({ parent: folder.id }); }}>New subsuite</button>
+          <button className="quiet" disabled={busy} onClick={() => { setName(folder.name); setForm({ id: folder.id }); }}>Rename suite</button>
+          <button className="quiet danger" disabled={busy} onClick={() => removeFolder(folder)}>Remove suite</button>
         </div>}
-        {form && !demo && (form.id === folder.id || form.parent === folder.id) && nameForm}
-        {newCase && newCase.suite === folder.id && <form onSubmit={e => createCase(e, folder)} style={{ margin: "8px 0", display: "flex", gap: "8px", flexWrap: "wrap", alignItems: "center" }}>
-          <input className="step-edit" style={{ flex: "1 1 200px", minWidth: 0, width: "auto" }} aria-label="Test case title" maxLength={500} value={newCase.title} onChange={e => setNewCase({ ...newCase, title: e.target.value })} autoFocus />
-          <select aria-label="System" value={newCase.app_id} onChange={e => setNewCase({ ...newCase, app_id: e.target.value })}>
+        {form && !demo && (form.id === folder.id || form.parent === folder.id) && <div className="group-note">{nameForm}</div>}
+        {newCase && newCase.suite === folder.id && <div className="group-note"><form className="inline-form" onSubmit={e => createCase(e, folder)}>
+          <input className="field" aria-label="Test case title" maxLength={500} value={newCase.title} onChange={e => setNewCase({ ...newCase, title: e.target.value })} autoFocus />
+          <select className="field-select" aria-label="System" value={newCase.app_id} onChange={e => setNewCase({ ...newCase, app_id: e.target.value })}>
             {!newCase.systems.length && <option value="">Create a system first</option>}
             {newCase.systems.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
           </select>
-          <button className="btn btn-primary" disabled={busy || !newCase.title.trim() || !newCase.app_id}>Create test case</button>
-          <button type="button" className="link-action" onClick={() => setNewCase(null)}>Cancel</button>
-        </form>}
-        {childrenOf(folder.id).map(child => folderNode(child, path))}
-        {cases === undefined && <p className="file-info">Loading test cases...</p>}
-        {cases && cases.length === 0 && childrenOf(folder.id).length === 0 && <p className="file-info">This suite is empty.</p>}
-        {(cases || []).map(caseRow)}
-      </div>}
+          <button className="btn-outline" disabled={busy || !newCase.title.trim() || !newCase.app_id}>Create test case</button>
+          <button type="button" className="quiet" onClick={() => setNewCase(null)}>Cancel</button>
+        </form></div>}
+        {childrenOf(folder.id).map(child => folderNode(child, path, depth + 1))}
+        {cases === undefined && <p className="meta group-note">Loading test cases...</p>}
+        {cases && cases.length === 0 && childrenOf(folder.id).length === 0 && <p className="meta group-note">This suite is empty.</p>}
+        {(cases || []).map(tc => caseRow(tc, depth))}
+      </>}
     </div>;
   }
-  return <div style={{ overflowWrap: "anywhere" }}>
-    <div className="plain-surface">
-      <div className="tree-head">
-        <h2>Test suites</h2>
-        {!demo && <div className="link-row" style={{ margin: 0 }}>
-          <button className="link-action" disabled={busy} onClick={() => { setName(""); setForm({ parent: null }); }}>New suite</button>
-          <button className="link-action" onClick={onSystems}>Systems</button>
-        </div>}
+  return <div className="suites" style={{ overflowWrap: "anywhere" }}>
+    <div className="title-row">
+      <div>
+        <h1 className="page-title">Test suites</h1>
+        <p className="subtitle">
+          {demo ? "Ready-made tests to run and inspect. Each test has its own result and evidence report."
+            : "Group tests across systems. Running a suite includes its subsuites, one test case at a time."}
+        </p>
       </div>
-      <p className="file-info" style={{ marginTop: 0, marginBottom: "12px" }}>
-        {demo ? "Ready-made tests to run and inspect. Each test has its own result and evidence report."
-          : "Group tests across systems. Running a suite includes its subsuites, one test case at a time."}
-      </p>
-      {!demo && <div className="link-row">
-        <label style={{ fontSize: "13px" }}><input type="checkbox" checked={!headless} onChange={e => setHeadless(!e.target.checked)} /> Use my own browser (extension)</label>
-        {!headless && <select aria-label="Browser session" value={session} onChange={e => setSession(e.target.value)}>
-          {!sessions.length && <option value="">Connect a browser first</option>}
-          {sessions.map(s => <option key={s.session_id} value={s.session_id}>{s.session_id}</option>)}
-        </select>}
-      </div>}
-      {form && !demo && form.parent === null && nameForm}
-      {error && <p role="alert" style={{ color: "#b02a37", marginTop: "10px" }}>{error}</p>}
-      {loading ? <p className="file-info">Loading test suites...</p> : childrenOf(null).map(f => folderNode(f, new Set()))}
+      <button className="btn-primary" disabled={busy || running || !total || noBrowser} onClick={runEverything}><Play size={12} />Run all tests<span className="pill-on">{total}</span></button>
     </div>
-    {run && <div className="plain-surface" aria-label="Execution record">
-      <h2>{run.status === "completed" ? "Suite execution completed" : "Suite execution in progress"}</h2>
-      <p className="file-info" style={{ marginTop: 0 }}>Selection fixed at start; each result belongs to its own test case and revision.</p>
-      {running && <button className="link-action danger" disabled={busy || run.stop_requested}
+    {!demo && <div className="link-row tools">
+      <button className="quiet" disabled={busy} onClick={() => { setName(""); setForm({ parent: null }); }}>New suite</button>
+      <button className="quiet" data-testid="systems-link" onClick={onSystems}>Systems</button>
+      <label className="meta"><input type="checkbox" checked={!headless} onChange={e => setHeadless(!e.target.checked)} /> Use my own browser (extension)</label>
+      {!headless && <select className="field-select" aria-label="Browser session" value={session} onChange={e => setSession(e.target.value)}>
+        {!sessions.length && <option value="">Connect a browser first</option>}
+        {sessions.map(s => <option key={s.session_id} value={s.session_id}>{s.session_id}</option>)}
+      </select>}
+    </div>}
+    {form && !demo && form.parent === null && nameForm}
+    {error && <p role="alert" className="page-error">{error}</p>}
+    <div className="test-list">
+      {loading ? <p className="meta group-note">Loading test suites...</p> : childrenOf(null).map(f => folderNode(f, new Set(), 0))}
+    </div>
+    {run && <div className="run-record" aria-label="Execution record">
+      <h2 className="record-title">{run.status === "completed" ? "Suite execution completed" : "Suite execution in progress"}</h2>
+      <p className="meta">Selection fixed at start; each result belongs to its own test case and revision.</p>
+      {running && <button className="quiet danger" disabled={busy || run.stop_requested}
         onClick={() => perform(async () => {
+          remaining.current = null;  // REQ-610 clause 6: stopping stops the remaining suites
           await json("/folder-runs/" + run.id + "/stop", { method: "POST" });
           setRun(r => ({ ...r, stop_requested: true }));
         })}>{run.stop_requested ? "Stopping..." : "Stop suite execution"}</button>}
       {run.cases.length === 0 && <p>No test cases were selected; nothing was run.</p>}
       {run.cases.map((c,i) => <div key={c.id} className="result-row">
-        <strong>{i + 1}. {c.title}</strong><span className="file-info"> — {c.application_name}, revision {c.version ?? "not recorded"}</span>
-        <p style={{ marginTop: "4px", color: c.status === "passed" ? "#198754" : c.status === "failed" || c.status === "error" ? "#b02a37" : "#666" }}>{labels[c.status] || c.status}</p>
-        {c.reason && <p className="file-info" style={{ marginTop: 0 }}>{c.reason}</p>}
+        <strong>{i + 1}. {c.title}</strong><span className="meta"> {c.application_name}, revision {c.version ?? "not recorded"}</span>
+        <p className={"stat-value result-" + (c.status === "passed" ? "good" : c.status === "failed" || c.status === "error" ? "bad" : "none")}>{labels[c.status] || c.status}</p>
+        {c.reason && <p className="meta">{c.reason}</p>}
         {c.run_id && !["pending","running"].includes(c.status) &&
-          <button className="link-action" disabled={busy} onClick={() => download(c.run_id)}>Download evidence report</button>}
+          <button className="quiet" disabled={busy} onClick={() => download(c.run_id)}>Download evidence report</button>}
       </div>)}
     </div>}
   </div>;
