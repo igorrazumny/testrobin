@@ -294,6 +294,15 @@ test('adding a step identical to steps with different data is refused, and to pl
   expect(plain.seen.find(c=>c.method==='PUT').body.steps).toHaveLength(3);
 });
 
+test('unchanged repeated steps keep their shared data when the steps around them change',async()=>{
+  const next={description:'Click Next',expected_result:'Next section'};
+  const {seen,onSaved}=casePage({}, {steps:[{description:'Open old'},next,next,{description:'Close old'}]});
+  fireEvent.change(await screen.findByLabelText('Test steps'),{target:{value:'Open new\nClick Next\nClick Next\nClose new'}});
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(()=>expect(onSaved).toHaveBeenCalled());
+  expect(seen.find(c=>c.method==='PUT').body.steps.map(s=>s.expected_result)).toEqual([undefined,'Next section','Next section',undefined]);
+});
+
 test('a revision that changed since opening is reloaded, never run under the old label',async()=>{
   let version=3;
   const steps=[{description:'Old saved'}];

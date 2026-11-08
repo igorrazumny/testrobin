@@ -27,7 +27,7 @@ function mergeSteps(old, lines) {
   const middle = midNew.map(line => {
     const found = same(midTexts, line);
     if ((found > 1 || (found === 1 && same(midNew, line) > 1)) && differs(line)) throw new Error(AMBIGUOUS_EDIT);
-    return found === 1 ? midOld[midTexts.indexOf(line)] : { description: line };
+    return found ? midOld[midTexts.indexOf(line)] : { description: line };  // several found: the guard above proved them equal
   });
   return [...old.slice(0, head), ...middle, ...old.slice(old.length - tail)].map((s, i) => ({ ...s, step_number: i + 1 }));
 }
