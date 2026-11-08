@@ -244,6 +244,68 @@ describe('REQ-492 an edit made while a save is unanswered is saved too', () => {
   });
 });
 
+describe('REQ-492 a later edit is saved whatever happened to an earlier save', () => {
+  // A's first PUT is held and then answered with `firstAnswer` (a status, or 'reject'); later PUTs answer 200 at once
+  async function laterEdit(firstAnswer, { leaveForB = false } = {}) {
+    localStorage.setItem('runrobin_token', 'good-token');
+    let stored = 'ORIGINAL', release = () => {}, n = 0;
+    const base = server({ drafts: { 'app-b': { script: 'B-SCRIPT', title: '' } } });
+    globalThis.fetch = vi.fn((url, o = {}) => {
+      const u = String(url), m = o.method || 'GET';
+      if (!u.endsWith('/applications/app-a/draft')) return base(url, o);
+      calls.push({ method: m, url: u, body: o.body });
+      if (m === 'GET') return respond(200, { script: stored, title: '' });
+      const script = JSON.parse(o.body).script;
+      if (n++ === 0) {
+        if (firstAnswer === 200) stored = script;  // the real endpoint commits, then answers; only the answer is held
+        return new Promise((res, rej) => { release = () => {
+        if (firstAnswer === 'reject') return rej(new Error('network'));
+        res({ ok: firstAnswer === 200, status: firstAnswer, json: () => Promise.resolve({}) }); }; });
+      }
+      stored = script;
+      return respond(200, {});
+    });
+    const { container } = render(<App />);
+    await waitFor(() => expect(screen.getByText('Application A')).toBeDefined());
+    fireEvent.click(screen.getByText('Application A'));
+    await waitFor(() => expect(screen.getByDisplayValue('ORIGINAL')).toBeDefined());
+    fireEvent.change(screen.getByDisplayValue('ORIGINAL'), { target: { value: 'FIRST-EDIT' } });
+    await waitFor(() => expect(calls.some(c => c.method === 'PUT')).toBe(true), { timeout: 2000 });
+    fireEvent.change(screen.getByDisplayValue('FIRST-EDIT'), { target: { value: 'FINAL-EDIT' } });
+    await new Promise(r => setTimeout(r, 700));  // FINAL-EDIT has waited past the save delay
+    if (leaveForB) {
+      fireEvent.click(container.querySelector('.topbar-breadcrumb-prefix'));
+      await waitFor(() => expect(screen.getByText('Application B')).toBeDefined());
+      fireEvent.click(screen.getByText('Application B'));
+      await waitFor(() => expect(screen.getByDisplayValue('B-SCRIPT')).toBeDefined());
+    }
+    release();
+    await new Promise(r => setTimeout(r, 700));
+    const putsA = calls.filter(c => c.method === 'PUT' && c.url.includes('app-a')).map(c => JSON.parse(c.body).script);
+    const putsB = calls.filter(c => c.method === 'PUT' && c.url.includes('app-b'));
+    return { putsA, putsB, stored };
+  }
+
+  test('TC-08g the first save answers 500: the later edit is still saved', async () => {
+    const { putsA, stored } = await laterEdit(500);
+    expect(putsA).toEqual(['FIRST-EDIT', 'FINAL-EDIT']);
+    expect(stored).toBe('FINAL-EDIT');
+  });
+
+  test('TC-08h the first save is rejected (network): the later edit is still saved', async () => {
+    const { putsA, stored } = await laterEdit('reject');
+    expect(putsA).toEqual(['FIRST-EDIT', 'FINAL-EDIT']);
+    expect(stored).toBe('FINAL-EDIT');
+  });
+
+  test('TC-08i leaving for B after the later edit waited: A keeps it, B keeps its own', async () => {
+    const { putsA, putsB, stored } = await laterEdit(200, { leaveForB: true });
+    expect(putsA).toEqual(['FIRST-EDIT', 'FINAL-EDIT']);
+    expect(putsB).toEqual([]);
+    expect(stored).toBe('FINAL-EDIT');
+  });
+});
+
 describe('REQ-492 the sign-in page', () => {
   const html = fs.readFileSync(path.resolve(__dirname, '../login.html'), 'utf8');
   const body = html.slice(html.indexOf('<body>') + 6, html.lastIndexOf('<script>'));

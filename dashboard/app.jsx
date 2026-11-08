@@ -115,10 +115,8 @@ function App() {
   const [scriptText, setScriptText] = useState("");
   const [scriptTitle, setScriptTitle] = useState("");
   const [draftFor, setDraftFor] = useState(null);       // the application whose draft the editor holds
-  // what that application's draft is on the server; `load` marks one load of one application, so a save answered
-  // after the editor moved on (another application, or the same one loaded again) never changes the current baseline
-  const synced = useRef({ load: null, text: "", title: "" });
-  const [saveTick, setSaveTick] = useState(0);          // a save was answered: compare the editor again
+  // the draft as the editor's application loaded it; `edited` once anything other than that has been saved
+  const loaded = useRef(null);
 
   // REQ-449/492: edits are saved to the editor's own application only, once its draft has loaded and the text
   // differs from the server's; without a database (REQ-438) they are kept in the browser instead.
@@ -132,28 +130,20 @@ function App() {
       }
       const appId = selectedApp?.id;
       if (!appId || draftFor !== appId || isDemo()) return;  // REQ-598: the demo's drafts are the server's, read-only
-      const load = synced.current.load;
-      if (!load || load.saving) return;  // one save at a time; when it is answered the editor is compared again
-      if (scriptText === synced.current.text && scriptTitle === synced.current.title) return;
-      const sent = { load, text: scriptText || "", title: scriptTitle || "" };
-      load.saving = true;
-      // the answer counts only for the load it was sent in; a success moves the baseline and compares the editor
-      // again (an edit or an undo made meanwhile is then saved); a failure leaves the baseline unknown
-      const settle = (ok) => {
-        if (synced.current.load !== load) return;
-        load.saving = false;
-        synced.current = ok ? sent : { load, text: null, title: null };
-        if (ok) setSaveTick(n => n + 1);
-      };
+      const l = loaded.current;
+      if (!l || l.app !== appId) return;
+      // opening an application writes nothing; from the first edit on, every value the editor settles on is saved
+      // (an undo back to the loaded text included), each on its own, whatever happened to an earlier save
+      if (!l.edited && scriptText === l.text && scriptTitle === l.title) return;
+      l.edited = true;
       authFetch(`${API_BASE}/applications/${appId}/draft`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ script: sent.text, title: sent.title }),
-      }).then(r => settle(r.ok))
-        .catch((e) => { settle(false); console.warn("[REQ-449] PUT draft failed:", e); });
+        body: JSON.stringify({ script: scriptText || "", title: scriptTitle || "" }),
+      }).catch((e) => console.warn("[REQ-449] PUT draft failed:", e));
     }, 500);
     return () => clearTimeout(t);
-  }, [scriptText, scriptTitle, selectedApp?.id, draftFor, authOk, dbMode, saveTick]);
+  }, [scriptText, scriptTitle, selectedApp?.id, draftFor, authOk, dbMode]);
 
   // REQ-449/492: switching to an application shows that application's own draft, or an empty editor
   useEffect(() => {
@@ -161,7 +151,7 @@ function App() {
     if (!selectedApp?.id) return;
     const appId = selectedApp.id;
     setScriptText(""); setScriptTitle("");
-    synced.current = { load: null, text: "", title: "" };
+    loaded.current = null;
     let cancelled = false;
     // only a valid answer is a draft (an empty one included); a failed or malformed answer leaves the editor unsaved,
     // so it can never replace a draft the server still holds
@@ -170,7 +160,7 @@ function App() {
       .then(d => {
         if (cancelled) return;
         if (!d || typeof d.script !== "string" || typeof d.title !== "string") throw new Error("draft answer without script and title");
-        synced.current = { load: { saving: false }, text: d.script, title: d.title };
+        loaded.current = { app: appId, text: d.script, title: d.title, edited: false };
         setScriptText(d.script); setScriptTitle(d.title); setDraftFor(appId);
       })
       .catch((e) => { if (!cancelled) console.warn("[REQ-449] GET draft failed; edits stay unsaved rather than overwrite it:", e); });
