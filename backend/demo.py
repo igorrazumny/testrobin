@@ -32,7 +32,7 @@ import hashlib
 import json
 import logging
 import re
-from http.cookies import SimpleCookie
+from urllib.parse import parse_qs
 from weakref import WeakKeyDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -254,7 +254,7 @@ def demo_claims(authorization):
     return claims if claims.get("role") == ROLE else None
 
 
-def enter(secure=False):
+def enter():
     """POST /demo/enter: a new visitor's login, as /auth/login answers, without credentials (REQ-612)."""
     from backend.db import get_db, use_db
     if not use_db():
@@ -269,9 +269,7 @@ def enter(secure=False):
         visitor = demo_visitors.register()
         token = auth_local.create_access_token(user.id, user.org_id, user.email, user.role, extra={"visitor": visitor})
         log_action(db, user.org_id, user.id, "demo_enter", "user", user.id)
-        answer = JSONResponse({"token": token, "user": user.to_dict()})
-        answer.set_cookie(demo_visitors.COOKIE, visitor, httponly=True, samesite="lax", secure=secure, path="/")
-        return answer
+        return JSONResponse({"token": token, "user": user.to_dict()})
     finally:
         db.close()
 
@@ -506,33 +504,19 @@ def _replay(body):
     return receive
 
 
-def _cookie(scope, name):
-    for key, value in scope.get("headers") or []:
-        if key.lower() == b"cookie":
-            jar = SimpleCookie(value.decode("latin-1"))
-            return jar[name].value if name in jar else None
-    return None
+def _key(scope):
+    """The visitor key on a picture's or live stream's address; those requests carry no login."""
+    values = parse_qs((scope.get("query_string") or b"").decode("latin-1")).get("vk")
+    return values[0] if values else None
 
 
-def _is_https(scope):
-    forwarded = dict(scope.get("headers") or []).get(b"x-forwarded-proto", b"")
-    return scope.get("scheme") == "https" or forwarded == b"https"
-
-
-def _remember(send, field, keep):
-    """Pass a JSON answer on, and note the id in it that makes it this visitor's."""
-    started = {}
-
-    async def wrapped(message):
-        if message["type"] == "http.response.start":
-            started["status"] = message["status"]
-        elif message["type"] == "http.response.body" and started.get("status") == 200:
-            data = _data(message.get("body"))
-            if data and data.get(field):
-                keep(data[field])
-        await send(message)
-
-    return wrapped
+async def _as_visitor(visitor, inner, scope, receive, send):
+    """Run the app with this visitor as the owner of whatever it creates (REQ-612)."""
+    token = demo_visitors.CURRENT.set(visitor)
+    try:
+        await inner(scope, receive, send)
+    finally:
+        demo_visitors.CURRENT.reset(token)
 
 
 def mount(inner, page=PAGE):
@@ -549,14 +533,14 @@ def mount(inner, page=PAGE):
             await FileResponse(str(page))(scope, receive, send)
             return
         if path == "/demo/enter" and method == "POST":
-            await (await run_in_threadpool(enter, _is_https(scope)))(scope, receive, send)
+            await (await run_in_threadpool(enter))(scope, receive, send)
             demo_visitors.ensure_sweeper()
             return
         claims = demo_claims(_authorization(scope))
         visitor = claims.get("visitor") if claims else None
         run = RUN_PATH.fullmatch(path)
         owner = demo_visitors.owner(run.group(1)) if run else None
-        if owner is not None and owner not in (visitor, _cookie(scope, demo_visitors.COOKIE)):
+        if owner is not None and not (demo_visitors.may_read(run.group(1), visitor) or demo_visitors.may_read(run.group(1), _key(scope))):
             await refuse(NOT_IN_DEMO)(scope, receive, send)  # another visitor's, whoever asks and however
             return
         if claims is None:
@@ -578,7 +562,7 @@ def mount(inner, page=PAGE):
             return
         if method == "POST" and FOLDER_START.fullmatch(path):
             # The folder route checks organization ownership; every child passes prepare/decide.
-            await inner(scope, receive, _remember(send, "id", lambda j: demo_visitors.add_job(visitor, j)))
+            await _as_visitor(visitor, inner, scope, receive, send)
             return
         if method == "POST" and path == "/test-cases/compile-text":
             body = await _read_body(receive)
@@ -590,7 +574,7 @@ def mount(inner, page=PAGE):
             body = await _read_body(receive)
             async with operation_lock():
                 refusal, body = await decide(body)
-                await (refusal or inner)(scope, _replay(body), _remember(send, "run_id", lambda r: demo_visitors.add_run(visitor, r)))
+                await _as_visitor(visitor, refusal or inner, scope, _replay(body), send)
             return
         if method not in ("GET", "HEAD", "OPTIONS") and not (method == "POST" and STOP.fullmatch(path)):
             await refuse(READ_ONLY)(scope, receive, send)

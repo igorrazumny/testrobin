@@ -12,7 +12,7 @@ import time
 import uuid
 
 from fastapi import HTTPException
-from backend import execution_slots
+from backend import demo_visitors, execution_slots
 from backend.orchestrator import active_runs, run_status_is_terminal, MAX_ACTIVE_RUNS
 
 RUNS = {}
@@ -104,9 +104,6 @@ async def start_child(case, authorization, headless, session_id, stopped=lambda:
         out = await main.start_run(main.StartRunRequest(**payload), authorization=authorization)
     if not isinstance(out, dict) or not out.get("run_id"):
         raise NotRun(_response_error(out))
-    if user.role == "demo":  # REQ-612: a suite's runs belong to the visitor who started it
-        from backend import demo_visitors
-        demo_visitors.add_run((demo.demo_claims(authorization) or {}).get("visitor"), out["run_id"])
     return out["run_id"]
 
 
@@ -187,6 +184,7 @@ def start(folder_id, user, cases, authorization, headless=True, session_id=""):
             break
         if old["status"] == "completed":
             RUNS.pop(old_id, None)
+    demo_visitors.claim_job(run_id)  # REQ-612: its visitor's before it can be read
     RUNS[run_id] = job
     try:
         task = asyncio.create_task(_execute(job, deepcopy(cases), authorization, headless, session_id, lease))

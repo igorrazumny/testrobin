@@ -51,7 +51,7 @@ from backend.lora_pipeline import build_training_dataset, get_dataset_info, vali
 from backend.orchestrator import (ExecutionRun, RunStatus, active_runs,
                                   execute_run, run_status_is_terminal)
 from backend.agent_orchestrator import agent_execute_run
-from backend import execution_slots
+from backend import demo_visitors, execution_slots
 from backend import browser_sessions  # REQ-597 clause 1: /ws logins, sessions by organization
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
@@ -721,8 +721,7 @@ def _mirror_run_status_to_db(run, db_run_id):
 
 
 def _trace_unless_demo(run):
-    from backend.demo_visitors import owner  # REQ-612: nothing of a demo visitor is kept
-    return None if owner(run.run_id) else save_trace(run.to_dict())
+    return None if demo_visitors.owner(run.run_id) else save_trace(run.to_dict())  # REQ-612: nothing of a visitor is kept
 
 
 def _finalize_run(run, record, db_run_id, run_id):
@@ -886,6 +885,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                        title=req.title or f"Run {run_id[:8]}",
                        org_id=user.org_id, app_context=app_context,
                        script_text=req.script_text)
+    demo_visitors.claim(run)  # REQ-612: a visitor's from this moment, before anything of it can be read
     # REQ-586: record the run's OWN execution mode so the dashboard
     # gates the headless guardrail banner on the run, not the live UI toggle.
     run.headless = bool(req.headless)
@@ -1059,7 +1059,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
 
-    execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id])
+    execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]).add_done_callback(lambda _t: demo_visitors.finished(run_id))
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))

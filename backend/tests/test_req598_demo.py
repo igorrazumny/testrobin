@@ -30,7 +30,7 @@ VISITOR = "visitor-under-test"
 def the_visitor():
     """REQ-612: the requests below come from one registered visitor, who owns run-demo."""
     demo_visitors.reset()
-    demo_visitors.VISITORS[VISITOR] = {"last": time.time(), "runs": set(), "jobs": set()}
+    demo_visitors.VISITORS[VISITOR] = demo_visitors._entry(time.time())
     demo_visitors.add_run(VISITOR, "run-demo")
     yield
     demo_visitors.reset()

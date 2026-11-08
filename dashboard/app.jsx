@@ -105,6 +105,11 @@ function runOutcome(run) {
   return words.length === run.total_steps && words.every(w => w === "Passed") ? "passed" : "inconclusive";
 }
 
+// REQ-612: pictures and live streams send no login header, so a demo visitor's addresses carry their key
+function demoKey() {
+  try { const v = JSON.parse(atob(localStorage.getItem("runrobin_token").split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).visitor; return v ? `?vk=${v}` : ""; } catch (_) { return ""; }
+}
+
 function App() {
   const FolderUI = globalThis.FolderPanel, CasePage = globalThis.TestCasePage;
   const [systemsView, setSystemsView] = useState(false);  // REQ-609: the Applications page, as Systems
@@ -402,7 +407,7 @@ function App() {
 
     if (typeof EventSource !== "undefined") {
       try {
-        es = new EventSource(`${API_BASE}/runs/${runId}/stream`);
+        es = new EventSource(`${API_BASE}/runs/${runId}/stream${demoKey()}`);
         es.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
@@ -709,7 +714,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
           // the array index so a sparse steps array can't request the wrong
           // frame (mirrors the getStepEv defensive lookup in this component).
           liveStepNo = s.step_number ?? (liveStep + 1);
-          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}`;
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}${demoKey()}`;
         }
         const stepListUl = (
         <ul className="step-list">
@@ -740,24 +745,24 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                     <div className="ev-shots">
                       {ev.has_before_screenshot && (
                         <div className="ev-shot"><div className="ev-label">{ev.actions === 0 ? "Checked" : "Before"}</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before${demoKey()}`} alt="Before"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before${demoKey()}`)} /></div>
                       )}
                       {/* REQ-420: "Marker" shows where the AI was targeting —
                           live Shadow-DOM marker from REQ-052 confirmation, or
                           REQ-049 synthetic red-dot overlay fallback. */}
                       {ev.has_marker_screenshot && (
                         <div className="ev-shot"><div className="ev-label">Marker</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`} alt="Marker"
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker${demoKey()}`} alt="Marker"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker${demoKey()}`)} /></div>
                       )}
                       {ev.has_after_screenshot && (
                         <div className="ev-shot"><div className="ev-label">After</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"
+                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after${demoKey()}`} alt="After"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after${demoKey()}`)} /></div>
                       )}
                     </div>
                   </div>

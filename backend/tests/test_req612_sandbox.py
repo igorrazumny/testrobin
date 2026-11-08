@@ -34,15 +34,14 @@ class Inner:
         await JSONResponse(self.answer)(scope, receive, send)
 
 
-def call(app, method, path, auth=None, cookie=None):
+def call(app, method, path, auth=None, key=None):
     async def go():
         headers = {}
         if auth:
             headers["Authorization"] = auth
-        if cookie:
-            headers["Cookie"] = dv.COOKIE + "=" + cookie
+        path_ = path + ("?vk=" + key if key else "")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
-            return await c.request(method, path, headers=headers)
+            return await c.request(method, path_, headers=headers)
     return asyncio.run(go())
 
 
@@ -55,13 +54,13 @@ def two():
 
 
 @pytest.mark.parametrize("path", ["/runs/run-b", "/reports/run-b", "/evidence/run-b", "/evidence/run-b/screenshots/1/after", "/runs/run-b/stream"])
-def test_a_visitor_never_reaches_another_visitors_run_with_a_login_or_a_cookie_or_nothing(two, path):
+def test_a_visitor_never_reaches_another_visitors_run_with_a_login_or_a_key_or_nothing(two, path):
     app, inner, a, b = two
     assert call(app, "GET", path, auth=login(a)).status_code == 403
-    assert call(app, "GET", path, cookie=a).status_code == 403
+    assert call(app, "GET", path, key=a).status_code == 403
     assert call(app, "GET", path).status_code == 403
     assert inner.calls == []
-    assert call(app, "GET", path, cookie=b).status_code == 200  # a picture carries only the cookie
+    assert call(app, "GET", path, key=b).status_code == 200  # a picture carries only the key
     assert call(app, "GET", path, auth=login(b)).status_code == 200
 
 
@@ -81,7 +80,12 @@ def test_the_run_list_is_empty_and_activity_totals_are_closed(two):
 
 def test_a_suite_execution_belongs_to_its_visitor(two):
     a, b = dv.register(), dv.register()
-    inner = Inner({"id": "job-a", "status": "pending"})
+    class Claiming(Inner):
+        async def __call__(self, scope, receive, send):
+            if scope["method"] == "POST":
+                dv.claim_job("job-a")  # as folder_runs.start does, before the response exists
+            await super().__call__(scope, receive, send)
+    inner = Claiming({"id": "job-a", "status": "pending"})
     app = demo.mount(inner)
     assert call(app, "POST", "/folders/f1/run", auth=login(a)).status_code == 200
     assert dv.owns_job(a, "job-a") and not dv.owns_job(b, "job-a")
@@ -107,43 +111,81 @@ def test_polling_is_not_activity_but_using_the_demo_is(two):
     assert dv.VISITORS[a]["last"] > 5
 
 
-def running(status="running"):
-    return SimpleNamespace(status=status, abort_requested=False)
+def run_object(run_id):
+    return SimpleNamespace(run_id=run_id, abort_requested=False, revoked=False)
 
 
-def test_an_idle_visitor_is_deleted_entirely_and_a_running_test_counts_as_activity():
+def claimed(visitor, run_id, now=0):
+    token = dv.CURRENT.set(visitor)
+    try:
+        run = run_object(run_id)
+        dv.claim(run, now=now)
+        return run
+    finally:
+        dv.CURRENT.reset(token)
+
+
+def test_a_run_is_owned_from_its_creation_with_no_response_involved():
+    a = dv.register()
+    claimed(a, "starting")
+    app = demo.mount(Inner())
+    assert call(app, "GET", "/evidence/starting").status_code == 403
+    assert dv.owner("starting") == a
+
+
+def test_a_request_outside_a_visitor_claims_nothing():
+    dv.claim(run_object("customer"))
+    assert dv.owner("customer") is None
+
+
+def test_an_idle_visitor_is_deleted_entirely_and_a_running_test_restarts_the_clock():
     a = dv.register(now=0)
-    dv.add_run(a, "r1"); dv.add_job(a, "j1")
-    active_runs["r1"], active_evidence["r1"], RUNS["j1"] = running(), object(), {"status": "completed"}
+    claimed(a, "r1"); dv.add_job(a, "j1")
+    active_runs["r1"], active_evidence["r1"], RUNS["j1"] = object(), object(), {"status": "completed"}
     assert dv.sweep(now=dv.IDLE + 1) == [] and dv.known(a)  # still running
-    active_runs["r1"].status = "completed"
-    assert dv.sweep(now=dv.IDLE - 1) == [] and dv.known(a)  # not idle long enough
-    assert dv.sweep(now=dv.IDLE + 1) == ["r1"]
+    dv.finished("r1", now=dv.IDLE + 10)
+    assert dv.sweep(now=2 * dv.IDLE) == [] and dv.known(a)  # idle time counts from the test's end
+    assert dv.sweep(now=2 * dv.IDLE + 10) == ["r1"]
     assert not dv.known(a) and dv.owner("r1") is None
     assert "r1" not in active_runs and "r1" not in active_evidence and "j1" not in RUNS
 
 
-def test_sign_out_stops_what_runs_and_ends_the_sandbox(two):
-    app, _inner, a, _b = two
-    active_runs["run-a"] = running("completed")
-    monkey = dv.scrub
+def test_a_task_that_never_ended_does_not_hold_its_visitor_forever():
+    a = dv.register(now=0)
+    claimed(a, "r1", now=0)
+    assert dv.sweep(now=dv.LONGEST_RUN + dv.IDLE + 1) == ["r1"]
+
+
+def test_sign_out_ends_access_at_once_and_the_data_goes_when_the_task_has_ended(two):
+    app, inner, a, _b = two
+    run = claimed(a, "live", now=time.time())
     seen = []
-    dv.scrub = seen.append
+    original, dv.scrub = dv.scrub, seen.append
     try:
         assert call(app, "POST", "/demo/leave", auth=login(a)).json() == {"left": True}
+        assert run.abort_requested and run.revoked
+        assert call(app, "GET", "/evidence/live", key=a).status_code == 403  # already revoked, though it is stopping
+        assert call(app, "GET", "/evidence/live").status_code == 403        # and not public either
+        assert call(app, "GET", "/applications", auth=login(a)).status_code == 401
+        assert dv.owner("live") == a  # kept until no writer is left
+        dv.finished("live")
+        assert sorted(dv.sweep()) == ["live", "run-a"]
     finally:
-        dv.scrub = monkey
-    assert not dv.known(a) and seen == [["run-a"]]
-    assert call(app, "GET", "/applications", auth=login(a)).status_code == 401
+        dv.scrub = original
 
 
-def test_sign_out_of_a_running_test_asks_it_to_stop_and_keeps_it_until_stopped():
+def test_a_run_claimed_after_sign_out_is_stopped_before_it_starts():
     a = dv.register()
-    dv.add_run(a, "r1")
-    active_runs["r1"] = running()
-    assert dv.leave(a) == [] and active_runs["r1"].abort_requested and dv.known(a)
-    active_runs["r1"].status = "aborted"
-    assert dv.sweep() == ["r1"]
+    dv.VISITORS[a]["revoked"] = True
+    run = claimed(a, "late", now=time.time())
+    assert run.abort_requested and run.revoked
+
+
+def test_a_demo_login_cannot_register_a_browser_session():
+    from backend import browser_sessions
+    user = SimpleNamespace(org_id="o", role="demo")
+    org, why = asyncio.run(browser_sessions.claim("s1", "Bearer x", check=lambda a: user))
+    assert org is None and "demo" in why and "s1" not in browser_sessions.owners
 
 
 def test_stored_steps_are_removed_and_only_the_bare_rows_of_a_day_stay(tmp_path, monkeypatch):
@@ -164,7 +206,7 @@ def test_stored_steps_are_removed_and_only_the_bare_rows_of_a_day_stay(tmp_path,
     s.close(); db.reset_engine()
 
 
-def test_entering_twice_makes_two_visitors_with_private_cookies(monkeypatch):
+def test_entering_twice_makes_two_visitors(monkeypatch):
     user = SimpleNamespace(id="u", org_id="o", email="e", role="demo", is_active=True, to_dict=lambda: {"id": "u"})
     import backend.db, backend.db.queries, backend.audit
     monkeypatch.setattr(backend.db, "use_db", lambda: True)
@@ -174,5 +216,3 @@ def test_entering_twice_makes_two_visitors_with_private_cookies(monkeypatch):
     first, second = demo.enter(), demo.enter()
     one, two = (auth_local.decode_access_token(json.loads(r.body)["token"])["visitor"] for r in (first, second))
     assert one != two and dv.known(one) and dv.known(two)
-    cookie = first.headers["set-cookie"].lower()
-    assert "httponly" in cookie and "samesite=lax" in cookie and one in cookie
