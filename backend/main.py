@@ -475,6 +475,9 @@ def compile_steps_json(req: CompileStepsRequest, authorization: str = Header(Non
 from backend.routes.test_cases import router as test_cases_router
 app.include_router(test_cases_router)
 
+from backend.routes.folders import router as folders_router  # REQ-606
+app.include_router(folders_router)
+
 
 class BrainstormRequest(BaseModel):
     step_description: str
