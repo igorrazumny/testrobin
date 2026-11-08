@@ -214,6 +214,19 @@ describe('REQ-598 the live demo visitor', () => {
     });
   });
 
+  test("a demo visitor's pictures are fetched with the login and no address carries a credential", async () => {
+    signedIn('demo');
+    localStorage.setItem('runrobin_token', 'a-token');
+    globalThis.URL.createObjectURL = vi.fn(() => 'blob:picture');
+    globalThis.URL.revokeObjectURL = vi.fn();
+    const seen = [];
+    globalThis.fetch = vi.fn((url, opts = {}) => { seen.push([String(url), opts.headers?.Authorization]); return Promise.resolve({ ok: true, status: 200, blob: () => Promise.resolve(new Blob(['x'])) }); });
+    const { container } = render(<globalThis.RunImage src="/evidence/r1/screenshots/1/after" alt="After" />);
+    await waitFor(() => expect(container.querySelector('img').getAttribute('src')).toBe('blob:picture'));
+    expect(seen[0]).toEqual(['/evidence/r1/screenshots/1/after', 'Bearer a-token']);
+    expect(seen[0][0]).not.toContain('vk=');
+  });
+
   test('a run outcome follows the evidence report, not an absence of failures', () => {
     const { runOutcome } = globalThis, r = (status, results, total = results.length) => runOutcome({ status, results, total_steps: total });
     expect(r('running', [])).toBe('running');

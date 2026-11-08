@@ -2,8 +2,9 @@
 
 The demo has one database user; a visitor is an entry in this process, named by a claim in the
 visitor's login. Ownership is decided where a run or suite execution is created (claim), from the
-request's context, before anything of it can be read and whatever becomes of the response. Pictures
-and live streams send no login header, so their addresses carry the visitor's key.
+request's context, before anything of it can be read and whatever becomes of the response. Reads
+of a visitor's run need that visitor's login; the dashboard fetches pictures with it, so no address
+is a credential.
 
 After IDLE seconds without activity (a running test is activity), or at sign-out, the visitor is
 revoked and deleted. A run keeps its owner until its task has ended, so no late writer can treat it
@@ -11,6 +12,7 @@ as an ordinary run. Nothing here survives a restart, and seed_demo removes what 
 left in the database. Only what the REQ-598 caps count stays: the bare run rows of the last day.
 """
 import asyncio
+import functools
 import logging
 import time
 import uuid
@@ -22,7 +24,6 @@ logger = logging.getLogger("runrobin")
 
 IDLE = 30 * 60
 SWEEP_SECONDS = 60
-LONGEST_RUN = 2 * 60 * 60   # a run whose task never ended (it failed to start) does not hold its visitor forever
 CURRENT = ContextVar("demo_visitor", default=None)
 VISITORS = {}   # visitor id -> {"last", "revoked", "runs": {id: run}, "running": {id: seconds}, "jobs": set}
 RUN_OWNER = {}  # run id -> visitor id
@@ -34,7 +35,7 @@ def reset():
 
 
 def _entry(now):
-    return {"last": now, "revoked": False, "runs": {}, "running": {}, "jobs": set()}
+    return {"last": now, "revoked": False, "runs": {}, "running": set(), "starting": set(), "jobs": set()}
 
 
 def register(now=None):
@@ -63,19 +64,53 @@ def add_run(visitor, run_id, run=None):
 def claim(run, now=None):
     """Called where a run is created: if the request came from a visitor, the run is theirs from this moment."""
     visitor = CURRENT.get()
-    if visitor is None or visitor not in VISITORS:
+    if visitor is None:
         return
+    entry = _live_or_revoked(visitor)
     add_run(visitor, run.run_id, run)
-    entry = VISITORS[visitor]
-    entry["running"][run.run_id] = time.time() if now is None else now
+    entry["running"].add(run.run_id)
+    entry["starting"].add(run.run_id)
     if entry["revoked"]:
         run.revoked = run.abort_requested = True
 
 
+def _live_or_revoked(visitor):
+    """A visitor who left while their request waited must never make an ordinary, readable run."""
+    if visitor not in VISITORS:
+        VISITORS[visitor] = {**_entry(0), "revoked": True}
+    return VISITORS[visitor]
+
+
 def claim_job(job_id):
+    """True when the job's visitor has already left, so the job must not run."""
     visitor = CURRENT.get()
+    if visitor is None:
+        return False
+    entry = _live_or_revoked(visitor)
+    entry["jobs"].add(job_id)
+    return entry["revoked"]
+
+
+def follow(run_id, task):
+    """The run's task exists; it holds its visitor until it has ended, however long that takes."""
+    visitor = RUN_OWNER.get(run_id)
     if visitor in VISITORS:
-        VISITORS[visitor]["jobs"].add(job_id)
+        VISITORS[visitor]["starting"].discard(run_id)
+    task.add_done_callback(lambda _t: finished(run_id))
+
+
+def settles(start):
+    """Around the start route: a claimed run whose task was never created has nothing left to wait for."""
+    @functools.wraps(start)
+    async def wrapped(*args, **kwargs):
+        try:
+            return await start(*args, **kwargs)
+        finally:
+            entry = VISITORS.get(CURRENT.get())
+            for run_id in list(entry["starting"]) if entry else ():
+                entry["starting"].discard(run_id)
+                finished(run_id)
+    return wrapped
 
 
 def add_job(visitor, job_id):
@@ -87,7 +122,7 @@ def finished(run_id, now=None):
     """The run's task has ended: no writer is left, and the visitor's idle time starts here."""
     visitor = RUN_OWNER.get(run_id)
     if visitor in VISITORS:
-        VISITORS[visitor]["running"].pop(run_id, None)
+        VISITORS[visitor]["running"].discard(run_id)
         touch(visitor, now)
 
 
@@ -111,9 +146,9 @@ def _registries():
     return active_runs, active_evidence, RUNS
 
 
-def _busy(entry, now):
+def _busy(entry):
     _runs, _evidence, jobs = _registries()
-    return (any(now - since < LONGEST_RUN for since in entry["running"].values())
+    return (bool(entry["running"])
             or any(j in jobs and jobs[j]["status"] != "completed" for j in entry["jobs"]))
 
 
@@ -135,7 +170,7 @@ def sweep(now=None):
     now = time.time() if now is None else now
     gone = []
     for visitor, entry in list(VISITORS.items()):
-        if _busy(entry, now):
+        if _busy(entry):
             if not entry["revoked"]:
                 entry["last"] = now  # a running test is activity
             continue

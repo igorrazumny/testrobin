@@ -60,7 +60,7 @@ def test_a_visitor_never_reaches_another_visitors_run_with_a_login_or_a_key_or_n
     assert call(app, "GET", path, key=a).status_code == 403
     assert call(app, "GET", path).status_code == 403
     assert inner.calls == []
-    assert call(app, "GET", path, key=b).status_code == 200  # a picture carries only the key
+    assert call(app, "GET", path, key=b).status_code == 403  # an address is never a credential
     assert call(app, "GET", path, auth=login(b)).status_code == 200
 
 
@@ -150,10 +150,36 @@ def test_an_idle_visitor_is_deleted_entirely_and_a_running_test_restarts_the_clo
     assert "r1" not in active_runs and "r1" not in active_evidence and "j1" not in RUNS
 
 
-def test_a_task_that_never_ended_does_not_hold_its_visitor_forever():
+def test_a_visitor_with_a_running_task_is_never_deleted_however_long_it_takes():
     a = dv.register(now=0)
-    claimed(a, "r1", now=0)
-    assert dv.sweep(now=dv.LONGEST_RUN + dv.IDLE + 1) == ["r1"]
+    claimed(a, "r1")
+    assert dv.sweep(now=10 ** 9) == [] and dv.owner("r1") == a
+
+
+def test_a_visitor_who_left_during_admission_never_makes_a_readable_run():
+    run = claimed("left-while-waiting", "late")
+    assert run.abort_requested and dv.owner("late") == "left-while-waiting"
+    app = demo.mount(Inner())
+    assert call(app, "GET", "/evidence/late").status_code == 403
+    token = dv.CURRENT.set("left-too")
+    try:
+        assert dv.claim_job("j") is True
+    finally:
+        dv.CURRENT.reset(token)
+
+
+def test_a_claimed_run_without_a_task_is_released_when_the_start_ends():
+    a = dv.register()
+
+    @dv.settles
+    async def start():
+        dv.claim(run_object("no-task"))
+    token = dv.CURRENT.set(a)
+    try:
+        asyncio.run(start())
+    finally:
+        dv.CURRENT.reset(token)
+    assert dv.VISITORS[a]["running"] == set() and dv.VISITORS[a]["starting"] == set()
 
 
 def test_sign_out_ends_access_at_once_and_the_data_goes_when_the_task_has_ended(two):

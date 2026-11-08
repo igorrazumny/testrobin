@@ -184,7 +184,7 @@ def start(folder_id, user, cases, authorization, headless=True, session_id=""):
             break
         if old["status"] == "completed":
             RUNS.pop(old_id, None)
-    demo_visitors.claim_job(run_id)  # REQ-612: its visitor's before it can be read
+    job["stop_requested"] = demo_visitors.claim_job(run_id)  # REQ-612: its visitor's before it can be read
     RUNS[run_id] = job
     try:
         task = asyncio.create_task(_execute(job, deepcopy(cases), authorization, headless, session_id, lease))

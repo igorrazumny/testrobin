@@ -105,9 +105,17 @@ function runOutcome(run) {
   return words.length === run.total_steps && words.every(w => w === "Passed") ? "passed" : "inconclusive";
 }
 
-// REQ-612: pictures and live streams send no login header, so a demo visitor's addresses carry their key
-function demoKey() {
-  try { const v = JSON.parse(atob(localStorage.getItem("runrobin_token").split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).visitor; return v ? `?vk=${v}` : ""; } catch (_) { return ""; }
+// REQ-612: a demo visitor's pictures need the visitor's login, which an <img> cannot send; no address is a credential
+function RunImage({ src, ...rest }) {
+  const demo = isDemo();
+  const [shown, setShown] = useState(demo ? null : src);
+  useEffect(() => {
+    if (!demo) { setShown(src); return; }
+    let url = null, live = true;
+    authFetch(src).then(r => r.ok ? r.blob() : null).then(b => { if (b && live) { url = URL.createObjectURL(b); setShown(url); } }).catch(() => {});
+    return () => { live = false; if (url) URL.revokeObjectURL(url); };
+  }, [src]);
+  return shown ? <img src={shown} {...rest} /> : null;
 }
 
 function App() {
@@ -405,9 +413,9 @@ function App() {
       }, 500);
     };
 
-    if (typeof EventSource !== "undefined") {
+    if (typeof EventSource !== "undefined" && !isDemo()) {  // REQ-612: a stream cannot send the visitor's login; the demo polls
       try {
-        es = new EventSource(`${API_BASE}/runs/${runId}/stream${demoKey()}`);
+        es = new EventSource(`${API_BASE}/runs/${runId}/stream`);
         es.onmessage = (event) => {
           try {
             const data = JSON.parse(event.data);
@@ -714,7 +722,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
           // the array index so a sparse steps array can't request the wrong
           // frame (mirrors the getStepEv defensive lookup in this component).
           liveStepNo = s.step_number ?? (liveStep + 1);
-          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}${demoKey()}`;
+          liveSrc = `${API_BASE}/evidence/${runId}/screenshots/${liveStepNo}/${ph}`;
         }
         const stepListUl = (
         <ul className="step-list">
@@ -745,24 +753,24 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                     <div className="ev-shots">
                       {ev.has_before_screenshot && (
                         <div className="ev-shot"><div className="ev-label">{ev.actions === 0 ? "Checked" : "Before"}</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before${demoKey()}`} alt="Before"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`} alt="Before"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before${demoKey()}`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/before`)} /></div>
                       )}
                       {/* REQ-420: "Marker" shows where the AI was targeting —
                           live Shadow-DOM marker from REQ-052 confirmation, or
                           REQ-049 synthetic red-dot overlay fallback. */}
                       {ev.has_marker_screenshot && (
                         <div className="ev-shot"><div className="ev-label">Marker</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker${demoKey()}`} alt="Marker"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`} alt="Marker"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker${demoKey()}`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/marker`)} /></div>
                       )}
                       {ev.has_after_screenshot && (
                         <div className="ev-shot"><div className="ev-label">After</div>
-                          <img src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after${demoKey()}`} alt="After"
+                          <RunImage src={`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`} alt="After"
                             style={{ cursor: "pointer" }}
-                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after${demoKey()}`)} /></div>
+                            onClick={() => setLightboxSrc(`${API_BASE}/evidence/${runId}/screenshots/${i + 1}/after`)} /></div>
                       )}
                     </div>
                   </div>
@@ -783,7 +791,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
                 Live — headless browser{isRunning && liveStep >= 0 ? ` · step ${liveStepNo}` : isDone ? " · done" : ""}
               </div>
               {liveSrc
-                ? <img className="exec-live-img" src={liveSrc} alt="Live headless screen"
+                ? <RunImage className="exec-live-img" src={liveSrc} alt="Live headless screen"
                        title="Click for fullscreen" onClick={() => setLightboxSrc(liveSrc)} />
                 : <div className="exec-live-empty">{isRunning ? "Starting headless browser…" : "No frame yet"}</div>}
             </div>
@@ -820,7 +828,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
             background: "rgba(0,0,0,0.85)", display: "flex", alignItems: "center",
             justifyContent: "center", zIndex: 9999, cursor: "pointer", padding: "20px",
             overflow: lightboxZoomed ? "auto" : "hidden" }}>
-          <img src={lightboxSrc} alt="Screenshot"
+          <RunImage src={lightboxSrc} alt="Screenshot"
             title={lightboxZoomed ? "Click to fit" : "Click for native resolution"}
             style={lightboxZoomed
               ? { maxWidth: "none", maxHeight: "none", borderRadius: "4px",
@@ -1842,5 +1850,5 @@ if (_rootEl) ReactDOM.createRoot(_rootEl).render(<ErrorBoundary><App /></ErrorBo
 
 // Expose components for testing (in browser, top-level functions are already on window)
 if (typeof globalThis !== 'undefined') {
-  Object.assign(globalThis, { App, runOutcome, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
+  Object.assign(globalThis, { App, RunImage, runOutcome, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
 }

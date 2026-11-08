@@ -821,6 +821,7 @@ async def _teardown_and_finalize(run, driver, record, db_run_id, run_id):
 
 
 @app.post("/runs/start")
+@demo_visitors.settles
 async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     """Start executing compiled steps on a connected extension or agent.
 
@@ -1059,7 +1060,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # narrative is in the PDF with no extra save.
             await record.attach_narrative_async()
 
-    execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]).add_done_callback(lambda _t: demo_visitors.finished(run_id))
+    demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 
     logger.info("Run %s started for session %s (%d steps)",
                 run_id, req.session_id, len(req.steps))

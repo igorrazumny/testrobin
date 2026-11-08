@@ -32,7 +32,6 @@ import hashlib
 import json
 import logging
 import re
-from urllib.parse import parse_qs
 from weakref import WeakKeyDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -504,12 +503,6 @@ def _replay(body):
     return receive
 
 
-def _key(scope):
-    """The visitor key on a picture's or live stream's address; those requests carry no login."""
-    values = parse_qs((scope.get("query_string") or b"").decode("latin-1")).get("vk")
-    return values[0] if values else None
-
-
 async def _as_visitor(visitor, inner, scope, receive, send):
     """Run the app with this visitor as the owner of whatever it creates (REQ-612)."""
     token = demo_visitors.CURRENT.set(visitor)
@@ -540,7 +533,7 @@ def mount(inner, page=PAGE):
         visitor = claims.get("visitor") if claims else None
         run = RUN_PATH.fullmatch(path)
         owner = demo_visitors.owner(run.group(1)) if run else None
-        if owner is not None and not (demo_visitors.may_read(run.group(1), visitor) or demo_visitors.may_read(run.group(1), _key(scope))):
+        if owner is not None and not demo_visitors.may_read(run.group(1), visitor):
             await refuse(NOT_IN_DEMO)(scope, receive, send)  # another visitor's, whoever asks and however
             return
         if claims is None:
