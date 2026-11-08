@@ -94,6 +94,8 @@ function isDemo() {
 }
 
 function App() {
+  const FolderUI = globalThis.FolderPanel;
+  const [folderView, setFolderView] = useState(false);
   const [steps, setSteps] = useState(null);
   const [title, setTitle] = useState("");
   const [sourceFile, setSourceFile] = useState("");
@@ -421,6 +423,8 @@ function App() {
           </span>
           <span className="topbar-divider" style={{ color: "#ddd" }}>|</span>
           <span className="topbar-version" style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
+          {dbMode && <button className="btn btn-secondary" onClick={() => { setSelectedApp(null); handleReset(); setFolderView(true); }}>Folders</button>}
+          {dbMode && !isDemo() && folderView && <button className="btn btn-secondary" onClick={() => { setSelectedApp(null); handleReset(); setFolderView(false); }}>Applications</button>}
           {dbMode && <button className="btn btn-secondary topbar-signout" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
         </div>
       </div>
@@ -432,7 +436,12 @@ function App() {
       )}
 
       {dbMode && !selectedApp ? (
-        <ApplicationList onSelect={setSelectedApp} />
+        (isDemo() || folderView) ? <FolderUI request={authFetch} report={fetchReport} demo={isDemo()}
+          onOpenApplication={async (id) => {
+            try { const r = await authFetch("/applications/" + id); if (!r.ok) throw new Error("Application unavailable");
+              setSelectedApp(await r.json()); setActiveTab("script"); }
+            catch (e) { setError(e.message); }
+          }} /> : <ApplicationList onSelect={setSelectedApp} />
       ) : (
         <>
           {selectedApp && !steps && <AppDocuments appId={selectedApp.id} />}

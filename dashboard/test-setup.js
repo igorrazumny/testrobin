@@ -1,3 +1,4 @@
+import './folders.jsx';  // REQ-606: the separate browser script loads before app.compiled.js
 import React from 'react';
 import * as ReactDOMClient from 'react-dom/client';
 import { cleanup } from '@testing-library/react';

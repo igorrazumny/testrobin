@@ -23,6 +23,7 @@ function dbFetch(url) {
     '/health': { status: 'ok', version: 'test', db_mode: true },
     '/sessions': { sessions: [] },
     '/applications': { applications: APPS },
+    '/folders': { folders: [{ id: 'f1', name: 'Our solutions', parent_id: null }, { id: 'f2', name: 'External solutions', parent_id: null }] },
     // REQ-492: the server confirms the login with its user (the dashboard opens only on a confirmed user)
     '/auth/me': { user: { id: 'u1', ...JSON.parse(localStorage.getItem('runrobin_user') || '{}') } },
   };
@@ -34,11 +35,11 @@ const editorProps = { onExecute: vi.fn(), appId: 'a1', text: 'Open https://www.s
                       title: 'Buy a backpack', onTitleChange: vi.fn(), sessionCount: 0 };
 
 describe('REQ-598 the live demo visitor', () => {
-  test('sees the Live demo mark and the applications, but no way to add, edit or delete one', async () => {
+  test('sees the Live demo mark and its folders, without editing controls', async () => {
     signedIn('demo');
     globalThis.fetch = vi.fn(dbFetch);
     render(<App />);
-    await waitFor(() => expect(screen.getByText('Practice shop (Swag Labs)')).toBeDefined());
+    await waitFor(() => expect(screen.getByText('Our solutions')).toBeDefined());
     expect(screen.getByText('Live demo')).toBeDefined();
     expect(screen.queryByText('New Application')).toBeNull();
     expect(screen.queryByText('Edit')).toBeNull();
