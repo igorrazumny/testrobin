@@ -20,7 +20,7 @@ class ErrorBoundary extends React.Component {
   componentDidCatch(error, info) { console.error("[TestRobin] Render crash:", error, info.componentStack); }
   render() {
     if (this.state.error) {
-      return React.createElement("div", { className: "app" },
+      return React.createElement("div", { className: "app app-body" },
         React.createElement("div", { className: "card", style: { borderLeft: "3px solid #dc3545" } },
           React.createElement("h2", { style: { color: "#dc3545" } }, "Something went wrong"),
           React.createElement("p", { style: { fontSize: "13px", marginBottom: "12px" } }, String(this.state.error)),
@@ -93,12 +93,38 @@ function isDemo() {
   try { return ((JSON.parse(localStorage.getItem("runrobin_user") || "null") || {}).role === "demo"); } catch (_) { return false; }
 }
 
+// REQ-610 clause 4: a saved case's outcome by the evidence report's own rules (backend/report.py outcome), never inferred from an absence of failures
+function runOutcome(run) {
+  if (!["completed", "aborted", "failed"].includes(run.status)) return "running";
+  const words = (run.results || []).map(resultWord);
+  if (!words.length || words.includes("Execution error")) return "error";
+  if (words.includes("Failed")) return "failed";
+  if (run.status === "failed") return "error";
+  return words.length === run.total_steps && words.every(w => w === "Passed") ? "passed" : "inconclusive";
+}
+
 function App() {
   const FolderUI = globalThis.FolderPanel, CasePage = globalThis.TestCasePage;
   const [systemsView, setSystemsView] = useState(false);  // REQ-609: the Applications page, as Systems
   const [openCase, setOpenCase] = useState(null);         // REQ-609: { id, title, trail: [suite names] }
   const [treeVersion, setTreeVersion] = useState(0);
   const treeScroll = useRef(0);
+  const [caseResults, setCaseResults] = useState({});     // REQ-610 clause 4: runs of saved cases in this visit
+  const noteCase = (id, entry) => setCaseResults(r => r[id] && (r[id].order || 0) > entry.order ? r : { ...r, [id]: entry });
+  // REQ-610 clause 4: each run of a saved case is followed by itself, bound to its own ids, whatever the page shows
+  const followCaseRun = (caseId, id, order) => {
+    const tick = async () => {  // one request at a time, so an older answer can never arrive after a newer one
+      try {
+        const d = await (await authFetch(`${API_BASE}/runs/${id}`)).json();
+        if (d.run_id !== id) { noteCase(caseId, { status: "inconclusive", order, reason: "This run's record is no longer available." }); return; }
+        const status = runOutcome(d);
+        noteCase(caseId, { status, run_id: id, order, started: d.started_at ? d.started_at * 1000 : null, finished: status !== "running" && d.finished_at ? d.finished_at * 1000 : null });
+        if (status === "running") setTimeout(tick, 1000);
+      } catch (e) { if (!_signingOut) setTimeout(tick, 1000); }
+    };
+    noteCase(caseId, { status: "running", run_id: id, order, started: null, finished: null });
+    tick();
+  };
   const [steps, setSteps] = useState(null);
   const [title, setTitle] = useState("");
   const [sourceFile, setSourceFile] = useState("");
@@ -295,8 +321,10 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: link?.app_id ?? (selectedApp?.id || ""), test_case_id: link?.test_case_id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
+      if (data.error && !data.busy && link?.test_case_id) noteCase(link.test_case_id, { status: "not_run", order: link.attempt, reason: data.error });
       if (data.busy) { setBusyRetry([tcTitle, tcSteps, sessionId, rawScript, headless, link]); setRunHeadless(false); return; }
       if (data.error) { setError(data.error); setRunHeadless(false); return; }
+      if (link?.test_case_id) followCaseRun(link.test_case_id, data.run_id, link.attempt);
       setRunId(data.run_id);
     } catch (e) {
       setRunHeadless(false);  // REQ-585: don't leave the live view armed on a failed start
@@ -419,24 +447,20 @@ function App() {
 
   return (
     <div className="app">
-      {/* REQ-517 — className anchors so the responsive embed CSS in
-          dashboard/index.html can compact the bar at narrow widths. */}
-      <div className="topbar" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "24px" }}>
-        <div className="topbar-left" style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <img className="topbar-logo" src="assets/logo.png" alt="TestRobin" style={{ height: "54px", cursor: "pointer" }} onClick={goHome} />
-          {isDemo() && <span className="topbar-demo" title="A shared, read-only demo account: run its pre-filled tests, at most 3 an hour."
-            style={{ fontSize: "11px", fontWeight: 600, color: "#856404", background: "rgba(255,193,7,0.2)", padding: "2px 8px", borderRadius: "10px", whiteSpace: "nowrap" }}>Live demo</span>}
-        </div>
-        <div className="topbar-right" style={{ display: "flex", alignItems: "center", gap: "10px" }}>
-          <span className="topbar-session" title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"} style={{ display: "flex", alignItems: "center", gap: "4px", fontSize: "11px", color: sessionCount > 0 ? "#198754" : "#999" }}>
-            <span className="topbar-session-dot" style={{ width: "8px", height: "8px", borderRadius: "50%", background: sessionCount > 0 ? "#198754" : "#ccc", display: "inline-block" }} />
-            <span className="topbar-session-label">{sessionCount > 0 ? `${sessionCount} session${sessionCount > 1 ? "s" : ""}` : "no session"}</span>
-          </span>
-          <span className="topbar-divider" style={{ color: "#ddd" }}>|</span>
-          <span className="topbar-version" style={{ color: "#999", fontSize: "11px" }}>v{appVersion}</span>
-          {dbMode && <button className="btn btn-secondary topbar-signout" style={{ padding: "4px 12px", fontSize: "12px" }} onClick={handleSignOut}>Sign Out</button>}
-        </div>
-      </div>
+      {/* REQ-610: the shared header */}
+      <header className="tr-header">
+        <a className="brand topbar-logo" href="/" onClick={(e) => { e.preventDefault(); goHome(); }}>
+          <img src="assets/icon-32.png" alt="" height="28" />
+          <span>TestRobin</span>
+        </a>
+        {isDemo() && <span className="env-chip" title="A shared, read-only demo account: run its pre-filled tests, at most 3 an hour."><span className="env-dot" />Live demo</span>}
+        <span className="header-spacer" />
+        <span className="session-state" title={sessionCount > 0 ? `${sessionCount} browser(s) connected` : "No browser connected"}>
+          <span className={sessionCount > 0 ? "session-dot on" : "session-dot"} />{sessionCount > 0 ? "Session active" : "No active session"}
+        </span>
+        {dbMode && <button className="btn-outline" onClick={handleSignOut}>Sign out</button>}
+      </header>
+      <div className={onTree ? "app-body on-tree" : "app-body"}>
 
       {error && (
         <div className="card" style={{ borderLeft: "3px solid #dc3545" }}>
@@ -447,7 +471,8 @@ function App() {
 
       {path && <nav className="path" aria-label="Path"><button className="link-action" onClick={goHome}>Test suites</button>
         {path.map(([name, go], i) => <span key={i}> / {go ? <button className="link-action" onClick={go}>{name}</button> : <span>{name}</span>}</span>)}</nav>}
-      {dbMode && <div hidden={!onTree}><FolderUI request={authFetch} report={fetchReport} demo={isDemo()} version={treeVersion}
+      {dbMode && <div hidden={!onTree}><FolderUI request={authFetch} report={fetchReport} demo={isDemo()} version={treeVersion} caseResults={caseResults}
+        onRunCase={(tc, trail, own) => { leaveTree(); handleReset(); setOpenCase({ id: tc.id, title: tc.title, trail, autoRun: { own } }); setActiveTab("script"); }}
         onSystems={() => { leaveTree(); setSystemsView(true); }}
         onOpenCase={(tc, trail) => { leaveTree(); handleReset(); setOpenCase({ id: tc.id, title: tc.title, trail }); setActiveTab("script"); }} /></div>}
       {!dbMode || selectedApp ? (
@@ -488,9 +513,12 @@ function App() {
       ) : openCase ? (steps && activeTab === "execution"
         ? <UnifiedStepView title={title} sourceFile={sourceFile} steps={steps} runId={runId} runStatus={runStatus} headless={runHeadless}
             onExecute={handleExecute} onReset={handleBackToEditor} onBackToEditor={handleBackToEditor} />
-        : <CasePage key={openCase.id} caseId={openCase.id} request={authFetch} demo={isDemo()} sessionCount={sessionCount} onRun={handleScriptExecute}
+        : <CasePage key={openCase.id} caseId={openCase.id} request={authFetch} demo={isDemo()} sessionCount={sessionCount} onRun={handleScriptExecute} autoRun={openCase.autoRun} onAutoRan={() => setOpenCase(c => ({ ...c, autoRun: null }))}
+            onRefused={(reason, attempt) => noteCase(openCase.id, { status: "not_run", order: attempt, reason })}
             onSaved={(tc) => { setOpenCase(c => ({ ...c, title: tc.title })); setTreeVersion(v => v + 1); }} />
       ) : systemsView ? <ApplicationList onSelect={(a) => { setSelectedApp(a); setActiveTab("script"); }} /> : null}
+      </div>
+      <footer className="tr-footer"><span>TestRobin</span><span className="mono">v{appVersion}</span></footer>
     </div>
   );
 }
@@ -1802,5 +1830,5 @@ if (_rootEl) ReactDOM.createRoot(_rootEl).render(<ErrorBoundary><App /></ErrorBo
 
 // Expose components for testing (in browser, top-level functions are already on window)
 if (typeof globalThis !== 'undefined') {
-  Object.assign(globalThis, { App, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
+  Object.assign(globalThis, { App, runOutcome, ErrorBoundary, UnifiedStepView, ScriptEditorPanel, GeneratePanel, GapAnalysisPanel });
 }

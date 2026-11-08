@@ -139,7 +139,7 @@ describe('REQ-492 failed answers keep everything shut', () => {
     });
   }
   async function openApp(container, name) {
-    const systems = await waitFor(() => { const b = container.querySelector('.tree-head .link-row button:last-child'); expect(b).toBeTruthy(); return b; });
+    const systems = await waitFor(() => { const b = container.querySelector('[data-testid=systems-link]'); expect(b).toBeTruthy(); return b; });
     if (!systems.closest('[hidden]')) fireEvent.click(systems);
     await waitFor(() => expect(screen.getByText(name)).toBeDefined());
     fireEvent.click(screen.getByText(name));
