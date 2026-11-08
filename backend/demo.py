@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import re
+from http.cookies import SimpleCookie
 from weakref import WeakKeyDictionary
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,7 +40,7 @@ from pathlib import Path
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse
 
-from backend import auth_local
+from backend import auth_local, demo_visitors
 
 logger = logging.getLogger("runrobin")
 
@@ -54,7 +55,7 @@ PAGE = Path(__file__).resolve().parent.parent / "dashboard" / "demo.html"
 STOP = re.compile(r"/runs/[^/]+/stop")
 RUN_PATH = re.compile(r"/(?:runs|reports|evidence)/([^/]+)(?:/.*)?")   # a run, by id, however it is read
 FOLDER_START = re.compile(r"/folders/[^/]+/run")
-FOLDER_STOP = re.compile(r"/folder-runs/[^/]+/stop")
+FOLDER_RUN = re.compile(r"/folder-runs/([^/]+)(/stop)?")
 _LOCKS = WeakKeyDictionary()
 
 
@@ -71,7 +72,7 @@ ATTEMPTS = []                      # when this process called the model to prepa
 # What the demo user may read: the routes the dashboard needs. The app scopes applications and test
 # cases to the caller's organization; a run, report or evidence is checked here against the demo's
 # own runs. /traces (every organization's trace export, REQ-596) and /training are not in the demo.
-READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence", "/consumption",
+READS = ("/health", "/sessions", "/applications", "/test-cases", "/runs", "/reports", "/evidence",
          "/auth/me", "/folders", "/folder-runs")  # REQ-492/606: the dashboard confirms the login before it shows anything
 
 READ_ONLY = ("This is the live demo: its test cases are read-only. Run them with Execute, or sign in "
@@ -85,6 +86,8 @@ LIMIT = ("This is the live demo: it runs at most {hourly} tests an hour and {dai
          "visitors together. It is open again at {when} UTC.")
 PREPARING_PAUSED = "This is the live demo: its tests could not be prepared for now. Try again at {when} UTC."
 NOT_SET_UP = "The live demo is not set up on this TestRobin."
+SESSION_ENDED = "This live demo session has ended. Enter the demo again for a fresh start."
+POLLS = ("/sessions", "/health")
 UNAVAILABLE = "The live demo could not check its limits; try again in a minute."
 NOT_PREPARABLE = "The live demo could not prepare the test; try again in a minute."
 
@@ -213,6 +216,7 @@ def seed_demo(db):
         db.refresh(app)
     from backend.demo_folders import seed_cases
     seed_cases(db, org, apps, APPS)
+    demo_visitors.purge_stored(db, org.id)  # REQ-612: no visitor exists at a start, so none of their data may
     return org, user, apps
 
 
@@ -250,8 +254,8 @@ def demo_claims(authorization):
     return claims if claims.get("role") == ROLE else None
 
 
-def enter():
-    """POST /demo/enter: the demo user's login, as /auth/login answers, without credentials."""
+def enter(secure=False):
+    """POST /demo/enter: a new visitor's login, as /auth/login answers, without credentials (REQ-612)."""
     from backend.db import get_db, use_db
     if not use_db():
         return JSONResponse(status_code=501, content={"error": "DB not enabled"})
@@ -262,9 +266,12 @@ def enter():
         user = get_user_by_email(db, EMAIL)
         if user is None or not user.is_active or user.role != ROLE:
             return JSONResponse(status_code=503, content={"error": NOT_SET_UP})
-        token = auth_local.create_access_token(user.id, user.org_id, user.email, user.role)
+        visitor = demo_visitors.register()
+        token = auth_local.create_access_token(user.id, user.org_id, user.email, user.role, extra={"visitor": visitor})
         log_action(db, user.org_id, user.id, "demo_enter", "user", user.id)
-        return JSONResponse({"token": token, "user": user.to_dict()})
+        answer = JSONResponse({"token": token, "user": user.to_dict()})
+        answer.set_cookie(demo_visitors.COOKIE, visitor, httponly=True, samesite="lax", secure=secure, path="/")
+        return answer
     finally:
         db.close()
 
@@ -340,17 +347,6 @@ def _lookups():
         if org_id is None:
             return {}, []
         return demo_apps(db, org_id), run_times(db, org_id)
-    finally:
-        db.close()
-
-
-def _owned(run_id):
-    """True when the run is one of the demo's own (a worker thread)."""
-    from backend.db import get_db
-    db = next(get_db())
-    try:
-        org_id = demo_org_id(db)
-        return org_id is not None and run_org(db, run_id) == org_id
     finally:
         db.close()
 
@@ -510,9 +506,39 @@ def _replay(body):
     return receive
 
 
+def _cookie(scope, name):
+    for key, value in scope.get("headers") or []:
+        if key.lower() == b"cookie":
+            jar = SimpleCookie(value.decode("latin-1"))
+            return jar[name].value if name in jar else None
+    return None
+
+
+def _is_https(scope):
+    forwarded = dict(scope.get("headers") or []).get(b"x-forwarded-proto", b"")
+    return scope.get("scheme") == "https" or forwarded == b"https"
+
+
+def _remember(send, field, keep):
+    """Pass a JSON answer on, and note the id in it that makes it this visitor's."""
+    started = {}
+
+    async def wrapped(message):
+        if message["type"] == "http.response.start":
+            started["status"] = message["status"]
+        elif message["type"] == "http.response.body" and started.get("status") == 200:
+            data = _data(message.get("body"))
+            if data and data.get(field):
+                keep(data[field])
+        await send(message)
+
+    return wrapped
+
+
 def mount(inner, page=PAGE):
-    """Wrap the app: /demo and /demo/enter exist, and a request with the demo user's login may only
-    read what the demo shows, prepare and start a pre-filled test within the caps, and stop its own run."""
+    """Wrap the app: /demo and /demo/enter exist; each demo visitor is a separate sandbox (REQ-612) that
+    may only read what the demo shows and its own runs, prepare and start a pre-filled test within the
+    caps, and stop its own run. A run of a visitor is closed to everyone else, with or without a login."""
 
     async def app(scope, receive, send):
         if scope["type"] != "http":
@@ -523,14 +549,36 @@ def mount(inner, page=PAGE):
             await FileResponse(str(page))(scope, receive, send)
             return
         if path == "/demo/enter" and method == "POST":
-            await (await run_in_threadpool(enter))(scope, receive, send)
+            await (await run_in_threadpool(enter, _is_https(scope)))(scope, receive, send)
+            demo_visitors.ensure_sweeper()
             return
-        if demo_claims(_authorization(scope)) is None:
+        claims = demo_claims(_authorization(scope))
+        visitor = claims.get("visitor") if claims else None
+        run = RUN_PATH.fullmatch(path)
+        owner = demo_visitors.owner(run.group(1)) if run else None
+        if owner is not None and owner not in (visitor, _cookie(scope, demo_visitors.COOKIE)):
+            await refuse(NOT_IN_DEMO)(scope, receive, send)  # another visitor's, whoever asks and however
+            return
+        if claims is None:
             await inner(scope, receive, send)
             return
-        if method == "POST" and (FOLDER_START.fullmatch(path) or FOLDER_STOP.fullmatch(path)):
+        if not demo_visitors.known(visitor):
+            await refuse(SESSION_ENDED, status=401)(scope, receive, send)
+            return
+        if path == "/demo/leave" and method == "POST":
+            await run_in_threadpool(demo_visitors.scrub, demo_visitors.leave(visitor))
+            await JSONResponse({"left": True})(scope, receive, send)
+            return
+        job = FOLDER_RUN.fullmatch(path)
+        if not (method == "GET" and (path in POLLS or run or job)):  # an open tab's polling is not activity
+            demo_visitors.touch(visitor)
+        if job is not None:
+            allowed = demo_visitors.owns_job(visitor, job.group(1)) and (method == "GET" or (method == "POST" and job.group(2)))
+            await (inner if allowed else refuse(NOT_IN_DEMO))(scope, receive, send)
+            return
+        if method == "POST" and FOLDER_START.fullmatch(path):
             # The folder route checks organization ownership; every child passes prepare/decide.
-            await inner(scope, receive, send)
+            await inner(scope, receive, _remember(send, "id", lambda j: demo_visitors.add_job(visitor, j)))
             return
         if method == "POST" and path == "/test-cases/compile-text":
             body = await _read_body(receive)
@@ -542,20 +590,16 @@ def mount(inner, page=PAGE):
             body = await _read_body(receive)
             async with operation_lock():
                 refusal, body = await decide(body)
-                await (refusal or inner)(scope, _replay(body), send)
+                await (refusal or inner)(scope, _replay(body), _remember(send, "run_id", lambda r: demo_visitors.add_run(visitor, r)))
             return
         if method not in ("GET", "HEAD", "OPTIONS") and not (method == "POST" and STOP.fullmatch(path)):
             await refuse(READ_ONLY)(scope, receive, send)
             return
-        run = RUN_PATH.fullmatch(path)
-        if run is not None:  # a run, report or evidence by id: only the demo's own runs, also for a stop
-            try:
-                owned = await run_in_threadpool(_owned, run.group(1))
-            except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
-                logger.warning("REQ-598: the demo's run lookup failed: %r", exc)
-                await refuse(UNAVAILABLE, status=503)(scope, receive, send)
-                return
-            await (inner if owned else refuse(NOT_IN_DEMO))(scope, receive, send)
+        if path == "/runs":  # the demo's organization is shared; a visitor's own runs are on its own page
+            await JSONResponse({"runs": []})(scope, receive, send)
+            return
+        if run is not None:  # a run, report or evidence by id: only the visitor's own, also for a stop
+            await (inner if owner == visitor else refuse(NOT_IN_DEMO))(scope, receive, send)
             return
         await (inner if _reads(path) else refuse(NOT_IN_DEMO))(scope, receive, send)
 

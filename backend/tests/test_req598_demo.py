@@ -19,10 +19,21 @@ import jwt
 import pytest
 from starlette.responses import JSONResponse
 
-from backend import auth_local, demo
+from backend import auth_local, demo, demo_visitors
 from backend.main import app as MAIN_APP  # imported before any fixture turns database mode on
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
+VISITOR = "visitor-under-test"
+
+
+@pytest.fixture(autouse=True)
+def the_visitor():
+    """REQ-612: the requests below come from one registered visitor, who owns run-demo."""
+    demo_visitors.reset()
+    demo_visitors.VISITORS[VISITOR] = {"last": time.time(), "runs": set(), "jobs": set()}
+    demo_visitors.add_run(VISITOR, "run-demo")
+    yield
+    demo_visitors.reset()
 SHOP, FORM = demo.APPS[0]["script"], demo.APPS[1]["script"]
 SHOP_TITLE, FORM_TITLE = demo.APPS[0]["title"], demo.APPS[1]["title"]
 PREPARED_SHOP = [{"step_number": i, "action_type": "click", "target": f"shop {i}"} for i in range(1, 14)]
@@ -33,7 +44,7 @@ DASHBOARD = Path(__file__).resolve().parents[2] / "dashboard"
 
 def token(role, sub="u-demo", org="org-demo", expires_in=3600, key=None):
     now = int(time.time())
-    claims = {"sub": sub, "org_id": org, "email": "e", "role": role, "iat": now, "exp": now + expires_in}
+    claims = {"sub": sub, "org_id": org, "email": "e", "role": role, "iat": now, "exp": now + expires_in, "visitor": VISITOR}
     return "Bearer " + jwt.encode(claims, key or auth_local.JWT_SECRET, algorithm=auth_local.JWT_ALGORITHM)
 
 
@@ -47,10 +58,10 @@ WRITES = [("PUT", "/applications/app-shop/draft"), ("POST", "/applications"), ("
           ("PATCH", "/applications/app-shop"), ("POST", "/runs/startx"), ("POST", "/runs/run-demo/stop/x"),
           ("DELETE", "/runs/run-demo"), ("PUT", "/reports/run-demo")]
 READS = ["/applications", "/applications/app-shop", "/applications/app-shop/draft", "/applications/app-shop/documents",
-         "/applications/app-shop/test-cases", "/test-cases/t1", "/runs", "/runs/run-demo", "/runs/run-demo/steps",
+         "/applications/app-shop/test-cases", "/test-cases/t1", "/runs/run-demo", "/runs/run-demo/steps",
          "/runs/run-demo/stream", "/reports/run-demo", "/evidence/run-demo", "/evidence/run-demo/screenshots/1/after",
-         "/consumption", "/sessions", "/health"]
-NOT_READS = ["/traces", "/traces/", "/traces/run-demo", "/traces?days=30", "/training/datasets", "/applicationsx",
+         "/sessions", "/health"]
+NOT_READS = ["/consumption", "/traces", "/traces/", "/traces/run-demo", "/traces?days=30", "/training/datasets", "/applicationsx",
              "/", "/index.html", "/agent/version", "/sessionsx", "/x/applications"]
 OTHERS_RUNS = ["/runs/run-other", "/runs/run-other/steps", "/runs/run-other/stream", "/reports/run-other",
                "/evidence/run-other", "/evidence/run-other/screenshots/1/after", "/runs/nobody", "/reports/nobody"]
@@ -261,13 +272,6 @@ def test_runs_reports_and_evidence_are_the_demos_own_runs_only(guard, monkeypatc
     assert call(app, "POST", "/runs/run-other/stop", auth=USER).json() == {"inner": True}
     assert call(app, "POST", "/runs/run-other/stop").json() == {"inner": True}
 
-    def broken(*a):
-        raise RuntimeError("database away")
-    monkeypatch.setattr(demo, "run_org", broken)
-    r = call(app, "GET", "/runs/run-demo", auth=DEMO)
-    assert (r.status_code, r.json()) == (503, {"error": demo.UNAVAILABLE})
-    assert call(app, "GET", "/runs/run-demo", auth=USER).json() == {"inner": True}
-
 
 def test_the_real_stop_route_stops_only_the_demos_own_run(real, monkeypatch):
     from backend.main import active_runs
@@ -290,6 +294,7 @@ def test_the_real_stop_route_stops_only_the_demos_own_run(real, monkeypatch):
 
 def test_a_signed_in_user_and_a_request_without_a_login_pass_through_untouched(guard):
     app, inner = guard
+    demo_visitors.reset()  # run-demo is nobody's here; a visitor's own run is closed to others (test_req612_sandbox)
     body = {"script": "Open https://example.com", "title": "mine"}
     for auth in (USER, None, "Bearer not-a-jwt", token("demo", key="another-secret-0123456789abcdef")):
         for method, path in WRITES + [("POST", "/runs/start"), ("POST", "/test-cases/compile-text")]:
@@ -515,5 +520,4 @@ def test_without_a_seeded_demo_organization_nothing_runs(guard, monkeypatch):
     good = {"session_id": "h", "steps": [{}], "app_id": "app-shop", "script_text": SHOP, "headless": True}
     assert call(app, "POST", "/runs/start", auth=DEMO, body=good).status_code == 403
     assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": SHOP}).status_code == 403
-    assert call(app, "GET", "/runs/run-demo", auth=DEMO).status_code == 403  # no demo organization, no demo run
     assert inner.calls == []

@@ -178,6 +178,7 @@ def test_req606_demo_folders_cases_are_stable_and_keep_legacy_content(sqlite_db)
 
 
 def test_req606_entry_correction_reseeds_once_without_rewriting_failed_evidence(sqlite_db, monkeypatch):
+    monkeypatch.setattr(demo.demo_visitors, "purge_stored", lambda db, org_id: None)  # REQ-612's clean-up has its own test
     """A revised fixture invalidates its old preparation, not the result that exposed it."""
     from copy import deepcopy
     from backend.db.models import Run, RunStep, TestCase as Case

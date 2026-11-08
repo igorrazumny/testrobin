@@ -720,6 +720,11 @@ def _mirror_run_status_to_db(run, db_run_id):
         db.close()
 
 
+def _trace_unless_demo(run):
+    from backend.demo_visitors import owner  # REQ-612: nothing of a demo visitor is kept
+    return None if owner(run.run_id) else save_trace(run.to_dict())
+
+
 def _finalize_run(run, record, db_run_id, run_id):
     """REQ-485/REQ-582: durably finalize a run's terminal status.
 
@@ -745,7 +750,7 @@ def _finalize_run(run, record, db_run_id, run_id):
     # REQ-573 clause 6: the run path attaches REQ-582's narrative next, so the report waits for it (bounded)
     _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
-    _step("save_trace", lambda: save_trace(run.to_dict()))              # REQ-582: durable trace
+    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
     _step("db_mirror", lambda: _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
     # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
     # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is

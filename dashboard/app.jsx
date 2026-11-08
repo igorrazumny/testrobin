@@ -84,8 +84,10 @@ function clearBrowserState() {
 
 function handleSignOut() {
   _signingOut = true;
+  const demo = isDemo(), token = localStorage.getItem("runrobin_token");  // REQ-612: a demo sign-out ends the sandbox
+  if (demo && token) fetch(`${API_BASE}/demo/leave`, { method: "POST", headers: { Authorization: `Bearer ${token}` }, keepalive: true }).catch(() => {});
   clearBrowserState();
-  window.location.replace("/login.html");
+  window.location.replace(demo ? "/demo" : "/login.html");
 }
 
 // REQ-598: the live demo's visitor (role "demo"): the server refuses its changes; the dashboard hides them.
