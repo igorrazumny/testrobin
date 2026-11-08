@@ -135,7 +135,8 @@ APPS.extend([
      "description": "Enter the public read-only monitoring demo.",
      "title": "Open the GlassHood read-only demo",
      "script": "\n".join(["Open https://app.glasshood.ai/demo",
-         "Click 'Live demo'",
+         "If the entry page shows 'Live demo', click it; if the read-only workspace is already open "
+         "with 'Read-only' and 'All systems', do not click anything",
          "Check that the page shows 'Read-only' and 'All systems'"])},
     {"name": "ColdVault", "url": "https://coldvault.ai/", "group": "Our solutions",
      "description": "Open the anonymous entry screen without sending a question.",
