@@ -2,9 +2,10 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { test, expect, vi, beforeEach } from 'vitest';
 import '../folders.jsx';
 const { FolderPanel } = globalThis;
-let calls, folders, cases;
+import fs from 'node:fs';
+let calls, folders, cases, runBusy;
 beforeEach(() => {
-  calls = [];
+  calls = []; runBusy = false;
   folders = [{ id:'f1', name:'Mixed', parent_id:null }, { id:'f2', name:'Nested', parent_id:'f1' },
              { id:'f3', name:'Archive', parent_id:null }];
   cases = [{ id:'c1', title:'Case one', app_id:'a1', application_name:'Application A', folder_id:'f1',
@@ -31,6 +32,7 @@ function request(url, opts={}) {
     const fid=url.split('/')[2]; return response(200,{test_cases:cases.filter(c=>c.folder_id===fid)});
   }
   if (url==='/sessions') return response(200,{sessions:[{session_id:'browser-one'}]});
+  if (url.endsWith('/run') && runBusy) { runBusy=false; return response(409,{detail:'in use'}); }
   if (url.endsWith('/run')) return response(200,{id:'job',status:'pending',cases:[],summary:{}});
   if (url==='/folder-runs/job') return response(200,{id:'job',status:'completed',cases:[
     {id:'c1',title:'Case one',application_name:'Application A',version:2,status:'failed',run_id:'run-one',reason:'Assertion failed'},
@@ -46,7 +48,7 @@ async function openMixed(props={}) {
 
 test('creates a nested folder and renames/removes without deleting cases',async()=>{
   await openMixed();
-  fireEvent.click(screen.getByText('New folder'));
+  fireEvent.click(screen.getByText('New subfolder'));
   fireEvent.change(screen.getByLabelText('Folder name'),{target:{value:'New child'}});
   fireEvent.click(screen.getByText('Create folder'));
   await screen.findByRole('button',{name:/New child/});
@@ -54,7 +56,7 @@ test('creates a nested folder and renames/removes without deleting cases',async(
   fireEvent.click(screen.getByText('Rename folder'));
   fireEvent.change(screen.getByLabelText('Folder name'),{target:{value:'Renamed'}});
   fireEvent.click(screen.getByText('Save name'));
-  await screen.findByRole('heading',{name:'Renamed'});
+  await screen.findByRole('button',{name:/Renamed/});
   fireEvent.click(screen.getByText('Remove folder'));
   await waitFor(()=>expect(calls.some(c=>c.url==='/folders/f1'&&c.method==='DELETE')).toBe(true));
   expect(calls.some(c=>c.method==='DELETE'&&c.url.startsWith('/test-cases/'))).toBe(false);
@@ -95,6 +97,41 @@ test('own-browser folder run carries the selected session',async()=>{
   fireEvent.click(screen.getByText('Run folder'));
   await waitFor(()=>expect(calls.some(c=>c.url.endsWith('/run'))).toBe(true));
   expect(calls.find(c=>c.url.endsWith('/run')).value).toEqual({headless:false,session_id:'browser-one'});
+});
+
+test('folders open in place, several at once, with subfolders under their parent and no folder-only view',async()=>{
+  await openMixed();
+  expect(screen.queryByText('Open →')).toBeNull();
+  expect(screen.queryByText('All folders')).toBeNull();
+  fireEvent.click(screen.getByRole('button',{name:/Archive/}));
+  fireEvent.click(screen.getByRole('button',{name:/Nested/}));
+  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(3));
+  expect(screen.getByText('Case one')).toBeDefined();
+  fireEvent.click(screen.getByRole('button',{name:/Archive/}));
+  await waitFor(()=>expect(screen.getAllByRole('button',{expanded:true})).toHaveLength(2));
+  expect(screen.getByText('Check the first system')).toBeDefined();
+});
+
+test('numbered steps carry the class whose rule insets them inside the card',async()=>{
+  await openMixed();
+  expect(screen.getByText('Check the first system').closest('ol').className).toBe('case-steps');
+  const css=fs.readFileSync('index.html','utf8');
+  expect(css).toMatch(/\.case-steps \{[^}]*padding-left:28px/);
+});
+
+test('a busy browser is a notice with a manual try again, never an alert or an automatic retry',async()=>{
+  runBusy=true;
+  await openMixed();
+  fireEvent.click(screen.getByText('Run folder'));
+  const notice=await screen.findByRole('status');
+  expect(notice.textContent).toContain('did not start');
+  expect(screen.queryByRole('alert')).toBeNull();
+  await new Promise(r=>setTimeout(r,30));
+  expect(calls.filter(c=>c.url.endsWith('/run'))).toHaveLength(1);
+  fireEvent.click(screen.getByText('Try again'));
+  await screen.findByText('Folder run completed');
+  expect(calls.filter(c=>c.url.endsWith('/run'))).toHaveLength(2);
+  expect(screen.queryByRole('status')).toBeNull();
 });
 
 test('failed loading is visible instead of an empty successful view',async()=>{

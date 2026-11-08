@@ -3,7 +3,7 @@
  * "demo"; the dashboard then shows the Live demo mark, hides what the server would refuse and
  * keeps the pre-filled test case read-only, with Execute still there.
  */
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent } from '@testing-library/react';
 import { vi, describe, test, expect } from 'vitest';
 
 import '../app.jsx';
@@ -23,7 +23,7 @@ function dbFetch(url) {
     '/health': { status: 'ok', version: 'test', db_mode: true },
     '/sessions': { sessions: [] },
     '/applications': { applications: APPS },
-    '/folders': { folders: [{ id: 'f1', name: 'Our solutions', parent_id: null }, { id: 'f2', name: 'External solutions', parent_id: null }] },
+    '/folders': { folders: [{ id: 'f1', name: 'Proprietary solutions', parent_id: null }, { id: 'f2', name: 'External solutions', parent_id: null }] },
     // REQ-492: the server confirms the login with its user (the dashboard opens only on a confirmed user)
     '/auth/me': { user: { id: 'u1', ...JSON.parse(localStorage.getItem('runrobin_user') || '{}') } },
   };
@@ -39,11 +39,38 @@ describe('REQ-598 the live demo visitor', () => {
     signedIn('demo');
     globalThis.fetch = vi.fn(dbFetch);
     render(<App />);
-    await waitFor(() => expect(screen.getByText('Our solutions')).toBeDefined());
+    await waitFor(() => expect(screen.getByText('Proprietary solutions')).toBeDefined());
     expect(screen.getByText('Live demo')).toBeDefined();
     expect(screen.queryByText('New Application')).toBeNull();
     expect(screen.queryByText('Edit')).toBeNull();
     expect(screen.queryByText('Delete')).toBeNull();
+  });
+
+  test('a start refused by a busy browser is a notice with a manual try again, and the test stays in view', async () => {
+    signedIn('admin');
+    let starts = 0;
+    globalThis.fetch = vi.fn((url, opts) => {
+      const u = String(url), json = v => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(v) });
+      if (u.includes('/compile-text')) return json({ title: 'T', steps: [{ intent: 'Open the shop' }] });
+      if (u.includes('/runs/start')) {
+        starts += 1;
+        return starts === 1 ? Promise.resolve({ ok: false, status: 403, json: () => Promise.resolve({ error: 'held', busy: true }) }) : json({ run_id: 'r1' });
+      }
+      if (u.includes('/draft')) return json({ script: 'Open the shop', title: 'T' });
+      return dbFetch(url);
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText('Practice shop (Swag Labs)'));
+    fireEvent.click(await waitFor(() => { const b = screen.getByText('Execute'); expect(b.disabled).toBe(false); return b; }));
+    const notice = await screen.findByRole('status');
+    expect(notice.textContent).toContain('did not start');
+    expect(screen.queryByText('held')).toBeNull();
+    expect(screen.getByText('Open the shop')).toBeDefined();
+    await new Promise(r => setTimeout(r, 30));
+    expect(starts).toBe(1);  // nothing retries by itself
+    fireEvent.click(screen.getByText('Try again'));
+    await waitFor(() => expect(starts).toBe(2));
+    await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
   });
 
   test('gets a read-only script editor with Execute and without import, save or the own-browser option', () => {

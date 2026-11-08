@@ -102,6 +102,7 @@ function App() {
   const [editingStep, setEditingStep] = useState(null);
   const [compiling, setCompiling] = useState(false);
   const [error, setError] = useState(null);
+  const [busyRetry, setBusyRetry] = useState(null);  // REQ-606 clause 6: the refused start, for the visitor's own Try again
   const [runId, setRunId] = useState(null);
   const [runStatus, setRunStatus] = useState(null);
   const [runHeadless, setRunHeadless] = useState(false); // REQ-585: live view only for headless runs
@@ -260,6 +261,7 @@ function App() {
     setTitle("");
     setSourceFile("");
     setError(null);
+    setBusyRetry(null);
     setEditingStep(null);
     setRunId(null);
     setRunStatus(null);
@@ -279,6 +281,7 @@ function App() {
     setSteps(tcSteps);
     setActiveTab("execution");
     setError(null);
+    setBusyRetry(null);
     setRunId(null);
     setRunStatus(null);
     setRunHeadless(!!headless);  // REQ-585: drive the live side-by-side view
@@ -289,6 +292,7 @@ function App() {
         body: JSON.stringify({ session_id: sessionId, steps: tcSteps, app_id: selectedApp?.id || "", title: tcTitle, script_text: rawScript || "", headless: !!headless }),
       });
       const data = await resp.json();
+      if (data.busy) { setBusyRetry([tcTitle, tcSteps, sessionId, rawScript, headless]); setRunHeadless(false); return; }
       if (data.error) { setError(data.error); setRunHeadless(false); return; }
       setRunId(data.run_id);
     } catch (e) {
@@ -303,6 +307,7 @@ function App() {
     setRunStatus(null);
     setRunHeadless(false);
     setError(null);
+    setBusyRetry(null);
     setCompiling(false);
     setActiveTab("script");
   }, []);
@@ -434,6 +439,7 @@ function App() {
           <p style={{ color: "#dc3545" }}>{error}</p>
         </div>
       )}
+      {busyRetry && <globalThis.BusyNotice onRetry={() => handleScriptExecute(...busyRetry)} />}
 
       {dbMode && !selectedApp ? (
         (isDemo() || folderView) ? <FolderUI request={authFetch} report={fetchReport} demo={isDemo()}
