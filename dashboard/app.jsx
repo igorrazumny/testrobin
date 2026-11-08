@@ -113,10 +113,15 @@ function App() {
   const noteCase = (id, entry) => setCaseResults(r => r[id] && (r[id].order || 0) > entry.order ? r : { ...r, [id]: entry });
   // REQ-610 clause 4: each run of a saved case is followed by itself, bound to its own ids, whatever the page shows
   const followCaseRun = (caseId, id, order) => {
+    let misses = 0;
     const tick = async () => {  // one request at a time, so an older answer can never arrive after a newer one
       try {
         const d = await (await authFetch(`${API_BASE}/runs/${id}`)).json();
-        if (d.run_id !== id) { noteCase(caseId, { status: "inconclusive", order, reason: "This run's record is no longer available." }); return; }
+        if (d.run_id !== id) {  // a run is readable only once its task starts, moments after /runs/start answers
+          if (++misses < 120) setTimeout(tick, 1000);
+          else noteCase(caseId, { status: "inconclusive", run_id: id, order, reason: "This run's record is no longer available." });
+          return;
+        }
         const status = runOutcome(d);
         noteCase(caseId, { status, run_id: id, order, started: d.started_at ? d.started_at * 1000 : null, finished: status !== "running" && d.finished_at ? d.finished_at * 1000 : null });
         if (status === "running") setTimeout(tick, 1000);

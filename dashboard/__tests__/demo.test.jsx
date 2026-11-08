@@ -95,7 +95,7 @@ describe('REQ-598 the live demo visitor', () => {
 
   describe('saved-case results in this visit', () => {
     function world(starts) {
-      const held = {}, asked = {}, snap = (id, results, status = 'completed') => ({ run_id: id, status, total_steps: results.length, results, started_at: 100, finished_at: 112 });
+      const held = {}, asked = {}, notYet = {}, snap = (id, results, status = 'completed') => ({ run_id: id, status, total_steps: results.length, results, started_at: 100, finished_at: 112 });
       const cases = ['A', 'B'].map(id => ({ id, title: 'Case ' + id, app_id: 'a1', application_name: 'Sys', folder_id: 'f1', version: 1, steps: [{ description: 'Go' }] }));
       const json = v => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(v) });
       let n = 0;
@@ -108,10 +108,11 @@ describe('REQ-598 the live demo visitor', () => {
         if (c) return c[2] ? json({ title: 'x', steps: [{ intent: 'x' }], version: 1 }) : json(cases.find(x => x.id === c[1]));
         if (u.includes('/runs/start')) { const s = starts[n++]; return s.then ? s.then(json) : json(s); }
         const r = u.match(/\/runs\/(r\d)$/);
+        if (r && notYet[r[1]] > 0) { notYet[r[1]] -= 1; return json({ error: 'Run not found' }); }
         if (r) { asked[r[1]] = (asked[r[1]] || 0) + 1; return held[r[1]] ? held[r[1]].promise : json(snap(r[1], [{ status: 'done' }])); }
         return dbFetch(url);
       });
-      return { held, snap, asked };
+      return { held, snap, asked, notYet };
     }
     async function runRow(container, id) {
       if (!screen.queryByLabelText('Run Case A')) fireEvent.click(await screen.findByRole('button', { name: /^Suite/ }));
@@ -184,6 +185,16 @@ describe('REQ-598 the live demo visitor', () => {
       release({ ok: false, status: 403, json: () => Promise.resolve({ error: 'Refused late' }) });
       await new Promise(r => setTimeout(r, 60));
       expect(row('A')).toContain('Passed');
+    });
+
+    test('a run not readable yet right after its start is still followed to its result', async () => {
+      signedIn('admin');
+      const { notYet } = world([{ run_id: 'r1' }]);
+      notYet.r1 = 1;
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      back(container);
+      await waitFor(() => expect(row('A')).toContain('Passed'), { timeout: 3000 });
     });
 
     test('a refused later attempt reads Not run with its reason, not the earlier success', async () => {
