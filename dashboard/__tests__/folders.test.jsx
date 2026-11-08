@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { test, expect, vi, beforeEach } from 'vitest';
 import '../folders.jsx';
 const { FolderPanel } = globalThis;
@@ -278,6 +278,20 @@ test('removing one of two identical steps is refused instead of guessed',async()
   fireEvent.click(screen.getByText('Save'));
   expect((await screen.findByRole('alert')).textContent).toContain('ambiguous');
   expect(seen.some(c=>c.method==='PUT')).toBe(false);
+});
+
+test('adding a step identical to steps with different data is refused, and to plain steps is allowed',async()=>{
+  const rich=casePage({}, {steps:[{step_number:1,description:'Click Next',expected_result:'A'},{step_number:2,description:'Click Next',expected_result:'B'}]});
+  fireEvent.change(await screen.findByLabelText('Test steps'),{target:{value:'Click Next\nClick Next\nClick Next'}});
+  fireEvent.click(screen.getByText('Save'));
+  expect((await screen.findByRole('alert')).textContent).toContain('ambiguous');
+  expect(rich.seen.some(c=>c.method==='PUT')).toBe(false);
+  cleanup();
+  const plain=casePage({}, {steps:[{step_number:1,description:'Click Next'},{step_number:2,description:'Click Next'}]});
+  fireEvent.change(await screen.findByLabelText('Test steps'),{target:{value:'Click Next\nClick Next\nClick Next'}});
+  fireEvent.click(screen.getByText('Save'));
+  await waitFor(()=>expect(plain.onSaved).toHaveBeenCalled());
+  expect(plain.seen.find(c=>c.method==='PUT').body.steps).toHaveLength(3);
 });
 
 test('a revision that changed since opening is reloaded, never run under the old label',async()=>{

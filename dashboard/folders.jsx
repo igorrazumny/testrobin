@@ -20,11 +20,13 @@ function mergeSteps(old, lines) {
   while (tail < old.length - head && tail < lines.length - head && texts[old.length - 1 - tail] === lines[lines.length - 1 - tail]) tail += 1;
   const midOld = old.slice(head, old.length - tail), midTexts = texts.slice(head, old.length - tail), midNew = lines.slice(head, lines.length - tail);
   const kept = [...texts.slice(0, head), ...texts.slice(old.length - tail)];
-  if (midNew.length < midOld.length && midTexts.some(t => kept.includes(t))) throw new Error(AMBIGUOUS_EDIT);
+  const differs = t => new Set(old.filter((s, i) => texts[i] === t).map(({ step_number, ...rest }) => JSON.stringify(rest))).size > 1;
+  // adding or removing a step identical to kept ones: which one moved is unknowable, and matters only if their data differ
+  if (midNew.length !== midOld.length && [...midTexts, ...midNew].some(t => kept.includes(t) && differs(t))) throw new Error(AMBIGUOUS_EDIT);
   const same = (list, t) => list.filter(x => x === t).length;
   const middle = midNew.map(line => {
     const found = same(midTexts, line);
-    if (found > 1 || (found === 1 && same(midNew, line) > 1)) throw new Error(AMBIGUOUS_EDIT);
+    if ((found > 1 || (found === 1 && same(midNew, line) > 1)) && differs(line)) throw new Error(AMBIGUOUS_EDIT);
     return found === 1 ? midOld[midTexts.indexOf(line)] : { description: line };
   });
   return [...old.slice(0, head), ...middle, ...old.slice(old.length - tail)].map((s, i) => ({ ...s, step_number: i + 1 }));
