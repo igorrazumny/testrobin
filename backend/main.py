@@ -221,6 +221,14 @@ def login(req: LoginRequest):
         db.close()
 
 
+@app.get("/auth/me")
+def who_am_i(authorization: str = Header(None)):
+    """REQ-492: the signed-in user as the server sees the login (401 when it is missing, expired or refused).
+    The dashboard and the sign-in page show nothing of TestRobin before this answers."""
+    from backend.auth_local import get_current_user
+    return {"user": get_current_user(authorization).to_dict()}
+
+
 @app.put("/users/me/password")
 def change_password(req: ChangePasswordRequest, authorization: str = Header(None)):
     """Change the current user's password."""

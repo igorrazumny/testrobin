@@ -85,9 +85,10 @@
         }
         const data = await resp.json();
 
+        clearBrowserState();  // REQ-492: a new sign-in starts from what the server holds
         localStorage.setItem("runrobin_token", data.token);
         localStorage.setItem("runrobin_user", JSON.stringify(data.user));
-        window.location.href = "/";
+        window.location.replace("/");
       } catch (err) {
         errEl.textContent = "Connection error";
       } finally {
@@ -96,9 +97,21 @@
       }
     });
 
-    // If already logged in, redirect to dashboard
-    if (localStorage.getItem("runrobin_token")) {
-      window.location.href = "/";
+    // REQ-492: what the dashboard keeps in the browser (the login, its user, drafts of older versions)
+    function clearBrowserState() {
+      try {
+        ["runrobin_token", "runrobin_user"].forEach(k => localStorage.removeItem(k));
+        Object.keys(localStorage).filter(k => k.startsWith("testrobin.")).forEach(k => localStorage.removeItem(k));
+      } catch (_) { /* storage unavailable */ }
+    }
+
+    // REQ-492: go on to the dashboard only with a login the server accepts; a refused one is removed here,
+    // so the two pages never bounce back and forth
+    const stored = localStorage.getItem("runrobin_token");
+    if (stored) {
+      fetch("/auth/me", { headers: { "Authorization": "Bearer " + stored } })
+        .then(r => { if (r.ok) window.location.replace("/"); else if (r.status === 401) clearBrowserState(); })
+        .catch(() => { /* the server cannot be reached: stay on the sign-in page */ });
     }
   </script>
 </body>

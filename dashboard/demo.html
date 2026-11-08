@@ -49,9 +49,12 @@
           errEl.textContent = data.error || "The live demo is not available right now";
           return;
         }
+        try {  // REQ-492: the demo starts from what the server holds; nothing of an earlier login comes along
+          Object.keys(localStorage).filter(k => k.startsWith("testrobin.")).forEach(k => localStorage.removeItem(k));
+        } catch (_) { /* storage unavailable */ }
         localStorage.setItem("runrobin_token", data.token);
         localStorage.setItem("runrobin_user", JSON.stringify(data.user));
-        window.location.href = "/";
+        window.location.replace("/");
       } catch (err) {
         errEl.textContent = "Connection error";
       } finally {

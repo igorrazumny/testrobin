@@ -74,11 +74,18 @@ function authFetch(url, opts = {}) {
   });
 }
 
+// REQ-492: what the dashboard keeps in the browser; signing out removes all of it (no draft survives a login)
+function clearBrowserState() {
+  try {
+    ["runrobin_token", "runrobin_user"].forEach(k => localStorage.removeItem(k));
+    Object.keys(localStorage).filter(k => k.startsWith("testrobin.")).forEach(k => localStorage.removeItem(k));
+  } catch (_) { /* storage unavailable: nothing kept */ }
+}
+
 function handleSignOut() {
   _signingOut = true;
-  localStorage.removeItem("runrobin_token");
-  localStorage.removeItem("runrobin_user");
-  window.location.href = "/login.html";
+  clearBrowserState();
+  window.location.replace("/login.html");
 }
 
 // REQ-598: the live demo's visitor (role "demo"): the server refuses its changes; the dashboard hides them.
@@ -101,84 +108,58 @@ function App() {
   const [dbMode, setDbMode] = useState(false);
   const [selectedApp, setSelectedApp] = useState(null);
   const [sessionCount, setSessionCount] = useState(0);
-  // REQ-438: hydrate script + title from localStorage so page reload
-  // doesn't lose the editor content. Falls back to empty if absent or
-  // localStorage is unavailable (Safari private mode etc.).
-  // REQ-442 diag: explicit console logs on hydrate + every write so the
-  // browser console shows exactly what's happening if persistence breaks.
-  const [scriptText, setScriptText] = useState(() => {
-    try {
-      const v = localStorage.getItem("testrobin.scriptDraft") || "";
-      console.log("[REQ-442] hydrate scriptText:", v.length, "chars,",
-                  "first 50:", JSON.stringify(v.slice(0, 50)));
-      return v;
-    }
-    catch (e) { console.warn("[REQ-442] hydrate scriptText failed:", e); return ""; }
-  });
-  const [scriptTitle, setScriptTitle] = useState(() => {
-    try {
-      const v = localStorage.getItem("testrobin.scriptTitle") || "";
-      console.log("[REQ-442] hydrate scriptTitle:", JSON.stringify(v));
-      return v;
-    }
-    catch (_) { return ""; }
-  });
+  // REQ-492: nothing of TestRobin is drawn before the server has confirmed the login (authOk). The editor starts
+  // empty: with a database an application's draft is the server's (REQ-449) and the browser keeps none; only a
+  // local run without a database keeps its draft in the browser (REQ-438), read once the gate knows the mode.
+  const [authOk, setAuthOk] = useState(false);
+  const [scriptText, setScriptText] = useState("");
+  const [scriptTitle, setScriptTitle] = useState("");
+  const [draftFor, setDraftFor] = useState(null);       // the application whose draft the editor holds
+  const synced = useRef({ text: "", title: "" });       // what that application's draft is on the server
 
-  // REQ-438: localStorage fallback for offline-first + before-selectedApp
-  // scenarios. REQ-449 makes the DB the source of truth when an app is
-  // selected; localStorage is the last-resort cache.
-  // REQ-449: when selectedApp is set, debounced PUT to /applications/{id}/draft
-  // syncs the script to the DB so hard-refresh / new tab / different
-  // browser still loads the user's last script.
+  // REQ-449/492: edits are saved to the editor's own application only, once its draft has loaded and the text
+  // differs from the server's; without a database (REQ-438) they are kept in the browser instead.
   useEffect(() => {
+    if (!authOk) return;
     const t = setTimeout(() => {
-      try {
-        localStorage.setItem("testrobin.scriptDraft", scriptText || "");
-        console.log("[REQ-442] wrote scriptText:", (scriptText || "").length, "chars");
+      if (!dbMode) {
+        try { localStorage.setItem("testrobin.scriptDraft", scriptText || ""); localStorage.setItem("testrobin.scriptTitle", scriptTitle || ""); }
+        catch (e) { console.warn("[REQ-442] write draft failed:", e); }
+        return;
       }
-      catch (e) { console.warn("[REQ-442] write scriptText failed:", e); }
-      if (selectedApp?.id && !isDemo()) {  // REQ-598: the demo's drafts are the server's, read-only
-        authFetch(`${API_BASE}/applications/${selectedApp.id}/draft`, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ script: scriptText || "", title: scriptTitle || "" }),
-        }).then(r => {
-          if (r.ok) console.log("[REQ-449] persisted draft to DB for app", selectedApp.id);
-        }).catch((e) => console.warn("[REQ-449] PUT draft failed:", e));
-      }
+      const appId = selectedApp?.id;
+      if (!appId || draftFor !== appId || isDemo()) return;  // REQ-598: the demo's drafts are the server's, read-only
+      if (scriptText === synced.current.text && scriptTitle === synced.current.title) return;
+      const sent = { text: scriptText || "", title: scriptTitle || "" };
+      authFetch(`${API_BASE}/applications/${appId}/draft`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ script: sent.text, title: sent.title }),
+      }).then(r => { if (r.ok) synced.current = sent; })
+        .catch((e) => console.warn("[REQ-449] PUT draft failed:", e));
     }, 500);
     return () => clearTimeout(t);
-  }, [scriptText, selectedApp?.id, scriptTitle]);
+  }, [scriptText, scriptTitle, selectedApp?.id, draftFor, authOk, dbMode]);
 
-  // REQ-449: on selectedApp change, hydrate Script Editor from DB.
-  // Falls back to current state (localStorage value) if the GET fails or
-  // the app has no draft yet.
+  // REQ-449/492: switching to an application shows that application's own draft, or an empty editor
   useEffect(() => {
+    setDraftFor(null);
     if (!selectedApp?.id) return;
-    authFetch(`${API_BASE}/applications/${selectedApp.id}/draft`)
+    const appId = selectedApp.id;
+    setScriptText(""); setScriptTitle("");
+    synced.current = { text: "", title: "" };
+    let cancelled = false;
+    authFetch(`${API_BASE}/applications/${appId}/draft`)
       .then(r => r.ok ? r.json() : null)
       .then(d => {
-        if (d && d.script !== undefined) {
-          console.log("[REQ-449] loaded draft from DB for app", selectedApp.id,
-                      "— script", (d.script || "").length, "chars");
-          if (d.script) setScriptText(d.script);
-          if (d.title) setScriptTitle(d.title);
-        }
+        if (cancelled) return;
+        const text = (d && d.script) || "", title = (d && d.title) || "";
+        synced.current = { text, title };
+        setScriptText(text); setScriptTitle(title); setDraftFor(appId);
       })
-      .catch((e) => console.warn("[REQ-449] GET draft failed:", e));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+      .catch((e) => { if (!cancelled) console.warn("[REQ-449] GET draft failed; edits stay unsaved rather than overwrite it:", e); });
+    return () => { cancelled = true; };
   }, [selectedApp?.id]);
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      try {
-        localStorage.setItem("testrobin.scriptTitle", scriptTitle || "");
-        console.log("[REQ-442] wrote scriptTitle:", JSON.stringify(scriptTitle || ""));
-      }
-      catch (_) { /* ignore */ }
-    }, 500);
-    return () => clearTimeout(t);
-  }, [scriptTitle]);
 
   // REQ-442 diag: log when handleReset clears the script — most likely
   // cause of "doesn't survive refresh" is something triggering a reset
@@ -190,19 +171,31 @@ function App() {
     }
   }, [scriptText]);
 
-  // Fetch version on mount + check auth
+  // REQ-492: the gate. Version and mode from /health; with a database, the login must be confirmed by the server
+  // (GET /auth/me) before anything is drawn; no login or a refused one goes to sign-in without any content.
   useEffect(() => {
     fetch(`${API_BASE}/health`)
       .then(r => r.json())
       .then(d => {
         setAppVersion(d.version || "unknown");
         setDbMode(!!d.db_mode);
-        // If DB mode + no token, redirect to login
-        if (d.db_mode && !localStorage.getItem("runrobin_token")) {
-          window.location.href = "/login.html";
+        if (!d.db_mode) {  // a local run without a database has no logins; its draft is kept in this browser
+          try { setScriptText(localStorage.getItem("testrobin.scriptDraft") || ""); setScriptTitle(localStorage.getItem("testrobin.scriptTitle") || ""); } catch (_) { /* none */ }
+          setAuthOk(true);
+          return;
         }
+        if (!localStorage.getItem("runrobin_token")) { handleSignOut(); return; }
+        return authFetch(`${API_BASE}/auth/me`).then(r => r.ok ? r.json() : Promise.reject(new Error(`login check ${r.status}`)))
+          .then(me => {
+            if (me && me.user) localStorage.setItem("runrobin_user", JSON.stringify(me.user));  // the role as the server sees it
+            ["testrobin.scriptDraft", "testrobin.scriptTitle"].forEach(k => localStorage.removeItem(k));  // drafts of older versions
+            setAuthOk(true);
+          });
       })
-      .catch(() => setAppVersion("offline"));
+      .catch((e) => {  // a refused login is already on its way to sign-in; anything else: say the server cannot be reached
+        if (e && e.message === "Session expired") return;
+        console.warn("[REQ-492] the login could not be confirmed:", e); setAppVersion("offline");
+      });
   }, []);
 
   // Poll session count for header indicator
@@ -383,6 +376,17 @@ function App() {
       if (pollHandle) clearInterval(pollHandle);
     };
   }, [runId]);
+
+  if (!authOk) {  // REQ-492: a neutral loading state, nothing of TestRobin's content
+    return (
+      <div className="app" style={{ textAlign: "center", paddingTop: "120px", color: "#888" }}>
+        <img src="assets/logo.png" alt="TestRobin" style={{ height: "54px" }} />
+        <div style={{ marginTop: "16px", fontSize: "14px" }}>
+          {appVersion === "offline" ? "TestRobin cannot be reached right now. Reload the page to try again." : "Checking your sign-in..."}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="app">
