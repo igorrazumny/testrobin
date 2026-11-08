@@ -478,7 +478,7 @@ def test_home_answers_what_it_is_the_problem_it_solves_and_how_it_works():
     assert "<h3>" not in how
     # The hero is the deck's title; the cards carry no icon.
     assert '<span className="hero-title-first">AI test execution</span>{" "}' in page
-    assert '<span className="hero-title-rest">with evidence captured as it runs.</span>' in page
+    assert '<span className="hero-title-rest">with evidence captured as it runs</span>' in page
     assert "icon(" not in page and "pd-card-icon" not in page
     assert '<a href="/architecture/" className="button">' in how and "See the architecture &rarr;" in how
     assert "Where we are today" not in page
@@ -518,3 +518,33 @@ def test_a_mistyped_address_shows_the_sites_own_not_found_page():
     assert "canonical" not in page and "canonical" not in _read("app/layout.tsx")
     css = " ".join(re.sub(r"/\*.*?\*/", "", _read("app/site.css") + _read("app/globals.css"), flags=re.S).split())
     assert "prefers-color-scheme" not in css, "the site has one white look, whatever the visitor's system setting"
+
+
+# REQ-593, amendment of 2026-11-08 (clause 6): the site follows the deck of 8 November 2026.
+_STATUS = "Live and operational: try it at testrobin.ai/demo"
+
+
+def _plain(markup):
+    return " ".join(re.sub(r"<[^>]+>", "", markup).split())
+
+
+def test_home_shows_the_decks_status_heading_and_pain():
+    page = _read("app/page.tsx")
+    section = re.search(r'<section id="where-we-are" className="site-wrap home-detail">(.*?)</section>', page, re.S).group(1)
+    assert "<h2>Where we are</h2>" in section and _STATUS in _plain(section)
+    assert '<a href="https://testrobin.ai/demo">testrobin.ai/demo</a>' in section
+    assert page.index('id="where-we-are"') < page.index("<HomeCards cards={features} />")
+    assert "AI test execution with evidence captured as it runs" in _plain(
+        page[page.index("<h1"):page.index("</h1>")].replace('{" "}', " "))
+    assert 'text: "AI UI vision-only and AI API test execution from test cases written in plain language.",' in page
+    assert "50–90% of manual testing" in page and "in hours after an outage" in page
+    assert "generated identifiers in Angular applications that can change between builds" in page
+
+
+def test_the_architecture_page_shows_status_evidence_report_and_api_testing():
+    arch = _read("public/architecture/index.html")
+    status = arch.split('<p class="pd-hero"><strong>Where we are.</strong>', 1)[1].split("</p>", 1)[0]
+    assert _STATUS in _plain(status)
+    assert "step-by-step evidence report" in arch and "step-by-step evidence record" not in arch
+    section = re.search(r'<section class="pd-section" id="api-testing">(.*?)</section>', arch, re.S).group(1)
+    assert "<h2>API testing</h2>" in section and "step-by-step evidence report" in section

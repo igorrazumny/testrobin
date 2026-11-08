@@ -60,7 +60,7 @@ export default function Home() {
         <div className="site-wrap hero-body">
           <h1 className="hero-title">
             <span className="hero-title-first">AI test execution</span>{" "}
-            <span className="hero-title-rest">with evidence captured as it runs.</span>
+            <span className="hero-title-rest">with evidence captured as it runs</span>
           </h1>
           <p className="hero-text">
             TestRobin is an AI test-execution engine. An autonomous agent drives a real
@@ -77,6 +77,11 @@ export default function Home() {
             </a>
           </div>
         </div>
+      </section>
+
+      <section id="where-we-are" className="site-wrap home-detail">
+        <h2>Where we are</h2>
+        <p>Live and operational: try it at <a href="https://testrobin.ai/demo">testrobin.ai/demo</a></p>
       </section>
 
       <HomeCards cards={features} />
