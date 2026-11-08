@@ -93,6 +93,77 @@ describe('REQ-598 the live demo visitor', () => {
     expect(reads).toBeGreaterThan(1);
   });
 
+  describe('saved-case results in this visit', () => {
+    function world(starts) {
+      const held = {}, snap = (id, results, status = 'completed') => ({ run_id: id, status, total_steps: results.length, results, started_at: 100, finished_at: 112 });
+      const cases = ['A', 'B'].map(id => ({ id, title: 'Case ' + id, app_id: 'a1', application_name: 'Sys', folder_id: 'f1', version: 1, steps: [{ description: 'Go' }] }));
+      const json = v => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(v) });
+      let n = 0;
+      globalThis.fetch = vi.fn((url, opts = {}) => {
+        const u = String(url);
+        if (/\/folders$/.test(u)) return json({ folders: [{ id: 'f1', name: 'Suite', parent_id: null, test_count: 2 }] });
+        if (u.endsWith('/folders/f1/cases')) return json({ test_cases: cases });
+        const c = u.match(/\/test-cases\/([AB])(\/prepare)?$/);
+        if (c) return c[2] ? json({ title: 'x', steps: [{ intent: 'x' }], version: 1 }) : json(cases.find(x => x.id === c[1]));
+        if (u.includes('/runs/start')) return json(starts[n++]);
+        const r = u.match(/\/runs\/(r\d)$/);
+        if (r) return held[r[1]] ? held[r[1]].promise : json(snap(r[1], [{ status: 'done' }]));
+        return dbFetch(url);
+      });
+      return { held, snap };
+    }
+    async function runRow(container, id) {
+      if (!screen.queryByLabelText('Run Case A')) fireEvent.click(await screen.findByRole('button', { name: /^Suite/ }));
+      fireEvent.click(await screen.findByLabelText('Run Case ' + id));
+      await waitFor(() => expect(container.querySelector('.path')).not.toBeNull());
+    }
+    const back = (container) => fireEvent.click(container.querySelector('.path button'));
+    const row = (id) => screen.getByTestId('folder-case-' + id).textContent;
+
+    test('a late answer for one run is never shown as another test case', async () => {
+      signedIn('admin');
+      const { held, snap } = world([{ run_id: 'r1' }, { run_id: 'r2' }]);
+      let release; held.r1 = { promise: new Promise(r => { release = r; }) };
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await runRow(container, 'B');
+      await new Promise(r => setTimeout(r, 30));
+      release({ ok: true, status: 200, json: () => Promise.resolve(snap('r1', [{ status: 'failed' }], 'aborted')) });
+      await new Promise(r => setTimeout(r, 1200));
+      back(container);
+      await waitFor(() => { expect(row('A')).toContain('Failed'); expect(row('B')).toContain('Passed'); });
+    });
+
+    test('a refused later attempt reads Not run with its reason, not the earlier success', async () => {
+      signedIn('admin');
+      world([{ run_id: 'r1' }, { error: 'Demo allowance reached' }]);
+      const { container } = render(<App />);
+      await runRow(container, 'A');
+      await new Promise(r => setTimeout(r, 30));
+      back(container);
+      await waitFor(() => expect(row('A')).toContain('Passed'));
+      await runRow(container, 'A');
+      await waitFor(() => expect(screen.getByText('Demo allowance reached')).toBeDefined());
+      back(container);
+      await waitFor(() => { expect(row('A')).toContain('Not run'); expect(row('A')).not.toContain('Passed'); });
+      fireEvent.click(screen.getByLabelText('Expand Case A'));
+      expect(row('A')).toContain('Demo allowance reached');
+    });
+  });
+
+  test('a run outcome follows the evidence report, not an absence of failures', () => {
+    const { runOutcome } = globalThis, r = (status, results, total = results.length) => runOutcome({ status, results, total_steps: total });
+    expect(r('running', [])).toBe('running');
+    expect(r('aborted', [{ status: 'done' }, { status: 'failed' }])).toBe('failed');
+    expect(r('completed', [{ status: 'skipped' }])).toBe('inconclusive');
+    expect(r('completed', [{ status: 'done' }])).toBe('passed');
+    expect(r('aborted', [{ status: 'done' }], 2)).toBe('inconclusive');
+    expect(r('completed', [{ status: 'error' }])).toBe('error');
+    expect(r('failed', [])).toBe('error');
+  });
+
   test('gets a read-only script editor with Execute and without import, save or the own-browser option', () => {
     signedIn('demo');
     render(<ScriptEditorPanel {...editorProps} />);

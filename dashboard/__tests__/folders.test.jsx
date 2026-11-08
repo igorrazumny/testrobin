@@ -336,6 +336,29 @@ test('the demo page is read-only and runs through the demo path',async()=>{
   expect(seen.some(c=>c.url.endsWith('/prepare'))).toBe(false);
 });
 
+test('the row toggle is a native control and is not nested with Run',async()=>{
+  await openMixed();
+  const toggle=screen.getByLabelText('Collapse Case one');
+  expect(toggle.tagName).toBe('BUTTON');
+  expect(toggle.contains(screen.getByLabelText('Run Case one'))).toBe(false);
+  expect(toggle.contains(screen.getByText('Case one'))).toBe(true);
+  fireEvent.click(screen.getByText('Case one'));
+  expect(screen.getByLabelText('Expand Case one').getAttribute('aria-expanded')).toBe('false');
+});
+
+test('a case first seen finished shows no invented duration',async()=>{
+  await openMixed();
+  fireEvent.click(screen.getByLabelText('Run all tests in Mixed'));
+  await screen.findByText('Suite execution completed');
+  expect(screen.queryByText(/0\.0 s/)).toBeNull();
+});
+
+test('the shell scopes its primary button so other pages keep theirs',()=>{
+  const css=fs.readFileSync('index.html','utf8');
+  expect(css.slice(css.indexOf('REQ-610'))).not.toMatch(/\.btn-primary/);
+  expect(css).toMatch(/body\.embed \.app-body:not\(\.on-tree\)/);
+});
+
 test('an unknown result reads Not run with dashes and no Report',async()=>{
   await openMixed();
   expect(screen.getAllByText('Not run').length).toBeGreaterThan(0);

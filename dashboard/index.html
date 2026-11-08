@@ -23,6 +23,7 @@
        normal-tab tall-content scrolling stays exactly as it was pre-REQ-515. */
     html.embed, body.embed { height:100%; }
     body.embed { overflow:hidden; background:#fff; }
+    body.embed .app-body:not(.on-tree) { max-width:100%; padding:16px; }
     body.embed .app { height:100vh; overflow-y:auto; overflow-x:hidden; max-width:100%; background:#fff; }
 
     /* REQ-517 Step 1 — responsive embed top-bar layout. Scoped to body.embed
@@ -183,16 +184,16 @@
     .title-row { display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:16px; }
     .page-title { font-size:24px; font-weight:700; letter-spacing:-0.01em; line-height:1.2; color:var(--ink); margin:0; }
     .subtitle { font-size:14px; color:var(--muted); margin-top:4px; }
-    .btn-primary, .btn-outline, .ghost { font-family:inherit; font-weight:700; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px; border-radius:6px; cursor:pointer; white-space:nowrap; }
-    .btn-primary { height:36px; padding:0 14px; border:none; background:var(--accent); color:#fff; }
-    .btn-primary:hover:not(:disabled) { background:var(--accent-hover); }
+    .run-primary, .btn-outline, .ghost { font-family:inherit; font-weight:700; font-size:13px; display:inline-flex; align-items:center; justify-content:center; gap:6px; border-radius:6px; cursor:pointer; white-space:nowrap; }
+    .run-primary { height:36px; padding:0 14px; border:none; background:var(--accent); color:#fff; }
+    .run-primary:hover:not(:disabled) { background:var(--accent-hover); }
     .pill-on { display:inline-flex; align-items:center; height:18px; padding:0 6px; border-radius:999px; background:rgba(255,255,255,.22); font-size:12px; }
     .btn-outline { height:32px; padding:0 12px; background:var(--surface); border:1px solid var(--border); color:var(--text); }
     .btn-outline:hover:not(:disabled) { border-color:var(--border-strong); background:var(--surface-2); }
     .ghost { height:28px; padding:0 8px; background:transparent; border:none; color:var(--accent); }
     .btn-28 { height:28px; font-size:12px; padding:0 10px; }
     .ghost.btn-28 { font-size:13px; }
-    .btn-primary:disabled, .btn-outline:disabled, .ghost:disabled, .quiet:disabled { opacity:.55; cursor:not-allowed; }
+    .run-primary:disabled, .btn-outline:disabled, .ghost:disabled, .quiet:disabled { opacity:.55; cursor:not-allowed; }
     .quiet { background:none; border:none; padding:0; font-family:inherit; font-size:13px; font-weight:700; color:var(--accent); cursor:pointer; white-space:nowrap; }
     .quiet:hover:not(:disabled) { color:var(--accent-hover); }
     .quiet.danger { color:var(--danger); }
@@ -208,14 +209,15 @@
     .chevron { flex-shrink:0; transition:transform 150ms ease-out; }
     .chevron.open { transform:rotate(90deg); }
     .group-note { padding:10px 16px; border-bottom:1px solid var(--divider); }
-    .test-row { min-height:52px; display:flex; align-items:center; gap:12px; background:var(--surface); border-bottom:1px solid var(--divider); padding-right:16px; cursor:pointer; }
+    .test-row { min-height:52px; display:flex; align-items:center; gap:12px; background:var(--surface); border-bottom:1px solid var(--divider); padding-right:16px; }
     .test-row:hover { background:var(--surface-2); }
-    .icon-btn { width:24px; height:24px; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; background:none; border:none; border-radius:4px; color:var(--muted); cursor:pointer; }
-    .icon-btn:hover { color:var(--ink); }
+    .row-toggle { flex:1; min-width:0; min-height:52px; display:flex; align-items:center; gap:12px; background:none; border:none; padding:0; font:inherit; color:inherit; text-align:left; cursor:pointer; }
+    .icon-slot { width:24px; height:24px; flex-shrink:0; display:inline-flex; align-items:center; justify-content:center; border-radius:4px; color:var(--muted); }
+    .row-toggle:hover .icon-slot { color:var(--ink); }
     .row-title { flex:1; min-width:0; display:flex; align-items:baseline; gap:8px; overflow:hidden; }
     .row-title strong { font-size:14px; font-weight:700; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     .row-title .meta { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    .row-right { flex:none; display:flex; align-items:center; gap:16px; cursor:default; }
+    .row-right { flex:none; display:flex; align-items:center; gap:16px; }
     .slot-chip { width:92px; }
     .slot-time { width:128px; text-align:right; }
     .chip { display:inline-flex; align-items:center; gap:4px; height:22px; padding:0 8px 0 6px; border-radius:999px; font-size:12px; font-weight:700; white-space:nowrap; }
@@ -235,8 +237,9 @@
     .result-bad { color:var(--danger); font-weight:700; }
     .stat-action { margin-left:auto; }
     .reason { margin-top:10px; }
-    .case-steps { margin-top:14px; padding-left:28px; line-height:1.5; font-size:14px; }
+    .case-steps { margin-top:8px; padding-left:28px; line-height:1.5; font-size:14px; }
     .case-steps li { padding-left:4px; margin-bottom:2px; }
+    .detail .case-steps { margin-top:14px; }
     .detail .link-row { margin-top:12px; }
     .inline-form { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
     .field, .field-select { height:32px; padding:0 8px; border:1px solid var(--border-strong); border-radius:6px; font-family:inherit; font-size:14px; color:var(--text); background:var(--surface); }
