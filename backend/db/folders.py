@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 def default_folder_id(connection, org_id, app_id=None):
     """Get/create the organization's default folder without racing another case insert."""
-    from backend.db.models import Application, TestFolder
+    from backend.db.models import Application
     key, name = "unfiled", "Unfiled"
     if app_id:
         name = connection.execute(select(Application.name).where(
@@ -15,6 +15,12 @@ def default_folder_id(connection, org_id, app_id=None):
         if name is None:
             raise ValueError("Application not found in the test case's organization")
         key = "application:" + app_id
+    return ensure_folder(connection, org_id, key, name)
+
+
+def ensure_folder(connection, org_id, key, name):
+    """Create an internal named default/group once under concurrent writers."""
+    from backend.db.models import TestFolder
     table = TestFolder.__table__
     lookup = select(table.c.id).where(table.c.org_id == org_id, table.c.default_key == key)
     existing = connection.execute(lookup).scalar_one_or_none()

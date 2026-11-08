@@ -43,7 +43,7 @@ def test_the_seed_is_idempotent_and_restores_the_content(sqlite_db):
     assert db.query(User).filter_by(email=demo.EMAIL).count() == 1
     assert (user.org_id, user.role, user.is_active) == (org.id, "demo", True)
     assert user.password_hash is None  # no password login exists for the demo
-    assert db.query(Application).filter_by(org_id=org.id).count() == 2
+    assert db.query(Application).filter_by(org_id=org.id).count() == len(demo.APPS)
     assert [(a.name, a.draft_title, a.url) for a in apps] == [(s["name"], s["title"], s["url"]) for s in demo.APPS]
     assert [demo.normalize(a.draft_script) for a in apps] == [demo.normalize(s["script"]) for s in demo.APPS]
     assert db.query(Application).filter_by(id=theirs.id).one().draft_script == "theirs"  # another organization's
@@ -60,8 +60,9 @@ def test_the_seed_is_idempotent_and_restores_the_content(sqlite_db):
     assert (user2.id, user2.role, user2.is_active) == (user.id, "demo", True)
     assert user2.password_hash is None
     assert demo.demo_org_id(db) == org.id
-    assert demo.demo_apps(db, org.id) == {ids[0]: {"script": SHOP, "title": demo.APPS[0]["title"], "prepared": None},
-                                          ids[1]: {"script": FORM, "title": demo.APPS[1]["title"], "prepared": None}}
+    assert demo.demo_apps(db, org.id) == {
+        aid: {"script": spec["script"], "title": spec["title"], "prepared": None}
+        for aid, spec in zip(ids, demo.APPS)}
 
 
 def test_the_seed_never_touches_a_foreign_account_with_the_demos_address(sqlite_db, monkeypatch, capsys):
@@ -145,7 +146,32 @@ def test_make_demo_seed_seeds_the_named_database_and_hides_its_password(sqlite_d
 
 
 def test_the_scripts_are_the_baseline_practice_tests():
-    assert [a["name"] for a in demo.APPS] == ["Practice shop (Swag Labs)", "Practice web form (Selenium)"]
+    assert [a["name"] for a in demo.APPS[:2]] == ["Practice shop (Swag Labs)", "Practice web form (Selenium)"]
     assert SHOP.startswith("Open https://www.saucedemo.com/") and SHOP.endswith("'Thank you for your order!'")
     assert FORM.startswith("Open https://www.selenium.dev/selenium/web/web-form.html") and FORM.endswith("'Form submitted'")
     assert demo.normalize("  a \n\n b\n") == "a\nb" and demo.normalize(None) == ""
+
+
+def test_req606_demo_folders_cases_are_stable_and_keep_legacy_content(sqlite_db):
+    from backend.db.models import TestCase as Case, TestFolder as Folder
+    db = sqlite_db
+    org, _user, apps = demo.seed_demo(db)
+    cases = db.query(Case).filter_by(org_id=org.id, source="demo").all()
+    assert len(cases) == 4
+    before = {c.app_id: c.id for c in cases}
+    roots = db.query(Folder).filter_by(org_id=org.id, parent_id=None).all()
+    assert {f.name for f in roots} == {"Our solutions", "External solutions"}
+    groups = {f.name: f.id for f in roots}
+    for case in cases:
+        index = [a.id for a in apps].index(case.app_id)
+        assert case.folder_id == groups[demo.APPS[index].get("group", "External solutions")]
+        assert case.steps == demo.parsed_steps(demo.APPS[index]["script"])
+    old = Folder(org_id=org.id, name="Historical folder")
+    db.add(old); db.flush()
+    legacy = Case(org_id=org.id, app_id=apps[0].id, folder_id=old.id, title="Historical case")
+    db.add(legacy); db.commit()
+    demo.seed_demo(db)
+    db.refresh(old); db.refresh(legacy)
+    assert old.parent_id == groups["External solutions"] and legacy.folder_id == old.id
+    assert {c.app_id: c.id for c in db.query(Case).filter_by(org_id=org.id, source="demo")} == before
+    assert db.query(Case).filter_by(id=legacy.id).one().title == "Historical case"

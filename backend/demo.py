@@ -129,6 +129,23 @@ APPS = [
 ]
 
 
+# REQ-606: entry/reading checks only; no question submission, private login or model comparison.
+APPS.extend([
+    {"name": "GlassHood", "url": "https://app.glasshood.ai/demo", "group": "Our solutions",
+     "description": "Enter the public read-only monitoring demo.",
+     "title": "Open the GlassHood read-only demo",
+     "script": "\n".join(["Open https://app.glasshood.ai/demo",
+         "Click 'Live demo'",
+         "Check that the page shows 'Read-only' and 'All systems'"])},
+    {"name": "ColdVault", "url": "https://coldvault.ai/", "group": "Our solutions",
+     "description": "Open the anonymous entry screen without sending a question.",
+     "title": "Open the ColdVault anonymous workspace",
+     "script": "\n".join(["Open https://coldvault.ai/",
+         "If a security confirmation dialog is shown, choose 'Continue to ColdVault'",
+         "Check that the page shows 'Multiple AIs. One answer. Encrypted.' and an empty question field"])},
+])
+
+
 class DemoSeedError(Exception):
     """The demo cannot be seeded without touching an account that is not the demo's."""
 
@@ -183,8 +200,8 @@ def seed_demo(db):
     for spec in APPS:
         app = db.query(Application).filter_by(org_id=org.id, name=spec["name"]).first()
         if app is None:
-            app = Application(org_id=org.id, name=spec["name"])
-            db.add(app)
+            from backend.demo_folders import new_application
+            app = new_application(db, org.id, spec["name"])
         app.url, app.description = spec["url"], spec["description"]
         app.draft_script, app.draft_title = spec["script"], spec["title"]
         app.draft_updated_at = datetime.now(timezone.utc)
@@ -193,6 +210,8 @@ def seed_demo(db):
     db.commit()
     for app in apps:
         db.refresh(app)
+    from backend.demo_folders import seed_cases
+    seed_cases(db, org, apps, APPS)
     return org, user, apps
 
 
