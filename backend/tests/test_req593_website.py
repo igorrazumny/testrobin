@@ -116,20 +116,39 @@ def test_architecture_copy_origin_fixes():
 
 def test_cache_and_security_headers_config():
     y = _read("public/customHttp.yml")
-    assert "/architecture/*" in y and "no-cache, must-revalidate" in y
+    assert "/architecture/styles.css" in y and "no-cache, must-revalidate" in y
     assert "max-age=31536000, immutable" in y
     for h in ("X-Content-Type-Options", "Referrer-Policy", "X-Frame-Options"):
         assert h in y, f"security header {h} missing"
 
 
 def test_no_unhashed_architecture_url_is_cached_immutable():
-    # REQ-592 criterion 8: un-hashed URLs, the architecture fonts included,
-    # revalidate; only Next's content-hashed bundles may be immutable.
+    # REQ-592 criterion 8, amended by REQ-593 fonts: un-hashed URLs revalidate; only
+    # Next's content-hashed bundles and the two architecture fonts may be immutable.
     rules = _read("public/customHttp.yml").split("- pattern:")[1:]
     for rule in rules:
         pattern = rule.splitlines()[0].strip().strip('"')
         if "immutable" in rule:
-            assert pattern.startswith("/_next/static/"), f"{pattern} is cached immutable"
+            assert pattern.startswith("/_next/static/") or pattern == "/architecture/fonts/**", f"{pattern} is cached immutable"
+
+
+def test_architecture_lato_from_the_first_paint():
+    # REQ-593 fonts (2026-11-09): both weights preloaded before the stylesheet, font-display block.
+    arch = _read("public/architecture/index.html")
+    for w in ("400", "700"):
+        assert f'<link rel="preload" href="/architecture/fonts/lato-{w}.woff2" as="font" type="font/woff2" crossorigin>' in arch
+    assert arch.index("lato-700.woff2") < arch.index('rel="stylesheet"') and 'href="/architecture/styles.css?v=9"' in arch
+    css = _read("public/architecture/styles.css")
+    assert css.count("font-display:block") == 2 and "font-display:swap" not in css
+
+
+def test_every_architecture_file_has_one_cache_rule():
+    # Rules that set Cache-Control must not overlap, and a new file must not lose revalidation unnoticed.
+    y = _read("public/customHttp.yml")
+    assert '"/architecture/**"' not in y
+    for f in (_W / "public/architecture").iterdir():
+        if f.is_file() and f.suffix != ".html":
+            assert f'pattern: "/architecture/{f.name}"' in y, f.name
 
 
 def test_static_export_configured():

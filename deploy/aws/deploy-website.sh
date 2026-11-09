@@ -86,12 +86,16 @@ for ROUTE in "/" "/documentation/" "/contact/" "/architecture/" "/robots.txt" "/
   CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL$ROUTE")
   [ "$CODE" = "200" ] || { echo "ERROR: $URL$ROUTE returned $CODE (expected 200)" >&2; exit 1; }
 done
-# Un-hashed architecture assets, fonts included, must revalidate (REQ-592 c.8).
+# Un-hashed architecture files must revalidate (REQ-592 c.8); its two fonts are kept a year (REQ-593 fonts).
 # "|| true": with no header at all, grep fails, and under pipefail the script
 # would stop here without the error below.
-for ASSET in "/architecture/styles.css" "/architecture/fonts/lato-400.woff2"; do
+for ASSET in "/architecture/" "/architecture/styles.css" "/architecture/app.js"; do
   CC=$(curl -sI "$URL$ASSET" | grep -i "^cache-control:" | tr -d "\r" || true)
   echo "$CC" | grep -q "no-cache" || { echo "ERROR: $ASSET Cache-Control is '$CC' (expected no-cache)" >&2; exit 1; }
+done
+for ASSET in "/architecture/fonts/lato-400.woff2" "/architecture/fonts/lato-700.woff2"; do
+  CC=$(curl -sI "$URL$ASSET" | grep -i "^cache-control:" | tr -d "\r" || true)
+  echo "$CC" | grep -q "max-age=31536000.*immutable" || { echo "ERROR: $ASSET Cache-Control is '$CC' (expected a year, immutable)" >&2; exit 1; }
 done
 curl -s -o "$WORK/live_index.html" "$URL/"
 [ "$(SHA "$OUT/index.html")" = "$(SHA "$WORK/live_index.html")" ] || { echo "ERROR: served index differs from the local build" >&2; exit 1; }

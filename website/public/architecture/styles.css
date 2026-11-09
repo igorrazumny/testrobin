@@ -1,5 +1,5 @@
-@font-face{font-family:'Lato';font-style:normal;font-weight:400;font-display:swap;src:url('/architecture/fonts/lato-400.woff2') format('woff2')}
-@font-face{font-family:'Lato';font-style:normal;font-weight:700;font-display:swap;src:url('/architecture/fonts/lato-700.woff2') format('woff2')}
+@font-face{font-family:'Lato';font-style:normal;font-weight:400;font-display:block;src:url('/architecture/fonts/lato-400.woff2') format('woff2')}
+@font-face{font-family:'Lato';font-style:normal;font-weight:700;font-display:block;src:url('/architecture/fonts/lato-700.woff2') format('woff2')}
 /* TestRobin — Architecture page.
    The .pd-* system is a 1:1 replication of the shared design system's styles,
    shared verbatim with the GlassHood architecture page so the family stays
