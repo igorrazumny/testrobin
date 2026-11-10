@@ -350,9 +350,11 @@ def decide(obs, now):
 # --- one run ---------------------------------------------------------------------------------------------
 
 def summary(obs):
-    """What the record keeps of an observation: no credential, no answer content beyond the counts."""
+    """What the record keeps of an observation: no credential, no answer content beyond the counts and the app's
+    own view of its task protection (REQ-594 step 3c), kept next to ECS's reading of it."""
     item, app = obs["item"], obs["app"]
     q = _quiescence(app)
+    protection = q.get("protection") if q and isinstance(q.get("protection"), dict) else None
     return {
         "item": item.get("error") or ("present" if item.get("present") else "absent"),
         "state": item.get("state"), "service": obs["service"],
@@ -361,7 +363,7 @@ def summary(obs):
         "app": {"asked": app.get("asked"), "error": app.get("error"),
                 "quiescence_status": (app.get("quiescence") or {}).get("status"),
                 "quiescent": q.get("quiescent") if q else None, "idle_seconds": q.get("idle_seconds") if q else None,
-                "work": q.get("work") if q else None, "ready": _ready(app)}}
+                "work": q.get("work") if q else None, "ready": _ready(app), "protection": protection}}
 
 
 def run(clients, cfg, now=None, budget=20.0, http=None):

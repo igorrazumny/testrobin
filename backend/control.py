@@ -68,8 +68,10 @@ def quiescence(counts, now=None):
     if busy:
         activity.touch(now)
     idle = activity.idle_seconds(now)
+    from backend import task_protection
     return {"quiescent": not busy and idle >= IDLE_SECONDS, "idle_seconds": int(idle),
-            "last_activity_at": activity.last_activity(), "work": counts}
+            "last_activity_at": activity.last_activity(), "work": counts,
+            "protection": task_protection.state()}   # REQ-594 step 3c
 
 
 def mount(inner, credential=None, work_counts=None, ready=None):

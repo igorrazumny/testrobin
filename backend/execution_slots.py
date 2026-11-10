@@ -45,8 +45,9 @@ def release(lease):
 
 
 def _activity():
-    from backend import activity
+    from backend import activity, task_protection
     activity.touch()
+    task_protection.changed()  # REQ-594 step 3c: where work starts and ends, the protection follows
 
 
 @contextmanager

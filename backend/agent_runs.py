@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Awaitable, Callable
 
 from backend.orchestrator import run_status_is_terminal
-from backend import execution_slots
+from backend import execution_slots, task_protection
 
 APP_URL = "https://app.testrobin.ai"
 MAX_STEPS = 30
@@ -23,6 +23,7 @@ MAX_STEPS = 30
 START_BUDGET_S = 28
 COMPILE_TIMEOUT_S = 25
 HANDOFF_S = 2           # the handoff to the browser takes milliseconds; with less than this left, refuse
+GATE_MARGIN_S = 1       # REQ-594 step 3c: the protection's gate stops this long before the handoff's limit
 STOP_WAIT_S = 180       # how long a cancel waits for a starting run to appear, then gives up
 BUSY = ("Refused: a test is already running in TestRobin's browser, and one runs at a time. "
         "Ask for its result, and start this one when it has finished.")
@@ -151,6 +152,10 @@ class Runner:
                     raise Refused(TOO_SLOW) from None
                 raise Refused(f"Refused: preparing the steps took longer than {COMPILE_TIMEOUT_S} s. "
                               "Try again, or with fewer steps.") from None
+            # REQ-594 step 3c: the task's protection, begun when the slot was taken, so it overlapped the
+            # preparation. The gate stops GATE_MARGIN_S before the handoff's limit, so only the preparation's own
+            # time can make a start too slow; observe mode never refuses.
+            await task_protection.gate(max(0.0, deadline - time.monotonic() - HANDOFF_S - GATE_MARGIN_S))
             # The dashboard may have started a headless test while the steps were prepared.
             # From here to start_run creating its driver nothing awaits, so no other start slips in.
             if self.busy():
