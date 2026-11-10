@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # TestRobin AWS deploy (Fargate, ARM) — the frequent build/resize/redeploy step,
 # the AWS analog of deploy-cloudrun.sh. Reuses the existing ECR image unless --build.
-# Usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot]
+# Usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot] [--end-runs]
 #   CPU/MEM are Fargate units (MB). e.g. 256 2048 = 0.25 vCPU / 2 GB ; 1024 2048 = 1 vCPU / 2 GB
 #   Flags may appear in any position; CPU/MEM are taken from the non-flag positional args.
 #   With no arguments the deploy uses the lean shape (REQ-587 as amended by REQ-594):
@@ -9,6 +9,8 @@
 #   Spot has no automatic fallback: if AWS takes the capacity back and has none spare,
 #   the service stays down until it returns or a plain deploy moves it to regular capacity.
 #   --on-demand is still accepted and means the default.
+#   --end-runs deploys even when the deploy guard (REQ-594) sees a run in progress, or cannot tell: the deploy
+#   replaces the running task, which ends any run on it. Without it, that refuses before anything changes.
 #   AGENT_PROVIDER / AGENT_MODEL (environment) choose the agent's provider and model.
 #   The default is openai / gpt-5.4; another provider must be given with its model.
 #   COMPILE_PROVIDER / COMPILE_MODEL (environment, REQ-605) choose the compiler's the same way; unset, the
@@ -31,16 +33,17 @@ need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 # Defaults equal the lean shape: the smallest size that holds one headless Chromium run,
 # on regular capacity. REQ-594 parks the app by default, so it is up only when someone
 # wants it and an interruption is the wrong saving. Idle use is about 135 MB.
-CPU=256; MEM=2048; BUILD=0; CAPACITY=FARGATE; CAP_FLAG=""
+CPU=256; MEM=2048; BUILD=0; CAPACITY=FARGATE; CAP_FLAG=""; END_RUNS=0
 pos=()
 for a in "$@"; do
   case "$a" in
     --build) BUILD=1 ;;
+    --end-runs) END_RUNS=1 ;;
     --spot|--on-demand)
       [ -z "$CAP_FLAG" ] || [ "$CAP_FLAG" = "$a" ] || die "--spot and --on-demand contradict each other; give one"
       CAP_FLAG="$a"
       if [ "$a" = "--spot" ]; then CAPACITY=FARGATE_SPOT; else CAPACITY=FARGATE; fi ;;
-    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot])" ;;
+    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot] [--end-runs])" ;;
     *) pos+=("$a") ;;
   esac
 done
@@ -138,6 +141,17 @@ if [ "${#missing[@]}" -gt 0 ]; then
   exit 1
 fi
 echo "pre-flight OK"
+
+# --- the deploy guard (REQ-594; the protection on plan, revision 2, section 7) ---
+# Before anything changes (the build, the push, the log group and cluster, the task definition, the service): this
+# deploy replaces the running task, which ends any run on it while task protection stays off (until step 6). The
+# guard goes on only on a positive answer that no run is in progress; work, or anything it cannot tell, refuses
+# here, unless --end-runs. It sits in this script, so make deploy-app and a direct call are both covered.
+command -v python3 >/dev/null || die "python3 is needed for the deploy guard"
+GUARD=(python3 -I "$ROOT/deploy/aws/deploy_guard.py" "$PROJECT" "$REGION")
+if [ "$END_RUNS" = "1" ]; then GUARD+=(--end-runs); fi
+"${GUARD[@]}" || exit 1
+# --- end deploy guard ---
 
 if [ "$BUILD" = "1" ]; then
   echo "### build + push arm64 image ###"
