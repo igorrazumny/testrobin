@@ -4,8 +4,9 @@
 #   (no argument)  sets it up; safe to repeat. The controller's credential in SSM, made once and never
 #                  replaced (through a file, never on a command line); the lifecycle table (DynamoDB, on
 #                  demand, key pk); the function's role, which may read the ECS service and its tasks, the
-#                  credential and the item, and write only that item; the function (Python 3.13, arm64,
-#                  30 s) and its schedule, every minute; then one run, checked, and its record shown. In
+#                  credential and the item "app", and write only that item's dry_run record (read back, then
+#                  proved with IAM's simulator); the function (Python 3.13, arm64, 30 s) and its schedule,
+#                  every minute; then one run, checked, and its record shown. In
 #                  dry run the function changes nothing but the item's dry_run attribute, so nothing users
 #                  reach changes. The app gets the credential at its next deploy (deploy-fargate.sh), which
 #                  turns its /_control/ paths on.
@@ -123,7 +124,13 @@ cat > "$WORK/trust.json" <<JSON
 JSON
 cat > "$WORK/policy.json" <<JSON
 {"Version": "2012-10-17", "Statement": [
-  {"Sid": "OwnItem", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"], "Resource": "${TABLE_ARN}"},
+  {"Sid": "ReadOwnItem", "Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "${TABLE_ARN}",
+   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"]},
+                 "Null": {"dynamodb:LeadingKeys": "false"}}},
+  {"Sid": "WriteOwnRecord", "Effect": "Allow", "Action": "dynamodb:UpdateItem", "Resource": "${TABLE_ARN}",
+   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]},
+                 "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"},
+                 "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}}},
   {"Sid": "ReadService", "Effect": "Allow", "Action": "ecs:DescribeServices",
    "Resource": "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${CLUSTER}/${SERVICE}"},
   {"Sid": "ListTasks", "Effect": "Allow", "Action": "ecs:ListTasks", "Resource": "*",
@@ -147,6 +154,53 @@ fi
 aws iam put-role-policy --role-name "$NAME" --policy-name "$NAME" --policy-document "file://${WORK}/policy.json"
 ROLE_ARN=$(aws iam get-role --role-name "$NAME" --query Role.Arn --output text)
 need "$ROLE_ARN" "the role's ARN"
+aws iam get-role-policy --role-name "$NAME" --policy-name "$NAME" --query PolicyDocument --output json > "$WORK/got.json" \
+  || die "could not read the role's policy back"
+python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' \
+  "$WORK/policy.json" "$WORK/got.json" || die "the role's policy is not the one just set"
+
+# The proof: what the role may do, as IAM's simulator evaluates it. Only a decision IAM
+# gave counts; a failed call or any other answer fails, so an error never passes as a denial.
+decide() {  # $1 action, $2 resource, then context "key=value" or "key=[a,b]" (a list); prints the decision
+  local action=$1 resource=$2 out ctx=()
+  shift 2
+  if [ $# -gt 0 ]; then
+    ctx=(--context-entries "$(python3 -I -c 'import json, sys
+out = []
+for entry in sys.argv[1:]:
+    key, _, value = entry.partition("=")
+    many = value.startswith("[")
+    out.append({"ContextKeyName": key, "ContextKeyType": "stringList" if many else "string",
+                "ContextKeyValues": value.strip("[]").split(",") if many else [value]})
+print(json.dumps(out))' "$@")")
+  fi
+  out=$(aws iam simulate-principal-policy --policy-source-arn "$ROLE_ARN" --action-names "$action" \
+    --resource-arns "$resource" ${ctx[@]+"${ctx[@]}"} --query 'EvaluationResults[0].EvalDecision' --output text) || return 1
+  case "$out" in allowed|implicitDeny|explicitDeny) echo "$out" ;; *) return 1 ;; esac
+}
+allows() { local d; d=$(decide "$@") || return 1; [ "$d" = allowed ]; }
+denies() { local d; d=$(decide "$@") || return 1; [ "$d" = implicitDeny ] || [ "$d" = explicitDeny ]; }
+VIA="kms:ViaService=ssm.${REGION}.amazonaws.com"
+proved=no
+for _ in $(seq 1 "$TRIES"); do
+  if allows dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" \
+     && denies dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[other]" \
+     && allows dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run]" \
+     && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[state]" \
+     && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run,state]" \
+     && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[other]" "dynamodb:Attributes=[dry_run]" \
+     && denies dynamodb:PutItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" \
+     && allows ssm:GetParameter "$PARAM_ARN" \
+     && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/testrobin/DATABASE_URL" \
+     && allows kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${PARAM_ARN}" \
+     && denies kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/testrobin/DATABASE_URL" \
+     && denies ecs:UpdateService "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${CLUSTER}/${SERVICE}"; then
+    proved=yes; break
+  fi
+  sleep "$PAUSE"
+done
+[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own item, record and credential"
+echo "the role reads its own item, writes only its dry_run record, reads only its credential: proved with IAM's simulator"
 
 echo "### the function (${NAME}) ###"
 python3 -I -m zipfile -c "$WORK/reconciler.zip" "$HERE/lifecycle/reconciler.py"

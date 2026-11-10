@@ -23,8 +23,20 @@ ITEM = {"pk": {"S": "app"}, "dry_run": rec.typed({"at": 1731250000.0, "would": "
                                                     "email_igor": False, "awake": {"proven": False}})}
 
 _FAKE_AWS = r'''#!/usr/bin/env python3
-import json, os, shutil, sys
+import fnmatch, json, os, shutil, sys
 D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"
+def listify(v): return v if isinstance(v, list) else [v]
+def condition(op, key, want, ctx):  # the IAM operators the role's policy uses
+    have = ctx.get(key)
+    if op == "ForAllValues:StringEquals": return have is None or all(h in listify(want) for h in have)
+    if op in ("StringEquals", "ArnEquals"): return have is not None and any(h in listify(want) for h in have)
+    if op == "StringEqualsIfExists": return have is None or any(h in listify(want) for h in have)
+    if op == "Null": return (have is None) == (want == "true")
+    raise SystemExit("unknown operator " + op)
+def grants(s, action, resource, ctx):
+    return (s["Effect"] == "Allow" and action in listify(s["Action"])
+            and any(fnmatch.fnmatchcase(resource, r) for r in listify(s["Resource"]))
+            and all(condition(op, k, v, ctx) for op, block in s.get("Condition", {}).items() for k, v in block.items()))
 with open(os.path.join(D, "calls.jsonl"), "a") as f:
     f.write(json.dumps(a) + "\n")
 P = os.path.join(D, "state.json")
@@ -49,7 +61,22 @@ elif cmd == "iam get-role":
     if not state.get("role"): gone("NoSuchEntity")
     print(f"arn:aws:iam::{ACCT}:role/testrobin-lifecycle")
 elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
-elif cmd == "iam put-role-policy": copy("--policy-document", "file://", "policy.json")
+elif cmd == "iam put-role-policy":
+    copy("--policy-document", "file://", "policy.json")
+    doc = json.load(open(os.path.join(D, "policy.json")))
+    if os.environ.get("FAKE_TAMPER"):      # IAM holds something else than what was sent
+        for s in doc["Statement"]: s.pop("Condition", None)
+    json.dump(doc, open(os.path.join(D, "stored.json"), "w"))
+elif cmd == "iam get-role-policy": print(open(os.path.join(D, "stored.json")).read())
+elif cmd == "iam simulate-principal-policy":
+    if os.environ.get("FAKE_SIM_FAIL"): gone("Throttling")
+    if os.environ.get("FAKE_SIM_ALLOW"): print("allowed"); sys.exit(0)
+    ctx = {e["ContextKeyName"]: e["ContextKeyValues"] for e in json.loads(arg("--context-entries") or "[]")}
+    doc = json.load(open(os.path.join(D, "stored.json")))
+    with open(os.path.join(D, "simulated.jsonl"), "a") as f:
+        f.write(json.dumps([arg("--action-names"), arg("--resource-arns"), ctx]) + "\n")
+    print("allowed" if any(grants(s, arg("--action-names"), arg("--resource-arns"), ctx) for s in doc["Statement"])
+          else "implicitDeny")
 elif cmd == "iam delete-role": state.pop("role", None); save()
 elif cmd == "logs create-log-group":
     if state.get("log"): gone("ResourceAlreadyExistsException")
@@ -163,7 +190,11 @@ def test_the_role_may_read_and_write_only_its_own_item(fake):
                               "ecs:DescribeTasks", "ecs:GetTaskProtection", "ssm:GetParameter", "kms:Decrypt",
                               "logs:CreateLogStream", "logs:PutLogEvents"])
     assert all(s["Effect"] == "Allow" for s in statements.values())
-    assert statements["OwnItem"]["Resource"] == f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
+    table = f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
+    assert statements["ReadOwnItem"]["Resource"] == statements["WriteOwnRecord"]["Resource"] == table
+    assert statements["ReadOwnItem"]["Condition"]["ForAllValues:StringEquals"] == {"dynamodb:LeadingKeys": ["app"]}
+    assert statements["WriteOwnRecord"]["Condition"]["ForAllValues:StringEquals"] == {
+        "dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]}
     assert statements["ReadService"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:service/testrobin/testrobin"
     assert statements["ListTasks"]["Condition"] == {"ArnEquals": {"ecs:cluster": f"arn:aws:ecs:us-east-2:{ACCOUNT}:cluster/testrobin"}}
     assert statements["ReadTasks"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/*"
@@ -172,6 +203,30 @@ def test_the_role_may_read_and_write_only_its_own_item(fake):
     assert statements["DecryptCredential"]["Condition"] == {"StringEquals": {
         "kms:ViaService": "ssm.us-east-2.amazonaws.com", "kms:EncryptionContext:PARAMETER_ARN": param}}
     assert statements["OwnLog"]["Resource"] == f"arn:aws:logs:us-east-2:{ACCOUNT}:log-group:/aws/lambda/testrobin-lifecycle:*"
+
+
+def test_the_simulator_proves_the_item_record_and_credential_boundary(fake):
+    r = run(fake)
+    assert r.returncode == 0 and "proved with IAM's simulator" in r.stdout
+    asked = [json.loads(line) for line in (fake / "simulated.jsonl").read_text().splitlines()]
+    actions = {(action, json.dumps(ctx, sort_keys=True)) for action, _, ctx in asked}
+    assert ("dynamodb:UpdateItem", json.dumps({"dynamodb:Attributes": ["state"], "dynamodb:LeadingKeys": ["app"]},
+                                              sort_keys=True)) in actions
+    assert ("dynamodb:GetItem", json.dumps({"dynamodb:LeadingKeys": ["other"]}, sort_keys=True)) in actions
+    assert {"dynamodb:PutItem", "ecs:UpdateService", "kms:Decrypt", "ssm:GetParameter"} <= {a for a, _ in actions}
+
+
+def test_a_policy_that_reads_back_different_stops_before_the_function(fake):
+    r = run(fake, FAKE_TAMPER="1")
+    assert r.returncode != 0 and "not the one just set" in r.stderr
+    assert "lambda create-function" not in names(calls(fake))
+
+
+@pytest.mark.parametrize("broken", ["FAKE_SIM_ALLOW", "FAKE_SIM_FAIL"])
+def test_a_simulator_that_allows_everything_or_fails_never_counts_as_a_proof(fake, broken):
+    r = run(fake, LIFECYCLE_TRIES="2", **{broken: "1"})
+    assert r.returncode != 0 and "IAM's simulator does not show" in r.stderr
+    assert "lambda create-function" not in names(calls(fake))
 
 
 def test_the_function_gets_every_setting_the_reconciler_requires(fake):
