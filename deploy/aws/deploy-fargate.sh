@@ -101,7 +101,9 @@ provider_key() {  # $1 the variable's name, $2 the provider
     *) die "$1=$2 is not a provider TestRobin knows (openai, anthropic, dashscope, redpill, moonshot, platform)" ;;
   esac
 }
-SECRET_NAMES=(DATABASE_URL RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY)
+# REQ-597 clause 2 as clarified 2026-11-10: the CloudFront origin secret too, which the app checks on every
+# request so that only TestRobin's own distribution reaches it (REQ-594 clause 6, backend/origin_guard.py).
+SECRET_NAMES=(DATABASE_URL RUNROBIN_JWT_SECRET RUNROBIN_SEED_PASSWORD OPENAI_API_KEY EDGE_ORIGIN_SECRET)
 PROVIDER_KEY=$(provider_key AGENT_PROVIDER "$AGENT_PROVIDER") || exit 1
 [ "$PROVIDER_KEY" = OPENAI_API_KEY ] || SECRET_NAMES+=("$PROVIDER_KEY")
 if [ -n "${COMPILE_PROVIDER:-}" ]; then
@@ -202,6 +204,15 @@ else echo "MCP: off (no /${PROJECT}/TESTROBIN_MCP_SECRET in SSM)"; fi
 if has TESTROBIN_A2A_KEY; then echo "A2A: on (key /${PROJECT}/TESTROBIN_A2A_KEY)"
 else echo "A2A: off (no /${PROJECT}/TESTROBIN_A2A_KEY in SSM)"; fi
 # --- end MCP and A2A settings ---
+# REQ-594 phase 2 step 2: the load balancer's health checks come from inside the VPC and carry no origin
+# header; the app exempts exactly those (GET /health on 8080 from these ranges), so it is given the VPC's ranges.
+VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
+need "$VPC" "default VPC"
+# shellcheck disable=SC2016  # the backticks are JMESPath literals
+VPC_CIDRS=$(aws ec2 describe-vpcs --vpc-ids "$VPC" --region "$REGION" \
+  --query 'Vpcs[0].CidrBlockAssociationSet[?CidrBlockState.State==`associated`].CidrBlock' --output text | tr '\t' ',')
+[[ "$VPC_CIDRS" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+(,[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+)*$ ]] \
+  || die "could not read the VPC's address ranges (got '${VPC_CIDRS}')"
 SECRETS_JSON=""  # REQ-597 clause 2: the task's secrets are exactly SECRET_NAMES, then the MCP and A2A ones
 for n in "${SECRET_NAMES[@]}"; do
   SECRETS_JSON="${SECRETS_JSON:+${SECRETS_JSON},}
@@ -234,6 +245,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "PYTHONUNBUFFERED", "value": "1"},
       {"name": "PYTHONIOENCODING", "value": "utf-8"},
       {"name": "TESTROBIN_ENV", "value": "production"},
+      {"name": "TESTROBIN_INTERNAL_CIDRS", "value": "${VPC_CIDRS}"},
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
       {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}
     ],
@@ -251,8 +263,6 @@ need "$TD_ARN" "task definition registration failed"
 echo "task def: $TD_ARN"
 
 echo "### resolve infra IDs ###"
-VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
-need "$VPC" "default VPC"
 # The task runs only in the load balancer's own subnets: the ALB does not route to a
 # target in an availability zone it is not enabled for, so a task placed elsewhere
 # would be unreachable. This also lets the ALB use two zones instead of three.
