@@ -18,8 +18,10 @@
 # The origin secret never appears on a command line: it goes through files only.
 # The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
 # finds: the wake function's URL found, the route is in; "not found", it is out and the run says so; any other answer
-# stops the run before it changes anything. After every deployment the configuration is read back and must hold
-# everything the template asked for.
+# stops the run before it changes anything. The script manages the distribution's whole configuration from its
+# template: before any change, a build stops unless the live configuration is exactly what the template builds for its
+# own values, so a configuration made elsewhere is never overwritten; after every deployment the configuration is read
+# back and must hold everything the template asked for.
 set -euo pipefail
 REGION=us-east-2
 EDGE_REGION=us-east-1   # CloudFront's certificate, its web ACL and their logs live here
@@ -241,6 +243,16 @@ wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when t
     cat "$WORK/wake.err" >&2
     die "could not tell whether the wake function's URL exists; nothing was changed"
   fi
+}
+
+drift_check() {  # before any change: an existing distribution holds only what this script manages
+  local id
+  read -r id _ <<< "$(dist)"
+  [ "${id:-None}" != None ] || return 0
+  aws cloudfront get-distribution-config --id "$id" --query DistributionConfig --output json > "$WORK/before.json" \
+    || die "could not read the distribution's configuration; nothing was changed"
+  "${PY[@]}" managed "$WORK/before.json" \
+    || die "nothing was changed: bring the distribution back to what make setup-edge builds, or change the template first"
 }
 
 wake_access() {  # sets OAC_ID: the origin access control that signs every request to the wake function, made once
@@ -498,6 +510,7 @@ case "$MODE" in
   build)
     RULES_MODE=$(current_mode) || exit 1
     wake_lookup
+    drift_check
     build "$RULES_MODE"
     echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
     ;;
@@ -510,6 +523,7 @@ case "$MODE" in
   switch)
     RULES_MODE=$(current_mode) || exit 1
     wake_lookup
+    drift_check
     build "$RULES_MODE"
     point "$D_DOMAIN" "$CF_ZONE"
     echo "${DOMAIN} points at ${D_DOMAIN}; waiting for this machine to reach it through CloudFront"

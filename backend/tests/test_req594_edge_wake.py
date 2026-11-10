@@ -145,3 +145,44 @@ def test_status_shows_the_route(tmp_path):
     before = len(_changes(d))
     r = _run(d, "--status")
     assert r.returncode == 0 and "wake route: testrobin-wake" in r.stdout and len(_changes(d)) == before
+
+
+# --- a build never overwrites configuration made elsewhere ---------------------------
+
+def _root_object(c):
+    c["DefaultRootObject"] = "existing.html"
+
+
+def _assets_route(c):
+    c["Origins"]["Items"].append({"Id": "assets", "DomainName": "assets.example.com", "OriginPath": ""})
+    c["Origins"]["Quantity"] = len(c["Origins"]["Items"])
+    c["CacheBehaviors"] = {"Quantity": 1, "Items": [{"PathPattern": "/assets/*", "TargetOriginId": "assets"}]}
+
+
+def _headers_policy(c):
+    c["DefaultCacheBehavior"]["ResponseHeadersPolicyId"] = "rhp-made-elsewhere"
+
+
+@pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy])
+@pytest.mark.parametrize("routed", [False, True])
+def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change, routed):
+    d = with_wake(tmp_path) if routed else _world(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    change(s["dist"]["config"])
+    (d / "state.json").write_text(json.dumps(s))
+    before, config = len(_changes(d)), copy.deepcopy(s["dist"]["config"])
+    r = _run(d)
+    assert r.returncode != 0 and "does not manage" in r.stderr and "nothing was changed" in r.stderr
+    assert _changes(d)[before:] == [] and _state(d)["dist"]["config"] == config
+    assert SECRET not in r.stdout + r.stderr
+
+
+def test_what_the_template_builds_is_managed_with_awss_additions_and_without_or_with_the_route(tmp_path):
+    for config in configs(tmp_path):
+        live = copy.deepcopy(config)
+        live["DefaultCacheBehavior"]["TrustedSigners"] = {"Enabled": False, "Quantity": 0}
+        live["DefaultCacheBehavior"]["ResponseHeadersPolicyId"] = ""
+        live["Staging"] = False
+        (tmp_path / "live.json").write_text(json.dumps(live))
+        assert helper("managed", str(tmp_path / "live.json")).strip() == "the distribution holds only what this script manages"

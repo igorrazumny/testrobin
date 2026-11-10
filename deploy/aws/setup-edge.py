@@ -11,6 +11,9 @@ taken as an argument, so it stays out of every process list.
                                  URL host and its origin access control, the /_wake* route too (REQ-594 step 3)
   holds WANT_FILE LIVE_FILE      exit 0 when the live config holds everything WANT asks for; else the paths that
                                  differ, never a value (a config carries the origin secret)
+  managed LIVE_FILE              exit 0 when the live config is exactly what the template builds for its own values
+                                 (AWS's additions and orders allowed); else the paths of what this script does not
+                                 manage, so a build never overwrites a configuration made elsewhere
   conditions SECRET_FILE         the listener rule's condition: the origin header with the secret
   forward TG                     a listener action that forwards to target group TG
   deny                           the listener's default action once locked: a plain 403
@@ -154,6 +157,11 @@ def wake_route(host, oac_id):
 
 
 def distribution(ref, alb, cert, acl, secret_file, wake_host=None, oac_id=None):
+    return template(ref, alb, cert, acl, secret(secret_file), wake_host, oac_id)
+
+
+def template(ref, alb, cert, acl, origin_value, wake_host=None, oac_id=None):
+    """The distribution's whole configuration; the origin header's value is given, already checked."""
     methods = METHODS
     config = {
         "CallerReference": ref,
@@ -162,7 +170,7 @@ def distribution(ref, alb, cert, acl, secret_file, wake_host=None, oac_id=None):
         "Aliases": {"Quantity": 1, "Items": [DOMAIN]},
         "Origins": {"Quantity": 1, "Items": [{
             "Id": ORIGIN_ID, "DomainName": alb, "OriginPath": "",
-            "CustomHeaders": {"Quantity": 1, "Items": [{"HeaderName": HEADER, "HeaderValue": secret(secret_file)}]},
+            "CustomHeaders": {"Quantity": 1, "Items": [{"HeaderName": HEADER, "HeaderValue": origin_value}]},
             "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "https-only",
                                    "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
                                    "OriginReadTimeout": ORIGIN_READ_TIMEOUT, "OriginKeepaliveTimeout": 5},
@@ -209,6 +217,40 @@ def differences(want, live, path="config"):
             return [] if set(map(json.dumps, want)) <= set(map(json.dumps, live)) else [path]
         return [f"{path}[{i}]" for i, w in enumerate(want) if not any(not differences(w, x) for x in live)]
     return [] if want == live else [path]
+
+
+# Settings the template leaves out, which a rebuild would reset: in a managed distribution they are unset.
+UNSET_OPTIONAL = (("DefaultCacheBehavior", "ResponseHeadersPolicyId"), ("DefaultCacheBehavior", "RealtimeLogConfigArn"),
+                  ("ContinuousDeploymentPolicyId",), ("Staging",), ("OriginGroups", "Quantity"))
+
+
+def managed(live_file):
+    """Before a build changes anything: the live config must be what the template builds for the live config's own
+    values (its load balancer, certificate, web ACL, origin header and, when present, its wake route), or the build
+    would overwrite something made elsewhere. Paths only, never a value."""
+    live = load(live_file)
+    origins = {o.get("Id"): o for o in (live.get("Origins") or {}).get("Items") or []}
+    alb, wake = origins.get(ORIGIN_ID) or {}, origins.get(WAKE_ORIGIN_ID)
+    headers = {h.get("HeaderName"): h.get("HeaderValue") for h in (alb.get("CustomHeaders") or {}).get("Items") or []}
+    found = []
+    if wake is not None and not (WAKE_HOST.fullmatch(wake.get("DomainName") or "")
+                                 and re.fullmatch(r"[A-Z0-9]+", wake.get("OriginAccessControlId") or "")):
+        found.append(f"config.Origins[{WAKE_ORIGIN_ID}]")
+        wake = None
+    want = template("", alb.get("DomainName") or "", (live.get("ViewerCertificate") or {}).get("ACMCertificateArn") or "",
+                    live.get("WebACLId") or "", headers.get(HEADER) or "",
+                    wake.get("DomainName") if wake else None, wake.get("OriginAccessControlId") if wake else None)
+    want.pop("CallerReference", None)
+    found += differences(want, live)
+    for path in UNSET_OPTIONAL:
+        value = live
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        if value not in (None, "", False, 0):
+            found.append("config." + ".".join(path))
+    if found:
+        sys.exit("the distribution holds configuration this script does not manage: " + ", ".join(found[:8]))
+    return "the distribution holds only what this script manages"
 
 
 def holds(want_file, live_file):
@@ -311,6 +353,8 @@ def main(cmd, *args):
         print(digest(*args))
     elif cmd == "holds":
         print(holds(*args))
+    elif cmd == "managed":
+        print(managed(*args))
     else:
         sys.exit("unknown command: %s" % cmd)
 
