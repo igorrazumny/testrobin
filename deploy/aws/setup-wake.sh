@@ -19,7 +19,7 @@ TABLE=testrobin-lifecycle    # the lifecycle item's table (make setup-lifecycle)
 RECONCILER=testrobin-lifecycle
 DOMAIN=app.testrobin.ai
 MODE=dry-run
-TIMEOUT=10                   # seconds; the function's DynamoDB client gives up well before (A3)
+TIMEOUT=10                   # seconds; at least wake.py's BUDGET_SECONDS plus MARGIN_SECONDS 
 CAP=5                        # the wake function's concurrent runs at most, once the account allows a reservation (A1)
 RETENTION=14                 # days of the function's log
 TRIES="${WAKE_TRIES:-12}"    # a new role takes a few seconds before Lambda may assume it
@@ -30,7 +30,6 @@ EDGE="${WAKE_EDGE_SCRIPT:-$HERE/setup-edge.sh}"   # the tests give a stand-in he
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
-exists() { "$@" >/dev/null 2>&1; }
 
 ACTION=setup
 [ $# -le 1 ] || die "too many arguments (usage: setup-wake.sh [--status|--remove])"
@@ -52,6 +51,17 @@ need "$ACCOUNT" "AWS account id"
 TABLE_ARN="arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${TABLE}"
 LOG_GROUP="/aws/lambda/${NAME}"
 
+# Whether a resource exists: only the service's explicit not-found answer means absent; any other failure of the read
+# (denied, throttled, unreachable) is unknown and never taken for absence.
+present() {  # $1 = what it is, then the read: 0 present, 1 absent, 2 unknown (the error is printed)
+  local what=$1
+  shift
+  if "$@" >/dev/null 2>"$WORK/read.err"; then return 0; fi
+  if grep -q -e ResourceNotFoundException -e NoSuchEntity "$WORK/read.err"; then return 1; fi
+  echo "could not tell whether ${what} exists: $(head -c 300 "$WORK/read.err" | tr '\n' ' ')" >&2
+  return 2
+}
+
 sha() { python3 -I -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }
 concurrency() {  # the account's concurrent executions: "<limit> <unreserved>"
   aws lambda get-account-settings --region "$REGION" \
@@ -63,7 +73,8 @@ dist_arn() {
 }
 
 if [ "$ACTION" = status ]; then
-  if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+  rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+  if [ "$rc" = 0 ]; then
     echo "function:    $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" \
       --query '[State,Environment.Variables.WAKE_MODE]' --output text)"
     echo "url:         $(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" \
@@ -81,8 +92,10 @@ print(hashlib.sha256(zipfile.ZipFile(sys.argv[1]).read("index.html")).hexdigest(
     COMMITTED=$(sha "$PAGE")
     echo "page:        bundled ${BUNDLED}, committed ${COMMITTED}"
     [ "$BUNDLED" = "$COMMITTED" ] || echo "             the bundled page differs: run make setup-wake again (A5)"
-  else
+  elif [ "$rc" = 1 ]; then
     echo "function:    missing"
+  else
+    echo "function:    unreadable (see above)"
   fi
   read -r LIMIT UNRESERVED <<< "$(concurrency)"
   echo "concurrency: the account's ${LIMIT}, unreserved ${UNRESERVED}"
@@ -92,19 +105,27 @@ fi
 if [ "$ACTION" = remove ]; then
   # The route goes first, and the distribution is deployed without it, before its origin can disappear.
   bash "$EDGE" --without-wake || die "the /_wake* route could not be taken out first; nothing of the function was removed"
-  if exists aws lambda get-function-url-config --function-name "$NAME" --region "$REGION"; then
-    aws lambda delete-function-url-config --function-name "$NAME" --region "$REGION"
-    echo "url removed"
-  fi
-  if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
-    aws lambda delete-function --function-name "$NAME" --region "$REGION"
-    echo "function removed"
-  fi
-  if exists aws iam get-role --role-name "$NAME"; then
-    aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
-    aws iam delete-role --role-name "$NAME"
-    echo "role removed"
-  fi
+  unknown=()
+  rc=0; present "the function's URL" aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" || rc=$?
+  case "$rc" in
+    0) aws lambda delete-function-url-config --function-name "$NAME" --region "$REGION"; echo "url removed" ;;
+    1) echo "url: none" ;;
+    *) unknown+=("the URL") ;;
+  esac
+  rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+  case "$rc" in
+    0) aws lambda delete-function --function-name "$NAME" --region "$REGION"; echo "function removed" ;;
+    1) echo "function: none" ;;
+    *) unknown+=("the function") ;;
+  esac
+  rc=0; present "the role" aws iam get-role --role-name "$NAME" || rc=$?
+  case "$rc" in
+    0) aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
+       aws iam delete-role --role-name "$NAME"; echo "role removed" ;;
+    1) echo "role: none" ;;
+    *) unknown+=("the role") ;;
+  esac
+  [ "${#unknown[@]}" -eq 0 ] || die "removal incomplete: could not tell whether ${unknown[*]} still exist; run it again"
   echo "kept: the log ${LOG_GROUP}"
   exit 0
 fi
@@ -112,8 +133,9 @@ fi
 echo "### what the function needs ###"
 DIST_ARN=$(dist_arn) || die "could not read the CloudFront distributions"
 need "$DIST_ARN" "the distribution for ${DOMAIN} (make setup-edge first)"
-exists aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" \
-  || die "the lifecycle table ${TABLE} is missing (make setup-lifecycle first)"
+rc=0; present "the lifecycle table" aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" || rc=$?
+[ "$rc" != 1 ] || die "the lifecycle table ${TABLE} is missing (make setup-lifecycle first)"
+[ "$rc" = 0 ] || die "could not read the lifecycle table ${TABLE}"
 echo "distribution ${DIST_ARN##*/}, table ${TABLE}"
 
 echo "### the function's role (${NAME}) ###"
@@ -129,7 +151,9 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
-if exists aws iam get-role --role-name "$NAME"; then
+rc=0; present "the role" aws iam get-role --role-name "$NAME" || rc=$?
+[ "$rc" != 2 ] || die "could not read the role ${NAME}; nothing was changed"
+if [ "$rc" = 0 ]; then
   echo "present"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
@@ -192,7 +216,9 @@ aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/de
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
 SETTINGS=(--runtime python3.13 --handler wake.handler --role "$ROLE_ARN" --timeout "$TIMEOUT" --memory-size 128
           --environment "file://${WORK}/env.json")
-if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+[ "$rc" != 2 ] || die "could not read the function ${NAME}"
+if [ "$rc" = 0 ]; then
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/wake.zip" --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
   aws lambda update-function-configuration --function-name "$NAME" "${SETTINGS[@]}" --region "$REGION" >/dev/null

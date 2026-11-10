@@ -41,6 +41,8 @@ def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+if cmd in os.environ.get("FAKE_READ_FAIL", "").split(","):   # a read denied or unreachable, never "not found"
+    gone("An error occurred (AccessDeniedException) when calling the operation: denied")
 if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "cloudfront list-distributions": print("None" if os.environ.get("FAKE_NO_DIST") else os.environ["FAKE_DIST"])
 elif cmd == "dynamodb describe-table":
@@ -312,6 +314,37 @@ def test_remove_deletes_nothing_when_the_route_cannot_be_taken_out(fake):
     r = run(fake, "--remove", FAKE_EDGE_STATUS="1")
     assert r.returncode != 0 and "nothing of the function was removed" in r.stderr
     assert not any(n.startswith(("lambda delete", "iam delete")) for n in names(calls(fake)[before:]))
+
+
+READS = {"lambda get-function-url-config": "url", "lambda get-function": "function", "iam get-role": "role"}
+
+
+@pytest.mark.parametrize("failing", [["lambda get-function-url-config"], ["lambda get-function"], ["iam get-role"],
+                                     sorted(READS)])
+def test_a_failed_read_during_removal_is_never_taken_for_absence(fake, failing):
+    """Only the service's explicit not-found means absent. A read that fails otherwise
+    leaves that resource in place, the others are removed, and the removal ends incomplete and non-zero."""
+    assert run(fake).returncode == 0
+    r = run(fake, "--remove", FAKE_READ_FAIL=",".join(failing))
+    assert r.returncode != 0 and "removal incomplete: could not tell whether" in r.stderr
+    left = state(fake)
+    for read, key in READS.items():
+        assert bool(left.get(key)) == (read in failing), (read, failing)
+    assert r.stderr.count("could not tell whether") == len(failing) + 1   # each read named, and the summary
+
+
+def test_status_says_unreadable_not_missing_when_the_read_fails(fake):
+    assert run(fake).returncode == 0
+    r = run(fake, "--status", FAKE_READ_FAIL="lambda get-function")
+    assert r.returncode == 0 and "function:    unreadable" in r.stdout and "missing" not in r.stdout
+
+
+@pytest.mark.parametrize("read, said", [("iam get-role", "could not read the role"),
+                                        ("dynamodb describe-table", "could not read the lifecycle table")])
+def test_a_failed_read_in_the_setup_stops_it_without_creating_anything(fake, read, said):
+    r = run(fake, FAKE_READ_FAIL=read)
+    assert r.returncode != 0 and said in r.stderr and "missing" not in r.stderr
+    assert not {"iam create-role", "lambda create-function"} & set(names(calls(fake)))
 
 
 def test_an_unknown_argument_stops_before_any_aws_call(fake):
