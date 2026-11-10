@@ -250,12 +250,23 @@ wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when t
   fi
 }
 
-drift_check() {  # before any change: an existing distribution holds only what this script manages
+drift_check() {  # before any change: an existing distribution holds only what this script manages.
+  # Sets CHECKED (the distribution's line, or None) and CHECKED_ETAG; the update binds to both:
+  # a failed or empty listing is never taken for "no distribution", and the configuration checked is
+  # the one the update replaces, by its ETag.
   local id
-  read -r id _ <<< "$(dist)"
-  [ "${id:-None}" != None ] || return 0
-  aws cloudfront get-distribution-config --id "$id" --query DistributionConfig --output json > "$WORK/before.json" \
+  CHECKED=$(dist) || die "could not read the CloudFront distributions; nothing was changed"
+  read -r id _ <<< "$CHECKED"
+  [ -n "${id:-}" ] || die "the CloudFront distributions' answer was empty; nothing was changed"
+  CHECKED_ETAG=""
+  [ "$id" != None ] || return 0   # AWS's explicit answer: no distribution carries the domain yet
+  aws cloudfront get-distribution-config --id "$id" --output json > "$WORK/checked.json" \
     || die "could not read the distribution's configuration; nothing was changed"
+  CHECKED_ETAG=$(python3 -I -c 'import json, sys
+answer = json.load(open(sys.argv[1]))
+json.dump(answer["DistributionConfig"], open(sys.argv[2], "w"))
+print(answer["ETag"])' "$WORK/checked.json" "$WORK/before.json") || die "the distribution's configuration is unreadable; nothing was changed"
+  need "$CHECKED_ETAG" "the distribution's ETag"
   "${PY[@]}" managed "$WORK/before.json" \
     || die "nothing was changed: bring the distribution back to what make setup-edge builds, or change the template first"
 }
@@ -281,12 +292,12 @@ wake_access_gone() {  # after the distribution is deployed without the route, it
   echo "the wake function's origin access control deleted"
 }
 
-distribution() {  # leaves D_ID D_ARN D_DOMAIN
-  local ref etag want
-  read -r D_ID D_ARN D_DOMAIN _ <<< "$(dist)"
+distribution() {  # leaves D_ID D_ARN D_DOMAIN; works on the distribution drift_check read, by its ETag
+  local ref want
+  read -r D_ID D_ARN D_DOMAIN _ <<< "$CHECKED"
   ref="${NAME}-$(date -u +%Y%m%dT%H%M%S)"  # a new distribution's reference must be new
   if [ "${D_ID:-None}" != None ]; then
-    ref=$(aws cloudfront get-distribution-config --id "$D_ID" --query DistributionConfig.CallerReference --output text)
+    ref=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["CallerReference"])' "$WORK/before.json")
   fi
   OAC_ID=""
   [ -z "${WAKE_HOST:-}" ] || wake_access
@@ -296,9 +307,13 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN
     read -r D_ID D_ARN D_DOMAIN <<< "$(aws cloudfront create-distribution --distribution-config "file://$WORK/dist.json" \
       --query 'Distribution.[Id,ARN,DomainName]' --output text)"
   elif [ "$(dist_tag "$D_ARN" testrobin:config)" != "$want" ]; then
-    etag=$(aws cloudfront get-distribution-config --id "$D_ID" --query ETag --output text)
-    aws cloudfront update-distribution --id "$D_ID" --if-match "$etag" \
-      --distribution-config "file://$WORK/dist.json" >/dev/null
+    # The ETag of the configuration drift_check read: a change made since then makes CloudFront refuse the update,
+    # and it is never overwritten.
+    aws cloudfront update-distribution --id "$D_ID" --if-match "$CHECKED_ETAG" \
+      --distribution-config "file://$WORK/dist.json" >/dev/null 2>"$WORK/update.err" || {
+      cat "$WORK/update.err" >&2
+      die "the distribution was not updated: it changed after it was checked, or the update failed; nothing of it was overwritten. Run make setup-edge again"
+    }
   fi
   aws cloudfront tag-resource --resource "$D_ARN" --tags "Items=[{Key=testrobin:config,Value=$want}]"
   echo "waiting for CloudFront to deploy ${D_ID} (several minutes)"

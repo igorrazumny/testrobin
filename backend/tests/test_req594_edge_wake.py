@@ -222,7 +222,24 @@ def _comment(c):   # A comment changed in the console
     c["Comment"] = "changed in the console"
 
 
-@pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy, _comment])
+def _key_groups(c):   # Signed URLs turned on, a setting the template never sends
+    c["DefaultCacheBehavior"]["TrustedKeyGroups"] = {"Enabled": True, "Quantity": 1, "Items": ["kg-made-elsewhere"]}
+
+
+def _grpc(c):
+    c["DefaultCacheBehavior"]["GrpcConfig"] = {"Enabled": True}
+
+
+def _unknown_field(c):
+    c["AnycastIpListId"] = "ip-list-made-elsewhere"
+
+
+def _other_certificate(c):
+    c["ViewerCertificate"]["Certificate"] = "arn:other-certificate"
+
+
+@pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy, _comment, _key_groups, _grpc,
+                                    _unknown_field, _other_certificate])
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change, routed):
     d = with_wake(tmp_path) if routed else _world(tmp_path)
@@ -237,11 +254,63 @@ def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change,
     assert SECRET not in r.stdout + r.stderr
 
 
+def aws_adds(config):
+    """What AWS added to the live distribution on 2026-11-10, everywhere it adds it (setup-edge.py's AWS_ADDS)."""
+    live = copy.deepcopy(config)
+    off = {"TrustedSigners": {"Enabled": False, "Quantity": 0}, "TrustedKeyGroups": {"Enabled": False, "Quantity": 0},
+           "GrpcConfig": {"Enabled": False}}
+    for behaviour in [live["DefaultCacheBehavior"]] + live["CacheBehaviors"].get("Items", []):
+        behaviour.update(copy.deepcopy(off))
+        behaviour["AllowedMethods"]["Items"].reverse()
+    live["Origins"]["Items"][0]["OriginAccessControlId"] = ""
+    live["ViewerCertificate"].update(Certificate=live["ViewerCertificate"]["ACMCertificateArn"], CertificateSource="acm")
+    live.update(OriginGroups={"Quantity": 0}, ContinuousDeploymentPolicyId="", Staging=False)
+    return live
+
+
 def test_what_the_template_builds_is_managed_with_awss_additions_and_without_or_with_the_route(tmp_path):
     for config in configs(tmp_path):
-        live = copy.deepcopy(config)
-        live["DefaultCacheBehavior"]["TrustedSigners"] = {"Enabled": False, "Quantity": 0}
+        live = aws_adds(config)
         live["DefaultCacheBehavior"]["ResponseHeadersPolicyId"] = ""
-        live["Staging"] = False
         (tmp_path / "live.json").write_text(json.dumps(live))
         assert helper("managed", str(tmp_path / "live.json")).strip() == "the distribution holds only what this script manages"
+
+
+def test_a_setting_made_elsewhere_in_the_wake_behaviour_stops_the_build(tmp_path):
+    """AWS's additions are accepted only with their default, in every cache behaviour."""
+    _, routed = configs(tmp_path)
+    live = aws_adds(routed)
+    live["CacheBehaviors"]["Items"][0]["TrustedKeyGroups"] = {"Enabled": True, "Quantity": 1, "Items": ["kg-1"]}
+    (tmp_path / "live.json").write_text(json.dumps(live))
+    out = subprocess.run(["python3", "-I", str(HELPER), "managed", str(tmp_path / "live.json")], capture_output=True,
+                         text=True)
+    assert out.returncode != 0 and "config.CacheBehaviors.Items[0].TrustedKeyGroups" in out.stderr
+
+
+@pytest.mark.parametrize("args", [(), ("--switch",), ("--without-wake",)])
+def test_a_failed_listing_of_distributions_is_never_taken_for_none(tmp_path, args):
+    """The listing throttled once, then answering, used to let a build skip the check and
+    reset a root object made elsewhere. A failed listing stops the run before any change, in every mode that builds."""
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    s["dist"]["config"]["DefaultRootObject"] = "existing.html"
+    s["wake_url"] = f"https://{HOST}/"
+    (d / "state.json").write_text(json.dumps(s))
+    before = len(_changes(d))
+    r = _run(d, *args, FAKE_FAIL_ONCE="cloudfront list-distributions")
+    assert r.returncode != 0 and "could not read the CloudFront distributions; nothing was changed" in r.stderr
+    assert _changes(d)[before:] == [] and _state(d)["dist"]["config"]["DefaultRootObject"] == "existing.html"
+
+
+def test_a_change_made_after_the_check_is_never_overwritten(tmp_path):
+    """The update carries the ETag of the configuration checked, so a change made in
+    between makes CloudFront refuse it, and the change stays."""
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    s["wake_url"] = f"https://{HOST}/"   # the route goes in, so the build updates the distribution
+    (d / "state.json").write_text(json.dumps(s))
+    r = _run(d, FAKE_CONCURRENT="1")
+    assert r.returncode != 0 and "it changed after it was checked" in r.stderr
+    assert _state(d)["dist"]["config"]["DefaultRootObject"] == "concurrent.html"

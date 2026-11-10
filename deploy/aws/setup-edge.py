@@ -219,15 +219,53 @@ def differences(want, live, path="config"):
     return [] if want == live else [path]
 
 
-# Settings the template leaves out, which a rebuild would reset: in a managed distribution they are unset.
-UNSET_OPTIONAL = (("DefaultCacheBehavior", "ResponseHeadersPolicyId"), ("DefaultCacheBehavior", "RealtimeLogConfigArn"),
-                  ("ContinuousDeploymentPolicyId",), ("Staging",), ("OriginGroups", "Quantity"))
+# What AWS itself adds to a configuration this script builds, with the only value accepted for each, by where it
+# occurs (read from distribution EXAMPLEDIST001 on 2026-11-10). Anything else the template does not set, or one of
+# these with another value, is configuration made elsewhere: TrustedKeyGroups turned on, for example, makes CloudFront
+# check signed URLs. A field AWS adds later stops every build until it is listed here.
+AWS_ADDS = {
+    "config": {"OriginGroups": {"Quantity": 0}, "ContinuousDeploymentPolicyId": "", "Staging": False},
+    "certificate": {"CertificateSource": "acm"},   # and Certificate, equal to ACMCertificateArn
+    "behaviour": {"TrustedSigners": {"Enabled": False, "Quantity": 0}, "TrustedKeyGroups": {"Enabled": False, "Quantity": 0},
+                  "GrpcConfig": {"Enabled": False}, "ResponseHeadersPolicyId": "", "RealtimeLogConfigArn": ""},
+    "origin": {"OriginAccessControlId": ""},
+}
+_INSIDE = {("config", "DefaultCacheBehavior"): "behaviour", ("config", "ViewerCertificate"): "certificate",
+           ("config", "Origins"): "origins", ("config", "CacheBehaviors"): "behaviours",
+           ("origins", "Items"): "origin", ("behaviours", "Items"): "behaviour"}   # a list's kind is its items' kind
+_IDENTITY = ("Id", "PathPattern", "HeaderName")   # how an item of a list is matched with the template's
+
+
+def made_elsewhere(want, live, path="config", kind="config"):
+    """The paths of what `live` holds beyond `want` and AWS's own additions, wherever it occurs; with differences(),
+    which finds what `want` misses, the two configurations must be the same but for AWS_ADDS and order."""
+    found = []
+    if isinstance(want, dict) and isinstance(live, dict):
+        adds = dict(AWS_ADDS.get(kind, {}))
+        if kind == "certificate":
+            adds["Certificate"] = want.get("ACMCertificateArn")
+        for key, value in live.items():
+            if key in want:
+                found += made_elsewhere(want[key], value, f"{path}.{key}", _INSIDE.get((kind, key), "other"))
+            elif key not in adds or value != adds[key]:
+                found.append(f"{path}.{key}")
+    elif isinstance(want, list) and isinstance(live, list):
+        for i, item in enumerate(live):
+            if not isinstance(item, dict):
+                continue   # a plain value: differences() compares the lists
+            ident = next((k for k in _IDENTITY if k in item), None)
+            match = next((w for w in want if isinstance(w, dict) and ident and w.get(ident) == item.get(ident)), None)
+            if match is None:
+                found.append(f"{path}[{i}]")
+            else:
+                found += made_elsewhere(match, item, f"{path}[{i}]", kind)
+    return found
 
 
 def managed(live_file):
     """Before a build changes anything: the live config must be what the template builds for the live config's own
-    values (its load balancer, certificate, web ACL, origin header and, when present, its wake route), or the build
-    would overwrite something made elsewhere. Paths only, never a value."""
+    values (its load balancer, certificate, web ACL, origin header and, when present, its wake route), but for AWS's
+    own additions, or the build would overwrite something made elsewhere. Paths only, never a value."""
     live = load(live_file)
     origins = {o.get("Id"): o for o in (live.get("Origins") or {}).get("Items") or []}
     alb, wake = origins.get(ORIGIN_ID) or {}, origins.get(WAKE_ORIGIN_ID)
@@ -241,13 +279,10 @@ def managed(live_file):
                     live.get("WebACLId") or "", headers.get(HEADER) or "",
                     wake.get("DomainName") if wake else None, wake.get("OriginAccessControlId") if wake else None)
     want.pop("CallerReference", None)
+    live = dict(live)
+    live.pop("CallerReference", None)
     found += differences(want, live)
-    for path in UNSET_OPTIONAL:
-        value = live
-        for key in path:
-            value = value.get(key) if isinstance(value, dict) else None
-        if value not in (None, "", False, 0):
-            found.append("config." + ".".join(path))
+    found += made_elsewhere(want, live)
     if found:
         sys.exit("the distribution holds configuration this script does not manage: " + ", ".join(found[:8]))
     return "the distribution holds only what this script manages"

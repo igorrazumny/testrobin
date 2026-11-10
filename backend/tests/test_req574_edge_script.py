@@ -102,11 +102,12 @@ elif cmd in ("logs create-delivery", "logs update-delivery-configuration"):
 elif cmd == "cloudfront list-distributions":
     d = S["dist"]; out(d["id"], d["arn"], d["domain"], "Deployed") if d else out(None)
 elif cmd == "cloudfront get-distribution-config":
-    if q == "DistributionConfig": print(json.dumps(S["dist"]["config"]))   # read back after each deployment
+    if not q: print(json.dumps({"ETag": S["dist"].get("etag", "E-TAG"), "DistributionConfig": S["dist"]["config"]}))
+    elif q == "DistributionConfig": print(json.dumps(S["dist"]["config"]))   # read back after each deployment
     elif "CacheBehaviors" in q:
         out(next((b["TargetOriginId"] for b in S["dist"]["config"]["CacheBehaviors"].get("Items", [])
                   if b["PathPattern"] == "/_wake*"), None))
-    else: out(S["dist"]["ref"] if "CallerReference" in q else "E-TAG")
+    else: out(S["dist"]["ref"] if "CallerReference" in q else S["dist"].get("etag", "E-TAG"))
 elif cmd == "lambda get-function-url-config":   # the wake function (REQ-594 step 3): not there unless a test sets it
     if os.environ.get("FAKE_WAKE") == "fail": fail("An error occurred (AccessDeniedException) when calling the GetFunctionUrlConfig operation")
     if not S.get("wake_url"): fail("An error occurred (ResourceNotFoundException) when calling the GetFunctionUrlConfig operation")
@@ -123,13 +124,18 @@ elif cmd == "cloudfront create-distribution":
     S["dist"] = {"id": "E1", "arn": "arn:dist", "domain": "d111.cloudfront.net", "ref": c["CallerReference"], "tags": {},
                  "config": c}; save()
     out("E1", "arn:dist", "d111.cloudfront.net")
-elif cmd == "cloudfront update-distribution":
+elif cmd == "cloudfront update-distribution":   # CloudFront refuses an update whose If-Match is not the current ETag
+    if arg("--if-match") != S["dist"].get("etag", "E-TAG"):
+        fail("An error occurred (PreconditionFailed) when calling the UpdateDistribution operation: The If-Match version is missing or not valid")
     c = jfile("--distribution-config")
     if os.environ.get("FAKE_DROP") == "route": c["CacheBehaviors"] = {"Quantity": 0}
-    S["dist"]["config"] = c; save()
+    S["dist"]["config"] = c; S["dist"]["etag"] = S["dist"].get("etag", "E-TAG") + "+"; save()
 elif cmd == "cloudfront tag-resource":
     item = arg("--tags")[len("Items=[{"):-2]; k, v = item[4:].split(",Value="); S["dist"]["tags"][k] = v; save()
 elif cmd == "cloudfront list-tags-for-resource":
+    if os.environ.get("FAKE_CONCURRENT") and not S.get("concurrent_done"):   # someone changes it right now
+        S["dist"]["config"]["DefaultRootObject"] = "concurrent.html"; S["dist"]["etag"] = S["dist"].get("etag", "E-TAG") + "*"
+        S["concurrent_done"] = True; save()
     key = q.split("Key=='")[1].split("'")[0]; out(S["dist"]["tags"].get(key))
 elif cmd == "cloudfront wait": pass
 elif cmd == "elbv2 describe-rules":
