@@ -7,8 +7,9 @@ controller only:
   the activity time, the idle seconds and the work it counts: the admission slot held, TestRobin's
   browser reserved, run tasks not yet finished. Asking changes nothing, except that work seen running
   also counts as activity at that moment.
-- GET /_control/ready reads a known record from the database (the demo organization, which every
-  start seeds) and answers {"ready": true} with no content, or 503 {"ready": false}.
+- GET /_control/ready reads a known record from the database, an organization (every working installation
+  has one: the demo's, which every start seeds, or its users'; not the demo's alone, which a start may refuse
+  to seed), and answers {"ready": true} with no content, or 503 {"ready": false}.
 
 Both need the controller's credential in X-TestRobin-Control, compared in constant time with
 CONTROL_SECRET (REQ-597 clause 2 as clarified 2026-11-10; surrounding whitespace is not part of it, as
@@ -49,13 +50,12 @@ def work():
 
 
 def known_record_present():
-    """True when the demo organization, seeded at every start, can be read from the database."""
+    """True when an organization can be read from the database (see the module's docstring)."""
     from backend.db import get_db
     from backend.db.models import Organization
-    from backend.demo import ORG_SLUG
     db = next(get_db())
     try:
-        return db.query(Organization.id).filter_by(slug=ORG_SLUG).first() is not None
+        return db.query(Organization.id).first() is not None
     finally:
         db.close()
 

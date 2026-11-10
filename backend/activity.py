@@ -10,7 +10,12 @@ finished between two of the controller's questions, or while the controller coul
 When the controller asks while work is running, that moment counts as
 well. The process's own start counts too, because someone woke the app.
 
-A request counts as a person's use unless it is one of these:
+A request counts as a person's use only when it carries a valid TestRobin login: a Bearer token whose
+signature and expiry check out (REQ-594 clause 5 as clarified 2026-11-10).
+The app sees requests, not people, and without a login a scanner, a crawler or a link preview reaching it
+once every two hours would keep it awake for good; a failed sign-in and the login page itself are not use
+either. A wake counts all the same: the process's start sets the time, so the two hours after a wake need
+no login. Even with a login, a request is not use when it is one of these:
 - not HTTP (WebSocket: the extension's channel and live views; the runs behind them are work);
 - /health; the controller's /_control/ paths; the waking page's /_wake paths;
 - a background poll: the dashboard marks its automatic refreshes with X-TestRobin-Background: 1,
@@ -26,6 +31,7 @@ TestRobin's distribution count. Nothing is inferred from the User-Agent.
 import time
 
 BACKGROUND = b"x-testrobin-background"
+AUTHORIZATION = b"authorization"
 _now = time.time       # the clock; tests replace it
 _last = _now()
 
@@ -44,6 +50,21 @@ def idle_seconds(now=None):
     return max(0.0, (_now() if now is None else now) - _last)
 
 
+def has_login(scope):
+    """True when the request's first Authorization header is a valid TestRobin login: a Bearer token whose
+    signature and expiry check out (backend.auth_local.decode_access_token, which needs no database)."""
+    values = [v for name, v in scope.get("headers") or [] if name.lower() == AUTHORIZATION]
+    text = values[0].decode("latin-1") if values else ""
+    if not text.startswith("Bearer "):
+        return False
+    from backend.auth_local import decode_access_token
+    try:
+        decode_access_token(text[len("Bearer "):])
+    except Exception:  # noqa: BLE001 - an invalid, expired or malformed login is no login
+        return False
+    return True
+
+
 def counts_as_use(scope):
     """True when the request is a person's use of the app (see the module's docstring)."""
     if scope.get("type") != "http":
@@ -53,7 +74,9 @@ def counts_as_use(scope):
         return False
     if path == "/a2a" or path.startswith("/a2a/") or path.endswith("/stream"):
         return False
-    return not any(name.lower() == BACKGROUND and value == b"1" for name, value in scope.get("headers") or [])
+    if any(name.lower() == BACKGROUND and value == b"1" for name, value in scope.get("headers") or []):
+        return False
+    return has_login(scope)
 
 
 def mount(inner):
