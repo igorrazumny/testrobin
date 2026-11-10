@@ -1,20 +1,25 @@
 """REQ-594 phase 2, step 3c: TestRobin has the ECS agent protect its own task while it has work.
 
-Plan: the step 3c plan, revision 2 (design section 1, revision 6). The live proof
+Plan: the step 3c plan, revision 3 (design section 1, revision 6). The live proof
 (TC-REQ-594-28) showed that a protected task outlives a scale-in to 0 and a deployment until its protection expires.
 
-- The setting: TASK_PROTECTION=observe, which the deploy gives together with the task role. ECS sets ECS_AGENT_URI
-  and ECS_CONTAINER_METADATA_URI_V4 inside a task. Unset or off: nothing is called and there is no gate. Observe
-  without either address, or any other value: the process stops at start (no silent default).
+- The setting: off in production. The deploy does not set TASK_PROTECTION, so nothing is called and there is no
+  gate. Turning protection on is its own later step, with a deploy protocol that keeps one serving task and an
+  explicit switch (plan section 6). TASK_PROTECTION=observe needs ECS_AGENT_URI and ECS_CONTAINER_METADATA_URI_V4,
+  which ECS sets inside a task; observe without either, or any other value, stops the process at start (no
+  silent default).
 - Wanted: protection, while work is counted (the counts of /_control/quiescence: the admission slot held, a run
   task unfinished, TestRobin's browser reserved) or an admission is in progress (from the gate until the start
   has answered; every start path registers its work before it answers).
 - The calls: one at a time, shared by every waiter; after each, what is believed is compared with what is wanted,
   and one more call is made when they differ, so a clear never lands after a newer enable from this process. An
   enable counts only when the answer is {"protection": {...}} with ProtectionEnabled true, an ExpirationDate at
-  least CONFIRM_AHEAD ahead and this task's own TaskArn. No answer within CALL_TIMEOUT, or the agent's own timeout
-  calling ECS, is unclear: the call may still land later. A waiter never cancels a call; its answer is recorded
-  when it arrives.
+  least CONFIRM_AHEAD ahead and this task's own TaskArn. Only a failure that proves the request never left (no
+  connection, no route, no name) means it was not done. Everything after sending without a definite answer is
+  unclear, since the call may have applied or may still land: no answer within CALL_TIMEOUT, a reset, an empty or
+  truncated reply, a malformed body, the agent's own timeout calling ECS, an error code not known to refuse, and an
+  enable that shows the protection on but with too close an expiry. A waiter never
+  cancels a call; its answer is recorded when it arrives.
 - Observe mode, while the reconciler is in dry run: a start whose protection is not confirmed within its bound goes
   on, logged and counted; nothing is refused and nothing closes. A start waits for at most one call; after a call
   that was not confirmed, starts trigger the retry and go on without waiting until a call is confirmed again, so a
@@ -35,6 +40,8 @@ import asyncio
 import concurrent.futures
 import contextlib
 import datetime
+import errno
+import http.client
 import json
 import logging
 import math
@@ -59,7 +66,10 @@ GATE_WAIT = 10.0                # seconds an HTTP start waits for its protection
 RETRIES = (60, 120, 240, 480)   # seconds before the minute check tries a failed call again, then the last one
 CHECK_EVERY = 60                # seconds between minute checks
 ROUNDS = 3                      # calls one convergence makes at most
-UNCLEAR_CODES = {"RequestCanceled", "RequestTimeout", "RequestError"}   # the agent's own call to ECS may still land
+REFUSING_CODES = {   # error codes that say the call was not done; any other code is unclear
+    "AccessDeniedException", "ClientException", "InvalidParameterException", "ResourceNotFoundException",
+    "ThrottlingException", "UnsupportedFeatureException", "ValidationException"}
+BEFORE_SENDING = {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EADDRNOTAVAIL}
 
 
 def mode(env=None):
@@ -115,11 +125,18 @@ def read_answer(raw):
 
 
 class _NoAnswer(Exception):
-    """The request may have reached the agent, and no answer came."""
+    """The request may have reached the agent, and no definite answer came."""
 
 
 class _NoConnection(Exception):
-    """The request never reached the agent."""
+    """The request provably never left: no connection, no route, no name."""
+
+
+def _before_sending(reason):
+    """True only for a failure that proves the request never left."""
+    if isinstance(reason, socket.gaierror):
+        return True
+    return isinstance(reason, OSError) and getattr(reason, "errno", None) in BEFORE_SENDING
 
 
 class Agent:
@@ -157,17 +174,16 @@ class Agent:
         except urllib.error.HTTPError as exc:   # an answer with another status: its body decides
             try:
                 return exc.read()
-            except Exception:  # noqa: BLE001
-                return b""
-        except (TimeoutError, socket.timeout) as exc:
-            raise _NoAnswer(type(exc).__name__) from None
+            except Exception:  # noqa: BLE001 - the answer's body was lost: its outcome is unknown
+                raise _NoAnswer("an unreadable answer") from None
         except urllib.error.URLError as exc:
             reason = exc.reason
-            if isinstance(reason, (TimeoutError, socket.timeout)):
-                raise _NoAnswer(type(reason).__name__) from None
-            raise _NoConnection(type(reason).__name__ if isinstance(reason, BaseException) else "URLError") from None
-        except OSError as exc:
-            raise _NoConnection(type(exc).__name__) from None
+            name = type(reason).__name__ if isinstance(reason, BaseException) else "URLError"
+            if _before_sending(reason):
+                raise _NoConnection(name) from None
+            raise _NoAnswer(name) from None   # a timeout, or a failure while sending: it may have applied
+        except (OSError, http.client.HTTPException) as exc:   # after sending: a reset, an empty or truncated reply
+            raise _NoAnswer(type(exc).__name__) from None
 
     def set(self, enable):
         body = {"ProtectionEnabled": enable, **({"ExpiresInMinutes": GRANT_MINUTES} if enable else {})}
@@ -202,16 +218,22 @@ class Agent:
             mine = self.task_arn()
             if arn is None or mine is None or arn != mine:   # it did something, but not provably to this task
                 return "unclear", ("this task's ARN could not be read" if mine is None else "not this task's ARN"), None
-            if enable and enabled is True and until is not None and until - self.wall() >= CONFIRM_AHEAD:
-                return "confirmed", "", until
-            if not enable and enabled is False:
+            if enabled is None:
+                return "unclear", "the answer does not say whether the protection is on", None
+            if enable:
+                if enabled and until is not None and until - self.wall() >= CONFIRM_AHEAD:
+                    return "confirmed", "", until
+                if enabled:   # on, so it applied, but not for long enough: maybe on, never confirmed
+                    return "unclear", "on, but its expiry is too close or unreadable", None
+                return "refused", "the answer shows the protection off", None
+            if not enabled:
                 return "confirmed", "", None
-            return "refused", "the answer does not show the protection asked for", None
+            return "refused", "the answer shows the protection still on", None
         if kind == "error":
-            return ("unclear" if answer[1] in UNCLEAR_CODES else "refused"), f"error {answer[1]}", None
+            return ("refused" if answer[1] in REFUSING_CODES else "unclear"), f"error {answer[1]}", None
         if kind == "failure":
             return "refused", f"failure {answer[1]}", None
-        return "refused", "a malformed answer", None
+        return "unclear", "a malformed answer", None
 
 
 class Manager:

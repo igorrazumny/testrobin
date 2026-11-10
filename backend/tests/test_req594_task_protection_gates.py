@@ -17,6 +17,7 @@ def login():
     from backend.auth_local import create_access_token
     return [(b"authorization", ("Bearer " + create_access_token("u-1", "o-1", "a@b.c", "admin")).encode())]
 
+
 def call(app, method, path, headers=()):
     sent = []
 
@@ -29,6 +30,7 @@ def call(app, method, path, headers=()):
     asyncio.run(app({"type": "http", "method": method, "path": path, "headers": list(headers)}, receive, send))
     return sent
 
+
 def inner_app():
     calls = []
 
@@ -37,6 +39,7 @@ def inner_app():
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"{}"})
     return app, calls
+
 
 @pytest.fixture
 def observing(agent, monkeypatch):
@@ -48,6 +51,7 @@ def observing(agent, monkeypatch):
     monkeypatch.setattr(tp.Manager, "_start_loop", lambda self: None)
     return agent
 
+
 def test_off_nothing_is_there(monkeypatch):
     monkeypatch.delenv("TASK_PROTECTION", raising=False)
     monkeypatch.setattr(tp, "_mode", None)
@@ -55,6 +59,7 @@ def test_off_nothing_is_there(monkeypatch):
     inner, _ = inner_app()
     assert tp.mount(inner) is inner and tp.state() == {"mode": "off"} and asyncio.run(tp.gate()) is True
     tp.changed()                                  # no manager: nothing happens
+
 
 def test_off_an_agents_start_and_every_work_hook_call_nothing(agent, monkeypatch):
     """The production setting in 3c: TASK_PROTECTION unset. No start or lifecycle hook reaches the agent or the
@@ -82,6 +87,7 @@ def test_off_an_agents_start_and_every_work_hook_call_nothing(agent, monkeypatch
     assert run(scenario()) == {"mode": "off"} and started
     assert agent.seen == [] and agent.metadata_reads == 0
 
+
 def test_only_the_four_http_starts_with_a_login_pass_the_gate_once(observing):
     agent = observing
     inner, calls = inner_app()
@@ -99,6 +105,7 @@ def test_only_the_four_http_starts_with_a_login_pass_the_gate_once(observing):
     assert agent.puts() == [ENABLE]               # one grant covers the starts after it
     assert control.quiescence({"run_tasks": 0})["protection"]["protected"] is True
 
+
 def test_through_the_gate_an_unconfirmed_start_still_reaches_its_route(observing):
     agent = observing
     inner, calls = inner_app()
@@ -107,6 +114,7 @@ def test_through_the_gate_an_unconfirmed_start_still_reaches_its_route(observing
     agent.answer((400, {"error": {"Code": "AccessDeniedException"}}, 0))
     assert call(app, "POST", "/runs/start", login())[0]["status"] == 200
     assert calls == ["/runs/start"] and tp.state()["unconfirmed_starts"] == 1
+
 
 def test_with_the_gate_two_concurrent_headless_starts_still_let_only_one_through(observing):
     agent = observing
@@ -142,6 +150,7 @@ def test_with_the_gate_two_concurrent_headless_starts_still_let_only_one_through
     asyncio.run(both())
     assert sorted(statuses) == [200, 409] and len(ran) == 1 and agent.puts() == [ENABLE]
 
+
 def a_runner(compile_seconds=0.0):
     started = []
 
@@ -157,12 +166,14 @@ def a_runner(compile_seconds=0.0):
                                  runs={}, evidence={}, reserved=lambda: False)
     return agent_runs.Runner(backend), started
 
+
 def agents_manager(agent, monkeypatch, timeout=3.0):
     m = tp.Manager(tp.Agent(agent.base, agent.metadata, timeout=timeout), control.work)
     m._start_loop = lambda: None
     monkeypatch.setattr(tp, "_mode", "observe")
     monkeypatch.setattr(tp, "_manager", m)
     return m
+
 
 def test_an_agents_enable_overlaps_the_preparation(agent, monkeypatch):
     m = agents_manager(agent, monkeypatch)
@@ -177,6 +188,7 @@ def test_an_agents_enable_overlaps_the_preparation(agent, monkeypatch):
     took = run(scenario())
     assert started and 0.9 < took < 1.7           # the enable ran while the steps were prepared, not after
     assert agent.puts()[0] == ENABLE and m.state()["unconfirmed_starts"] == 0
+
 
 def test_a_silent_agent_never_makes_an_agents_test_too_slow(agent, monkeypatch):
     """The gate stops a margin before the handoff's limit, so a start whose
@@ -196,6 +208,7 @@ def test_a_silent_agent_never_makes_an_agents_test_too_slow(agent, monkeypatch):
     took = run(scenario())
     assert started and took < 3.6 and m.state()["unconfirmed_starts"] == 1
 
+
 def test_an_agents_start_whose_preparation_used_the_time_is_refused_before_any_run(agent, monkeypatch):
     agents_manager(agent, monkeypatch)
     monkeypatch.setattr(agent_runs, "START_BUDGET_S", 4.0)
@@ -210,6 +223,7 @@ def test_an_agents_start_whose_preparation_used_the_time_is_refused_before_any_r
 
     assert run(scenario()) == agent_runs.TOO_SLOW and started == []   # as today
 
+
 def test_an_agents_start_under_a_standing_grant_does_not_wait_for_a_renewal(agent, monkeypatch):
     m = agents_manager(agent, monkeypatch)
     m.valid_until = time.monotonic() + 25 * 60   # a confirmed grant with 25 minutes left: renewal due
@@ -222,6 +236,7 @@ def test_an_agents_start_under_a_standing_grant_does_not_wait_for_a_renewal(agen
         return time.monotonic() - began
 
     assert run(scenario()) < 0.5 and started
+
 
 def test_a_failing_notification_never_wedges_a_slot_a_run_task_or_the_browser(monkeypatch):
     from backend import execution_slots, headless_driver
@@ -249,3 +264,24 @@ def test_a_failing_notification_never_wedges_a_slot_a_run_task_or_the_browser(mo
         assert driver not in headless_driver.RESERVED
 
     run(scenario())
+
+
+def test_the_last_run_task_ending_lifts_the_protection_at_once(agent, monkeypatch):
+    """A run task's done callback notifies after its bookkeeping, so the notification
+    sees no task left and the clear goes out at once, not only at the next minute check."""
+    from backend import execution_slots
+    m = agents_manager(agent, monkeypatch)
+    agent.answer(on(), OFF)
+
+    async def scenario():
+        async def short():
+            await asyncio.sleep(0.05)
+        task = execution_slots.spawn(short())    # work counted: the notification enables
+        await m._call
+        assert m.left() > 0
+        await task                                # the task ends; its done callback notifies with no task left
+        await asyncio.sleep(0)
+        await m._call
+
+    run(scenario())
+    assert agent.puts() == [ENABLE, {"ProtectionEnabled": False}]

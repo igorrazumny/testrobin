@@ -94,12 +94,14 @@ def spawn(coroutine, session_ids=()):
     ids = set(session_ids)
     _sessions.update(ids)
     def finished(task):
-        _activity()  # REQ-594 clause 5: a run task ending is activity, observed or not
         _tasks.discard(task)
         for sid in ids:
             _sessions[sid] -= 1
             if _sessions[sid] == 0:
                 del _sessions[sid]
+        # REQ-594 clause 5: a run task ending is activity, observed or not. After the bookkeeping, so the
+        # protection's notification sees the new count (step 3c).
+        _activity()
     try:
         task = asyncio.create_task(coroutine)
     except BaseException:

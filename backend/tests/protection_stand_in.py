@@ -8,6 +8,8 @@ import asyncio
 import datetime
 import http.server
 import json
+import socket
+import struct
 import threading
 import time
 
@@ -48,6 +50,7 @@ class Agent(http.server.ThreadingHTTPServer):
         self.shutdown()
         self.server_close()
 
+
 class _Handler(http.server.BaseHTTPRequestHandler):
     def _reply(self):
         if self.path == "/meta/task":
@@ -61,6 +64,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                                   else (500, {"error": {"Code": "Unscripted"}}, 0))
         if delay:
             time.sleep(delay)
+        if doc in LOST:   # the request arrived (and is recorded as done); its reply is lost
+            self.close_connection = True
+            if doc == "reset":       # an RST instead of an orderly close
+                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            elif doc == "truncate":  # the headers promise more body than ever comes
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b'{"protection": {"ProtectionEn')
+            return                   # "drop": no reply at all, the connection just closes
         raw = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
         try:
             self.send_response(status)
@@ -76,23 +90,29 @@ class _Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+
 @pytest.fixture
 def agent():
     server = Agent()
     yield server
     server.close()
 
+
 def iso(seconds_ahead):
     moment = datetime.datetime.fromtimestamp(time.time() + seconds_ahead, datetime.timezone.utc)
     return moment.isoformat().replace("+00:00", "Z")
 
+
 def on(seconds_ahead=HOUR, fmt=iso, arn=ARN):
     return 200, {"protection": {"ProtectionEnabled": True, "ExpirationDate": fmt(seconds_ahead), "TaskArn": arn}}, 0
 
+LOST = ("drop", "reset", "truncate")   # replies lost after the request arrived
 OFF = (200, {"protection": {"ProtectionEnabled": False, "ExpirationDate": None, "TaskArn": ARN}}, 0)
+
 
 def slow(answer, delay):
     return answer[0], answer[1], delay
+
 
 class Clock:
     def __init__(self):
@@ -101,12 +121,14 @@ class Clock:
     def __call__(self):
         return self.now
 
+
 def manager(agent, timeout=2.0):
     counts = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
     clock = Clock()
     m = tp.Manager(tp.Agent(agent.base, agent.metadata, timeout=timeout), lambda: dict(counts), clock=clock)
     m._start_loop = lambda: None   # the minute check is driven by hand here
     return m, clock, counts
+
 
 def run(coro):
     return asyncio.run(coro)

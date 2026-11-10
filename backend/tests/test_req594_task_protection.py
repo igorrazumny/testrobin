@@ -26,6 +26,7 @@ def test_the_setting_is_off_or_observe_and_never_guessed():
         with pytest.raises(SystemExit):
             tp.mode(env)
 
+
 def test_the_expiry_is_read_from_epoch_time_and_iso_8601_and_nothing_else():
     utc = datetime.timezone.utc
     assert tp.expiry(1_800_000_000) == 1_800_000_000.0
@@ -35,21 +36,32 @@ def test_the_expiry_is_read_from_epoch_time_and_iso_8601_and_nothing_else():
     for bad in (None, "", "tomorrow", "2027-01-15T10:00:00", True, {}, [], float("nan"), float("inf"), -float("inf")):
         assert tp.expiry(bad) is None                                            # no zone, not finite: no time
 
+
 def test_an_enable_counts_only_with_the_protection_a_far_expiry_and_this_tasks_arn(agent):
     a = tp.Agent(agent.base, agent.metadata, timeout=2.0)
     nan = b'{"protection": {"ProtectionEnabled": true, "ExpirationDate": NaN, "TaskArn": "' + ARN.encode() + b'"}}'
-    agent.answer(on(), on(HOUR, fmt=lambda s: time.time() + s), on(HOUR, fmt=lambda s: (time.time() + s) * 1000),
-                 on(10 * 60),
-                 (200, {"failure": {"Arn": ARN, "Reason": "TASK_NOT_VALID", "Detail": None}}, 0),
-                 (400, {"error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, 0),
-                 (200, {"error": {"Code": "RequestCanceled", "Message": "Timed out calling Amazon ECS"}}, 0),
-                 (200, b"not json", 0), (200, {"protection": {"ProtectionEnabled": False, "TaskArn": ARN}}, 0),
-                 on(HOUR, arn=ARN[:-1] + "9"), (200, nan, 0))
-    outcomes = [a.set(True)[0] for _ in range(11)]
-    assert outcomes == ["confirmed", "confirmed", "confirmed", "refused", "refused", "refused", "unclear",
-                        "refused", "refused", "unclear", "refused"]
+    answers_and_outcomes = [
+        (on(), "confirmed"),
+        (on(HOUR, fmt=lambda s: time.time() + s), "confirmed"),                       # epoch seconds
+        (on(HOUR, fmt=lambda s: (time.time() + s) * 1000), "confirmed"),              # epoch milliseconds
+        (on(10 * 60), "unclear"),                        # on, so it applied, but too short: maybe on, unconfirmed
+        ((200, nan, 0), "unclear"),                      # on, with no readable expiry
+        ((200, {"failure": {"Arn": ARN, "Reason": "TASK_NOT_VALID", "Detail": None}}, 0), "refused"),
+        ((400, {"error": {"Code": "AccessDeniedException", "Message": "not authorized"}}, 0), "refused"),
+        ((400, {"error": {"Code": "ThrottlingException", "Message": "slow down"}}, 0), "refused"),
+        ((200, {"error": {"Code": "RequestCanceled", "Message": "Timed out calling Amazon ECS"}}, 0), "unclear"),
+        ((500, {"error": {"Code": "ServerException", "Message": "?"}}, 0), "unclear"),  # a code not known to refuse
+        ((200, b"not json", 0), "unclear"),              # it reached the agent; what it did is unknown
+        ((200, {"protection": {"TaskArn": ARN}}, 0), "unclear"),                      # no ProtectionEnabled
+        ((200, {"protection": {"ProtectionEnabled": False, "TaskArn": ARN}}, 0), "refused"),
+        (on(HOUR, arn=ARN[:-1] + "9"), "unclear"),       # not this task's answer
+    ]
+    agent.answer(*[answer for answer, _ in answers_and_outcomes])
+    outcomes = [a.set(True)[0] for _ in answers_and_outcomes]
+    assert outcomes == [outcome for _, outcome in answers_and_outcomes]
     assert agent.seen[0] == ("PUT", tp.STATE_PATH, ENABLE)
     assert agent.metadata_reads == 1                                             # this task's ARN is read once
+
 
 def test_a_clear_and_a_read(agent):
     a = tp.Agent(agent.base, agent.metadata, timeout=2.0)
@@ -58,7 +70,9 @@ def test_a_clear_and_a_read(agent):
     assert a.set(False)[:2] == ("confirmed", "")
     assert a.set(False)[0] == "refused"                                          # the answer still shows it on
     assert agent.seen[0][2] == CLEAR
-    assert [a.get()[0] for _ in range(5)] == ["off", "on", "unknown", "unknown", "off"]  # no expiry; not this
+    # off; on; on without an expiry is unknown; another task's answer is unknown; an expired protection is off
+    assert [a.get()[0] for _ in range(5)] == ["off", "on", "unknown", "unknown", "off"]
+
 
 def test_no_answer_is_unclear_and_no_connection_is_refused(agent):
     a = tp.Agent(agent.base, agent.metadata, timeout=0.5)
@@ -67,6 +81,45 @@ def test_no_answer_is_unclear_and_no_connection_is_refused(agent):
     closed = tp.Agent("http://127.0.0.1:9", "http://127.0.0.1:9", timeout=0.5)    # nothing listens there
     assert closed.set(True)[0] == "refused" and closed.get()[0] == "unknown"
 
+
+@pytest.mark.parametrize("lost", ["drop", "reset", "truncate"])
+def test_a_reply_lost_after_the_request_arrived_is_unclear_never_no_connection(agent, lost):
+    """The agent got the clear (and may have applied it), then the reply was lost. The
+    clear is unclear, the belief in a standing grant goes, the uncertainty is reported, and the next start does not
+    pass on the old grant."""
+    m, _, counts = manager(agent)
+    counts["run_tasks"] = 1
+    agent.answer(on())
+    assert run(m.gate(5)) is True
+    counts["run_tasks"] = 0
+    agent.answer((200, lost, 0))
+
+    async def work_ends():
+        m.changed()
+        await m._call
+
+    run(work_ends())
+    assert agent.puts()[-1] == CLEAR and m.last["outcome"] == "unclear"
+    state = m.state()
+    assert state["protected"] is False and state["maybe_on"] is True and state["unclear_clears"] == 1
+    counts["run_tasks"] = 1
+    agent.answer(on())
+    assert run(m.gate(5)) is True and agent.puts()[-1] == ENABLE   # enabled again, not the old grant's fast path
+
+
+def test_an_enable_whose_reply_is_lost_is_cleared_once_work_ends(agent):
+    """An enable that may have applied is not forgotten: when nothing is wanted any more, it is cleared."""
+    m, clock, counts = manager(agent)
+    counts["run_tasks"] = 1
+    agent.answer((200, "drop", 0))
+    assert run(m.gate(5)) is False and m.maybe_on
+    counts["run_tasks"] = 0
+    clock.now += 61                              # past the retry wait
+    agent.answer(OFF)
+    run(m.check())
+    assert agent.puts() == [ENABLE, CLEAR] and not m.maybe_on
+
+
 def test_an_answer_that_cannot_be_attributed_to_this_task_confirms_nothing(agent):
     agent.arn = None                                                             # the metadata endpoint fails
     a = tp.Agent(agent.base, agent.metadata, timeout=2.0)
@@ -74,6 +127,7 @@ def test_an_answer_that_cannot_be_attributed_to_this_task_confirms_nothing(agent
     assert a.set(True)[:2] == ("unclear", "this task's ARN could not be read")
     agent.arn = ARN
     assert a.set(True)[0] == "confirmed"                                         # asked again on the next call
+
 
 def test_a_burst_of_starts_makes_one_call_and_each_waits_for_it(agent):
     m, _, counts = manager(agent)
@@ -88,6 +142,7 @@ def test_a_burst_of_starts_makes_one_call_and_each_waits_for_it(agent):
 
     assert run(burst()) == [True] * 5
     assert agent.puts() == [ENABLE]
+
 
 def test_a_standing_grant_lets_a_start_through_at_once_also_during_a_renewal(agent):
     m, clock, counts = manager(agent)
@@ -109,6 +164,7 @@ def test_a_standing_grant_lets_a_start_through_at_once_also_during_a_renewal(age
     assert run(renewal_in_flight()) < 0.1
     assert agent.puts() == [ENABLE, ENABLE]
 
+
 def test_a_start_during_a_clear_waits_for_it_and_a_new_enable(agent):
     m, _, counts = manager(agent, timeout=3.0)
     agent.answer(on(), slow(OFF, 0.8), on())
@@ -125,6 +181,7 @@ def test_a_start_during_a_clear_waits_for_it_and_a_new_enable(agent):
     run(scenario())
     assert agent.puts() == [ENABLE, CLEAR, ENABLE] and m.left() > tp.FAST_LEFT
 
+
 def test_a_cancelled_start_leaves_the_call_running_and_its_answer_recorded(agent):
     m, _, counts = manager(agent, timeout=3.0)
     counts["run_tasks"] = 1
@@ -140,6 +197,7 @@ def test_a_cancelled_start_leaves_the_call_running_and_its_answer_recorded(agent
 
     run(scenario())
     assert agent.puts() == [ENABLE] and m.last["outcome"] == "confirmed" and m.left() > tp.FAST_LEFT
+
 
 def test_the_hold_lasts_from_the_gate_through_the_counted_work_then_lifts(agent):
     m, _, counts = manager(agent)
@@ -161,6 +219,7 @@ def test_the_hold_lasts_from_the_gate_through_the_counted_work_then_lifts(agent)
     run(scenario())
     assert m.left() == 0 and agent.puts() == [ENABLE, CLEAR]
 
+
 def test_observe_mode_lets_an_unconfirmed_start_go_on_and_counts_it(agent):
     m, _, counts = manager(agent)
     counts["run_tasks"] = 1
@@ -170,6 +229,7 @@ def test_observe_mode_lets_an_unconfirmed_start_go_on_and_counts_it(agent):
     assert state["unconfirmed_starts"] == 1 and state["protected"] is False
     assert state["last"]["call"] == "enable" and state["last"]["outcome"] == "refused"
     assert len(agent.seen) == 1                                      # one try for this start
+
 
 def test_renewal_every_half_grant_and_retries_after_failures(agent):
     m, clock, counts = manager(agent)
@@ -192,6 +252,7 @@ def test_renewal_every_half_grant_and_retries_after_failures(agent):
     assert [b - a for a, b in zip(tried, tried[1:])][:3] == [60, 120, 240]
     assert m.state()["left_seconds"] < 30 * 60  # the record shows the grant running out
 
+
 def test_a_late_clear_is_found_by_the_minute_check_and_enabled_again(agent):
     m, clock, counts = manager(agent)
     counts["run_tasks"] = 1
@@ -201,6 +262,7 @@ def test_a_late_clear_is_found_by_the_minute_check_and_enabled_again(agent):
     agent.answer(OFF, on())                      # an older clear landed: the read finds it off
     run(m.check())
     assert [method for method, _, _ in agent.seen] == ["PUT", "GET", "PUT"] and m.left() > 50 * 60
+
 
 def test_an_unclear_clear_is_sent_again_when_nothing_is_wanted(agent):
     m, clock, counts = manager(agent, timeout=0.5)
@@ -227,6 +289,7 @@ def test_an_unclear_clear_is_sent_again_when_nothing_is_wanted(agent):
     run(m.gate(5))
     assert m.left() > 0 and m.state()["unclear_clears"] == 1 and m.state()["unclear_clear_at"] is not None
 
+
 def test_a_silent_agent_costs_one_start_its_wait_and_later_starts_go_on_at_once(agent):
     m, _, counts = manager(agent, timeout=0.5)
     counts["run_tasks"] = 1
@@ -245,6 +308,7 @@ def test_a_silent_agent_costs_one_start_its_wait_and_later_starts_go_on_at_once(
     first, second, third = run(scenario())
     assert 0.4 < first < 1.5 and second < 0.1 and third < 0.1
     assert m.state()["unconfirmed_starts"] == 3 and not m.failing
+
 
 def test_the_calls_run_on_their_own_worker_thread_not_the_shared_pool(agent):
     m, _, counts = manager(agent)
