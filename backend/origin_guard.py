@@ -71,6 +71,10 @@ def mount(inner, secret=None, internal_cidrs=None, production=None, health_port=
     """Wrap `inner`. Each argument defaults to the environment; tests pass their own."""
     if secret is None:
         secret = os.environ.get(SECRET_ENV) or str()
+    # Surrounding whitespace is not part of the secret: setup-edge.sh stores `openssl rand -hex 32` with its
+    # newline, and setup-edge.py strips it the same way before giving the value to CloudFront and the load
+    # balancer (live 2026-11-10: without this the check closed on a valid secret).
+    secret = secret.strip()
     internal = networks(os.getenv("TESTROBIN_INTERNAL_CIDRS", "") if internal_cidrs is None else internal_cidrs)
     if production is None:
         production = os.getenv("TESTROBIN_ENV", "").strip().lower() == "production"
