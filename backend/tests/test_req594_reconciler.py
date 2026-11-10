@@ -47,6 +47,7 @@ class Dynamo(Strict):
         super().__init__("dynamodb")
         self.item, self.fail, self.writes = item, fail, []
         self.intents, self.intents_fail, self.reads = intents, intents_fail, []
+        self.before_write = None
 
     def get_item(self, **kw):
         key = kw.get("Key")
@@ -62,8 +63,22 @@ class Dynamo(Strict):
         return {"Item": self.item} if self.item else {}
 
     def update_item(self, **kw):
+        """The dry run's one write, applied as DynamoDB would: only while its condition on dry_run_version holds."""
         self.writes.append(kw)
-        self.item = {**(self.item or {"pk": {"S": "app"}}), "dry_run": kw["ExpressionAttributeValues"][":d"]}
+        if self.before_write:                     # another run that stores first
+            race, self.before_write = self.before_write, None
+            race()
+        held = (self.item or {}).get("dry_run_version")
+        values, condition = kw["ExpressionAttributeValues"], kw["ConditionExpression"]
+        if condition == "attribute_not_exists(#v)" and held is not None or \
+                condition == "#v = :read" and held != values[":read"]:
+            raise ConditionalCheckFailedException("The conditional request failed")
+        assert condition in ("attribute_not_exists(#v)", "#v = :read"), condition
+        self.item = {**(self.item or {"pk": {"S": "app"}}), "dry_run": values[":d"], "dry_run_version": values[":next"]}
+
+
+class ConditionalCheckFailedException(Exception):
+    """As boto3 names DynamoDB's refusal of a write whose condition does not hold."""
 
 
 def task(arn=TASK, td=TD, status="RUNNING", ip="172.31.5.6"):
@@ -185,8 +200,11 @@ def test_awake_and_in_use_it_writes_only_its_own_attribute():
     record = once(clients, app, cfg)
     assert record["would"] == "nothing" and record["why"].startswith("in use") and record["mode"] == "dry run"
     [write] = clients["dynamodb"].writes
-    assert set(write) == {"TableName", "Key", "UpdateExpression", "ExpressionAttributeValues"}
-    assert write["UpdateExpression"] == "SET dry_run = :d" and write["Key"] == {"pk": {"S": "app"}}
+    assert set(write) == {"TableName", "Key", "UpdateExpression", "ConditionExpression", "ExpressionAttributeNames",
+                          "ExpressionAttributeValues"}
+    assert write["UpdateExpression"] == "SET #d = :d, #v = :next" and write["Key"] == {"pk": {"S": "app"}}
+    assert write["ExpressionAttributeNames"] == {"#d": "dry_run", "#v": "dry_run_version"}
+    assert write["ConditionExpression"] == "attribute_not_exists(#v)" and write["ExpressionAttributeValues"][":next"] == {"N": "1"}
     assert record["stored"] is True and "stored" not in rec.plain(write["ExpressionAttributeValues"][":d"])
     assert [(r["method"], r["url"]) for r in app.requests] == [
         ("GET", "https://app.testrobin.ai/_control/quiescence"), ("GET", "https://app.testrobin.ai/_control/ready")]

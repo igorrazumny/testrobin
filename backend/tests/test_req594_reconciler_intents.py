@@ -183,6 +183,63 @@ def test_it_reads_only_its_own_two_items_and_keeps_no_caller_or_id():
     assert "user/operator" not in repr(stored) and "c0ffee01" not in repr(stored) and stored["marks"] == {"op_handled": 1}
 
 
+def test_a_run_that_another_run_overtakes_stores_nothing_and_the_mark_never_falls():
+    """A reads the record and intent 1; B reads intent 2, resolves it and
+    stores first; A's write over the version it read is then refused. B's mark and resolution stand, A says it stored
+    nothing, and the next run decides from B's record."""
+    db = Dynamo(intents=operator("wake", seq=1))
+    clients, app, cfg = world(item=db)
+
+    def b_stores_first():
+        db.intents = operator("hold", seq=2, until=NOW + 3600)
+        b = once(clients, App(idle=60), cfg, now=NOW + 1)
+        assert b["stored"] is True and b["marks"] == {"op_handled": 2}
+
+    db.before_write = b_stores_first
+    a = once(clients, app, cfg)
+    assert a["stored"] is False and a["marks"] == {"op_handled": 1}      # A's own view, never stored
+    stored = rec.plain(db.item["dry_run"])
+    assert stored["marks"] == {"op_handled": 2} and [r["seq"] for r in stored["resolved"]] == [2]
+    assert db.item["dry_run_version"] == {"N": "1"}
+    after = once(clients, App(idle=60), cfg, now=NOW + 60)
+    assert after["stored"] is True and after["marks"] == {"op_handled": 2} and [r["seq"] for r in after["resolved"]] == [2]
+    assert db.item["dry_run_version"] == {"N": "2"} and db.writes[-1]["ConditionExpression"] == "#v = :read"
+
+
+def test_a_write_that_fails_otherwise_is_not_taken_for_a_concurrent_run():
+    class Broken(Dynamo):
+        def update_item(self, **kw):
+            raise TimeoutError("no answer")
+    clients, app, cfg = world(item=Broken())
+    with pytest.raises(TimeoutError):
+        once(clients, app, cfg)
+
+
+@pytest.mark.parametrize("intents", [
+    operator("hold", until=NOW + 3600, hold_until=NOW + 3599),                 # shorter than asked
+    {k: v for k, v in operator("hold", until=NOW + 3600).items() if k != "hold_until"},   # missing
+    {**operator("hold", until=NOW + 3600), "hold_until": {"NULL": True}},      # null
+    operator("sleep", hold_until=NOW + 3600),                                  # a sleep beside a hold
+])
+def test_an_intent_that_disagrees_with_the_hold_decides_and_resolves_nothing(intents):
+    """The commands write a hold's hold_until (at least its asked end) and remove it
+    with a sleep in the same transaction, so an item that says otherwise is malformed: no acknowledgement, no sleep."""
+    clients, app, cfg = world(intents=intents, app=App(quiescent=True, idle=9000))
+    record = once(clients, app, cfg)
+    assert record["would"] == "nothing" and "the operators' intents could not be read (Malformed: a " in record["why"]
+    assert record["resolved"] == [] and record["pending"] is None and record["marks"] == {"op_handled": 0}
+
+
+def test_a_hold_that_has_ended_and_an_older_hold_after_a_wake_are_whole():
+    """I2's other side: an expired hold, and a later wake that keeps an older hold, are well formed."""
+    for intents, said in ((operator("hold", at=NOW - 7200, until=NOW - 3600), "awake; the hold ended at"),
+                          (operator("wake", seq=2, hold_until=NOW - 60), "awake"),
+                          (operator("wake", seq=2, hold_until=NOW + 600), "awake")):
+        clients, app, cfg = world(intents=intents, app=App(quiescent=True, idle=9000))
+        record = once(clients, app, cfg)
+        assert record["resolved"][0]["outcome"] == "done" and record["resolved"][0]["why"].startswith(said), record["why"]
+
+
 def test_the_record_keeps_the_last_twenty_resolutions():
     db = Dynamo()
     clients, app, cfg = world(item=db)

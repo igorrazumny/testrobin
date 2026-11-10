@@ -215,7 +215,7 @@ def test_the_role_may_read_and_write_only_its_own_item(fake):
     assert statements["ReadOwnItem"]["Condition"]["ForAllValues:StringEquals"] == {
         "dynamodb:LeadingKeys": ["app", "intent#dry-run"]}   # the operators' dry-run item, never the live one
     assert statements["WriteOwnRecord"]["Condition"]["ForAllValues:StringEquals"] == {
-        "dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]}
+        "dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run", "dry_run_version"]}
     assert statements["ReadService"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:service/testrobin/testrobin"
     assert statements["ListTasks"]["Condition"] == {"ArnEquals": {"ecs:cluster": f"arn:aws:ecs:us-east-2:{ACCOUNT}:cluster/testrobin"}}
     assert statements["ReadTasks"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/*"

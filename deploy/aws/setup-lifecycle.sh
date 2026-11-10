@@ -6,7 +6,7 @@
 #                  demand, key pk) with its time to live on the attribute "expires", which ends the operator
 #                  commands' receipts after a day (the operator plan, section 3); the
 #                  function's role, which may read the ECS service and its tasks, the credential, the item "app"
-#                  and the operators' dry-run item "intent#dry-run", and write only the dry_run record of "app"
+#                  and the operators' dry-run item "intent#dry-run", and write only the dry_run record of "app" and its version
 #                  (read back, then proved with IAM's simulator); the function (Python 3.13, arm64, 30 s) and its schedule,
 #                  every minute; then one run, checked, and its record shown. In
 #                  dry run the function changes nothing but the item's dry_run attribute, so nothing users
@@ -194,7 +194,7 @@ cat > "$WORK/policy.json" <<JSON
    "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app", "intent#dry-run"]},
                  "Null": {"dynamodb:LeadingKeys": "false"}}},
   {"Sid": "WriteOwnRecord", "Effect": "Allow", "Action": "dynamodb:UpdateItem", "Resource": "${TABLE_ARN}",
-   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]},
+   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run", "dry_run_version"]},
                  "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"},
                  "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}}},
   {"Sid": "ReadService", "Effect": "Allow", "Action": "ecs:DescribeServices",
@@ -255,6 +255,7 @@ for _ in $(seq 1 "$TRIES"); do
      && denies dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[other]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[intent#dry-run]" "dynamodb:Attributes=[op]" \
      && allows dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run]" \
+     && allows dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run,dry_run_version]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[state]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run,state]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[other]" "dynamodb:Attributes=[dry_run]" \

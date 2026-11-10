@@ -158,6 +158,12 @@ def read_intents(ddb, cfg):
         return {"error": "Malformed: op.force"}
     if op["kind"] == "hold" and not _time(op.get("until")):
         return {"error": "Malformed: op.until"}
+    # The item as the commands write it in one transaction (operator plan, section 3): a hold sets hold_until to at
+    # least its asked end, a sleep removes it; a later wake keeps an older hold, expired or not.
+    if op["kind"] == "hold" and (until is None or until < op["until"]):
+        return {"error": "Malformed: a hold without its hold_until"}
+    if op["kind"] == "sleep" and until is not None:
+        return {"error": "Malformed: a sleep beside a hold_until"}
     return {"seq": seq, "op": op, "hold_until": until}
 
 
@@ -398,8 +404,10 @@ def _decision(obs, now, op, held):
     if not running:
         if service["desired"] == 0 and not obs["tasks"] and service["pending"] == 0:              # asleep
             if wakes:
+                ended = kind == "hold" and op["until"] <= now
                 return out("wake", f"asleep, with {name}", "started", "asleep: it would wake the app" +
-                           ("; the hold applies once awake" if kind == "hold" else ""))
+                           ("; its hold has already ended" if ended else "; the hold applies once awake"
+                            if kind == "hold" else ""))
             if held:
                 return out("wake", "asleep, with a hold in force", "done", "already asleep")
             return out("nothing", "asleep: no task, nothing pending, desired count 0", "done", "already asleep")
@@ -448,7 +456,8 @@ def _decision(obs, now, op, held):
     elif kind == "wake":
         result = ("done", "awake")
     elif kind == "hold":
-        result = ("done", f"awake; the hold is in force until {_when(op['until'])}")
+        result = ("done", f"awake; the hold is in force until {_when(op['until'])}" if op["until"] > now
+                  else f"awake; the hold ended at {_when(op['until'])}")
     if q is None:   # the intent resolved, the idle decision as before
         return out("nothing", f"{silent}; unknown is not idle, so nothing stops", *result)
     if held:
@@ -541,15 +550,36 @@ def run(clients, cfg, now=None, budget=20.0, http=None):
         resolved = (resolved + [dict(intent, at=now)])[-RESOLVED_KEPT:]
     elif intent:                                                          # started or waits: still pending
         pending = intent
+    read_version = item.get("dry_run_version") if _whole(item.get("dry_run_version")) else None
     record = {"at": now, "mode": "dry run", **decision, "email_igor": email, "unknown_since": since,
               "alerted": alerted, "awake": None if obs["service"].get("error") else awake_proof(obs),
               "intents": intents_seen(obs["intents"]), "marks": marks, "pending": pending, "resolved": resolved,
               "observed": summary(obs)}
-    stored = not item.get("error")   # an unread item keeps its stored record, and with it the incident's clock
-    if stored:
-        clients["dynamodb"].update_item(TableName=cfg["table"], Key=KEY, UpdateExpression="SET dry_run = :d",
-                                        ExpressionAttributeValues={":d": typed(record)})
-    return {**record, "stored": stored}
+    if item.get("error"):   # an unread item keeps its stored record, and with it the incident's clock
+        return {**record, "stored": False}
+    return {**record, "stored": store(clients["dynamodb"], cfg, record, read_version)}
+
+
+def store(ddb, cfg, record, read_version):
+    """The record written only over the version this run read, which the item keeps beside it as dry_run_version:
+    when another run stored a record first, its mark and resolutions stand, this run
+    stores nothing and says so, and the next run decides again from the newer record. The mark never falls and a
+    stored resolution never disappears."""
+    values = {":d": typed(record), ":next": typed((read_version or 0) + 1)}
+    if read_version is None:
+        condition = "attribute_not_exists(#v)"
+    else:
+        condition, values[":read"] = "#v = :read", typed(read_version)
+    try:
+        ddb.update_item(TableName=cfg["table"], Key=KEY, UpdateExpression="SET #d = :d, #v = :next",
+                        ConditionExpression=condition, ExpressionAttributeNames={"#d": "dry_run", "#v": "dry_run_version"},
+                        ExpressionAttributeValues=values)
+    except Exception as exc:  # noqa: BLE001 - only the failed condition is a concurrent run; anything else is raised
+        code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code") or type(exc).__name__
+        if code != "ConditionalCheckFailedException":
+            raise
+        return False
+    return True
 
 
 def handler(event, context):
