@@ -45,7 +45,14 @@ def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+REDACTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNREDACTED") else "\tx-testrobin-control")
+PROTECTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNPROTECTED") else "\tx-testrobin-control")
 if cmd == "sts get-caller-identity": print(ACCT)
+elif cmd == "wafv2 list-web-acls": print(f"arn:aws:wafv2:us-east-1:{ACCT}:global/webacl/testrobin-app-edge/abc\tabc")
+elif cmd == "wafv2 get-logging-configuration":
+    if os.environ.get("FAKE_NO_WAF_LOG"): gone("An error occurred (WAFNonexistentItemException)")
+    print(REDACTING)
+elif cmd == "wafv2 get-web-acl": print(PROTECTING)
 elif cmd == "ssm get-parameter":
     if not state.get("credential"): gone("ParameterNotFound")
     print("{}")
@@ -227,6 +234,19 @@ def test_a_simulator_that_allows_everything_or_fails_never_counts_as_a_proof(fak
     r = run(fake, LIFECYCLE_TRIES="2", **{broken: "1"})
     assert r.returncode != 0 and "IAM's simulator does not show" in r.stderr
     assert "lambda create-function" not in names(calls(fake))
+
+
+@pytest.mark.parametrize("gap, said", [("FAKE_UNREDACTED", "the firewall's log does not redact x-testrobin-control"),
+                                       ("FAKE_UNPROTECTED", "data protection does not cover x-testrobin-control")])
+def test_nothing_is_made_until_the_firewall_never_logs_the_credential(fake, gap, said):
+    r = run(fake, **{gap: "1"})
+    assert r.returncode != 0 and said in r.stderr and "make setup-edge" in r.stderr
+    assert not {"ssm put-parameter", "dynamodb create-table", "iam create-role", "lambda create-function"} & set(names(calls(fake)))
+
+
+def test_a_firewall_that_keeps_no_log_is_fine(fake):
+    r = run(fake, FAKE_NO_WAF_LOG="1")                            # the free plan keeps no firewall log
+    assert r.returncode == 0 and "it keeps no log" in r.stdout
 
 
 def test_the_function_gets_every_setting_the_reconciler_requires(fake):

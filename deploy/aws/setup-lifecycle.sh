@@ -15,6 +15,8 @@
 #                  stay; the app holds the credential until a deploy without it.
 set -euo pipefail
 REGION=us-east-2
+EDGE_REGION=us-east-1        # CloudFront's web ACL
+ACL_NAME=testrobin-app-edge
 NAME=testrobin-lifecycle     # the table, the function, its role, its log and its schedule
 CLUSTER=testrobin
 SERVICE=testrobin
@@ -94,6 +96,31 @@ if [ "$MODE" = remove ]; then
   echo "kept: the table ${NAME} and ${CREDENTIAL_PARAM}"
   exit 0
 fi
+
+# The reconciler sends the credential through app.testrobin.ai, so a request of it that a firewall rule counts or
+# blocks must not write it to a log: setup-edge.py redacts x-testrobin-control in the
+# firewall's log and the web ACL's data protection. Nothing is made before both are confirmed.
+echo "### the firewall never logs the controller's credential ###"
+read -r ACL_ARN ACL_ID < <(aws wafv2 list-web-acls --scope CLOUDFRONT --region "$EDGE_REGION" \
+  --query "WebACLs[?Name=='${ACL_NAME}'] | [0].[ARN,Id]" --output text) || true
+need "${ACL_ARN:-}" "the web ACL ${ACL_NAME}"
+if aws wafv2 get-logging-configuration --resource-arn "$ACL_ARN" --region "$EDGE_REGION" \
+     --query 'LoggingConfiguration.RedactedFields[].SingleHeader.Name' --output text >"$WORK/redacted.txt" 2>"$WORK/redacted.err"; then
+  tr '\t' '\n' < "$WORK/redacted.txt" | grep -qx x-testrobin-control \
+    || die "the firewall's log does not redact x-testrobin-control: apply make setup-edge first"
+  echo "its log redacts the header"
+elif grep -q WAFNonexistentItemException "$WORK/redacted.err"; then
+  echo "it keeps no log"
+else
+  cat "$WORK/redacted.err" >&2
+  die "could not read the firewall's log configuration"
+fi
+aws wafv2 get-web-acl --name "$ACL_NAME" --scope CLOUDFRONT --id "${ACL_ID:-}" --region "$EDGE_REGION" \
+  --query 'WebACL.DataProtectionConfig.DataProtections[].Field.FieldKeys[]' --output text >"$WORK/protected.txt" \
+  || die "could not read the web ACL's data protection"
+tr '\t' '\n' < "$WORK/protected.txt" | grep -qx x-testrobin-control \
+  || die "the web ACL's data protection does not cover x-testrobin-control: apply make setup-edge first"
+echo "its data protection covers the header"
 
 echo "### the controller's credential (${CREDENTIAL_PARAM}) ###"
 if exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
