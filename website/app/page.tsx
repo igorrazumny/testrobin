@@ -6,6 +6,19 @@ import HomeCards, { type HomeCard } from "@/components/HomeCards";
 // not-found page, which also uses the layout's, gets none.
 export const metadata: Metadata = { alternates: { canonical: "/" } };
 
+// Structured data for search engines (REQ-593, second amendment of 2026-11-10): TestRobin as a software
+// application, saying nothing the visible page does not (the description is the hero's text). TestRobin stays
+// standalone (2026-11-10), so no maker is named.
+const STRUCTURED_DATA = {
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "TestRobin",
+  description: "AI test execution with evidence captured as it runs",
+  url: "https://testrobin.ai/",
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: "Web",
+};
+
 // Home is the short version of TestRobin, in the words of the product deck "9robots Overview and Products" of 2026-11-07
 // (REQ-593, third amendment of 2026-11-07): what it is, the pain it solves and how it works; the cards carry no icon.
 // The longer texts are on 9robots.ai's TestRobin page; the architecture page is the deep dive.
@@ -56,6 +69,7 @@ const features: HomeCard[] = [
 export default function Home() {
   return (
     <main>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(STRUCTURED_DATA) }} />
       <section className="hero">
         <div className="site-wrap hero-body">
           <h1 className="hero-title">
