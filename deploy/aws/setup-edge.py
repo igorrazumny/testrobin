@@ -7,7 +7,10 @@ taken as an argument, so it stays out of every process list.
   protection                     the web ACL's data protection: credentials replaced in its logs and samples
   logging LOG ACL                the WAF log's configuration: credentials redacted, only requests a rule matched
   cf-fields                      the CloudFront access log's fields: none that can carry a credential
-  distribution REF ALB CERT ACL SECRET_FILE   the distribution's config
+  distribution REF ALB CERT ACL SECRET_FILE [WAKE_HOST OAC_ID]   the distribution's config; with the wake function's
+                                 URL host and its origin access control, the /_wake* route too (REQ-594 step 3)
+  holds WANT_FILE LIVE_FILE      exit 0 when the live config holds everything WANT asks for; else the paths that
+                                 differ, never a value (a config carries the origin secret)
   conditions SECRET_FILE         the listener rule's condition: the origin header with the secret
   forward TG                     a listener action that forwards to target group TG
   deny                           the listener's default action once locked: a plain 403
@@ -18,6 +21,7 @@ taken as an argument, so it stays out of every process list.
 """
 import hashlib
 import json
+import re
 import sys
 
 DOMAIN = "app.testrobin.ai"
@@ -25,6 +29,13 @@ HEADER = "X-TestRobin-Origin"
 ORIGIN_ID = "testrobin-alb"
 CACHING_DISABLED = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # AWS managed cache policy
 ALL_VIEWER = "216adef6-5c7f-47e4-b989-5492eafa07d3"        # AWS managed origin request policy: every header, cookie, query
+# The wake function (REQ-594 step 3, the wake plan section 4): a Lambda function URL behind
+# an origin access control of type lambda; its own Host, so every viewer header except Host.
+WAKE_ORIGIN_ID = "testrobin-wake"
+WAKE_PATH = "/_wake*"
+ALL_VIEWER_EXCEPT_HOST = "b689b0a8-53d0-40ab-baf2-68738e2966ac"  # AWS managed origin request policy
+WAKE_HOST = re.compile(r"[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws")
+METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]   # CloudFront allows POST only with all seven
 # A test start answers within 30 s (REQ-063/064); live run streams send a keep-alive every 30 s.
 ORIGIN_READ_TIMEOUT = 60
 WINDOW = 300  # rate limits count requests per IP address over 5 minutes
@@ -122,9 +133,29 @@ def secret(path):
     return value
 
 
-def distribution(ref, alb, cert, acl, secret_file):
-    methods = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
-    return {
+def wake_route(host, oac_id):
+    """The wake function's origin and its /_wake* behaviour: caching disabled, every method, every viewer header
+    but Host, signed by the origin access control (REQ-594 step 3)."""
+    if not WAKE_HOST.fullmatch(host) or not re.fullmatch(r"[A-Z0-9]+", oac_id or ""):
+        sys.exit("the wake route needs a function URL's host and its origin access control's id")
+    origin = {"Id": WAKE_ORIGIN_ID, "DomainName": host, "OriginPath": "", "CustomHeaders": {"Quantity": 0},
+              "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "https-only",
+                                     "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+                                     "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5},
+              "ConnectionAttempts": 3, "ConnectionTimeout": 10, "OriginShield": {"Enabled": False},
+              "OriginAccessControlId": oac_id}
+    behaviour = {"PathPattern": WAKE_PATH, "TargetOriginId": WAKE_ORIGIN_ID, "ViewerProtocolPolicy": "redirect-to-https",
+                 "AllowedMethods": {"Quantity": len(METHODS), "Items": METHODS,
+                                    "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+                 "CachePolicyId": CACHING_DISABLED, "OriginRequestPolicyId": ALL_VIEWER_EXCEPT_HOST, "Compress": False,
+                 "SmoothStreaming": False, "FieldLevelEncryptionId": "",
+                 "LambdaFunctionAssociations": {"Quantity": 0}, "FunctionAssociations": {"Quantity": 0}}
+    return origin, behaviour
+
+
+def distribution(ref, alb, cert, acl, secret_file, wake_host=None, oac_id=None):
+    methods = METHODS
+    config = {
         "CallerReference": ref,
         "Comment": "TestRobin app edge (REQ-574 phase A)",
         "Enabled": True,
@@ -156,6 +187,37 @@ def distribution(ref, alb, cert, acl, secret_file):
         "DefaultRootObject": "",
         "Logging": {"Enabled": False, "IncludeCookies": False, "Bucket": "", "Prefix": ""},
     }
+    if wake_host:   # everything above stays as it is; the wake function's origin and behaviour are added
+        origin, behaviour = wake_route(wake_host, oac_id)
+        config["Origins"] = {"Quantity": 2, "Items": config["Origins"]["Items"] + [origin]}
+        config["CacheBehaviors"] = {"Quantity": 1, "Items": [behaviour]}
+    return config
+
+
+def differences(want, live, path="config"):
+    """The paths where `live` does not hold what `want` asks for. A mapping holds another's keys and values, AWS's own
+    extra keys allowed; a list of plain values holds them in any order; a list of mappings holds each wanted one in
+    some element. Only paths are reported, never a value."""
+    if isinstance(want, dict):
+        if not isinstance(live, dict):
+            return [path]
+        return [d for k, v in want.items() for d in (differences(v, live[k], f"{path}.{k}") if k in live else [f"{path}.{k}"])]
+    if isinstance(want, list):
+        if not isinstance(live, list):
+            return [path]
+        if all(not isinstance(x, (dict, list)) for x in want):
+            return [] if set(map(json.dumps, want)) <= set(map(json.dumps, live)) else [path]
+        return [f"{path}[{i}]" for i, w in enumerate(want) if not any(not differences(w, x) for x in live)]
+    return [] if want == live else [path]
+
+
+def holds(want_file, live_file):
+    want, live = load(want_file), load(live_file)
+    want.pop("CallerReference", None)
+    missing = differences(want, live)
+    if missing:
+        sys.exit("the distribution does not hold the configuration just set: " + ", ".join(missing[:8]))
+    return "the distribution holds the configuration just set"
 
 
 def conditions(secret_file):
@@ -247,6 +309,8 @@ def main(cmd, *args):
         print(mode(*args))
     elif cmd == "digest":
         print(digest(*args))
+    elif cmd == "holds":
+        print(holds(*args))
     else:
         sys.exit("unknown command: %s" % cmd)
 

@@ -12,8 +12,14 @@
 #   --back         the way back: the load balancer accepts direct requests again, then
 #                  app.testrobin.ai points at it again. The distribution, the web ACL and the plan
 #                  stay (cancel the plan in the CloudFront console if they are not wanted).
+#   --without-wake builds as without an argument, but leaves the /_wake* route out and then deletes its origin
+#                  access control: the way back of make setup-wake ARGS=--remove (REQ-594 step 3).
 #   --status       only reads.
 # The origin secret never appears on a command line: it goes through files only.
+# The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
+# finds: the wake function's URL found, the route is in; "not found", it is out and the run says so; any other answer
+# stops the run before it changes anything. After every deployment the configuration is read back and must hold
+# everything the template asked for.
 set -euo pipefail
 REGION=us-east-2
 EDGE_REGION=us-east-1   # CloudFront's certificate, its web ACL and their logs live here
@@ -26,6 +32,7 @@ CF_ZONE=Z2FDTNDATAQYW2  # the hosted zone of every CloudFront distribution
 PREFIX_LIST=com.amazonaws.global.cloudfront.origin-facing
 RETENTION=30            # days, for both logs (clause 4)
 OLD_TTL=60              # what resolvers may still cache of the old address after the DNS move
+WAKE_FUNCTION=testrobin-wake  # the wake function (make setup-wake) and its origin access control's name
 TRIES="${EDGE_TRIES:-80}"   # polls
 PAUSE="${EDGE_PAUSE:-15}"   # seconds between polls
 PY=(python3 -I "$(cd "$(dirname "$0")" && pwd)/setup-edge.py")
@@ -35,14 +42,16 @@ need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" 2>/dev/null || true; }
 
 MODE=build
-[ $# -le 1 ] || die "too many arguments (usage: setup-edge.sh [--switch|--block|--back|--status])"
+WAKE=follow
+[ $# -le 1 ] || die "too many arguments (usage: setup-edge.sh [--switch|--block|--back|--without-wake|--status])"
 case "${1:-}" in
   "") ;;
+  --without-wake) WAKE=off ;;
   --switch) MODE=switch ;;
   --block) MODE=block ;;
   --back) MODE=back ;;
   --status) MODE=status ;;
-  *) die "unknown argument: $1 (usage: setup-edge.sh [--switch|--block|--back|--status])" ;;
+  *) die "unknown argument: $1 (usage: setup-edge.sh [--switch|--block|--back|--without-wake|--status])" ;;
 esac
 for t in aws curl dig openssl python3; do command -v "$t" >/dev/null || die "$t is needed"; done
 
@@ -138,6 +147,9 @@ if [ "$MODE" = status ]; then
   else echo "distribution: ${D_ID} ${D_DOMAIN} ${D_STATUS}; plan: $(plan "$D_ARN" "${A_ARN:-}")"; fi
   echo "${DOMAIN} points at: $(dns_target)"
   echo "load balancer: $(lock_state)"
+  if [ "${D_ID:-None}" != None ]; then
+    echo "wake route: $(aws cloudfront get-distribution-config --id "$D_ID" --query "DistributionConfig.CacheBehaviors.Items[?PathPattern=='/_wake*'].TargetOriginId | [0]" --output text)"
+  fi
   exit 0
 fi
 
@@ -214,6 +226,44 @@ log_group() {  # $1 = name; created with RETENTION days, its ARN (without :*) ec
     --query "logGroups[?logGroupName=='$1'] | [0].arn" --output text | sed 's/:\*$//'
 }
 
+wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when the route stays out (A2's three cases)
+  local url
+  WAKE_HOST=""
+  if [ "$WAKE" = off ]; then echo "the /_wake* route is left out (--without-wake)"; return 0; fi
+  if url=$(aws lambda get-function-url-config --function-name "$WAKE_FUNCTION" --region "$REGION" --query FunctionUrl \
+      --output text 2>"$WORK/wake.err"); then
+    WAKE_HOST=${url#https://}; WAKE_HOST=${WAKE_HOST%/}
+    need "$WAKE_HOST" "the wake function's URL"
+    echo "the wake function's URL found: the /_wake* route is in"
+  elif grep -q ResourceNotFoundException "$WORK/wake.err"; then
+    echo "no wake function: the /_wake* route stays out"
+  else
+    cat "$WORK/wake.err" >&2
+    die "could not tell whether the wake function's URL exists; nothing was changed"
+  fi
+}
+
+wake_access() {  # sets OAC_ID: the origin access control that signs every request to the wake function, made once
+  OAC_ID=$(aws cloudfront list-origin-access-controls \
+    --query "OriginAccessControlList.Items[?Name=='${WAKE_FUNCTION}'].Id | [0]" --output text)
+  if [ "${OAC_ID:-None}" = None ]; then
+    OAC_ID=$(aws cloudfront create-origin-access-control --origin-access-control-config \
+      "Name=${WAKE_FUNCTION},Description=TestRobin wake function (REQ-594),SigningProtocol=sigv4,SigningBehavior=always,OriginAccessControlOriginType=lambda" \
+      --query OriginAccessControl.Id --output text)
+  fi
+  need "$OAC_ID" "the wake function's origin access control"
+}
+
+wake_access_gone() {  # after the distribution is deployed without the route, its origin access control goes
+  local id etag
+  id=$(aws cloudfront list-origin-access-controls \
+    --query "OriginAccessControlList.Items[?Name=='${WAKE_FUNCTION}'].Id | [0]" --output text)
+  [ "${id:-None}" != None ] || return 0
+  etag=$(aws cloudfront get-origin-access-control --id "$id" --query ETag --output text)
+  aws cloudfront delete-origin-access-control --id "$id" --if-match "$etag"
+  echo "the wake function's origin access control deleted"
+}
+
 distribution() {  # leaves D_ID D_ARN D_DOMAIN
   local ref etag want
   read -r D_ID D_ARN D_DOMAIN _ <<< "$(dist)"
@@ -221,7 +271,9 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN
   if [ "${D_ID:-None}" != None ]; then
     ref=$(aws cloudfront get-distribution-config --id "$D_ID" --query DistributionConfig.CallerReference --output text)
   fi
-  "${PY[@]}" distribution "$ref" "$ALB_DNS" "$CERT" "$ACL_ARN" "$WORK/secret" > "$WORK/dist.json"
+  OAC_ID=""
+  [ -z "${WAKE_HOST:-}" ] || wake_access
+  "${PY[@]}" distribution "$ref" "$ALB_DNS" "$CERT" "$ACL_ARN" "$WORK/secret" "${WAKE_HOST:-}" "$OAC_ID" > "$WORK/dist.json"
   want=$("${PY[@]}" digest "$WORK/dist.json")
   if [ "${D_ID:-None}" = None ]; then
     read -r D_ID D_ARN D_DOMAIN <<< "$(aws cloudfront create-distribution --distribution-config "file://$WORK/dist.json" \
@@ -234,6 +286,9 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN
   aws cloudfront tag-resource --resource "$D_ARN" --tags "Items=[{Key=testrobin:config,Value=$want}]"
   echo "waiting for CloudFront to deploy ${D_ID} (several minutes)"
   aws cloudfront wait distribution-deployed --id "$D_ID"
+  aws cloudfront get-distribution-config --id "$D_ID" --query DistributionConfig --output json > "$WORK/live.json" \
+    || die "could not read the distribution's configuration back"
+  "${PY[@]}" holds "$WORK/dist.json" "$WORK/live.json" || die "check the distribution ${D_ID}"
 }
 
 edge_logs() {  # WAF log and CloudFront access log, both kept RETENTION days (clause 4); neither may hold a
@@ -284,6 +339,11 @@ check_edge() {  # REQ-574 phase A clause 6: the app answers through the distribu
   [ "$(via_edge /ws -o /dev/null -w '%{http_code}' --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
       -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' -m 5)" = 101 ] \
     || die "a WebSocket upgrade must pass through the edge"
+  if [ -n "${WAKE_HOST:-}" ]; then
+    via_edge /_wake/status | python3 -I -c 'import json, sys; sys.exit(0 if isinstance(json.load(sys.stdin).get("state"), str) else 1)' \
+      2>/dev/null || die "GET /_wake/status does not answer through ${D_DOMAIN}; make setup-edge ARGS=--without-wake takes the route out"
+    echo "the wake route answers through ${D_DOMAIN}: GET /_wake/status"
+  fi
   echo "edge checked through ${D_DOMAIN}: health, agent card, A2A 401, /traces 401, WebSocket 101"
 }
 
@@ -306,6 +366,7 @@ build() {  # $1 = the rules' mode: count, or the existing web ACL's (current_mod
   distribution
   edge_logs
   check_edge
+  [ "$WAKE" != off ] || wake_access_gone
 }
 
 # --- the load balancer -----------------------------------------------------------------------------
@@ -436,6 +497,7 @@ subscribe() {  # the flat-rate Pro plan for the distribution and its web ACL (20
 case "$MODE" in
   build)
     RULES_MODE=$(current_mode) || exit 1
+    wake_lookup
     build "$RULES_MODE"
     echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
     ;;
@@ -447,6 +509,7 @@ case "$MODE" in
     ;;
   switch)
     RULES_MODE=$(current_mode) || exit 1
+    wake_lookup
     build "$RULES_MODE"
     point "$D_DOMAIN" "$CF_ZONE"
     echo "${DOMAIN} points at ${D_DOMAIN}; waiting for this machine to reach it through CloudFront"

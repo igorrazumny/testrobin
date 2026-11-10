@@ -1,0 +1,147 @@
+"""REQ-594 phase 2, step 3: the /_wake* route in setup-edge.py and setup-edge.sh (wake plan revision 3, section 4).
+
+The helper's template with the route is the one without it plus one origin and one behaviour; the route follows what
+each build finds: the URL found, it is in; "not found", it is out and the run says so; any other
+answer stops the run before it changes anything. --without-wake takes it out and deletes its origin access control;
+after every deployment the configuration read back must hold everything the template asked for. The script runs
+against the stand-ins of test_req574_edge_script.py.
+"""
+import copy
+import json
+import subprocess
+
+import pytest
+
+from backend.tests.test_req574_edge_helper import ALB, HELPER, SECRET, helper, secret_file
+from backend.tests.test_req574_edge_script import _calls, _changes, _run, _state, _world
+
+HOST = "abc123def456.lambda-url.us-east-2.on.aws"
+METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
+
+
+def configs(tmp_path):
+    base = ("distribution", "ref-1", ALB, "arn:cert", "arn:acl", secret_file(tmp_path))
+    return json.loads(helper(*base)), json.loads(helper(*base, HOST, "E2OAC1"))
+
+
+def test_the_route_adds_one_origin_and_one_behaviour_and_changes_nothing_else(tmp_path):
+    without, routed = configs(tmp_path)
+    origin, behaviour = routed["Origins"]["Items"][1], routed["CacheBehaviors"]["Items"][0]
+    assert dict(routed, Origins=without["Origins"], CacheBehaviors=without["CacheBehaviors"]) == without
+    assert routed["Origins"]["Items"][0] == without["Origins"]["Items"][0] and routed["Origins"]["Quantity"] == 2
+    assert origin["DomainName"] == HOST and origin["OriginAccessControlId"] == "E2OAC1"
+    assert origin["CustomOriginConfig"]["OriginProtocolPolicy"] == "https-only" and origin["CustomHeaders"] == {"Quantity": 0}
+    assert SECRET not in json.dumps(origin) and SECRET not in json.dumps(behaviour)   # the origin secret stays with the app
+    assert behaviour["PathPattern"] == "/_wake*" and behaviour["TargetOriginId"] == origin["Id"]
+    assert behaviour["CachePolicyId"] == "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"            # CachingDisabled
+    assert behaviour["OriginRequestPolicyId"] == "b689b0a8-53d0-40ab-baf2-68738e2966ac"    # AllViewerExceptHostHeader
+    assert sorted(behaviour["AllowedMethods"]["Items"]) == sorted(METHODS)
+
+
+@pytest.mark.parametrize("host, oac", [("evil.example.com", "E2OAC1"), (HOST + ".example.com", "E2OAC1"),
+                                       (HOST, ""), (HOST, "E2 OAC")])
+def test_the_route_needs_a_function_url_host_and_its_access_control(tmp_path, host, oac):
+    out = subprocess.run(["python3", "-I", str(HELPER), "distribution", "ref-1", ALB, "arn:cert", "arn:acl",
+                          secret_file(tmp_path), host, oac], capture_output=True, text=True)
+    assert out.returncode != 0 and out.stdout == ""
+
+
+def holds(tmp_path, want, live):
+    (tmp_path / "want.json").write_text(json.dumps(want))
+    (tmp_path / "live.json").write_text(json.dumps(live))
+    return subprocess.run(["python3", "-I", str(HELPER), "holds", str(tmp_path / "want.json"), str(tmp_path / "live.json")],
+                          capture_output=True, text=True)
+
+
+def test_the_read_back_allows_awss_additions_and_order_but_not_a_missing_or_changed_part(tmp_path):
+    _, want = configs(tmp_path)
+    live = copy.deepcopy(want)
+    live["CallerReference"] = "set-by-aws"
+    live["DefaultCacheBehavior"]["AllowedMethods"]["Items"].reverse()
+    live["DefaultCacheBehavior"]["TrustedSigners"] = {"Enabled": False, "Quantity": 0}
+    live["ViewerCertificate"]["CertificateSource"] = "acm"
+    live["Origins"]["Items"].reverse()
+    assert holds(tmp_path, want, live).returncode == 0
+    for change in (lambda c: c.update(CacheBehaviors={"Quantity": 0}),
+                   lambda c: c["Origins"]["Items"][0]["CustomHeaders"]["Items"][0].update(HeaderValue="f" * 64),
+                   lambda c: c["DefaultCacheBehavior"].pop("OriginRequestPolicyId")):
+        changed = copy.deepcopy(want)
+        change(changed)
+        out = holds(tmp_path, want, changed)
+        assert out.returncode != 0 and "does not hold the configuration just set: config." in out.stderr
+        assert SECRET not in out.stdout + out.stderr and "f" * 64 not in out.stdout + out.stderr
+
+
+def with_wake(tmp_path):
+    d = _world(tmp_path)
+    s = _state(d)
+    s["wake_url"] = f"https://{HOST}/"
+    (d / "state.json").write_text(json.dumps(s))
+    return d
+
+
+def behaviours(d):
+    return _state(d)["dist"]["config"]["CacheBehaviors"]
+
+
+def test_the_route_is_in_when_the_wake_functions_url_is_found(tmp_path):
+    d = with_wake(tmp_path)
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    origins = _state(d)["dist"]["config"]["Origins"]["Items"]
+    assert [o["Id"] for o in origins] == ["testrobin-alb", "testrobin-wake"] and origins[1]["DomainName"] == HOST
+    assert behaviours(d)["Items"][0]["PathPattern"] == "/_wake*"
+    oac = _state(d)["oac"]["config"]
+    for part in ("OriginAccessControlOriginType=lambda", "SigningBehavior=always", "SigningProtocol=sigv4"):
+        assert part in oac
+    assert "the /_wake* route is in" in r.stdout and "the wake route answers through d111.cloudfront.net" in r.stdout
+    read_back = [c for c in _calls(d) if c[:3] == ["aws", "cloudfront", "get-distribution-config"] and "DistributionConfig" in c]
+    assert read_back, "the configuration is read back after the deployment"
+
+
+def test_not_found_leaves_the_route_out_and_says_so(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    assert behaviours(d) == {"Quantity": 0} and _state(d).get("oac") is None
+    assert "no wake function: the /_wake* route stays out" in r.stdout
+
+
+def test_any_other_answer_stops_before_anything_changes_and_keeps_a_route_in(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, FAKE_WAKE="fail")
+    assert r.returncode != 0 and "could not tell whether the wake function's URL exists; nothing was changed" in r.stderr
+    assert _changes(d) == []
+    d = with_wake(tmp_path / "routed")
+    assert _run(d).returncode == 0
+    before = len(_changes(d))
+    r = _run(d, FAKE_WAKE="fail")                     # a later run for another reason, while the URL cannot be read
+    assert r.returncode != 0 and _changes(d)[before:] == []
+    assert behaviours(d)["Items"][0]["PathPattern"] == "/_wake*"
+
+
+def test_without_wake_takes_the_route_out_then_deletes_its_access_control(tmp_path):
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    before = len(_changes(d))
+    r = _run(d, "--without-wake")
+    assert r.returncode == 0, r.stderr
+    assert behaviours(d) == {"Quantity": 0} and len(_state(d)["dist"]["config"]["Origins"]["Items"]) == 1
+    assert _state(d)["oac"] is None and "the /_wake* route is left out (--without-wake)" in r.stdout
+    order = [c[2] for c in _changes(d)[before:]]
+    assert order.index("update-distribution") < order.index("delete-origin-access-control")
+
+
+def test_a_distribution_that_does_not_hold_what_was_set_stops_the_run(tmp_path):
+    d = with_wake(tmp_path)
+    r = _run(d, FAKE_DROP="route")
+    assert r.returncode != 0 and "does not hold the configuration just set: config.CacheBehaviors" in r.stderr
+    assert SECRET not in r.stdout + r.stderr
+
+
+def test_status_shows_the_route(tmp_path):
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    before = len(_changes(d))
+    r = _run(d, "--status")
+    assert r.returncode == 0 and "wake route: testrobin-wake" in r.stdout and len(_changes(d)) == before
