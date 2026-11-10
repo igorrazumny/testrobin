@@ -9,7 +9,9 @@ controller only:
   also counts as activity at that moment.
 - GET /_control/ready reads a known record from the database, an organization (every working installation
   has one: the demo's, which every start seeds, or its users'; not the demo's alone, which a start may refuse
-  to seed), and answers {"ready": true} with no content, or 503 {"ready": false}.
+  to seed), and answers 200 with {"ready": true} and no content, or 200 with
+  {"ready": false}: never 503, which CloudFront would replace by its waking page (REQ-594 clause 6 as
+  clarified 2026-11-10; the reconciler reads both forms).
 
 Both need the controller's credential in X-TestRobin-Control, compared in constant time with
 CONTROL_SECRET (REQ-597 clause 2 as clarified 2026-11-10; surrounding whitespace is not part of it, as
@@ -107,8 +109,7 @@ def mount(inner, credential=None, work_counts=None, ready=None):
             except Exception as exc:  # noqa: BLE001 - any failure to read is "not ready"; only its type is logged
                 logger.warning("Readiness check failed: %s", type(exc).__name__)
                 present = False
-            await JSONResponse({"ready": bool(present)}, status_code=200 if present else 503,
-                               headers={"Cache-Control": "no-store"})(scope, receive, send)
+            await JSONResponse({"ready": bool(present)}, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
 

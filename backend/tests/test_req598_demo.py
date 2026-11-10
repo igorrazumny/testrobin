@@ -219,7 +219,7 @@ def test_enter_says_when_the_demo_is_not_set_up(guard, monkeypatch):
     for name, found in cases.items():
         monkeypatch.setattr(queries, "get_user_by_email", lambda s, email, found=found: found)
         r = call(app, "POST", "/demo/enter")
-        assert (r.status_code, r.json()["error"]) == (503, demo.NOT_SET_UP), name
+        assert (r.status_code, r.json()["error"]) == (409, demo.NOT_SET_UP), name   # REQ-594 clause 6: never 503
     assert inner.calls == []
 
 
@@ -355,13 +355,14 @@ def test_preparing_is_bounded_whatever_the_cache_or_the_model_does(guard, stand_
     stand_in.compile_fails = True  # the model, or the compiler's cache and its fallback, fail
     for _ in range(3):
         r = call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM})
-        assert (r.status_code, r.json()) == (503, {"error": demo.NOT_PREPARABLE})
+        assert (r.status_code, r.json()) == (500, {"error": demo.NOT_PREPARABLE}) and r.headers["retry-after"] == "60"
     r = call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM})  # the fourth in the hour
-    assert r.status_code == 503 and r.json()["error"].startswith("This is the live demo: its tests could not be prepared")
+    assert r.status_code == 429 and r.json()["error"].startswith("This is the live demo: its tests could not be prepared")
+    assert 0 < int(r.headers["retry-after"]) <= 3600   # until the hour's first attempt is an hour old
     assert "Try again at" in r.json()["error"]
     assert len(stand_in.compiled) == 3  # three model calls an hour, whatever the visitors send
     stand_in.compile_fails = False
-    assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM}).status_code == 503
+    assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM}).status_code == 429
     assert len(stand_in.compiled) == 3
     r = call(app, "POST", "/runs/start", auth=DEMO, body=GOOD_START)  # not prepared: no run
     assert (r.status_code, r.json()) == (403, {"error": demo.NOT_PREPARED}) and inner.calls == []
@@ -374,7 +375,7 @@ def test_preparing_is_bounded_whatever_the_cache_or_the_model_does(guard, stand_
     assert stand_in.apps["app-form"]["prepared"] is None
     for _ in range(2):
         assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM}).status_code == 200
-    assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM}).status_code == 503
+    assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": FORM}).status_code == 429
     assert len(stand_in.compiled) == 3
     assert call(app, "POST", "/test-cases/compile-text", auth=DEMO, body={"text": SHOP}).status_code == 200  # the prepared test still serves
     assert len(stand_in.compiled) == 3 and inner.calls == []
@@ -510,7 +511,8 @@ def test_a_failed_lookup_refuses_the_start_and_the_compile(guard, monkeypatch):
     good = {"session_id": "h", "steps": [{}], "app_id": "app-shop", "script_text": SHOP, "headless": True}
     for path, body in (("/runs/start", good), ("/test-cases/compile-text", {"text": SHOP})):
         r = call(app, "POST", path, auth=DEMO, body=body)
-        assert (r.status_code, r.json()) == (503, {"error": demo.UNAVAILABLE}), path
+        assert (r.status_code, r.json()) == (500, {"error": demo.UNAVAILABLE}), path
+        assert r.headers["retry-after"] == "60", path
     assert inner.calls == []
 
 

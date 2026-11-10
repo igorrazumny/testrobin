@@ -199,7 +199,7 @@ def test_the_real_readiness_reads_any_organization_not_only_the_demos(sqlite_eng
     app = control.mount(inner_app([]), credential=CREDENTIAL, work_counts=lambda: dict(NO_WORK))  # the real ready
     with caplog.at_level(logging.WARNING, logger="testrobin"):
         sent = call(app, asking("/_control/ready"))          # no tables: the read fails, by its type only
-    assert status(sent) == 503 and body(sent) == {"ready": False} and "OperationalError" in caplog.text
+    assert status(sent) == 200 and body(sent) == {"ready": False} and "OperationalError" in caplog.text
     Base.metadata.create_all(engine)
     assert control.known_record_present() is False
     with session() as s:
@@ -242,7 +242,8 @@ def test_ready_reads_the_known_record_and_says_nothing_else():
     sent = call(app, asking("/_control/ready"))
     assert status(sent) == 200 and body(sent) == {"ready": True}
     app, _ = controlled(ready=lambda: False)
-    assert status(call(app, asking("/_control/ready"))) == 503
+    sent = call(app, asking("/_control/ready"))    # 200, never 503 (REQ-594 clause 6 as clarified)
+    assert status(sent) == 200 and body(sent) == {"ready": False}
 
 
 def test_a_database_failure_is_not_ready_and_logs_only_its_type(caplog):
@@ -251,7 +252,7 @@ def test_a_database_failure_is_not_ready_and_logs_only_its_type(caplog):
     app, _ = controlled(ready=broken)
     with caplog.at_level(logging.WARNING, logger="testrobin"):
         sent = call(app, asking("/_control/ready"))
-    assert status(sent) == 503 and body(sent) == {"ready": False}
+    assert status(sent) == 200 and body(sent) == {"ready": False}
     assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text and "db.example" not in caplog.text
 
 

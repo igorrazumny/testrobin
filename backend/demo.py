@@ -264,7 +264,7 @@ def enter():
     try:
         user = get_user_by_email(db, EMAIL)
         if user is None or not user.is_active or user.role != ROLE:
-            return JSONResponse(status_code=503, content={"error": NOT_SET_UP})
+            return JSONResponse(status_code=409, content={"error": NOT_SET_UP})   # a state, not an outage
         visitor = demo_visitors.register()
         token = auth_local.create_access_token(user.id, user.org_id, user.email, user.role, extra={"visitor": visitor})
         log_action(db, user.org_id, user.id, "demo_enter", "user", user.id)
@@ -373,8 +373,15 @@ def open_again(times, now):
     return when
 
 
-def refuse(message, status=403):
-    return JSONResponse(status_code=status, content={"error": message})
+RETRY_SECONDS = 60   # "try again in a minute"
+
+
+def refuse(message, status=403, retry_after=None):
+    """The demo's refusal: its message as {"error": ...}. Never 502, 503 or 504, which CloudFront would replace
+    by its waking page (REQ-594 clause 6 as clarified 2026-11-10): a limit is 429, the demo's own failure 500,
+    each with Retry-After when the message says when to try again."""
+    headers = {"Retry-After": str(max(1, int(retry_after)))} if retry_after is not None else None
+    return JSONResponse(status_code=status, content={"error": message}, headers=headers)
 
 
 def _match(apps, text, app_id=None):
@@ -407,7 +414,7 @@ async def prepare(body, now=None):
         apps, times = await run_in_threadpool(_lookups)
     except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
         logger.warning("REQ-598: the demo's lookups failed: %r", exc)
-        return refuse(UNAVAILABLE, status=503)
+        return refuse(UNAVAILABLE, status=500, retry_after=RETRY_SECONDS)
     now = now or datetime.now(timezone.utc)
     app_id, app = _match(apps, data.get("text"))
     if app is None:
@@ -418,13 +425,14 @@ async def prepare(body, now=None):
     if app["prepared"] is None:
         paused = open_again(ATTEMPTS, now)
         if paused is not None:
-            return refuse(PREPARING_PAUSED.format(when=paused.strftime("%H:%M")), status=503)
+            return refuse(PREPARING_PAUSED.format(when=paused.strftime("%H:%M")), status=429,
+                          retry_after=(paused - now).total_seconds())
         ATTEMPTS.append(now)
         try:
             steps = await run_in_threadpool(compile_script, app["script"])
         except Exception as exc:  # noqa: BLE001 - the model or the compiler failed; the attempt counts
             logger.warning("REQ-598: preparing the demo test %s failed: %r", app_id, exc)
-            return refuse(NOT_PREPARABLE, status=503)
+            return refuse(NOT_PREPARABLE, status=500, retry_after=RETRY_SECONDS)
         try:
             await run_in_threadpool(_keep, app_id, app["script"], steps)
         except Exception as exc:  # noqa: BLE001 - the answer stands; the next compile prepares again, bounded
@@ -443,7 +451,7 @@ async def decide(body, now=None):
         apps, times = await run_in_threadpool(_lookups)
     except Exception as exc:  # noqa: BLE001 - a failed read is never a pass
         logger.warning("REQ-598: the demo's lookups failed: %r", exc)
-        return refuse(UNAVAILABLE, status=503), body
+        return refuse(UNAVAILABLE, status=500, retry_after=RETRY_SECONDS), body
     if data.get("headless") is not True:
         return refuse(ONLY_PREFILLED), body
     app_id, app = _match(apps, data.get("script_text"), data.get("app_id"))
