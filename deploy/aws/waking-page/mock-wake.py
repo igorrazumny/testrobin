@@ -8,7 +8,9 @@ Usage:
                                                [--scenario normal|fail|sleeping]
 
 Contract:
-  POST /_wake         202, {"state", "since", "expected_seconds"}; repeated posts cause one wake
+  POST /_wake         202, {"state", "since", "expected_seconds"}; repeated posts cause one wake. Like the wake
+                      function behind CloudFront's origin access control (REQ-594 step 3), a POST without the
+                      empty body's SHA-256 in x-amz-content-sha256, or with a body, is refused with 403
   GET  /_wake/status  200, the same JSON, Cache-Control: no-store
 Every other path serves the waking page (no-store) until the app is awake, then a
 stand-in app page that names the path, so a deep link can be followed end to end.
@@ -33,6 +35,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PAGE = (Path(__file__).parent / "index.html").read_bytes()
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 SLEEP_SECONDS = 5
 HANG_SECONDS = 600
 
@@ -121,7 +124,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data).encode(), "application/json")
 
     def do_POST(self):
-        if self.path == "/_wake":
+        signed = (self.headers.get("x-amz-content-sha256") == EMPTY_SHA256
+                  and int(self.headers.get("Content-Length") or 0) == 0)
+        if self.path == "/_wake" and not signed:   # Lambda refuses it before the function runs
+            self._json(403, {"message": "Forbidden"})
+        elif self.path == "/_wake":
             self._json(202, WAKE.post())
         else:
             self._send(404, b"not found", "text/plain")
