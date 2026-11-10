@@ -101,17 +101,41 @@ elif cmd in ("logs create-delivery", "logs update-delivery-configuration"):
     S["delivery"] = True; S["delivery_fields"] = fields; save()
 elif cmd == "cloudfront list-distributions":
     d = S["dist"]; out(d["id"], d["arn"], d["domain"], "Deployed") if d else out(None)
-elif cmd == "cloudfront get-distribution-config": out(S["dist"]["ref"] if "CallerReference" in q else "E-TAG")
+elif cmd == "cloudfront get-distribution-config":
+    if not q: print(json.dumps({"ETag": S["dist"].get("etag", "E-TAG"), "DistributionConfig": S["dist"]["config"]}))
+    elif q == "DistributionConfig": print(json.dumps(S["dist"]["config"]))   # read back after each deployment
+    elif "CacheBehaviors" in q:
+        out(next((b["TargetOriginId"] for b in S["dist"]["config"]["CacheBehaviors"].get("Items", [])
+                  if b["PathPattern"] == "/_wake*"), None))
+    else: out(S["dist"]["ref"] if "CallerReference" in q else S["dist"].get("etag", "E-TAG"))
+elif cmd == "lambda get-function-url-config":   # the wake function (REQ-594 step 3): not there unless a test sets it
+    if os.environ.get("FAKE_WAKE") == "fail": fail("An error occurred (AccessDeniedException) when calling the GetFunctionUrlConfig operation")
+    if not S.get("wake_url"): fail("An error occurred (ResourceNotFoundException) when calling the GetFunctionUrlConfig operation")
+    out(S["wake_url"], S.get("wake_auth", "AWS_IAM")) if "AuthType" in q else out(S["wake_url"])
+elif cmd == "cloudfront list-origin-access-controls": out(S["oac"]["id"] if S.get("oac") else None)
+elif cmd == "cloudfront create-origin-access-control":
+    S["oac"] = {"id": "OAC1", "config": arg("--origin-access-control-config")}; save(); out("OAC1")
+elif cmd == "cloudfront get-origin-access-control": out("OAC-ETAG")
+elif cmd == "cloudfront delete-origin-access-control": S["oac"] = None; save()
 elif cmd == "cloudfront create-distribution":
     c = jfile("--distribution-config")
     if os.environ.get("FAKE_ORIGIN") == "broken": c["broken"] = True
+    if os.environ.get("FAKE_DROP") == "route": c["CacheBehaviors"] = {"Quantity": 0}   # AWS kept something else
     S["dist"] = {"id": "E1", "arn": "arn:dist", "domain": "d111.cloudfront.net", "ref": c["CallerReference"], "tags": {},
                  "config": c}; save()
     out("E1", "arn:dist", "d111.cloudfront.net")
-elif cmd == "cloudfront update-distribution": S["dist"]["config"] = jfile("--distribution-config"); save()
+elif cmd == "cloudfront update-distribution":   # CloudFront refuses an update whose If-Match is not the current ETag
+    if arg("--if-match") != S["dist"].get("etag", "E-TAG"):
+        fail("An error occurred (PreconditionFailed) when calling the UpdateDistribution operation: The If-Match version is missing or not valid")
+    c = jfile("--distribution-config")
+    if os.environ.get("FAKE_DROP") == "route": c["CacheBehaviors"] = {"Quantity": 0}
+    S["dist"]["config"] = c; S["dist"]["etag"] = S["dist"].get("etag", "E-TAG") + "+"; save()
 elif cmd == "cloudfront tag-resource":
     item = arg("--tags")[len("Items=[{"):-2]; k, v = item[4:].split(",Value="); S["dist"]["tags"][k] = v; save()
 elif cmd == "cloudfront list-tags-for-resource":
+    if os.environ.get("FAKE_CONCURRENT") and not S.get("concurrent_done"):   # someone changes it right now
+        S["dist"]["config"]["DefaultRootObject"] = "concurrent.html"; S["dist"]["etag"] = S["dist"].get("etag", "E-TAG") + "*"
+        S["concurrent_done"] = True; save()
     key = q.split("Key=='")[1].split("'")[0]; out(S["dist"]["tags"].get(key))
 elif cmd == "cloudfront wait": pass
 elif cmd == "elbv2 describe-rules":
@@ -177,10 +201,15 @@ if not via_cloudfront and not S["sg"]["world443"]: sys.exit(28)  # the security 
 if via_cloudfront and S["dist"] and not S["dist"]["config"].get("broken") and not (S["sg"]["world443"] or S["sg"]["pl443"]):
     sys.exit(28)
 default = S["default"]
+wake = via_cloudfront and S["dist"] and any(b.get("PathPattern") == "/_wake*"
+                                            for b in S["dist"]["config"].get("CacheBehaviors", {}).get("Items", []))
 if not via_cloudfront and S.get("lag", 0) > 0:  # a load balancer node that has not got the listener change yet
     default = S["default_before"]; S["lag"] -= 1
     json.dump(S, open(os.path.join(D, "state.json"), "w"))
-if not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken"))):
+if wake and path.startswith("/_wake"):   # the wake function behind its route, not the load balancer
+    if os.environ.get("FAKE_WAKE_STATUS") == "refused": code, body = 403, '{"Message": "Forbidden"}'   # Lambda's own
+    else: code, body = (200, '{"state": "awake", "since": null, "expected_seconds": null}') if path == "/_wake/status" else (404, "")
+elif not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken"))):
     if default == "deny" and headers.get("x-testrobin-origin") != S.get("header_value"): code, body = 403, "denied"
     elif path == "/health": code, body = 200, '{"status": "ok"}'
     elif path == "/.well-known/agent-card.json": code, body = 200, "{}"
@@ -236,7 +265,8 @@ MUTATING = {"change-resource-record-sets", "create-rule", "modify-listener", "de
             "revoke-security-group-ingress", "request-certificate", "put-parameter", "create-web-acl", "update-web-acl",
             "tag-resource", "put-logging-configuration", "create-log-group", "put-retention-policy", "put-delivery-source",
             "put-delivery-destination", "create-delivery", "create-distribution", "update-distribution",
-            "create-subscription", "approve-paid-subscription"}
+            "create-subscription", "approve-paid-subscription", "create-origin-access-control",
+            "delete-origin-access-control"}
 
 
 def _changes(d):

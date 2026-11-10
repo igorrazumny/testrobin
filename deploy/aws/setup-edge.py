@@ -7,7 +7,14 @@ taken as an argument, so it stays out of every process list.
   protection                     the web ACL's data protection: credentials replaced in its logs and samples
   logging LOG ACL                the WAF log's configuration: credentials redacted, only requests a rule matched
   cf-fields                      the CloudFront access log's fields: none that can carry a credential
-  distribution REF ALB CERT ACL SECRET_FILE   the distribution's config
+  distribution REF ALB CERT ACL SECRET_FILE [WAKE_HOST OAC_ID]   the distribution's config; with the wake function's
+                                 URL host and its origin access control, the /_wake* route too (REQ-594 step 3)
+  holds WANT_FILE LIVE_FILE      exit 0 when the live config holds everything WANT asks for; else the paths that
+                                 differ, never a value (a config carries the origin secret)
+  managed LIVE_FILE              exit 0 when the live config is exactly what the template builds for its own values,
+                                 but for order and AWS's own additions with their defaults (AWS_ADDS); else the
+                                 paths of what this script does not manage, so a build never overwrites a
+                                 configuration made elsewhere
   conditions SECRET_FILE         the listener rule's condition: the origin header with the secret
   forward TG                     a listener action that forwards to target group TG
   deny                           the listener's default action once locked: a plain 403
@@ -18,6 +25,7 @@ taken as an argument, so it stays out of every process list.
 """
 import hashlib
 import json
+import re
 import sys
 
 DOMAIN = "app.testrobin.ai"
@@ -25,6 +33,13 @@ HEADER = "X-TestRobin-Origin"
 ORIGIN_ID = "testrobin-alb"
 CACHING_DISABLED = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"  # AWS managed cache policy
 ALL_VIEWER = "216adef6-5c7f-47e4-b989-5492eafa07d3"        # AWS managed origin request policy: every header, cookie, query
+# The wake function (REQ-594 step 3, the wake plan section 4): a Lambda function URL behind
+# an origin access control of type lambda; its own Host, so every viewer header except Host.
+WAKE_ORIGIN_ID = "testrobin-wake"
+WAKE_PATH = "/_wake*"
+ALL_VIEWER_EXCEPT_HOST = "b689b0a8-53d0-40ab-baf2-68738e2966ac"  # AWS managed origin request policy
+WAKE_HOST = re.compile(r"[a-z0-9]+\.lambda-url\.[a-z0-9-]+\.on\.aws")
+METHODS = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]   # CloudFront allows POST only with all seven
 # A test start answers within 30 s (REQ-063/064); live run streams send a keep-alive every 30 s.
 ORIGIN_READ_TIMEOUT = 60
 WINDOW = 300  # rate limits count requests per IP address over 5 minutes
@@ -122,16 +137,41 @@ def secret(path):
     return value
 
 
-def distribution(ref, alb, cert, acl, secret_file):
-    methods = ["GET", "HEAD", "OPTIONS", "PUT", "POST", "PATCH", "DELETE"]
-    return {
+def wake_route(host, oac_id):
+    """The wake function's origin and its /_wake* behaviour: caching disabled, every method, every viewer header
+    but Host, signed by the origin access control (REQ-594 step 3)."""
+    if not WAKE_HOST.fullmatch(host) or not re.fullmatch(r"[A-Z0-9]+", oac_id or ""):
+        sys.exit("the wake route needs a function URL's host and its origin access control's id")
+    origin = {"Id": WAKE_ORIGIN_ID, "DomainName": host, "OriginPath": "", "CustomHeaders": {"Quantity": 0},
+              "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "https-only",
+                                     "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
+                                     "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5},
+              "ConnectionAttempts": 3, "ConnectionTimeout": 10, "OriginShield": {"Enabled": False},
+              "OriginAccessControlId": oac_id}
+    behaviour = {"PathPattern": WAKE_PATH, "TargetOriginId": WAKE_ORIGIN_ID, "ViewerProtocolPolicy": "redirect-to-https",
+                 "AllowedMethods": {"Quantity": len(METHODS), "Items": METHODS,
+                                    "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}},
+                 "CachePolicyId": CACHING_DISABLED, "OriginRequestPolicyId": ALL_VIEWER_EXCEPT_HOST, "Compress": False,
+                 "SmoothStreaming": False, "FieldLevelEncryptionId": "",
+                 "LambdaFunctionAssociations": {"Quantity": 0}, "FunctionAssociations": {"Quantity": 0}}
+    return origin, behaviour
+
+
+def distribution(ref, alb, cert, acl, secret_file, wake_host=None, oac_id=None):
+    return template(ref, alb, cert, acl, secret(secret_file), wake_host, oac_id)
+
+
+def template(ref, alb, cert, acl, origin_value, wake_host=None, oac_id=None):
+    """The distribution's whole configuration; the origin header's value is given, already checked."""
+    methods = METHODS
+    config = {
         "CallerReference": ref,
         "Comment": "TestRobin app edge (REQ-574 phase A)",
         "Enabled": True,
         "Aliases": {"Quantity": 1, "Items": [DOMAIN]},
         "Origins": {"Quantity": 1, "Items": [{
             "Id": ORIGIN_ID, "DomainName": alb, "OriginPath": "",
-            "CustomHeaders": {"Quantity": 1, "Items": [{"HeaderName": HEADER, "HeaderValue": secret(secret_file)}]},
+            "CustomHeaders": {"Quantity": 1, "Items": [{"HeaderName": HEADER, "HeaderValue": origin_value}]},
             "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "https-only",
                                    "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
                                    "OriginReadTimeout": ORIGIN_READ_TIMEOUT, "OriginKeepaliveTimeout": 5},
@@ -156,6 +196,106 @@ def distribution(ref, alb, cert, acl, secret_file):
         "DefaultRootObject": "",
         "Logging": {"Enabled": False, "IncludeCookies": False, "Bucket": "", "Prefix": ""},
     }
+    if wake_host:   # everything above stays as it is; the wake function's origin and behaviour are added
+        origin, behaviour = wake_route(wake_host, oac_id)
+        config["Origins"] = {"Quantity": 2, "Items": config["Origins"]["Items"] + [origin]}
+        config["CacheBehaviors"] = {"Quantity": 1, "Items": [behaviour]}
+    return config
+
+
+def differences(want, live, path="config"):
+    """The paths where `live` does not hold what `want` asks for. A mapping holds another's keys and values, AWS's own
+    extra keys allowed; a list of plain values holds them in any order; a list of mappings holds each wanted one in
+    some element. Only paths are reported, never a value."""
+    if isinstance(want, dict):
+        if not isinstance(live, dict):
+            return [path]
+        return [d for k, v in want.items() for d in (differences(v, live[k], f"{path}.{k}") if k in live else [f"{path}.{k}"])]
+    if isinstance(want, list):
+        if not isinstance(live, list):
+            return [path]
+        if all(not isinstance(x, (dict, list)) for x in want):
+            return [] if set(map(json.dumps, want)) <= set(map(json.dumps, live)) else [path]
+        return [f"{path}[{i}]" for i, w in enumerate(want) if not any(not differences(w, x) for x in live)]
+    return [] if want == live else [path]
+
+
+# What AWS itself adds to a configuration this script builds, with the only value accepted for each, by where it
+# occurs (read from distribution EXAMPLEDIST001 on 2026-11-10). Anything else the template does not set, or one of
+# these with another value, is configuration made elsewhere: TrustedKeyGroups turned on, for example, makes CloudFront
+# check signed URLs. A field AWS adds later stops every build until it is listed here.
+AWS_ADDS = {
+    "config": {"OriginGroups": {"Quantity": 0}, "ContinuousDeploymentPolicyId": "", "Staging": False},
+    "certificate": {"CertificateSource": "acm"},   # and Certificate, equal to ACMCertificateArn
+    "behaviour": {"TrustedSigners": {"Enabled": False, "Quantity": 0}, "TrustedKeyGroups": {"Enabled": False, "Quantity": 0},
+                  "GrpcConfig": {"Enabled": False}, "ResponseHeadersPolicyId": "", "RealtimeLogConfigArn": ""},
+    "origin": {"OriginAccessControlId": ""},
+}
+_INSIDE = {("config", "DefaultCacheBehavior"): "behaviour", ("config", "ViewerCertificate"): "certificate",
+           ("config", "Origins"): "origins", ("config", "CacheBehaviors"): "behaviours",
+           ("origins", "Items"): "origin", ("behaviours", "Items"): "behaviour"}   # a list's kind is its items' kind
+_IDENTITY = ("Id", "PathPattern", "HeaderName")   # how an item of a list is matched with the template's
+
+
+def made_elsewhere(want, live, path="config", kind="config"):
+    """The paths of what `live` holds beyond `want` and AWS's own additions, wherever it occurs; with differences(),
+    which finds what `want` misses, the two configurations must be the same but for AWS_ADDS and order."""
+    found = []
+    if isinstance(want, dict) and isinstance(live, dict):
+        adds = dict(AWS_ADDS.get(kind, {}))
+        if kind == "certificate":
+            adds["Certificate"] = want.get("ACMCertificateArn")
+        for key, value in live.items():
+            if key in want:
+                found += made_elsewhere(want[key], value, f"{path}.{key}", _INSIDE.get((kind, key), "other"))
+            elif key not in adds or value != adds[key]:
+                found.append(f"{path}.{key}")
+    elif isinstance(want, list) and isinstance(live, list):
+        for i, item in enumerate(live):
+            if not isinstance(item, dict):
+                continue   # a plain value: differences() compares the lists
+            ident = next((k for k in _IDENTITY if k in item), None)
+            match = next((w for w in want if isinstance(w, dict) and ident and w.get(ident) == item.get(ident)), None)
+            if match is None:
+                found.append(f"{path}[{i}]")
+            else:
+                found += made_elsewhere(match, item, f"{path}[{i}]", kind)
+    return found
+
+
+def managed(live_file):
+    """Before a build changes anything: the live config must be what the template builds for the live config's own
+    values (its load balancer, certificate, web ACL, origin header and, when present, its wake route), but for AWS's
+    own additions, or the build would overwrite something made elsewhere. Paths only, never a value."""
+    live = load(live_file)
+    origins = {o.get("Id"): o for o in (live.get("Origins") or {}).get("Items") or []}
+    alb, wake = origins.get(ORIGIN_ID) or {}, origins.get(WAKE_ORIGIN_ID)
+    headers = {h.get("HeaderName"): h.get("HeaderValue") for h in (alb.get("CustomHeaders") or {}).get("Items") or []}
+    found = []
+    if wake is not None and not (WAKE_HOST.fullmatch(wake.get("DomainName") or "")
+                                 and re.fullmatch(r"[A-Z0-9]+", wake.get("OriginAccessControlId") or "")):
+        found.append(f"config.Origins[{WAKE_ORIGIN_ID}]")
+        wake = None
+    want = template("", alb.get("DomainName") or "", (live.get("ViewerCertificate") or {}).get("ACMCertificateArn") or "",
+                    live.get("WebACLId") or "", headers.get(HEADER) or "",
+                    wake.get("DomainName") if wake else None, wake.get("OriginAccessControlId") if wake else None)
+    want.pop("CallerReference", None)
+    live = dict(live)
+    live.pop("CallerReference", None)
+    found += differences(want, live)
+    found += made_elsewhere(want, live)
+    if found:
+        sys.exit("the distribution holds configuration this script does not manage: " + ", ".join(found[:8]))
+    return "the distribution holds only what this script manages"
+
+
+def holds(want_file, live_file):
+    want, live = load(want_file), load(live_file)
+    want.pop("CallerReference", None)
+    missing = differences(want, live)
+    if missing:   # said also when nothing was updated: the build compares what it builds with what AWS holds
+        sys.exit("the distribution does not hold the configuration this script builds: " + ", ".join(missing[:8]))
+    return "the distribution holds the configuration this script builds"
 
 
 def conditions(secret_file):
@@ -247,6 +387,10 @@ def main(cmd, *args):
         print(mode(*args))
     elif cmd == "digest":
         print(digest(*args))
+    elif cmd == "holds":
+        print(holds(*args))
+    elif cmd == "managed":
+        print(managed(*args))
     else:
         sys.exit("unknown command: %s" % cmd)
 
