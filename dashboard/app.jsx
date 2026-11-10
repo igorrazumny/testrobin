@@ -135,7 +135,7 @@ function App() {
     let misses = 0;
     const tick = async () => {  // one request at a time, so an older answer can never arrive after a newer one
       try {
-        const d = await (await authFetch(`${API_BASE}/runs/${id}`)).json();
+        const d = await (await authFetch(`${API_BASE}/runs/${id}`, BACKGROUND)).json();  // REQ-594: an automatic follow-up, not use
         if (d.run_id !== id) {  // a run is readable only once its task starts, moments after /runs/start answers
           if (++misses < 120) setTimeout(tick, 1000);
           else noteCase(caseId, { status: "inconclusive", run_id: id, order, reason: "This run's record is no longer available." });
@@ -554,7 +554,7 @@ function App() {
 const resultWord = (r) => { const s = String(r?.status || "").toLowerCase(), m = r?.result_data?.verification_method || r?.verification_method || ""; if (["skipped", "pending", "not_run"].includes(s)) return "Not run"; if (s === "error" || ["screenshot_timeout", "ai_error"].includes(m)) return "Execution error"; if (["done", "passed"].includes(s)) return "Passed"; if (["failed", "element_not_found"].includes(s)) return "Failed"; return "Inconclusive"; };
 const RESULT_COLORS = { "Passed": "#28a745", "Failed": "#dc3545", "Execution error": "#dc3545", "Not run": "#6c757d", "Inconclusive": "#b06e00" };
 // REQ-573 (amended 2026-11-08) clause 6: the report answers 202 while its narrative is being completed (at most about a minute); wait and retry, bounded
-const fetchReport = async (runId) => { let resp = await authFetch(`${API_BASE}/reports/${runId}`); for (let i = 0; i < 25 && resp.status === 202; i++) { await new Promise(r => setTimeout(r, 3000)); resp = await authFetch(`${API_BASE}/reports/${runId}`); } return resp; };
+const fetchReport = async (runId) => { let resp = await authFetch(`${API_BASE}/reports/${runId}`); for (let i = 0; i < 25 && resp.status === 202; i++) { await new Promise(r => setTimeout(r, 3000)); resp = await authFetch(`${API_BASE}/reports/${runId}`, BACKGROUND); } return resp; };
 const REPORT_COMPLETING = "The report is still being completed; try again in a minute.";
 
 function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless, onExecute, onReset, onBackToEditor }) {

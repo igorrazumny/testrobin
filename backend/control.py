@@ -3,9 +3,10 @@
 Design: the step 3 design, sections 5 and 6 (dry run). Two paths, for the
 controller only:
 - GET /_control/quiescence answers whether the app is idle: no work, and two hours since the last
-  activity (backend.activity). It gives the activity time, the idle seconds and the work it counts:
-  the admission slot held, TestRobin's browser reserved, run tasks not yet finished. Asking changes
-  nothing, except that work seen running counts as activity at that moment (backend.activity).
+  activity (backend.activity, which records every start and end of work where it happens). It gives
+  the activity time, the idle seconds and the work it counts: the admission slot held, TestRobin's
+  browser reserved, run tasks not yet finished. Asking changes nothing, except that work seen running
+  also counts as activity at that moment.
 - GET /_control/ready reads a known record from the database (the demo organization, which every
   start seeds) and answers {"ready": true} with no content, or 503 {"ready": false}.
 

@@ -2,10 +2,13 @@
 
 The lifecycle controller puts the app to sleep after two hours without use
 (the step 3 design, section 5). This module keeps the time of the last
-activity. Activity is a person's request, and work in progress: whenever the controller asks whether
-the app is idle (backend.control) and work is running, that moment counts. So the two hours start
-from the later of the last request a person made and the last moment work was seen running (the
-controller asks every minute). The process's own start counts too, because someone woke the app.
+activity. Activity is a person's request, and work: every start and end of work records it, where
+work actually starts and ends (backend.execution_slots: the admission slot taken and released, a run
+task spawned and finished; backend.headless_driver: TestRobin's browser reserved and freed). So the two
+hours start no earlier than the moment the last work really ended, even for a run that began and
+finished between two of the controller's questions, or while the controller could not ask.
+When the controller asks while work is running, that moment counts as
+well. The process's own start counts too, because someone woke the app.
 
 A request counts as a person's use unless it is one of these:
 - not HTTP (WebSocket: the extension's channel and live views; the runs behind them are work);
@@ -23,13 +26,14 @@ TestRobin's distribution count. Nothing is inferred from the User-Agent.
 import time
 
 BACKGROUND = b"x-testrobin-background"
-_last = time.time()
+_now = time.time       # the clock; tests replace it
+_last = _now()
 
 
 def touch(now=None):
     """Record activity at `now` (default: the current time); the time never goes backwards."""
     global _last
-    _last = max(_last, time.time() if now is None else now)
+    _last = max(_last, _now() if now is None else now)
 
 
 def last_activity():
@@ -37,7 +41,7 @@ def last_activity():
 
 
 def idle_seconds(now=None):
-    return max(0.0, (time.time() if now is None else now) - _last)
+    return max(0.0, (_now() if now is None else now) - _last)
 
 
 def counts_as_use(scope):

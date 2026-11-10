@@ -221,3 +221,170 @@ def test_the_deploy_gives_the_controllers_credential_only_when_it_exists(fake):
     assert "control: on" in r.stdout
     expected = BASE + ["CONTROL_SECRET"] + AGENTS  # the agents' settings stay last
     assert task_secrets(fake) == expected
+
+
+# --- work starting and ending is activity where it happens ----------------------
+
+class Clock:
+    def __init__(self, t):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def test_the_admission_slot_taken_and_released_is_activity(monkeypatch):
+    from backend import execution_slots
+    clock = Clock(1000.0)
+    monkeypatch.setattr(activity, "_now", clock)
+    monkeypatch.setattr(activity, "_last", 0.0)
+    lease = execution_slots.acquire()
+    assert activity.last_activity() == 1000.0
+    clock.t = 1500.0
+    execution_slots.release(lease)
+    assert activity.last_activity() == 1500.0
+
+
+def test_a_run_task_that_starts_and_ends_between_two_questions_still_counts(monkeypatch):
+    from backend import execution_slots
+    clock = Clock(10000.0)
+    monkeypatch.setattr(activity, "_now", clock)
+    monkeypatch.setattr(activity, "_last", 0.0)
+
+    async def run():
+        clock.t = 10059.0  # the run ends 59 s later; nobody asked in between
+    async def main():
+        task = execution_slots.spawn(run())
+        await task
+        await asyncio.sleep(0)   # the done callback runs
+    asyncio.run(main())
+    assert activity.last_activity() == 10059.0 and execution_slots.task_count() == 0
+    app, _ = controlled()       # no work now
+    clock.t = 10059.0 + 7199
+    assert body(call(app, asking("/_control/quiescence")))["quiescent"] is False
+    clock.t = 10059.0 + 7200
+    assert body(call(app, asking("/_control/quiescence")))["quiescent"] is True
+
+
+def test_a_three_hour_run_with_the_controller_away_is_followed_by_two_full_hours(monkeypatch):
+    from backend import execution_slots
+    clock = Clock(0.0)
+    monkeypatch.setattr(activity, "_now", clock)
+    monkeypatch.setattr(activity, "_last", 0.0)
+    lease = execution_slots.acquire()          # the run starts at 0; no question for three hours
+    clock.t = 3 * 3600.0
+    execution_slots.release(lease)             # it ends at 3 h
+    app, _ = controlled()
+    clock.t = 3 * 3600.0 + 7199
+    answer = body(call(app, asking("/_control/quiescence")))
+    assert answer["quiescent"] is False and answer["idle_seconds"] == 7199
+    clock.t = 3 * 3600.0 + 7200
+    assert body(call(app, asking("/_control/quiescence")))["quiescent"] is True
+
+
+def test_testrobins_browser_reserved_and_freed_is_activity(monkeypatch):
+    from backend import headless_driver
+    clock = Clock(2000.0)
+    monkeypatch.setattr(activity, "_now", clock)
+    monkeypatch.setattr(activity, "_last", 0.0)
+    driver = headless_driver.HeadlessDriver(run_id="req594-step3a")
+    try:
+        assert activity.last_activity() == 2000.0 and driver in headless_driver.RESERVED
+        async def no_teardown():
+            return None
+        monkeypatch.setattr(driver, "_stop", no_teardown)
+        clock.t = 2600.0
+        asyncio.run(driver.stop())
+        assert activity.last_activity() == 2600.0 and driver not in headless_driver.RESERVED
+    finally:
+        headless_driver.RESERVED.discard(driver)
+
+
+# --- every automatic request of the dashboard is marked --------------------------
+
+def _function(source, start):
+    """The text of the arrow function that begins at `start`, by matching braces."""
+    i = source.index(start)
+    depth, j = 0, source.index("{", i)
+    while True:
+        if source[j] == "{":
+            depth += 1
+        elif source[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[i:j + 1] + ";"
+        j += 1
+
+
+NODE_HARNESS = r"""
+const calls = [];
+let replies = [];
+const queue = [];
+const API_BASE = "";
+const _signingOut = false;
+const runOutcome = d => d.status;
+const noteCase = () => {};
+const setTimeout = (fn) => { queue.push(fn); };
+const authFetch = (url, opts = {}) => { calls.push({ url, background: ((opts.headers || {})["X-TestRobin-Background"] || null) });
+  const r = replies.shift() || { json: () => Promise.reject(new Error("not json")) }; return Promise.resolve(r); };
+BACKGROUND_DEF
+FOLLOW_DEF
+FETCH_DEF
+(async () => {
+  replies = [{ json: () => Promise.reject(new Error("not json")) },
+             { json: () => Promise.resolve({ run_id: "r1", status: "running" }) },
+             { json: () => Promise.resolve({ run_id: "other" }) }];
+  followCaseRun("c1", "r1", 1);
+  for (let k = 0; k < 4; k++) { await new Promise(r => global.setImmediate(r)); const next = queue.shift(); if (next) next(); }
+  await new Promise(r => global.setImmediate(r));
+  const follow = calls.splice(0);
+  replies = [{ status: 202 }, { status: 202 }, { status: 200 }];
+  globalThis.__realSetTimeout = null;
+  await fetchReport("r9");
+  console.log(JSON.stringify({ follow, report: calls }));
+})();
+"""
+
+
+def test_the_runs_own_follow_up_and_the_reports_retries_are_marked_as_background():
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node is needed to run the dashboard's functions")
+    src = (ROOT / "dashboard" / "app.jsx").read_text()
+    background = next(line for line in src.splitlines() if line.startswith("const BACKGROUND = "))
+    follow = _function(src, "const followCaseRun = (caseId, id, order) =>")
+    fetch_report = _function(src, "const fetchReport = async (runId) =>")
+    # fetchReport waits with setTimeout(r, 3000); the harness's setTimeout queues instead, so resolve at once there
+    fetch_report = fetch_report.replace("await new Promise(r => setTimeout(r, 3000));", "await Promise.resolve();")
+    script = NODE_HARNESS.replace("BACKGROUND_DEF", background).replace("FOLLOW_DEF", follow).replace("FETCH_DEF", fetch_report)
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out.stderr
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    assert len(result["follow"]) >= 3 and all(c["background"] == "1" for c in result["follow"])  # retries included
+    assert [c["background"] for c in result["report"]] == [None, "1", "1"]  # the person's click, then automatic retries
+
+
+TIMERS = {  # every timer in the dashboard, and what it does; a new one must be added here, classified
+    "dashboard/folders.jsx": {"setInterval(() => poll(), 500)": "background poll (marked)",
+                              "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request"},
+    "dashboard/app.jsx": {"if (++misses < 120) setTimeout(tick, 1000)": "followCaseRun, marked",
+                          "if (status === \"running\") setTimeout(tick, 1000)": "followCaseRun, marked",
+                          "if (!_signingOut) setTimeout(tick, 1000)": "followCaseRun, marked",
+                          "const t = setTimeout(() => {": "the editor's debounced draft save: a person typing, use",
+                          "const iv = setInterval(check, 5000)": "sessions poll, marked",
+                          "pollHandle = setInterval(async () => {": "run poll, marked",
+                          "await new Promise(r => setTimeout(r, 3000))": "report retries, marked",
+                          "const iv = setInterval(check, 3000)": "sessions poll, marked",
+                          "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked",
+                          "reject(new Error(\"Save timed out": "no request",
+                          "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
+                          "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+
+
+def test_every_timer_of_the_dashboard_is_classified():
+    for name, known in TIMERS.items():
+        lines = [line for line in (ROOT / name).read_text().splitlines() if "setTimeout(" in line or "setInterval(" in line]
+        unknown = [line.strip() for line in lines if not any(k in line for k in known)]
+        assert not unknown, f"classify these timers in {name} (a request they make must be marked as background): {unknown}"
+        assert len(lines) == len(known), f"{name}: {len(lines)} timers, {len(known)} classified"

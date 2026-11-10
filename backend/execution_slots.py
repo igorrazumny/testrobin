@@ -33,6 +33,7 @@ def acquire():
         raise Busy("TestRobin's browser is in use; try again when the current run finishes.")
     lease = object()
     _holder = lease
+    _activity()  # REQ-594 clause 5: work starting is activity
     return lease
 
 
@@ -40,6 +41,12 @@ def release(lease):
     global _holder
     if _holder is lease:
         _holder = None
+        _activity()  # REQ-594 clause 5: the idle time starts no earlier than this
+
+
+def _activity():
+    from backend import activity
+    activity.touch()
 
 
 @contextmanager
@@ -86,6 +93,7 @@ def spawn(coroutine, session_ids=()):
     ids = set(session_ids)
     _sessions.update(ids)
     def finished(task):
+        _activity()  # REQ-594 clause 5: a run task ending is activity, observed or not
         _tasks.discard(task)
         for sid in ids:
             _sessions[sid] -= 1
@@ -99,4 +107,5 @@ def spawn(coroutine, session_ids=()):
         raise
     _tasks.add(task)
     task.add_done_callback(finished)
+    _activity()  # REQ-594 clause 5: a run task starting is activity
     return task
