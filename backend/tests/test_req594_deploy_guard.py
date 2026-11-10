@@ -1,0 +1,294 @@
+"""REQ-594 phase 2: the deploy guard (deploy/aws/deploy_guard.py, run by deploy-fargate.sh before anything changes;
+the protection-on plan, revision 2, section 7; TC-REQ-594-35).
+
+The judgement is tested on records as the reconciler stores them (typed, then read back). The whole deploy runs as
+itself against REQ-597's stand-in aws, wrapped by one that answers the guard's reads (ECS and the lifecycle record),
+plays the reconciler's run, and records every call, docker's included, so a refusal is shown to change nothing.
+"""
+import copy
+import importlib.util
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from backend.tests.test_req597_deploy_keys import BASE, _FAKE_AWS as FAKE_597, calls, run
+
+ROOT = Path(__file__).resolve().parents[2]
+DEPLOY = ROOT / "deploy" / "aws" / "deploy-fargate.sh"
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load("deploy_guard", ROOT / "deploy" / "aws" / "deploy_guard.py")
+rec = _load("reconciler", ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py")
+TD = "arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:58"
+IDLE = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
+
+
+def observation(work=None, status=200, identity=True, service_error=None, item="present"):
+    """A dry-run record without its time, as the reconciler's run() builds it."""
+    service = {"error": service_error} if service_error else {
+        "desired": 1, "running": 1, "pending": 0, "task_definition": TD, "deployments": 1}
+    return {"mode": "dry run", "would": "nothing", "why": "x", "email_igor": False, "unknown_since": None,
+            "alerted": False,
+            "awake": None if service_error else {"identity": identity, "routing": None, "public_ready": True,
+                                                 "proven": False, "why": "x"},
+            "observed": {"item": item, "state": None, "service": service, "tasks": [],
+                         "app": {"asked": True, "error": None, "quiescence_status": status, "quiescent": False,
+                                 "idle_seconds": 10, "work": copy.deepcopy(IDLE) if work is None else work,
+                                 "ready": True, "protection": {"mode": "off"}}}}
+
+
+def stored(record):
+    """The record as the guard reads it back: the reconciler's typed() form, through the guard's own plain()."""
+    return guard.plain(rec.typed(record))
+
+
+SENT, RECEIVED = 1_731_260_000.0, 1_731_260_002.0
+
+
+def judged(record, before=None, at=SENT + 1):
+    return guard.judge(stored(before) if before else None, stored(dict(record, at=at)), SENT, RECEIVED)
+
+
+# --- the judgement ---------------------------------------------------------------------------------------------
+
+def test_a_positive_record_goes_on():
+    assert judged(observation()) == ("go", "no admission held, no browser reserved, no run task")
+
+
+@pytest.mark.parametrize("work, named", [({"admission_held": True, "browser_reserved": False, "run_tasks": 0}, "admission_held true"),
+                                         ({"admission_held": False, "browser_reserved": True, "run_tasks": 0}, "browser_reserved true"),
+                                         ({"admission_held": False, "browser_reserved": False, "run_tasks": 2}, "run_tasks 2")])
+def test_work_is_named(work, named):
+    verdict, why = judged(observation(work=work))
+    assert verdict == "work" and named in why
+
+
+@pytest.mark.parametrize("record, said", [
+    (observation(status=403), "quiescence answered 403"),                   # the firewall refusing (G1's scenario)
+    (observation(status=None), "quiescence answered None"),                 # a silent control path
+    (observation(identity=None), "not one attributable task"),              # an overlap or a deployment
+    (observation(identity=False), "not one attributable task"),
+    (observation(service_error="Unknown: per-task failures"), "did not read the item and ECS"),
+    (observation(item="ConnectionError"), "did not read the item and ECS"),
+])
+def test_an_incomplete_observation_is_unknown(record, said):
+    verdict, why = judged(record)
+    assert verdict == "unknown" and said in why
+
+
+@pytest.mark.parametrize("work", [
+    {"admission_held": False, "browser_reserved": False},                                       # a count missing
+    dict(IDLE, evidence_saving=False),                                                           # another count
+    dict(IDLE, run_tasks=-1), dict(IDLE, run_tasks=0.0), dict(IDLE, run_tasks=None),
+    dict(IDLE, run_tasks="0"), dict(IDLE, run_tasks=False),                                      # not a whole number
+    dict(IDLE, admission_held=0), dict(IDLE, browser_reserved=None),                             # not a flag
+    None, [],
+])
+def test_counts_missing_or_malformed_are_unknown_never_zero(work):
+    record = observation()
+    record["observed"]["app"]["work"] = work
+    verdict, why = judged(record)
+    assert verdict == "unknown" and "work counts are missing or malformed" in why
+
+
+def test_the_record_must_be_new_and_timed_between_send_and_receive():
+    """G4 with a record the run did not write, or one whose time lies more than 30 s outside
+    this machine's send and receive times, is unknown; the edges of the window count."""
+    old = dict(observation(), at=SENT - 60)
+    assert judged(observation(), before=old, at=SENT - 60)[0] == "unknown"                        # the same record
+    assert "stored no new record" in judged(observation(), before=old, at=SENT - 61)[1]          # an older one
+    for at, verdict in ((SENT - 30, "go"), (SENT - 31, "unknown"), (RECEIVED + 30, "go"), (RECEIVED + 31, "unknown")):
+        assert judged(observation(), at=at)[0] == verdict, at
+    assert "clock is off" in judged(observation(), at=RECEIVED + 31)[1]
+    for at in (float("nan"), float("inf"), None, "now", True):
+        record = dict(observation(), at=at)
+        assert guard.judge(None, record, SENT, RECEIVED)[0] == "unknown", at
+    assert guard.judge(None, None, SENT, RECEIVED)[0] == "unknown"
+
+
+@pytest.mark.parametrize("rc, out, err, kind", [
+    (0, json.dumps({"services": [], "failures": [{"arn": "x", "reason": "MISSING"}]}), "", "none"),
+    (0, json.dumps({"services": [{"status": "INACTIVE", "runningCount": 0}], "failures": []}), "", "none"),
+    (254, "", "An error occurred (ClusterNotFoundException) when calling the DescribeServices operation", "none"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": []}), "", "idle"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 1}], "failures": []}), "", "running"),
+    (254, "", "An error occurred (AccessDeniedException) when calling the DescribeServices operation", "unknown"),
+    (254, "", "An error occurred (ThrottlingException): Rate exceeded", "unknown"),
+    (0, json.dumps({"services": [], "failures": [{"arn": "x", "reason": "INTERNAL"}]}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 1}, {"status": "ACTIVE", "runningCount": 0}]}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": "1"}]}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE"}]}), "", "unknown"),
+    (0, "ACTIVE", "", "unknown"),
+    (0, "[]", "", "unknown"),
+])
+def test_only_ecss_explicit_answers_mean_that_nothing_runs(rc, out, err, kind):
+    """G2 with no service, no cluster or no running task ends no run; a failed, partial or
+    unreadable answer is unknown, never "no service"."""
+    assert guard.service_state(rc, out, err)[0] == kind
+
+
+# --- the whole deploy --------------------------------------------------------------------------------------------
+
+_WRAP = r'''#!/usr/bin/env python3
+import json, os, sys, time
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2])
+def arg(f): return a[a.index(f) + 1] if f in a else None
+def typed(v):
+    if v is None: return {"NULL": True}
+    if isinstance(v, bool): return {"BOOL": v}
+    if isinstance(v, (int, float)): return {"N": repr(v)}
+    if isinstance(v, str): return {"S": v}
+    if isinstance(v, dict): return {"M": {k: typed(x) for k, x in v.items()}}
+    return {"L": [typed(x) for x in v]}
+P = os.path.join(D, "guard.json"); S = json.load(open(P))
+def log():
+    with open(os.path.join(D, "calls.jsonl"), "a") as f: f.write(json.dumps(a) + "\n")
+def fail(msg): sys.stderr.write(msg + "\n"); sys.exit(254)
+if cmd == "ecs describe-services" and arg("--output") == "json":
+    log()
+    if S["ecs"] == "fail": fail("An error occurred (AccessDeniedException) when calling the DescribeServices operation")
+    if S["ecs"] == "nocluster": fail("An error occurred (ClusterNotFoundException) when calling the DescribeServices operation")
+    print(json.dumps({"none": {"services": [], "failures": [{"arn": "x", "reason": "MISSING"}]},
+                      "idle": {"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": []},
+                      "running": {"services": [{"status": "ACTIVE", "runningCount": 1}], "failures": []}}[S["ecs"]]))
+elif cmd == "dynamodb get-item":
+    log()
+    if S.get("table") == "missing": fail("An error occurred (ResourceNotFoundException) when calling the GetItem operation")
+    print(json.dumps({"Item": {"pk": {"S": "app"}, "dry_run": typed(S["record"])}} if S.get("record") else {}))
+elif cmd == "lambda invoke":   # the reconciler's run: it stores S["next"], timed by Lambda's clock
+    log()
+    if S.get("invoke") == "missing": fail("An error occurred (ResourceNotFoundException) when calling the Invoke operation")
+    open(a[a.index("--cli-binary-format") + 2], "w").write("{}")
+    if S.get("invoke") == "error": print("Unhandled"); sys.exit(0)
+    if S.get("next") is not None:
+        S["record"] = dict(S["next"], at=time.time() + S.get("lambda_offset", 0)); json.dump(S, open(P, "w"))
+    print("None")
+elif cmd == "ecr get-login-password": log(); print("pw")
+else:
+    os.execv(os.path.join(D, "bin", "aws597"), [os.path.join(D, "bin", "aws597")] + a)
+'''
+
+_DOCKER = r'''#!/usr/bin/env python3
+import json, os, sys
+with open(os.path.join(os.environ["FAKE_DIR"], "calls.jsonl"), "a") as f: f.write(json.dumps(["docker"] + sys.argv[1:]) + "\n")
+'''
+
+CHANGES = {"docker", "ecs register-task-definition", "ecs update-service", "ecs create-service", "logs create-log-group",
+           "ecs create-cluster", "ecs put-cluster-capacity-providers", "ecr get-login-password"}
+
+
+@pytest.fixture
+def world(tmp_path):
+    d = tmp_path / "fake"
+    (d / "bin").mkdir(parents=True)
+    for name, body in (("aws", _WRAP), ("aws597", FAKE_597), ("docker", _DOCKER), ("sleep", "#!/bin/sh\nexit 0\n"),
+                       ("git", "#!/bin/sh\necho abc1234\n")):   # the version stamp's commit; /usr/bin/git may be blocked
+        (d / "bin" / name).write_text(body)
+        (d / "bin" / name).chmod(0o755)
+    return d
+
+
+def deploy(d, *args, ecs="running", record="old", nxt="positive", **guard_state):
+    """Run deploy-fargate.sh; record: the record before the run ("old" or None), nxt: the one the run stores."""
+    nexts = {"positive": observation(), "work": observation(work=dict(IDLE, run_tasks=1)),
+             "silent": observation(status=403), "overlap": observation(identity=None), None: None}
+    state = {"ecs": ecs, "record": dict(observation(), at=1.0) if record == "old" else None, "next": nexts[nxt],
+             **guard_state}
+    (d / "guard.json").write_text(json.dumps(state))
+    return run(d, DEPLOY, *args, ssm=BASE)
+
+
+def names(d):
+    return [c[0] if c[0] == "docker" else " ".join(c[:2]) for c in calls(d)]
+
+
+def changed(d):
+    return [n for n in names(d) if n in CHANGES]
+
+
+@pytest.mark.parametrize("ecs, said", [("none", "no ECS service yet"), ("nocluster", "no ECS cluster yet"),
+                                       ("idle", "the service has no running task")])
+def test_no_service_or_no_running_task_goes_on_without_the_reconciler(world, ecs, said):
+    r = deploy(world, ecs=ecs, record=None, table="missing", invoke="missing")
+    assert r.returncode == 0, r.stderr
+    assert f"deploy guard: {said}, so this deploy ends no run." in r.stdout
+    assert not {"lambda invoke", "dynamodb get-item"} & set(names(world))
+    assert "ecs register-task-definition" in names(world)
+
+
+def test_a_positive_fresh_record_goes_on_and_says_the_look_is_no_lock(world):
+    r = deploy(world)
+    assert r.returncode == 0, r.stderr
+    assert "shows one task, its quiescence answered, no admission held" in r.stdout
+    assert "the look is not a lock" in r.stdout
+    assert names(world).count("lambda invoke") == 1 and "ecs update-service" in names(world)
+
+
+def test_work_refuses_before_anything_changes_even_with_build(world):
+    r = deploy(world, "--build", nxt="work")
+    assert r.returncode == 1
+    assert "a run is in progress" in r.stderr and "run_tasks 1" in r.stderr and "--end-runs" in r.stderr
+    assert "Nothing was changed" in r.stderr and changed(world) == []
+
+
+@pytest.mark.parametrize("state, said", [
+    (dict(ecs="fail"), "ECS could not be read"),
+    (dict(table="missing"), "the lifecycle table testrobin-lifecycle does not exist"),
+    (dict(invoke="missing"), "the reconciler testrobin-lifecycle is not set up"),
+    (dict(invoke="error"), "the reconciler's run failed (Unhandled)"),
+    (dict(nxt=None), "stored no new record"),
+    (dict(lambda_offset=120), "clock is off"),
+    (dict(nxt="silent"), "quiescence answered 403"),
+    (dict(nxt="overlap"), "not one attributable task"),
+])
+def test_unknown_refuses_with_its_cause_and_the_status_before_the_override(world, state, said):
+    """G6: the cause first, then make setup-lifecycle ARGS=--status, and only then --end-runs."""
+    r = deploy(world, **state)
+    assert r.returncode == 1 and said in r.stderr, r.stderr
+    assert r.stderr.index("cannot tell") < r.stderr.index("make setup-lifecycle ARGS=--status") < r.stderr.index("--end-runs")
+    assert changed(world) == []
+
+
+@pytest.mark.parametrize("state, saw", [(dict(nxt="work"), "a run is in progress"),
+                                        (dict(nxt="silent"), "unknown: the app's control path did not answer"),
+                                        (dict(ecs="fail"), "unknown: ECS could not be read")])
+def test_end_runs_goes_on_and_prints_what_it_saw(world, state, saw):
+    """Unknown is printed as unknown, with the statement that a run may be ended."""
+    r = deploy(world, "--end-runs", **state)
+    assert r.returncode == 0, r.stderr
+    assert f"deploy guard: --end-runs: {saw}" in r.stdout and "a run in progress may be ended" in r.stdout
+    assert "ecs register-task-definition" in names(world)
+
+
+def test_the_guard_comes_before_every_change(world):
+    """Before the build, the push, the log group and cluster, the task definition and the
+    service, also with --build."""
+    r = deploy(world, "--build")
+    assert r.returncode == 0, r.stderr
+    every = calls(world)
+    looks = [i for i, c in enumerate(every) if c[:2] in (["lambda", "invoke"], ["dynamodb", "get-item"])
+             or (c[:2] == ["ecs", "describe-services"] and "json" in c)]   # the guard's reads, not the update's status
+    first_change = min(i for i, n in enumerate(names(world)) if n in CHANGES)
+    assert len(looks) == 4 and max(looks) < first_change, every
+
+
+def test_make_deploy_app_is_the_only_way_the_makefile_deploys_and_it_runs_the_script():
+    """G3: the guard sits in the script, which every deploy entry runs."""
+    makefile = (ROOT / "Makefile").read_text()
+    lines = [line.strip() for line in makefile.splitlines() if "deploy-fargate.sh" in line and not line.lstrip().startswith("#")]
+    assert lines == ["bash deploy/aws/deploy-fargate.sh $(ARGS)"]
+    script = DEPLOY.read_text()
+    guard_at = script.index('"${GUARD[@]}" || exit 1')
+    for change in ('docker build', 'docker push', 'aws logs create-log-group', 'aws ecs create-cluster',
+                   'aws ecs register-task-definition', 'aws ecs update-service', 'aws ecs create-service'):
+        assert guard_at < script.index(change), change
+    assert re.search(r"--end-runs\) END_RUNS=1 ;;", script)
