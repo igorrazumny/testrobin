@@ -113,7 +113,9 @@ elif cmd == "lambda invoke":
     open(a[a.index("--cli-binary-format") + 2], "w").write(json.dumps(
         {"statusCode": int(os.environ.get("FAKE_INVOKE_STATUS", "200")),
          "body": json.dumps({"state": "awake", "since": None, "expected_seconds": None})}))
-    print(os.environ.get("FAKE_INVOKE_ERROR", "None"))
+    import base64   # --log-type Tail: the log's tail, with Lambda's REPORT line
+    tail = "START RequestId: r1\nREPORT RequestId: r1\tDuration: 3.10 ms\tBilled Duration: 4 ms\tMemory Size: 128 MB\tInit Duration: 1412.00 ms\t\n"
+    print(os.environ.get("FAKE_INVOKE_ERROR", "None") + "\t" + base64.b64encode(tail.encode()).decode())
 elif cmd == "lambda delete-function-url-config": state.pop("url", None); save()
 elif cmd == "lambda delete-function": state.pop("function", None); save()
 else: gone("unexpected aws call: " + cmd)
@@ -168,7 +170,7 @@ def test_the_first_setup_makes_everything_and_checks_one_run(fake):
     assert r.returncode == 0, r.stderr
     create = call(fake, "lambda create-function")
     for name, value in (("--runtime", "python3.13"), ("--architectures", "arm64"), ("--handler", "wake.handler"),
-                        ("--timeout", "10"), ("--memory-size", "128")):
+                        ("--timeout", "12"), ("--memory-size", "128")):
         assert flag(create, name) == value
     with zipfile.ZipFile(fake / "function.zip") as z:
         assert sorted(z.namelist()) == ["index.html", "wake.py"]
@@ -178,6 +180,7 @@ def test_the_first_setup_makes_everything_and_checks_one_run(fake):
         "Variables": {"WAKE_MODE": "dry-run", "LIFECYCLE_TABLE": "testrobin-lifecycle"}}
     assert flag(call(fake, "lambda create-function-url-config"), "--auth-type") == "AWS_IAM"
     assert "GET /_wake/status: awake" in r.stdout and "make setup-edge" in r.stdout
+    assert "first run, from Lambda REPORT line: REPORT RequestId: r1" in r.stdout and "Init Duration: 1412.00 ms" in r.stdout
 
 
 def test_the_role_may_only_read_its_own_item(fake):
@@ -368,32 +371,45 @@ def test_remove_deletes_nothing_when_the_route_cannot_be_taken_out(fake):
 READS = {"lambda get-function-url-config": "url", "lambda get-function": "function", "iam get-role": "role"}
 
 
-@pytest.mark.parametrize("failing", [["lambda get-function-url-config"], ["lambda get-function"], ["iam get-role"],
-                                     sorted(READS)])
+ORDER = ["lambda get-function-url-config", "lambda get-function", "iam get-role"]   # the URL, the function, its role
+
+
+@pytest.mark.parametrize("failing", [[ORDER[0]], [ORDER[1]], [ORDER[2]], ORDER])
 def test_a_failed_read_during_removal_is_never_taken_for_absence(fake, failing):
-    """Only the service's explicit not-found means absent. A read that fails otherwise
-    leaves that resource in place, the others are removed, and the removal ends incomplete and non-zero."""
+    """Only the service's explicit not-found means absent. The first part whose read fails
+    stops the removal: the parts before it are removed, it and the parts after it are kept, since an unread function may
+    still need its role, and the removal ends incomplete and non-zero."""
     assert run(fake).returncode == 0
     r = run(fake, "--remove", FAKE_READ_FAIL=",".join(failing))
     assert r.returncode != 0 and "removal incomplete: could not tell whether" in r.stderr
+    first = min(ORDER.index(f) for f in failing)
     left = state(fake)
-    for read, key in READS.items():
-        assert bool(left.get(key)) == (read in failing), (read, failing)
-    assert r.stderr.count("could not tell whether") == len(failing) + 1   # each read named, and the summary
+    for i, read in enumerate(ORDER):
+        assert bool(left.get(READS[read])) == (i >= first), (read, failing)
+    assert r.stderr.count("could not tell whether") == 2   # the read that failed, and the summary
 
 
-def test_status_says_unreadable_not_missing_when_the_read_fails(fake):
+@pytest.mark.parametrize("read, said", [("lambda get-function", "function:    unreadable"),
+                                        ("lambda get-function-url-config", "url:         unreadable"),
+                                        ("lambda get-policy", "permissions: unreadable"),
+                                        ("lambda get-account-settings", "concurrency: unreadable")])
+def test_status_says_unreadable_not_missing_when_a_read_fails(fake, read, said):
+    """Every read --status makes tells a failed read from an explicit not-found."""
     assert run(fake).returncode == 0
-    r = run(fake, "--status", FAKE_READ_FAIL="lambda get-function")
-    assert r.returncode == 0 and "function:    unreadable" in r.stdout and "missing" not in r.stdout
+    r = run(fake, "--status", FAKE_READ_FAIL=read)
+    assert r.returncode == 0 and said in r.stdout
+    assert "missing" not in r.stdout and "permissions: none" not in r.stdout
 
 
-@pytest.mark.parametrize("read, said", [("iam get-role", "could not read the role"),
-                                        ("dynamodb describe-table", "could not read the lifecycle table")])
-def test_a_failed_read_in_the_setup_stops_it_without_creating_anything(fake, read, said):
+@pytest.mark.parametrize("read, said, absent", [
+    ("iam get-role", "could not read the role", {"iam create-role", "lambda create-function"}),
+    ("dynamodb describe-table", "could not read the lifecycle table", {"iam create-role", "lambda create-function"}),
+    ("lambda get-function", "could not read the function", {"lambda create-function", "lambda update-function-code"}),
+])   # the function's read comes after the role is made
+def test_a_failed_read_in_the_setup_stops_it_without_creating_anything(fake, read, said, absent):
     r = run(fake, FAKE_READ_FAIL=read)
     assert r.returncode != 0 and said in r.stderr and "missing" not in r.stderr
-    assert not {"iam create-role", "lambda create-function"} & set(names(calls(fake)))
+    assert not absent & set(names(calls(fake)))
 
 
 def test_an_unknown_argument_stops_before_any_aws_call(fake):

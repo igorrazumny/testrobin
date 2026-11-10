@@ -238,8 +238,29 @@ def _other_certificate(c):
     c["ViewerCertificate"]["Certificate"] = "arn:other-certificate"
 
 
+def _realtime_log(c):   # Each optional setting, not only the response headers policy
+    c["DefaultCacheBehavior"]["RealtimeLogConfigArn"] = "arn:aws:cloudfront::1:realtime-log-config/made-elsewhere"
+
+
+def _continuous_deployment(c):
+    c["ContinuousDeploymentPolicyId"] = "cdp-made-elsewhere"
+
+
+def _staging(c):
+    c["Staging"] = True
+
+
+def _origin_groups(c):
+    c["OriginGroups"] = {"Quantity": 1, "Items": [{"Id": "group-made-elsewhere"}]}
+
+
+def _alb_access_control(c):
+    c["Origins"]["Items"][0]["OriginAccessControlId"] = "E2ELSEWHERE"
+
+
 @pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy, _comment, _key_groups, _grpc,
-                                    _unknown_field, _other_certificate])
+                                    _unknown_field, _other_certificate, _realtime_log, _continuous_deployment,
+                                    _staging, _origin_groups, _alb_access_control])
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change, routed):
     d = with_wake(tmp_path) if routed else _world(tmp_path)
@@ -314,3 +335,27 @@ def test_a_change_made_after_the_check_is_never_overwritten(tmp_path):
     r = _run(d, FAKE_CONCURRENT="1")
     assert r.returncode != 0 and "it changed after it was checked" in r.stderr
     assert _state(d)["dist"]["config"]["DefaultRootObject"] == "concurrent.html"
+
+
+@pytest.mark.parametrize("change", [_root_object, _key_groups])
+def test_the_switch_checks_before_any_change_too(tmp_path, change):
+    """--switch rebuilds the configuration as well, so it stops on configuration made
+    elsewhere before it changes anything."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    change(s["dist"]["config"])
+    (d / "state.json").write_text(json.dumps(s))
+    before, config = len(_changes(d)), copy.deepcopy(s["dist"]["config"])
+    r = _run(d, "--switch")
+    assert r.returncode != 0 and "does not manage" in r.stderr
+    assert _changes(d)[before:] == [] and _state(d)["dist"]["config"] == config
+
+
+def test_status_says_unreadable_when_the_listing_fails(tmp_path):
+    """A listing that fails is never "none" in --status either."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    r = _run(d, "--status", FAKE_FAIL_ONCE="cloudfront list-distributions")
+    assert r.returncode == 0 and "distribution: unreadable" in r.stdout
+    assert "distribution: none" not in r.stdout and "wake route" not in r.stdout

@@ -263,11 +263,11 @@ def test_the_budget_fits_the_functions_timeout_and_too_little_time_answers_500_w
     """The read's bound is explicit, fits the function's timeout from setup-wake.sh,
     and a request that finds less than the budget and its margin left answers 500 without reading."""
     timeout = int(re.search(r"^TIMEOUT=(\d+)", SETUP.read_text(), re.M).group(1))
-    assert wake.BUDGET_SECONDS == 1 + 2 * (1 + 2) + 1 and wake.BUDGET_SECONDS + wake.MARGIN_SECONDS <= timeout
+    assert wake.BUDGET_SECONDS == 2 + 2 * (1 + 2) + 1 and wake.BUDGET_SECONDS + wake.MARGIN_SECONDS <= timeout
     db = Dynamo(record())
     monkeypatch.setattr(wake, "_client", db)
     monkeypatch.setattr(wake, "PAGE", PAGE)
-    for ms, status in ((8999, 500), (9000, 200)):
+    for ms, status in ((9999, 500), (10000, 200)):
         context = types.SimpleNamespace(get_remaining_time_in_millis=lambda ms=ms: ms)
         assert wake.handler(event(), context)["statusCode"] == status, ms
     assert len(db.calls) == 1                                    # the refused request read nothing
@@ -281,7 +281,7 @@ def test_the_real_client_tries_twice_in_all_against_a_server_that_never_answers(
     pointed at a local server that accepts and never answers, tries twice and gives up within the budget, and the
     function answers 500. It needs boto3, the library of the Lambda runtime (not the AWS CLI's own botocore, which
     documents max_attempts otherwise); the app does not depend on it, so the test is skipped without it."""
-    pytest.importorskip("boto3")
+    pytest.importorskip("boto3", minversion="1.28")   # AWS_ENDPOINT_URL_DYNAMODB is honoured from 1.28 on
     server = socket.socket()
     server.bind(("127.0.0.1", 0))
     server.listen(16)

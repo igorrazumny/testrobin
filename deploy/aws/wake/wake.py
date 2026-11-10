@@ -22,9 +22,10 @@ code runs.
     is 90, clause 4's target, except when awake (null).
 - Failures. An item that cannot be read answers 500, never 502, 503 or 504 (the app's rule since P4). The DynamoDB
   read is bounded: two attempts in all (botocore's total_max_attempts; its max_attempts would count retries only), 1 s to connect and 2 s to read each, one backoff under 1 s between them, plus making the client:
-  a budget of BUDGET_SECONDS under these bounds. Making the client is an allowance, not a limit this code enforces, so
-  the budget holds for the conditions tested, not for every cold start; the live acceptance records a cold start's time.
-  A request that finds less than the budget and a margin left answers 500 at once.
+  a budget of BUDGET_SECONDS under these bounds. Making the client, with its name resolution, is an allowance of 2 s,
+  not a limit this code enforces, so the budget holds for the conditions
+  tested, not for every cold start; make setup-wake prints its first run's REPORT line, and the live acceptance records
+  it. A request that finds less than the budget and a margin left answers 500 at once.
   Everything else is caught at the top, so only a function that cannot start, or the wrong mode, meets Lambda's own
   502 (A3).
 - One structured log line per request: the method, the path when it is one of the three, the state answered and the
@@ -44,8 +45,9 @@ SKEW_SECONDS = 60        # a record up to this far ahead still counts (clock ske
 EXPECTED_SECONDS = 90    # REQ-594 clause 4's target for a wake
 CONNECT_SECONDS, READ_SECONDS, ATTEMPTS = 1, 2, 2   # the DynamoDB client's bounds: two attempts in all
 BACKOFF_SECONDS = 1      # botocore's standard mode waits less than 1 s before its first retry
-CLIENT_SECONDS = 1       # making the client, once per container: an allowance, not an enforced limit
-BUDGET_SECONDS = CLIENT_SECONDS + ATTEMPTS * (CONNECT_SECONDS + READ_SECONDS) + BACKOFF_SECONDS   # 8 s under these bounds
+CLIENT_SECONDS = 2       # making the client and resolving the name, once per container: an allowance, not an enforced
+                         # limit; measured about 1.4 s of it at 128 MB
+BUDGET_SECONDS = CLIENT_SECONDS + ATTEMPTS * (CONNECT_SECONDS + READ_SECONDS) + BACKOFF_SECONDS   # 9 s under these bounds
 MARGIN_SECONDS = 1       # left for the answer; the function's timeout (setup-wake.sh) is at least the budget plus this
 PAGE = Path(__file__).with_name("index.html")   # deploy/aws/waking-page/index.html, bundled by setup-wake.sh
 PATHS = {("POST", "/_wake"), ("GET", "/_wake/status"), ("GET", "/_wake/page")}

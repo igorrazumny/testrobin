@@ -19,10 +19,12 @@
 # The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
 # finds: the wake function's URL found, with AuthType AWS_IAM, the route is in; "not found", it is out, its origin access
 # control goes, and the run says so; any other answer, or another AuthType, stops the run before it changes anything.
-# The script manages the distribution's whole configuration from its
-# template: before any change, a build stops unless the live configuration is exactly what the template builds for its
-# own values, so a configuration made elsewhere is never overwritten; after every deployment the configuration is read
-# back and must hold everything the template asked for.
+# The script manages the distribution's whole configuration from its template. Before any change, a build stops unless
+# the listing and the configuration read cleanly and the configuration is exactly what the template builds for its own
+# values, but for order and AWS's own additions with their defaults (setup-edge.py's AWS_ADDS); the update carries the
+# ETag of the configuration checked. So a configuration made elsewhere, also one made between the check and the update,
+# is never overwritten. After every deployment the configuration is read back and must hold everything the template
+# asked for.
 set -euo pipefail
 REGION=us-east-2
 EDGE_REGION=us-east-1   # CloudFront's certificate, its web ACL and their logs live here
@@ -145,12 +147,14 @@ if [ "$MODE" = status ]; then
   read -r A_ID A_ARN _ <<< "$(acl)"
   [ "${A_ID:-None}" = None ] && echo "web ACL: none" \
     || echo "web ACL: ${NAME}, rules $(acl_rules_mode "$A_ID" 2>/dev/null || echo 'unclear (read failed or mixed)')"
-  read -r D_ID D_ARN D_DOMAIN D_STATUS <<< "$(dist)"
-  if [ "${D_ID:-None}" = None ]; then echo "distribution: none"
+  # A listing that fails is unreadable, never "none".
+  if FOUND=$(dist) && [ -n "$FOUND" ]; then read -r D_ID D_ARN D_DOMAIN D_STATUS <<< "$FOUND"; else D_ID=unreadable; fi
+  if [ "$D_ID" = unreadable ]; then echo "distribution: unreadable"
+  elif [ "${D_ID:-None}" = None ]; then echo "distribution: none"
   else echo "distribution: ${D_ID} ${D_DOMAIN} ${D_STATUS}; plan: $(plan "$D_ARN" "${A_ARN:-}")"; fi
   echo "${DOMAIN} points at: $(dns_target)"
   echo "load balancer: $(lock_state)"
-  if [ "${D_ID:-None}" != None ]; then
+  if [ "${D_ID:-None}" != None ] && [ "$D_ID" != unreadable ]; then
     echo "wake route: $(aws cloudfront get-distribution-config --id "$D_ID" --query "DistributionConfig.CacheBehaviors.Items[?PathPattern=='/_wake*'].TargetOriginId | [0]" --output text)"
   fi
   exit 0

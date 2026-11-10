@@ -19,7 +19,7 @@ TABLE=testrobin-lifecycle    # the lifecycle item's table (make setup-lifecycle)
 RECONCILER=testrobin-lifecycle
 DOMAIN=app.testrobin.ai
 MODE=dry-run
-TIMEOUT=10                   # seconds; at least wake.py's BUDGET_SECONDS plus MARGIN_SECONDS 
+TIMEOUT=12                   # seconds; at least wake.py's BUDGET_SECONDS plus MARGIN_SECONDS 
 CAP=5                        # the wake function's concurrent runs at most, once the account allows a reservation (A1)
 RETENTION=14                 # days of the function's log
 TRIES="${WAKE_TRIES:-12}"    # a new role takes a few seconds before Lambda may assume it
@@ -77,11 +77,24 @@ if [ "$ACTION" = status ]; then
   if [ "$rc" = 0 ]; then
     echo "function:    $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" \
       --query '[State,Environment.Variables.WAKE_MODE]' --output text)"
-    echo "url:         $(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" \
-      --query '[FunctionUrl,AuthType]' --output text 2>/dev/null || echo missing)"
-    echo "permissions: $(aws lambda get-policy --function-name "$NAME" --region "$REGION" --query Policy --output text \
-      2>/dev/null | python3 -I -c 'import json, sys; print(" ".join(sorted(s["Sid"] for s in json.load(sys.stdin)["Statement"])))' \
-      2>/dev/null || echo none)"
+    # Only the service's explicit not-found means missing or none; any other failed read is unreadable.
+    if URL_LINE=$(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" \
+        --query '[FunctionUrl,AuthType]' --output text 2>"$WORK/url.err"); then
+      echo "url:         ${URL_LINE}"
+    elif grep -q ResourceNotFoundException "$WORK/url.err"; then
+      echo "url:         missing"
+    else
+      echo "url:         unreadable ($(head -c 200 "$WORK/url.err" | tr '\n' ' '))"
+    fi
+    if POLICY=$(aws lambda get-policy --function-name "$NAME" --region "$REGION" --query Policy --output text \
+        2>"$WORK/policy.err"); then
+      echo "permissions: $(printf '%s' "$POLICY" | python3 -I -c 'import json, sys
+print(" ".join(sorted(s["Sid"] for s in json.load(sys.stdin)["Statement"])))' 2>/dev/null || echo unreadable)"
+    elif grep -q ResourceNotFoundException "$WORK/policy.err"; then
+      echo "permissions: none"
+    else
+      echo "permissions: unreadable ($(head -c 200 "$WORK/policy.err" | tr '\n' ' '))"
+    fi
     LOCATION=$(aws lambda get-function --function-name "$NAME" --region "$REGION" --query Code.Location --output text)
     if curl -s -f -m 30 -o "$WORK/bundle.zip" "$LOCATION"; then
       BUNDLED=$(python3 -I -c 'import hashlib, sys, zipfile
@@ -97,35 +110,40 @@ print(hashlib.sha256(zipfile.ZipFile(sys.argv[1]).read("index.html")).hexdigest(
   else
     echo "function:    unreadable (see above)"
   fi
-  read -r LIMIT UNRESERVED <<< "$(concurrency)"
-  echo "concurrency: the account's ${LIMIT}, unreserved ${UNRESERVED}"
+  if ACCOUNT_LINE=$(concurrency 2>/dev/null) && [ -n "$ACCOUNT_LINE" ]; then
+    read -r LIMIT UNRESERVED <<< "$ACCOUNT_LINE"
+    echo "concurrency: the account's ${LIMIT}, unreserved ${UNRESERVED}"
+  else
+    echo "concurrency: unreadable"
+  fi
   exit 0
 fi
 
 if [ "$ACTION" = remove ]; then
   # The route goes first, and the distribution is deployed without it, before its origin can disappear.
   bash "$EDGE" --without-wake || die "make setup-edge ARGS=--without-wake did not finish (see above), so nothing of the function was removed; check the route with make setup-edge ARGS=--status, then run this again"
-  unknown=()
+  # In order: the URL, the function, its role. The first part whose read fails stops the removal, and it and every
+  # part after it are kept: an unread function may still need its role.
+  incomplete() { die "removal incomplete: could not tell whether $1 still exists; it and the parts after it were kept: run it again"; }
   rc=0; present "the function's URL" aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" || rc=$?
   case "$rc" in
     0) aws lambda delete-function-url-config --function-name "$NAME" --region "$REGION"; echo "url removed" ;;
     1) echo "url: none" ;;
-    *) unknown+=("the URL") ;;
+    *) incomplete "the URL" ;;
   esac
   rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
   case "$rc" in
     0) aws lambda delete-function --function-name "$NAME" --region "$REGION"; echo "function removed" ;;
     1) echo "function: none" ;;
-    *) unknown+=("the function") ;;
+    *) incomplete "the function" ;;
   esac
   rc=0; present "the role" aws iam get-role --role-name "$NAME" || rc=$?
   case "$rc" in
     0) aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
        aws iam delete-role --role-name "$NAME"; echo "role removed" ;;
     1) echo "role: none" ;;
-    *) unknown+=("the role") ;;
+    *) incomplete "the role" ;;
   esac
-  [ "${#unknown[@]}" -eq 0 ] || die "removal incomplete: could not tell whether ${unknown[*]} still exist; run it again"
   echo "kept: the log ${LOG_GROUP}"
   exit 0
 fi
@@ -308,12 +326,18 @@ print(" ".join(sorted(s.get("Sid", "?") for s in json.load(sys.stdin)["Statement
 echo "### one run, checked ###"
 printf '%s' '{"version": "2.0", "rawPath": "/_wake/status", "requestContext": {"http": {"method": "GET", "path": "/_wake/status"}}}' \
   > "$WORK/event.json"
-ERROR=$(aws lambda invoke --function-name "$NAME" --payload "file://${WORK}/event.json" --cli-binary-format raw-in-base64-out \
-  "$WORK/out.json" --region "$REGION" --query FunctionError --output text)
+read -r ERROR LOGS <<< "$(aws lambda invoke --function-name "$NAME" --payload "file://${WORK}/event.json" \
+  --log-type Tail --cli-binary-format raw-in-base64-out "$WORK/out.json" --region "$REGION" \
+  --query '[FunctionError,LogResult]' --output text)"
 [ "$ERROR" = "None" ] || { cat "$WORK/out.json" >&2; die "the function's first run failed (${ERROR})"; }
 python3 -I -c 'import json, sys
 answer = json.load(open(sys.argv[1]))
 assert answer["statusCode"] == 200, answer
 print("GET /_wake/status:", json.loads(answer["body"])["state"])' "$WORK/out.json" \
   || die "the function's first run did not answer 200 with a state"
+# A cold start's cost, measured: Lambda's REPORT line of this first run, with its Init Duration.
+printf '%s' "${LOGS:-}" | python3 -I -c 'import base64, sys
+text = base64.b64decode(sys.stdin.read().strip() or "").decode("utf-8", "replace")
+print("first run, from Lambda REPORT line:", next((l.strip() for l in text.splitlines() if l.startswith("REPORT")), "none in the log tail"))' \
+  2>/dev/null || echo "first run, from Lambda REPORT line: unreadable"
 echo "Dry run: the function answers from the reconciler's record and writes nothing. Next: make setup-edge (routes /_wake* to it)."

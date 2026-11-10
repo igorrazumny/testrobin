@@ -11,9 +11,10 @@ taken as an argument, so it stays out of every process list.
                                  URL host and its origin access control, the /_wake* route too (REQ-594 step 3)
   holds WANT_FILE LIVE_FILE      exit 0 when the live config holds everything WANT asks for; else the paths that
                                  differ, never a value (a config carries the origin secret)
-  managed LIVE_FILE              exit 0 when the live config is exactly what the template builds for its own values
-                                 (AWS's additions and orders allowed); else the paths of what this script does not
-                                 manage, so a build never overwrites a configuration made elsewhere
+  managed LIVE_FILE              exit 0 when the live config is exactly what the template builds for its own values,
+                                 but for order and AWS's own additions with their defaults (AWS_ADDS); else the
+                                 paths of what this script does not manage, so a build never overwrites a
+                                 configuration made elsewhere
   conditions SECRET_FILE         the listener rule's condition: the origin header with the secret
   forward TG                     a listener action that forwards to target group TG
   deny                           the listener's default action once locked: a plain 403
