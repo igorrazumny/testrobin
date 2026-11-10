@@ -11,6 +11,7 @@ import shutil
 import socket
 import stat
 import subprocess
+import time
 from pathlib import Path
 
 import httpx
@@ -152,48 +153,166 @@ URL = f"postgresql://testrobin:{PASSWORD}@db.example:5432/testrobin"
 
 
 def test_nothing_to_wait_for_without_a_database_or_with_sqlite(monkeypatch):
-    def never():
-        raise AssertionError("no connection may be tried")
+    def never(timeout):
+        raise AssertionError("no check may be tried")
     monkeypatch.setenv("RUNROBIN_USE_DB", "false")
-    assert db_wait.wait_for_database(connect=never) is False
-    assert db_wait.wait_for_database(url="sqlite:///data/runrobin.db", connect=never) is False
+    assert db_wait.wait_for_database(attempt=never) is False
+    assert db_wait.wait_for_database(url="sqlite:///data/runrobin.db", attempt=never) is False
 
 
 def test_a_resuming_database_is_waited_for_until_it_answers(caplog):
-    clock, failures = Clock(), [ConnectionError("starting"), ConnectionError("starting")]
+    clock, outcomes, limits = Clock(), ["OperationalError", "no answer within 10 s", None], []
 
-    def connect():
-        if failures:
-            raise failures.pop()
+    def attempt(timeout):
+        limits.append(timeout)
+        return outcomes.pop(0)
 
     with caplog.at_level(logging.INFO, logger="testrobin"):
-        assert db_wait.wait_for_database(url=URL, deadline=120, connect=connect, sleep=clock.sleep, clock=clock)
-    assert clock.sleeps == [1.0, 2.0]
-    assert "Database not ready (attempt 2" in caplog.text and "answered after 3 attempts" in caplog.text
+        assert db_wait.wait_for_database(url=URL, deadline=120, attempt=attempt, sleep=clock.sleep, clock=clock)
+    assert clock.sleeps == [1.0, 2.0] and limits == [db_wait.ATTEMPT_TIMEOUT] * 3
+    assert "Database not ready (attempt 2, 1 s): no answer within 10 s" in caplog.text
+    assert "answered after 3 attempts" in caplog.text
 
 
-def test_a_database_that_never_answers_stops_the_process_by_the_deadline_without_its_password(caplog):
-    clock = Clock()
+def test_a_database_that_never_answers_stops_the_process_by_the_deadline(caplog):
+    clock, limits = Clock(), []
 
-    def connect():
-        raise ConnectionError(f"could not connect with password {PASSWORD}")
+    def attempt(timeout):
+        limits.append(timeout)
+        clock.now += timeout  # every check uses its whole time limit
+        return f"no answer within {timeout:.0f} s"
 
     with caplog.at_level(logging.WARNING, logger="testrobin"), pytest.raises(SystemExit) as stopped:
-        db_wait.wait_for_database(url=URL, deadline=30, connect=connect, sleep=clock.sleep, clock=clock)
+        db_wait.wait_for_database(url=URL, deadline=30, attempt=attempt, sleep=clock.sleep, clock=clock)
     assert "did not answer within 30 s" in str(stopped.value) and "TestRobin does not start" in str(stopped.value)
-    assert clock.now <= 30 and max(clock.sleeps) == db_wait.MAX_PAUSE
-    assert PASSWORD not in str(stopped.value) and PASSWORD not in caplog.text and "***" in caplog.text
+    assert clock.now <= 30 and all(0 < limit <= db_wait.ATTEMPT_TIMEOUT for limit in limits)
+    assert PASSWORD not in str(stopped.value) and PASSWORD not in caplog.text
 
 
-def test_the_deadline_comes_from_the_environment(monkeypatch):
+def test_an_answer_that_comes_only_after_the_limit_does_not_count():
+    clock = Clock()
+
+    def late(timeout):
+        clock.now = 4
+        return None
+
+    with pytest.raises(SystemExit, match="answered only after the limit"):
+        db_wait.wait_for_database(url=URL, deadline=1, attempt=late, sleep=clock.sleep, clock=clock)
+
+
+def test_the_last_check_gets_only_the_time_that_remains():
+    clock, limits = Clock(), []
+
+    def attempt(timeout):
+        limits.append(timeout)
+        clock.now += 2.5
+        return "OperationalError"
+
+    with pytest.raises(SystemExit):
+        db_wait.wait_for_database(url=URL, deadline=12, attempt=attempt, sleep=clock.sleep, clock=clock)
+    assert limits[0] == db_wait.ATTEMPT_TIMEOUT and limits[-1] < db_wait.ATTEMPT_TIMEOUT
+
+
+@pytest.mark.parametrize("value", ["inf", "nan", "-1", "0", "abc", "901", "1e400"])
+def test_a_limit_that_is_not_a_usable_number_of_seconds_stops_the_process(monkeypatch, value):
+    monkeypatch.setenv("TESTROBIN_DB_WAIT_SECONDS", value)
+    with pytest.raises(SystemExit, match="TESTROBIN_DB_WAIT_SECONDS must be"):
+        db_wait.wait_for_database(url=URL, attempt=lambda timeout: None)
+
+
+def test_the_limit_comes_from_the_environment(monkeypatch):
     clock = Clock()
     monkeypatch.setenv("TESTROBIN_DB_WAIT_SECONDS", "4")
     with pytest.raises(SystemExit, match="within 4 s"):
-        db_wait.wait_for_database(url=URL, connect=lambda: 1 / 0, sleep=clock.sleep, clock=clock)
+        db_wait.wait_for_database(url=URL, attempt=lambda timeout: "OperationalError", sleep=clock.sleep, clock=clock)
+    monkeypatch.delenv("TESTROBIN_DB_WAIT_SECONDS")
+    assert db_wait.deadline_seconds() == db_wait.DEFAULT_DEADLINE
+
+
+@pytest.mark.parametrize("printed", [
+    "could not connect with password " + PASSWORD,          # the driver's text, plain
+    "x" * 190 + PASSWORD,                                    # past a truncation boundary
+    "postgresql://u:" + PASSWORD.replace("-", "%2D") + "@h/db",  # URL-encoded
+    "Operational Error",                                     # not a type name
+])
+def test_nothing_a_check_prints_but_a_type_name_reaches_a_message(monkeypatch, printed):
+    monkeypatch.setattr(db_wait, "PROBE", "import sys; print(%r); sys.exit(3)" % printed)
+    assert db_wait.probe(URL, 10) == "the check failed"
+    monkeypatch.setattr(db_wait, "PROBE", "import sys; print('OperationalError'); sys.exit(3)")
+    assert db_wait.probe(URL, 10) == "OperationalError"
+
+
+def test_the_check_takes_the_url_from_its_environment_never_its_command_line(monkeypatch):
+    monkeypatch.setattr(db_wait, "PROBE", "import os, sys; sys.exit(0 if os.environ[%r] == %r and %r not in ' '.join(sys.argv) else 3)"
+                        % (db_wait.URL_ENV, URL, PASSWORD))
+    assert db_wait.probe(URL, 10) is None
+
+
+def silent_postgres():
+    """A local stand-in that speaks PostgreSQL's handshake, then never answers a query."""
+    import struct
+    import threading
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    seen = []
+
+    def message(tag, body):
+        return tag + struct.pack("!I", len(body) + 4) + body
+
+    def read(conn, n):
+        data = b""
+        while len(data) < n:
+            chunk = conn.recv(n - len(data))
+            if not chunk:
+                raise EOFError
+            data += chunk
+        return data
+
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                while True:  # an SSL request first, then the startup message
+                    size = struct.unpack("!I", read(conn, 4))[0]
+                    read(conn, size - 4)
+                    if size == 8:
+                        conn.sendall(b"N")
+                        continue
+                    break
+                params = [b"server_version\x0016.13\x00", b"client_encoding\x00UTF8\x00",
+                          b"server_encoding\x00UTF8\x00", b"DateStyle\x00ISO, MDY\x00", b"integer_datetimes\x00on\x00"]
+                conn.sendall(message(b"R", struct.pack("!I", 0)) + b"".join(message(b"S", p) for p in params)
+                             + message(b"Z", b"I"))
+                kind = read(conn, 1)
+                size = struct.unpack("!I", read(conn, 4))[0]
+                seen.append((kind + read(conn, size - 4)).decode(errors="replace"))
+                while conn.recv(4096):
+                    pass
+        except (EOFError, OSError):
+            pass
+
+    threading.Thread(target=serve, daemon=True).start()
+    return listener, seen
+
+
+def test_a_database_that_connects_and_then_falls_silent_is_bounded_by_the_deadline():
+    listener, seen = silent_postgres()
+    url = f"postgresql://testrobin:{PASSWORD}@127.0.0.1:{listener.getsockname()[1]}/testrobin?sslmode=disable"
+    started = time.monotonic()
+    try:
+        with pytest.raises(SystemExit) as stopped:
+            db_wait.wait_for_database(url=url, deadline=3)
+    finally:
+        listener.close()
+    took = time.monotonic() - started
+    assert seen, "the check reached the query, so it hung after connecting"
+    assert took < 3 + 1.5, f"took {took:.1f} s for a 3 s limit"
+    assert "no answer within" in str(stopped.value) and PASSWORD not in str(stopped.value)
 
 
 def test_the_real_driver_on_a_closed_port_fails_by_the_deadline():
     url = f"postgresql://testrobin:{PASSWORD}@127.0.0.1:{free_port()}/testrobin"
     with pytest.raises(SystemExit) as stopped:
-        db_wait.wait_for_database(url=url, deadline=0.5)
+        db_wait.wait_for_database(url=url, deadline=2.5)
     assert "OperationalError" in str(stopped.value) and PASSWORD not in str(stopped.value)
