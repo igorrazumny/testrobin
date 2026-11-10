@@ -257,9 +257,9 @@ def holds(want_file, live_file):
     want, live = load(want_file), load(live_file)
     want.pop("CallerReference", None)
     missing = differences(want, live)
-    if missing:
-        sys.exit("the distribution does not hold the configuration just set: " + ", ".join(missing[:8]))
-    return "the distribution holds the configuration just set"
+    if missing:   # said also when nothing was updated: the build compares what it builds with what AWS holds
+        sys.exit("the distribution does not hold the configuration this script builds: " + ", ".join(missing[:8]))
+    return "the distribution holds the configuration this script builds"
 
 
 def conditions(secret_file):

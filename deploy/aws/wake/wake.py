@@ -122,14 +122,23 @@ def respond(status, content, content_type="application/json"):
             "body": text, "isBase64Encoded": False}
 
 
+def where(event):
+    """(method, path): the path only when it is one of the three, else "other"; an event that is not a mapping is
+    ("", "other"). Never raises, so the last guard's log line names them too."""
+    try:
+        http = (event.get("requestContext") or {}).get("http") or {}
+        method, path = str(http.get("method") or "").upper(), str(event.get("rawPath") or "")
+    except AttributeError:
+        return "", "other"
+    return method, path if (method, path) in PATHS else "other"
+
+
 def handle(event, read_item, now, page, time_left=None):
     """(response, log): the answer to one function-URL request. read_item() returns the item; page() the bundled
     waking page; time_left is what remains of the invocation, in seconds, when known."""
-    http = (event.get("requestContext") or {}).get("http") or {}
-    method, path = str(http.get("method") or "").upper(), str(event.get("rawPath") or "")
-    known = (method, path) in PATHS
-    log = {"wake": MODE, "method": method, "path": path if known else "other"}
-    if not known:
+    method, path = where(event)
+    log = {"wake": MODE, "method": method, "path": path}
+    if path == "other":
         return respond(404, {"error": "not found"}), dict(log, outcome=404)
     if path == "/_wake/page":
         return respond(200, page(), "text/html; charset=utf-8"), dict(log, outcome=200)
@@ -167,7 +176,8 @@ def handler(event, context):
         left = context.get_remaining_time_in_millis() / 1000.0 if context is not None else None
         response, log = handle(event, read_item, time.time(), lambda: PAGE.read_text(encoding="utf-8"), left)
     except Exception as exc:  # noqa: BLE001 - the last guard: a failure of this code is a 500 too
-        response, log = respond(500, {"error": "the wake function failed"}), {"wake": MODE, "outcome": 500,
-                                                                              "error": type(exc).__name__}
+        method, path = where(event)
+        response = respond(500, {"error": "the wake function failed"})
+        log = {"wake": MODE, "method": method, "path": path, "outcome": 500, "error": type(exc).__name__}
     print(json.dumps(log))
     return response

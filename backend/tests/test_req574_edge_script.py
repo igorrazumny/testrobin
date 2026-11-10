@@ -110,7 +110,7 @@ elif cmd == "cloudfront get-distribution-config":
 elif cmd == "lambda get-function-url-config":   # the wake function (REQ-594 step 3): not there unless a test sets it
     if os.environ.get("FAKE_WAKE") == "fail": fail("An error occurred (AccessDeniedException) when calling the GetFunctionUrlConfig operation")
     if not S.get("wake_url"): fail("An error occurred (ResourceNotFoundException) when calling the GetFunctionUrlConfig operation")
-    out(S["wake_url"])
+    out(S["wake_url"], S.get("wake_auth", "AWS_IAM")) if "AuthType" in q else out(S["wake_url"])
 elif cmd == "cloudfront list-origin-access-controls": out(S["oac"]["id"] if S.get("oac") else None)
 elif cmd == "cloudfront create-origin-access-control":
     S["oac"] = {"id": "OAC1", "config": arg("--origin-access-control-config")}; save(); out("OAC1")
@@ -201,7 +201,8 @@ if not via_cloudfront and S.get("lag", 0) > 0:  # a load balancer node that has 
     default = S["default_before"]; S["lag"] -= 1
     json.dump(S, open(os.path.join(D, "state.json"), "w"))
 if wake and path.startswith("/_wake"):   # the wake function behind its route, not the load balancer
-    code, body = (200, '{"state": "awake", "since": null, "expected_seconds": null}') if path == "/_wake/status" else (404, "")
+    if os.environ.get("FAKE_WAKE_STATUS") == "refused": code, body = 403, '{"Message": "Forbidden"}'   # Lambda's own
+    else: code, body = (200, '{"state": "awake", "since": null, "expected_seconds": null}') if path == "/_wake/status" else (404, "")
 elif not (via_cloudfront and (not S["dist"] or S["dist"]["config"].get("broken"))):
     if default == "deny" and headers.get("x-testrobin-origin") != S.get("header_value"): code, body = 403, "denied"
     elif path == "/health": code, body = 200, '{"status": "ok"}'

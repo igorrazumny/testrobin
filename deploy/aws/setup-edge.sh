@@ -17,8 +17,9 @@
 #   --status       only reads.
 # The origin secret never appears on a command line: it goes through files only.
 # The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
-# finds: the wake function's URL found, the route is in; "not found", it is out and the run says so; any other answer
-# stops the run before it changes anything. The script manages the distribution's whole configuration from its
+# finds: the wake function's URL found, with AuthType AWS_IAM, the route is in; "not found", it is out, its origin access
+# control goes, and the run says so; any other answer, or another AuthType, stops the run before it changes anything.
+# The script manages the distribution's whole configuration from its
 # template: before any change, a build stops unless the live configuration is exactly what the template builds for its
 # own values, so a configuration made elsewhere is never overwritten; after every deployment the configuration is read
 # back and must hold everything the template asked for.
@@ -228,17 +229,21 @@ log_group() {  # $1 = name; created with RETENTION days, its ARN (without :*) ec
     --query "logGroups[?logGroupName=='$1'] | [0].arn" --output text | sed 's/:\*$//'
 }
 
-wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when the route stays out (A2's three cases)
-  local url
+wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when the route is out (A2's three cases)
+  local found url auth
   WAKE_HOST=""
   if [ "$WAKE" = off ]; then echo "the /_wake* route is left out (--without-wake)"; return 0; fi
-  if url=$(aws lambda get-function-url-config --function-name "$WAKE_FUNCTION" --region "$REGION" --query FunctionUrl \
-      --output text 2>"$WORK/wake.err"); then
+  if found=$(aws lambda get-function-url-config --function-name "$WAKE_FUNCTION" --region "$REGION" \
+      --query '[FunctionUrl,AuthType]' --output text 2>"$WORK/wake.err"); then
+    read -r url auth <<< "$found"
+    # A URL that Lambda would serve without a signature is never routed.
+    [ "${auth:-}" = AWS_IAM ] \
+      || die "the wake function's URL is AuthType ${auth:-unknown}, not AWS_IAM: make setup-wake corrects it; nothing was changed"
     WAKE_HOST=${url#https://}; WAKE_HOST=${WAKE_HOST%/}
     need "$WAKE_HOST" "the wake function's URL"
     echo "the wake function's URL found: the /_wake* route is in"
   elif grep -q ResourceNotFoundException "$WORK/wake.err"; then
-    echo "no wake function: the /_wake* route stays out"
+    echo "no wake function: the /_wake* route is out"
   else
     cat "$WORK/wake.err" >&2
     die "could not tell whether the wake function's URL exists; nothing was changed"
@@ -378,7 +383,9 @@ build() {  # $1 = the rules' mode: count, or the existing web ACL's (current_mod
   distribution
   edge_logs
   check_edge
-  [ "$WAKE" != off ] || wake_access_gone
+  # The route is out (--without-wake, or no wake function): once the distribution is deployed without it, its
+  # origin access control goes too, also when a build takes out a route that was in.
+  [ -n "${WAKE_HOST:-}" ] || wake_access_gone
 }
 
 # --- the load balancer -----------------------------------------------------------------------------

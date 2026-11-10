@@ -104,7 +104,7 @@ fi
 
 if [ "$ACTION" = remove ]; then
   # The route goes first, and the distribution is deployed without it, before its origin can disappear.
-  bash "$EDGE" --without-wake || die "the /_wake* route could not be taken out first; nothing of the function was removed"
+  bash "$EDGE" --without-wake || die "make setup-edge ARGS=--without-wake did not finish (see above), so nothing of the function was removed; check the route with make setup-edge ARGS=--status, then run this again"
   unknown=()
   rc=0; present "the function's URL" aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" || rc=$?
   case "$rc" in

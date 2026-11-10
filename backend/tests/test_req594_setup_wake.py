@@ -92,7 +92,8 @@ elif cmd == "lambda get-function-url-config":
     q = arg("--query")
     print(state["url"] if q == "AuthType" else f"https://abc123.lambda-url.us-east-2.on.aws/\t{state['url']}")
 elif cmd in ("lambda create-function-url-config", "lambda update-function-url-config"):
-    state["url"] = arg("--auth-type"); save()
+    if not (cmd.endswith("update-function-url-config") and os.environ.get("FAKE_URL_STUCK")):   # STUCK: no effect
+        state["url"] = arg("--auth-type"); save()
 elif cmd == "lambda get-policy":
     if not state.get("statements"): gone("ResourceNotFoundException")
     print(json.dumps({"Version": "2012-10-17", "Statement": list(state["statements"].values())}))
@@ -102,6 +103,7 @@ elif cmd == "lambda add-permission":
     c = {"ArnLike": {"AWS:SourceArn": arg("--source-arn")}}
     if "--function-url-auth-type" in a: c["StringEquals"] = {"lambda:FunctionUrlAuthType": arg("--function-url-auth-type")}
     if "--invoked-via-function-url" in a: c["Bool"] = {"lambda:InvokedViaFunctionUrl": "true"}
+    if os.environ.get("FAKE_PERMISSION_DRIFT"): c = {"ArnLike": c["ArnLike"]}   # stored without what narrows it
     statements[sid] = {"Sid": sid, "Effect": "Allow", "Principal": {"Service": arg("--principal")},
                        "Action": arg("--action"), "Resource": FUNCTION, "Condition": c}; save()
 elif cmd == "lambda remove-permission":
@@ -109,7 +111,8 @@ elif cmd == "lambda remove-permission":
     del state["statements"][arg("--statement-id")]; save()
 elif cmd == "lambda invoke":
     open(a[a.index("--cli-binary-format") + 2], "w").write(json.dumps(
-        {"statusCode": 200, "body": json.dumps({"state": "awake", "since": None, "expected_seconds": None})}))
+        {"statusCode": int(os.environ.get("FAKE_INVOKE_STATUS", "200")),
+         "body": json.dumps({"state": "awake", "since": None, "expected_seconds": None})}))
     print(os.environ.get("FAKE_INVOKE_ERROR", "None"))
 elif cmd == "lambda delete-function-url-config": state.pop("url", None); save()
 elif cmd == "lambda delete-function": state.pop("function", None); save()
@@ -237,6 +240,52 @@ def test_a_permission_set_otherwise_is_replaced_and_a_foreign_one_stops_the_setu
     (fake / "state.json").write_text(json.dumps(s))
     r = run(fake)
     assert r.returncode != 0 and "statements this setup did not make: public" in r.stderr
+
+
+STATEMENT_CHANGES = {   # each part statement_ok compares
+    "the distribution": lambda s: s["Condition"]["ArnLike"].update({"AWS:SourceArn": DIST[:-4] + "OLD1"}),
+    "the principal": lambda s: s.update(Principal={"Service": "lambda.amazonaws.com"}),
+    "the action": lambda s: s.update(Action="lambda:GetFunction"),
+    "the function": lambda s: s.update(Resource=FUNCTION + "-other"),
+    "the effect": lambda s: s.update(Effect="Deny"),
+}
+
+
+@pytest.mark.parametrize("sid, part", [("cloudfront-url", "the distribution"), ("cloudfront-invoke", "the principal"),
+                                       ("cloudfront-url", "the action"), ("cloudfront-invoke", "the function"),
+                                       ("cloudfront-url", "the effect")])
+def test_a_permission_that_differs_in_any_part_is_replaced(fake, sid, part):
+    """A distribution made again with a new ARN, or a statement changed by hand, never reads as present: clause 6's
+    "only TestRobin's own distribution" rests on comparing every part. The statement is replaced and reads back as the
+    setup makes it."""
+    assert run(fake).returncode == 0
+    s = state(fake)
+    good = json.loads(json.dumps(s["statements"][sid]))
+    STATEMENT_CHANGES[part](s["statements"][sid])
+    (fake / "state.json").write_text(json.dumps(s))
+    before = len(calls(fake))
+    r = run(fake)
+    assert r.returncode == 0, r.stderr
+    removed = [flag(c, "--statement-id") for c in calls(fake)[before:] if " ".join(c[:2]) == "lambda remove-permission"]
+    assert removed == [sid] and f"{sid}: granted" in r.stdout
+    assert state(fake)["statements"][sid] == good
+
+
+def test_a_permission_that_does_not_read_back_as_set_stops_the_setup(fake):
+    r = run(fake, FAKE_PERMISSION_DRIFT="1")
+    assert r.returncode != 0 and "the permission cloudfront-url does not read back as set" in r.stderr
+
+
+def test_a_url_that_stays_unsigned_after_its_correction_stops_the_setup(fake):
+    (fake / "state.json").write_text(json.dumps({"url": "NONE"}))
+    r = run(fake, FAKE_URL_STUCK="1")
+    assert r.returncode != 0 and "the function's URL is not AuthType AWS_IAM (NONE)" in r.stderr
+    assert "lambda add-permission" not in names(calls(fake))
+
+
+def test_a_first_run_that_does_not_answer_200_stops_the_setup(fake):
+    r = run(fake, FAKE_INVOKE_STATUS="500")
+    assert r.returncode != 0 and "did not answer 200 with a state" in r.stderr
 
 
 def test_a_url_that_is_not_aws_iam_is_corrected_and_an_unreadable_one_stops(fake):

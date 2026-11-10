@@ -64,11 +64,12 @@ def test_the_read_back_allows_awss_additions_and_order_but_not_a_missing_or_chan
     assert holds(tmp_path, want, live).returncode == 0
     for change in (lambda c: c.update(CacheBehaviors={"Quantity": 0}),
                    lambda c: c["Origins"]["Items"][0]["CustomHeaders"]["Items"][0].update(HeaderValue="f" * 64),
-                   lambda c: c["DefaultCacheBehavior"].pop("OriginRequestPolicyId")):
+                   lambda c: c["DefaultCacheBehavior"].pop("OriginRequestPolicyId"),
+                   lambda c: c["Aliases"].update(Items=["other.example.com"])):   # a plain list, its Quantity kept
         changed = copy.deepcopy(want)
         change(changed)
         out = holds(tmp_path, want, changed)
-        assert out.returncode != 0 and "does not hold the configuration just set: config." in out.stderr
+        assert out.returncode != 0 and "does not hold the configuration this script builds: config." in out.stderr
         assert SECRET not in out.stdout + out.stderr and "f" * 64 not in out.stdout + out.stderr
 
 
@@ -104,7 +105,7 @@ def test_not_found_leaves_the_route_out_and_says_so(tmp_path):
     r = _run(d)
     assert r.returncode == 0, r.stderr
     assert behaviours(d) == {"Quantity": 0} and _state(d).get("oac") is None
-    assert "no wake function: the /_wake* route stays out" in r.stdout
+    assert "no wake function: the /_wake* route is out" in r.stdout
 
 
 def test_any_other_answer_stops_before_anything_changes_and_keeps_a_route_in(tmp_path):
@@ -135,8 +136,62 @@ def test_without_wake_takes_the_route_out_then_deletes_its_access_control(tmp_pa
 def test_a_distribution_that_does_not_hold_what_was_set_stops_the_run(tmp_path):
     d = with_wake(tmp_path)
     r = _run(d, FAKE_DROP="route")
-    assert r.returncode != 0 and "does not hold the configuration just set: config.CacheBehaviors" in r.stderr
+    assert r.returncode != 0 and "does not hold the configuration this script builds: config.CacheBehaviors" in r.stderr
     assert SECRET not in r.stdout + r.stderr
+
+
+def test_a_route_that_does_not_answer_through_the_distribution_stops_the_run(tmp_path):
+    """A route Lambda refuses (a missing permission, a wrong signature) is never
+    reported as answering."""
+    d = with_wake(tmp_path)
+    r = _run(d, FAKE_WAKE_STATUS="refused")
+    assert r.returncode != 0 and "GET /_wake/status does not answer through d111.cloudfront.net" in r.stderr
+    assert "the wake route answers" not in r.stdout
+
+
+def test_the_switch_follows_the_wake_function_too(tmp_path):
+    """--switch rebuilds the whole configuration as well, so a route that is in stays in,
+    and an unreadable URL stops the switch before anything changes (A2: also when it runs for another reason)."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    r = _run(d, "--switch")
+    assert r.returncode == 0, r.stderr
+    assert behaviours(d)["Items"][0]["PathPattern"] == "/_wake*" and "the /_wake* route is in" in r.stdout
+    d = with_wake(tmp_path / "unreadable")
+    assert _run(d).returncode == 0
+    before = len(_changes(d))
+    r = _run(d, "--switch", FAKE_WAKE="fail")
+    assert r.returncode != 0 and _changes(d)[before:] == []
+    assert behaviours(d)["Items"][0]["PathPattern"] == "/_wake*"
+
+
+def test_a_url_that_lambda_would_serve_unsigned_is_never_routed(tmp_path):
+    """A URL set to AuthType NONE by hand is reachable directly; the build stops
+    before any change and names the fix."""
+    d = with_wake(tmp_path)
+    s = _state(d)
+    s["wake_auth"] = "NONE"
+    (d / "state.json").write_text(json.dumps(s))
+    r = _run(d)
+    assert r.returncode != 0 and "is AuthType NONE, not AWS_IAM: make setup-wake corrects it" in r.stderr
+    assert _changes(d) == []
+
+
+def test_a_route_whose_function_is_gone_goes_out_with_its_access_control(tmp_path):
+    """When a build takes out a route that was in, its access control goes too, once
+    the distribution is deployed without it, and the run says the route is out."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0 and _state(d)["oac"] is not None
+    s = _state(d)
+    del s["wake_url"]
+    (d / "state.json").write_text(json.dumps(s))
+    before = len(_changes(d))
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    assert behaviours(d) == {"Quantity": 0} and _state(d)["oac"] is None
+    assert "no wake function: the /_wake* route is out" in r.stdout
+    order = [c[2] for c in _changes(d)[before:]]
+    assert order.index("update-distribution") < order.index("delete-origin-access-control")
 
 
 def test_status_shows_the_route(tmp_path):
@@ -163,7 +218,11 @@ def _headers_policy(c):
     c["DefaultCacheBehavior"]["ResponseHeadersPolicyId"] = "rhp-made-elsewhere"
 
 
-@pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy])
+def _comment(c):   # A comment changed in the console
+    c["Comment"] = "changed in the console"
+
+
+@pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy, _comment])
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change, routed):
     d = with_wake(tmp_path) if routed else _world(tmp_path)

@@ -6,7 +6,10 @@ test on any other call, so these tests prove that the preview writes and invokes
 import importlib.util
 import json
 import re
+import socket
 import sys
+import threading
+import time
 import types
 from pathlib import Path
 
@@ -159,6 +162,14 @@ def test_a_record_without_a_readable_time_or_a_whole_observation_is_unknown(wake
                   record(service_error="TimeoutError"), record(item="ConnectionError")) == ["unknown"] * 12
 
 
+def test_a_failed_read_of_ecs_or_the_item_is_unknown_and_says_why(wake, monkeypatch, capsys):
+    """The check for a failed ECS read is held by its reason, not only its state."""
+    for item in (record(service_error="TimeoutError"), record(item="ConnectionError")):
+        response, _ = ask(wake, monkeypatch, item)
+        assert json.loads(response["body"])["state"] == "unknown"
+        assert json.loads(capsys.readouterr().out)["why"] == "the observation did not read the item and ECS"
+
+
 def test_since_is_null_and_expected_seconds_90_unless_awake(wake, monkeypatch):
     for item in (record(public_ready=False), record(at=NOW - 999), None):
         assert json.loads(ask(wake, monkeypatch, item)[0]["body"]) == {"state": "unknown", "since": None,
@@ -176,6 +187,20 @@ def test_three_paths_and_nothing_else(wake, monkeypatch):
     page, db = ask(wake, monkeypatch, record(), "GET", "/_wake/page")
     assert page["statusCode"] == 200 and page["body"] == PAGE.read_text(encoding="utf-8") and db.calls == []
     assert page["headers"]["Content-Type"] == "text/html; charset=utf-8"
+    for odd in (None, "not an event", {"requestContext": "no mapping"}):   # nothing Lambda sends, still no crash
+        assert wake.handler(odd, None)["statusCode"] == 404
+
+
+def test_the_last_guard_answers_500_and_its_log_line_names_the_method_and_path(wake, monkeypatch, capsys):
+    """One log line per request with the method and the path, also from the guard."""
+    def broken(*args, **kwargs):
+        raise KeyError("boom")
+    monkeypatch.setattr(wake, "handle", broken)
+    assert wake.handler(event("POST", "/_wake"), None)["statusCode"] == 500
+    assert json.loads(capsys.readouterr().out) == {"wake": "dry-run", "method": "POST", "path": "/_wake",
+                                                   "outcome": 500, "error": "KeyError"}
+    assert wake.handler(event("GET", "/secret-path"), None)["statusCode"] == 500
+    assert json.loads(capsys.readouterr().out)["path"] == "other"
 
 
 def test_every_answer_is_no_store_and_never_502_503_or_504(wake, monkeypatch):
@@ -249,3 +274,40 @@ def test_the_budget_fits_the_functions_timeout_and_too_little_time_answers_500_w
     assert json.loads(capsys.readouterr().out.splitlines()[0])["error"] == "no time left"
     short = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 100)
     assert wake.handler(event("GET", "/_wake/page"), short)["statusCode"] == 200   # the page needs no read
+
+
+def test_the_real_client_tries_twice_in_all_against_a_server_that_never_answers(wake, monkeypatch, capsys, tmp_path):
+    """Hold the meaning, not the setting's text. The client _dynamodb() makes,
+    pointed at a local server that accepts and never answers, tries twice and gives up within the budget, and the
+    function answers 500. It needs boto3, the library of the Lambda runtime (not the AWS CLI's own botocore, which
+    documents max_attempts otherwise); the app does not depend on it, so the test is skipped without it."""
+    pytest.importorskip("boto3")
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(16)
+    held = []
+
+    def accept():
+        while True:
+            try:
+                conn, _ = server.accept()
+            except OSError:
+                return
+            held.append(conn)   # kept open, never answered
+    threading.Thread(target=accept, daemon=True).start()
+    for name in ("AWS_PROFILE", "AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE", "AWS_ENDPOINT_URL"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (("AWS_ACCESS_KEY_ID", "test"), ("AWS_SECRET_ACCESS_KEY", "test"),
+                        ("AWS_DEFAULT_REGION", "us-east-2"), ("AWS_EC2_METADATA_DISABLED", "true"),
+                        ("AWS_CONFIG_FILE", str(tmp_path / "none")), ("AWS_SHARED_CREDENTIALS_FILE", str(tmp_path / "none")),
+                        ("AWS_ENDPOINT_URL_DYNAMODB", f"http://127.0.0.1:{server.getsockname()[1]}")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(wake, "_client", None)
+    context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 10_000)
+    started = time.monotonic()
+    response = wake.handler(event(), context)
+    took = time.monotonic() - started
+    server.close()
+    assert response["statusCode"] == 500 and len(held) == wake.ATTEMPTS == 2, len(held)
+    assert took < wake.BUDGET_SECONDS, took
+    assert json.loads(capsys.readouterr().out)["error"] == "ReadTimeoutError"
