@@ -601,4 +601,21 @@ def test_app_links_open_a_new_tab_and_site_links_do_not():
                 assert " target=" not in tag, (name, tag)
     assert seen >= 6
     footer = _read("components/SiteFooter.tsx")
-    assert '{...(l.href.startsWith("https://") ? { target: "_blank", rel: "noopener noreferrer" } : {})}' in footer
+    assert '{...(l.href.startsWith("https://app.") ? { target: "_blank", rel: "noopener noreferrer" } : {})}' in footer
+
+
+def test_search_findability():
+    """REQ-593, second amendment of 2026-11-10: TestRobin stays standalone."""
+    footer = _read("components/SiteFooter.tsx")
+    links = footer.split("const links", 1)[1].split("];", 1)[0]
+    assert "9robots" not in links
+    page = _read("app/page.tsx")
+    assert '<script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(STRUCTURED_DATA) }} />' in page
+    assert 'description: "AI test execution with evidence captured as it runs"' in page
+    assert '<span className="hero-title-first">AI test execution</span>{" "}' in page
+    assert '<span className="hero-title-rest">with evidence captured as it runs</span>' in page
+    data = page.split("const STRUCTURED_DATA = {", 1)[1].split("};", 1)[0]
+    assert "creator" not in data and "publisher" not in data and "9robots" not in data
+    bad = re.compile(r"\bvalidated\b|\bcompliant\b|FDA[- ]approved", re.I)
+    for rel in ("app/page.tsx", "app/layout.tsx", "components/SiteFooter.tsx", "public/architecture/index.html"):
+        assert not bad.search(_read(rel)), rel
