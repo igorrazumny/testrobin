@@ -3,7 +3,8 @@
 # what ECS task scale-in protection does for a real task, proved on a disposable service beside the app.
 #   (no argument)  creates testrobin-protection-proof: a role that may protect tasks in the cluster, a task
 #                  definition of a small public Python image whose only job is to protect its own task for
-#                  PROOF_MINUTES through the ECS agent, and a service of one task on spot capacity. Then:
+#                  PROOF_MINUTES through the ECS agent, and a service of one task on regular capacity (a spot
+#                  reclaim is not covered by protection and would fail the proof for a promise ECS kept). Then:
 #                  1. Scale-in. The desired count goes to 0 while the task is protected. The task must be seen
 #                     running while its protection lasts, and ECS must begin stopping it no earlier than the
 #                     expiry (ECS's own stoppingAt, not the moment we happened to look). Meanwhile the script
@@ -180,7 +181,7 @@ for _ in 1 2 3 4 5 6; do  # a new role takes a few seconds before ECS may pass i
 done
 need "$TD" "the proof's task definition"
 aws ecs create-service --cluster "$CLUSTER" --service-name "$NAME" --task-definition "$TD" --desired-count 1 \
-  --capacity-provider-strategy capacityProvider=FARGATE_SPOT,weight=1 \
+  --capacity-provider-strategy capacityProvider=FARGATE,weight=1 \
   --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
   --region "$REGION" >/dev/null
 say "service created: ${NAME}, one task, protecting itself for ${MINUTES} min"

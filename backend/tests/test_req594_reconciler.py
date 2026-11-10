@@ -183,7 +183,7 @@ def test_the_credential_never_reaches_the_record_or_the_log(monkeypatch, capsys)
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda name, config: clients[name]))
     monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
     monkeypatch.setitem(sys.modules, "botocore.config", types.SimpleNamespace(Config=lambda **kw: kw))
-    monkeypatch.setattr(rec.urllib.request, "urlopen", app)
+    monkeypatch.setattr(rec, "OPENER", types.SimpleNamespace(open=app))
     context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 30_000)
     assert rec.handler({}, context) == {"would": "nothing"}
     logged = capsys.readouterr().out
@@ -285,6 +285,51 @@ def test_failed_partial_or_contradicting_reads_decide_nothing():
         record = once(clients, app, cfg)
         assert record["would"] == "nothing" and "ECS could not be read" in record["why"], record["why"]
         assert record["awake"] is None and app.requests == []
+
+
+def test_a_redirect_is_no_answer_and_never_carries_the_credential():
+    """The first redirects to the second."""
+    import http.server
+    import threading
+    seen = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"quiescent": true}')
+
+        def log_message(self, *args):
+            pass
+
+    target = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Redirecting(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{target.server_port}/elsewhere")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    origin = http.server.HTTPServer(("127.0.0.1", 0), Redirecting)
+    for server in (target, origin):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        answer = rec.ask(rec.OPENER.open, f"http://127.0.0.1:{origin.server_port}/_control/quiescence", TOKEN, 5)
+    finally:
+        for server in (target, origin):
+            server.shutdown()
+            server.server_close()
+    assert answer == (302, None) and seen == []
+
+
+def test_an_item_attribute_of_an_unexpected_type_is_a_failed_read():
+    clients, app, cfg = world(item={"pk": {"S": "app"}, "tags": {"SS": ["a", "b"]}})
+    record = once(clients, app, cfg)
+    assert record["would"] == "nothing" and "could not be read (ValueError)" in record["why"] and record["stored"] is False
 
 
 def test_a_bad_credential_means_no_question():

@@ -100,14 +100,14 @@ def typed(value):
 # --- what it observes ---------------------------------------------------------------------------------------
 
 def read_item(ddb, cfg):
+    """The item as plain Python; an attribute of a type the item does not use is a failed read too."""
     try:
-        resp = ddb.get_item(TableName=cfg["table"], Key=KEY, ConsistentRead=True)
+        item = ddb.get_item(TableName=cfg["table"], Key=KEY, ConsistentRead=True).get("Item")
+        if not item:
+            return {"present": False}
+        return {"present": True, **{k: plain(v) for k, v in item.items() if k != "pk"}}
     except Exception as exc:  # noqa: BLE001 - any failure to read is reported by its type
         return {"error": type(exc).__name__}
-    item = resp.get("Item")
-    if not item:
-        return {"present": False}
-    return {"present": True, **{k: plain(v) for k, v in item.items() if k != "pk"}}
 
 
 def _address(task):
@@ -177,6 +177,15 @@ def credential(ssm, cfg):
         return None
     value = value.strip()
     return value if _HEX.fullmatch(value) else None
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is no answer: the credential is never sent on to another address."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def ask(http, url, token, timeout):
@@ -337,7 +346,7 @@ def summary(obs):
 def run(clients, cfg, now=None, budget=20.0, http=None):
     """Observe, decide and record the dry run's own attribute; returns the record."""
     now = time.time() if now is None else now
-    obs = observe(clients, cfg, time.monotonic() + budget, http or urllib.request.urlopen)
+    obs = observe(clients, cfg, time.monotonic() + budget, http or OPENER.open)
     item = obs["item"]
     previous = item.get("dry_run") if item.get("present") and isinstance(item.get("dry_run"), dict) else {}
     since, alerted, email = incident(obs, previous, now)

@@ -88,7 +88,7 @@ elif cmd == "ecs deregister-task-definition": s["taskdefs"][arg("--task-definiti
 elif cmd == "ecs delete-task-definitions":
     assert s["taskdefs"][arg("--task-definitions")] == "INACTIVE"; del s["taskdefs"][arg("--task-definitions")]
 elif cmd == "ecs create-service":
-    assert arg("--capacity-provider-strategy").startswith("capacityProvider=FARGATE_SPOT")
+    assert arg("--capacity-provider-strategy").startswith("capacityProvider=FARGATE,")  # not spot
     s["service"] = {"desired": 1, "dep": 1}; s["service_state"] = "ACTIVE"; start(1)
 elif cmd == "ecs describe-services": print(s["service_state"] or "None")
 elif cmd == "ecs wait":
