@@ -6,6 +6,7 @@ the test, and stops them with a real SIGTERM. The database wait runs against sta
 the clock, and once against a closed local port through the real driver.
 """
 import asyncio
+import http.client
 import logging
 import shutil
 import socket
@@ -75,6 +76,58 @@ def test_both_listeners_trust_no_proxy_headers_and_only_the_first_runs_the_lifes
     assert (plain.config.port, plain.config.lifespan, plain.config.ssl_certfile) == (18080, "auto", None)
     assert (secure.config.port, secure.config.lifespan, secure.config.ssl_certfile) == (18443, "off", tls[0])
     assert plain.config.proxy_headers is False and secure.config.proxy_headers is False
+
+
+def test_both_listeners_keep_idle_connections_longer_than_the_proxies(pem_pair, tmp_path):
+    """Longer than the load balancer's 60 s idle timeout and CloudFront's 5 s origin
+    keep-alive, so a proxy never reuses a connection the app has just closed."""
+    tls = serve.tls_files(env={serve.CERT_ENV: pem_pair[0], serve.KEY_ENV: pem_pair[1]}, folder=tmp_path / "tls")
+    for server in serve.listeners(object(), tls, port=18080, tls_port=18443):
+        assert server.config.timeout_keep_alive == serve.KEEP_ALIVE and serve.KEEP_ALIVE > 60
+
+
+def test_a_connection_idle_for_six_seconds_is_still_open_for_the_next_request():
+    """The real listener: a client reuses its connection after 6 idle seconds, which uvicorn's default of 5 s
+    would already have closed (the next request then fails, as a proxy's would)."""
+    async def app(scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                await send({"type": message["type"] + ".complete"})
+                if message["type"] == "lifespan.shutdown":
+                    return
+        await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    port = free_port()
+    [server] = serve.listeners(app, None, host="127.0.0.1", port=port)
+    seen = []
+
+    def client():
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.request("GET", "/first")
+        first = conn.getresponse()
+        first.read()
+        local = conn.sock.getsockname()
+        time.sleep(6)
+        conn.request("GET", "/second")    # on the same connection: http.client opens no new one while it has one
+        second = conn.getresponse()
+        second.read()
+        seen.append((first.status, second.status, conn.sock.getsockname() == local))
+        conn.close()
+
+    async def main():
+        task = asyncio.ensure_future(serve.run([server]))
+        while not server.started:
+            await asyncio.sleep(0.05)
+        try:
+            await asyncio.to_thread(client)
+        finally:
+            server.should_exit = True
+            await task
+
+    asyncio.run(asyncio.wait_for(main(), 30))
+    assert seen == [(200, 200, True)]
 
 
 # --- one process, both listeners -------------------------------------------------------------------------------

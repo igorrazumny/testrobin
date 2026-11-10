@@ -19,6 +19,12 @@ one stops on its own the others are asked to finish too. Only the first listener
 so startup and shutdown handlers run once. No proxy headers are trusted: a request's client is the
 connection's own address, which REQ-594's origin check relies on. Before this module, uvicorn trusted them
 from 127.0.0.1 only, where no request came from, so nothing else changes.
+
+Keep-alive: an idle connection stays open for KEEP_ALIVE seconds, longer than the proxies in front keep one:
+the load balancer's idle timeout (60 s, AWS's default, read live 2026-11-10) and CloudFront's origin keep-alive
+(5 s, deploy/aws/setup-edge.py). A proxy that reuses an idle connection then never meets one the app has just
+closed. uvicorn's default of 5 s allowed that race, which the load balancer answers with a 502 and which,
+after the cutover, would show CloudFront's waking page to a person using an awake app.
 """
 import asyncio
 import contextlib
@@ -35,6 +41,7 @@ import uvicorn
 logger = logging.getLogger("testrobin")
 
 CERT_ENV, KEY_ENV = "ORIGIN_TLS_CERT", "ORIGIN_TLS_KEY"
+KEEP_ALIVE = 75   # seconds; above the load balancer's 60 s idle timeout and CloudFront's 5 s origin keep-alive
 
 
 class Listener(uvicorn.Server):
@@ -74,7 +81,7 @@ def listeners(app, tls, host="0.0.0.0", port=None, tls_port=None):
     """The servers: plain HTTP on PORT with the app's lifespan, and TLS on TLS_PORT without it."""
     port = int(os.environ.get("PORT") or 8080) if port is None else port
     tls_port = int(os.environ.get("TLS_PORT") or 8443) if tls_port is None else tls_port
-    common = {"host": host, "log_level": "info", "proxy_headers": False}
+    common = {"host": host, "log_level": "info", "proxy_headers": False, "timeout_keep_alive": KEEP_ALIVE}
     servers = [Listener(uvicorn.Config(app, port=port, lifespan="auto", **common))]
     if tls:
         servers.append(Listener(uvicorn.Config(app, port=tls_port, lifespan="off", ssl_certfile=tls[0],
