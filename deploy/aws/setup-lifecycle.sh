@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# REQ-594 phase 2, step 3b: TestRobin's lifecycle reconciler in dry run, set up in AWS
+# (the step 3 design, sections 2, 3 and 6; deploy/aws/lifecycle/reconciler.py).
+#   (no argument)  sets it up; safe to repeat. The controller's credential in SSM, made once and never
+#                  replaced (through a file, never on a command line); the lifecycle table (DynamoDB, on
+#                  demand, key pk); the function's role, which may read the ECS service and its tasks, the
+#                  credential and the item, and write only that item; the function (Python 3.13, arm64,
+#                  30 s) and its schedule, every minute; then one run, checked, and its record shown. In
+#                  dry run the function changes nothing but the item's dry_run attribute, so nothing users
+#                  reach changes. The app gets the credential at its next deploy (deploy-fargate.sh), which
+#                  turns its /_control/ paths on.
+#   --status       only reads: the resources and the latest dry-run record.
+#   --remove       the way back: the schedule, the function and its role go. The table and the credential
+#                  stay; the app holds the credential until a deploy without it.
+set -euo pipefail
+REGION=us-east-2
+NAME=testrobin-lifecycle     # the table, the function, its role, its log and its schedule
+CLUSTER=testrobin
+SERVICE=testrobin
+APP_URL=https://app.testrobin.ai
+CREDENTIAL_PARAM=/testrobin/CONTROL_SECRET
+RETENTION=14                 # days of the function's log
+TRIES="${LIFECYCLE_TRIES:-12}"   # a new role takes a few seconds before Lambda may assume it
+PAUSE="${LIFECYCLE_PAUSE:-5}"    # seconds between those tries
+HERE=$(cd "$(dirname "$0")" && pwd)
+
+die() { echo "FATAL: $*" >&2; exit 1; }
+need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
+exists() { "$@" >/dev/null 2>&1; }
+
+MODE=setup
+[ $# -le 1 ] || die "too many arguments (usage: setup-lifecycle.sh [--status|--remove])"
+case "${1:-}" in
+  "") ;;
+  --status) MODE=status ;;
+  --remove) MODE=remove ;;
+  *) die "unknown argument: $1 (usage: setup-lifecycle.sh [--status|--remove])" ;;
+esac
+for t in aws openssl python3; do command -v "$t" >/dev/null || die "$t is needed"; done
+
+WORK=$(mktemp -d) || die "mktemp"
+chmod 700 "$WORK"
+trap 'rm -rf "$WORK"' EXIT
+
+ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws is not configured"
+need "$ACCOUNT" "AWS account id"
+TABLE_ARN="arn:aws:dynamodb:${REGION}:${ACCOUNT}:table/${NAME}"
+PARAM_ARN="arn:aws:ssm:${REGION}:${ACCOUNT}:parameter${CREDENTIAL_PARAM}"
+LOG_GROUP="/aws/lambda/${NAME}"
+
+show_record() {  # the latest dry-run record from get-item's JSON on stdin, readable
+  python3 -I -c 'import datetime, json, sys
+sys.path.insert(0, sys.argv[1])
+from reconciler import plain
+item = json.load(sys.stdin).get("Item") or {}
+if "dry_run" not in item:
+    print("  (no dry run recorded yet)"); sys.exit(0)
+d = plain(item["dry_run"])
+print("  at:", datetime.datetime.fromtimestamp(d["at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"))
+for key in ("would", "why", "email_igor", "awake"):
+    print(f"  {key}:", json.dumps(d.get(key)) if key == "awake" else d.get(key))' "$HERE/lifecycle"
+}
+latest() {
+  aws dynamodb get-item --table-name "$NAME" --region "$REGION" --key '{"pk": {"S": "app"}}' --consistent-read \
+    --projection-expression dry_run --output json
+}
+
+if [ "$MODE" = status ]; then
+  echo "table:      $(aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text 2>/dev/null || echo missing)"
+  echo "function:   $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
+  echo "schedule:   $(aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
+  echo "credential: $(exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" && echo present || echo missing)"
+  echo "latest dry run:"
+  if latest > "$WORK/item.json" 2>/dev/null; then show_record < "$WORK/item.json"; else echo "  (no table)"; fi
+  exit 0
+fi
+
+if [ "$MODE" = remove ]; then
+  if exists aws events describe-rule --name "$NAME" --region "$REGION"; then
+    aws events remove-targets --rule "$NAME" --ids 1 --region "$REGION" >/dev/null
+    aws events delete-rule --name "$NAME" --region "$REGION"
+    echo "schedule removed"
+  fi
+  if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+    aws lambda delete-function --function-name "$NAME" --region "$REGION"
+    echo "function removed"
+  fi
+  if exists aws iam get-role --role-name "$NAME"; then
+    aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
+    aws iam delete-role --role-name "$NAME"
+    echo "role removed"
+  fi
+  echo "kept: the table ${NAME} and ${CREDENTIAL_PARAM}"
+  exit 0
+fi
+
+echo "### the controller's credential (${CREDENTIAL_PARAM}) ###"
+if exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
+  echo "present, kept (the app holds it)"
+else  # put-parameter without --overwrite: an existing value is never replaced
+  openssl rand -hex 32 | tr -d '\n' > "$WORK/credential"
+  aws ssm put-parameter --name "$CREDENTIAL_PARAM" --type SecureString --value "file://${WORK}/credential" \
+    --region "$REGION" >/dev/null
+  rm -f "$WORK/credential"
+  echo "created"
+fi
+
+echo "### the lifecycle table (${NAME}) ###"
+if exists aws dynamodb describe-table --table-name "$NAME" --region "$REGION"; then
+  echo "present"
+else
+  aws dynamodb create-table --table-name "$NAME" --billing-mode PAY_PER_REQUEST \
+    --attribute-definitions AttributeName=pk,AttributeType=S --key-schema AttributeName=pk,KeyType=HASH \
+    --region "$REGION" >/dev/null
+  aws dynamodb wait table-exists --table-name "$NAME" --region "$REGION"
+  echo "created"
+fi
+
+echo "### the function's role (${NAME}) ###"
+cat > "$WORK/trust.json" <<JSON
+{"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"},
+  "Action": "sts:AssumeRole"}]}
+JSON
+cat > "$WORK/policy.json" <<JSON
+{"Version": "2012-10-17", "Statement": [
+  {"Sid": "OwnItem", "Effect": "Allow", "Action": ["dynamodb:GetItem", "dynamodb:UpdateItem"], "Resource": "${TABLE_ARN}"},
+  {"Sid": "ReadService", "Effect": "Allow", "Action": "ecs:DescribeServices",
+   "Resource": "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${CLUSTER}/${SERVICE}"},
+  {"Sid": "ListTasks", "Effect": "Allow", "Action": "ecs:ListTasks", "Resource": "*",
+   "Condition": {"ArnEquals": {"ecs:cluster": "arn:aws:ecs:${REGION}:${ACCOUNT}:cluster/${CLUSTER}"}}},
+  {"Sid": "ReadTasks", "Effect": "Allow", "Action": ["ecs:DescribeTasks", "ecs:GetTaskProtection"],
+   "Resource": "arn:aws:ecs:${REGION}:${ACCOUNT}:task/${CLUSTER}/*"},
+  {"Sid": "Credential", "Effect": "Allow", "Action": "ssm:GetParameter", "Resource": "${PARAM_ARN}"},
+  {"Sid": "DecryptCredential", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*",
+   "Condition": {"StringEquals": {"kms:ViaService": "ssm.${REGION}.amazonaws.com",
+                                  "kms:EncryptionContext:PARAMETER_ARN": "${PARAM_ARN}"}}},
+  {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+   "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
+JSON
+if exists aws iam get-role --role-name "$NAME"; then
+  echo "present"
+else
+  aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
+    --description "TestRobin lifecycle reconciler (REQ-594)" >/dev/null
+  echo "created"
+fi
+aws iam put-role-policy --role-name "$NAME" --policy-name "$NAME" --policy-document "file://${WORK}/policy.json"
+ROLE_ARN=$(aws iam get-role --role-name "$NAME" --query Role.Arn --output text)
+need "$ROLE_ARN" "the role's ARN"
+
+echo "### the function (${NAME}) ###"
+python3 -I -m zipfile -c "$WORK/reconciler.zip" "$HERE/lifecycle/reconciler.py"
+cat > "$WORK/env.json" <<JSON
+{"Variables": {"LIFECYCLE_TABLE": "${NAME}", "ECS_CLUSTER": "${CLUSTER}", "ECS_SERVICE": "${SERVICE}",
+               "APP_URL": "${APP_URL}", "CONTROL_CREDENTIAL_PARAM": "${CREDENTIAL_PARAM}"}}
+JSON
+aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/dev/null || true  # it may exist
+aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
+SETTINGS=(--runtime python3.13 --handler reconciler.handler --role "$ROLE_ARN" --timeout 30 --memory-size 128
+          --environment "file://${WORK}/env.json")
+if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+  aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/reconciler.zip" \
+    --region "$REGION" >/dev/null
+  aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
+  aws lambda update-function-configuration --function-name "$NAME" "${SETTINGS[@]}" --region "$REGION" >/dev/null
+  aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
+  echo "updated"
+else
+  made=""
+  for _ in $(seq 1 "$TRIES"); do
+    if aws lambda create-function --function-name "$NAME" "${SETTINGS[@]}" --architectures arm64 \
+        --zip-file "fileb://${WORK}/reconciler.zip" --region "$REGION" >/dev/null 2>"$WORK/create.err"; then
+      made=1; break
+    fi
+    grep -q "cannot be assumed" "$WORK/create.err" || { cat "$WORK/create.err" >&2; die "the function could not be created"; }
+    sleep "$PAUSE"
+  done
+  [ -n "$made" ] || die "Lambda could still not assume the new role after ${TRIES} tries"
+  aws lambda wait function-active-v2 --function-name "$NAME" --region "$REGION"
+  echo "created"
+fi
+if ! aws lambda put-function-concurrency --function-name "$NAME" --reserved-concurrent-executions 1 \
+    --region "$REGION" >/dev/null 2>&1; then
+  echo "WARNING: one run at a time could not be reserved (the account's concurrency limit); harmless in dry run" >&2
+fi
+FUNCTION_ARN=$(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" \
+  --query FunctionArn --output text)
+need "$FUNCTION_ARN" "the function's ARN"
+
+echo "### the schedule, every minute ###"
+RULE_ARN=$(aws events put-rule --name "$NAME" --schedule-expression "rate(1 minute)" --state ENABLED \
+  --description "TestRobin lifecycle reconciler (REQ-594)" --region "$REGION" --query RuleArn --output text)
+need "$RULE_ARN" "the schedule's ARN"
+if ! aws lambda add-permission --function-name "$NAME" --statement-id "${NAME}-schedule" \
+    --action lambda:InvokeFunction --principal events.amazonaws.com --source-arn "$RULE_ARN" \
+    --region "$REGION" >/dev/null 2>"$WORK/permission.err"; then
+  grep -q ResourceConflictException "$WORK/permission.err" \
+    || { cat "$WORK/permission.err" >&2; die "the schedule may not invoke the function"; }
+fi
+FAILED=$(aws events put-targets --rule "$NAME" --targets "Id=1,Arn=${FUNCTION_ARN}" --region "$REGION" \
+  --query FailedEntryCount --output text)
+[ "$FAILED" = "0" ] || die "the schedule's target was refused (${FAILED} failed)"
+
+echo "### one run, checked ###"
+ERROR=$(aws lambda invoke --function-name "$NAME" --payload '{}' --cli-binary-format raw-in-base64-out \
+  "$WORK/out.json" --region "$REGION" --query FunctionError --output text)
+[ "$ERROR" = "None" ] || { cat "$WORK/out.json" >&2; die "the function's first run failed (${ERROR})"; }
+latest > "$WORK/item.json"
+show_record < "$WORK/item.json"
+echo "Dry run: the function records what it would do every minute and changes nothing users reach (REQ-594 step 3)."

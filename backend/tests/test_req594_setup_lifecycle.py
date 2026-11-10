@@ -1,0 +1,235 @@
+"""REQ-594 phase 2, step 3b: deploy/aws/setup-lifecycle.sh sets up the reconciler in dry run.
+
+The script runs as itself against a stand-in aws that records every call and keeps what exists in a state
+file, so a first run, a repeat, --status and --remove can be told apart.
+"""
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "deploy" / "aws" / "setup-lifecycle.sh"
+_SPEC = importlib.util.spec_from_file_location("reconciler", ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py")
+rec = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(rec)
+ACCOUNT = "123456789012"
+ITEM = {"pk": {"S": "app"}, "dry_run": rec.typed({"at": 1731250000.0, "would": "nothing", "why": "in use",
+                                                    "email_igor": False, "awake": {"proven": False}})}
+
+_FAKE_AWS = r'''#!/usr/bin/env python3
+import json, os, shutil, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+P = os.path.join(D, "state.json")
+state = json.load(open(P)) if os.path.exists(P) else {}
+def save(): json.dump(state, open(P, "w"))
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
+def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+if cmd == "sts get-caller-identity": print(ACCT)
+elif cmd == "ssm get-parameter":
+    if not state.get("credential"): gone("ParameterNotFound")
+    print("{}")
+elif cmd == "ssm put-parameter":
+    assert "--overwrite" not in a and arg("--type") == "SecureString" and arg("--value").startswith("file://")
+    state["credential"] = open(arg("--value")[len("file://"):]).read(); save()
+elif cmd == "dynamodb describe-table":
+    if not state.get("table"): gone("ResourceNotFoundException")
+    print("ACTIVE")
+elif cmd == "dynamodb create-table": state["table"] = True; save()
+elif cmd == "dynamodb get-item": print(json.dumps({"Item": state["item"]}) if state.get("item") else "{}")
+elif cmd == "iam get-role":
+    if not state.get("role"): gone("NoSuchEntity")
+    print(f"arn:aws:iam::{ACCT}:role/testrobin-lifecycle")
+elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
+elif cmd == "iam put-role-policy": copy("--policy-document", "file://", "policy.json")
+elif cmd == "iam delete-role": state.pop("role", None); save()
+elif cmd == "logs create-log-group":
+    if state.get("log"): gone("ResourceAlreadyExistsException")
+    state["log"] = True; save()
+elif cmd == "lambda get-function":
+    if not state.get("function"): gone("ResourceNotFoundException")
+elif cmd == "lambda create-function":
+    state["tries"] = state.get("tries", 0) + 1; save()
+    if state["tries"] <= int(os.environ.get("FAKE_ASSUME_FAILS", "0")):
+        gone("InvalidParameterValueException: The role defined for the function cannot be assumed by Lambda.")
+    copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
+    state["function"] = True; save()
+elif cmd == "lambda put-function-concurrency":
+    if os.environ.get("FAKE_NO_CONCURRENCY"): sys.exit(254)
+elif cmd == "lambda get-function-configuration":
+    if not state.get("function"): gone("ResourceNotFoundException")
+    print(f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-lifecycle" if "FunctionArn" in arg("--query") else "Active")
+elif cmd == "events put-rule": state["rule"] = True; save(); print(f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-lifecycle")
+elif cmd == "lambda add-permission":
+    if state.get("permission"): gone("ResourceConflictException: The statement id provided already exists.")
+    state["permission"] = True; save()
+elif cmd == "events put-targets": print("0")
+elif cmd == "lambda invoke":
+    open(a[a.index("--cli-binary-format") + 2], "w").write('{"would": "nothing"}')
+    state["item"] = json.loads(os.environ["FAKE_ITEM"]); save()
+    print(os.environ.get("FAKE_INVOKE_ERROR", "None"))
+elif cmd == "events describe-rule":
+    if not state.get("rule"): gone("ResourceNotFoundException")
+    print("ENABLED")
+elif cmd == "events delete-rule": state.pop("rule", None); save()
+elif cmd == "lambda delete-function": state.pop("function", None); save()
+elif cmd in ("dynamodb wait", "logs put-retention-policy", "lambda wait", "lambda update-function-code",
+             "lambda update-function-configuration", "events remove-targets", "iam delete-role-policy"): pass
+else: gone("unexpected aws call: " + cmd)
+'''
+
+READS = {"sts get-caller-identity", "dynamodb describe-table", "lambda get-function-configuration",
+         "events describe-rule", "ssm get-parameter", "dynamodb get-item"}
+
+
+def make_fake(folder):
+    (folder / "bin").mkdir(parents=True)
+    aws = folder / "bin" / "aws"
+    aws.write_text(_FAKE_AWS)
+    aws.chmod(0o755)
+    return folder
+
+
+@pytest.fixture
+def fake(tmp_path):
+    return make_fake(tmp_path / "aws")
+
+
+def run(fake, *args, **env):
+    e = dict(os.environ, FAKE_DIR=str(fake), PATH=f"{fake / 'bin'}:{os.environ['PATH']}", LIFECYCLE_PAUSE="0",
+             FAKE_ITEM=json.dumps(ITEM), **env)
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=120)
+
+
+def calls(fake):
+    path = fake / "calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def names(entries):
+    return [" ".join(c[:2]) for c in entries]
+
+
+def call(fake, name):
+    return next(c for c in calls(fake) if " ".join(c[:2]) == name)
+
+
+def test_the_first_setup_makes_everything_and_checks_one_run(fake):
+    r = run(fake)
+    assert r.returncode == 0, r.stderr
+    made = names(calls(fake))
+    for step in ("ssm put-parameter", "dynamodb create-table", "iam create-role", "iam put-role-policy",
+                 "lambda create-function", "lambda put-function-concurrency", "events put-rule",
+                 "lambda add-permission", "events put-targets", "lambda invoke", "dynamodb get-item"):
+        assert step in made, step
+    create = call(fake, "lambda create-function")
+    for flag, value in (("--runtime", "python3.13"), ("--architectures", "arm64"), ("--handler", "reconciler.handler"),
+                        ("--timeout", "30"), ("--memory-size", "128")):
+        assert create[create.index(flag) + 1] == value
+    rule = call(fake, "events put-rule")
+    assert rule[rule.index("--schedule-expression") + 1] == "rate(1 minute)"
+    with zipfile.ZipFile(fake / "function.zip") as z:
+        assert z.namelist() == ["reconciler.py"]
+        assert z.read("reconciler.py") == (ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py").read_bytes()
+    assert "would: nothing" in r.stdout and "Dry run" in r.stdout
+
+
+def test_the_credential_is_made_once_through_a_file_and_never_shown(fake):
+    first = run(fake)
+    credential = json.loads((fake / "state.json").read_text())["credential"]
+    assert re.fullmatch(r"[0-9a-f]{64}", credential)     # no newline either
+    second = run(fake)
+    assert second.returncode == 0, second.stderr
+    assert names(calls(fake)).count("ssm put-parameter") == 1       # never replaced: the app holds it
+    seen = (fake / "calls.jsonl").read_text() + first.stdout + first.stderr + second.stdout + second.stderr
+    assert credential not in seen and credential[:16] not in seen
+
+
+def test_the_role_may_read_and_write_only_its_own_item(fake):
+    assert run(fake).returncode == 0
+    trust = json.loads((fake / "trust.json").read_text())
+    assert [s["Principal"] for s in trust["Statement"]] == [{"Service": "lambda.amazonaws.com"}]
+    statements = {s["Sid"]: s for s in json.loads((fake / "policy.json").read_text())["Statement"]}
+    actions = sorted(a for s in statements.values() for a in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]))
+    assert actions == sorted(["dynamodb:GetItem", "dynamodb:UpdateItem", "ecs:DescribeServices", "ecs:ListTasks",
+                              "ecs:DescribeTasks", "ecs:GetTaskProtection", "ssm:GetParameter", "kms:Decrypt",
+                              "logs:CreateLogStream", "logs:PutLogEvents"])
+    assert all(s["Effect"] == "Allow" for s in statements.values())
+    assert statements["OwnItem"]["Resource"] == f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
+    assert statements["ReadService"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:service/testrobin/testrobin"
+    assert statements["ListTasks"]["Condition"] == {"ArnEquals": {"ecs:cluster": f"arn:aws:ecs:us-east-2:{ACCOUNT}:cluster/testrobin"}}
+    assert statements["ReadTasks"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/*"
+    param = f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/CONTROL_SECRET"
+    assert statements["Credential"]["Resource"] == param
+    assert statements["DecryptCredential"]["Condition"] == {"StringEquals": {
+        "kms:ViaService": "ssm.us-east-2.amazonaws.com", "kms:EncryptionContext:PARAMETER_ARN": param}}
+    assert statements["OwnLog"]["Resource"] == f"arn:aws:logs:us-east-2:{ACCOUNT}:log-group:/aws/lambda/testrobin-lifecycle:*"
+
+
+def test_the_function_gets_every_setting_the_reconciler_requires(fake):
+    assert run(fake).returncode == 0
+    env = json.loads((fake / "env.json").read_text())["Variables"]
+    assert set(rec.SETTINGS.values()) == set(env)
+    assert rec.config(env)["app_url"] == "https://app.testrobin.ai"
+
+
+def test_a_second_run_updates_the_code_and_settings_and_creates_nothing(fake):
+    assert run(fake).returncode == 0
+    before = len(calls(fake))
+    r = run(fake)
+    assert r.returncode == 0, r.stderr
+    again = names(calls(fake)[before:])
+    assert not {"ssm put-parameter", "dynamodb create-table", "iam create-role", "lambda create-function"} & set(again)
+    assert "lambda update-function-code" in again and "lambda update-function-configuration" in again
+
+
+def test_a_new_role_that_lambda_cannot_assume_yet_is_tried_again(tmp_path):
+    fake = make_fake(tmp_path / "patient")
+    assert run(fake, FAKE_ASSUME_FAILS="2").returncode == 0
+    assert names(calls(fake)).count("lambda create-function") == 3
+    fake = make_fake(tmp_path / "hopeless")
+    r = run(fake, FAKE_ASSUME_FAILS="99", LIFECYCLE_TRIES="3")
+    assert r.returncode != 0 and "could still not assume" in r.stderr
+    assert names(calls(fake)).count("lambda create-function") == 3 and "events put-rule" not in names(calls(fake))
+
+
+def test_a_failed_first_run_stops_the_setup(fake):
+    r = run(fake, FAKE_INVOKE_ERROR="Unhandled")
+    assert r.returncode != 0 and "first run failed (Unhandled)" in r.stderr
+
+
+def test_one_run_at_a_time_refused_is_a_warning(fake):
+    r = run(fake, FAKE_NO_CONCURRENCY="1")
+    assert r.returncode == 0 and "WARNING: one run at a time could not be reserved" in r.stderr
+
+
+def test_status_only_reads(fake):
+    assert run(fake).returncode == 0
+    before = len(calls(fake))
+    r = run(fake, "--status")
+    assert r.returncode == 0 and "would: nothing" in r.stdout and "credential: present" in r.stdout
+    assert set(names(calls(fake)[before:])) <= READS
+
+
+def test_remove_is_the_way_back_and_keeps_the_table_and_the_credential(fake):
+    assert run(fake).returncode == 0
+    before = len(calls(fake))
+    r = run(fake, "--remove")
+    assert r.returncode == 0, r.stderr
+    gone = names(calls(fake)[before:])
+    assert {"events delete-rule", "lambda delete-function", "iam delete-role"} <= set(gone)
+    assert not any(n.endswith(("delete-table", "delete-parameter")) for n in gone)
+    assert "kept: the table testrobin-lifecycle and /testrobin/CONTROL_SECRET" in r.stdout
+
+
+def test_an_unknown_argument_stops_before_any_aws_call(fake):
+    r = run(fake, "--wake")
+    assert r.returncode == 1 and "unknown argument" in r.stderr and calls(fake) == []
