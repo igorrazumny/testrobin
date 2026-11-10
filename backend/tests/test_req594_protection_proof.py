@@ -7,8 +7,9 @@ than the desired count, and every stopped task carries the time ECS began stoppi
 FAKE_BAD stops protected tasks anyway; FAKE_EARLY_STOP stops the old task of a deployment 45 seconds before
 its protection expires and starts the new one only after that expiry;
 FAKE_NO_PROTECT keeps the task from protecting itself; FAKE_DENY_DELETE_ROLE refuses the role's deletion and
-FAKE_DRAINING keeps a deleted service draining until it is waited for. Every call that names a service,
-a cluster, a family or a role must name the disposable one, or the stand-in records a violation.
+FAKE_DRAINING keeps a deleted service draining until it is waited for; FAKE_LOGS_UNREADABLE and
+FAKE_ROLE_UNREADABLE make those reads fail. Every call that names a service, a cluster, a family
+or a role must name the disposable one, or the stand-in records a violation.
 """
 import json
 import os
@@ -63,6 +64,7 @@ def iso(t): return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).iso
 if cmd == "sts get-caller-identity": print("123456789012")
 elif cmd == "iam get-role":
     if arg("--role-name") == "testrobin-exec-role": print("arn:aws:iam::123456789012:role/testrobin-exec-role")
+    elif os.environ.get("FAKE_ROLE_UNREADABLE"): gone("An error occurred (AccessDenied) when calling the GetRole operation")
     elif s["role"]: print("arn:aws:iam::123456789012:role/" + NAME)
     else: gone("An error occurred (NoSuchEntity) when calling the GetRole operation")
 elif cmd == "iam create-role": s["role"] = True
@@ -75,7 +77,9 @@ elif cmd == "logs create-log-group":
     if s["log"]: gone("ResourceAlreadyExistsException")
     s["log"] = True
 elif cmd == "logs delete-log-group": s["log"] = False
-elif cmd == "logs describe-log-groups": print("/ecs/" + NAME if s["log"] else "")
+elif cmd == "logs describe-log-groups":
+    if os.environ.get("FAKE_LOGS_UNREADABLE"): gone("An error occurred (AccessDeniedException)")
+    print("/ecs/" + NAME if s["log"] else "")
 elif cmd == "elbv2 describe-load-balancers": print("subnet-a\tsubnet-b")
 elif cmd == "ec2 describe-security-groups": print("sg-task")
 elif cmd == "ecs register-task-definition":
@@ -211,13 +215,45 @@ def test_a_draining_service_is_waited_for_before_the_check(fake):
     assert "ecs wait" in called(fake) and cleaned_up(fake)
 
 
-def test_leftovers_of_an_interrupted_run_stop_it_until_cleanup(fake):
-    (fake / "state.json").write_text(json.dumps(dict(CLEAN, role=True)))
+MUTATIONS = {"iam create-role", "iam put-role-policy", "logs create-log-group", "ecs register-task-definition",
+             "ecs create-service", "ecs update-service", "ecs delete-service", "ecs deregister-task-definition",
+             "ecs delete-task-definitions", "ecs update-task-protection", "logs delete-log-group",
+             "iam delete-role-policy", "iam delete-role"}
+TD_ARN = f"arn:aws:ecs:us-east-2:123456789012:task-definition/{NAME}:1"
+LEFTOVERS = {                    # Each one alone stops the run before it makes anything
+    "a role": {"role": True},
+    "a log only": {"log": True},
+    "an active task definition only": {"taskdefs": {TD_ARN: "ACTIVE"}},
+    "an inactive task definition only": {"taskdefs": {TD_ARN: "INACTIVE"}},
+    "a draining service only": {"service_state": "DRAINING"},
+    "an active service": {"service": {"desired": 1, "dep": 1}, "service_state": "ACTIVE"}}
+
+
+@pytest.mark.parametrize("case", sorted(LEFTOVERS))
+def test_leftovers_of_an_interrupted_run_stop_it_until_cleanup(fake, case):
+    (fake / "state.json").write_text(json.dumps(dict(CLEAN, **LEFTOVERS[case])))
     r = run(fake)
-    assert r.returncode != 0 and "ARGS=--cleanup" in r.stderr
-    assert not {"iam create-role", "ecs create-service"} & set(called(fake))
-    assert state(fake)["role"] is True                       # nothing removed without being asked
+    assert r.returncode != 0 and "ARGS=--cleanup" in r.stderr and "nothing was made or removed" in r.stderr, case
+    assert not MUTATIONS & set(called(fake)), case
+    kept = state(fake)
+    assert {k: kept[k] for k in LEFTOVERS[case]} == LEFTOVERS[case]   # an earlier proof's log or task definition stays
     assert run(fake, "--cleanup").returncode == 0 and cleaned_up(fake)
+
+
+@pytest.mark.parametrize("unreadable", ["FAKE_LOGS_UNREADABLE", "FAKE_ROLE_UNREADABLE"])
+def test_a_check_that_cannot_read_stops_the_run_and_removes_nothing(fake, unreadable):
+    r = run(fake, **{unreadable: "1"})              # nothing exists, but a failed read is never taken for absence
+    assert r.returncode != 0 and "could not be checked" in r.stderr
+    assert ("log group /ecs/testrobin-protection-proof (unreadable)" in r.stderr
+            if unreadable == "FAKE_LOGS_UNREADABLE" else "could not confirm it is gone" in r.stderr)
+    assert not MUTATIONS & set(called(fake)) and state(fake) == CLEAN
+
+
+def test_the_full_check_runs_before_anything_is_made(fake):
+    assert run(fake).returncode == 0
+    order = called(fake)
+    first_change = min(order.index(c) for c in MUTATIONS if c in order)
+    assert {"ecs describe-services", "ecs list-task-definitions", "logs describe-log-groups", "iam get-role"} <= set(order[:first_change])
 
 
 def test_an_unknown_argument_stops_before_any_aws_call(fake):

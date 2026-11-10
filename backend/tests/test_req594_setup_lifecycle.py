@@ -18,6 +18,10 @@ SCRIPT = ROOT / "deploy" / "aws" / "setup-lifecycle.sh"
 _SPEC = importlib.util.spec_from_file_location("reconciler", ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py")
 rec = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(rec)
+_EDGE = importlib.util.spec_from_file_location("setup_edge", ROOT / "deploy" / "aws" / "setup-edge.py")
+edge = importlib.util.module_from_spec(_EDGE)
+_EDGE.loader.exec_module(edge)
+PROTECTION = edge.protection()    # what `make setup-edge` gives the web ACL: the preflight must accept exactly this
 ACCOUNT = "123456789012"
 ITEM = {"pk": {"S": "app"}, "dry_run": rec.typed({"at": 1731250000.0, "would": "nothing", "why": "in use",
                                                     "email_igor": False, "awake": {"proven": False}})}
@@ -46,13 +50,15 @@ def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
 REDACTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNREDACTED") else "\tx-testrobin-control")
-PROTECTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNPROTECTED") else "\tx-testrobin-control")
 if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "wafv2 list-web-acls": print(f"arn:aws:wafv2:us-east-1:{ACCT}:global/webacl/testrobin-app-edge/abc\tabc")
 elif cmd == "wafv2 get-logging-configuration":
     if os.environ.get("FAKE_NO_WAF_LOG"): gone("An error occurred (WAFNonexistentItemException)")
     print(REDACTING)
-elif cmd == "wafv2 get-web-acl": print(PROTECTING)
+elif cmd == "wafv2 get-web-acl":                 # the whole data protection, as the AWS CLI prints it
+    assert arg("--query") == "WebACL.DataProtectionConfig" and arg("--output") == "json"
+    if os.environ.get("FAKE_ACL_FAIL"): gone("AccessDeniedException")
+    print(os.environ["FAKE_PROTECTION"])
 elif cmd == "ssm get-parameter":
     if not state.get("credential"): gone("ParameterNotFound")
     print("{}")
@@ -139,7 +145,8 @@ def fake(tmp_path):
 
 def run(fake, *args, **env):
     e = dict(os.environ, FAKE_DIR=str(fake), PATH=f"{fake / 'bin'}:{os.environ['PATH']}", LIFECYCLE_PAUSE="0",
-             FAKE_ITEM=json.dumps(ITEM), **env)
+             FAKE_ITEM=json.dumps(ITEM), FAKE_PROTECTION=json.dumps(PROTECTION))
+    e.update(env)
     return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=120)
 
 
@@ -236,12 +243,54 @@ def test_a_simulator_that_allows_everything_or_fails_never_counts_as_a_proof(fak
     assert "lambda create-function" not in names(calls(fake))
 
 
+MADE = {"ssm put-parameter", "dynamodb create-table", "iam create-role", "lambda create-function"}
+HEADERS = {"FieldType": "SINGLE_HEADER", "FieldKeys": ["authorization", "x-testrobin-control"]}
+WHOLE = {"Action": "SUBSTITUTION", "ExcludeRuleMatchDetails": False, "ExcludeRateBasedDetails": False}
+
+
+def protecting(*entries):
+    return json.dumps({"DataProtections": list(entries)})
+
+
+UNPROTECTED = {   # The key name alone is not the protection of the header
+    "no entry names it": protecting(dict(WHOLE, Field={"FieldType": "SINGLE_HEADER", "FieldKeys": ["authorization"]})),
+    "a cookie of that name": protecting(dict(WHOLE, Field={"FieldType": "SINGLE_COOKIE", "FieldKeys": ["x-testrobin-control"]})),
+    "a query argument of that name": protecting(
+        dict(WHOLE, Field={"FieldType": "SINGLE_QUERY_ARGUMENT", "FieldKeys": ["x-testrobin-control"]})),
+    "kept in rule-match details": protecting(dict(WHOLE, Field=HEADERS, ExcludeRuleMatchDetails=True)),
+    "kept in rate-based details": protecting(dict(WHOLE, Field=HEADERS, ExcludeRateBasedDetails=True)),
+    "no action": protecting({"Field": HEADERS, "ExcludeRuleMatchDetails": False, "ExcludeRateBasedDetails": False}),
+    "a second entry with an exception": protecting(dict(WHOLE, Field=HEADERS),
+                                                   dict(WHOLE, Field=HEADERS, ExcludeRateBasedDetails=True)),
+    "no data protection at all": "null",
+    "an answer that is not the structure": "x-testrobin-control"}
+
+
 @pytest.mark.parametrize("gap, said", [("FAKE_UNREDACTED", "the firewall's log does not redact x-testrobin-control"),
-                                       ("FAKE_UNPROTECTED", "data protection does not cover x-testrobin-control")])
+                                       ("FAKE_ACL_FAIL", "could not read the web ACL's data protection")])
 def test_nothing_is_made_until_the_firewall_never_logs_the_credential(fake, gap, said):
     r = run(fake, **{gap: "1"})
-    assert r.returncode != 0 and said in r.stderr and "make setup-edge" in r.stderr
-    assert not {"ssm put-parameter", "dynamodb create-table", "iam create-role", "lambda create-function"} & set(names(calls(fake)))
+    assert r.returncode != 0 and said in r.stderr
+    assert gap == "FAKE_ACL_FAIL" or "make setup-edge" in r.stderr
+    assert not MADE & set(names(calls(fake)))
+
+
+@pytest.mark.parametrize("case", sorted(UNPROTECTED))
+def test_a_data_protection_that_misses_the_header_anywhere_stops_the_setup(fake, case):
+    r = run(fake, FAKE_PROTECTION=UNPROTECTED[case])
+    assert r.returncode != 0, case
+    assert "does not replace the header x-testrobin-control in every detail" in r.stderr and "make setup-edge" in r.stderr
+    assert not MADE & set(names(calls(fake)))
+
+
+def test_what_setup_edge_builds_passes_and_so_does_a_hash_or_another_spelling(fake):
+    assert {"FieldType": "SINGLE_HEADER", "FieldKeys": edge.CREDENTIAL_HEADERS} in [p["Field"] for p in PROTECTION["DataProtections"]]
+    for protection in (json.dumps(PROTECTION), protecting(dict(WHOLE, Action="HASH", Field=HEADERS)),
+                       protecting({"Action": "SUBSTITUTION", "Field": {"FieldType": "SINGLE_HEADER",
+                                                                       "FieldKeys": ["X-TestRobin-Control"]}})):
+        r = run(fake, FAKE_PROTECTION=protection)
+        assert r.returncode == 0, r.stderr
+        assert "its data protection replaces the header in every detail" in r.stdout
 
 
 def test_a_firewall_that_keeps_no_log_is_fine(fake):

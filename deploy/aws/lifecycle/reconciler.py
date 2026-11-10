@@ -1,6 +1,6 @@
 """REQ-594 phase 2, step 3b: TestRobin's lifecycle reconciler, in dry run.
 
-Design: the step 3 design, revision 5 (sections 2, 3 and 6). The app's
+Design: the step 3 design, revision 6 (sections 2, 3 and 6). The app's
 lifecycle lives in one DynamoDB item (key pk "app"). Each run observes the item, the ECS service and its
 tasks (with their protection) and the app's own answers, and decides the one step it would take towards
 the intended state. The origin name is not observed yet: it does not exist before the cutover (step 6),
@@ -23,7 +23,10 @@ and after 30 minutes without an answer the record says that the administrator wo
 Until the probe inside the VPC exists (it needs the TLS listener, which waits for step 2's certificate),
 the app's answers are read through app.testrobin.ai with the controller's credential: CloudFront adds the
 origin header, and these paths are never cached and never count as use. Those answers are attributable
-only while exactly one task of one deployment runs; otherwise every task-based decision is nothing.
+only while exactly one task runs, of one deployment, with nothing pending, on the revision the service
+selects; otherwise every task-based decision is nothing (a pending count without
+a pending task, or a task of another revision, is a snapshot that disagrees with itself). "Asleep" likewise
+needs no task at all and nothing pending.
 
 It runs in AWS Lambda (Python 3.13) every minute; the runtime provides boto3, which only handler() imports.
 run() takes its clients as arguments, so the tests drive it with stand-ins.
@@ -239,20 +242,36 @@ def _quiescence(app):
 
 
 def _ready(app):
+    """True, False, or None for no usable answer. Not ready is 503 {"ready": false} today and 200 {"ready":
+    false} once the app answers no 502, 503 or 504 itself (phase-2 plan revision 4, P4)."""
     r = app.get("ready") or {}
     a = r.get("answer") or {}
     if r.get("status") == 200 and a.get("ready") is True:
         return True
-    if r.get("status") == 503 and a.get("ready") is False:
+    if r.get("status") in (200, 503) and a.get("ready") is False:
         return False
     return None
 
 
 def unambiguous(obs):
-    """Exactly one task, running, of one deployment: only then can the app's public answers be attributed to
-    that task."""
-    tasks = obs["tasks"]
-    return len(tasks) == 1 and tasks[0]["status"] == "RUNNING" and obs["service"].get("deployments") == 1
+    """Exactly one task, running, of one deployment, with nothing pending and no more than one task wanted, and
+    that task of the revision the service selects: only then can the app's public answers be attributed to it.
+    """
+    tasks, service = obs["tasks"], obs["service"]
+    return (len(tasks) == 1 and tasks[0]["status"] == "RUNNING" and service.get("deployments") == 1
+            and service.get("pending") == 0 and service.get("desired") in (0, 1)
+            and tasks[0]["revision"] == service.get("task_definition"))
+
+
+def _overlap(obs):
+    """Why the observation is not attributable, in numbers, for the record."""
+    tasks, service = obs["tasks"], obs["service"]
+    if len(tasks) == 1 and tasks[0]["revision"] == service.get("task_definition"):
+        revision = "of the service's revision"
+    else:
+        revision = "not one task of the service's revision"
+    return (f"{len(tasks)} tasks, {service.get('deployments')} deployments, {service.get('pending')} pending, "
+            f"desired {service.get('desired')}, {revision}")
 
 
 def awake_proof(obs):
@@ -260,7 +279,8 @@ def awake_proof(obs):
     and with it a proven awake, cannot be established yet (the origin name will hold the task's public address); the public readiness is recorded on its own, and only when it is attributable."""
     if not unambiguous(obs):
         return {"identity": None, "routing": None, "public_ready": None, "proven": False,
-                "why": "not exactly one running task of one deployment, so nothing is attributable"}
+                "why": f"not one running task of the service's revision with nothing pending ({_overlap(obs)}), "
+                       "so nothing is attributable"}
     return {"identity": obs["tasks"][0]["revision"] == obs["service"]["task_definition"], "routing": None,
             "public_ready": _ready(obs["app"]), "proven": False,
             "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
@@ -296,15 +316,16 @@ def decide(obs, now):
     wake_pending = item.get("wake_pending") is True
     running = [t for t in obs["tasks"] if t["status"] == "RUNNING"]
     if not running:
-        if service["desired"] == 0:
+        if service["desired"] == 0 and not obs["tasks"] and service["pending"] == 0:
             if wake_pending or held:
                 return {"would": "wake",
                         "why": "asleep, with a pending wake" if wake_pending else "asleep, with a hold in force"}
-            return {"would": "nothing", "why": "asleep: no task, desired count 0"}
-        return {"would": "nothing", "why": f"a task is starting (desired count {service['desired']})"}
+            return {"would": "nothing", "why": "asleep: no task, nothing pending, desired count 0"}
+        return {"would": "nothing", "why": f"a task is starting or stopping (desired count {service['desired']}, "
+                                           f"{service['pending']} pending, {len(obs['tasks'])} tasks not yet running)"}
     if not unambiguous(obs):   # before any decision that rests on a task or the app's answers
-        return {"would": "nothing", "why": f"a deployment or an overlap is in progress ({len(obs['tasks'])} tasks, "
-                                           f"{service['deployments']} deployments), so nothing is attributable"}
+        return {"would": "nothing", "why": f"a deployment or an overlap is in progress, or ECS's answers disagree "
+                                           f"({_overlap(obs)}), so nothing is attributable"}
     q = _quiescence(app)
     work = bool(q and any(bool(v) for v in (q.get("work") or {}).values()))
     if service["desired"] == 0:

@@ -115,12 +115,22 @@ else
   cat "$WORK/redacted.err" >&2
   die "could not read the firewall's log configuration"
 fi
+# The data protection is judged by its whole entries, not by key names: the same
+# name can protect a cookie or a query argument instead of the header, and an entry can be set to keep the value
+# in rule-match or rate-based details. Every header entry naming x-testrobin-control must replace or hash it with
+# neither exception, and there must be one; anything else, or an answer that is not this structure, stops here.
 aws wafv2 get-web-acl --name "$ACL_NAME" --scope CLOUDFRONT --id "${ACL_ID:-}" --region "$EDGE_REGION" \
-  --query 'WebACL.DataProtectionConfig.DataProtections[].Field.FieldKeys[]' --output text >"$WORK/protected.txt" \
+  --query 'WebACL.DataProtectionConfig' --output json >"$WORK/protection.json" \
   || die "could not read the web ACL's data protection"
-tr '\t' '\n' < "$WORK/protected.txt" | grep -qx x-testrobin-control \
-  || die "the web ACL's data protection does not cover x-testrobin-control: apply make setup-edge first"
-echo "its data protection covers the header"
+python3 -I -c 'import json, sys
+entries = (json.load(open(sys.argv[1])) or {}).get("DataProtections") or []
+header = [p for p in entries if p["Field"]["FieldType"] == "SINGLE_HEADER"
+          and "x-testrobin-control" in [k.lower() for k in p["Field"].get("FieldKeys") or []]]
+whole = [p for p in header if p.get("Action") in ("SUBSTITUTION", "HASH")
+         and p.get("ExcludeRuleMatchDetails", False) is False and p.get("ExcludeRateBasedDetails", False) is False]
+sys.exit(0 if header and whole == header else 1)' "$WORK/protection.json" 2>/dev/null \
+  || die "the web ACL's data protection does not replace the header x-testrobin-control in every detail: apply make setup-edge first"
+echo "its data protection replaces the header in every detail"
 
 echo "### the controller's credential (${CREDENTIAL_PARAM}) ###"
 if exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then

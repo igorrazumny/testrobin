@@ -4,7 +4,8 @@ Stand-ins for DynamoDB, ECS, SSM and the app answer the dry run's reads and fail
 so these tests prove the absence of side effects, not only the log lines (design section 6). They also hold
 it to a failed, partial or self-contradicting read decides nothing, a
 deployment's overlap gates every task-based decision and the proof of awake, and no origin name is
-compared with a task's private address.
+compared with a task's private address; and: a pending count without a pending task,
+or one task of another revision than the service's, decides nothing either.
 """
 import datetime
 import importlib.util
@@ -65,19 +66,22 @@ def task(arn=TASK, td=TD, status="RUNNING", ip="172.31.5.6"):
 class ECS(Strict):
     """The service and its tasks; the keyword arguments simulate partial and failed ECS responses."""
     def __init__(self, desired=1, tasks=None, protected=(), fail=False, deployments=1, running=None,
-                 describe_failures=(), protection_failures=(), unprotected_missing=False, more=False):
+                 describe_failures=(), protection_failures=(), unprotected_missing=False, more=False,
+                 pending=0, selected=TD):
         super().__init__("ecs")
         self.desired, self.tasks, self.protected, self.fail = desired, [task()] if tasks is None else tasks, protected, fail
         self.deployments, self.running, self.more = deployments, running, more
         self.describe_failures, self.protection_failures = describe_failures, protection_failures
         self.unprotected_missing = unprotected_missing
+        self.pending, self.selected = pending, selected   # the service's pending count and its revision
 
     def describe_services(self, **kw):
         if self.fail:
             raise TimeoutError
         counted = sum(1 for t in self.tasks if t["lastStatus"] == "RUNNING") if self.running is None else self.running
         return {"services": [{"status": "ACTIVE", "desiredCount": self.desired, "runningCount": counted,
-                              "pendingCount": 0, "taskDefinition": TD, "deployments": [{}] * self.deployments}]}
+                              "pendingCount": self.pending, "taskDefinition": self.selected,
+                              "deployments": [{}] * self.deployments}]}
 
     def list_tasks(self, **kw):
         assert kw == {"cluster": "testrobin", "serviceName": "testrobin", "desiredStatus": "RUNNING"}
@@ -248,6 +252,16 @@ def test_asleep_it_asks_the_app_nothing_and_wakes_only_for_a_pending_wake():
         assert app.requests == [] and clients["ssm"].calls == []   # readiness never asked of a stopped app
 
 
+def test_asleep_needs_no_task_at_all_and_nothing_pending():
+    """A pending count, or a task listed that is not running yet, is not asleep, so no wake."""
+    wake = {"pk": {"S": "app"}, "wake_pending": {"BOOL": True}}
+    for ecs in (ECS(desired=0, tasks=[], pending=1), ECS(desired=0, tasks=[task(status="PENDING")])):
+        clients, app, cfg = world(item=wake, ecs=ecs)
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and "starting or stopping" in record["why"], record["why"]
+        assert app.requests == []
+
+
 def test_the_repair_rule_restores_a_desired_count_of_zero_while_work_is_protected():
     clients, app, cfg = world(ecs=ECS(desired=0, protected=(TASK,)))
     assert once(clients, app, cfg)["would"] == "repair_desired_count"
@@ -267,8 +281,32 @@ def test_a_deployment_overlap_gates_every_task_based_decision():
         clients, app, cfg = world(ecs=ecs, app=App(quiescent=True, idle=9000))
         record = once(clients, app, cfg)
         assert record["would"] == "nothing" and "a deployment or an overlap" in record["why"]
-        assert record["awake"] == {"identity": None, "routing": None, "public_ready": None, "proven": False,
-                                   "why": "not exactly one running task of one deployment, so nothing is attributable"}
+        assert_unattributable(record)
+
+
+def assert_unattributable(record):
+    awake = record["awake"]
+    assert {k: awake[k] for k in ("identity", "routing", "public_ready", "proven")} == {
+        "identity": None, "routing": None, "public_ready": None, "proven": False}
+    assert awake["why"].startswith("not one running task of the service's revision with nothing pending (")
+    assert awake["why"].endswith("so nothing is attributable")
+
+
+def test_a_pending_task_or_another_revision_decides_nothing():
+    """The production run() with ECS
+    answers that disagree with themselves gives no sleep, no repair and no attributed readiness."""
+    other = TD[:-2] + "55"
+    cases = [(ECS(pending=1), "1 pending"),                                       # a pending count, no pending task
+             (ECS(selected=TD, tasks=[task(td=other)]), "not one task of the service's revision"),
+             (ECS(desired=2), "desired 2"),                                       # more tasks wanted than one
+             (ECS(desired=0, protected=(TASK,), tasks=[task(td=other)]), "not one task of the service's revision"),
+             (ECS(desired=0, protected=(TASK,), pending=1), "1 pending")]         # not even the repair
+    for ecs, detail in cases:
+        clients, app, cfg = world(ecs=ecs, app=App(quiescent=True, idle=9000))
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and "ECS's answers disagree" in record["why"], record["why"]
+        assert detail in record["why"], record["why"]
+        assert_unattributable(record)
 
 
 def test_failed_partial_or_contradicting_reads_decide_nothing():
@@ -352,10 +390,15 @@ def test_awake_is_not_proven_before_the_origin_name_exists():
     assert once(clients, app, cfg)["awake"] == {
         "identity": True, "routing": None, "public_ready": True, "proven": False,
         "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
-    clients, app, cfg = world(ecs=ECS(tasks=[task(td=TD[:-2] + "55")]))
-    assert once(clients, app, cfg)["awake"]["identity"] is False
+    clients, app, cfg = world(ecs=ECS(tasks=[task(td=TD[:-2] + "55")]))   # another revision: not attributable (R1)
+    assert once(clients, app, cfg)["awake"]["identity"] is None
     clients, app, cfg = world(app=App(ready=False))
     assert once(clients, app, cfg)["awake"]["public_ready"] is False
+    clients, app, cfg = world()
+    app.answers["ready"] = (200, {"ready": False})    # the not-ready answer once the app sends no 503
+    assert once(clients, app, cfg)["awake"]["public_ready"] is False
+    app.answers["ready"] = (200, {"ready": "yes"})
+    assert once(clients, app, cfg)["awake"]["public_ready"] is None
 
 
 def test_the_settings_are_required_and_the_app_address_is_https():

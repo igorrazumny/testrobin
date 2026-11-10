@@ -15,8 +15,10 @@
 #                     stopping the old one no earlier than its expiry.
 #                  Every observation is printed with its time, then PASS or FAIL per step. Everything the run
 #                  created is removed at the end, also when a step fails, and its absence is checked: anything
-#                  left is named and the exit status is not 0. The app's service, tasks, task definitions,
-#                  roles and load balancer are never changed.
+#                  left is named and the exit status is not 0. A run starts only when nothing of an earlier proof
+#                  exists (service, task definitions, log, role) and every one of those reads answered; otherwise
+#                  it makes and removes nothing and names what it found. The app's service, tasks, task
+#                  definitions, roles and load balancer are never changed.
 #   --cleanup      removes what an interrupted run left behind, with the same check.
 set -euo pipefail
 REGION=us-east-2
@@ -72,9 +74,29 @@ protection() {  # "<enabled> <expiry epoch>" of one task; fails when the expiry 
 }
 service_status() { aws ecs describe-services --cluster "$CLUSTER" --services "$NAME" --region "$REGION" --query 'services[0].status' --output text; }
 
+leftovers() {  # what of a proof exists, one line each: the service unless gone, task definitions, the log, the role.
+  # A read that fails is named as well, never taken for absence.
+  local svc tds logs state
+  svc=$(service_status 2>/dev/null) || svc=unreadable
+  case "$svc" in INACTIVE|None) ;; *) echo "service ${NAME} (${svc:-unreadable})" ;; esac
+  for state in ACTIVE INACTIVE; do
+    tds=$(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
+            --query 'taskDefinitionArns[]' --output text 2>/dev/null) || tds=unreadable
+    [ -z "$tds" ] || [ "$tds" = None ] || echo "task definitions ${state}: ${tds}"
+  done
+  logs=$(aws logs describe-log-groups --log-group-name-prefix "/ecs/${NAME}" --region "$REGION" \
+           --query "logGroups[?logGroupName=='/ecs/${NAME}'].logGroupName" --output text 2>/dev/null) || logs=unreadable
+  [ -z "$logs" ] || [ "$logs" = None ] || echo "log group /ecs/${NAME} (${logs})"
+  if aws iam get-role --role-name "$NAME" >/dev/null 2>"$WORK/role.err"; then
+    echo "role ${NAME}"
+  elif ! grep -q NoSuchEntity "$WORK/role.err"; then
+    echo "role ${NAME} (could not confirm it is gone)"
+  fi
+}
+
 cleanup() {
   # shellcheck disable=SC2319  # in the EXIT trap $? is the status that ended the run; called for --cleanup it is 0
-  local status=$? left=() svc tds logs state
+  local status=$? left=() svc state td item
   set +e
   say "cleanup"
   for t in $(proof_tasks); do
@@ -100,21 +122,7 @@ cleanup() {
   aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null
   aws iam delete-role --role-name "$NAME" 2>/dev/null
   # What is left, checked rather than assumed; a read that fails counts as left.
-  svc=$(service_status 2>/dev/null) || svc=unreadable
-  case "$svc" in INACTIVE|None) ;; *) left+=("service ${NAME} (${svc:-unreadable})") ;; esac
-  for state in ACTIVE INACTIVE; do
-    tds=$(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
-            --query 'taskDefinitionArns[]' --output text 2>/dev/null) || tds=unreadable
-    [ -z "$tds" ] || [ "$tds" = None ] || left+=("task definitions ${state}: ${tds}")
-  done
-  logs=$(aws logs describe-log-groups --log-group-name-prefix "/ecs/${NAME}" --region "$REGION" \
-           --query 'logGroups[].logGroupName' --output text 2>/dev/null) || logs=unreadable
-  [ -z "$logs" ] || [ "$logs" = None ] || left+=("log group ${logs}")
-  if aws iam get-role --role-name "$NAME" >/dev/null 2>"$WORK/role.err"; then
-    left+=("role ${NAME}")
-  elif ! grep -q NoSuchEntity "$WORK/role.err"; then
-    left+=("role ${NAME} (could not confirm it is gone)")
-  fi
+  while IFS= read -r item; do left+=("$item"); done < <(leftovers)
   rm -rf "$WORK"
   if [ "${#left[@]}" -gt 0 ]; then
     say "LEFT BEHIND: ${left[*]}"
@@ -127,9 +135,14 @@ cleanup() {
 }
 
 if [ "$MODE" = cleanup ]; then cleanup; fi
-if aws iam get-role --role-name "$NAME" >/dev/null 2>&1 || [ "$(service_status 2>/dev/null)" = ACTIVE ]; then
+# Nothing is made, and so nothing is removed, while anything of an earlier proof exists or cannot be checked:
+# the cleanup trap removes everything under the proof's names, so it is armed only
+# once the full inventory is confirmed empty; an earlier run's log and task definitions stay until --cleanup.
+LEFT=$(leftovers)
+if [ -n "$LEFT" ]; then
   rm -rf "$WORK"
-  die "a previous proof left ${NAME} behind; run: make proof-task-protection ARGS=--cleanup"
+  printf '%s\n' "$LEFT" | sed 's/^/  /' >&2
+  die "a previous proof left the above behind, or it could not be checked; nothing was made or removed. Remove it with: make proof-task-protection ARGS=--cleanup"
 fi
 trap cleanup EXIT
 
