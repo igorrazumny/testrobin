@@ -8,7 +8,9 @@ plays the reconciler's run, and records every call, docker's included, so a refu
 import copy
 import importlib.util
 import json
+import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -329,3 +331,68 @@ def test_a_draining_service_with_a_running_task_is_looked_at(world):
     r = run(world, DEPLOY, "--build", ssm=BASE)
     assert r.returncode == 1 and "did not read the item and ECS" in r.stderr
     assert names(world).count("lambda invoke") == 1 and changed(world) == []
+
+
+# --- more cases ---------------------------------------------------------------------
+
+def test_a_record_timed_beyond_any_date_refuses_with_its_cause(world):
+    """A record timed far outside what a date can hold used to make the guard fail before it named the
+    cause, with no way on even with --end-runs. It is this machine's clock off, like any record outside the window."""
+    r = deploy(world, "--build", lambda_offset=1e12)
+    assert r.returncode == 1 and "clock is off" in r.stderr and "guard itself failed" not in r.stderr, r.stderr
+    assert r.stderr.index("cannot tell") < r.stderr.index("make setup-lifecycle ARGS=--status") < r.stderr.index("--end-runs")
+    assert changed(world) == []
+    r = deploy(world, "--end-runs", lambda_offset=1e12)
+    assert r.returncode == 0 and "deploy guard: --end-runs: unknown: the record's time is" in r.stdout, r.stderr
+
+
+def test_the_guards_own_failure_is_unknown_and_never_no_work(monkeypatch, capsys):
+    """A defect of the guard refuses with its cause, the status command and then the override; --end-runs goes on
+    and says so, so a deploy, an urgent fix included, is never stuck behind it with no way on."""
+    def defect(*args):
+        raise RuntimeError("a defect of the guard")
+    monkeypatch.setattr(guard, "aws", defect)
+    assert guard.entry(["testrobin", "us-east-2"]) == 1
+    err = capsys.readouterr().err
+    assert "cannot tell whether a run is in progress: the guard itself failed (RuntimeError)" in err
+    assert err.index("the guard itself failed") < err.index("make setup-lifecycle ARGS=--status") < err.index("--end-runs")
+    assert guard.entry(["testrobin", "us-east-2", "--end-runs"]) == 0
+    out = capsys.readouterr().out
+    assert "--end-runs: unknown: the guard itself failed (RuntimeError)" in out and "a run in progress may be ended" in out
+
+
+@pytest.mark.parametrize("argv", [[], ["testrobin"], ["testrobin", "us-east-2", "--force"],
+                                  ["testrobin", "us-east-2", "--end-runs", "extra"]])
+def test_wrong_arguments_refuse_and_ask_nothing(monkeypatch, capsys, argv):
+    """A gap on 6073cc4: wrong arguments refuse, before any read."""
+    asked = []
+    monkeypatch.setattr(guard, "aws", lambda *a: asked.append(a) or (1, "", "not expected"))
+    assert guard.entry(argv) == 1 and asked == []
+    assert "usage: deploy_guard.py PROJECT REGION [--end-runs]" in capsys.readouterr().err
+
+
+def test_both_reads_of_the_record_are_consistent(world):
+    """A gap on 6073cc4: the record is read with a consistent read, before and after the run, so the read after the
+    run sees what that run wrote."""
+    assert deploy(world).returncode == 0
+    reads = [c for c in calls(world) if c[:2] == ["dynamodb", "get-item"]]
+    assert len(reads) == 2 and all("--consistent-read" in c for c in reads), reads
+
+
+def test_without_python3_the_deploy_stops_before_anything_changes(world, tmp_path):
+    """A gap on 6073cc4: with no python3 on PATH the deploy stops, and never goes on unguarded. PATH holds every tool
+    of /usr/bin and /bin except python, and the stand-ins run under this interpreter by its own path."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for folder in ("/usr/bin", "/bin"):
+        for item in os.scandir(folder):
+            if not item.name.startswith("python") and not os.path.lexists(tools / item.name):
+                (tools / item.name).symlink_to(item.path)
+    for name in ("aws", "aws597", "docker"):
+        script = world / "bin" / name
+        script.write_text(script.read_text().replace("#!/usr/bin/env python3", f"#!{sys.executable}", 1))
+    state = {"ecs": "running", "record": dict(observation(), at=1.0), "next": observation()}
+    (world / "guard.json").write_text(json.dumps(state))
+    r = run(world, DEPLOY, "--build", ssm=BASE, PATH=f"{world / 'bin'}:{tools}")
+    assert r.returncode == 1 and "python3 is needed for the deploy guard" in r.stderr, r.stderr
+    assert changed(world) == [] and "pre-flight OK" in r.stdout

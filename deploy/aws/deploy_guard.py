@@ -10,12 +10,13 @@ on only on a positive answer that no run is in progress:
   this machine's send and receive times, with 30 s either side. It must show an observation that read the item and
   ECS, one attributable task, quiescence answered 200, and the three work counts well formed and empty (G1).
 Work refuses, naming the counts. Anything else is unknown and refuses, naming the cause, then
-`make setup-lifecycle ARGS=--status`, and the override last (G6). --end-runs goes on and prints what it saw, unknown as
-unknown, saying that a run in progress may be ended. The look is not a lock: a run that starts after it
-is still ended, and the message on going on says so (G5).
+`make setup-lifecycle ARGS=--status`, and the override last (G6). The guard's own failure is unknown too. --end-runs goes on and prints what it saw, unknown as unknown, saying that a run in progress may be
+ended. The look is not a lock: a run that starts after it is still ended, and the message on going on
+says so (G5).
 
-Usage: deploy_guard.py PROJECT REGION [--end-runs]. Exit 0: go on. Exit 1: refused, or the guard itself failed, which is
-never taken for "no work". Standard library only; it calls the aws command, for which the tests put a stand-in on PATH.
+Usage: deploy_guard.py PROJECT REGION [--end-runs]. Exit 0: go on. Exit 1: refused, or wrong arguments; the guard's own
+failure is never taken for "no work". Standard library only; it calls the aws command, for which the tests put a
+stand-in on PATH.
 """
 import datetime
 import json
@@ -183,12 +184,20 @@ def look(project, region):
 
 
 def stamp(at):
-    return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%H:%M:%SZ")
+    """The record's time as HH:MM:SSZ, or None when it is no time a date can hold. It never raises: a record timed
+    far outside this machine's clock must still refuse with its cause."""
+    if not finite(at):
+        return None
+    try:
+        return datetime.datetime.fromtimestamp(at, datetime.timezone.utc).strftime("%H:%M:%SZ")
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def decide(verdict, why, at, end_runs):
     """Print the outcome; 0 goes on, 1 refuses."""
-    seen = f"the reconciler's record of {stamp(at)}" if finite(at) else "the reconciler's record"
+    when = stamp(at)
+    seen = f"the reconciler's record of {when}" if when else "the reconciler's record"
     if verdict == "go":
         print(f"deploy guard: {seen} shows one task, its quiescence answered, {why}.")
         print("deploy guard: the look is not a lock. A run that starts from now until the new task serves is still "
@@ -225,9 +234,17 @@ def main(argv):
     return decide(verdict, why, at, end_runs)
 
 
-if __name__ == "__main__":
+def entry(argv):
+    """The script's exit status. The guard's own failure is one more thing it cannot tell, never "no work":
+    it refuses with its cause, the status command and then the override, and
+    --end-runs goes on and says so, as for any unknown. A deploy, an urgent fix included, is never stuck behind a
+    defect of the guard with no way on."""
     try:
-        sys.exit(main(sys.argv[1:]))
-    except Exception as exc:  # noqa: BLE001 - the guard's own failure refuses; it is never taken for "no work"
-        print(f"deploy guard: the guard failed ({type(exc).__name__}). Nothing was changed.", file=sys.stderr)
-        sys.exit(1)
+        return main(argv)
+    except Exception as exc:  # noqa: BLE001 - whatever failed, this deploy cannot tell whether a run is in progress
+        return decide("unknown", f"the guard itself failed ({type(exc).__name__})", None,
+                      len(argv) == 3 and argv[2] == "--end-runs")
+
+
+if __name__ == "__main__":
+    sys.exit(entry(sys.argv[1:]))
