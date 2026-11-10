@@ -2,23 +2,28 @@
 
 Design: the step 3 design, revision 5 (sections 2, 3 and 6). The app's
 lifecycle lives in one DynamoDB item (key pk "app"). Each run observes the item, the ECS service and its
-tasks, the origin name in Route 53 and the app's own answers, and decides the one step it would take
-towards the intended state.
+tasks (with their protection) and the app's own answers, and decides the one step it would take towards
+the intended state. The origin name is not observed yet: it does not exist before the cutover (step 6),
+and it will hold the task's public address, which this step does not read; so routing, and with it a
+proven awake (clause 12), is recorded as not yet established.
 
 This module is the dry run, which is all that step 3 builds: it observes and decides and changes nothing.
 It writes only the item's `dry_run` attribute: what it observed, what it would do and why, and when. It
 never takes the lease, never writes `state`, `transition` or `history`, never calls the app's admission,
-drain, handover or end-work, and never changes the desired count or DNS. Its reads are the item, ECS, DNS
-and the app's two read-only control paths. Readiness is asked only of a task that is already running, so
-the dry run never starts anything and never wakes the database.
+drain, handover or end-work, and never changes the desired count or DNS. Its reads are the item, ECS and
+the app's two read-only control paths. Readiness is asked only of a task that is already running, so the
+dry run never starts anything and never wakes the database.
 
-Silence is never idleness: when the app's control path does not answer, the decision is to do nothing, and
-after 30 minutes without an answer the record says that the administrator would be emailed, once per incident.
+Unknown is never a decision: a read that fails, answers in part (ECS reports
+per-task failures inside successful answers), or disagrees with itself decides nothing, and a missing
+protection never counts as "unprotected". When the item cannot be read, its stored record is left as it
+was. Silence is never idleness: when the app's control path does not answer, the decision is to do nothing,
+and after 30 minutes without an answer the record says that the administrator would be emailed, once per incident.
 
 Until the probe inside the VPC exists (it needs the TLS listener, which waits for step 2's certificate),
 the app's answers are read through app.testrobin.ai with the controller's credential: CloudFront adds the
-origin header, and these paths are never cached and never count as use. With two tasks running (a deploy's
-overlap) that answer may come from either, so the dry run decides nothing then.
+origin header, and these paths are never cached and never count as use. Those answers are attributable
+only while exactly one task of one deployment runs; otherwise every task-based decision is nothing.
 
 It runs in AWS Lambda (Python 3.13) every minute; the runtime provides boto3, which only handler() imports.
 run() takes its clients as arguments, so the tests drive it with stand-ins.
@@ -43,8 +48,7 @@ _HEX = re.compile(r"[0-9a-f]{32,}")
 
 
 def config(env=None):
-    """The run's settings from the environment. ORIGIN_ZONE_ID and ORIGIN_NAME come together or not at all:
-    the origin name does not exist before step 2's certificate part."""
+    """The run's settings from the environment; a missing one stops the run."""
     env = os.environ if env is None else env
     missing = [name for name in SETTINGS.values() if not env.get(name)]
     if missing:
@@ -53,10 +57,6 @@ def config(env=None):
     if not cfg["app_url"].startswith("https://"):
         raise RuntimeError("lifecycle reconciler: APP_URL must be an https address (REQ-594 clause 6)")
     cfg["app_url"] = cfg["app_url"].rstrip("/")
-    zone, name = env.get("ORIGIN_ZONE_ID") or None, env.get("ORIGIN_NAME") or None
-    if bool(zone) != bool(name):
-        raise RuntimeError("lifecycle reconciler: ORIGIN_ZONE_ID and ORIGIN_NAME go together (REQ-594)")
-    cfg["zone"], cfg["origin_name"] = zone, name
     return cfg
 
 
@@ -119,52 +119,54 @@ def _address(task):
     return None
 
 
+PROTECTION_BATCH = 10   # GetTaskProtection reads at most 10 tasks per call
+
+
+class Unknown(Exception):
+    """A read that answered without the whole truth: per-task failures, missing tasks, or counts that disagree."""
+
+
 def read_ecs(ecs, cfg):
-    """(service, tasks): the service's counts and task definition, and its tasks that ECS wants running."""
+    """(service, tasks): the service's counts and task definition, and its tasks that ECS wants running. Any
+    failure, partial answer or disagreement makes the whole observation unknown:
+    ECS reports per-task failures inside successful answers, and a missing protection is not "unprotected"."""
     try:
-        found = ecs.describe_services(cluster=cfg["cluster"], services=[cfg["service"]]).get("services") or []
-        active = [s for s in found if s.get("status") == "ACTIVE"]
-        if not active:
-            return {"error": "ServiceMissing"}, []
+        answer = ecs.describe_services(cluster=cfg["cluster"], services=[cfg["service"]])
+        active = [s for s in answer.get("services") or [] if s.get("status") == "ACTIVE"]
+        if answer.get("failures") or len(active) != 1:
+            raise Unknown("the service is missing or its read failed")
         s = active[0]
         service = {"desired": s["desiredCount"], "running": s["runningCount"], "pending": s["pendingCount"],
                    "task_definition": s["taskDefinition"], "deployments": len(s.get("deployments") or [])}
-        arns = ecs.list_tasks(cluster=cfg["cluster"], serviceName=cfg["service"],
-                              desiredStatus="RUNNING").get("taskArns") or []
+        listed = ecs.list_tasks(cluster=cfg["cluster"], serviceName=cfg["service"], desiredStatus="RUNNING")
+        arns = listed.get("taskArns") or []
+        if listed.get("nextToken") or len(arns) > PROTECTION_BATCH:
+            raise Unknown(f"more tasks than one read covers ({len(arns)}+)")
         tasks = []
         if arns:
-            described = ecs.describe_tasks(cluster=cfg["cluster"], tasks=arns).get("tasks") or []
-            protected = {p["taskArn"]: p for p in
-                         ecs.get_task_protection(cluster=cfg["cluster"], tasks=arns).get("protectedTasks") or []}
-            for t in described:
-                p = protected.get(t["taskArn"]) or {}
+            described = ecs.describe_tasks(cluster=cfg["cluster"], tasks=arns)
+            shield = ecs.get_task_protection(cluster=cfg["cluster"], tasks=arns)
+            if described.get("failures") or shield.get("failures"):
+                reasons = [f.get("reason") for f in (described.get("failures") or []) + (shield.get("failures") or [])]
+                raise Unknown(f"per-task failures: {', '.join(str(r) for r in reasons)}")
+            found = {t["taskArn"]: t for t in described.get("tasks") or []}
+            protected = {p["taskArn"]: p for p in shield.get("protectedTasks") or []}
+            if set(found) != set(arns) or set(protected) != set(arns):
+                raise Unknown("not every listed task was described and its protection read")
+            for arn in arns:
+                t, p = found[arn], protected[arn]
                 until = p.get("expirationDate")
-                tasks.append({"arn": t["taskArn"], "revision": t.get("taskDefinitionArn"),
-                              "status": t.get("lastStatus"), "health": t.get("healthStatus"),
-                              "address": _address(t), "protected": bool(p.get("protectionEnabled")),
+                tasks.append({"arn": arn, "revision": t.get("taskDefinitionArn"), "status": t.get("lastStatus"),
+                              "health": t.get("healthStatus"), "address": _address(t),
+                              "protected": p.get("protectionEnabled") is True,
                               "protected_until": until.timestamp() if hasattr(until, "timestamp") else until})
+        if sum(1 for t in tasks if t["status"] == "RUNNING") != service["running"]:
+            raise Unknown(f"the service counts {service['running']} running tasks, the task reads another number")
+    except Unknown as exc:
+        return {"error": f"Unknown: {exc}"}, []
     except Exception as exc:  # noqa: BLE001
         return {"error": type(exc).__name__}, []
     return service, tasks
-
-
-def _record_set(r53, zone, name, kind):
-    resp = r53.list_resource_record_sets(HostedZoneId=zone, StartRecordName=name, StartRecordType=kind,
-                                         MaxItems="1")
-    for rs in resp.get("ResourceRecordSets") or []:
-        if rs.get("Name", "").rstrip(".") == name.rstrip(".") and rs.get("Type") == kind:
-            return {"values": [r["Value"] for r in rs.get("ResourceRecords") or []], "ttl": rs.get("TTL")}
-    return None
-
-
-def read_dns(r53, cfg):
-    if not cfg["origin_name"]:
-        return {"configured": False}
-    try:
-        return {"configured": True, "a": _record_set(r53, cfg["zone"], cfg["origin_name"], "A"),
-                "txt": _record_set(r53, cfg["zone"], cfg["origin_name"], "TXT")}
-    except Exception as exc:  # noqa: BLE001
-        return {"configured": True, "error": type(exc).__name__}
 
 
 def credential(ssm, cfg):
@@ -214,7 +216,6 @@ def read_app(ssm, http, cfg, tasks, deadline):
 def observe(clients, cfg, deadline, http):
     service, tasks = read_ecs(clients["ecs"], cfg)
     return {"item": read_item(clients["dynamodb"], cfg), "service": service, "tasks": tasks,
-            "dns": read_dns(clients["route53"], cfg),
             "app": read_app(clients["ssm"], http, cfg, tasks, deadline)}
 
 
@@ -238,20 +239,22 @@ def _ready(app):
     return None
 
 
+def unambiguous(obs):
+    """Exactly one task, running, of one deployment: only then can the app's public answers be attributed to
+    that task."""
+    tasks = obs["tasks"]
+    return len(tasks) == 1 and tasks[0]["status"] == "RUNNING" and obs["service"].get("deployments") == 1
+
+
 def awake_proof(obs):
-    """Clause 12's three facts for the running task: its identity, its routing and the public known record."""
-    service, tasks = obs["service"], [t for t in obs["tasks"] if t["status"] == "RUNNING"]
-    current = [t for t in tasks if t["revision"] == service.get("task_definition")]
-    dns = obs["dns"]
-    if not dns.get("configured"):
-        routing = None  # no origin name yet: the load balancer routes until the cutover (step 6)
-    elif dns.get("error") or not dns.get("a"):
-        routing = False
-    else:
-        routing = bool(current) and dns["a"]["values"] == [current[0]["address"]]
-    ready = _ready(obs["app"])
-    return {"identity": bool(current), "routing": routing, "ready": ready,
-            "proven": bool(current) and routing is True and ready is True}
+    """Clause 12's facts for the running task. Before the cutover (step 6) no origin name exists, so its routing,
+    and with it a proven awake, cannot be established yet (the origin name will hold the task's public address); the public readiness is recorded on its own, and only when it is attributable."""
+    if not unambiguous(obs):
+        return {"identity": None, "routing": None, "public_ready": None, "proven": False,
+                "why": "not exactly one running task of one deployment, so nothing is attributable"}
+    return {"identity": obs["tasks"][0]["revision"] == obs["service"]["task_definition"], "routing": None,
+            "public_ready": _ready(obs["app"]), "proven": False,
+            "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
 
 
 def _number(value):
@@ -290,17 +293,17 @@ def decide(obs, now):
                         "why": "asleep, with a pending wake" if wake_pending else "asleep, with a hold in force"}
             return {"would": "nothing", "why": "asleep: no task, desired count 0"}
         return {"would": "nothing", "why": f"a task is starting (desired count {service['desired']})"}
+    if not unambiguous(obs):   # before any decision that rests on a task or the app's answers
+        return {"would": "nothing", "why": f"a deployment or an overlap is in progress ({len(obs['tasks'])} tasks, "
+                                           f"{service['deployments']} deployments), so nothing is attributable"}
     q = _quiescence(app)
     work = bool(q and any(bool(v) for v in (q.get("work") or {}).values()))
     if service["desired"] == 0:
-        if work or wake_pending or held or any(t["protected"] for t in running):
+        if work or wake_pending or held or running[0]["protected"]:
             return {"would": "repair_desired_count",
                     "why": "desired count 0 while the task holds work or protection, or a wake or hold is "
                            "pending; the repair rule restores 1"}
         return {"would": "nothing", "why": "ECS is stopping the task (desired count 0)"}
-    if len(running) > 1 or service["deployments"] > 1:
-        return {"would": "nothing", "why": f"a deployment is in progress ({len(running)} tasks running, "
-                                           f"{service['deployments']} deployments); the app's answers may come from either"}
     if q is None:
         detail = app.get("error") or f"quiescence answered {(app.get('quiescence') or {}).get('status')}"
         return {"would": "nothing",
@@ -325,7 +328,6 @@ def summary(obs):
         "state": item.get("state"), "service": obs["service"],
         "tasks": [{k: t[k] for k in ("arn", "revision", "status", "health", "address", "protected")}
                   for t in obs["tasks"]],
-        "dns": obs["dns"],
         "app": {"asked": app.get("asked"), "error": app.get("error"),
                 "quiescence_status": (app.get("quiescence") or {}).get("status"),
                 "quiescent": q.get("quiescent") if q else None, "idle_seconds": q.get("idle_seconds") if q else None,
@@ -342,9 +344,11 @@ def run(clients, cfg, now=None, budget=20.0, http=None):
     record = {"at": now, "mode": "dry run", **decide(obs, now), "email_igor": email, "unknown_since": since,
               "alerted": alerted, "awake": None if obs["service"].get("error") else awake_proof(obs),
               "observed": summary(obs)}
-    clients["dynamodb"].update_item(TableName=cfg["table"], Key=KEY, UpdateExpression="SET dry_run = :d",
-                                    ExpressionAttributeValues={":d": typed(record)})
-    return record
+    stored = not item.get("error")   # an unread item keeps its stored record, and with it the incident's clock
+    if stored:
+        clients["dynamodb"].update_item(TableName=cfg["table"], Key=KEY, UpdateExpression="SET dry_run = :d",
+                                        ExpressionAttributeValues={":d": typed(record)})
+    return {**record, "stored": stored}
 
 
 def handler(event, context):
@@ -352,9 +356,9 @@ def handler(event, context):
     import boto3                       # provided by the Lambda runtime
     from botocore.config import Config
     bounded = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2})
-    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "route53", "ssm")}
+    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "ssm")}
     budget = max(1.0, context.get_remaining_time_in_millis() / 1000.0 - 5.0) if context else 20.0
     record = run(clients, config(), budget=budget)
     print(json.dumps({"lifecycle": record["mode"], "would": record["would"], "why": record["why"],
-                      "email_igor": record["email_igor"]}))
+                      "email_igor": record["email_igor"], "stored": record["stored"]}))
     return {"would": record["would"]}

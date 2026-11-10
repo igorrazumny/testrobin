@@ -1,7 +1,10 @@
 """REQ-594 phase 2, step 3b: the lifecycle reconciler in dry run (deploy/aws/lifecycle/reconciler.py).
 
-Stand-ins for DynamoDB, ECS, Route 53, SSM and the app answer the dry run's reads and fail the test on any
-other call, so these tests prove the absence of side effects, not only the log lines (design section 6).
+Stand-ins for DynamoDB, ECS, SSM and the app answer the dry run's reads and fail the test on any other call,
+so these tests prove the absence of side effects, not only the log lines (design section 6). They also hold
+it to a failed, partial or self-contradicting read decides nothing, a
+deployment's overlap gates every task-based decision and the proof of awake, and no origin name is
+compared with a task's private address.
 """
 import datetime
 import importlib.util
@@ -24,8 +27,7 @@ NOW = 1_731_250_000.0
 TD = "arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:56"
 TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/abc"
 CFG = {"table": "testrobin-lifecycle", "cluster": "testrobin", "service": "testrobin",
-       "app_url": "https://app.testrobin.ai", "credential_param": "/testrobin/CONTROL_SECRET",
-       "zone": None, "origin_name": None}
+       "app_url": "https://app.testrobin.ai", "credential_param": "/testrobin/CONTROL_SECRET"}
 IDLE = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
 
 
@@ -44,7 +46,6 @@ class Dynamo(Strict):
         self.item, self.fail, self.writes = item, fail, []
 
     def get_item(self, **kw):
-        self.calls.append(kw)
         assert kw == {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "ConsistentRead": True}
         if self.fail:
             raise ConnectionError("down")
@@ -62,38 +63,37 @@ def task(arn=TASK, td=TD, status="RUNNING", ip="172.31.5.6"):
 
 
 class ECS(Strict):
-    def __init__(self, desired=1, tasks=None, protected=(), fail=False, deployments=1):
+    """The service and its tasks; the keyword arguments simulate partial and failed ECS responses."""
+    def __init__(self, desired=1, tasks=None, protected=(), fail=False, deployments=1, running=None,
+                 describe_failures=(), protection_failures=(), unprotected_missing=False, more=False):
         super().__init__("ecs")
         self.desired, self.tasks, self.protected, self.fail = desired, [task()] if tasks is None else tasks, protected, fail
-        self.deployments = deployments
+        self.deployments, self.running, self.more = deployments, running, more
+        self.describe_failures, self.protection_failures = describe_failures, protection_failures
+        self.unprotected_missing = unprotected_missing
 
     def describe_services(self, **kw):
         if self.fail:
             raise TimeoutError
-        return {"services": [{"status": "ACTIVE", "desiredCount": self.desired, "runningCount": len(self.tasks),
+        counted = sum(1 for t in self.tasks if t["lastStatus"] == "RUNNING") if self.running is None else self.running
+        return {"services": [{"status": "ACTIVE", "desiredCount": self.desired, "runningCount": counted,
                               "pendingCount": 0, "taskDefinition": TD, "deployments": [{}] * self.deployments}]}
 
     def list_tasks(self, **kw):
         assert kw == {"cluster": "testrobin", "serviceName": "testrobin", "desiredStatus": "RUNNING"}
-        return {"taskArns": [t["taskArn"] for t in self.tasks]}
+        return {"taskArns": [t["taskArn"] for t in self.tasks], **({"nextToken": "more"} if self.more else {})}
 
     def describe_tasks(self, **kw):
-        return {"tasks": self.tasks}
+        failed = [{"arn": a, "reason": "MISSING"} for a in self.describe_failures]
+        return {"tasks": [t for t in self.tasks if t["taskArn"] not in self.describe_failures], "failures": failed}
 
     def get_task_protection(self, **kw):
         until = datetime.datetime.fromtimestamp(NOW + 3600, tz=datetime.timezone.utc)
+        listed = [a for a in kw["tasks"] if a not in self.protection_failures
+                  and not (self.unprotected_missing and a not in self.protected)]
         return {"protectedTasks": [{"taskArn": a, "protectionEnabled": a in self.protected, "expirationDate": until}
-                                   for a in kw["tasks"]]}
-
-
-class Route53(Strict):
-    def __init__(self, a=None):
-        super().__init__("route53")
-        self.records = [] if a is None else [{"Name": "origin.app.testrobin.ai.", "Type": "A", "TTL": 30,
-                                              "ResourceRecords": [{"Value": a}]}]
-
-    def list_resource_record_sets(self, **kw):
-        return {"ResourceRecordSets": [r for r in self.records if r["Type"] == kw["StartRecordType"]][:1]}
+                                   for a in listed],
+                "failures": [{"arn": a, "reason": "MISSING"} for a in self.protection_failures]}
 
 
 class SSM(Strict):
@@ -140,10 +140,9 @@ class App:
         return Response(status, body)
 
 
-def world(item=None, ecs=None, dns=None, ssm=None, app=None, cfg=None):
-    clients = {"dynamodb": item if isinstance(item, Dynamo) else Dynamo(item), "ecs": ecs or ECS(),
-               "route53": dns or Route53(), "ssm": ssm or SSM()}
-    return clients, (app or App()), (cfg or CFG)
+def world(item=None, ecs=None, ssm=None, app=None):
+    clients = {"dynamodb": item if isinstance(item, Dynamo) else Dynamo(item), "ecs": ecs or ECS(), "ssm": ssm or SSM()}
+    return clients, (app or App()), CFG
 
 
 def once(clients, app, cfg, now=NOW, budget=20.0):
@@ -159,6 +158,7 @@ def test_awake_and_in_use_it_writes_only_its_own_attribute():
     [write] = clients["dynamodb"].writes
     assert set(write) == {"TableName", "Key", "UpdateExpression", "ExpressionAttributeValues"}
     assert write["UpdateExpression"] == "SET dry_run = :d" and write["Key"] == {"pk": {"S": "app"}}
+    assert record["stored"] is True and "stored" not in rec.plain(write["ExpressionAttributeValues"][":d"])
     assert [(r["method"], r["url"]) for r in app.requests] == [
         ("GET", "https://app.testrobin.ai/_control/quiescence"), ("GET", "https://app.testrobin.ai/_control/ready")]
     for r in app.requests:   # the credential without SSM's newline, a User-Agent, never cached, bounded
@@ -187,7 +187,8 @@ def test_the_credential_never_reaches_the_record_or_the_log(monkeypatch, capsys)
     context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 30_000)
     assert rec.handler({}, context) == {"would": "nothing"}
     logged = capsys.readouterr().out
-    assert json.loads(logged)["lifecycle"] == "dry run" and TOKEN not in logged and TOKEN[:12] not in logged
+    assert json.loads(logged)["lifecycle"] == "dry run" and json.loads(logged)["stored"] is True
+    assert TOKEN not in logged and TOKEN[:12] not in logged
     assert TOKEN not in json.dumps(clients["dynamodb"].writes) and len(app.requests) == 2
 
 
@@ -218,6 +219,18 @@ def test_unknown_is_never_idle_and_igor_is_emailed_once_per_incident():
     assert record["unknown_since"] == NOW + 33 * 60 and record["alerted"] is True
 
 
+def test_an_unread_item_keeps_its_stored_record_and_the_incident_clock():
+    db = Dynamo()
+    clients, app, cfg = world(item=db, app=App(status=404))
+    once(clients, app, cfg)                          # the incident starts at NOW
+    db.fail = True
+    record = once(clients, app, cfg, now=NOW + 600)
+    assert record["stored"] is False and "could not be read (ConnectionError)" in record["why"]
+    assert len(db.writes) == 1                       # nothing overwrote the incident's start
+    db.fail = False
+    assert once(clients, app, cfg, now=NOW + 1800)["email_igor"] is True
+
+
 def test_a_timeout_and_a_malformed_answer_are_unknown_too():
     clients, app, cfg = world(app=App(down=True))
     record = once(clients, app, cfg)
@@ -246,19 +259,32 @@ def test_the_repair_rule_restores_a_desired_count_of_zero_while_work_is_protecte
     assert record["would"] == "nothing" and "stopping" in record["why"]
 
 
-def test_two_tasks_or_a_failed_read_decide_nothing():
+def test_a_deployment_overlap_gates_every_task_based_decision():
     two = [task(), task(arn=TASK + "2", ip="172.31.5.7")]
-    clients, app, cfg = world(ecs=ECS(tasks=two), app=App(quiescent=True, idle=9000))
-    assert once(clients, app, cfg)["would"] == "nothing"
-    rollout = [task(td=TD[:-2] + "55"), task(arn=TASK + "2", status="PENDING")]   # the old one runs, the new one starts
-    clients, app, cfg = world(ecs=ECS(tasks=rollout, deployments=2), app=App(quiescent=True, idle=9000))
-    assert "a deployment is in progress" in once(clients, app, cfg)["why"]
-    clients, app, cfg = world(ecs=ECS(fail=True))
-    record = once(clients, app, cfg)
-    assert record["would"] == "nothing" and "ECS could not be read (TimeoutError)" in record["why"]
-    assert record["awake"] is None and app.requests == []
-    clients, app, cfg = world(item=Dynamo(fail=True), app=App(quiescent=True, idle=9000))
-    assert "could not be read (ConnectionError)" in once(clients, app, cfg)["why"]
+    for ecs in (ECS(tasks=two), ECS(tasks=two, desired=0, protected=(TASK,)),     # not even the repair
+                ECS(tasks=[task(td=TD[:-2] + "55"), task(arn=TASK + "2", status="PENDING")], deployments=2),
+                ECS(deployments=2)):
+        clients, app, cfg = world(ecs=ecs, app=App(quiescent=True, idle=9000))
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and "a deployment or an overlap" in record["why"]
+        assert record["awake"] == {"identity": None, "routing": None, "public_ready": None, "proven": False,
+                                   "why": "not exactly one running task of one deployment, so nothing is attributable"}
+
+
+def test_failed_partial_or_contradicting_reads_decide_nothing():
+    wake = {"pk": {"S": "app"}, "wake_pending": {"BOOL": True}}
+    cases = [ECS(fail=True),                                                  # the call itself fails
+             ECS(protection_failures=(TASK,)),                                # MISSING protection is not "unprotected"
+             ECS(unprotected_missing=True),                                   # a task without any protection entry
+             ECS(desired=0, describe_failures=(TASK,)),                       # only a failure, service says 1 runs
+             ECS(more=True),                                                  # more than one page of tasks
+             ECS(tasks=[task(arn=f"{TASK}{i}") for i in range(11)]),          # more than one protection read covers
+             ECS(running=2)]                                                  # the counts disagree
+    for ecs in cases:
+        clients, app, cfg = world(item=wake, ecs=ecs, app=App(quiescent=True, idle=9000))
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and "ECS could not be read" in record["why"], record["why"]
+        assert record["awake"] is None and app.requests == []
 
 
 def test_a_bad_credential_means_no_question():
@@ -276,24 +302,22 @@ def test_no_time_left_means_no_question():
 
 # --- the proof of awake (clause 12) and the settings ------------------------------------------------------
 
-def test_awake_is_proven_only_by_identity_routing_and_the_public_record():
-    cfg = dict(CFG, zone="Z1", origin_name="origin.app.testrobin.ai")
-    clients, app, _ = world(dns=Route53(a="172.31.5.6"))
-    assert once(clients, app, cfg)["awake"] == {"identity": True, "routing": True, "ready": True, "proven": True}
-    clients, app, _ = world(dns=Route53(a="172.31.9.9"))
-    assert once(clients, app, cfg)["awake"]["proven"] is False
-    clients, app, _ = world(ecs=ECS(tasks=[task(td=TD[:-2] + "55")]))
-    assert once(clients, app, CFG)["awake"] == {"identity": False, "routing": None, "ready": True, "proven": False}
-    clients, app, _ = world(app=App(ready=False))
-    assert once(clients, app, CFG)["awake"]["ready"] is False
+def test_awake_is_not_proven_before_the_origin_name_exists():
+    clients, app, cfg = world()
+    assert once(clients, app, cfg)["awake"] == {
+        "identity": True, "routing": None, "public_ready": True, "proven": False,
+        "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
+    clients, app, cfg = world(ecs=ECS(tasks=[task(td=TD[:-2] + "55")]))
+    assert once(clients, app, cfg)["awake"]["identity"] is False
+    clients, app, cfg = world(app=App(ready=False))
+    assert once(clients, app, cfg)["awake"]["public_ready"] is False
 
 
 def test_the_settings_are_required_and_the_app_address_is_https():
     env = {"LIFECYCLE_TABLE": "t", "ECS_CLUSTER": "c", "ECS_SERVICE": "s", "APP_URL": "https://app.testrobin.ai/",
            "CONTROL_CREDENTIAL_PARAM": "/p"}
-    assert rec.config(env)["app_url"] == "https://app.testrobin.ai" and rec.config(env)["origin_name"] is None
-    for broken in ({k: v for k, v in env.items() if k != "ECS_SERVICE"}, dict(env, APP_URL="http://app.testrobin.ai"),
-                   dict(env, ORIGIN_ZONE_ID="Z1")):
+    assert rec.config(env)["app_url"] == "https://app.testrobin.ai"
+    for broken in ({k: v for k, v in env.items() if k != "ECS_SERVICE"}, dict(env, APP_URL="http://app.testrobin.ai")):
         with pytest.raises(RuntimeError):
             rec.config(broken)
 
