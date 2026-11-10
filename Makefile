@@ -105,6 +105,12 @@ exec-role-policy:
 setup-lifecycle:
 	bash deploy/aws/setup-lifecycle.sh $(ARGS)
 
+# REQ-594 phase 2 step 3: the wake function behind /_wake*, a read-only preview in dry run (deploy/aws/setup-wake.sh;
+# the wake plan). Then make setup-edge routes /_wake* to it. Safe to repeat.
+# ARGS=--status reads only; the way back: make setup-wake ARGS=--remove (the route goes first).
+setup-wake:
+	bash deploy/aws/setup-wake.sh $(ARGS)
+
 # REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
 # service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
 # changed. ARGS=--cleanup removes what an interrupted run left behind.
