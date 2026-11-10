@@ -5,6 +5,9 @@ import pytest
 
 from backend import auth_local, demo
 from backend.tests.test_req598_demo import MAIN_APP, _Session, call, token
+# REQ-612: the demo's login belongs to a registered visitor, or the guard answers 401 "session ended". This
+# autouse fixture registers the visitor that token() names, here as in the demo's own tests.
+from backend.tests.test_req598_demo import the_visitor  # noqa: F401
 
 
 HASH_STAND_IN = "SOME_HASH"  # a stored hash as the user row would carry it; it must never be returned
