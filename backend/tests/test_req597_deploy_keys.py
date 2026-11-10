@@ -53,7 +53,9 @@ elif cmd == "elbv2 describe-load-balancers":
     print("subnet-a\tsubnet-b" if "SubnetId" in (arg("--query") or "") else "testrobin-alb-1.us-east-2.elb.amazonaws.com")
 elif cmd == "ec2 describe-security-groups": print("sg-task")
 elif cmd == "elbv2 describe-target-groups": print("arn:tg")
-elif cmd == "ecs describe-services": print("ACTIVE")
+elif cmd == "ecs describe-services":   # the deploy guard's JSON read (no running task, REQ-594), then the update's
+    print(json.dumps({"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": []})
+          if arg("--output") == "json" else "ACTIVE")
 elif cmd == "iam put-role-policy":
     with open(os.path.join(D, "policy.json"), "w") as f: f.write(arg("--policy-document"))
 elif cmd == "iam get-role-policy":
