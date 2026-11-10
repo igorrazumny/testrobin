@@ -24,7 +24,7 @@ export default function SiteFooter() {
               key={l.href}
               href={l.href}
               className="site-footer-link"
-              {...(l.href.startsWith("https://") ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+              {...(l.href.startsWith("https://app.") ? { target: "_blank", rel: "noopener noreferrer" } : {})}
             >
               {l.label}
             </a>
