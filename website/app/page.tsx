@@ -69,7 +69,7 @@ export default function Home() {
             tamper-evident evidence report as a PDF.
           </p>
           <div className="cta">
-            <a href="https://app.testrobin.ai/demo" className="button">
+            <a href="https://app.testrobin.ai/demo" className="button" target="_blank" rel="noopener noreferrer">
               Live demo &rarr;
             </a>
             <a href="/architecture/" className="button">
@@ -81,7 +81,7 @@ export default function Home() {
 
       <section id="where-we-are" className="site-wrap home-detail">
         <h2>Where we are</h2>
-        <p>Live and operational: try it at <a href="https://testrobin.ai/demo">testrobin.ai/demo</a></p>
+        <p>Live and operational: try it at <a href="https://testrobin.ai/demo" target="_blank" rel="noopener noreferrer">testrobin.ai/demo</a></p>
       </section>
 
       <HomeCards cards={features} />

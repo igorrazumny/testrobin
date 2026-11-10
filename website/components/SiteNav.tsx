@@ -37,7 +37,7 @@ export default function SiteNav() {
           ))}
         </nav>
         <div className="masthead-entry">
-          <a href="https://app.testrobin.ai" className="login-button">
+          <a href="https://app.testrobin.ai" className="login-button" target="_blank" rel="noopener noreferrer">
             Log in
           </a>
         </div>

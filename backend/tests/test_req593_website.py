@@ -169,7 +169,7 @@ def test_no_public_page_shows_the_app_state_or_contacts_the_app():
         src = path.read_text(encoding="utf-8")
         assert "_wake/status" not in src and "app-state" not in src and "AppState" not in src, path
     arch = _read("public/architecture/index.html")
-    assert '<div class="masthead-entry"><a href="https://app.testrobin.ai" class="login-button">Log in</a></div>' in arch
+    assert '<div class="masthead-entry"><a href="https://app.testrobin.ai" class="login-button" target="_blank" rel="noopener noreferrer">Log in</a></div>' in arch
 
 
 # --- the look (REQ-593 Look clause, 2026-10-20); computed styles and edges: TC-REQ-593-12 ---
@@ -220,7 +220,8 @@ def test_the_architecture_page_carries_the_sites_masthead_and_footer():
     footer = arch.split('<footer class="footer">', 1)[1].split("</footer>", 1)[0]
     assert "documentation" not in (masthead + footer).lower()
     for href in ("/", "/architecture/", "/contact/", "https://app.testrobin.ai"):
-        assert f'<a href="{href}" class="site-footer-link">' in footer, href
+        new_tab = ' target="_blank" rel="noopener noreferrer"' if href.startswith("https://") else ""
+        assert f'<a href="{href}" class="site-footer-link"{new_tab}>' in footer, href
     assert '<h1 class="page-title">Architecture reference</h1>' in arch
     # No logo opens the app: the only TestRobin logos are the masthead's (Home) and the footer's.
     assert "pd-logo" not in arch and arch.count('alt="TestRobin"') == 2
@@ -473,7 +474,7 @@ def test_the_hero_shows_live_demo_and_see_the_architecture_as_on_glasshood_ai():
     page = _read("app/page.tsx")
     start = page.index('<section className="hero">')
     hero = page[start:page.index("</section>", start)]
-    buttons = re.findall(r'<a href="([^"]+)" className="button">\s*([^<]+?)\s*</a>', hero)
+    buttons = re.findall(r'<a href="([^"]+)" className="button"(?: target="_blank" rel="noopener noreferrer")?>\s*([^<]+?)\s*</a>', hero)
     assert buttons == [("https://app.testrobin.ai/demo", "Live demo &rarr;"), ("/architecture/", "See the architecture &rarr;")]
     assert "Log in" not in hero
     nav = _read("components/SiteNav.tsx")
@@ -551,7 +552,7 @@ def test_home_shows_the_decks_status_heading_and_pain():
     page = _read("app/page.tsx")
     section = re.search(r'<section id="where-we-are" className="site-wrap home-detail">(.*?)</section>', page, re.S).group(1)
     assert "<h2>Where we are</h2>" in section and _STATUS in _plain(section)
-    assert '<a href="https://testrobin.ai/demo">testrobin.ai/demo</a>' in section
+    assert '<a href="https://testrobin.ai/demo" target="_blank" rel="noopener noreferrer">testrobin.ai/demo</a>' in section
     assert page.index('id="where-we-are"') < page.index("<HomeCards cards={features} />")
     assert "AI test execution with evidence captured as it runs" in _plain(
         page[page.index("<h1"):page.index("</h1>")].replace('{" "}', " "))
@@ -577,3 +578,27 @@ def test_sections_are_visible_on_load():
     block = site_css.split(".pd-hidden-until-reveal {", 1)[1].split("}", 1)[0]
     assert "display: block" in block and "display: none" not in block
     assert ".pd-hidden-until-reveal{display:block}" in arch_css and ".pd-hidden-until-reveal{display:none}" not in arch_css
+
+
+def test_app_links_open_a_new_tab_and_site_links_do_not():
+    """REQ-593, amended 2026-11-10: links into the app open a new tab with no opener; site links do not."""
+    app = re.compile(r'^https://(app\.testrobin\.ai|testrobin\.ai/demo)')
+    sources = {
+        "SiteNav.tsx": _read("components/SiteNav.tsx"),
+        "page.tsx": _read("app/page.tsx"),
+        "architecture": _read("public/architecture/index.html"),
+    }
+    seen = 0
+    for name, text in sources.items():
+        for tag in re.findall(r"<a\s[^>]*>", text):
+            m = re.search(r'href="([^"]*)"', tag)
+            if not m:
+                continue
+            if app.match(m.group(1)):
+                seen += 1
+                assert 'target="_blank"' in tag and 'rel="noopener noreferrer"' in tag, (name, tag)
+            elif m.group(1).startswith(("/", "#")):
+                assert " target=" not in tag, (name, tag)
+    assert seen >= 6
+    footer = _read("components/SiteFooter.tsx")
+    assert '{...(l.href.startsWith("https://") ? { target: "_blank", rel: "noopener noreferrer" } : {})}' in footer

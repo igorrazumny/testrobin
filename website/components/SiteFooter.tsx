@@ -20,7 +20,12 @@ export default function SiteFooter() {
         </div>
         <nav className="site-footer-links" aria-label="Footer">
           {links.map((l) => (
-            <a key={l.href} href={l.href} className="site-footer-link">
+            <a
+              key={l.href}
+              href={l.href}
+              className="site-footer-link"
+              {...(l.href.startsWith("https://") ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+            >
               {l.label}
             </a>
           ))}
