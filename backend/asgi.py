@@ -16,9 +16,9 @@ except the load balancer's health checks from inside the VPC. Every other reques
 
 The routing logic + its tests live in backend.arch_subdomain, backend.mcp_server,
 backend.a2a_server, backend.login_guard and backend.demo (main.py is at the 1500-line
-file-size cap, and is not importable under test). The container entrypoint (Dockerfile CMD) points
-uvicorn at `backend.asgi:app`. For testrobin.ai (and any non-architecture host) every other
-request is a pure pass-through — identical to backend.main:app.
+file-size cap, and is not importable under test). The container entrypoint (Dockerfile CMD) is
+backend.serve, which serves this `app` (REQ-594 phase 2). For testrobin.ai (and any non-architecture
+host) every other request is a pure pass-through — identical to backend.main:app.
 """
 from pathlib import Path
 

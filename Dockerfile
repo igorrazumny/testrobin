@@ -72,4 +72,6 @@ ENV PYTHONIOENCODING=utf-8
 
 EXPOSE 8080
 
-CMD ["python", "-u", "-m", "uvicorn", "backend.asgi:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1", "--log-level", "info"]
+# REQ-594 phase 2 step 2: one process serves the app on 8080 and, once a certificate is configured, on TLS
+# at 8443, after waiting for a resuming database (backend/serve.py). Still a single worker, as before.
+CMD ["python", "-u", "-m", "backend.serve"]
