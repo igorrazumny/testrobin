@@ -413,3 +413,27 @@ def test_the_settings_are_required_and_the_app_address_is_https():
 def test_the_record_round_trips_through_dynamodb_types():
     value = {"a": 1, "b": 2.5, "c": "x", "d": True, "e": None, "f": [1, {"g": False}], "h": {}}
     assert rec.plain(rec.typed(value)) == value
+
+
+def test_the_record_keeps_the_apps_protection_block_only_as_a_mapping():
+    """The record keeps the app's own view of its task
+    protection under app.protection, next to ECS's reading of it, only when quiescence carries a mapping. Any other
+    value, no such key, or no answer keeps None, and the stored record reads back equal to the one returned."""
+    block = {"mode": "observe", "protected": True, "left_seconds": 2999, "maybe_on": False, "admissions": 1,
+             "last": {"call": "enable", "outcome": "confirmed", "at": NOW - 61.25}, "unconfirmed_starts": 0,
+             "unclear_clears": 1, "unclear_clear_at": NOW - 600.5}
+    absent = object()
+    cases = [({"mode": "off"}, {"mode": "off"}), (block, block), ({}, {}), (absent, None), (None, None),
+             ("off", None), (["mode", "off"], None), (True, None), (0, None)]
+    for given, kept in cases:
+        app = App()
+        status, body = app.answers["quiescence"]
+        app.answers["quiescence"] = (status, body if given is absent else {**body, "protection": given})
+        clients, _, cfg = world(ecs=ECS(protected=(TASK,)), app=app)
+        record = once(clients, app, cfg)
+        assert record["observed"]["app"]["protection"] == kept, given
+        assert record["observed"]["tasks"][0]["protected"] is True, given   # ECS's own reading, beside it
+        stored = rec.plain(clients["dynamodb"].writes[-1]["ExpressionAttributeValues"][":d"])
+        assert stored == {k: v for k, v in record.items() if k != "stored"}, given
+    clients, app, cfg = world(app=App(status=404))                       # the control path does not answer
+    assert once(clients, app, cfg)["observed"]["app"]["protection"] is None
