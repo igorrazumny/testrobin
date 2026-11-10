@@ -42,12 +42,21 @@ class Strict:
 
 
 class Dynamo(Strict):
-    def __init__(self, item=None, fail=False):
+    """The lifecycle item and the operators' dry-run item (operator plan, section 10); any other key fails the test."""
+    def __init__(self, item=None, fail=False, intents=None, intents_fail=False):
         super().__init__("dynamodb")
         self.item, self.fail, self.writes = item, fail, []
+        self.intents, self.intents_fail, self.reads = intents, intents_fail, []
 
     def get_item(self, **kw):
-        assert kw == {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "ConsistentRead": True}
+        key = kw.get("Key")
+        assert kw == {"TableName": "testrobin-lifecycle", "Key": key, "ConsistentRead": True}
+        assert key in ({"pk": {"S": "app"}}, {"pk": {"S": "intent#dry-run"}}), key
+        self.reads.append(key["pk"]["S"])
+        if key["pk"]["S"] == "intent#dry-run":
+            if self.intents_fail:
+                raise ConnectionError("down")
+            return {"Item": self.intents} if self.intents else {}
         if self.fail:
             raise ConnectionError("down")
         return {"Item": self.item} if self.item else {}
@@ -144,8 +153,24 @@ class App:
         return Response(status, body)
 
 
-def world(item=None, ecs=None, ssm=None, app=None):
-    clients = {"dynamodb": item if isinstance(item, Dynamo) else Dynamo(item), "ecs": ecs or ECS(), "ssm": ssm or SSM()}
+def operator(kind, seq=1, at=NOW - 30, force=False, until=None, hold_until=None, item_seq=None):
+    """The operators' dry-run item as the commands write it (operator plan, sections 1 and 3): the last intent, the
+    item's sequence, and a hold's end in force."""
+    op = {"kind": kind, "seq": seq, "at": at, "by": "arn:aws:iam::123456789012:user/operator", "id": "c0ffee01"}
+    if kind == "sleep":
+        op["force"] = force
+    if kind == "hold":
+        op["until"] = at + 3600 if until is None else until
+        hold_until = op["until"] if hold_until is None else hold_until
+    item = {"pk": {"S": "intent#dry-run"}, "seq": rec.typed(item_seq or seq), "op": rec.typed(op)}
+    if hold_until is not None:
+        item["hold_until"] = rec.typed(hold_until)
+    return item
+
+
+def world(item=None, ecs=None, ssm=None, app=None, intents=None):
+    db = item if isinstance(item, Dynamo) else Dynamo(item, intents=intents)
+    clients = {"dynamodb": db, "ecs": ecs or ECS(), "ssm": ssm or SSM()}
     return clients, (app or App()), CFG
 
 
@@ -204,10 +229,21 @@ def test_quiescent_with_no_hold_it_would_sleep():
 
 
 def test_a_hold_keeps_the_app_awake():
-    clients, app, cfg = world(item={"pk": {"S": "app"}, "hold_until": {"N": str(int(NOW) + 3600)}},
-                              app=App(quiescent=True, idle=9000))
+    clients, app, cfg = world(intents=operator("hold", until=NOW + 3600), app=App(quiescent=True, idle=9000))
     record = once(clients, app, cfg)
     assert record["would"] == "nothing" and "hold" in record["why"]
+
+
+def test_the_lifecycle_items_old_hold_and_pending_wake_are_not_read_any_more():
+    """The design's revision 7: the hold and a pending wake live in the intent items only, so no version reads two
+    sources."""
+    old = {"pk": {"S": "app"}, "hold_until": {"N": str(int(NOW) + 3600)}, "wake_pending": {"BOOL": True}}
+    clients, app, cfg = world(item=old, ecs=ECS(desired=0, tasks=[]))
+    assert once(clients, app, cfg)["would"] == "nothing"
+    clients, app, cfg = world(item=old, app=App(quiescent=True, idle=9000))
+    assert once(clients, app, cfg)["would"] == "sleep"
+    source = (ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py").read_text()
+    assert "wake_pending" not in source and 'item.get("hold_until")' not in source
 
 
 def test_unknown_is_never_idle_and_igor_is_emailed_once_per_incident():
@@ -245,18 +281,17 @@ def test_a_timeout_and_a_malformed_answer_are_unknown_too():
 
 
 def test_asleep_it_asks_the_app_nothing_and_wakes_only_for_a_pending_wake():
-    for item, would in ((None, "nothing"), ({"pk": {"S": "app"}, "wake_pending": {"BOOL": True}}, "wake"),
-                        ({"pk": {"S": "app"}, "hold_until": {"N": str(int(NOW) + 60)}}, "wake")):
-        clients, app, cfg = world(item=item, ecs=ECS(desired=0, tasks=[]))
+    for intents, would in ((None, "nothing"), (operator("wake"), "wake"), (operator("hold", until=NOW + 60), "wake")):
+        clients, app, cfg = world(intents=intents, ecs=ECS(desired=0, tasks=[]))
         assert once(clients, app, cfg)["would"] == would
         assert app.requests == [] and clients["ssm"].calls == []   # readiness never asked of a stopped app
 
 
 def test_asleep_needs_no_task_at_all_and_nothing_pending():
     """A pending count, or a task listed that is not running yet, is not asleep, so no wake."""
-    wake = {"pk": {"S": "app"}, "wake_pending": {"BOOL": True}}
+    wake = operator("wake")
     for ecs in (ECS(desired=0, tasks=[], pending=1), ECS(desired=0, tasks=[task(status="PENDING")])):
-        clients, app, cfg = world(item=wake, ecs=ecs)
+        clients, app, cfg = world(intents=wake, ecs=ecs)
         record = once(clients, app, cfg)
         assert record["would"] == "nothing" and "starting or stopping" in record["why"], record["why"]
         assert app.requests == []
@@ -310,7 +345,7 @@ def test_a_pending_task_or_another_revision_decides_nothing():
 
 
 def test_failed_partial_or_contradicting_reads_decide_nothing():
-    wake = {"pk": {"S": "app"}, "wake_pending": {"BOOL": True}}
+    wake = operator("wake")
     cases = [ECS(fail=True),                                                  # the call itself fails
              ECS(protection_failures=(TASK,)),                                # MISSING protection is not "unprotected"
              ECS(unprotected_missing=True),                                   # a task without any protection entry
@@ -319,7 +354,7 @@ def test_failed_partial_or_contradicting_reads_decide_nothing():
              ECS(tasks=[task(arn=f"{TASK}{i}") for i in range(11)]),          # more than one protection read covers
              ECS(running=2)]                                                  # the counts disagree
     for ecs in cases:
-        clients, app, cfg = world(item=wake, ecs=ecs, app=App(quiescent=True, idle=9000))
+        clients, app, cfg = world(intents=wake, ecs=ecs, app=App(quiescent=True, idle=9000))
         record = once(clients, app, cfg)
         assert record["would"] == "nothing" and "ECS could not be read" in record["why"], record["why"]
         assert record["awake"] is None and app.requests == []

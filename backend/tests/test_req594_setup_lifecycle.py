@@ -69,6 +69,12 @@ elif cmd == "dynamodb describe-table":
     if not state.get("table"): gone("ResourceNotFoundException")
     print("ACTIVE")
 elif cmd == "dynamodb create-table": state["table"] = True; save()
+elif cmd == "dynamodb describe-time-to-live":   # FAKE_TTL: the answer before this setup turns it on
+    if os.environ.get("FAKE_TTL_FAIL"): gone("AccessDeniedException")
+    print(state.get("ttl") or os.environ.get("FAKE_TTL", "DISABLED\tNone"))
+elif cmd == "dynamodb update-time-to-live":
+    assert arg("--time-to-live-specification") == "Enabled=true,AttributeName=expires", a
+    if not os.environ.get("FAKE_TTL_STUCK"): state["ttl"] = "ENABLING\texpires"; save()
 elif cmd == "dynamodb get-item": print(json.dumps({"Item": state["item"]}) if state.get("item") else "{}")
 elif cmd == "iam get-role":
     if not state.get("role"): gone("NoSuchEntity")
@@ -127,7 +133,7 @@ else: gone("unexpected aws call: " + cmd)
 '''
 
 READS = {"sts get-caller-identity", "dynamodb describe-table", "lambda get-function-configuration",
-         "events describe-rule", "ssm get-parameter", "dynamodb get-item"}
+         "events describe-rule", "ssm get-parameter", "dynamodb get-item", "dynamodb describe-time-to-live"}
 
 
 def make_fake(folder):
@@ -206,7 +212,8 @@ def test_the_role_may_read_and_write_only_its_own_item(fake):
     assert all(s["Effect"] == "Allow" for s in statements.values())
     table = f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
     assert statements["ReadOwnItem"]["Resource"] == statements["WriteOwnRecord"]["Resource"] == table
-    assert statements["ReadOwnItem"]["Condition"]["ForAllValues:StringEquals"] == {"dynamodb:LeadingKeys": ["app"]}
+    assert statements["ReadOwnItem"]["Condition"]["ForAllValues:StringEquals"] == {
+        "dynamodb:LeadingKeys": ["app", "intent#dry-run"]}   # the operators' dry-run item, never the live one
     assert statements["WriteOwnRecord"]["Condition"]["ForAllValues:StringEquals"] == {
         "dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]}
     assert statements["ReadService"]["Resource"] == f"arn:aws:ecs:us-east-2:{ACCOUNT}:service/testrobin/testrobin"
@@ -228,6 +235,40 @@ def test_the_simulator_proves_the_item_record_and_credential_boundary(fake):
                                               sort_keys=True)) in actions
     assert ("dynamodb:GetItem", json.dumps({"dynamodb:LeadingKeys": ["other"]}, sort_keys=True)) in actions
     assert {"dynamodb:PutItem", "ecs:UpdateService", "kms:Decrypt", "ssm:GetParameter"} <= {a for a, _ in actions}
+    # the operators' items (operator plan, section 10): the dry-run one is read, the live one never, and neither written
+    for action, ctx in (("dynamodb:GetItem", {"dynamodb:LeadingKeys": ["intent#dry-run"]}),
+                        ("dynamodb:GetItem", {"dynamodb:LeadingKeys": ["intent#live"]}),
+                        ("dynamodb:UpdateItem", {"dynamodb:Attributes": ["op"], "dynamodb:LeadingKeys": ["intent#dry-run"]})):
+        assert (action, json.dumps(ctx, sort_keys=True)) in actions, (action, ctx)
+
+
+def test_the_tables_time_to_live_is_turned_on_once_on_expires(fake):
+    """A receipt's end deletes it only with the table's time
+    to live on, so the setup turns it on, reads it back, and a second run leaves it as it is."""
+    r = run(fake)
+    assert r.returncode == 0 and "turned on (ENABLING)" in r.stdout, r.stderr
+    made = names(calls(fake))
+    assert made.count("dynamodb update-time-to-live") == 1
+    assert made.index("dynamodb update-time-to-live") < made.index("iam put-role-policy")
+    before = len(calls(fake))
+    r = run(fake)
+    assert r.returncode == 0 and "on (ENABLING)" in r.stdout
+    assert "dynamodb update-time-to-live" not in names(calls(fake)[before:])
+
+
+@pytest.mark.parametrize("env, said", [
+    (dict(FAKE_TTL="ENABLED\tvalid_until"), "is on valid_until, not expires; nothing was changed"),
+    (dict(FAKE_TTL="DISABLING\texpires"), "time to live is DISABLING: run this again once it has settled"),
+    (dict(FAKE_TTL_FAIL="1"), "could not read the table's time to live"),
+    (dict(FAKE_TTL_STUCK="1"), "did not turn on (DISABLED)"),
+])
+def test_a_time_to_live_set_elsewhere_settling_or_unread_stops_before_the_role(fake, env, said):
+    r = run(fake, **env)
+    assert r.returncode != 0 and said in r.stderr, r.stderr
+    made = names(calls(fake))
+    assert "iam create-role" not in made and "lambda create-function" not in made
+    if "FAKE_TTL" in env:
+        assert "dynamodb update-time-to-live" not in made
 
 
 def test_a_policy_that_reads_back_different_stops_before_the_function(fake):
@@ -340,6 +381,7 @@ def test_status_only_reads(fake):
     before = len(calls(fake))
     r = run(fake, "--status")
     assert r.returncode == 0 and "would: nothing" in r.stdout and "credential: present" in r.stdout
+    assert "time to live: ENABLING expires" in r.stdout
     assert set(names(calls(fake)[before:])) <= READS
 
 

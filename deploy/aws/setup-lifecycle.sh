@@ -3,9 +3,11 @@
 # (the step 3 design, sections 2, 3 and 6; deploy/aws/lifecycle/reconciler.py).
 #   (no argument)  sets it up; safe to repeat. The controller's credential in SSM, made once and never
 #                  replaced (through a file, never on a command line); the lifecycle table (DynamoDB, on
-#                  demand, key pk); the function's role, which may read the ECS service and its tasks, the
-#                  credential and the item "app", and write only that item's dry_run record (read back, then
-#                  proved with IAM's simulator); the function (Python 3.13, arm64, 30 s) and its schedule,
+#                  demand, key pk) with its time to live on the attribute "expires", which ends the operator
+#                  commands' receipts after a day (the operator plan, section 3); the
+#                  function's role, which may read the ECS service and its tasks, the credential, the item "app"
+#                  and the operators' dry-run item "intent#dry-run", and write only the dry_run record of "app"
+#                  (read back, then proved with IAM's simulator); the function (Python 3.13, arm64, 30 s) and its schedule,
 #                  every minute; then one run, checked, and its record shown. In
 #                  dry run the function changes nothing but the item's dry_run attribute, so nothing users
 #                  reach changes. The app gets the credential at its next deploy (deploy-fargate.sh), which
@@ -22,6 +24,7 @@ CLUSTER=testrobin
 SERVICE=testrobin
 APP_URL=https://app.testrobin.ai
 CREDENTIAL_PARAM=/testrobin/CONTROL_SECRET
+TTL_ATTRIBUTE=expires        # the table's time to live: a receipt holds its end here (operator plan, section 3)
 RETENTION=14                 # days of the function's log
 TRIES="${LIFECYCLE_TRIES:-12}"   # a new role takes a few seconds before Lambda may assume it
 PAUSE="${LIFECYCLE_PAUSE:-5}"    # seconds between those tries
@@ -60,8 +63,12 @@ if "dry_run" not in item:
     print("  (no dry run recorded yet)"); sys.exit(0)
 d = plain(item["dry_run"])
 print("  at:", datetime.datetime.fromtimestamp(d["at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"))
-for key in ("would", "why", "email_igor", "awake"):
-    print(f"  {key}:", json.dumps(d.get(key)) if key == "awake" else d.get(key))' "$HERE/lifecycle"
+for key in ("would", "why", "email_igor", "awake", "pending", "marks"):
+    print(f"  {key}:", json.dumps(d.get(key)) if key in ("awake", "pending", "marks") else d.get(key))' "$HERE/lifecycle"
+}
+ttl() {  # "<status> <attribute>" of the table's time to live
+  aws dynamodb describe-time-to-live --table-name "$NAME" --region "$REGION" \
+    --query 'TimeToLiveDescription.[TimeToLiveStatus,AttributeName]' --output text
 }
 latest() {
   aws dynamodb get-item --table-name "$NAME" --region "$REGION" --key '{"pk": {"S": "app"}}' --consistent-read \
@@ -70,6 +77,7 @@ latest() {
 
 if [ "$MODE" = status ]; then
   echo "table:      $(aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text 2>/dev/null || echo missing)"
+  echo "time to live: $(ttl 2>/dev/null | tr '\t' ' ' || echo unreadable)"
   echo "function:   $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
   echo "schedule:   $(aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
   echo "credential: $(exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" && echo present || echo missing)"
@@ -154,6 +162,27 @@ else
   echo "created"
 fi
 
+# The operator commands' receipts end after a day by the table's time to live: a timestamp alone deletes nothing. A time to live on another attribute
+# was set elsewhere and is never changed here.
+echo "### the table's time to live, on ${TTL_ATTRIBUTE} ###"
+TTL_NOW=$(ttl) || die "could not read the table's time to live"
+read -r TTL_STATUS TTL_NAME <<< "$TTL_NOW"
+case "${TTL_STATUS:-}" in
+  ENABLED|ENABLING)
+    [ "${TTL_NAME:-}" = "$TTL_ATTRIBUTE" ] \
+      || die "the table's time to live is on ${TTL_NAME:-another attribute}, not ${TTL_ATTRIBUTE}; nothing was changed: check it"
+    echo "on (${TTL_STATUS})" ;;
+  DISABLED)
+    aws dynamodb update-time-to-live --table-name "$NAME" --region "$REGION" \
+      --time-to-live-specification "Enabled=true,AttributeName=${TTL_ATTRIBUTE}" >/dev/null
+    TTL_NOW=$(ttl) || die "could not read the table's time to live back"
+    read -r TTL_STATUS TTL_NAME <<< "$TTL_NOW"
+    case "${TTL_STATUS:-}" in ENABLED|ENABLING) ;; *) die "the table's time to live did not turn on (${TTL_STATUS:-no answer})" ;; esac
+    [ "${TTL_NAME:-}" = "$TTL_ATTRIBUTE" ] || die "the table's time to live is on ${TTL_NAME:-no attribute}, not ${TTL_ATTRIBUTE}"
+    echo "turned on (${TTL_STATUS})" ;;
+  *) die "the table's time to live is ${TTL_STATUS:-unreadable}: run this again once it has settled" ;;
+esac
+
 echo "### the function's role (${NAME}) ###"
 cat > "$WORK/trust.json" <<JSON
 {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"},
@@ -162,7 +191,7 @@ JSON
 cat > "$WORK/policy.json" <<JSON
 {"Version": "2012-10-17", "Statement": [
   {"Sid": "ReadOwnItem", "Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "${TABLE_ARN}",
-   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"]},
+   "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app", "intent#dry-run"]},
                  "Null": {"dynamodb:LeadingKeys": "false"}}},
   {"Sid": "WriteOwnRecord", "Effect": "Allow", "Action": "dynamodb:UpdateItem", "Resource": "${TABLE_ARN}",
    "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "dry_run"]},
@@ -221,7 +250,10 @@ VIA="kms:ViaService=ssm.${REGION}.amazonaws.com"
 proved=no
 for _ in $(seq 1 "$TRIES"); do
   if allows dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" \
+     && allows dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[intent#dry-run]" \
+     && denies dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[intent#live]" \
      && denies dynamodb:GetItem "$TABLE_ARN" "dynamodb:LeadingKeys=[other]" \
+     && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[intent#dry-run]" "dynamodb:Attributes=[op]" \
      && allows dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[state]" \
      && denies dynamodb:UpdateItem "$TABLE_ARN" "dynamodb:LeadingKeys=[app]" "dynamodb:Attributes=[dry_run,state]" \
@@ -237,7 +269,7 @@ for _ in $(seq 1 "$TRIES"); do
   sleep "$PAUSE"
 done
 [ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own item, record and credential"
-echo "the role reads its own item, writes only its dry_run record, reads only its credential: proved with IAM's simulator"
+echo "the role reads its own item and the operators' dry-run item, writes only its dry_run record, reads only its credential: proved with IAM's simulator"
 
 echo "### the function (${NAME}) ###"
 python3 -I -m zipfile -c "$WORK/reconciler.zip" "$HERE/lifecycle/reconciler.py"

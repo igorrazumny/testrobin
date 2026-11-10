@@ -28,10 +28,20 @@ selects; otherwise every task-based decision is nothing (a pending count without
 a pending task, or a task of another revision, is a snapshot that disagrees with itself). "Asleep" likewise
 needs no task at all and nothing pending.
 
+The operators' intents (the operator plan, revision 4, sections 1 to 5 and 10) live in
+their own item. In step 3 the operator commands write `intent#dry-run`, and this dry run reads it: the last operator
+intent (`op`: its kind, wake, hold or sleep, its sequence `seq`, its time `at` from the operator's machine, the
+caller's ARN `by`, the command's `id`, whether a sleep may end work `force`, and a hold's end `until`), the sequence
+of the item, and the hold in force (`hold_until`). The lifecycle item `app` keeps neither a hold nor a pending wake
+any more (the design, revision 7). The dry run resolves the intents in its own record only: it keeps its mark
+(`marks.op_handled`) there, moves it for what it would resolve as done, refused or expired, and keeps an intent it
+would start, or one that waits, pending, since it starts nothing; a sleep then expires. It never reads `intent#live`.
+
 It runs in AWS Lambda (Python 3.13) every minute; the runtime provides boto3, which only handler() imports.
 run() takes its clients as arguments, so the tests drive it with stand-ins.
 """
 import json
+import math
 import os
 import re
 import time
@@ -44,6 +54,11 @@ HTTP_TIMEOUT = 5.0                # seconds for one of the app's answers, at mos
 USER_AGENT = "TestRobin-lifecycle/1 (REQ-594)"   # the firewall refuses a request without a User-Agent
 CONTROL_HEADER = "X-TestRobin-Control"
 KEY = {"pk": {"S": "app"}}
+INTENT_KEY = {"pk": {"S": "intent#dry-run"}}           # the operators' item in step 3 (operator plan, section 10)
+OP_KINDS = ("wake", "hold", "sleep")
+SLEEP_VALID_SECONDS = {True: 2 * 60, False: 10 * 60}   # a forced sleep 2 minutes, an unforced one 10 (section 3)
+AHEAD_SECONDS = 60                                     # an intent further ahead of this clock is invalid (section 3)
+RESOLVED_KEPT = 20                                     # the record keeps the last 20 resolutions (section 2)
 SETTINGS = {  # the Lambda's environment, set by the setup script; a missing one stops the run (no silent default)
     "table": "LIFECYCLE_TABLE", "cluster": "ECS_CLUSTER", "service": "ECS_SERVICE", "app_url": "APP_URL",
     "credential_param": "CONTROL_CREDENTIAL_PARAM"}
@@ -111,6 +126,39 @@ def read_item(ddb, cfg):
         return {"present": True, **{k: plain(v) for k, v in item.items() if k != "pk"}}
     except Exception as exc:  # noqa: BLE001 - any failure to read is reported by its type
         return {"error": type(exc).__name__}
+
+
+def _whole(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _time(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def read_intents(ddb, cfg):
+    """The operators' dry-run item: {"seq", "op", "hold_until"}, a sequence of 0 when there is none, or {"error"}.
+    A value of another shape is a failed read too, never an intent (operator plan, section 10)."""
+    try:
+        item = ddb.get_item(TableName=cfg["table"], Key=INTENT_KEY, ConsistentRead=True).get("Item")
+        if not item:
+            return {"seq": 0, "op": None, "hold_until": None}
+        raw = {k: plain(v) for k, v in item.items() if k != "pk"}
+    except Exception as exc:  # noqa: BLE001 - any failure to read is reported by its type
+        return {"error": type(exc).__name__}
+    seq, op, until = raw.get("seq"), raw.get("op"), raw.get("hold_until")
+    if not _whole(seq) or seq < 1:
+        return {"error": "Malformed: seq"}
+    if until is not None and not _time(until):
+        return {"error": "Malformed: hold_until"}
+    if not (isinstance(op, dict) and op.get("kind") in OP_KINDS and _whole(op.get("seq")) and 1 <= op["seq"] <= seq
+            and _time(op.get("at")) and isinstance(op.get("id"), str) and isinstance(op.get("by"), str)):
+        return {"error": "Malformed: op"}
+    if op["kind"] == "sleep" and not isinstance(op.get("force"), bool):
+        return {"error": "Malformed: op.force"}
+    if op["kind"] == "hold" and not _time(op.get("until")):
+        return {"error": "Malformed: op.until"}
+    return {"seq": seq, "op": op, "hold_until": until}
 
 
 def _address(task):
@@ -227,8 +275,8 @@ def read_app(ssm, http, cfg, tasks, deadline):
 
 def observe(clients, cfg, deadline, http):
     service, tasks = read_ecs(clients["ecs"], cfg)
-    return {"item": read_item(clients["dynamodb"], cfg), "service": service, "tasks": tasks,
-            "app": read_app(clients["ssm"], http, cfg, tasks, deadline)}
+    return {"item": read_item(clients["dynamodb"], cfg), "intents": read_intents(clients["dynamodb"], cfg),
+            "service": service, "tasks": tasks, "app": read_app(clients["ssm"], http, cfg, tasks, deadline)}
 
 
 # --- what it would do ----------------------------------------------------------------------------------
@@ -305,46 +353,139 @@ def incident(obs, previous, now):
     return since, carried[1] or email, email
 
 
-def decide(obs, now):
-    """{"would", "why"}: the one step towards the intended state it would take now, and why."""
-    item, service, app = obs["item"], obs["service"], obs["app"]
-    if item.get("error"):
-        return {"would": "nothing", "why": f"the lifecycle item could not be read ({item['error']})"}
+def _when(t):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(t))
+    except (OverflowError, OSError, ValueError):
+        return f"{t:.0f}"
+
+
+def _named(work):
+    return ", ".join(f"{k} {json.dumps(v)}" for k, v in sorted(work.items()))
+
+
+def _timed(op, now):
+    """(outcome, why) when time alone resolves the intent, else None: further ahead than this clock allows is refused,
+    and a sleep past its validity expires (operator plan, section 3), in any state."""
+    ahead = op["at"] - now
+    if ahead > AHEAD_SECONDS:
+        return "refused", f"its time is {ahead:.0f} s ahead of the reconciler's clock (at most {AHEAD_SECONDS} s)"
+    valid = SLEEP_VALID_SECONDS[op.get("force") is True]
+    if op["kind"] == "sleep" and now - op["at"] > valid:
+        return "expired", f"not carried out within {valid // 60} minutes of its time"
+    return None
+
+
+REPAIR = ("desired count 0 while the task holds work or protection, or a wake or hold is pending; the repair rule "
+          "restores 1")
+
+
+def _decision(obs, now, op, held):
+    """The decision for what the dry run observes, with the pending operator intent's "outcome" and "because" (None
+    without one). The rows are those of the operator plan's section 5 that a dry run can see (section 10): asleep,
+    waking, going_to_sleep, replacing and awake."""
+    service, app = obs["service"], obs["app"]
+    kind = op["kind"] if op else None
+    wakes, force = kind in ("wake", "hold"), bool(op and op.get("force") is True)
+    name = f"an operator {'forced ' if force else ''}{kind} (intent {op['seq']})" if op else ""
+
+    def out(would, why, outcome=None, because=None):
+        return {"would": would, "why": why, "outcome": outcome if op else None, "because": because if op else None}
+
     if service.get("error"):
-        return {"would": "nothing", "why": f"ECS could not be read ({service['error']})"}
-    held = _number(item.get("hold_until")) and item["hold_until"] > now
-    wake_pending = item.get("wake_pending") is True
+        return out("nothing", f"ECS could not be read ({service['error']})", "waits", "ECS could not be read")
     running = [t for t in obs["tasks"] if t["status"] == "RUNNING"]
     if not running:
-        if service["desired"] == 0 and not obs["tasks"] and service["pending"] == 0:
-            if wake_pending or held:
-                return {"would": "wake",
-                        "why": "asleep, with a pending wake" if wake_pending else "asleep, with a hold in force"}
-            return {"would": "nothing", "why": "asleep: no task, nothing pending, desired count 0"}
-        return {"would": "nothing", "why": f"a task is starting or stopping (desired count {service['desired']}, "
-                                           f"{service['pending']} pending, {len(obs['tasks'])} tasks not yet running)"}
-    if not unambiguous(obs):   # before any decision that rests on a task or the app's answers
-        return {"would": "nothing", "why": f"a deployment or an overlap is in progress, or ECS's answers disagree "
-                                           f"({_overlap(obs)}), so nothing is attributable"}
+        if service["desired"] == 0 and not obs["tasks"] and service["pending"] == 0:              # asleep
+            if wakes:
+                return out("wake", f"asleep, with {name}", "started", "asleep: it would wake the app" +
+                           ("; the hold applies once awake" if kind == "hold" else ""))
+            if held:
+                return out("wake", "asleep, with a hold in force", "done", "already asleep")
+            return out("nothing", "asleep: no task, nothing pending, desired count 0", "done", "already asleep")
+        why = (f"a task is starting or stopping (desired count {service['desired']}, {service['pending']} pending, "
+               f"{len(obs['tasks'])} tasks not yet running)")
+        if service["desired"] >= 1:                                                               # waking
+            return out("nothing", why, *(("done", "the app is waking") if wakes else ("waits", "it waits for the wake's end")))
+        return out("nothing", why, *(("waits", "the wake follows the sleep") if wakes else ("done", "a task is already stopping")))
+    if not unambiguous(obs):   # replacing; before any decision that rests on a task or the app's answers
+        why = (f"a deployment or an overlap is in progress, or ECS's answers disagree ({_overlap(obs)}), so nothing "
+               "is attributable")
+        return out("nothing", why, *(("done", "a task serves during the deployment or overlap") if wakes
+                                     else ("waits", "it waits for the deployment's or the overlap's end")))
     q = _quiescence(app)
-    work = bool(q and any(bool(v) for v in (q.get("work") or {}).values()))
-    if service["desired"] == 0:
-        if work or wake_pending or held or running[0]["protected"]:
-            return {"would": "repair_desired_count",
-                    "why": "desired count 0 while the task holds work or protection, or a wake or hold is "
-                           "pending; the repair rule restores 1"}
-        return {"would": "nothing", "why": "ECS is stopping the task (desired count 0)"}
-    if q is None:
-        detail = app.get("error") or f"quiescence answered {(app.get('quiescence') or {}).get('status')}"
-        return {"would": "nothing",
-                "why": f"the app's control path does not answer ({detail}); unknown is not idle, so nothing stops"}
+    work = {k: v for k, v in ((q or {}).get("work") or {}).items() if v} if q else {}
+    detail = app.get("error") or f"quiescence answered {(app.get('quiescence') or {}).get('status')}"
+    silent = f"the app's control path does not answer ({detail})"
+    protected = running[0]["protected"]
+    if service["desired"] == 0:                       # the one task is being stopped: going_to_sleep as seen here
+        if kind == "sleep" and force:
+            return out("sleep", f"{name}: drain, end-work, quiescence, then the stop under way", "started",
+                       "it would end any work and finish the sleep")
+        if kind == "sleep":
+            if work or protected:
+                return out("repair_desired_count", REPAIR, "refused",
+                           f"work in progress: {_named(work)}" if work else "the task holds its protection")
+            if q is None:
+                return out("nothing", "ECS is stopping the task (desired count 0)", "refused",
+                           f"{silent}, so work may be in progress")
+            return out("nothing", "ECS is stopping the task (desired count 0)", "done", "a stop is already under way")
+        if wakes or work or held or protected:
+            return out("repair_desired_count", REPAIR, "started", "the repair rule would restore the desired count")
+        return out("nothing", "ECS is stopping the task (desired count 0)")
+    if kind == "sleep" and force:                                                                  # awake
+        tail = f", ending {_named(work)}" if work else (", its work unknown" if q is None else "")
+        return out("sleep", f"{name}: drain, end-work, quiescence, then sleep{tail}", "started",
+                   "it would end any work and put the app to sleep")
+    result = (None, None)
+    if kind == "sleep":
+        if q is None:
+            result = ("refused", f"{silent}, so work may be in progress")
+        elif work:
+            result = ("refused", f"work in progress: {_named(work)}; make sleep ARGS=--force ends it")
+        else:
+            return out("sleep", f"{name}, and the app answered no work", "started", "it would put the app to sleep")
+    elif kind == "wake":
+        result = ("done", "awake")
+    elif kind == "hold":
+        result = ("done", f"awake; the hold is in force until {_when(op['until'])}")
+    if q is None:   # the intent resolved, the idle decision as before
+        return out("nothing", f"{silent}; unknown is not idle, so nothing stops", *result)
     if held:
-        return {"would": "nothing", "why": "a hold is in force; idle sleep waits for its end"}
+        return out("nothing", "a hold is in force; idle sleep waits for its end", *result)
     if q["quiescent"]:
-        return {"would": "sleep",
-                "why": f"the app answered quiescent: no work, {q.get('idle_seconds')} s without use, no hold"}
-    return {"would": "nothing",
-            "why": f"in use: {q.get('idle_seconds')} s without use of {IDLE_SECONDS}; work {q.get('work')}"}
+        return out("sleep", f"the app answered quiescent: no work, {q.get('idle_seconds')} s without use, no hold",
+                   *result)
+    return out("nothing", f"in use: {q.get('idle_seconds')} s without use of {IDLE_SECONDS}; work {q.get('work')}",
+               *result)
+
+
+def decide(obs, now, marks=None):
+    """{"would", "why"}: the one step towards the intended state it would take now, and why; with "intent" when an
+    operator intent is pending: its outcome (done, refused, expired, started or waits) and why (the operator plan,
+    sections 2, 5 and 10). A failed read of the item or of the intents decides and resolves nothing."""
+    item, intents = obs["item"], obs["intents"]
+    if item.get("error"):
+        return {"would": "nothing", "why": f"the lifecycle item could not be read ({item['error']})"}
+    if intents.get("error"):
+        return {"would": "nothing", "why": f"the operators' intents could not be read ({intents['error']})"}
+    handled = (marks or {}).get("op_handled", 0)
+    if intents["seq"] < handled:
+        return {"would": "nothing", "why": f"the operators' sequence {intents['seq']} is below this record's mark "
+                                           f"{handled}: their item was made again, so it is not trusted"}
+    op = intents["op"] if intents["op"] and intents["op"]["seq"] > handled else None
+    held = intents["hold_until"] is not None and intents["hold_until"] > now
+    timed = _timed(op, now) if op else None
+    decision = _decision(obs, now, None if timed else op, held)
+    outcome, because = timed or (decision["outcome"], decision["because"])
+    decision = {"would": decision["would"], "why": decision["why"]}
+    if op:
+        first, last = handled + 1, op["seq"] - 1
+        decision["intent"] = {
+            "seq": op["seq"], "kind": op["kind"], "force": op.get("force"), "until": op.get("until"),
+            "outcome": outcome, "why": because,
+            "superseded": None if last < first else (f"{first}" if first == last else f"{first} to {last}")}
+    return decision
 
 
 # --- one run ---------------------------------------------------------------------------------------------
@@ -366,15 +507,43 @@ def summary(obs):
                 "work": q.get("work") if q else None, "ready": _ready(app), "protection": protection}}
 
 
+def carried(previous):
+    """The dry run's own mark and resolutions, from its last record (operator plan, section 10)."""
+    marks = previous.get("marks") if isinstance(previous.get("marks"), dict) else {}
+    handled = marks.get("op_handled")
+    resolved = [r for r in previous.get("resolved") or [] if isinstance(r, dict)] \
+        if isinstance(previous.get("resolved"), list) else []
+    return {"op_handled": handled if _whole(handled) and handled >= 0 else 0}, resolved[-RESOLVED_KEPT:]
+
+
+def intents_seen(intents):
+    """What the record keeps of the operators' item: no caller ARN and no command id."""
+    if intents.get("error"):
+        return {"read": intents["error"]}
+    op = intents["op"]
+    return {"read": "present" if intents["seq"] else "absent", "seq": intents["seq"],
+            "hold_until": intents["hold_until"],
+            "op": {k: op.get(k) for k in ("kind", "seq", "at", "force", "until")} if op else None}
+
+
 def run(clients, cfg, now=None, budget=20.0, http=None):
     """Observe, decide and record the dry run's own attribute; returns the record."""
     now = time.time() if now is None else now
     obs = observe(clients, cfg, time.monotonic() + budget, http or OPENER.open)
     item = obs["item"]
     previous = item.get("dry_run") if item.get("present") and isinstance(item.get("dry_run"), dict) else {}
+    marks, resolved = carried(previous)
     since, alerted, email = incident(obs, previous, now)
-    record = {"at": now, "mode": "dry run", **decide(obs, now), "email_igor": email, "unknown_since": since,
+    decision = decide(obs, now, marks)
+    intent, pending = decision.pop("intent", None), None
+    if intent and intent["outcome"] in ("done", "refused", "expired"):   # resolved: the mark moves, an entry is kept
+        marks = {"op_handled": intent["seq"]}
+        resolved = (resolved + [dict(intent, at=now)])[-RESOLVED_KEPT:]
+    elif intent:                                                          # started or waits: still pending
+        pending = intent
+    record = {"at": now, "mode": "dry run", **decision, "email_igor": email, "unknown_since": since,
               "alerted": alerted, "awake": None if obs["service"].get("error") else awake_proof(obs),
+              "intents": intents_seen(obs["intents"]), "marks": marks, "pending": pending, "resolved": resolved,
               "observed": summary(obs)}
     stored = not item.get("error")   # an unread item keeps its stored record, and with it the incident's clock
     if stored:
