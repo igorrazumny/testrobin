@@ -50,31 +50,45 @@ def finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+SERVICE_STATES = ("ACTIVE", "DRAINING", "INACTIVE")   # ECS's service states
+
+
 def service_state(rc, out, err):
-    """("none" | "idle" | "running" | "unknown", why) from describe-services as the AWS CLI prints it in JSON. Only
-    ECS's explicit answers mean that nothing runs: the cluster not found, or the service MISSING or not active."""
+    """("none" | "idle" | "running" | "unknown", why) from describe-services, asked for one service, as the AWS CLI
+    prints it in JSON. Only ECS's explicit answers say that nothing runs: the cluster not
+    found; the one name answered MISSING; or the one service, in a known state, with a well-formed running count of 0.
+    An answer that is partial, contradictory or of another shape is unknown, and a draining service with running tasks
+    is running, never "no service"."""
     if rc != 0:
         if "ClusterNotFoundException" in err:
             return "none", "no ECS cluster yet"
         return "unknown", f"ECS could not be read ({first_line(err)})"
     try:
         answer = json.loads(out)
-        failures = answer.get("failures") or []
-        if any(f.get("reason") != "MISSING" for f in failures):
-            return "unknown", "ECS answered with a failure: " + ", ".join(str(f.get("reason")) for f in failures)
-        active = [s for s in answer.get("services") or [] if s.get("status") == "ACTIVE"]
-        if not active:
+    except ValueError:
+        return "unknown", "ECS's answer is not JSON"
+    if not (isinstance(answer, dict) and isinstance(answer.get("services"), list)
+            and isinstance(answer.get("failures"), list)):
+        return "unknown", "ECS's answer lacks its list of services or of failures"
+    services, failures = answer["services"], answer["failures"]
+    if len(services) + len(failures) != 1:
+        return "unknown", f"ECS answered {len(services)} service(s) and {len(failures)} failure(s) for one name"
+    if failures:
+        reason = failures[0].get("reason") if isinstance(failures[0], dict) else None
+        if reason == "MISSING":
             return "none", "no ECS service yet"
-        running = active[0].get("runningCount")
-    except (ValueError, AttributeError, TypeError):
-        return "unknown", "ECS's answer is not the expected JSON"
-    if len(active) > 1:
-        return "unknown", f"{len(active)} active services answer to one name"
+        return "unknown", f"ECS answered with a failure ({reason})"
+    status = services[0].get("status") if isinstance(services[0], dict) else None
+    running = services[0].get("runningCount") if isinstance(services[0], dict) else None
+    if status not in SERVICE_STATES:
+        return "unknown", f"the service's state is not one ECS gives ({status})"
     if not isinstance(running, int) or isinstance(running, bool) or running < 0:
         return "unknown", "the service's running count is unreadable"
-    if running == 0:
-        return "idle", "the service has no running task"
-    return "running", f"the service has {running} running task(s)"
+    if running > 0:
+        return "running", f"the service ({status}) has {running} running task(s)"
+    if status == "INACTIVE":
+        return "none", "the service is inactive"
+    return "idle", "the service has no running task"
 
 
 def plain(value):

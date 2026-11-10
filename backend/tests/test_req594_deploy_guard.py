@@ -124,11 +124,22 @@ def test_the_record_must_be_new_and_timed_between_send_and_receive():
     (254, "", "An error occurred (AccessDeniedException) when calling the DescribeServices operation", "unknown"),
     (254, "", "An error occurred (ThrottlingException): Rate exceeded", "unknown"),
     (0, json.dumps({"services": [], "failures": [{"arn": "x", "reason": "INTERNAL"}]}), "", "unknown"),
-    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 1}, {"status": "ACTIVE", "runningCount": 0}]}), "", "unknown"),
-    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": "1"}]}), "", "unknown"),
-    (0, json.dumps({"services": [{"status": "ACTIVE"}]}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 1}, {"status": "ACTIVE", "runningCount": 0}],
+                    "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": "1"}], "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE"}], "failures": []}), "", "unknown"),
     (0, "ACTIVE", "", "unknown"),
     (0, "[]", "", "unknown"),
+    # Nothing here is ECS's explicit word that no task runs
+    (0, "{}", "", "unknown"),
+    (0, json.dumps({"services": None, "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [], "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"runningCount": 1}], "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "OTHER", "runningCount": 1}], "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": [{"reason": "MISSING"}]}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "DRAINING", "runningCount": 1}], "failures": []}), "", "running"),
+    (0, json.dumps({"services": [{"status": "DRAINING", "runningCount": 0}], "failures": []}), "", "idle"),
+    (0, json.dumps({"services": [{"status": "INACTIVE", "runningCount": 1}], "failures": []}), "", "running"),
 ])
 def test_only_ecss_explicit_answers_mean_that_nothing_runs(rc, out, err, kind):
     """G2 with no service, no cluster or no running task ends no run; a failed, partial or
@@ -157,6 +168,7 @@ if cmd == "ecs describe-services" and arg("--output") == "json":
     log()
     if S["ecs"] == "fail": fail("An error occurred (AccessDeniedException) when calling the DescribeServices operation")
     if S["ecs"] == "nocluster": fail("An error occurred (ClusterNotFoundException) when calling the DescribeServices operation")
+    if S.get("ecs_json") is not None: print(S["ecs_json"]); sys.exit(0)   # any answer a test gives
     print(json.dumps({"none": {"services": [], "failures": [{"arn": "x", "reason": "MISSING"}]},
                       "idle": {"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": []},
                       "running": {"services": [{"status": "ACTIVE", "runningCount": 1}], "failures": []}}[S["ecs"]]))
@@ -292,3 +304,28 @@ def test_make_deploy_app_is_the_only_way_the_makefile_deploys_and_it_runs_the_sc
                    'aws ecs register-task-definition', 'aws ecs update-service', 'aws ecs create-service'):
         assert guard_at < script.index(change), change
     assert re.search(r"--end-runs\) END_RUNS=1 ;;", script)
+
+
+@pytest.mark.parametrize("answer", ["{}", json.dumps({"services": None, "failures": []}),
+                                    json.dumps({"services": [], "failures": []}),
+                                    json.dumps({"services": [{"status": "OTHER", "runningCount": 1}], "failures": []})])
+def test_an_incomplete_ecs_answer_refuses_before_anything_changes(world, answer):
+    """An answer that is not ECS's explicit word never skips the look; it is unknown,
+    refuses without --end-runs with nothing changed, also with --build, and is printed as unknown with --end-runs."""
+    r = deploy(world, "--build", ecs_json=answer)
+    assert r.returncode == 1 and "cannot tell whether a run is in progress" in r.stderr
+    assert changed(world) == [] and "lambda invoke" not in names(world)
+    r = deploy(world, "--end-runs", ecs_json=answer)
+    assert r.returncode == 0 and "deploy guard: --end-runs: unknown:" in r.stdout
+
+
+def test_a_draining_service_with_a_running_task_is_looked_at(world):
+    """DG1: DRAINING with a running task is running, so the reconciler is asked; its record, which then has no service it
+    can attribute, refuses (the reconciler reads only one ACTIVE service)."""
+    draining = json.dumps({"services": [{"status": "DRAINING", "runningCount": 1}], "failures": []})
+    world_record = observation(service_error="Unknown: the service is missing or its read failed")
+    state = {"ecs": "running", "ecs_json": draining, "record": dict(observation(), at=1.0), "next": world_record}
+    (world / "guard.json").write_text(json.dumps(state))
+    r = run(world, DEPLOY, "--build", ssm=BASE)
+    assert r.returncode == 1 and "did not read the item and ECS" in r.stderr
+    assert names(world).count("lambda invoke") == 1 and changed(world) == []
