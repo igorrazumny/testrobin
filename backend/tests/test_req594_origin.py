@@ -146,6 +146,23 @@ def test_a_missing_or_malformed_secret_refuses_everything_but_the_health_check(s
     assert status(call(app, scope(path="/health", header=None, client=INSIDE))) == 200
 
 
+@pytest.mark.parametrize("stored", [SECRET + "\n", "\n" + SECRET + "\n", " " + SECRET + "\t"])
+def test_the_secret_as_ssm_stores_it_with_its_newline_is_the_secret(stored, monkeypatch):
+    # setup-edge.sh stores `openssl rand -hex 32` with its newline; CloudFront's header carries it stripped
+    monkeypatch.setenv(origin_guard.SECRET_ENV, stored)
+    app, reached = guarded(secret=None)
+    assert status(call(app, scope())) == 200 and reached == ["http"]
+    assert status(call(app, scope(header=None))) == 403
+
+
+def test_a_secret_of_whitespace_only_counts_as_none(caplog):
+    blank = " \n"
+    with caplog.at_level(logging.ERROR, logger="testrobin"):
+        app, reached = guarded(secret=blank)
+    assert "Origin check CLOSED: EDGE_ORIGIN_SECRET is not set" in caplog.text
+    assert status(call(app, scope())) == 403 and reached == []
+
+
 def test_outside_production_without_a_secret_the_check_is_off_and_says_so(caplog):
     with caplog.at_level(logging.WARNING, logger="testrobin"):
         app, reached = guarded(secret="", production=False)
