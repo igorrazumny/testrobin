@@ -212,6 +212,11 @@ _SCROLL_JS = """
 RESERVED: set = set()
 
 
+def _activity():
+    from backend import activity
+    activity.touch()
+
+
 class HeadlessDriver:
     """Server-side Playwright transport satisfying the extension's ws contract.
 
@@ -245,6 +250,7 @@ class HeadlessDriver:
         # acts on a closing Playwright context.
         self._bg_tasks: set = set()
         RESERVED.add(self)
+        _activity()  # REQ-594 clause 5: TestRobin's browser being reserved is work starting
 
     async def start(self):
         # Imported lazily so this module is importable (and unit-testable with a
@@ -298,6 +304,7 @@ class HeadlessDriver:
             await self._stop()
         finally:  # the browser is free again, even if the teardown was cancelled
             RESERVED.discard(self)
+            _activity()  # REQ-594 clause 5: the idle time starts no earlier than the teardown's end
 
     async def _stop(self):
         # REQ-586: cancel any pending dialog-dismiss tasks FIRST so a

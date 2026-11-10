@@ -64,6 +64,9 @@ function randomPlaceholder(type) {
 
 // Auth helper — adds JWT token, throws on 401 (callers check _signingOut to suppress error UI)
 let _signingOut = false;
+// REQ-594 clause 5: the dashboard's automatic refreshes mark themselves, so they never keep TestRobin awake
+const BACKGROUND = { headers: { "X-TestRobin-Background": "1" } };
+
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
   const headers = { ...opts.headers };
@@ -132,7 +135,7 @@ function App() {
     let misses = 0;
     const tick = async () => {  // one request at a time, so an older answer can never arrive after a newer one
       try {
-        const d = await (await authFetch(`${API_BASE}/runs/${id}`)).json();
+        const d = await (await authFetch(`${API_BASE}/runs/${id}`, BACKGROUND)).json();  // REQ-594: an automatic follow-up, not use
         if (d.run_id !== id) {  // a run is readable only once its task starts, moments after /runs/start answers
           if (++misses < 120) setTimeout(tick, 1000);
           else noteCase(caseId, { status: "inconclusive", run_id: id, order, reason: "This run's record is no longer available." });
@@ -263,7 +266,7 @@ function App() {
   // Poll session count for header indicator
   useEffect(() => {
     const check = () => {
-      authFetch(`${API_BASE}/sessions`).then(r => r.json())
+      authFetch(`${API_BASE}/sessions`, BACKGROUND).then(r => r.json())
         .then(d => setSessionCount((d.sessions || []).length))
         .catch(() => setSessionCount(0));
     };
@@ -404,7 +407,7 @@ function App() {
       if (pollHandle) return;
       pollHandle = setInterval(async () => {
         try {
-          const resp = await authFetch(`${API_BASE}/runs/${runId}`);
+          const resp = await authFetch(`${API_BASE}/runs/${runId}`, BACKGROUND);
           const data = await resp.json();
           if (data.error) return;
           onSnapshot(data);
@@ -551,7 +554,7 @@ function App() {
 const resultWord = (r) => { const s = String(r?.status || "").toLowerCase(), m = r?.result_data?.verification_method || r?.verification_method || ""; if (["skipped", "pending", "not_run"].includes(s)) return "Not run"; if (s === "error" || ["screenshot_timeout", "ai_error"].includes(m)) return "Execution error"; if (["done", "passed"].includes(s)) return "Passed"; if (["failed", "element_not_found"].includes(s)) return "Failed"; return "Inconclusive"; };
 const RESULT_COLORS = { "Passed": "#28a745", "Failed": "#dc3545", "Execution error": "#dc3545", "Not run": "#6c757d", "Inconclusive": "#b06e00" };
 // REQ-573 (amended 2026-11-08) clause 6: the report answers 202 while its narrative is being completed (at most about a minute); wait and retry, bounded
-const fetchReport = async (runId) => { let resp = await authFetch(`${API_BASE}/reports/${runId}`); for (let i = 0; i < 25 && resp.status === 202; i++) { await new Promise(r => setTimeout(r, 3000)); resp = await authFetch(`${API_BASE}/reports/${runId}`); } return resp; };
+const fetchReport = async (runId) => { let resp = await authFetch(`${API_BASE}/reports/${runId}`); for (let i = 0; i < 25 && resp.status === 202; i++) { await new Promise(r => setTimeout(r, 3000)); resp = await authFetch(`${API_BASE}/reports/${runId}`, BACKGROUND); } return resp; };
 const REPORT_COMPLETING = "The report is still being completed; try again in a minute.";
 
 function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless, onExecute, onReset, onBackToEditor }) {
@@ -603,7 +606,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
   useEffect(() => {
     if (isRunning || isDone) return;
     const check = () => {
-      authFetch(`${API_BASE}/sessions`).then(r => r.json()).then(data => {
+      authFetch(`${API_BASE}/sessions`, BACKGROUND).then(r => r.json()).then(data => {
         const sessions = data.sessions || [];
         if (!sessionId && sessions.length > 0) setSessionId(sessions[0].session_id);
         setSessionConnected(sessionId ? sessions.some(s => s.session_id === sessionId) : sessions.length > 0);
@@ -630,7 +633,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
     if (!runId) return;
     let cancelled = false;  // REQ-585: ignore a late in-flight resolve after runId changes
     const fetchEvidence = () => {
-      authFetch(`${API_BASE}/evidence/${runId}`)
+      authFetch(`${API_BASE}/evidence/${runId}`, BACKGROUND)
         .then(r => r.json())
         .then(data => { if (!cancelled && !data.error) setEvidence(data); })
         .catch(() => {});

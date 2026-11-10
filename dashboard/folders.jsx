@@ -240,7 +240,8 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
     if (!run || run.status === "completed") return;
     let cancelled = false;
     let asked = 0, applied = 0;
-    const poll = (n = ++asked) => json("/folder-runs/" + run.id).then(data => {
+    // REQ-594 clause 5: an automatic refresh marks itself, so it never keeps TestRobin awake
+    const poll = (n = ++asked) => json("/folder-runs/" + run.id, { headers: { "X-TestRobin-Background": "1" } }).then(data => {
       if (!Array.isArray(data.cases)) throw new Error("The suite execution could not be read.");
       if (!cancelled && n > applied) { applied = n; setRun(data); }  // an older answer never overwrites a newer one
     }).catch(e => { if (!cancelled) setError(String(e.message)); });

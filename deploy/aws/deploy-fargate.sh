@@ -204,6 +204,19 @@ else echo "MCP: off (no /${PROJECT}/TESTROBIN_MCP_SECRET in SSM)"; fi
 if has TESTROBIN_A2A_KEY; then echo "A2A: on (key /${PROJECT}/TESTROBIN_A2A_KEY)"
 else echo "A2A: off (no /${PROJECT}/TESTROBIN_A2A_KEY in SSM)"; fi
 # --- end MCP and A2A settings ---
+# --- the lifecycle controller's credential (REQ-594 step 3a; REQ-597 clause 2 as clarified 2026-11-10) ---
+# Given to the app only once it exists in SSM; without it the app's /_control/ paths do not exist.
+CONTROL_JSON=""
+FOUND_CONTROL=$(aws ssm get-parameters --names "/${PROJECT}/CONTROL_SECRET" --region "$REGION" \
+  --query 'Parameters[].Name' --output text) || die "could not read the controller's parameter from SSM"
+if [ "$FOUND_CONTROL" = "/${PROJECT}/CONTROL_SECRET" ]; then
+  CONTROL_JSON=",
+      {\"name\": \"CONTROL_SECRET\", \"valueFrom\": \"${P}/CONTROL_SECRET\"}"
+  echo "control: on (/${PROJECT}/CONTROL_SECRET)"
+else
+  echo "control: off (no /${PROJECT}/CONTROL_SECRET in SSM)"
+fi
+# --- end controller's credential ---
 # REQ-594 phase 2 step 2: the load balancer's health checks come from inside the VPC and carry no origin
 # header; the app exempts exactly those (GET /health on 8080 from these ranges), so it is given the VPC's ranges.
 VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
@@ -249,7 +262,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
       {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}
     ],
-    "secrets": [${SECRETS_JSON}${AGENT_SECRETS}
+    "secrets": [${SECRETS_JSON}${CONTROL_JSON}${AGENT_SECRETS}
     ],
     "logConfiguration": {
       "logDriver": "awslogs",

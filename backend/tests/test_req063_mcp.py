@@ -560,7 +560,7 @@ def test_the_deploy_gives_the_task_both_mcp_settings_from_ssm():
     assert task_settings(r) == ["TESTROBIN_MCP_SECRET", "TESTROBIN_MCP_USER_EMAIL"]
     assert f'{{"name": "TESTROBIN_MCP_SECRET", "valueFrom": "{_P}/TESTROBIN_MCP_SECRET"}}' in r.stdout
     # The MCP and A2A settings follow the secrets the app always gets (REQ-597 clause 2 builds that list).
-    assert '"secrets": [${SECRETS_JSON}${AGENT_SECRETS}\n    ],' in _DEPLOY
+    assert '"secrets": [${SECRETS_JSON}${CONTROL_JSON}${AGENT_SECRETS}\n    ],' in _DEPLOY  # REQ-594 step 3a adds the controller's
 
 
 def test_one_mcp_setting_without_the_other_stops_the_deploy():
