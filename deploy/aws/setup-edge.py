@@ -47,7 +47,9 @@ DENY_TEXT = "TestRobin answers only through app.testrobin.ai."
 # Credentials must never reach a log or a sample (REQ-063/064: no secret in TestRobin's logs). The MCP
 # secret is part of its address (/mcp/<secret>), and logins and the A2A key travel in Authorization.
 # WAF can redact the URI path in its log but not in its request samples, so sampling is off.
-CREDENTIAL_HEADERS = ["authorization", "cookie", "referer"]
+# x-testrobin-control: the lifecycle controller's credential, which its reconciler sends through the distribution
+# (REQ-594 step 3b): a request of it that a rule counted or blocked must not log it.
+CREDENTIAL_HEADERS = ["authorization", "cookie", "referer", "x-testrobin-control"]
 SAFE_LOG_FIELDS = [  # CloudFront's access log: no URI, no query, no cookie, no referer
     "timestamp", "DistributionId", "date", "time", "x-edge-location", "sc-bytes", "c-ip", "cs-method", "cs(Host)",
     "sc-status", "cs(User-Agent)", "x-edge-result-type", "x-edge-request-id", "x-host-header", "cs-protocol",
