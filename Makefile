@@ -99,6 +99,18 @@ setup-edge:
 exec-role-policy:
 	bash deploy/aws/exec-role-policy.sh $(ARGS)
 
+# REQ-594 phase 2 step 3b: the lifecycle reconciler in dry run (its table, role, function, schedule and the
+# controller's credential). Every minute it records what it would do and changes nothing users reach. Safe to
+# repeat. ARGS=--status reads only; the way back: make setup-lifecycle ARGS=--remove (table and credential stay).
+setup-lifecycle:
+	bash deploy/aws/setup-lifecycle.sh $(ARGS)
+
+# REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
+# service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
+# changed. ARGS=--cleanup removes what an interrupted run left behind.
+proof-task-protection:
+	bash deploy/aws/proof-task-protection.sh $(ARGS)
+
 # REQ-598: seed or restore the live demo (its organization, user, applications and test cases) in the
 # database DATABASE_URL names; safe to repeat. The app does the same at every start, so a deploy seeds
 # the live database, which only the app can reach (RDS is not public).

@@ -154,7 +154,7 @@ def test_waf_never_samples_requests():
 def test_the_web_acls_data_protection_replaces_credential_headers_and_the_query():
     p = json.loads(helper("protection"))["DataProtections"]
     headers = next(x for x in p if x["Field"]["FieldType"] == "SINGLE_HEADER")
-    assert set(headers["Field"]["FieldKeys"]) >= {"authorization", "cookie", "referer"}
+    assert set(headers["Field"]["FieldKeys"]) >= {"authorization", "cookie", "referer", "x-testrobin-control"}
     assert any(x["Field"]["FieldType"] == "QUERY_STRING" for x in p)
     for x in p:  # applies to logs, samples, rule match details and rate-based details alike
         assert x["Action"] == "SUBSTITUTION" and x["ExcludeRuleMatchDetails"] is False and x["ExcludeRateBasedDetails"] is False
@@ -166,6 +166,7 @@ def test_the_waf_log_redacts_the_address_and_credentials_and_keeps_only_matched_
     redacted = c["RedactedFields"]
     assert {"UriPath": {}} in redacted and {"QueryString": {}} in redacted  # /mcp/<SENTINEL> is redacted
     assert {"SingleHeader": {"Name": "authorization"}} in redacted          # Bearer <SENTINEL> is redacted
+    assert {"SingleHeader": {"Name": "x-testrobin-control"}} in redacted    # the controller's credential (REQ-594 3b)
     f = c["LoggingFilter"]
     assert f["DefaultBehavior"] == "DROP"
     assert {x["ActionCondition"]["Action"] for x in f["Filters"][0]["Conditions"]} == {"COUNT", "BLOCK", "EXCLUDED_AS_COUNT"}
