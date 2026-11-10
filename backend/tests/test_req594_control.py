@@ -10,12 +10,18 @@ from pathlib import Path
 
 import pytest
 
-from backend import activity, control
+import jwt
+
+from backend import activity, auth_local, control
 from backend.tests.test_req597_deploy_keys import AGENTS, BASE, DEPLOY, fake, run, task_secrets  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[2]
 CREDENTIAL = "fedcba9876543210" * 4   # made up, 64 lowercase hex characters
 NO_WORK = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
+LOGIN = (b"authorization", ("Bearer " + auth_local.create_access_token("u1", "o1", "tester@example.com", "member")).encode())
+_CLAIMS = {"sub": "u1", "org_id": "o1", "email": "tester@example.com", "role": "member"}
+EXPIRED = jwt.encode({**_CLAIMS, "exp": 1}, auth_local.JWT_SECRET, algorithm="HS256")
+FOREIGN = jwt.encode({**_CLAIMS, "exp": 4102444800}, "a-key-that-is-not-testrobins", algorithm="HS256")
 
 
 def scope(path="/", method="GET", headers=(), kind="http"):
@@ -55,9 +61,19 @@ def inner_app(reached):
 # --- what counts as use -----------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("path", ["/", "/demo", "/runs", "/runs/r1", "/evidence/r1", "/reports/r1", "/folders",
-                                  "/auth/login", "/test-cases/compile-text"])
-def test_a_persons_request_counts_as_use(path):
-    assert activity.counts_as_use(scope(path))
+                                  "/sessions", "/test-cases/compile-text"])
+def test_a_persons_request_with_a_valid_login_counts_as_use(path):
+    assert activity.counts_as_use(scope(path, headers=[LOGIN]))
+
+
+@pytest.mark.parametrize("login", [None, b"Bearer not-a-token", b"Basic dXNlcjpwYXNz", ("Bearer " + EXPIRED).encode(),
+                                   ("Bearer " + FOREIGN).encode(), LOGIN[1][len(b"Bearer "):]])
+@pytest.mark.parametrize("path, method", [("/", "GET"), ("/.env", "GET"), ("/wp-login.php", "GET"),
+                                          ("/robots.txt", "GET"), ("/favicon.ico", "GET"), ("/sessions", "GET"),
+                                          ("/traces", "GET"), ("/auth/login", "POST"), ("/", "OPTIONS")])
+def test_a_request_without_a_valid_login_is_not_use(path, method, login):
+    """Scanners, crawlers, link previews and failed sign-ins are nobody's use."""
+    assert not activity.counts_as_use(scope(path, method=method, headers=[(b"authorization", login)] if login else []))
 
 
 @pytest.mark.parametrize("sc", [
@@ -66,8 +82,8 @@ def test_a_persons_request_counts_as_use(path):
     scope("/runs/r1/stream"), scope("/ws", kind="websocket"), {"type": "lifespan"},
     scope("/runs/r1", headers=[(b"x-testrobin-background", b"1")]),
     scope("/sessions", headers=[(b"X-TestRobin-Background", b"1")])])
-def test_health_control_wake_agents_streams_websockets_and_background_polls_do_not(sc):
-    assert not activity.counts_as_use(sc)
+def test_health_control_wake_agents_streams_websockets_and_background_polls_do_not_even_with_a_login(sc):
+    assert not activity.counts_as_use({**sc, "headers": list(sc.get("headers") or []) + [LOGIN]})
 
 
 def test_the_wrapper_records_use_on_arrival_and_passes_every_request_on(monkeypatch):
@@ -75,10 +91,11 @@ def test_the_wrapper_records_use_on_arrival_and_passes_every_request_on(monkeypa
     reached = []
     app = activity.mount(inner_app(reached))
     call(app, scope("/health"))
-    call(app, scope("/runs/r1", headers=[(b"x-testrobin-background", b"1")]))
+    call(app, scope("/runs/r1", headers=[(b"x-testrobin-background", b"1"), LOGIN]))
+    call(app, scope("/runs"))                                   # no login: a probe, not a person
     assert activity.last_activity() == 1000.0
-    call(app, scope("/runs"))
-    assert activity.last_activity() > 1000.0 and reached == ["/health", "/runs/r1", "/runs"]
+    call(app, scope("/runs", headers=[LOGIN]))
+    assert activity.last_activity() > 1000.0 and reached == ["/health", "/runs/r1", "/runs", "/runs"]
 
 
 def test_the_activity_time_never_goes_backwards(monkeypatch):
@@ -131,6 +148,65 @@ def test_other_paths_pass_through_untouched():
     call(app, scope("/runs"))
     call(app, scope("/_controlx"))
     assert reached == ["/runs", "/_controlx"]
+
+
+# --- the production answers themselves, not stand-ins ---------------------
+
+def test_the_real_work_counts_follow_the_slot_the_browser_and_the_tasks(monkeypatch):
+    from backend import execution_slots
+    from backend.headless_driver import RESERVED
+    monkeypatch.setattr(activity, "_last", activity._last)
+    assert control.work() == NO_WORK
+    lease = execution_slots.acquire()
+    try:
+        assert control.work() == dict(NO_WORK, admission_held=True)
+    finally:
+        execution_slots.release(lease)
+    marker = object()
+    RESERVED.add(marker)
+    try:
+        assert control.work() == dict(NO_WORK, browser_reserved=True)
+    finally:
+        RESERVED.discard(marker)
+
+    async def main():
+        gate = asyncio.Event()
+        task = execution_slots.spawn(gate.wait())
+        during = control.work()["run_tasks"]
+        gate.set()
+        await task
+        await asyncio.sleep(0)
+        return during, control.work()["run_tasks"]
+    assert asyncio.run(main()) == (1, 0)
+
+
+@pytest.fixture
+def sqlite_engine(monkeypatch):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+    from backend import db as dbmod
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    session = sessionmaker(bind=engine)
+    monkeypatch.setattr(dbmod, "get_db", lambda: iter([session()]))
+    yield engine, session
+    engine.dispose()
+
+
+def test_the_real_readiness_reads_any_organization_not_only_the_demos(sqlite_engine, caplog):
+    from backend.db.models import Base, Organization
+    engine, session = sqlite_engine
+    app = control.mount(inner_app([]), credential=CREDENTIAL, work_counts=lambda: dict(NO_WORK))  # the real ready
+    with caplog.at_level(logging.WARNING, logger="testrobin"):
+        sent = call(app, asking("/_control/ready"))          # no tables: the read fails, by its type only
+    assert status(sent) == 503 and body(sent) == {"ready": False} and "OperationalError" in caplog.text
+    Base.metadata.create_all(engine)
+    assert control.known_record_present() is False
+    with session() as s:
+        s.add(Organization(name="A customer", slug="customer"))   # no demo organization
+        s.commit()
+    assert control.known_record_present() is True
+    assert body(call(app, asking("/_control/ready"))) == {"ready": True}
 
 
 def test_quiescent_only_with_no_work_and_two_hours_without_activity(monkeypatch):
