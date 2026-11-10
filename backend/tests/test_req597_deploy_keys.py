@@ -16,7 +16,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = ROOT / "deploy" / "aws" / "deploy-fargate.sh"
 POLICY = ROOT / "deploy" / "aws" / "exec-role-policy.sh"
-BASE = ["DATABASE_URL", "RUNROBIN_JWT_SECRET", "RUNROBIN_SEED_PASSWORD", "OPENAI_API_KEY"]
+# EDGE_ORIGIN_SECRET: REQ-597 clause 2 as clarified 2026-11-10 (the app checks it, REQ-594 clause 6)
+BASE = ["DATABASE_URL", "RUNROBIN_JWT_SECRET", "RUNROBIN_SEED_PASSWORD", "OPENAI_API_KEY", "EDGE_ORIGIN_SECRET"]
 AGENTS = ["TESTROBIN_MCP_SECRET", "TESTROBIN_A2A_KEY", "TESTROBIN_MCP_USER_EMAIL"]
 UNUSED = ["COLDVAULT_API_KEY", "REDPILL_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY"]
 ACCOUNT = "123456789012"
@@ -46,7 +47,8 @@ elif cmd == "ecs register-task-definition":
     with open(arg("--cli-input-json")[len("file://"):]) as src, open(os.path.join(D, "taskdef.json"), "w") as dst:
         dst.write(src.read())
     print("arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:99")
-elif cmd == "ec2 describe-vpcs": print("vpc-1")
+elif cmd == "ec2 describe-vpcs":  # FAKE_CIDRS: what the VPC's ranges query prints (REQ-594 phase 2 step 2)
+    print(os.environ.get("FAKE_CIDRS", "172.31.0.0/16") if "CidrBlock" in (arg("--query") or "") else "vpc-1")
 elif cmd == "elbv2 describe-load-balancers":
     print("subnet-a\tsubnet-b" if "SubnetId" in (arg("--query") or "") else "testrobin-alb-1.us-east-2.elb.amazonaws.com")
 elif cmd == "ec2 describe-security-groups": print("sg-task")
