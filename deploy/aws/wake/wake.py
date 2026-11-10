@@ -21,8 +21,10 @@ code runs.
   - everything else is "unknown". `since` is null, so the page counts from the visitor's own start; expected_seconds
     is 90, clause 4's target, except when awake (null).
 - Failures. An item that cannot be read answers 500, never 502, 503 or 504 (the app's rule since P4). The DynamoDB
-  client's timeouts and retries stay well under the function's own timeout, and everything else is caught at the top,
-  so only a function that cannot start, or the wrong mode, meets Lambda's own 502 (A3).
+  read is bounded: two attempts in all (botocore's total_max_attempts; its max_attempts would count retries only), 1 s to connect and 2 s to read each, one backoff under 1 s between them, plus making the client:
+  at most BUDGET_SECONDS. A request that finds less than that and a margin left in the invocation answers 500 at once.
+  Everything else is caught at the top, so only a function that cannot start, or the wrong mode, meets Lambda's own
+  502 (A3).
 - One structured log line per request: the method, the path when it is one of the three, the state answered and the
   outcome. No header, no body and no address.
 """
@@ -38,6 +40,11 @@ KEY = {"pk": {"S": "app"}}
 FRESH_SECONDS = 180      # a record older than this is unknown
 SKEW_SECONDS = 60        # a record up to this far ahead still counts (clock skew); further ahead is unknown
 EXPECTED_SECONDS = 90    # REQ-594 clause 4's target for a wake
+CONNECT_SECONDS, READ_SECONDS, ATTEMPTS = 1, 2, 2   # the DynamoDB client's bounds: two attempts in all
+BACKOFF_SECONDS = 1      # botocore's standard mode waits less than 1 s before its first retry
+CLIENT_SECONDS = 1       # making the client, once per container
+BUDGET_SECONDS = CLIENT_SECONDS + ATTEMPTS * (CONNECT_SECONDS + READ_SECONDS) + BACKOFF_SECONDS   # 8 s at most
+MARGIN_SECONDS = 1       # left for the answer; the function's timeout (setup-wake.sh) is at least the budget plus this
 PAGE = Path(__file__).with_name("index.html")   # deploy/aws/waking-page/index.html, bundled by setup-wake.sh
 PATHS = {("POST", "/_wake"), ("GET", "/_wake/status"), ("GET", "/_wake/page")}
 NO_STORE = "no-store"
@@ -115,9 +122,9 @@ def respond(status, content, content_type="application/json"):
             "body": text, "isBase64Encoded": False}
 
 
-def handle(event, read_item, now, page):
+def handle(event, read_item, now, page, time_left=None):
     """(response, log): the answer to one function-URL request. read_item() returns the item; page() the bundled
-    waking page."""
+    waking page; time_left is what remains of the invocation, in seconds, when known."""
     http = (event.get("requestContext") or {}).get("http") or {}
     method, path = str(http.get("method") or "").upper(), str(event.get("rawPath") or "")
     known = (method, path) in PATHS
@@ -126,6 +133,8 @@ def handle(event, read_item, now, page):
         return respond(404, {"error": "not found"}), dict(log, outcome=404)
     if path == "/_wake/page":
         return respond(200, page(), "text/html; charset=utf-8"), dict(log, outcome=200)
+    if time_left is not None and time_left < BUDGET_SECONDS + MARGIN_SECONDS:   # the read could outlast the invocation
+        return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error="no time left")
     try:
         state, why = preview(read_item(), now)
     except Exception as exc:  # noqa: BLE001 - an unreadable item is the function's own failure: 500, never 502
@@ -138,13 +147,14 @@ _client = None
 
 
 def _dynamodb():
-    """One client per container, bounded well under the function's own timeout (A3)."""
+    """One client per container: two attempts in all, each bounded (A3)."""
     global _client
     if _client is None:
         import boto3                       # provided by the Lambda runtime
         from botocore.config import Config
-        _client = boto3.client("dynamodb", config=Config(connect_timeout=1, read_timeout=2,
-                                                         retries={"max_attempts": 2, "mode": "standard"}))
+        _client = boto3.client("dynamodb", config=Config(
+            connect_timeout=CONNECT_SECONDS, read_timeout=READ_SECONDS,
+            retries={"total_max_attempts": ATTEMPTS, "mode": "standard"}))
     return _client
 
 
@@ -154,7 +164,8 @@ def handler(event, context):
         def read_item():
             return _dynamodb().get_item(TableName=TABLE, Key=KEY, ConsistentRead=True,
                                         ProjectionExpression="dry_run").get("Item") or {}
-        response, log = handle(event, read_item, time.time(), lambda: PAGE.read_text(encoding="utf-8"))
+        left = context.get_remaining_time_in_millis() / 1000.0 if context is not None else None
+        response, log = handle(event, read_item, time.time(), lambda: PAGE.read_text(encoding="utf-8"), left)
     except Exception as exc:  # noqa: BLE001 - the last guard: a failure of this code is a 500 too
         response, log = respond(500, {"error": "the wake function failed"}), {"wake": MODE, "outcome": 500,
                                                                               "error": type(exc).__name__}

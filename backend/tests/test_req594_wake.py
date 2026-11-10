@@ -5,6 +5,7 @@ test on any other call, so these tests prove that the preview writes and invokes
 """
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -13,6 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "deploy" / "aws" / "wake" / "wake.py"
+SETUP = ROOT / "deploy" / "aws" / "setup-wake.sh"
 PAGE = ROOT / "deploy" / "aws" / "waking-page" / "index.html"
 _REC = importlib.util.spec_from_file_location("reconciler", ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py")
 rec = importlib.util.module_from_spec(_REC)
@@ -218,7 +220,7 @@ def test_the_record_is_read_as_the_reconciler_wrote_it(wake):
     assert wake.plain(rec.typed(value)) == rec.plain(rec.typed(value)) == value
 
 
-def test_the_client_is_bounded_well_under_the_functions_timeout(wake, monkeypatch):
+def test_the_client_makes_two_attempts_in_all_with_short_timeouts(wake, monkeypatch):
     made = []
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda name, config: made.append((name, config))
                                                                     or Dynamo(record())))
@@ -227,4 +229,23 @@ def test_the_client_is_bounded_well_under_the_functions_timeout(wake, monkeypatc
     monkeypatch.setattr(wake, "_client", None)
     assert wake.handler(event(), None)["statusCode"] == 200
     assert made == [("dynamodb", {"connect_timeout": 1, "read_timeout": 2,
-                                  "retries": {"max_attempts": 2, "mode": "standard"}})]
+                                  "retries": {"total_max_attempts": 2, "mode": "standard"}})]
+    assert "max_attempts" not in made[0][1]["retries"]   # botocore's max_attempts counts retries only
+
+
+def test_the_budget_fits_the_functions_timeout_and_too_little_time_answers_500_without_reading(wake, monkeypatch,
+                                                                                                 capsys):
+    """The read's bound is explicit, fits the function's timeout from setup-wake.sh,
+    and a request that finds less than the budget and its margin left answers 500 without reading."""
+    timeout = int(re.search(r"^TIMEOUT=(\d+)", SETUP.read_text(), re.M).group(1))
+    assert wake.BUDGET_SECONDS == 1 + 2 * (1 + 2) + 1 and wake.BUDGET_SECONDS + wake.MARGIN_SECONDS <= timeout
+    db = Dynamo(record())
+    monkeypatch.setattr(wake, "_client", db)
+    monkeypatch.setattr(wake, "PAGE", PAGE)
+    for ms, status in ((8999, 500), (9000, 200)):
+        context = types.SimpleNamespace(get_remaining_time_in_millis=lambda ms=ms: ms)
+        assert wake.handler(event(), context)["statusCode"] == status, ms
+    assert len(db.calls) == 1                                    # the refused request read nothing
+    assert json.loads(capsys.readouterr().out.splitlines()[0])["error"] == "no time left"
+    short = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 100)
+    assert wake.handler(event("GET", "/_wake/page"), short)["statusCode"] == 200   # the page needs no read
