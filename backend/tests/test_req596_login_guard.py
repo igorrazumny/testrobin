@@ -153,7 +153,10 @@ def test_the_check_runs_off_the_event_loop():
 
 
 def test_the_app_mounts_the_guard_outermost():
-    # Outside every way in; only REQ-594's origin check (who may reach the app at all) wraps it in turn.
+    # Outside every way in (MCP, A2A, the demo); REQ-594's controller paths, its record of use and its
+    # origin check (who may reach the app at all) wrap it in turn.
     lines = [line.strip() for line in (Path(__file__).resolve().parents[1] / "asgi.py").read_text(
         encoding="utf-8").splitlines() if line.strip().startswith("app = ")]
-    assert lines[-2:] == ["app = login_guard.mount(app)", "app = origin_guard.mount(app)"]
+    assert lines[-4:] == ["app = login_guard.mount(app)", "app = control.mount(app)",
+                          "app = activity.mount(app)", "app = origin_guard.mount(app)"]
+    assert lines.index("app = login_guard.mount(app)") > lines.index("app = demo.mount(app)")

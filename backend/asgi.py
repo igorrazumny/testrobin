@@ -10,9 +10,11 @@ Runner (backend.agent_runs), so one test runs at a time across MCP and A2A. Then
 (REQ-598, backend.demo): /demo and /demo/enter exist, and a request with the demo user's login
 may only read what the demo shows, prepare and start a pre-filled test headless within the caps,
 and stop a run; everything else of the demo user is refused. Then /traces and /sessions need a
-valid login on every host (REQ-596, backend.login_guard). Outermost, only a request that came through
-TestRobin's own CloudFront distribution reaches any of it (REQ-594 clause 6, backend.origin_guard),
-except the load balancer's health checks from inside the VPC. Every other request passes.
+valid login on every host (REQ-596, backend.login_guard). Then the lifecycle controller's read-only
+/_control/ paths, which need its own credential (REQ-594 step 3a, backend.control), and the record of a
+person's use (backend.activity). Outermost, only a request that came through TestRobin's own
+CloudFront distribution reaches any of it (REQ-594 clause 6, backend.origin_guard), except the load
+balancer's health checks from inside the VPC. Every other request passes.
 
 The routing logic + its tests live in backend.arch_subdomain, backend.mcp_server,
 backend.a2a_server, backend.login_guard and backend.demo (main.py is at the 1500-line
@@ -22,7 +24,7 @@ host) every other request is a pure pass-through — identical to backend.main:a
 """
 from pathlib import Path
 
-from backend import a2a_server, demo, login_guard, mcp_server, origin_guard
+from backend import a2a_server, activity, control, demo, login_guard, mcp_server, origin_guard
 from backend.agent_runs import shared_runner
 from backend.arch_subdomain import make_app
 from backend.main import app as _app
@@ -34,4 +36,6 @@ app = a2a_server.mount(app, shared_runner, version=_app.version)
 app = mcp_server.mount(app, shared_runner)
 app = demo.mount(app)
 app = login_guard.mount(app)
+app = control.mount(app)
+app = activity.mount(app)
 app = origin_guard.mount(app)

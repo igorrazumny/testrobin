@@ -67,6 +67,16 @@ _sessions = Counter()
 _tasks = set()
 
 
+def held():
+    """REQ-594 step 3a: True while a start, a preparation or a folder run holds the admission slot."""
+    return _holder is not None
+
+
+def task_count():
+    """REQ-594 step 3a: the run tasks spawned and not yet finished (single, batch and parallel runs)."""
+    return len(_tasks)
+
+
 def session_busy(session_id):
     return _sessions[session_id] > 0
 

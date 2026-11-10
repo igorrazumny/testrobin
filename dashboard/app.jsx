@@ -64,6 +64,9 @@ function randomPlaceholder(type) {
 
 // Auth helper — adds JWT token, throws on 401 (callers check _signingOut to suppress error UI)
 let _signingOut = false;
+// REQ-594 clause 5: the dashboard's automatic refreshes mark themselves, so they never keep TestRobin awake
+const BACKGROUND = { headers: { "X-TestRobin-Background": "1" } };
+
 function authFetch(url, opts = {}) {
   const token = localStorage.getItem("runrobin_token");
   const headers = { ...opts.headers };
@@ -263,7 +266,7 @@ function App() {
   // Poll session count for header indicator
   useEffect(() => {
     const check = () => {
-      authFetch(`${API_BASE}/sessions`).then(r => r.json())
+      authFetch(`${API_BASE}/sessions`, BACKGROUND).then(r => r.json())
         .then(d => setSessionCount((d.sessions || []).length))
         .catch(() => setSessionCount(0));
     };
@@ -404,7 +407,7 @@ function App() {
       if (pollHandle) return;
       pollHandle = setInterval(async () => {
         try {
-          const resp = await authFetch(`${API_BASE}/runs/${runId}`);
+          const resp = await authFetch(`${API_BASE}/runs/${runId}`, BACKGROUND);
           const data = await resp.json();
           if (data.error) return;
           onSnapshot(data);
@@ -603,7 +606,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
   useEffect(() => {
     if (isRunning || isDone) return;
     const check = () => {
-      authFetch(`${API_BASE}/sessions`).then(r => r.json()).then(data => {
+      authFetch(`${API_BASE}/sessions`, BACKGROUND).then(r => r.json()).then(data => {
         const sessions = data.sessions || [];
         if (!sessionId && sessions.length > 0) setSessionId(sessions[0].session_id);
         setSessionConnected(sessionId ? sessions.some(s => s.session_id === sessionId) : sessions.length > 0);
@@ -630,7 +633,7 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
     if (!runId) return;
     let cancelled = false;  // REQ-585: ignore a late in-flight resolve after runId changes
     const fetchEvidence = () => {
-      authFetch(`${API_BASE}/evidence/${runId}`)
+      authFetch(`${API_BASE}/evidence/${runId}`, BACKGROUND)
         .then(r => r.json())
         .then(data => { if (!cancelled && !data.error) setEvidence(data); })
         .catch(() => {});
