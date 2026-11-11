@@ -170,13 +170,18 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
             elapsed = max(clock() - started, steady() - steady_start)
             if elapsed > RETRY_SECONDS or clock() < started:
                 raise Stop(f"the write's outcome is unresolved after {elapsed:.0f} s: it is not sent again; {look}")
-            seq, hold, current = version()
-            if confirm_again:
-                if confirmed is None:
-                    confirmed = seq
-                elif seq != confirmed:
-                    confirm_again(seq, current)   # raises Stop unless the operator confirms again
-                    confirmed = seq
+            try:
+                seq, hold, current = version()
+                if confirm_again:
+                    if confirmed is None:
+                        confirmed = seq
+                    elif seq != confirmed:
+                        confirm_again(seq, current)   # raises Stop unless the operator confirms again
+                        confirmed = seq
+            except Stop as exc:   # after a lost answer, no exit may say nothing was sent
+                if not lost:
+                    raise
+                raise Stop(f"{str(exc).split(';')[0]}; an earlier attempt's outcome is unresolved: {look}") from None
             elapsed = max(clock() - started, steady() - steady_start)   # again after the read and any prompt
             if elapsed > RETRY_SECONDS or clock() < started:
                 raise Stop(f"{elapsed:.0f} s passed before the write could be sent, so it is not sent"
@@ -257,7 +262,9 @@ def sleep_check():
     except guard.Unknown as exc:
         return "unknown", str(exc)
     at = after.get("at") if isinstance(after, dict) else None
-    if guard.finite(at) and not sent - guard.CLOCK_SKEW <= at <= received + guard.CLOCK_SKEW:
+    previous = before.get("at") if isinstance(before, dict) else None
+    new = guard.finite(at) and not (guard.finite(previous) and at <= previous)   # fresh()'s own order
+    if new and not sent - guard.CLOCK_SKEW <= at <= received + guard.CLOCK_SKEW:
         # this machine's clock and Lambda's disagree: the sleep's own time could not be trusted (section 3), so make
         # sleep refuses, --force included
         return "clock", (f"the record's time is {at - received:+.0f} s from this machine's clock, more than "

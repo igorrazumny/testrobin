@@ -102,7 +102,11 @@ if [ "$MODE" = status ]; then
   echo "credential: $seen"
   echo "latest dry run:"
   seen=$(probe latest) || { echo "  $seen"; exit 0; }
-  if [ "$seen" = missing ]; then echo "  (no table)"; else show_record <<< "$seen"; fi
+  case "$seen" in   # an empty answer (probe's "present") is no app item yet: the CLI prints nothing
+    missing) echo "  (no table)" ;;
+    present) echo "  (no dry run recorded yet)" ;;
+    *) show_record <<< "$seen" ;;
+  esac
   exit 0
 fi
 

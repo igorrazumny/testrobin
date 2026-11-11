@@ -441,3 +441,13 @@ def test_setup_stops_on_a_read_it_cannot_make_and_creates_nothing_in_its_place(f
 def test_an_unknown_argument_stops_before_any_aws_call(fake):
     r = run(fake, "--wake")
     assert r.returncode == 1 and "unknown argument" in r.stderr and calls(fake) == []
+
+
+def test_status_before_the_reconcilers_first_run_says_no_record_yet(fake):
+    """The table exists, no app item; the CLI prints nothing for it."""
+    assert run(fake).returncode == 0
+    state = json.loads((fake / "state.json").read_text())
+    state.pop("item", None)
+    (fake / "state.json").write_text(json.dumps(state))
+    r = run(fake, "--status")
+    assert r.returncode == 0 and "(no dry run recorded yet)" in r.stdout, r.stdout + r.stderr

@@ -61,6 +61,11 @@ elif cmd == "dynamodb transact-write-items":
     if what == "cancel-validation":
         fail("An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: "
              "Transaction cancelled, please refer cancellation reasons for specific reasons [None, ValidationError]")
+    if what == "lost-unapplied-then-intervene":   # not applied, the answer lost, and another operator's wake lands
+        it = items.setdefault("intent#dry-run", {"pk": {"S": "intent#dry-run"}, "seq": {"N": "0"}})
+        seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq)
+        it["op"] = typed({"kind": "wake", "seq": seq, "at": time.time(), "by": "arn:aws:iam::123456789012:user/other", "id": "other%d" % seq})
+        save(); what = "lost-unapplied"
     if what == "lost-unapplied": fail("Connection was closed before we received a valid response from endpoint URL")
     if what == "intervene-sleep":   # another operator's sleep lands first, ending the hold
         it = items["intent#dry-run"]; seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq); it.pop("hold_until", None)
@@ -545,3 +550,41 @@ def test_a_refusal_after_a_lost_answer_says_unresolved_and_names_the_receipt(wor
     code, _, err = main(capsys, "wake")
     assert code == 1 and "an earlier attempt's outcome is unresolved" in err and "receipt#" in err
     assert "nothing was written" not in err
+
+
+def test_a_reconciler_that_stores_nothing_is_never_called_a_clock_fault(world, capsys, monkeypatch):
+    """An old record and a run that stores nothing is "no new record", and --force may
+    go on with that unknown."""
+    old = dict(awake(), at=time.time() - 45)
+    s = state(world, next=None)
+    s["items"]["app"] = {"pk": {"S": "app"}, "dry_run": rec.typed(old)}
+    state(world, items=s["items"])
+    code, out, err = main(capsys, "sleep")
+    assert code == 1 and "stored no new record" in out and "clock" not in out + err
+    _typed(monkeypatch, "end runs")
+    code, out, err = main(capsys, "sleep", "--force")
+    assert code == 0 and "written: intent 1: sleep (forced)" in out, err
+
+
+@pytest.mark.parametrize("second", ["unreadable", "declined"])
+def test_after_a_lost_answer_every_exit_says_unresolved(world, capsys, monkeypatch, second):
+    """A failed read of the next version, or a declined second confirmation, after a
+    lost answer never says nothing was sent; it names the receipt."""
+    if second == "unreadable":
+        original = cmd.version
+        calls_made = []
+
+        def version():
+            calls_made.append(1)
+            if len(calls_made) > 1:
+                raise cmd.Stop("could not read intent#dry-run (ProvisionedThroughputExceededException); nothing was sent")
+            return original()
+        monkeypatch.setattr(cmd, "version", version)
+        state(world, tx=["lost-unapplied"])
+        code, _, err = main(capsys, "wake")
+    else:
+        state(world, tx=["lost-unapplied-then-intervene"], next=awake())
+        _typed(monkeypatch, "end runs", "no")
+        code, _, err = main(capsys, "sleep", "--force")
+    assert code == 1 and "an earlier attempt's outcome is unresolved" in err and "receipt#" in err, err
+    assert "nothing was sent" not in err and "nothing was written" not in err
