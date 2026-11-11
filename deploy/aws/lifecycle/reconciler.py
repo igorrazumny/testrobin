@@ -56,6 +56,7 @@ CONTROL_HEADER = "X-TestRobin-Control"
 KEY = {"pk": {"S": "app"}}
 INTENT_KEY = {"pk": {"S": "intent#dry-run"}}           # the operators' item in step 3 (operator plan, section 10)
 OP_KINDS = ("wake", "hold", "sleep")
+WORK_KEYS = {"admission_held": bool, "browser_reserved": bool, "run_tasks": int}   # backend/control.py work()
 SLEEP_VALID_SECONDS = {True: 2 * 60, False: 10 * 60}   # a forced sleep 2 minutes, an unforced one 10 (section 3)
 AHEAD_SECONDS = 60                                     # an intent further ahead of this clock is invalid (section 3)
 RESOLVED_KEPT = 20                                     # the record keeps the last 20 resolutions (section 2)
@@ -295,6 +296,16 @@ def _quiescence(app):
     return None
 
 
+def work_counts(work):
+    """The work counts that are not empty, {} for a positive no-work answer, or None when the three counts are missing,
+    extra or malformed. The one judgement of no work shared by the reconciler, make sleep and the deploy guard
+    (operator plan, section 4)."""
+    if not isinstance(work, dict) or set(work) != set(WORK_KEYS) or not all(
+            type(work[k]) is kind and (kind is not int or work[k] >= 0) for k, kind in WORK_KEYS.items()):
+        return None
+    return {k: v for k, v in work.items() if v}
+
+
 def _ready(app):
     """True, False, or None for no usable answer. Not ready is 503 {"ready": false} today and 200 {"ready":
     false} once the app answers no 502, 503 or 504 itself (phase-2 plan revision 4, P4)."""
@@ -419,12 +430,17 @@ def _decision(obs, now, op, held):
     if not unambiguous(obs):   # replacing; before any decision that rests on a task or the app's answers
         why = (f"a deployment or an overlap is in progress, or ECS's answers disagree ({_overlap(obs)}), so nothing "
                "is attributable")
+        if wakes and service["desired"] == 0:   # every task is being stopped: nothing will serve
+            return out("nothing", why, "waits", "the wake follows the sleep")
         return out("nothing", why, *(("done", "a task serves during the deployment or overlap") if wakes
                                      else ("waits", "it waits for the deployment's or the overlap's end")))
     q = _quiescence(app)
-    work = {k: v for k, v in ((q or {}).get("work") or {}).items() if v} if q else {}
+    counts = work_counts(q.get("work")) if q else None
     detail = app.get("error") or f"quiescence answered {(app.get('quiescence') or {}).get('status')}"
     silent = f"the app's control path does not answer ({detail})"
+    if q is not None and counts is None:   # an answer without its three counts is not a positive no-work answer
+        q, silent = None, "the app's work counts are missing or malformed"
+    work = counts or {}
     protected = running[0]["protected"]
     if service["desired"] == 0:                       # the one task is being stopped: going_to_sleep as seen here
         if kind == "sleep" and force:

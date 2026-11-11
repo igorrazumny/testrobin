@@ -19,6 +19,7 @@ failure is never taken for "no work". Standard library only; it calls the aws co
 stand-in on PATH.
 """
 import datetime
+import importlib.util
 import json
 import math
 import subprocess
@@ -27,9 +28,12 @@ import tempfile
 import time
 from pathlib import Path
 
+_spec = importlib.util.spec_from_file_location("reconciler", Path(__file__).resolve().parent / "lifecycle" / "reconciler.py")
+reconciler = importlib.util.module_from_spec(_spec)   # the reconciler's judgement of no work, shared
+_spec.loader.exec_module(reconciler)
+
 KEY = '{"pk": {"S": "app"}}'
 CLOCK_SKEW = 30   # seconds either side of this machine's send and receive times
-WORK_KEYS = {"admission_held": bool, "browser_reserved": bool, "run_tasks": int}   # backend/control.py work()
 STATUS = "make setup-lifecycle ARGS=--status"
 OVERRIDE = '--end-runs (make deploy-app ARGS="<the same arguments> --end-runs")'
 
@@ -114,9 +118,10 @@ def stored_record(out):
     return plain(item["dry_run"]) if "dry_run" in item else None
 
 
-def judge(before, after, sent, received):
-    """("go" | "work" | "unknown", why) from the records read before and after the reconciler's run, and this machine's
-    times just before the invocation was sent and just after its answer."""
+def fresh(before, after, sent, received):
+    """None when the record after the run is new, timed by Lambda between this machine's send and receive times (30 s
+    either side) and whole (an observation that read the item and ECS); else ("unknown", why). judge() and the operator
+    commands' make sleep share it (the operator plan, section 4)."""
     if not isinstance(after, dict) or not finite(after.get("at")):
         return "unknown", "the reconciler's run left no readable record"
     previous = before.get("at") if isinstance(before, dict) else None
@@ -130,36 +135,50 @@ def judge(before, after, sent, received):
     service = observed.get("service")
     if observed.get("item") not in ("present", "absent") or not isinstance(service, dict) or "error" in service:
         return "unknown", "the reconciler's observation did not read the item and ECS"
+    return None
+
+
+def judge(before, after, sent, received):
+    """("go" | "work" | "unknown", why) from the records read before and after the reconciler's run, and this machine's
+    times just before the invocation was sent and just after its answer."""
+    stale = fresh(before, after, sent, received)
+    if stale:
+        return stale
+    observed = after["observed"]
     awake = after.get("awake") if isinstance(after.get("awake"), dict) else {}
     if awake.get("identity") is not True:
         return "unknown", "not one attributable task (an overlap, a deployment, a task starting or ECS's answers disagree)"
     app = observed.get("app") if isinstance(observed.get("app"), dict) else {}
     if app.get("quiescence_status") != 200:
         return "unknown", f"the app's control path did not answer (quiescence answered {app.get('quiescence_status')})"
-    work = app.get("work")
-    if not isinstance(work, dict) or set(work) != set(WORK_KEYS) or not all(
-            type(work[k]) is kind and (kind is not int or work[k] >= 0) for k, kind in WORK_KEYS.items()):
+    busy = reconciler.work_counts(app.get("work"))   # the one judgement of no work
+    if busy is None:
         return "unknown", "the work counts are missing or malformed"
-    busy = {k: v for k, v in work.items() if v}
     if busy:
         return "work", ", ".join(f"{k} {json.dumps(v)}" for k, v in sorted(busy.items()))
     return "go", "no admission held, no browser reserved, no run task"
 
 
-def look(project, region):
-    """(verdict, why, the record's time): the reconciler invoked once, and the record its run wrote."""
+class Unknown(Exception):
+    """The look could not be completed; the message names why."""
+
+
+def fetch(project, region):
+    """(before, after, sent, received): the record before the reconciler's run, the record that run wrote, and this
+    machine's times just before the invocation was sent and just after its answer. Raises Unknown with the cause when
+    the look cannot be completed; the operator commands share it."""
     lifecycle = f"{project}-lifecycle"   # the reconciler's function and its table (make setup-lifecycle)
     get = ("dynamodb", "get-item", "--table-name", lifecycle, "--region", region, "--key", KEY, "--consistent-read",
            "--projection-expression", "dry_run", "--output", "json")
     rc, out, err = aws(*get)
     if rc != 0:
         if "ResourceNotFoundException" in err:
-            return "unknown", f"the lifecycle table {lifecycle} does not exist (make setup-lifecycle)", None
-        return "unknown", f"the lifecycle record could not be read ({first_line(err)})", None
+            raise Unknown(f"the lifecycle table {lifecycle} does not exist (make setup-lifecycle)")
+        raise Unknown(f"the lifecycle record could not be read ({first_line(err)})")
     try:
         before = stored_record(out)
     except (ValueError, KeyError, TypeError, AttributeError):
-        return "unknown", "the lifecycle record before the run is unreadable", None
+        raise Unknown("the lifecycle record before the run is unreadable") from None
     with tempfile.TemporaryDirectory() as work:
         sent = time.time()
         rc, out, err = aws("lambda", "invoke", "--function-name", lifecycle, "--region", region, "--payload", "{}",
@@ -168,17 +187,26 @@ def look(project, region):
         received = time.time()
     if rc != 0:
         if "ResourceNotFoundException" in err:
-            return "unknown", f"the reconciler {lifecycle} is not set up (make setup-lifecycle)", None
-        return "unknown", f"the reconciler could not be invoked ({first_line(err)})", None
+            raise Unknown(f"the reconciler {lifecycle} is not set up (make setup-lifecycle)")
+        raise Unknown(f"the reconciler could not be invoked ({first_line(err)})")
     if out.strip() != "None":
-        return "unknown", f"the reconciler's run failed ({out.strip() or 'no answer'})", None
+        raise Unknown(f"the reconciler's run failed ({out.strip() or 'no answer'})")
     rc, out, err = aws(*get)
     if rc != 0:
-        return "unknown", f"the lifecycle record could not be read after the run ({first_line(err)})", None
+        raise Unknown(f"the lifecycle record could not be read after the run ({first_line(err)})")
     try:
         after = stored_record(out)
     except (ValueError, KeyError, TypeError, AttributeError):
-        return "unknown", "the lifecycle record after the run is unreadable", None
+        raise Unknown("the lifecycle record after the run is unreadable") from None
+    return before, after, sent, received
+
+
+def look(project, region):
+    """(verdict, why, the record's time): the reconciler invoked once, and the record its run wrote, judged."""
+    try:
+        before, after, sent, received = fetch(project, region)
+    except Unknown as exc:
+        return "unknown", str(exc), None
     verdict, why = judge(before, after, sent, received)
     return verdict, why, after.get("at") if isinstance(after, dict) else None
 

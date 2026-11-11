@@ -11,6 +11,7 @@ import datetime
 import importlib.util
 import io
 import json
+import re
 import sys
 import types
 import urllib.error
@@ -217,7 +218,7 @@ def test_the_source_has_no_call_that_changes_anything():
     source = (ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py").read_text()
     for call in ("update_service", "stop_task", "run_task", "start_task", "update_task_protection",
                  "change_resource_record_sets", "put_item", "delete_item", "transact_write", "put_parameter"):
-        assert call not in source
+        assert not re.search(rf"\b{call}\b", source), call   # whole names: the count run_tasks is no call
     assert source.count("UpdateExpression") == 1 and 'method="GET"' in source and "POST" not in source
 
 

@@ -32,7 +32,23 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
-exists() { "$@" >/dev/null 2>&1; }
+# probe CMD...: prints the answer, or "missing" only when AWS says the thing does not exist; any other failed read
+# is "unreadable (<cause>)" and returns 1, never absence (the rule of setup-wake).
+probe() {
+  local out err
+  if out=$("$@" 2>"$WORK/probe.err"); then echo "${out:-present}"; return 0; fi
+  err=$(head -n 1 "$WORK/probe.err")
+  case "$err" in
+    *ResourceNotFoundException*|*NoSuchEntity*|*ParameterNotFound*) echo missing ;;
+    *) echo "unreadable (${err:-no answer})"; return 1 ;;
+  esac
+}
+# present CMD...: 0 when it exists, 1 when AWS says it does not; stops the script when it cannot be read.
+present() {
+  local seen
+  seen=$(probe "$@") || die "could not read whether it exists: $seen; nothing more was changed"
+  [ "$seen" != missing ]
+}
 
 MODE=setup
 [ $# -le 1 ] || die "too many arguments (usage: setup-lifecycle.sh [--status|--remove])"
@@ -76,27 +92,30 @@ latest() {
 }
 
 if [ "$MODE" = status ]; then
-  echo "table:      $(aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text 2>/dev/null || echo missing)"
-  echo "time to live: $(ttl 2>/dev/null | tr '\t' ' ' || echo unreadable)"
-  echo "function:   $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
-  echo "schedule:   $(aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text 2>/dev/null || echo missing)"
-  echo "credential: $(exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" && echo present || echo missing)"
+  echo "table:      $(probe aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text)"
+  echo "time to live: $(probe ttl | tr '\t' ' ')"
+  echo "function:   $(probe aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text)"
+  echo "schedule:   $(probe aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text)"
+  seen=$(probe aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" --query Parameter.Name --output text) \
+    && [ "$seen" != missing ] && seen=present   # never the value: only that it exists
+  echo "credential: $seen"
   echo "latest dry run:"
-  if latest > "$WORK/item.json" 2>/dev/null; then show_record < "$WORK/item.json"; else echo "  (no table)"; fi
+  seen=$(probe latest) || { echo "  $seen"; exit 0; }
+  if [ "$seen" = missing ]; then echo "  (no table)"; else show_record <<< "$seen"; fi
   exit 0
 fi
 
 if [ "$MODE" = remove ]; then
-  if exists aws events describe-rule --name "$NAME" --region "$REGION"; then
+  if present aws events describe-rule --name "$NAME" --region "$REGION"; then
     aws events remove-targets --rule "$NAME" --ids 1 --region "$REGION" >/dev/null
     aws events delete-rule --name "$NAME" --region "$REGION"
     echo "schedule removed"
   fi
-  if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+  if present aws lambda get-function --function-name "$NAME" --region "$REGION"; then
     aws lambda delete-function --function-name "$NAME" --region "$REGION"
     echo "function removed"
   fi
-  if exists aws iam get-role --role-name "$NAME"; then
+  if present aws iam get-role --role-name "$NAME"; then
     aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
     aws iam delete-role --role-name "$NAME"
     echo "role removed"
@@ -141,7 +160,7 @@ sys.exit(0 if header and whole == header else 1)' "$WORK/protection.json" 2>/dev
 echo "its data protection replaces the header in every detail"
 
 echo "### the controller's credential (${CREDENTIAL_PARAM}) ###"
-if exists aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
+if present aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
   echo "present, kept (the app holds it)"
 else  # put-parameter without --overwrite: an existing value is never replaced
   openssl rand -hex 32 | tr -d '\n' > "$WORK/credential"
@@ -152,7 +171,7 @@ else  # put-parameter without --overwrite: an existing value is never replaced
 fi
 
 echo "### the lifecycle table (${NAME}) ###"
-if exists aws dynamodb describe-table --table-name "$NAME" --region "$REGION"; then
+if present aws dynamodb describe-table --table-name "$NAME" --region "$REGION"; then
   echo "present"
 else
   aws dynamodb create-table --table-name "$NAME" --billing-mode PAY_PER_REQUEST \
@@ -170,7 +189,7 @@ read -r TTL_STATUS TTL_NAME <<< "$TTL_NOW"
 case "${TTL_STATUS:-}" in
   ENABLED|ENABLING)
     [ "${TTL_NAME:-}" = "$TTL_ATTRIBUTE" ] \
-      || die "the table's time to live is on ${TTL_NAME:-another attribute}, not ${TTL_ATTRIBUTE}; nothing was changed: check it"
+      || die "the table's time to live is on ${TTL_NAME:-another attribute}, not ${TTL_ATTRIBUTE}; the time to live was not changed: check it"
     echo "on (${TTL_STATUS})" ;;
   DISABLED)
     aws dynamodb update-time-to-live --table-name "$NAME" --region "$REGION" \
@@ -210,7 +229,7 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
-if exists aws iam get-role --role-name "$NAME"; then
+if present aws iam get-role --role-name "$NAME"; then
   echo "present"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
@@ -282,7 +301,7 @@ aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/de
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
 SETTINGS=(--runtime python3.13 --handler reconciler.handler --role "$ROLE_ARN" --timeout 30 --memory-size 128
           --environment "file://${WORK}/env.json")
-if exists aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+if present aws lambda get-function --function-name "$NAME" --region "$REGION"; then
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/reconciler.zip" \
     --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"

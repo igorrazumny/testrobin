@@ -136,6 +136,7 @@ def test_the_record_must_be_new_and_timed_between_send_and_receive():
     (0, "{}", "", "unknown"),
     (0, json.dumps({"services": None, "failures": []}), "", "unknown"),
     (0, json.dumps({"services": [], "failures": []}), "", "unknown"),
+    (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 0}]}), "", "unknown"),   # T2: no list of failures
     (0, json.dumps({"services": [{"runningCount": 1}], "failures": []}), "", "unknown"),
     (0, json.dumps({"services": [{"status": "OTHER", "runningCount": 1}], "failures": []}), "", "unknown"),
     (0, json.dumps({"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": [{"reason": "MISSING"}]}), "", "unknown"),
@@ -171,6 +172,7 @@ if cmd == "ecs describe-services" and arg("--output") == "json":
     if S["ecs"] == "fail": fail("An error occurred (AccessDeniedException) when calling the DescribeServices operation")
     if S["ecs"] == "nocluster": fail("An error occurred (ClusterNotFoundException) when calling the DescribeServices operation")
     if S.get("ecs_json") is not None: print(S["ecs_json"]); sys.exit(0)   # any answer a test gives
+    if S.get("ecs_bytes"): sys.stdout.buffer.write(b"\xff\xfe not text\n"); sys.exit(0)   # T1: the guard's own failure
     print(json.dumps({"none": {"services": [], "failures": [{"arn": "x", "reason": "MISSING"}]},
                       "idle": {"services": [{"status": "ACTIVE", "runningCount": 0}], "failures": []},
                       "running": {"services": [{"status": "ACTIVE", "runningCount": 1}], "failures": []}}[S["ecs"]]))
@@ -346,19 +348,21 @@ def test_a_record_timed_beyond_any_date_refuses_with_its_cause(world):
     assert r.returncode == 0 and "deploy guard: --end-runs: unknown: the record's time is" in r.stdout, r.stderr
 
 
-def test_the_guards_own_failure_is_unknown_and_never_no_work(monkeypatch, capsys):
+@pytest.mark.parametrize("error", [RuntimeError, KeyError, TypeError, UnicodeDecodeError])
+def test_the_guards_own_failure_is_unknown_and_never_no_work(monkeypatch, capsys, error):
     """A defect of the guard refuses with its cause, the status command and then the override; --end-runs goes on
-    and says so, so a deploy, an urgent fix included, is never stuck behind it with no way on."""
+    and says so, so a deploy, an urgent fix included, is never stuck behind it with no way on. T3: any exception."""
     def defect(*args):
-        raise RuntimeError("a defect of the guard")
+        raise error("utf-8", b"\xff", 0, 1, "invalid") if error is UnicodeDecodeError else error("a defect")
     monkeypatch.setattr(guard, "aws", defect)
+    name = error.__name__
     assert guard.entry(["testrobin", "us-east-2"]) == 1
     err = capsys.readouterr().err
-    assert "cannot tell whether a run is in progress: the guard itself failed (RuntimeError)" in err
+    assert f"cannot tell whether a run is in progress: the guard itself failed ({name})" in err
     assert err.index("the guard itself failed") < err.index("make setup-lifecycle ARGS=--status") < err.index("--end-runs")
     assert guard.entry(["testrobin", "us-east-2", "--end-runs"]) == 0
     out = capsys.readouterr().out
-    assert "--end-runs: unknown: the guard itself failed (RuntimeError)" in out and "a run in progress may be ended" in out
+    assert f"--end-runs: unknown: the guard itself failed ({name})" in out and "a run in progress may be ended" in out
 
 
 @pytest.mark.parametrize("argv", [[], ["testrobin"], ["testrobin", "us-east-2", "--force"],
@@ -396,3 +400,15 @@ def test_without_python3_the_deploy_stops_before_anything_changes(world, tmp_pat
     r = run(world, DEPLOY, "--build", ssm=BASE, PATH=f"{world / 'bin'}:{tools}")
     assert r.returncode == 1 and "python3 is needed for the deploy guard" in r.stderr, r.stderr
     assert changed(world) == [] and "pre-flight OK" in r.stdout
+
+
+def test_the_script_runs_the_last_guard_so_its_own_failure_refuses_before_anything_changes(world):
+    """ECS answers bytes that are no text, so the guard's own code fails inside the whole deploy. The
+    script must run entry(), not main(): a refusal with its cause and no traceback, and --end-runs goes on."""
+    r = deploy(world, ecs_bytes=True)
+    assert r.returncode != 0 and "the guard itself failed (UnicodeDecodeError)" in r.stderr, r.stderr
+    assert "Traceback" not in r.stderr and changed(world) == []
+    (world / "calls.jsonl").unlink()
+    r = deploy(world, "--end-runs", ecs_bytes=True)
+    assert r.returncode == 0 and "--end-runs: unknown: the guard itself failed (UnicodeDecodeError)" in r.stdout, r.stderr
+    assert "docker" in names(world) or changed(world)
