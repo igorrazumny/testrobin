@@ -113,7 +113,10 @@ elif cmd == "lambda invoke":
     open(a[a.index("--cli-binary-format") + 2], "w").write(json.dumps(
         {"statusCode": int(os.environ.get("FAKE_INVOKE_STATUS", "200")),
          "body": json.dumps({"state": "awake", "since": None, "expected_seconds": None})}))
-    import base64   # --log-type Tail: the log's tail, with Lambda's REPORT line
+    if os.environ.get("FAKE_INVOKE_FAIL"):
+        sys.stderr.write("An error occurred (TooManyRequestsException) when calling the Invoke operation\n"); sys.exit(254)
+    import base64   # --log-type Tail: the log's tail, with Lambda's REPORT line, only when it is asked for
+    if arg("--log-type") != "Tail": print(os.environ.get("FAKE_INVOKE_ERROR", "None") + "\tNone"); sys.exit(0)
     tail = "START RequestId: r1\nREPORT RequestId: r1\tDuration: 3.10 ms\tBilled Duration: 4 ms\tMemory Size: 128 MB\tInit Duration: 1412.00 ms\t\n"
     print(os.environ.get("FAKE_INVOKE_ERROR", "None") + "\t" + base64.b64encode(tail.encode()).decode())
 elif cmd == "lambda delete-function-url-config": state.pop("url", None); save()
@@ -170,7 +173,7 @@ def test_the_first_setup_makes_everything_and_checks_one_run(fake):
     assert r.returncode == 0, r.stderr
     create = call(fake, "lambda create-function")
     for name, value in (("--runtime", "python3.13"), ("--architectures", "arm64"), ("--handler", "wake.handler"),
-                        ("--timeout", "12"), ("--memory-size", "128")):
+                        ("--timeout", "15"), ("--memory-size", "128")):
         assert flag(create, name) == value
     with zipfile.ZipFile(fake / "function.zip") as z:
         assert sorted(z.namelist()) == ["index.html", "wake.py"]
@@ -415,3 +418,10 @@ def test_a_failed_read_in_the_setup_stops_it_without_creating_anything(fake, rea
 def test_an_unknown_argument_stops_before_any_aws_call(fake):
     r = run(fake, "--wake")
     assert r.returncode == 1 and "unknown argument" in r.stderr and calls(fake) == []
+
+
+def test_a_first_run_that_cannot_be_invoked_stops_with_the_scripts_own_message(fake):
+    """The invocation's status is kept, never lost in a here-string."""
+    r = run(fake, FAKE_INVOKE_FAIL="1")
+    assert r.returncode != 0 and "the function's first run could not be invoked" in r.stderr, r.stderr
+    assert "No such file or directory" not in r.stderr

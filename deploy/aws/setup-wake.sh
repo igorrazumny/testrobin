@@ -3,7 +3,7 @@
 # (the wake plan, revision 3, sections 1, 2, 4 and 6; deploy/aws/wake/wake.py).
 #   (no argument)  sets it up; safe to repeat. The function's role, which may only read the lifecycle item "app"
 #                  and write its own log (read back, then proved with IAM's simulator); the function (Python 3.13,
-#                  arm64, 128 MB, 10 s) with the waking page bundled and WAKE_MODE=dry-run; the account's concurrency
+#                  arm64, 128 MB, 15 s) with the waking page bundled and WAKE_MODE=dry-run; the account's concurrency
 #                  read and a cap tried (A1); its URL with AuthType AWS_IAM; the two permissions of TestRobin's
 #                  CloudFront distribution on it, and no other; then one run, checked. In dry run the function writes
 #                  and invokes nothing. Next, `make setup-edge` routes /_wake* to it.
@@ -19,7 +19,7 @@ TABLE=testrobin-lifecycle    # the lifecycle item's table (make setup-lifecycle)
 RECONCILER=testrobin-lifecycle
 DOMAIN=app.testrobin.ai
 MODE=dry-run
-TIMEOUT=12                   # seconds; at least wake.py's BUDGET_SECONDS plus MARGIN_SECONDS 
+TIMEOUT=15                   # seconds; at least wake.py's BUDGET_SECONDS plus MARGIN_SECONDS 
 CAP=5                        # the wake function's concurrent runs at most, once the account allows a reservation (A1)
 RETENTION=14                 # days of the function's log
 TRIES="${WAKE_TRIES:-12}"    # a new role takes a few seconds before Lambda may assume it
@@ -326,9 +326,11 @@ print(" ".join(sorted(s.get("Sid", "?") for s in json.load(sys.stdin)["Statement
 echo "### one run, checked ###"
 printf '%s' '{"version": "2.0", "rawPath": "/_wake/status", "requestContext": {"http": {"method": "GET", "path": "/_wake/status"}}}' \
   > "$WORK/event.json"
-read -r ERROR LOGS <<< "$(aws lambda invoke --function-name "$NAME" --payload "file://${WORK}/event.json" \
+# The invocation's own status is kept: a run that cannot be invoked stops here with AWS's error.
+INVOKED=$(aws lambda invoke --function-name "$NAME" --payload "file://${WORK}/event.json" \
   --log-type Tail --cli-binary-format raw-in-base64-out "$WORK/out.json" --region "$REGION" \
-  --query '[FunctionError,LogResult]' --output text)"
+  --query '[FunctionError,LogResult]' --output text) || die "the function's first run could not be invoked"
+read -r ERROR LOGS <<< "$INVOKED"
 [ "$ERROR" = "None" ] || { cat "$WORK/out.json" >&2; die "the function's first run failed (${ERROR})"; }
 python3 -I -c 'import json, sys
 answer = json.load(open(sys.argv[1]))

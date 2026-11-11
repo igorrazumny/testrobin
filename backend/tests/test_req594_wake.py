@@ -263,11 +263,12 @@ def test_the_budget_fits_the_functions_timeout_and_too_little_time_answers_500_w
     """The read's bound is explicit, fits the function's timeout from setup-wake.sh,
     and a request that finds less than the budget and its margin left answers 500 without reading."""
     timeout = int(re.search(r"^TIMEOUT=(\d+)", SETUP.read_text(), re.M).group(1))
-    assert wake.BUDGET_SECONDS == 2 + 2 * (1 + 2) + 1 and wake.BUDGET_SECONDS + wake.MARGIN_SECONDS <= timeout
+    assert wake.BUDGET_SECONDS == 5 + 2 * (1 + 2) + 1 and wake.BUDGET_SECONDS + wake.MARGIN_SECONDS <= timeout
     db = Dynamo(record())
     monkeypatch.setattr(wake, "_client", db)
     monkeypatch.setattr(wake, "PAGE", PAGE)
-    for ms, status in ((9999, 500), (10000, 200)):
+    edge = (wake.BUDGET_SECONDS + wake.MARGIN_SECONDS) * 1000   # 13 s
+    for ms, status in ((edge - 1, 500), (edge, 200)):
         context = types.SimpleNamespace(get_remaining_time_in_millis=lambda ms=ms: ms)
         assert wake.handler(event(), context)["statusCode"] == status, ms
     assert len(db.calls) == 1                                    # the refused request read nothing
@@ -303,7 +304,8 @@ def test_the_real_client_tries_twice_in_all_against_a_server_that_never_answers(
                         ("AWS_ENDPOINT_URL_DYNAMODB", f"http://127.0.0.1:{server.getsockname()[1]}")):
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(wake, "_client", None)
-    context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 10_000)
+    timeout = int(re.search(r"^TIMEOUT=(\d+)", SETUP.read_text(), re.M).group(1))   # the function's own, 15 s
+    context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: timeout * 1000)
     started = time.monotonic()
     response = wake.handler(event(), context)
     took = time.monotonic() - started
