@@ -363,7 +363,8 @@ def incident(obs, previous, now):
                previous.get("alerted") is True, False)
     if obs["item"].get("error") or obs["service"].get("error"):
         return carried
-    if not any(t["status"] == "RUNNING" for t in obs["tasks"]) or _quiescence(obs["app"]) is not None:
+    q = _quiescence(obs["app"])   # an answer without its three counts is no answer here either
+    if not any(t["status"] == "RUNNING" for t in obs["tasks"]) or (q is not None and work_counts(q.get("work")) is not None):
         return None, False, False
     since = carried[0] if carried[0] is not None else now
     email = now - since >= UNKNOWN_ALERT_SECONDS and not carried[1]

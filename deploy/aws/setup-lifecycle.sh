@@ -37,7 +37,8 @@ need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 probe() {
   local out err
   if out=$("$@" 2>"$WORK/probe.err"); then echo "${out:-present}"; return 0; fi
-  err=$(head -n 1 "$WORK/probe.err")
+  # The AWS CLI writes a blank line before its error: the first line with text.
+  err=$(grep -m 1 '[^[:space:]]' "$WORK/probe.err" || true)
   case "$err" in
     *ResourceNotFoundException*|*NoSuchEntity*|*ParameterNotFound*) echo missing ;;
     *) echo "unreadable (${err:-no answer})"; return 1 ;;

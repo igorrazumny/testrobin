@@ -179,7 +179,7 @@ if cmd == "ecs describe-services" and arg("--output") == "json":
 elif cmd == "dynamodb get-item":
     log()
     if S.get("table") == "missing": fail("An error occurred (ResourceNotFoundException) when calling the GetItem operation")
-    print(json.dumps({"Item": {"pk": {"S": "app"}, "dry_run": typed(S["record"])}} if S.get("record") else {}))
+    if S.get("record"): print(json.dumps({"Item": {"pk": {"S": "app"}, "dry_run": typed(S["record"])}}))   # else nothing, as the CLI
 elif cmd == "lambda invoke":   # the reconciler's run: it stores S["next"], timed by Lambda's clock
     log()
     if S.get("invoke") == "missing": fail("An error occurred (ResourceNotFoundException) when calling the Invoke operation")
@@ -412,3 +412,20 @@ def test_the_script_runs_the_last_guard_so_its_own_failure_refuses_before_anythi
     r = deploy(world, "--end-runs", ecs_bytes=True)
     assert r.returncode == 0 and "--end-runs: unknown: the guard itself failed (UnicodeDecodeError)" in r.stdout, r.stderr
     assert "docker" in names(world) or changed(world)
+
+
+def test_a_reconciler_that_cannot_load_is_the_guards_own_failure(monkeypatch, capsys, tmp_path):
+    """The reconciler's module loads inside entry()'s guard, so a broken copy refuses
+    with its cause and --end-runs goes on, never a traceback with no way on."""
+    fresh = _load("deploy_guard_w3", ROOT / "deploy" / "aws" / "deploy_guard.py")
+    broken = tmp_path / "deploy_guard.py"
+    (tmp_path / "lifecycle").mkdir()
+    (tmp_path / "lifecycle" / "reconciler.py").write_text("def broken(:\n")
+    monkeypatch.setattr(fresh, "__file__", str(broken))
+    record = stored(dict(observation(), at=SENT + 1))   # a positive record: judge() reaches the shared judgement
+    monkeypatch.setattr(fresh, "look", lambda p, r: (*fresh.judge(None, record, SENT, RECEIVED), None))
+    monkeypatch.setattr(fresh, "service_state", lambda *a: ("running", "one task"))
+    monkeypatch.setattr(fresh, "aws", lambda *a: (0, "", ""))
+    assert fresh.entry(["testrobin", "us-east-2"]) == 1
+    assert "the guard itself failed (SyntaxError)" in capsys.readouterr().err
+    assert fresh.entry(["testrobin", "us-east-2", "--end-runs"]) == 0

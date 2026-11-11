@@ -45,7 +45,7 @@ def _load(name, path):
 
 
 guard = _load("deploy_guard", HERE.parent / "deploy_guard.py")    # the look at the reconciler's record
-rec = guard.reconciler                                             # DynamoDB's typed values; the judgement of no work
+rec = guard.reconciler()                                           # DynamoDB's typed values; the judgement of no work
 
 PROJECT, REGION = "testrobin", "us-east-2"
 TABLE = FUNCTION = f"{PROJECT}-lifecycle"
@@ -73,6 +73,8 @@ def get(pk, sending):
     after = "the write's outcome is unknown: read make lifecycle-status before running it again"
     if rc != 0:
         raise Stop(f"could not read {pk} ({guard.first_line(err)}); " + ("nothing was sent" if not sending else after))
+    if not out.strip():   # the AWS CLI prints nothing when the item does not exist
+        return None
     try:
         item = json.loads(out).get("Item")
         return None if not item else {k: rec.plain(v) for k, v in item.items()}
@@ -155,17 +157,19 @@ def receipt(op):
     return found["seq"]
 
 
-def write(op, confirm_again=None, clock=time.time, steady=time.monotonic):
+def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.monotonic):
     """The intent written once (section 3); returns the sequence it was given. confirm_again(seq, current op) is asked
-    before a forced sleep goes on over a version other than the one confirmed."""
+    before a forced sleep goes on over a version other than confirmed, the sequence read before the operator was asked
+    (The typing window is far longer than a transaction's)."""
     started, steady_start = clock(), steady()
-    confirmed = None
+    lost = 0
+    look = (f"before running it again, read its receipt: aws dynamodb get-item --table-name {TABLE} --region {REGION} "
+            f"--key '{{\"pk\": {{\"S\": \"receipt#{op['id']}\"}}}}' (an empty answer is no receipt yet)")
     with tempfile.TemporaryDirectory() as folder:
         for _ in range(RETRY_ROUNDS):
             elapsed = max(clock() - started, steady() - steady_start)
             if elapsed > RETRY_SECONDS or clock() < started:
-                raise Stop(f"the write's outcome is unresolved after {elapsed:.0f} s: it is not sent again; read "
-                           "make lifecycle-status")
+                raise Stop(f"the write's outcome is unresolved after {elapsed:.0f} s: it is not sent again; {look}")
             seq, hold, current = version()
             if confirm_again:
                 if confirmed is None:
@@ -173,18 +177,28 @@ def write(op, confirm_again=None, clock=time.time, steady=time.monotonic):
                 elif seq != confirmed:
                     confirm_again(seq, current)   # raises Stop unless the operator confirms again
                     confirmed = seq
+            elapsed = max(clock() - started, steady() - steady_start)   # again after the read and any prompt
+            if elapsed > RETRY_SECONDS or clock() < started:
+                raise Stop(f"{elapsed:.0f} s passed before the write could be sent, so it is not sent"
+                           + (f"; an earlier attempt's outcome is unresolved: {look}" if lost else "; nothing was written"))
             outcome, detail = send(transaction(op, seq, hold), folder)
+            lost += outcome == "unknown"
             if outcome == "committed":
                 return seq + 1
+            unresolved = f"; an earlier attempt's outcome is unresolved: {look}" if lost else \
+                "; nothing was written"   # a refusal does not settle an earlier lost answer
             if outcome == "refused":
-                raise Stop(f"the write was refused ({detail}); nothing was written")
+                raise Stop(f"the write was refused ({detail}){unresolved}")
             if outcome == "cancelled" and not set(detail) <= CONTENTION:
-                raise Stop(f"the write was refused ({', '.join(r for r in detail if r not in CONTENTION)}); nothing "
-                           "was written")
+                raise Stop(f"the write was refused ({', '.join(r for r in detail if r not in CONTENTION)})"
+                           + unresolved)
             given = receipt(op)               # cancelled by contention, or the answer lost: the receipt decides
             if given is not None:
                 print(f"recorded by an earlier attempt of this command, as intent {given}; not sent again")
                 return given
+        if lost:   # an answer was lost: the outcome is unresolved, not another operator's write
+            raise Stop(f"the write's outcome is unresolved after {RETRY_ROUNDS} attempts ({lost} answers lost): it is "
+                       f"not sent again; {look}")
         raise Stop(f"{RETRY_ROUNDS} writes in a row met another operator's write first; nothing was written: run it again")
 
 
@@ -215,7 +229,11 @@ def outcome_of(seq):
     except guard.Unknown as exc:
         print(f"the reconciler's run did not act now ({exc}); the intent waits for the next scheduled run, within a "
               "minute")
-        item = get("app", sending=False)
+        try:
+            item = get("app", sending=False)
+        except Stop as exc:   # the intent is written; only its outcome is unread
+            return (f"intent {seq} was written; its outcome could not be read ({str(exc).split(';')[0]}): read make "
+                    "lifecycle-status")
         record = (item or {}).get("dry_run")
         acted = "the latest record says"
     if not isinstance(record, dict):
@@ -238,6 +256,12 @@ def sleep_check():
         before, after, sent, received = guard.fetch(PROJECT, REGION)
     except guard.Unknown as exc:
         return "unknown", str(exc)
+    at = after.get("at") if isinstance(after, dict) else None
+    if guard.finite(at) and not sent - guard.CLOCK_SKEW <= at <= received + guard.CLOCK_SKEW:
+        # this machine's clock and Lambda's disagree: the sleep's own time could not be trusted (section 3), so make
+        # sleep refuses, --force included
+        return "clock", (f"the record's time is {at - received:+.0f} s from this machine's clock, more than "
+                         f"{guard.CLOCK_SKEW} s: check this machine's clock")
     verdict, why = guard.judge(before, after, sent, received)
     if verdict == "unknown" and not guard.fresh(before, after, sent, received):
         service, tasks = after["observed"]["service"], after["observed"].get("tasks")
@@ -299,11 +323,14 @@ def main(argv):
     by = caller()
     if command == "sleep":
         verdict, why = sleep_check()
+        if verdict == "clock":
+            raise Stop(f"{why}; nothing was written")
         if not force and verdict not in ("go", "asleep"):
             saw = f"a run is in progress ({why})" if verdict == "work" else f"unknown: work may be in progress ({why})"
             print(f"make sleep: {saw}. Nothing was written. make sleep ARGS=--force puts the app to sleep and ends it.")
             return 1
         if force:
+            confirmed = version()[0]   # the state the operator confirms is the one read before asking
             saw = {"go": "no work seen", "asleep": "the app is asleep",
                    "work": f"a run is in progress ({why}), and it would be ended"}.get(
                 verdict, f"unknown ({why}): work may be in progress, and it would be ended")
@@ -318,7 +345,7 @@ def main(argv):
         if ask(f"Type '{CONFIRM}' to write the forced sleep after it: ") != CONFIRM:
             raise Stop("not confirmed again; nothing was written")
 
-    seq = write(op, confirm_again=again if force else None)
+    seq = write(op, confirm_again=again if force else None, confirmed=confirmed if force else None)
     print(f"written: {named(dict(op, seq=seq))}")
     print(outcome_of(seq))
     return 0

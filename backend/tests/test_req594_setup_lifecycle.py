@@ -44,12 +44,12 @@ def grants(s, action, resource, ctx):
 with open(os.path.join(D, "calls.jsonl"), "a") as f:
     f.write(json.dumps(a) + "\n")
 if cmd in os.environ.get("FAKE_DENY", "").split(","):   # a read refused: never taken for absence
-    sys.stderr.write("An error occurred (AccessDeniedException) when calling the operation\n"); sys.exit(254)
+    sys.stderr.write("\nAn error occurred (AccessDeniedException) when calling the operation\n"); sys.exit(254)
 P = os.path.join(D, "state.json")
 state = json.load(open(P)) if os.path.exists(P) else {}
 def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
-def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
+def gone(what): sys.stderr.write("\n" + what + "\n"); sys.exit(254)   # as the AWS CLI writes it: a blank line first
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
 REDACTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNREDACTED") else "\tx-testrobin-control")
 if cmd == "sts get-caller-identity": print(ACCT)

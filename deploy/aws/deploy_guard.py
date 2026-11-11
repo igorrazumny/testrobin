@@ -28,9 +28,19 @@ import tempfile
 import time
 from pathlib import Path
 
-_spec = importlib.util.spec_from_file_location("reconciler", Path(__file__).resolve().parent / "lifecycle" / "reconciler.py")
-reconciler = importlib.util.module_from_spec(_spec)   # the reconciler's judgement of no work, shared
-_spec.loader.exec_module(reconciler)
+_RECONCILER = []
+
+
+def reconciler():
+    """The reconciler's module, for its judgement of no work. Loaded on first use, so a
+    failed load is the guard's own failure inside entry(), never a traceback with no way on."""
+    if not _RECONCILER:
+        spec = importlib.util.spec_from_file_location(
+            "reconciler", Path(__file__).resolve().parent / "lifecycle" / "reconciler.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _RECONCILER.append(module)
+    return _RECONCILER[0]
 
 KEY = '{"pk": {"S": "app"}}'
 CLOCK_SKEW = 30   # seconds either side of this machine's send and receive times
@@ -114,6 +124,8 @@ def plain(value):
 
 def stored_record(out):
     """The dry-run record in get-item's JSON, as plain Python, or None when there is none."""
+    if not out.strip():   # the AWS CLI prints nothing when get-item finds no item
+        return None
     item = json.loads(out).get("Item") or {}
     return plain(item["dry_run"]) if "dry_run" in item else None
 
@@ -151,7 +163,7 @@ def judge(before, after, sent, received):
     app = observed.get("app") if isinstance(observed.get("app"), dict) else {}
     if app.get("quiescence_status") != 200:
         return "unknown", f"the app's control path did not answer (quiescence answered {app.get('quiescence_status')})"
-    busy = reconciler.work_counts(app.get("work"))   # the one judgement of no work
+    busy = reconciler().work_counts(app.get("work"))   # the one judgement of no work
     if busy is None:
         return "unknown", "the work counts are missing or malformed"
     if busy:
