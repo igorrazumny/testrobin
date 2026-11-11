@@ -43,11 +43,13 @@ def grants(s, action, resource, ctx):
             and all(condition(op, k, v, ctx) for op, block in s.get("Condition", {}).items() for k, v in block.items()))
 with open(os.path.join(D, "calls.jsonl"), "a") as f:
     f.write(json.dumps(a) + "\n")
+if cmd in os.environ.get("FAKE_DENY", "").split(","):   # a read refused: never taken for absence
+    sys.stderr.write("\nAn error occurred (AccessDeniedException) when calling the operation\n"); sys.exit(254)
 P = os.path.join(D, "state.json")
 state = json.load(open(P)) if os.path.exists(P) else {}
 def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
-def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
+def gone(what): sys.stderr.write("\n" + what + "\n"); sys.exit(254)   # as the AWS CLI writes it: a blank line first
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
 REDACTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNREDACTED") else "\tx-testrobin-control")
 if cmd == "sts get-caller-identity": print(ACCT)
@@ -240,6 +242,9 @@ def test_the_simulator_proves_the_item_record_and_credential_boundary(fake):
                         ("dynamodb:GetItem", {"dynamodb:LeadingKeys": ["intent#live"]}),
                         ("dynamodb:UpdateItem", {"dynamodb:Attributes": ["op"], "dynamodb:LeadingKeys": ["intent#dry-run"]})):
         assert (action, json.dumps(ctx, sort_keys=True)) in actions, (action, ctx)
+    # the record's version beside it: the conditional write needs both
+    assert ("dynamodb:UpdateItem", json.dumps({"dynamodb:Attributes": ["dry_run", "dry_run_version"],
+                                               "dynamodb:LeadingKeys": ["app"]}, sort_keys=True)) in actions
 
 
 def test_the_tables_time_to_live_is_turned_on_once_on_expires(fake):
@@ -257,7 +262,7 @@ def test_the_tables_time_to_live_is_turned_on_once_on_expires(fake):
 
 
 @pytest.mark.parametrize("env, said", [
-    (dict(FAKE_TTL="ENABLED\tvalid_until"), "is on valid_until, not expires; nothing was changed"),
+    (dict(FAKE_TTL="ENABLED\tvalid_until"), "is on valid_until, not expires; the time to live was not changed"),
     (dict(FAKE_TTL="DISABLING\texpires"), "time to live is DISABLING: run this again once it has settled"),
     (dict(FAKE_TTL_FAIL="1"), "could not read the table's time to live"),
     (dict(FAKE_TTL_STUCK="1"), "did not turn on (DISABLED)"),
@@ -396,6 +401,53 @@ def test_remove_is_the_way_back_and_keeps_the_table_and_the_credential(fake):
     assert "kept: the table testrobin-lifecycle and /testrobin/CONTROL_SECRET" in r.stdout
 
 
+DENIABLE = "dynamodb describe-table,lambda get-function-configuration,events describe-rule,ssm get-parameter,dynamodb get-item,dynamodb describe-time-to-live"
+
+
+def test_status_says_unreadable_for_a_denied_read_never_missing(fake):
+    """A failed read is not absence."""
+    assert run(fake).returncode == 0
+    r = run(fake, "--status", FAKE_DENY=DENIABLE)
+    assert r.returncode == 0 and "missing" not in r.stdout and "no table" not in r.stdout, r.stdout
+    for label in ("table:", "time to live:", "function:", "schedule:", "credential:"):
+        line = next(x for x in r.stdout.splitlines() if x.startswith(label))
+        assert "unreadable (An error occurred (AccessDeniedException)" in line, line
+    assert "  unreadable (" in r.stdout.split("latest dry run:")[1]
+
+
+def test_status_says_missing_only_when_aws_says_so(fake):
+    r = run(fake, "--status")
+    assert r.returncode == 0 and "table:      missing" in r.stdout and "function:   missing" in r.stdout
+    assert "credential: missing" in r.stdout
+
+
+@pytest.mark.parametrize("denied", ["events describe-rule", "lambda get-function", "iam get-role"])
+def test_remove_stops_on_a_read_it_cannot_make_and_never_ends_0(fake, denied):
+    assert run(fake).returncode == 0
+    r = run(fake, "--remove", FAKE_DENY=denied)
+    assert r.returncode != 0 and "could not read whether it exists: unreadable" in r.stderr, r.stderr
+    assert "kept:" not in r.stdout
+
+
+@pytest.mark.parametrize("denied", ["ssm get-parameter", "dynamodb describe-table", "iam get-role", "lambda get-function"])
+def test_setup_stops_on_a_read_it_cannot_make_and_creates_nothing_in_its_place(fake, denied):
+    r = run(fake, FAKE_DENY=denied)
+    assert r.returncode != 0 and "could not read whether it exists" in r.stderr, r.stderr
+    made = {"ssm put-parameter": "ssm get-parameter", "dynamodb create-table": "dynamodb describe-table",
+            "iam create-role": "iam get-role", "lambda create-function": "lambda get-function"}
+    assert not [n for n in names(calls(fake)) if made.get(n) == denied]
+
+
 def test_an_unknown_argument_stops_before_any_aws_call(fake):
     r = run(fake, "--wake")
     assert r.returncode == 1 and "unknown argument" in r.stderr and calls(fake) == []
+
+
+def test_status_before_the_reconcilers_first_run_says_no_record_yet(fake):
+    """The table exists, no app item; the CLI prints nothing for it."""
+    assert run(fake).returncode == 0
+    state = json.loads((fake / "state.json").read_text())
+    state.pop("item", None)
+    (fake / "state.json").write_text(json.dumps(state))
+    r = run(fake, "--status")
+    assert r.returncode == 0 and "(no dry run recorded yet)" in r.stdout, r.stdout + r.stderr

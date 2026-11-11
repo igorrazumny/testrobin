@@ -11,6 +11,7 @@ import datetime
 import importlib.util
 import io
 import json
+import re
 import sys
 import types
 import urllib.error
@@ -217,7 +218,7 @@ def test_the_source_has_no_call_that_changes_anything():
     source = (ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py").read_text()
     for call in ("update_service", "stop_task", "run_task", "start_task", "update_task_protection",
                  "change_resource_record_sets", "put_item", "delete_item", "transact_write", "put_parameter"):
-        assert call not in source
+        assert not re.search(rf"\b{call}" + (r"\b" if call == "run_task" else ""), source), call   # run_tasks is a count
     assert source.count("UpdateExpression") == 1 and 'method="GET"' in source and "POST" not in source
 
 
@@ -275,6 +276,19 @@ def test_unknown_is_never_idle_and_igor_is_emailed_once_per_incident():
         assert record["email_igor"] is email, offset
         assert record["would"] == "nothing", offset
     assert record["unknown_since"] == NOW + 33 * 60 and record["alerted"] is True
+
+
+def test_an_answer_without_its_counts_is_an_incident_too():
+    """A 200 answer whose counts are missing or malformed is unknown for the decision,
+    so it is unknown for the incident as well, and the administrator is emailed 30 minutes in."""
+    db = Dynamo()
+    bad = App(quiescent=True, idle=9000)
+    bad.answers["quiescence"] = (200, dict(bad.answers["quiescence"][1], work={"run_tasks": "0"}))
+    for offset, email in ((0, False), (30 * 60, True)):
+        clients, _, cfg = world(item=db, app=bad)
+        record = once(clients, bad, cfg, now=NOW + offset)
+        assert record["email_igor"] is email and record["would"] == "nothing", offset
+    assert record["unknown_since"] == NOW
 
 
 def test_an_unread_item_keeps_its_stored_record_and_the_incident_clock():

@@ -1,4 +1,4 @@
-.PHONY: deploy test rollback-openai publish-extension
+.PHONY: deploy test rollback-openai publish-extension lifecycle-status wake hold sleep
 
 # Default prod deploy. cloudrun-env.yaml is the source of truth for
 # AGENT_PROVIDER / AGENT_MODEL — change those two lines + `make deploy`
@@ -104,6 +104,21 @@ exec-role-policy:
 # repeat. ARGS=--status reads only; the way back: make setup-lifecycle ARGS=--remove (table and credential stay).
 setup-lifecycle:
 	bash deploy/aws/setup-lifecycle.sh $(ARGS)
+
+# REQ-594 phase 2 step 3: the operator commands, in dry run (deploy/aws/lifecycle.sh; the operator plan's section 4).
+# Each writes the operators' dry-run item intent#dry-run only, then asks the reconciler once and says what it recorded.
+# lifecycle-status only reads. hold: HOURS=n, 1 to 72. sleep: refuses with work or unknown; ARGS=--force asks, typed.
+lifecycle-status:
+	bash deploy/aws/lifecycle.sh status
+
+wake:
+	bash deploy/aws/lifecycle.sh wake
+
+hold:
+	bash deploy/aws/lifecycle.sh hold "$(HOURS)"
+
+sleep:
+	bash deploy/aws/lifecycle.sh sleep $(ARGS)
 
 # REQ-594 phase 2 step 3: the wake function behind /_wake*, a read-only preview in dry run (deploy/aws/setup-wake.sh;
 # the wake plan). Then make setup-edge routes /_wake* to it. Safe to repeat.

@@ -8,7 +8,7 @@ call that changes something.
 """
 import pytest
 
-from backend.tests.test_req594_reconciler import (ECS, IDLE, NOW, TASK, App, Dynamo, once, operator, rec, task,
+from backend.tests.test_req594_reconciler import (ECS, IDLE, NOW, TASK, TD, App, Dynamo, once, operator, rec, task,
                                                   world)
 
 ROWS = {   # the rows of the plan's section 5 that a dry run can see (section 10), with what the app answers
@@ -247,3 +247,88 @@ def test_the_record_keeps_the_last_twenty_resolutions():
         db.intents = operator("wake", seq=seq, at=NOW + seq * 60 - 30)
         record = once(clients, app, cfg, now=NOW + seq * 60)
     assert [r["seq"] for r in record["resolved"]] == list(range(6, 26)) and record["marks"] == {"op_handled": 25}
+
+
+# --- more cases -------------------------------------------------------
+
+@pytest.mark.parametrize("ecs", [
+    lambda: ECS(desired=0, tasks=[task(), task(arn=TASK + "2", ip="172.31.5.7")]),   # two running tasks
+    lambda: ECS(desired=0, deployments=2),                                            # two deployments
+    lambda: ECS(desired=0, tasks=[task(td=TD + "x")]),                                # a task of another revision
+    lambda: ECS(desired=0, pending=1),                                                # a pending count
+])
+@pytest.mark.parametrize("kind", ["wake", "hold"])
+def test_an_overlap_at_desired_count_0_keeps_a_wake_or_hold_waiting(ecs, kind):
+    """Every task is being stopped, so nothing will serve; the wake follows the sleep (sections 5 and 10)."""
+    clients, app, cfg = world(ecs=ecs(), app=App(quiescent=True, idle=9000),
+                              intents=operator(kind, until=NOW + 3600 if kind == "hold" else None))
+    record = once(clients, app, cfg)
+    assert record["would"] == "nothing" and record["pending"]["outcome"] == "waits"
+    assert record["pending"]["why"] == "the wake follows the sleep" and record["marks"] == {"op_handled": 0}
+
+
+def _counts(work):
+    app = App(quiescent=True, idle=9000)
+    answer = dict(app.answers["quiescence"][1])
+    if work == "absent":
+        del answer["work"]
+    else:
+        answer["work"] = work
+    app.answers["quiescence"] = (200, answer)
+    return app
+
+
+@pytest.mark.parametrize("work", ["absent", {}, None, {"admission_held": False, "browser_reserved": False},
+                                  dict(IDLE, run_tasks="0"), dict(IDLE, run_tasks=-1), dict(IDLE, extra=0),
+                                  dict(IDLE, browser_reserved=0), [], "none"])
+def test_without_its_three_well_formed_counts_no_work_is_unknown(work):
+    """A positive no-work answer is quiescence 200 with the three counts present, well formed and empty, for the
+    reconciler as for make sleep and the deploy guard; anything else refuses an unforced sleep, writes its record, and
+    never sleeps for idleness."""
+    clients, app, cfg = world(app=_counts(work), intents=operator("sleep"))
+    record = once(clients, app, cfg)
+    assert record["resolved"][0]["outcome"] == "refused" and "work counts are missing or malformed" in record["resolved"][0]["why"]
+    assert record["would"] == "nothing" and "unknown is not idle" in record["why"]
+    assert rec.work_counts(work) is None
+    assert len(clients["dynamodb"].writes) == 1
+
+
+def test_the_shared_judgement_of_no_work():
+    assert rec.work_counts(dict(IDLE)) == {}
+    assert rec.work_counts(dict(IDLE, run_tasks=2, browser_reserved=True)) == {"run_tasks": 2, "browser_reserved": True}
+
+
+def test_a_hold_that_has_ended_no_longer_holds_and_the_idle_sleep_follows():
+    """Test gap: a hold keeps the app awake until its end, and not after it (TC-REQ-594-36)."""
+    db = Dynamo(intents=operator("hold", at=NOW - 30, until=NOW + 3600))
+    clients, _, cfg = world(item=db)
+    held = once(clients, App(quiescent=True, idle=9000), cfg)
+    assert held["would"] == "nothing" and held["why"].startswith("a hold is in force")
+    ended = once(clients, App(quiescent=True, idle=9000), cfg, now=NOW + 3601)
+    assert ended["would"] == "sleep" and ended["why"].startswith("the app answered quiescent")
+
+
+def test_a_scaled_in_task_whose_app_is_silent_refuses_an_unforced_sleep():
+    """Test gap: desired count 0, one task, its control path silent: work may be in progress, so not done."""
+    clients, app, cfg = world(ecs=ECS(desired=0), app=App(status=404), intents=operator("sleep"))
+    record = once(clients, app, cfg)
+    assert record["resolved"][0]["outcome"] == "refused" and "work may be in progress" in record["resolved"][0]["why"]
+
+
+def test_a_scaled_in_task_with_a_hold_in_force_is_repaired():
+    """Test gap: a hold in force (a later wake kept it) restores the desired count."""
+    db = Dynamo(intents=operator("wake", seq=2, hold_until=NOW + 600))
+    clients, _, cfg = world(item=db)
+    assert once(clients, App(), cfg)["marks"] == {"op_handled": 2}   # the wake resolved while awake; the hold stays
+    clients["ecs"] = ECS(desired=0)
+    record = once(clients, App(quiescent=True, idle=9000), cfg, now=NOW + 60)
+    assert record["would"] == "repair_desired_count" and record["pending"] is None
+
+
+def test_an_intent_without_its_caller_decides_and_resolves_nothing():
+    """Test gap: by is part of a whole intent (section 3)."""
+    op = rec.plain(operator("wake")["op"])
+    del op["by"]
+    clients, app, cfg = world(intents={**operator("wake"), "op": rec.typed(op)}, app=App(quiescent=True, idle=9000))
+    record = once(clients, app, cfg)
+    assert record["would"] == "nothing" and "Malformed: op" in record["why"] and record["pending"] is None
