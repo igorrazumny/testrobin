@@ -77,7 +77,8 @@ elif cmd == "dynamodb describe-time-to-live":   # FAKE_TTL: the answer before th
 elif cmd == "dynamodb update-time-to-live":
     assert arg("--time-to-live-specification") == "Enabled=true,AttributeName=expires", a
     if not os.environ.get("FAKE_TTL_STUCK"): state["ttl"] = "ENABLING\texpires"; save()
-elif cmd == "dynamodb get-item": print(json.dumps({"Item": state["item"]}) if state.get("item") else "{}")
+elif cmd == "dynamodb get-item":   # the AWS CLI prints nothing at all for a missing item
+    if state.get("item"): print(json.dumps({"Item": state["item"]}))
 elif cmd == "iam get-role":
     if not state.get("role"): gone("NoSuchEntity")
     print(f"arn:aws:iam::{ACCT}:role/testrobin-lifecycle")
