@@ -30,7 +30,7 @@ def jfile(flag): return json.load(open(arg(flag)[len("file://"):]))
 q = arg("--query") or ""
 def save(): json.dump(S, open(os.path.join(D, "state.json"), "w"))
 def out(*vals): print("\t".join("None" if v is None else str(v) for v in vals))
-def fail(msg): print(msg, file=sys.stderr); sys.exit(254)
+def fail(msg): print("\n" + msg, file=sys.stderr); sys.exit(254)   # the AWS CLI writes a blank line first
 once = os.environ.get("FAKE_FAIL_ONCE")  # the first call of this command fails, as AWS throttling does
 if once == cmd and S.get("failed_once") != once:
     S["failed_once"] = once; save()
@@ -64,6 +64,7 @@ elif cmd == "route53 change-resource-record-sets":
 elif cmd == "route53 wait": pass
 elif cmd == "route53 list-resource-record-sets": out(S["dns"] + ".")
 elif cmd == "ssm get-parameter":
+    if os.environ.get("FAKE_SSM_DENIED"): fail("An error occurred (AccessDeniedException) when calling the GetParameter operation")
     if not S["origin_value"]: fail("ParameterNotFound")
     out(S["origin_value"] if "Value" in q else "/testrobin/EDGE_ORIGIN_SECRET")
 elif cmd == "ssm put-parameter":
@@ -100,6 +101,10 @@ elif cmd in ("logs create-delivery", "logs update-delivery-configuration"):
     while i < len(a) and not a[i].startswith("--"): fields.append(a[i]); i += 1
     S["delivery"] = True; S["delivery_fields"] = fields; save()
 elif cmd == "cloudfront list-distributions":
+    S["listings"] = S.get("listings", 0) + 1; save()
+    if os.environ.get("FAKE_EMPTY_LISTING"): sys.exit(0)   # an answer of nothing at all, exit 0
+    if os.environ.get("FAKE_OTHER_LATER") and S["listings"] > 1 and S["dist"]:   # a later listing names another
+        out("E-OTHER", "arn:other", "other.cloudfront.net", "Deployed"); sys.exit(0)
     d = S["dist"]; out(d["id"], d["arn"], d["domain"], "Deployed") if d else out(None)
 elif cmd == "cloudfront get-distribution-config":
     if not q: print(json.dumps({"ETag": S["dist"].get("etag", "E-TAG"), "DistributionConfig": S["dist"]["config"]}))

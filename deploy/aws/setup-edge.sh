@@ -142,11 +142,16 @@ else:
 
 if [ "$MODE" = status ]; then
   echo "certificate (${EDGE_REGION}): $(cert_arn any)"
-  aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --query Parameter.Name --output text >/dev/null 2>&1 \
-    && echo "origin secret: in SSM" || echo "origin secret: none"
-  read -r A_ID A_ARN _ <<< "$(acl)"
-  [ "${A_ID:-None}" = None ] && echo "web ACL: none" \
-    || echo "web ACL: ${NAME}, rules $(acl_rules_mode "$A_ID" 2>/dev/null || echo 'unclear (read failed or mixed)')"
+  # A read that fails is unreadable, never "none".
+  if SEEN=$(aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --query Parameter.Name --output text 2>"$WORK/status.err"); then
+    echo "origin secret: in SSM"
+  elif grep -q ParameterNotFound "$WORK/status.err"; then echo "origin secret: none"
+  else echo "origin secret: unreadable ($(grep -m 1 '[^[:space:]]' "$WORK/status.err"))"; fi
+  if SEEN=$(acl 2>"$WORK/status.err") && [ -n "$SEEN" ]; then
+    read -r A_ID A_ARN _ <<< "$SEEN"
+    [ "${A_ID:-None}" = None ] && echo "web ACL: none" \
+      || echo "web ACL: ${NAME}, rules $(acl_rules_mode "$A_ID" 2>/dev/null || echo 'unclear (read failed or mixed)')"
+  else echo "web ACL: unreadable ($(grep -m 1 '[^[:space:]]' "$WORK/status.err"))"; fi
   # A listing that fails is unreadable, never "none".
   if FOUND=$(dist) && [ -n "$FOUND" ]; then read -r D_ID D_ARN D_DOMAIN D_STATUS <<< "$FOUND"; else D_ID=unreadable; fi
   if [ "$D_ID" = unreadable ]; then echo "distribution: unreadable"

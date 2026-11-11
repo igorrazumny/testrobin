@@ -254,13 +254,22 @@ def _origin_groups(c):
     c["OriginGroups"] = {"Quantity": 1, "Items": [{"Id": "group-made-elsewhere"}]}
 
 
+def _trusted_signers(c):   # The older form of signed URLs
+    c["DefaultCacheBehavior"]["TrustedSigners"] = {"Enabled": True, "Quantity": 1, "Items": ["self"]}
+
+
+def _certificate_source(c):
+    c["ViewerCertificate"]["CertificateSource"] = "iam"
+
+
 def _alb_access_control(c):
     c["Origins"]["Items"][0]["OriginAccessControlId"] = "E2ELSEWHERE"
 
 
 @pytest.mark.parametrize("change", [_root_object, _assets_route, _headers_policy, _comment, _key_groups, _grpc,
                                     _unknown_field, _other_certificate, _realtime_log, _continuous_deployment,
-                                    _staging, _origin_groups, _alb_access_control])
+                                    _staging, _origin_groups, _alb_access_control, _trusted_signers,
+                                    _certificate_source])
 @pytest.mark.parametrize("routed", [False, True])
 def test_a_build_never_overwrites_configuration_made_elsewhere(tmp_path, change, routed):
     d = with_wake(tmp_path) if routed else _world(tmp_path)
@@ -359,3 +368,39 @@ def test_status_says_unreadable_when_the_listing_fails(tmp_path):
     r = _run(d, "--status", FAKE_FAIL_ONCE="cloudfront list-distributions")
     assert r.returncode == 0 and "distribution: unreadable" in r.stdout
     assert "distribution: none" not in r.stdout and "wake route" not in r.stdout
+
+
+@pytest.mark.parametrize("args", [(), ("--switch",), ("--without-wake",)])
+def test_an_empty_listing_of_distributions_is_never_taken_for_none(tmp_path, args):
+    """A listing that answers nothing at all stops
+    the run before any change."""
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    before = len(_changes(d))
+    r = _run(d, *args, FAKE_EMPTY_LISTING="1")
+    assert r.returncode != 0 and "the CloudFront distributions' answer was empty; nothing was changed" in r.stderr
+    assert _changes(d)[before:] == []
+
+
+def test_the_update_works_on_the_distribution_the_check_read(tmp_path):
+    """The update uses what the check read, never a second listing."""
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    s["wake_url"] = f"https://{HOST}/"
+    s["listings"] = 0
+    (d / "state.json").write_text(json.dumps(s))
+    r = _run(d, FAKE_OTHER_LATER="1")
+    assert "E-OTHER" not in json.dumps(_changes(d)), _changes(d)
+    assert not any(c[:2] == ["cloudfront", "update-distribution"] and "E-OTHER" in c for c in _calls(d))
+
+
+@pytest.mark.parametrize("env, said", [(dict(FAKE_SSM_DENIED="1"), "origin secret: unreadable (An error occurred (AccessDeniedException)"),
+                                       (dict(FAKE_FAIL_ONCE="wafv2 list-web-acls"), "web ACL: unreadable (An error occurred (ThrottlingException)")])
+def test_status_says_unreadable_for_a_denied_secret_or_web_acl_read(tmp_path, env, said):
+    """--status never says "none" for a read that failed."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    r = _run(d, "--status", **env)
+    assert r.returncode == 0 and said in r.stdout, r.stdout
+    assert "origin secret: none" not in r.stdout and "web ACL: none" not in r.stdout
