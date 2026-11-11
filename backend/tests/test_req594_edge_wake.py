@@ -390,9 +390,12 @@ def test_the_update_works_on_the_distribution_the_check_read(tmp_path):
     s["wake_url"] = f"https://{HOST}/"
     s["listings"] = 0
     (d / "state.json").write_text(json.dumps(s))
+    before = len(_calls(d))
     r = _run(d, FAKE_OTHER_LATER="1")
-    assert "E-OTHER" not in json.dumps(_changes(d)), _changes(d)
-    assert not any(c[:2] == ["cloudfront", "update-distribution"] and "E-OTHER" in c for c in _calls(d))
+    assert r.returncode == 0, r.stderr   # the run reaches its update
+    updates = [c for c in _calls(d)[before:] if c[1:3] == ["cloudfront", "update-distribution"]]
+    assert len(updates) == 1 and updates[0][updates[0].index("--id") + 1] == s["dist"]["id"], updates
+    assert "E-OTHER" not in json.dumps(_calls(d)[before:])
 
 
 @pytest.mark.parametrize("env, said", [(dict(FAKE_SSM_DENIED="1"), "origin secret: unreadable (An error occurred (AccessDeniedException)"),
