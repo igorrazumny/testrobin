@@ -126,6 +126,13 @@ sleep:
 setup-wake:
 	bash deploy/aws/setup-wake.sh $(ARGS)
 
+# REQ-481 clause 3: the evidence bucket (private, encrypted, versioned, nothing current ever expires) and the app's
+# own role for it, proved with IAM's simulator (deploy/aws/setup-evidence.sh; the plan,
+# step 1). The running app is not changed. Safe to repeat. ARGS=--status reads only; ARGS=--remove takes the role
+# away and never the bucket.
+setup-evidence:
+	bash deploy/aws/setup-evidence.sh $(ARGS)
+
 # REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
 # service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
 # changed. ARGS=--cleanup removes what an interrupted run left behind.
