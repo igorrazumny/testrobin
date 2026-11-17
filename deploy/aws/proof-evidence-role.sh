@@ -10,12 +10,16 @@
 #                              buckets, another bucket of the account (when one exists), a secret in SSM
 #                  The answers are read from the task's log and judged here; with this machine's credentials the
 #                  script also reads that the object was stored encrypted. Every answer is printed, then PASS or
-#                  FAIL. Everything the run made is removed at the end, also on failure, and its absence is
-#                  checked: the task definition, the log, and every version of the objects under runs/_proof/ (a
-#                  prefix no run uses: a run's id is a UUID) and under _proof-outside/ (where the role is tried
-#                  outside runs/, and which holds something only if it was wrongly allowed). A run starts only when nothing of an earlier proof
-#                  exists and every one of those reads answered. The app's service, tasks and task definitions,
-#                  the role and the bucket's settings are never changed.
+#                  FAIL. What the run made is removed at the end, also on failure, and checked: first its task is
+#                  stopped and seen stopped (its last status, not only what ECS was asked for); only then go the
+#                  task definition, the log, and every version of the objects under runs/_proof/ (a prefix no run
+#                  uses: a run's id is a UUID) and under _proof-outside/ (where the role is tried outside runs/,
+#                  and which holds something only if it was wrongly allowed). While a task is not confirmed
+#                  stopped, those are kept and named, with a non-zero status. ECS deletes a task definition in its
+#                  own time, up to an hour: the run says so instead of calling it gone. A run starts only when
+#                  no task of an earlier proof is still running or stopping, nothing else of one exists but such
+#                  a queued task definition, and every one of those reads answered. The app's service, tasks and
+#                  task definitions, the role and the bucket's settings are never changed.
 #   --cleanup      removes what an interrupted run left behind, with the same check.
 set -euo pipefail
 REGION=us-east-2
@@ -61,16 +65,44 @@ for item in (d.get("Versions") or []) + (d.get("DeleteMarkers") or []):
   done
 }
 
+proof_tasks() {  # every task of the proof's family ECS still knows, as "<arn> <lastStatus>" lines; fails on a failed read.
+  # Both desired states are asked for: a task that was told to stop has the desired status STOPPED while it may
+  # still run, and the default listing (desired RUNNING) no longer shows it.
+  local desired arns arn status
+  for desired in RUNNING STOPPED; do
+    arns=$(aws ecs list-tasks --cluster "$CLUSTER" --family "$NAME" --desired-status "$desired" --region "$REGION" \
+             --query 'taskArns[]' --output text) || return 1
+    for arn in $arns; do
+      [ "$arn" = None ] && continue
+      status=$(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$arn" --region "$REGION" \
+                 --query 'tasks[0].lastStatus' --output text) || return 1
+      [ -n "$status" ] && [ "$status" != None ] || return 1
+      echo "$arn $status"
+    done
+  done
+}
+unfinished_tasks() { proof_tasks | grep -v ' STOPPED$' || true; }   # those not yet actually stopped
+queued_definitions() {  # task definitions ECS is deleting (DELETE_IN_PROGRESS): not gone yet, and nothing more to do
+  aws ecs list-task-definitions --family-prefix "$NAME" --status DELETE_IN_PROGRESS --region "$REGION" \
+    --query 'taskDefinitionArns[]' --output text | tr '\t' '\n' | grep -v '^None$' | grep . || true
+}
+
 leftovers() {  # what of a proof exists, one line each. A read that fails is named as well, never taken for absence.
+  # A task counts until its last status is STOPPED. A task definition that ECS is deleting is not listed here: it is
+  # named apart (queued_definitions), since ECS may take up to an hour and nothing more can be done about it.
   local state tds logs tasks vers
-  tasks=$(aws ecs list-tasks --cluster "$CLUSTER" --family "$NAME" --region "$REGION" --query 'taskArns[]' \
-            --output text 2>/dev/null) || tasks=unreadable
-  [ -z "$tasks" ] || [ "$tasks" = None ] || echo "tasks: ${tasks}"
+  if tasks=$(proof_tasks 2>/dev/null); then
+    tasks=$(printf '%s\n' "$tasks" | grep -v ' STOPPED$' | tr '\n' ' ')
+    [ -z "${tasks// /}" ] || echo "tasks not stopped: ${tasks}"
+  else
+    echo "tasks (unreadable)"
+  fi
   for state in ACTIVE INACTIVE; do
     tds=$(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
             --query 'taskDefinitionArns[]' --output text 2>/dev/null) || tds=unreadable
     [ -z "$tds" ] || [ "$tds" = None ] || echo "task definitions ${state}: ${tds}"
   done
+  queued_definitions >/dev/null 2>&1 || echo "task definitions being deleted (unreadable)"
   logs=$(aws logs describe-log-groups --log-group-name-prefix "/ecs/${NAME}" --region "$REGION" \
            --query "logGroups[?logGroupName=='/ecs/${NAME}'].logGroupName" --output text 2>/dev/null) || logs=unreadable
   [ -z "$logs" ] || [ "$logs" = None ] || echo "log group /ecs/${NAME} (${logs})"
@@ -83,36 +115,52 @@ leftovers() {  # what of a proof exists, one line each. A read that fails is nam
 
 cleanup() {
   # shellcheck disable=SC2319  # in the EXIT trap $? is the status that ended the run; called for --cleanup it is 0
-  local status=$? left=() state td item key ver t
+  local status=$? left=() state td item key ver arn open queued
   set +e
   say "cleanup"
-  for t in $(aws ecs list-tasks --cluster "$CLUSTER" --family "$NAME" --region "$REGION" --query 'taskArns[]' \
-               --output text 2>/dev/null); do
-    [ "$t" = None ] && continue
-    aws ecs stop-task --cluster "$CLUSTER" --task "$t" --reason "proof cleanup" --region "$REGION" >/dev/null
-    aws ecs wait tasks-stopped --cluster "$CLUSTER" --tasks "$t" --region "$REGION"
+  # First every task of the proof is stopped, and seen stopped: until then its log, its task definition and its
+  # objects stay, so nothing a running task still uses or writes is removed under it.
+  while read -r arn _; do
+    [ -n "$arn" ] || continue
+    aws ecs stop-task --cluster "$CLUSTER" --task "$arn" --reason "proof cleanup" --region "$REGION" >/dev/null
+  done < <(unfinished_tasks 2>/dev/null)
+  open=unreadable
+  for _ in $(seq 1 "$LIMIT"); do
+    if open=$(proof_tasks 2>/dev/null); then
+      open=$(printf '%s\n' "$open" | grep -v ' STOPPED$' | grep .) || { open=""; break; }
+    else
+      open=unreadable
+    fi
+    sleep "$PAUSE"
   done
-  for state in ACTIVE INACTIVE; do
-    for td in $(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
-                  --query 'taskDefinitionArns[]' --output text 2>/dev/null); do
-      [ "$td" = None ] && continue
-      [ "$state" = ACTIVE ] && aws ecs deregister-task-definition --task-definition "$td" --region "$REGION" >/dev/null
-      aws ecs delete-task-definitions --task-definitions "$td" --region "$REGION" >/dev/null
+  if [ -n "$open" ]; then
+    say "the proof's tasks are not confirmed stopped (${open//$'\n'/; }): its log, task definition and objects are kept"
+  else
+    for state in ACTIVE INACTIVE; do
+      for td in $(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
+                    --query 'taskDefinitionArns[]' --output text 2>/dev/null); do
+        [ "$td" = None ] && continue
+        [ "$state" = ACTIVE ] && aws ecs deregister-task-definition --task-definition "$td" --region "$REGION" >/dev/null
+        aws ecs delete-task-definitions --task-definitions "$td" --region "$REGION" >/dev/null
+      done
     done
-  done
-  aws logs delete-log-group --log-group-name "/ecs/${NAME}" --region "$REGION" 2>/dev/null
-  # Only keys under the proof's two prefixes, each by its exact version: nothing of a run is ever named here.
-  while read -r key ver; do
-    case "$key" in "$PREFIX"*|"$OUTSIDE"*) ;; *) continue ;; esac
-    aws s3api delete-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$key" --version-id "$ver" \
-      --region "$REGION" >/dev/null
-  done < <(proof_versions 2>/dev/null)
+    aws logs delete-log-group --log-group-name "/ecs/${NAME}" --region "$REGION" 2>/dev/null
+    # Only keys under the proof's two prefixes, each by its exact version: nothing of a run is ever named here.
+    while read -r key ver; do
+      case "$key" in "$PREFIX"*|"$OUTSIDE"*) ;; *) continue ;; esac
+      aws s3api delete-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$key" --version-id "$ver" \
+        --region "$REGION" >/dev/null
+    done < <(proof_versions 2>/dev/null)
+  fi
   while IFS= read -r item; do left+=("$item"); done < <(leftovers)
+  queued=$(queued_definitions 2>/dev/null | tr '\n' ' ')
   rm -rf "$WORK"
   if [ "${#left[@]}" -gt 0 ]; then
     say "LEFT BEHIND: ${left[*]}"
     say "remove it with: make proof-evidence-role ARGS=--cleanup"
     [ "$status" = 0 ] && status=1
+  elif [ -n "${queued// /}" ]; then
+    say "removed what the proof created (checked): tasks stopped, no log, no objects. ECS is still deleting its task definition, which can take up to an hour and needs nothing more: ${queued}"
   else
     say "removed everything the proof created (checked)"
   fi
@@ -126,6 +174,8 @@ if [ -n "$LEFT" ]; then
   printf '%s\n' "$LEFT" | sed 's/^/  /' >&2
   die "a previous proof left the above behind, or it could not be checked; nothing was made or removed. Remove it with: make proof-evidence-role ARGS=--cleanup"
 fi
+QUEUED=$(queued_definitions | tr '\n' ' ')   # read without fault just above, inside leftovers
+[ -z "${QUEUED// /}" ] || say "note: ECS is still deleting an earlier proof's task definition (nothing to do): ${QUEUED}"
 # What the proof stands on, read before anything is made: the bucket is this account's and the role exists.
 aws s3api head-bucket --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" >/dev/null \
   2>"$WORK/read.err" || { c=$(cause "$WORK/read.err"); rm -rf "$WORK"; die "the bucket ${BUCKET} cannot be read (${c}); run make setup-evidence first"; }

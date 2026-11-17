@@ -5,7 +5,10 @@ text the task definition carries) with sh; inside that task the same stand-in an
 role: only runs/ in its own bucket may be written, read and listed. It answers a failure as the real CLI does
 (nothing on stdout, a blank line before the error, status 254). Faults: FAKE_WIDE lets the role do everything it
 tries; FAKE_NO_LIST takes its listing right away, so a missing object reads denied; FAKE_NO_SSE stores without
-encryption; FAKE_EXIT makes the container fail; FAKE_NEVER_STOPS keeps the task running; FAKE_NO_OTHER leaves the
+encryption; FAKE_EXIT makes the container fail; FAKE_NEVER_STOPS keeps the task running until it is told to stop; a task told
+to stop keeps its last status for FAKE_STOP_LOOKS looks before it reads STOPPED, and for ever with FAKE_STUCK (ECS
+keeps what it was asked for, desired, apart from what is, last); a deleted task
+definition stays DELETE_IN_PROGRESS as in ECS, unless FAKE_TD_GONE; FAKE_NO_OTHER leaves the
 account with one bucket; FAKE_PRIOR leaves something of an earlier proof; FAKE_READ_FAIL fails the named reads;
 FAKE_KEEP_TD refuses the task definition's deletion. A call that names another cluster, family or log, or deletes
 an object outside runs/_proof/ and _proof-outside/, is recorded as a violation.
@@ -103,7 +106,9 @@ if cmd == "logs delete-log-group": s["logs"] = False; save(); sys.exit(0)
 if cmd == "logs get-log-events":
     path = os.path.join(D, "task.log")
     out([l for l in open(path).read().splitlines()] if os.path.exists(path) else [])
-if cmd == "ecs list-tasks": out("\t".join(k for k, t in s["tasks"].items() if t == "RUNNING"))
+if cmd == "ecs list-tasks":
+    assert arg("--desired-status") in ("RUNNING", "STOPPED"), a
+    out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status")))
 if cmd == "ecs list-task-definitions": out("\t".join(k for k, st in s["tds"].items() if st == arg("--status")))
 if cmd == "ecs register-task-definition":
     td = json.load(open(arg("--cli-input-json")[len("file://"):]))
@@ -112,21 +117,31 @@ if cmd == "ecs register-task-definition":
 if cmd == "ecs run-task":
     td = json.load(open(os.path.join(D, "taskdef.json"))); c = td["containerDefinitions"][0]
     arn = f"arn:aws:ecs:us-east-2:{ACCT}:task/testrobin/t1"
-    if env("FAKE_NEVER_STOPS"): s["tasks"][arn] = "RUNNING"; save(); out(arn)
-    s["tasks"][arn] = "STOPPED"; save()
+    if env("FAKE_NEVER_STOPS"): s["tasks"][arn] = {"desired": "RUNNING", "last": "RUNNING"}; save(); out(arn)
+    s["tasks"][arn] = {"desired": "STOPPED", "last": "STOPPED"}; save()
     e = dict(os.environ, FAKE_IN_TASK="1", TMPDIR=D, **{x["name"]: x["value"] for x in c["environment"]})
     r = subprocess.run(c["entryPoint"] + c["command"], capture_output=True, text=True, env=e, timeout=60)
     open(os.path.join(D, "task.log"), "w").write(r.stdout)
     out(arn)
 if cmd == "ecs describe-tasks":
-    if "lastStatus" in arg("--query"): out(s["tasks"][arg("--tasks")])
+    if "lastStatus" in arg("--query"):
+        t = s["tasks"][arg("--tasks")]
+        if t["desired"] == "STOPPED" and t["last"] != "STOPPED" and not env("FAKE_STUCK"):
+            t["looks"] = t.get("looks", 0) + 1
+            if t["looks"] > int(env("FAKE_STOP_LOOKS") or 0): t["last"] = "STOPPED"
+            save()
+        out(t["last"])
     out(env("FAKE_EXIT") or "0")
-if cmd == "ecs stop-task": s["tasks"][arg("--task")] = "STOPPED"; save(); sys.exit(0)
-if cmd == "ecs wait": sys.exit(0)
+if cmd == "ecs stop-task":   # accepted: the task is now wanted stopped, and is not stopped yet
+    t = s["tasks"][arg("--task")]; t["desired"] = "STOPPED"
+    if t["last"] == "RUNNING": t["last"] = "DEACTIVATING"
+    save(); sys.exit(0)
 if cmd == "ecs deregister-task-definition": s["tds"][arg("--task-definition")] = "INACTIVE"; save(); sys.exit(0)
 if cmd == "ecs delete-task-definitions":
     if env("FAKE_KEEP_TD"): fail("AccessDenied", "DeleteTaskDefinitions")
-    s["tds"].pop(arg("--task-definitions"), None); save(); sys.exit(0)
+    if env("FAKE_TD_GONE"): s["tds"].pop(arg("--task-definitions"), None)
+    else: s["tds"][arg("--task-definitions")] = "DELETE_IN_PROGRESS"
+    save(); sys.exit(0)
 sys.stderr.write("stand-in: unexpected " + " ".join(a) + "\n"); sys.exit(97)
 '''
 
@@ -158,14 +173,18 @@ def state(fake):
 
 def nothing_left(fake):
     s = state(fake)
-    return not s["tds"] and not s["logs"] and not s["objects"] and "RUNNING" not in s["tasks"].values()
+    return (set(s["tds"].values()) <= {"DELETE_IN_PROGRESS"} and not s["logs"] and not s["objects"]
+            and all(t["last"] == "STOPPED" for t in s["tasks"].values()))
+
+
+REMOVED = "removed what the proof created (checked): tasks stopped, no log, no objects. ECS is still deleting its task definition"
 
 
 def test_the_role_as_set_up_passes_and_everything_is_removed(fake):
     r = run(fake)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS:" in r.stdout and "NOT AS EXPECTED" not in r.stdout
-    assert "removed everything the proof created (checked)" in r.stdout
+    assert REMOVED in r.stdout and "removed everything" not in r.stdout   # ECS has only queued the deletion
     assert nothing_left(fake) and not (fake / "violation").exists()
     for case in ("put rc=0", "same rc=0", "missing-get rc=254", "missing-head rc=254", "outside-put rc=254",
                  "delete rc=254", "buckets rc=254", "ssm rc=254", "other-bucket rc=254"):
@@ -214,7 +233,7 @@ def test_a_role_or_bucket_that_behaves_otherwise_fails_and_says_where(fake, faul
     assert "FAIL:" in r.stdout and "PASS:" not in r.stdout
     for text in named:
         assert "NOT AS EXPECTED " + text in r.stdout, text
-    assert "removed everything the proof created (checked)" in r.stdout and nothing_left(fake)
+    assert REMOVED in r.stdout and nothing_left(fake)
     if "FAKE_WIDE" in fault:   # what the role wrongly wrote outside runs/ was found and removed as well
         deleted = [c[c.index("--key") + 1] for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
         assert any(k.startswith("_proof-outside/") for k in deleted)
@@ -239,6 +258,70 @@ def test_a_task_that_never_stops_fails_and_is_stopped(fake):
     assert r.returncode == 1 and "the task did not stop in time (last status: RUNNING)" in r.stderr
     assert "PASS:" not in r.stdout
     assert any(c[:2] == ["ecs", "stop-task"] for c in calls(fake)) and nothing_left(fake)
+    assert REMOVED in r.stdout
+
+
+def test_a_definition_that_is_really_gone_is_called_gone(fake):
+    r = run(fake, FAKE_TD_GONE="1")
+    assert r.returncode == 0 and "removed everything the proof created (checked)" in r.stdout
+    assert not state(fake)["tds"]
+
+
+def test_cleanup_waits_until_the_task_has_actually_stopped(fake):
+    r = run(fake, FAKE_NEVER_STOPS="1", FAKE_STOP_LOOKS="2", PROOF_LIMIT="6")
+    assert r.returncode == 1 and "did not stop in time" in r.stderr     # the proof itself failed
+    assert REMOVED in r.stdout and nothing_left(fake)
+    order = [" ".join(c[:2]) for c in calls(fake)]
+    told, removing = order.index("ecs stop-task"), order.index("ecs deregister-task-definition")
+    assert order[told:removing].count("ecs describe-tasks") == 3    # two looks at a task still stopping, one stopped
+    assert removing < order.index("logs delete-log-group") < order.index("s3api list-object-versions", removing)
+
+
+def test_a_task_not_confirmed_stopped_keeps_everything_and_fails(fake):
+    r = run(fake, FAKE_NEVER_STOPS="1", FAKE_STUCK="1")
+    assert r.returncode == 1
+    assert "not confirmed stopped" in r.stdout and "its log, task definition and objects are kept" in r.stdout
+    assert "LEFT BEHIND: tasks not stopped:" in r.stdout and "removed" not in r.stdout.split("cleanup", 1)[1].replace("remove it with", "")
+    s = state(fake)
+    assert s["logs"] and list(s["tds"].values()) == ["ACTIVE"]
+    made = {" ".join(c[:2]) for c in calls(fake)}
+    assert not made & {"logs delete-log-group", "ecs delete-task-definitions", "ecs deregister-task-definition",
+                       "s3api delete-object"}
+
+
+def earlier(tasks, tds, objects=None, logs=False):
+    return json.dumps({"objects": objects or {}, "tds": tds, "tasks": tasks, "logs": logs, "seq": 0})
+
+
+TD = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:1"
+TASK = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/old"
+
+
+def test_an_earlier_task_that_is_still_stopping_stops_the_start(fake):   # desired STOPPED, not stopped yet
+    (fake / "state.json").write_text(earlier({TASK: {"desired": "STOPPED", "last": "DEACTIVATING"}},
+                                             {TD: "DELETE_IN_PROGRESS"}))
+    r = run(fake, FAKE_STUCK="1")
+    assert r.returncode == 1 and "nothing was made or removed" in r.stderr
+    assert f"tasks not stopped: {TASK} DEACTIVATING" in r.stderr
+    assert not {" ".join(c[:2]) for c in calls(fake)} & {"ecs register-task-definition", "ecs run-task"}
+
+
+def test_cleanup_with_a_task_whose_state_cannot_be_read_keeps_everything(fake):   # a denied look is not "stopped"
+    (fake / "state.json").write_text(earlier({TASK: {"desired": "STOPPED", "last": "DEACTIVATING"}}, {TD: "INACTIVE"},
+                                             {"runs/_proof/old/object": [{"v": "v9", "body": "x", "sse": "AES256"}]}, True))
+    r = run(fake, "--cleanup", FAKE_READ_FAIL="ecs describe-tasks")
+    assert r.returncode == 1 and "not confirmed stopped (unreadable)" in r.stdout
+    assert "LEFT BEHIND: tasks (unreadable)" in r.stdout
+    s = state(fake)
+    assert s["logs"] and s["tds"] == {TD: "INACTIVE"} and list(s["objects"]) == ["runs/_proof/old/object"]
+
+
+def test_an_earlier_definition_that_ecs_is_still_deleting_does_not_stop_the_start_and_is_said(fake):
+    (fake / "state.json").write_text(earlier({TASK: {"desired": "STOPPED", "last": "STOPPED"}},
+                                             {f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:0": "DELETE_IN_PROGRESS"}))
+    r = run(fake)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "note: ECS is still deleting an earlier proof's task definition" in r.stdout and "PASS:" in r.stdout
 
 
 @pytest.mark.parametrize("fault, text", [
@@ -254,7 +337,7 @@ def test_without_the_bucket_or_the_role_nothing_is_made(fake, fault, text):
 
 
 @pytest.mark.parametrize("read", ["ecs list-tasks", "ecs list-task-definitions", "logs describe-log-groups",
-                                  "s3api list-object-versions"])
+                                  "s3api list-object-versions"])   # list-task-definitions covers the queued ones too
 def test_a_start_that_cannot_check_for_an_earlier_proof_makes_and_removes_nothing(fake, read):
     r = run(fake, FAKE_READ_FAIL=read)
     assert r.returncode == 1 and "nothing was made or removed" in r.stderr
@@ -267,7 +350,8 @@ def test_an_earlier_proofs_leftovers_stop_the_start_and_cleanup_removes_them(fak
     (fake / "state.json").write_text(json.dumps({
         "objects": {"runs/_proof/old/object": [{"v": "v9", "body": "x", "sse": "AES256"}],
                     "runs/3f0c/record.json": [{"v": "v1", "body": "a run", "sse": "AES256"}]},
-        "tds": {f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:1": "INACTIVE"}, "tasks": {}, "logs": True,
+        "tds": {f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:1": "INACTIVE"},
+        "tasks": {TASK: {"desired": "STOPPED", "last": "STOPPED"}}, "logs": True,
         "seq": 0}))
     r = run(fake)
     assert r.returncode == 1 and "a previous proof left the above behind" in r.stderr
@@ -276,7 +360,8 @@ def test_an_earlier_proofs_leftovers_stop_the_start_and_cleanup_removes_them(fak
     r = run(fake, "--cleanup")
     assert r.returncode == 0, r.stdout + r.stderr
     s = state(fake)
-    assert list(s["objects"]) == ["runs/3f0c/record.json"] and not s["tds"] and not s["logs"]
+    assert list(s["objects"]) == ["runs/3f0c/record.json"] and not s["logs"]
+    assert set(s["tds"].values()) == {"DELETE_IN_PROGRESS"}
     assert not (fake / "violation").exists()
 
 
