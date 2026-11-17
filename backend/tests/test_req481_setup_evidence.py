@@ -32,7 +32,9 @@ def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def fail(code, op, text):   # as the CLI: nothing on stdout, a blank line, then the error
     sys.stderr.write(f"\naws: [ERROR]: An error occurred ({code}) when calling the {op} operation: {text}\n"); sys.exit(254)
 def doc(flag): return json.load(open(arg(flag)[len("file://"):]))
-if cmd in env("FAKE_READ_FAIL").split(","): fail("AccessDenied", "Some", "denied")
+# a refusal whose message carries the very words a missing thing is told by
+if cmd in env("FAKE_READ_FAIL").split(","):
+    fail("AccessDenied", "Some", "denied for user/NoSuchEntity (404) NoSuchLifecycleConfiguration OwnershipControlsNotFoundError")
 s3 = state.setdefault("s3", {})
 def put(name, value):
     if env("FAKE_DROP") != name: s3[name] = value; save()

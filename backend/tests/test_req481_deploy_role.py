@@ -52,6 +52,7 @@ def test_without_the_role_the_task_is_as_before_and_the_deploy_says_so(fake):
     ({"FAKE_TASK_ROLE": "yes", "FAKE_NO_BUCKET": "1"}, f"exists but its bucket {BUCKET} cannot be read (aws: [ERROR]: An error occurred (404)"),
     ({"FAKE_TASK_ROLE": "arn:aws:iam::999999999999:role/testrobin-task-role"}, "not this account's role"),
     ({"FAKE_TASK_ROLE": "None"}, "not this account's role"),
+    ({"FAKE_TASK_ROLE": "silent"}, "could not tell whether the role testrobin-task-role exists ()"),
 ])
 def test_anything_else_stops_the_deploy_before_it_changes_anything(fake, fault, said):
     r = deploy(fake, **fault)
@@ -65,3 +66,11 @@ def test_the_role_and_the_bucket_are_read_before_the_first_change(fake):
     first_change = min(order.index(c) for c in changed(fake))
     role_read = next(i for i, c in enumerate(calls(fake)) if c[:2] == ["iam", "get-role"] and "testrobin-task-role" in c)
     assert role_read < order.index("s3api head-bucket") < first_change
+
+
+def test_a_denial_whose_message_carries_the_words_no_such_entity_is_not_absence(fake):
+    r = deploy(fake, FAKE_TASK_ROLE="denied")
+    assert r.returncode == 1 and "evidence: off" not in r.stdout
+    assert "user/NoSuchEntity" in r.stderr and "could not tell whether the role" in r.stderr
+    assert changed(fake) == set()
+

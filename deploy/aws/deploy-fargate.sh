@@ -146,6 +146,14 @@ echo "pre-flight OK"
 # The app's own role and its evidence bucket, made and proved by make setup-evidence and make proof-evidence-role.
 # Read here, before anything changes. The task gets the role and the bucket's name only when both are there. Only
 # IAM's explicit "no such role" means off; any other failed read, or a role without its bucket, stops the deploy.
+# The service's own code for a failed call, read from where the CLI puts it: "An error occurred (CODE) when calling
+# the OPERATION operation" at the start of the first line with text. The word is not looked for anywhere else in
+# the message, which can carry any text, a caller's ARN included.
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
 TASK_ROLE_ARN=""
 EVIDENCE_BUCKET=""
 EVIDENCE_ERR="$(mktemp)" || die "mktemp failed"
@@ -161,7 +169,7 @@ if TASK_ROLE_ARN=$(aws iam get-role --role-name "${PROJECT}-task-role" --query '
     die "the role ${PROJECT}-task-role exists but its bucket ${EVIDENCE_BUCKET} cannot be read (${CAUSE}); nothing was changed. See: make setup-evidence ARGS=--status"
   fi
   echo "evidence: on (role ${PROJECT}-task-role, bucket ${EVIDENCE_BUCKET})"
-elif grep -q NoSuchEntity "$EVIDENCE_ERR"; then
+elif error_code_is "$EVIDENCE_ERR" NoSuchEntity GetRole; then
   TASK_ROLE_ARN=""
   echo "evidence: off (no role ${PROJECT}-task-role; make setup-evidence makes it)"
 else
