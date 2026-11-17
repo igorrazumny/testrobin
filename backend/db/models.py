@@ -158,8 +158,9 @@ class Run(Base):
     tokens_consumed = Column(Integer, default=0)
     created_at = Column(DateTime, default=_now)
     finished_at = Column(DateTime, nullable=True)
-    # REQ-481 (migration 006; nothing reads or writes them yet). No default: a row without the mark is a run from
-    # before TestRobin kept reports, so the mark is only ever written on purpose, in the insert that creates a run.
+    # REQ-481 (migration 006). No code gives them a value yet, but every read and insert of a run names them, so
+    # the migration must have run. No default: a row without the mark is a run from before TestRobin kept reports,
+    # so the mark is only ever written on purpose, in the insert that creates a run.
     evidence = Column(String(32), nullable=True)       # "durable-v1" from REQ-481 on
     owner = Column(String(512), nullable=True)         # the ECS task's ARN and the process's start id
     heartbeat_at = Column(DateTime, nullable=True)     # when its owner last said it was still running it

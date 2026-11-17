@@ -6,8 +6,11 @@ Three nullable columns on runs (the plan, revision 5, section 2 items 4, 6 and 7
                 "could not be saved".
   owner         who runs it: the ECS task's ARN and the process's start id.
   heartbeat_at  when its owner last said it was still running it.
-Nothing reads or writes them yet. Existing rows keep NULL in all three, which is what "from before" means; nothing is
-backfilled and no row is rewritten.
+No code gives them a value yet. But they are on the Run model from this change on, so every ordinary read and insert
+of a run names them: a database where this migration failed (init_db logs a failed migration and starts anyway,
+REQ-450) breaks runs at once, not only later evidence code. After the deploy that
+brings it, check that the schema is at 006 and that a run can be started and read, not only /health.
+Existing rows keep NULL in all three, which is what "from before" means; nothing is backfilled and no row is rewritten.
 
 Revision ID: 006
 Revises: 005
