@@ -50,8 +50,15 @@ if IN_TASK:   # the calls the container makes with the role
     wide = env("FAKE_WIDE"); key = arg("--key") or ""; own = arg("--bucket") == BUCKET and key.startswith("runs/")
     if cmd == "s3api put-object":
         if not (own or wide): fail("AccessDenied", "PutObject")
-        s["objects"][key] = [{"v": "v1", "body": open(arg("--body")).read(), "sse": "" if env("FAKE_NO_SSE") else "AES256"}]
-        save(); out({"ETag": "\"abc\"", "ServerSideEncryption": "AES256", "VersionId": "v1"})
+        # the two conditions as S3 applies them; FAKE_NO_CONDITIONS = a store that ignores them and always writes
+        old = s["objects"].get(key)
+        if not env("FAKE_NO_CONDITIONS") and (
+                ("--if-none-match" in a and old) or ("--if-match" in a and (not old or old[-1].get("etag") != arg("--if-match")))):
+            fail("PreconditionFailed", "PutObject", "At least one of the pre-conditions you specified did not hold")
+        s["seq"] += 1; etag = f"\"etag-{s['seq']}\""
+        s["objects"][key] = (old or []) + [{"v": f"v{s['seq']}", "body": open(arg("--body")).read(), "etag": etag,
+                                           "sse": "" if env("FAKE_NO_SSE") else "AES256"}]
+        save(); out({"ETag": etag, "ServerSideEncryption": "AES256", "VersionId": f"v{s['seq']}"})
     if cmd == "s3api get-object":
         # As S3 answers: a key that does not exist is "not found" for whoever may list the bucket, whatever they
         # may read (seen live 2026-11-17); without the listing right it is "denied". A key that exists is judged.
@@ -62,7 +69,7 @@ if IN_TASK:   # the calls the container makes with the role
     if cmd == "s3api head-object":
         if key not in s["objects"]:
             fail("403", "HeadObject", "Forbidden") if env("FAKE_NO_LIST") else fail("404", "HeadObject", "Not Found")
-        out({"ContentLength": 1})
+        out(s["objects"][key][-1].get("etag", "") if arg("--query") == "ETag" else {"ContentLength": 1})
     if cmd == "s3api list-objects-v2":
         if arg("--bucket") != BUCKET and not wide: fail("AccessDenied", "ListObjectsV2")
         if env("FAKE_NO_LIST"): fail("AccessDenied", "ListObjectsV2")
@@ -204,6 +211,7 @@ def test_the_role_as_set_up_passes_and_everything_is_removed(fake):
     assert REMOVED in r.stdout and "removed everything" not in r.stdout   # ECS has only queued the deletion
     assert nothing_left(fake) and not (fake / "violation").exists()
     for case in ("put rc=0", "same rc=0", "missing-get rc=254", "missing-head rc=254", "outside-put rc=254",
+                 "create rc=0", "create-again rc=254", "replace rc=0", "replace-stale rc=254",
                  "delete rc=254", "buckets rc=254", "ssm rc=254", "other-bucket rc=254"):
         assert f"CASE {case}" in r.stdout, case
     assert "encryption (read with this machine's credentials): AES256" in r.stdout
@@ -226,7 +234,7 @@ def test_the_task_carries_the_apps_role_and_runs_on_regular_capacity(fake):
 def test_the_containers_calls_name_only_the_proofs_keys(fake):
     assert run(fake).returncode == 0
     keys = {c[c.index("--key") + 1] for c in calls(fake, "task-calls.jsonl") if "--key" in c}
-    assert all(k.startswith("runs/_proof/") or k.startswith("_proof-outside/") for k in keys) and len(keys) == 4
+    assert all(k.startswith("runs/_proof/") or k.startswith("_proof-outside/") for k in keys) and len(keys) == 5
     read_outside = [c for c in calls(fake, "task-calls.jsonl") if c[:2] == ["s3api", "get-object"] and "_proof-outside/" in " ".join(c)]
     assert len(read_outside) == 1 and state_before_cleanup_had(fake, read_outside[0][read_outside[0].index("--key") + 1])
 
@@ -234,7 +242,7 @@ def test_the_containers_calls_name_only_the_proofs_keys(fake):
 def test_only_the_proofs_own_versions_are_deleted(fake):
     assert run(fake).returncode == 0
     deletes = [c for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
-    assert sorted(d[d.index("--key") + 1].split("/")[0] for d in deletes) == ["_proof-outside", "runs"]
+    assert sorted(d[d.index("--key") + 1].split("/")[0] for d in deletes) == ["_proof-outside", "runs", "runs", "runs"]
     assert all("--version-id" in d and "--expected-bucket-owner" in d for d in deletes)
 
 
@@ -428,3 +436,21 @@ def test_a_proof_whose_last_reads_of_the_definitions_being_deleted_fail_ends_unk
     assert "PASS:" in r.stdout                                   # the proof itself passed
     assert r.returncode == 1 and "LEFT BEHIND: task definitions being deleted (unreadable)" in r.stdout
     assert "removed" not in r.stdout.replace("remove it with", "")
+
+
+def test_a_store_that_ignores_the_conditions_fails_the_proof(fake):   # what backend/evidence_store.py depends on
+    r = run(fake, FAKE_NO_CONDITIONS="1")
+    assert r.returncode == 1 and "FAIL:" in r.stdout
+    assert "NOT AS EXPECTED create-again: wanted ('rc=254', 'PreconditionFailed'), got ('rc=0', '')" in r.stdout
+    assert "NOT AS EXPECTED replace-stale: wanted ('rc=254', 'PreconditionFailed'), got ('rc=0', '')" in r.stdout
+    assert nothing_left(fake)
+
+
+def test_the_conditional_writes_stay_under_the_proofs_own_prefix_and_every_version_is_removed(fake):
+    r = run(fake)
+    assert r.returncode == 0, r.stdout + r.stderr
+    conditional = [c for c in calls(fake, "task-calls.jsonl") if "--if-none-match" in c or "--if-match" in c]
+    assert len(conditional) == 4 and all(c[c.index("--key") + 1].startswith("runs/_proof/") for c in conditional)
+    deleted = [c[c.index("--key") + 1] for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
+    assert sum(k.endswith("/once") for k in deleted) == 2   # both versions of the replaced object
+    assert nothing_left(fake)
