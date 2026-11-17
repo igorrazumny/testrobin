@@ -7,9 +7,11 @@ is called, and for which runs (never a demo visitor's, REQ-612), is decided by i
 Objects of one run, written so that no reader can mix revisions:
 - runs/<id>/images/<sha256>.png  a picture under the hash of its own bytes, created once. It can never change
   under its name, and the name is the manifest's hash.
-- runs/<id>/record.json          the record, with `sequence` (0 at creation, then one per saved step) and `final`.
-  Every write is conditional on what the writer last read. A writer whose record is not newer than the stored one
-  stops, so a late step save can never overwrite the final record, and a final record is never reopened.
+- runs/<id>/record.json          the record, with `sequence` (0 at creation, then one per saved step, the final
+  record's the highest) and `final`. Every write is conditional on what the writer last read. Two rules, each on
+  its own: a writer whose sequence is not higher than the stored one stops, final or not; and nothing is written
+  over a stored final record. So a late step save never overwrites the final record, a stale final record never
+  overwrites newer steps, and a final record is never reopened.
 - runs/<id>/report.pdf           the report, created exactly once. Whoever finds it there gets the stored bytes.
 
 A write whose answer was lost is settled by reading back, never by writing again without a condition.
@@ -27,7 +29,8 @@ BUCKET_ENV = "EVIDENCE_BUCKET"
 MARK = "durable-v1"          # runs.evidence for a run whose evidence is kept here
 ATTEMPTS = 4                 # how often one write is tried against other writers before it gives up
 ABSENT_CODES = {"NoSuchKey", "404", "NotFound"}
-RACE_CODES = {"PreconditionFailed", "412", "ConditionalRequestConflict", "409"}
+EXISTS_CODES = {"PreconditionFailed", "412"}              # the condition did not hold: for a create, the key exists
+CONFLICT_CODES = {"ConditionalRequestConflict", "409"}    # S3 could not decide yet: says nothing of what is stored
 
 
 class Unavailable(Exception):
@@ -51,12 +54,17 @@ def code_of(exc):
     return str(code) if code else type(exc).__name__
 
 
-def order_of(record):
-    """What makes one record newer than another: final beats everything, then the sequence."""
-    sequence = record.get("sequence")
+def sequence_of(record):
+    """A record's sequence: a whole number from 0."""
+    sequence = record.get("sequence") if isinstance(record, dict) else None
     if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 0:
         raise ValueError("a record needs a sequence, a whole number from 0")
-    return (1 if record.get("final") is True else 0, sequence)
+    return sequence
+
+
+def may_replace(stored, new):
+    """Whether `new` may be written over `stored`: never over a final record, and only with a higher sequence."""
+    return stored.get("final") is not True and sequence_of(new) > sequence_of(stored)
 
 
 class EvidenceStore:
@@ -90,7 +98,7 @@ class EvidenceStore:
         if read.state == "stored":
             try:
                 read.data = json.loads(read.data)
-                order_of(read.data)
+                sequence_of(read.data)
             except (ValueError, AttributeError, TypeError):
                 return Read("unavailable", cause="the stored record does not parse")
         return read
@@ -110,34 +118,55 @@ class EvidenceStore:
         return text
 
     def _put(self, key, body, content_type, **condition):
-        """One conditional PUT. Returns "written", "race" (the condition did not hold: someone else wrote) or
-        "unknown" (no answer that settles it; the caller reads back)."""
+        """One conditional PUT. Returns ("written" | "exists" | "unknown", code): exists means the condition did
+        not hold (412); unknown is everything else, a conflict S3 asks to retry (409) included, which says nothing
+        of what is stored, so the caller reads back."""
         try:
             self.s3.put_object(Bucket=self.bucket, Key=key, Body=body, ContentType=content_type, **condition)
             return "written", None
         except Exception as exc:  # noqa: BLE001
             code = code_of(exc)
-            return ("race" if code in RACE_CODES else "unknown"), code
+            return ("exists" if code in EXISTS_CODES else "unknown"), code
+
+    def _create(self, key, body, content_type, same):
+        """Create the object once and return the stored bytes: these, or the ones already there. Each round that
+        does not end in "written" or "exists" reads back; only an object that is there, and passes `same`, settles
+        it, and a key that is still absent is tried again. Unavailable when it cannot be told what is stored."""
+        code = cause = None
+        for _ in range(ATTEMPTS):
+            outcome, code = self._put(key, body, content_type, IfNoneMatch="*")
+            if outcome == "written":
+                return body
+            read = self._get(key)
+            if read.state == "stored" and same(read.data):
+                return read.data
+            if read.state == "stored":
+                raise Unavailable("what is stored under the name is not what the name says")
+            cause = read.cause or read.state
+            if read.state == "unavailable":
+                break
+        raise Unavailable(f"it could not be told that the object is stored ({code}; reading back: {cause})")
 
     def put_image(self, run_id, sha256, data):
         """Store a picture under its hash, once. Raises ValueError when the bytes are not that hash's, and
-        Unavailable when it cannot be told that the picture is stored."""
+        Unavailable when it cannot be told that the picture is stored. A key that exists (412) is taken as stored
+        without reading back: every writer checks the bytes against the name first. A conflict (409) is not."""
         name = self._hash(sha256)
         if hashlib.sha256(data).hexdigest() != name:
             raise ValueError("the picture's bytes do not have the hash it is named by")
         key = self.prefix(run_id) + f"images/{name}.png"
-        outcome, code = self._put(key, data, "image/png", IfNoneMatch="*")
-        if outcome in ("written", "race"):   # race: it is already there, and under this name it can only be these bytes
+        outcome, _ = self._put(key, data, "image/png", IfNoneMatch="*")
+        if outcome in ("written", "exists"):
             return
-        read = self._get(key)                # the answer was lost: read back
-        if read.state == "stored" and hashlib.sha256(read.data).hexdigest() == name:
-            return
-        raise Unavailable(f"the picture could not be stored ({code})")
+        try:
+            self._create(key, data, "image/png", lambda stored: hashlib.sha256(stored).hexdigest() == name)
+        except Unavailable as exc:
+            raise Unavailable(f"the picture could not be stored: {exc}") from None
 
     def write_record(self, run_id, record):
-        """Store the record if it is newer than the stored one. Returns "written", or "superseded" when the stored
-        record is as new or newer (the writer stops). Raises Unavailable when neither can be told."""
-        mine = order_of(record)
+        """Store the record if it may replace the stored one (may_replace). Returns "written", or "superseded"
+        when it may not (the writer stops). Raises Unavailable when neither can be told."""
+        sequence_of(record)
         key = self.prefix(run_id) + "record.json"
         body = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
         code = None
@@ -148,7 +177,7 @@ class EvidenceStore:
             if current.state == "stored":
                 if current.data == record:
                     return "written"                      # ours, from a write whose answer was lost
-                if order_of(current.data) >= mine:
+                if not may_replace(current.data, record):
                     return "superseded"
                 condition = {"IfMatch": current.etag}
             else:
@@ -156,21 +185,17 @@ class EvidenceStore:
             outcome, code = self._put(key, body, "application/json", **condition)
             if outcome == "written":
                 return "written"
-            # race: another writer got in between the read and the write; unknown: the answer was lost.
-            # Either way the next round reads what is stored now and decides again.
+            # exists: another writer got in between the read and the write; unknown: a conflict, a refusal or a lost
+            # answer. Either way the next round reads what is stored now and decides again from that.
         raise Unavailable(f"the record could not be stored after {ATTEMPTS} tries ({code})")
 
     def publish_report(self, run_id, pdf):
         """Publish the report once and return the canonical bytes: these, or the ones already stored. Raises
         Unavailable when it cannot be told which bytes are stored; then nothing may be served."""
-        key = self.prefix(run_id) + "report.pdf"
-        outcome, code = self._put(key, pdf, "application/pdf", IfNoneMatch="*")
-        if outcome == "written":
-            return pdf
-        read = self._get(key)   # already there, or the answer was lost: what is stored is the report
-        if read.state == "stored":
-            return read.data
-        raise Unavailable(f"the report could not be published ({code}; reading back: {read.cause or read.state})")
+        try:
+            return self._create(self.prefix(run_id) + "report.pdf", pdf, "application/pdf", lambda stored: True)
+        except Unavailable as exc:
+            raise Unavailable(f"the report could not be published: {exc}") from None
 
 
 def from_environment(env=None, client=None):

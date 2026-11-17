@@ -65,6 +65,8 @@ class S3:
         how = self._fault("put", Key)
         if how == "before":
             raise Timeout()
+        if how == "ConditionalRequestConflict":
+            raise Refused(how, 409)
         if how and how != "after":
             raise Refused(how, 403 if how == "AccessDenied" else 503)
         if IfNoneMatch and Key in self.objects:
@@ -135,15 +137,32 @@ def test_bytes_that_do_not_have_the_hash_are_refused_before_anything_is_sent(sto
 def test_a_picture_whose_answer_was_lost_is_settled_by_reading_back(store, s3):
     s3.fault("put", "after")
     store.put_image(RUN, SHA, PNG)
-    assert [c[0] for c in s3.calls] == ["put", "get"] and len(s3.objects) == 1
+    assert [c[0] for c in s3.calls] == ["put", "put", "get"] and len(s3.objects) == 1
 
 
-@pytest.mark.parametrize("how", ["before", "AccessDenied", "SlowDown"])
+@pytest.mark.parametrize("how", ["AccessDenied", "SlowDown", "ConditionalRequestConflict", "before"])
 def test_a_picture_that_cannot_be_shown_stored_is_unavailable(store, s3, how):
-    s3.fault("put", how)
+    for _ in range(es.ATTEMPTS + 1):   # the store never accepts it
+        s3.fault("put", how)
     with pytest.raises(es.Unavailable, match="the picture could not be stored"):
         store.put_image(RUN, SHA, PNG)
     assert s3.objects == {}
+
+
+@pytest.mark.parametrize("how", ["ConditionalRequestConflict", "before", "SlowDown"])
+def test_a_conflict_or_a_failure_says_nothing_of_what_is_stored_and_the_picture_is_tried_again(store, s3, how):
+    s3.fault("put", how)
+    store.put_image(RUN, SHA, PNG)
+    assert s3.objects[f"runs/{RUN}/images/{SHA}.png"][0] == PNG   # really stored, not merely believed
+    assert [c[0] for c in s3.calls] == ["put", "put"]
+
+
+def test_something_else_under_a_pictures_name_is_never_taken_for_it(store, s3):
+    s3.objects[f"runs/{RUN}/images/{SHA}.png"] = (b"other bytes", '"x"')
+    s3.fault("put", "ConditionalRequestConflict")
+    s3.fault("put", "ConditionalRequestConflict")
+    with pytest.raises(es.Unavailable, match="not what the name says"):
+        store.put_image(RUN, SHA, PNG)
 
 
 # --- the record --------------------------------------------------------------------------------------------------------
@@ -151,7 +170,7 @@ def test_a_picture_that_cannot_be_shown_stored_is_unavailable(store, s3, how):
 def test_the_record_moves_only_forward(store, s3):
     assert store.write_record(RUN, record(0)) == "written"
     assert store.write_record(RUN, record(1, steps=["a"])) == "written"
-    assert store.write_record(RUN, record(1, steps=["other"])) == "superseded"   # as new as the stored one: stop
+    assert store.write_record(RUN, record(1, steps=["other"])) == "superseded"   # not higher than the stored one: stop
     assert store.write_record(RUN, record(0)) == "superseded"
     assert s3.record() == record(1, steps=["a"])
     read = store.read_record(RUN)
@@ -161,10 +180,28 @@ def test_the_record_moves_only_forward(store, s3):
 def test_a_late_step_save_never_overwrites_the_final_record_and_a_final_record_is_not_reopened(store, s3):
     store.write_record(RUN, record(0))
     assert store.write_record(RUN, record(3, final=True, narrative="done")) == "written"
-    assert store.write_record(RUN, record(7)) == "superseded"                    # a later sequence, but not final
-    assert store.write_record(RUN, record(9, final=True, narrative="again")) == "written"   # only a newer final
-    assert store.write_record(RUN, record(9, final=True, narrative="other")) == "superseded"
-    assert s3.record()["narrative"] == "again"
+    assert store.write_record(RUN, record(7)) == "superseded"                        # a later sequence, not final
+    assert store.write_record(RUN, record(9, final=True, narrative="again")) == "superseded"   # nor another final
+    assert store.write_record(RUN, record(3, final=True, narrative="other")) == "superseded"
+    assert store.write_record(RUN, record(3, final=True, narrative="done")) == "written"       # the same one: stored
+    assert s3.record() == record(3, final=True, narrative="done")
+
+
+@pytest.mark.parametrize("stale", [2, 5])   # Lower than, and equal to, the stored sequence
+def test_a_stale_final_record_never_overwrites_newer_steps(store, s3, stale):
+    store.write_record(RUN, record(0))
+    store.write_record(RUN, record(5, steps=[1, 2, 3, 4, 5]))
+    assert store.write_record(RUN, record(stale, final=True, steps=[1, 2])) == "superseded"
+    assert s3.record() == record(5, steps=[1, 2, 3, 4, 5])
+    assert store.write_record(RUN, record(6, final=True, steps=[1, 2, 3, 4, 5])) == "written"   # a final newer than them
+
+
+def test_a_stale_final_record_that_loses_the_race_still_stops(store, s3):   # the retry after the failed condition
+    store.write_record(RUN, record(1))
+    key = f"runs/{RUN}/record.json"
+    s3.between = lambda: s3.objects.__setitem__(key, (json.dumps(record(5, steps=5)).encode(), '"other-writer"'))
+    assert store.write_record(RUN, record(2, final=True, steps=2)) == "superseded"
+    assert s3.record() == record(5, steps=5)
 
 
 def test_every_write_of_the_record_is_conditional_on_what_was_read(store, s3):
@@ -227,7 +264,7 @@ def test_a_store_that_keeps_refusing_ends_as_unavailable(store, s3):
     assert s3.objects == {}
 
 
-@pytest.mark.parametrize("bad", [{}, {"sequence": -1}, {"sequence": "3"}, {"sequence": True}, {"sequence": 1.5}])
+@pytest.mark.parametrize("bad", [{}, {"sequence": -1}, {"sequence": "3"}, {"sequence": True}, {"sequence": 1.5}, []])
 def test_a_record_without_a_usable_sequence_is_refused(store, s3, bad):
     with pytest.raises(ValueError, match="sequence"):
         store.write_record(RUN, bad)
@@ -256,13 +293,22 @@ def test_a_report_whose_answer_was_lost_is_the_one_that_is_stored(store, s3):
     assert len(s3.objects) == 1
 
 
-@pytest.mark.parametrize("put, get", [("before", None), ("SlowDown", None), ("after", "SlowDown"), ("AccessDenied", "AccessDenied")])
+@pytest.mark.parametrize("put, get", [("before", None), ("SlowDown", None), ("ConditionalRequestConflict", None),
+                                      ("after", "SlowDown"), ("AccessDenied", "AccessDenied")])
 def test_a_report_that_cannot_be_shown_stored_is_unavailable_so_nothing_is_served(store, s3, put, get):
-    s3.fault("put", put)
+    for _ in range(es.ATTEMPTS):   # the store never accepts it, or never says what it holds
+        s3.fault("put", put)
     if get:
         s3.fault("get", get)
     with pytest.raises(es.Unavailable, match="could not be published"):
         store.publish_report(RUN, b"%PDF first")
+
+
+@pytest.mark.parametrize("how", ["ConditionalRequestConflict", "before"])
+def test_a_report_met_by_a_conflict_is_tried_again_and_really_stored(store, s3, how):   # the same rule, for the report too
+    s3.fault("put", how)
+    assert store.publish_report(RUN, b"%PDF first") == b"%PDF first"
+    assert s3.objects[f"runs/{RUN}/report.pdf"][0] == b"%PDF first"
 
 
 # --- reading: three answers, never confused ----------------------------------------------------------------------------
