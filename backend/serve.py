@@ -7,10 +7,13 @@ PORT (8080, the load balancer's while it exists) and, when a certificate is conf
 one app, so runs, browser admission, live streams and evidence are the same whichever listener a request
 came in on (clause 9: awake, it is the same product).
 
-The TLS material is ORIGIN_TLS_CERT (the PEM chain) and ORIGIN_TLS_KEY (the PEM key), which the task
-definition fills from SSM. With neither there is no TLS listener, and the log says so. With only one, or a
-pair that does not load, the process stops with a clear message instead of serving without the TLS it was
-given. The pair is written to a private folder (700, files 600) for the TLS library and is never logged.
+The TLS material is ORIGIN_TLS_PAIR: the PEM key followed by the PEM chain, leaf first, in one value, which the
+task definition fills from SSM (one value, so a task that starts during a renewal never gets a new key with an
+old certificate; the step 2 cert plan, section 3). Unset or empty, there is no TLS
+listener, and the log says so. A value that does not load as a key and its certificate stops the process with a
+clear message instead of serving without the TLS it was given; so does either of the two variables this one
+replaced (ORIGIN_TLS_CERT, ORIGIN_TLS_KEY), which would otherwise be ignored in silence. The pair is written to a
+private folder (700, the file 600) for the TLS library and is never logged.
 
 Signals: each uvicorn server captures SIGTERM and SIGINT itself and restores the previous handler when it
 finishes, which with two servers in one loop would stop only one of them. Here the process owns the
@@ -40,7 +43,8 @@ import uvicorn
 
 logger = logging.getLogger("testrobin")
 
-CERT_ENV, KEY_ENV = "ORIGIN_TLS_CERT", "ORIGIN_TLS_KEY"
+PAIR_ENV = "ORIGIN_TLS_PAIR"
+REPLACED_ENV = ("ORIGIN_TLS_CERT", "ORIGIN_TLS_KEY")   # read until 2026-11; never set in production
 KEEP_ALIVE = 75   # seconds; above the load balancer's 60 s idle timeout and CloudFront's 5 s origin keep-alive
 
 
@@ -53,28 +57,30 @@ class Listener(uvicorn.Server):
 
 
 def tls_files(env=None, folder=None):
-    """(certfile, keyfile) written from the environment's TLS pair, or None when neither is set."""
+    """The file holding the environment's TLS pair (key, then chain), or None when it is not set."""
     env = os.environ if env is None else env
-    cert, key = env.get(CERT_ENV) or str(), env.get(KEY_ENV) or str()
-    if not cert and not key:
+    old = [name for name in REPLACED_ENV if env.get(name)]
+    if old:
+        raise SystemExit(f"{' and '.join(old)} set, but TestRobin reads {PAIR_ENV} (the key, then the chain, in "
+                         f"one value) and would ignore it; TestRobin does not start (REQ-594).")
+    pair = env.get(PAIR_ENV) or str()
+    if not pair:
         return None
-    if not cert or not key:
-        raise SystemExit(f"Only one of {CERT_ENV} and {KEY_ENV} is set; give both or neither (REQ-594).")
     folder = Path(folder) if folder else Path(tempfile.mkdtemp(prefix="testrobin-tls-"))
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.chmod(0o700)
-    paths = [str(folder / "cert.pem"), str(folder / "key.pem")]
+    path = str(folder / "pair.pem")
     try:
-        for path, pem in zip(paths, (cert, key)):
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="ascii") as out:
-                out.write(pem if pem.endswith("\n") else pem + "\n")
-            os.chmod(path, 0o600)
-        ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(*paths)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii") as out:
+            out.write(pair if pair.endswith("\n") else pair + "\n")
+        os.chmod(path, 0o600)
+        # The key must belong to the first certificate in the value, so a chain in the wrong order fails here too.
+        ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(path)
     except (ssl.SSLError, OSError, ValueError) as exc:
-        raise SystemExit(f"{CERT_ENV} and {KEY_ENV} do not load as a certificate and its key "
+        raise SystemExit(f"{PAIR_ENV} does not load as a key followed by its certificate chain "
                          f"({type(exc).__name__}); TestRobin does not start (REQ-594).") from None
-    return tuple(paths)
+    return path
 
 
 def listeners(app, tls, host="0.0.0.0", port=None, tls_port=None):
@@ -84,8 +90,7 @@ def listeners(app, tls, host="0.0.0.0", port=None, tls_port=None):
     common = {"host": host, "log_level": "info", "proxy_headers": False, "timeout_keep_alive": KEEP_ALIVE}
     servers = [Listener(uvicorn.Config(app, port=port, lifespan="auto", **common))]
     if tls:
-        servers.append(Listener(uvicorn.Config(app, port=tls_port, lifespan="off", ssl_certfile=tls[0],
-                                               ssl_keyfile=tls[1], **common)))
+        servers.append(Listener(uvicorn.Config(app, port=tls_port, lifespan="off", ssl_certfile=tls, **common)))
     return servers
 
 
@@ -118,7 +123,7 @@ def main():
     from backend.asgi import app
     servers = listeners(app, tls)
     if tls is None:
-        logger.info("TLS listener off: %s and %s are not set (REQ-594)", CERT_ENV, KEY_ENV)
+        logger.info("TLS listener off: %s is not set (REQ-594)", PAIR_ENV)
     asyncio.run(run(servers))
 
 

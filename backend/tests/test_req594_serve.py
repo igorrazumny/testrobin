@@ -10,6 +10,7 @@ import http.client
 import logging
 import shutil
 import socket
+import ssl
 import stat
 import subprocess
 import time
@@ -31,57 +32,97 @@ def free_port():
 
 
 @pytest.fixture(scope="module")
-def pem_pair(tmp_path_factory):
+def pems(tmp_path_factory):
+    """A test authority, a leaf for app.testrobin.ai signed by it, and the leaf's key: (key, leaf, authority)."""
     if not shutil.which("openssl"):
         pytest.skip("openssl is needed to make a test certificate")
     d = tmp_path_factory.mktemp("pem")
-    subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
-                    "-keyout", str(d / "k.pem"), "-out", str(d / "c.pem"), "-days", "1", "-subj", "/CN=app.testrobin.ai"],
-                   check=True, capture_output=True)
-    return (d / "c.pem").read_text(), (d / "k.pem").read_text()
+    ec = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+
+    def openssl(*args):
+        subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=d)
+
+    openssl("req", "-x509", *ec, "-keyout", "ca-k.pem", "-out", "ca.pem", "-days", "1", "-subj", "/CN=test authority")
+    openssl("req", *ec, "-keyout", "k.pem", "-out", "leaf.csr", "-subj", "/CN=app.testrobin.ai")
+    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-k.pem", "-CAcreateserial",
+            "-out", "leaf.pem", "-days", "1")
+    return (d / "k.pem").read_text(), (d / "leaf.pem").read_text(), (d / "ca.pem").read_text()
+
+
+@pytest.fixture(scope="module")
+def pem_pair(pems):
+    """The value the task gets: the key, then the chain with the leaf first."""
+    return "".join(pems)
 
 
 # --- TLS material ---------------------------------------------------------------------------------------------
 
-def test_without_tls_material_there_is_no_tls_listener():
-    assert serve.tls_files(env={}) is None
+@pytest.mark.parametrize("env", [{}, {serve.PAIR_ENV: ""}])
+def test_without_tls_material_there_is_no_tls_listener(env):
+    assert serve.tls_files(env=env) is None
     assert len(serve.listeners(object(), None, port=1)) == 1
 
 
-@pytest.mark.parametrize("only", [serve.CERT_ENV, serve.KEY_ENV])
-def test_half_the_tls_pair_stops_the_process(only):
-    with pytest.raises(SystemExit, match="Only one of"):
-        serve.tls_files(env={only: "x"})
+@pytest.mark.parametrize("old", [("ORIGIN_TLS_CERT",), ("ORIGIN_TLS_KEY",), ("ORIGIN_TLS_CERT", "ORIGIN_TLS_KEY")])
+def test_a_replaced_variable_stops_the_process_instead_of_being_ignored(old, pem_pair, tmp_path):
+    for env in ({name: "x" for name in old}, {**{name: "x" for name in old}, serve.PAIR_ENV: pem_pair}):
+        with pytest.raises(SystemExit) as stopped:
+            serve.tls_files(env=env, folder=tmp_path / "tls")
+        assert all(name in str(stopped.value) for name in old) and serve.PAIR_ENV in str(stopped.value)
+    assert not (tmp_path / "tls").exists()
 
 
-def test_the_pair_is_written_privately_and_loads(pem_pair, tmp_path):
-    cert, key = pem_pair
-    paths = serve.tls_files(env={serve.CERT_ENV: cert, serve.KEY_ENV: key}, folder=tmp_path / "tls")
-    assert [Path(p).read_text() for p in paths] == [cert, key]
+@pytest.mark.parametrize("ending", ["", "\n"])   # SSM hands a value over with or without a last newline
+def test_the_pair_is_written_privately_and_loads(pem_pair, tmp_path, ending):
+    path = serve.tls_files(env={serve.PAIR_ENV: pem_pair.rstrip("\n") + ending}, folder=tmp_path / "tls")
+    assert Path(path).read_text() == pem_pair and Path(path).name == "pair.pem"
     assert stat.S_IMODE((tmp_path / "tls").stat().st_mode) == 0o700
-    assert all(stat.S_IMODE(Path(p).stat().st_mode) == 0o600 for p in paths)
+    assert stat.S_IMODE(Path(path).stat().st_mode) == 0o600
+    assert [p.name for p in (tmp_path / "tls").iterdir()] == ["pair.pem"]
 
 
-def test_a_pair_that_does_not_load_stops_the_process_without_showing_it(pem_pair, tmp_path):
-    cert, _ = pem_pair
-    wrong_key = "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n"
+def test_the_chain_first_and_the_key_last_loads_too(pems, tmp_path):
+    key, leaf, authority = pems
+    assert serve.tls_files(env={serve.PAIR_ENV: leaf + authority + key}, folder=tmp_path / "tls")
+
+
+def bad_pairs(pems):
+    key, leaf, authority = pems
+    other = "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n"
+    return {"a key that is none": other + leaf + authority,
+            "another certificate's key": key + authority,          # the authority's certificate, the leaf's key
+            "the chain in the wrong order": key + authority + leaf,
+            "no key": leaf + authority,
+            "no certificate": key,
+            "only spaces": "  \n ",
+            "a cut value": (key + leaf + authority)[:300],
+            "not ASCII": key + leaf.replace("-----END", "\u00e9-----END", 1)}
+
+
+@pytest.mark.parametrize("which", ["a key that is none", "another certificate's key", "the chain in the wrong order",
+                                   "no key", "no certificate", "only spaces", "a cut value", "not ASCII"])
+def test_a_pair_that_does_not_load_stops_the_process_without_showing_it(pems, tmp_path, which):
+    value = bad_pairs(pems)[which]
     with pytest.raises(SystemExit) as stopped:
-        serve.tls_files(env={serve.CERT_ENV: cert, serve.KEY_ENV: wrong_key}, folder=tmp_path / "tls")
-    assert "do not load" in str(stopped.value) and "bm90IGEga2V5" not in str(stopped.value)
+        serve.tls_files(env={serve.PAIR_ENV: value}, folder=tmp_path / "tls")
+    said = str(stopped.value)
+    assert "does not load" in said and "TestRobin does not start" in said
+    assert "bm90IGEga2V5" not in said and pems[0].splitlines()[1] not in said and "BEGIN" not in said
 
 
 def test_both_listeners_trust_no_proxy_headers_and_only_the_first_runs_the_lifespan(pem_pair, tmp_path):
-    tls = serve.tls_files(env={serve.CERT_ENV: pem_pair[0], serve.KEY_ENV: pem_pair[1]}, folder=tmp_path / "tls")
+    tls = serve.tls_files(env={serve.PAIR_ENV: pem_pair}, folder=tmp_path / "tls")
     plain, secure = serve.listeners(object(), tls, port=18080, tls_port=18443)
     assert (plain.config.port, plain.config.lifespan, plain.config.ssl_certfile) == (18080, "auto", None)
-    assert (secure.config.port, secure.config.lifespan, secure.config.ssl_certfile) == (18443, "off", tls[0])
+    assert (secure.config.port, secure.config.lifespan, secure.config.ssl_certfile) == (18443, "off", tls)
+    assert secure.config.ssl_keyfile is None   # the key is in the same file
     assert plain.config.proxy_headers is False and secure.config.proxy_headers is False
 
 
 def test_both_listeners_keep_idle_connections_longer_than_the_proxies(pem_pair, tmp_path):
     """Longer than the load balancer's 60 s idle timeout and CloudFront's 5 s origin
     keep-alive, so a proxy never reuses a connection the app has just closed."""
-    tls = serve.tls_files(env={serve.CERT_ENV: pem_pair[0], serve.KEY_ENV: pem_pair[1]}, folder=tmp_path / "tls")
+    tls = serve.tls_files(env={serve.PAIR_ENV: pem_pair}, folder=tmp_path / "tls")
     for server in serve.listeners(object(), tls, port=18080, tls_port=18443):
         assert server.config.timeout_keep_alive == serve.KEEP_ALIVE and serve.KEEP_ALIVE > 60
 
@@ -132,7 +173,7 @@ def test_a_connection_idle_for_six_seconds_is_still_open_for_the_next_request():
 
 # --- one process, both listeners -------------------------------------------------------------------------------
 
-def test_one_process_serves_one_app_on_both_listeners_and_a_sigterm_stops_both(pem_pair, tmp_path):
+def test_one_process_serves_one_app_on_both_listeners_and_a_sigterm_stops_both(pems, pem_pair, tmp_path):
     state = {"requests": 0, "lifespan": []}
 
     async def app(scope, receive, send):
@@ -147,10 +188,10 @@ def test_one_process_serves_one_app_on_both_listeners_and_a_sigterm_stops_both(p
         await send({"type": "http.response.start", "status": 200, "headers": [(b"content-type", b"text/plain")]})
         await send({"type": "http.response.body", "body": str(state["requests"]).encode()})
 
-    tls = serve.tls_files(env={serve.CERT_ENV: pem_pair[0], serve.KEY_ENV: pem_pair[1]}, folder=tmp_path / "tls")
+    tls = serve.tls_files(env={serve.PAIR_ENV: pem_pair}, folder=tmp_path / "tls")
     p1, p2 = free_port(), free_port()
     servers = serve.listeners(app, tls, host="127.0.0.1", port=p1, tls_port=p2)
-    answers = []
+    answers, served = [], []
 
     async def client():
         while not all(s.started for s in servers):
@@ -158,6 +199,7 @@ def test_one_process_serves_one_app_on_both_listeners_and_a_sigterm_stops_both(p
         async with httpx.AsyncClient(verify=False) as c:
             answers.append((await c.get(f"http://127.0.0.1:{p1}/n")).text)
             answers.append((await c.get(f"https://127.0.0.1:{p2}/n")).text)
+        served.append(await asyncio.to_thread(ssl.get_server_certificate, ("127.0.0.1", p2)))
         serve.signal.raise_signal(serve.signal.SIGTERM)
 
     async def both():
@@ -165,6 +207,7 @@ def test_one_process_serves_one_app_on_both_listeners_and_a_sigterm_stops_both(p
 
     asyncio.run(asyncio.wait_for(both(), 30))
     assert answers == ["1", "2"]  # one app, one state, whichever listener
+    assert served == [pems[1]]    # the TLS listener presents the pair's leaf
     assert state["lifespan"] == ["lifespan.startup", "lifespan.shutdown"]
     assert all(s.should_exit for s in servers)
 
