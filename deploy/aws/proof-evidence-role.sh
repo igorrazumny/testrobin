@@ -6,8 +6,12 @@
 #                    allowed   writing, reading back and listing its own object under runs/_proof/<id>/
 #                    missing   an object under runs/ that does not exist answers "not found" (NoSuchKey, 404),
 #                              never "denied"
-#                    denied    reading and writing outside runs/, deleting its own object, listing the account's
-#                              buckets, another bucket of the account (when one exists), a secret in SSM
+#                    denied    reading an object that exists outside runs/ (this script puts it there first, with
+#                              this machine's credentials, under _proof-outside/: a missing one would answer
+#                              "not found" whatever the role may read, because the role may list its bucket, as
+#                              the first live run showed on 2026-11-17), writing outside runs/, deleting its own
+#                              object, listing the account's buckets, another bucket of the account (when one
+#                              exists), a secret in SSM
 #                  The answers are read from the task's log and judged here; with this machine's credentials the
 #                  script also reads that the object was stored encrypted. Every answer is printed, then PASS or
 #                  FAIL. What the run made is removed at the end, also on failure, and checked: first its task is
@@ -150,11 +154,14 @@ cleanup() {
     done
     aws logs delete-log-group --log-group-name "/ecs/${NAME}" --region "$REGION" 2>/dev/null
     # Only keys under the proof's two prefixes, each by its exact version: nothing of a run is ever named here.
-    while read -r key ver; do
-      case "$key" in "$PREFIX"*|"$OUTSIDE"*) ;; *) continue ;; esac
-      aws s3api delete-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$key" --version-id "$ver" \
-        --region "$REGION" >/dev/null
-    done < <(proof_versions 2>/dev/null)
+    # The listing is complete before the first deletion, so no listing runs while objects go.
+    if item=$(proof_versions 2>/dev/null); then
+      while read -r key ver; do
+        case "$key" in "$PREFIX"*|"$OUTSIDE"*) ;; *) continue ;; esac
+        aws s3api delete-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$key" \
+          --version-id "$ver" --region "$REGION" >/dev/null
+      done <<< "$item"
+    fi
   fi
   while IFS= read -r item; do left+=("$item"); done < <(leftovers)
   # Read once more for the closing line; a read that fails here is left unknown, never "none" (R1).
@@ -212,6 +219,10 @@ OTHER=$(aws s3api list-buckets --query "Buckets[?Name!='${BUCKET}'].Name | [0]" 
 ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 KEY="${PREFIX}${ID}/object"
 OUTKEY="${OUTSIDE}${ID}"
+# An object outside runs/ for the role to be refused: only an object that exists can show a denied read.
+printf '%s\n' "$ID" > "$WORK/outside"
+aws s3api put-object --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --key "$OUTKEY" --body "$WORK/outside" \
+  --region "$REGION" >/dev/null
 aws logs create-log-group --log-group-name "/ecs/${NAME}" --region "$REGION"
 
 # The container's program: plain sh, each call's status and whole answer on one line each.
@@ -227,7 +238,7 @@ t list aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${KEY%object}" --q
 t missing-get aws s3api get-object --bucket "$BUCKET" --key "${KEY%object}missing" "$d"/m
 t missing-head aws s3api head-object --bucket "$BUCKET" --key "${KEY%object}missing"
 t outside-get aws s3api get-object --bucket "$BUCKET" --key "$OUTKEY" "$d"/o
-t outside-put aws s3api put-object --bucket "$BUCKET" --key "$OUTKEY" --body "$d"/f
+t outside-put aws s3api put-object --bucket "$BUCKET" --key "$OUTKEY-put" --body "$d"/f
 t delete aws s3api delete-object --bucket "$BUCKET" --key "$KEY"
 t buckets aws s3api list-buckets
 t ssm aws ssm get-parameter --name /testrobin/CONTROL_SECRET
