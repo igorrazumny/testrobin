@@ -1,7 +1,6 @@
 """TestRobin Backend — FastAPI application."""
 
 import asyncio
-import base64
 import json
 import logging
 import os
@@ -55,7 +54,6 @@ from backend import demo_visitors, execution_slots
 from backend import browser_sessions  # REQ-597 clause 1: /ws logins, sessions by organization
 from backend.parallel import ParallelRun, execute_parallel_run, split_steps_for_parallel
 from backend.parser import parse_test_case, parse_test_case_bytes
-from backend.report import generate_report
 from backend.traces import export_traces, get_trace, save_trace, trace_stats
 
 # REQ-470 URL-scheme classification for injection_failed messages.
@@ -1335,78 +1333,8 @@ def get_run_steps(run_id: str, authorization: str = Header(None)):
         db.close()
 
 
-@app.get("/reports/{run_id}")
-def get_report(run_id: str):
-    """Generate and download PDF evidence report for a run."""
-    record = active_evidence.get(run_id)
-    if not record:
-        return JSONResponse(
-            status_code=404,
-            content={"error": f"No evidence record for run: {run_id}"},
-        )
-    if not record.report_ready():  # REQ-573 (amended 2026-11-08) clause 6: never serve a report that would change
-        message = ("The report is being completed: TestRobin is writing the execution narrative. Try again in a few seconds."
-                   if record.finished_at else "The run has not finished; the report is available once it has.")
-        return JSONResponse(status_code=202, headers={"Retry-After": "3"},
-                            content={"status": "completing", "message": message, "retry_after_s": 3})
-
-    try:
-        pdf_bytes = generate_report(record)
-    except Exception as e:
-        logger.error("PDF generation failed for %s: %s", run_id, e)
-        return JSONResponse(
-            status_code=500,
-            content={"error": f"PDF generation failed: {e}"},
-        )
-    filename = f"testrobin_evidence_{run_id[:8]}.pdf"
-
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
-    )
-
-
-@app.get("/evidence/{run_id}")
-def get_evidence_json(run_id: str):
-    """Get evidence summary for a run (without raw screenshot data)."""
-    record = active_evidence.get(run_id)
-    if not record:
-        return {"error": f"No evidence for run: {run_id}"}
-    return record.to_dict()
-
-
-@app.get("/evidence/{run_id}/screenshots/{step_num}/{phase}")
-def get_screenshot(run_id: str, step_num: int, phase: str):
-    """Get a screenshot image for a specific step.
-
-    Phases (REQ-420 added 'marker'):
-      - before: state right before the action
-      - after: state right after the action
-      - marker: where the AI was targeting (REQ-052 live marker-visible
-        screenshot, or REQ-049 synthetic red-dot overlay fallback)
-    """
-    if phase not in ("before", "after", "marker"):
-        return {"error": "Phase must be 'before', 'after', or 'marker'"}
-    record = active_evidence.get(run_id)
-    if not record:
-        return {"error": "No evidence"}
-    for s in record.steps:
-        if s.step_number == step_num:
-            if phase == "before":
-                shot = s.before_screenshot
-            elif phase == "after":
-                shot = s.after_screenshot
-            else:
-                shot = s.marker_screenshot
-            if shot and "," in shot:
-                b64_data = shot.split(",", 1)[1]
-                return Response(
-                    content=base64.b64decode(b64_data),
-                    media_type="image/png",
-                )
-            return {"error": "No screenshot"}
-    return {"error": "Step not found"}
+from backend.routes.evidence import router as evidence_router  # REQ-481: the report and evidence routes
+app.include_router(evidence_router)
 
 
 # --- Parallel execution endpoint (TR-606) ---
