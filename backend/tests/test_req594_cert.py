@@ -97,32 +97,50 @@ class ServiceError(Exception):
 
 
 class Dynamo:
+    """The item `cert`. `fail` names what is refused: "lease", "read", "save" (every write of the record), "final"
+    (only the write that also gives the lease back) or "release"."""
+
     def __init__(self):
-        self.item, self.fail = None, None
+        self.item, self.fail, self.saves = None, set(), []
 
     def update_item(self, **kw):
-        if self.fail:
-            raise ServiceError(self.fail)
-        item, values = dict(self.item or {}), kw["ExpressionAttributeValues"]
-        if kw["UpdateExpression"].startswith("SET lease_until"):
+        item, values, expression = dict(self.item or {}), kw["ExpressionAttributeValues"], kw["UpdateExpression"]
+        if expression.startswith("SET lease_until"):
+            if "lease" in self.fail:
+                raise ServiceError("AccessDeniedException")
             assert kw["ConditionExpression"] == "attribute_not_exists(lease_until) OR lease_until < :now"
             if "lease_until" in item and not int(item["lease_until"]["N"]) < int(values[":now"]["N"]):
                 raise ServiceError("ConditionalCheckFailedException")
             item.update(lease_until=values[":until"], lease_owner=values[":me"])
         else:
-            assert kw["ConditionExpression"] == "lease_owner = :me" and kw["ExpressionAttributeNames"] == {"#r": "record"}
+            assert kw["ConditionExpression"] == "lease_owner = :me"
+            release = expression.endswith("REMOVE lease_until, lease_owner")
+            writes = expression.startswith("SET #r = :record")
+            assert writes or expression == "REMOVE lease_until, lease_owner"
             if item.get("lease_owner") != values[":me"]:
                 raise ServiceError("ConditionalCheckFailedException")
-            item["record"] = values[":record"]
-            item.pop("lease_until"), item.pop("lease_owner")
+            if (writes and ("save" in self.fail or (release and "final" in self.fail))) or \
+                    (not writes and "release" in self.fail):
+                raise ServiceError("ProvisionedThroughputExceededException")
+            if writes:
+                assert kw["ExpressionAttributeNames"] == {"#r": "record"}
+                item["record"] = values[":record"]
+                self.saves.append(("final" if release else "attempt", json.loads(values[":record"]["S"])))
+            if release:
+                item.pop("lease_until"), item.pop("lease_owner")
         self.item = dict(item, pk={"S": "cert"})
 
     def get_item(self, **kw):
         assert kw["Key"] == {"pk": {"S": "cert"}} and kw["ConsistentRead"] is True
+        if "read" in self.fail:
+            raise ServiceError("AccessDeniedException")
         return {"Item": self.item} if self.item else {}
 
-    def record(self):
-        return json.loads(self.item["record"]["S"])
+    def record(self, mode="staging"):
+        return json.loads(self.item["record"]["S"])[mode]
+
+    def seed(self, record, mode="staging"):
+        self.item = {"pk": {"S": "cert"}, "record": {"S": json.dumps({mode: record})}}
 
 
 class Ssm:
@@ -208,7 +226,7 @@ def test_a_pair_that_cannot_be_read_is_unknown_and_nothing_is_ordered(world, cod
     clients["ssm"].fail_read = code
     result = cert.run("production", aws, "r1", now=T0, make_client=no_client)
     assert result == {"result": f"unknown: /testrobin/ORIGIN_TLS_PAIR could not be read ({code})"}
-    record = clients["dynamodb"].record()
+    record = clients["dynamodb"].record("production")
     assert record["result"] == result["result"] and "failures" not in record and clients["ssm"].puts == []
     assert "lease_until" not in clients["dynamodb"].item
 
@@ -217,13 +235,13 @@ def test_a_stored_value_that_is_no_pair_is_unknown_and_is_not_replaced(world):
     clients, aws = world
     clients["ssm"].values["/testrobin/staging/ORIGIN_TLS_PAIR"] = "something else"
     result = cert.run("staging", aws, "r1", now=T0, make_client=no_client)
-    assert "holds something that is not a pair" in result["result"]
+    assert "holds something that is not a usable pair" in result["result"]
     assert clients["ssm"].values["/testrobin/staging/ORIGIN_TLS_PAIR"] == "something else" and clients["ssm"].puts == []
 
 
 def test_a_lease_that_cannot_be_taken_is_unknown(world):
     clients, aws = world
-    clients["dynamodb"].fail = "AccessDeniedException"
+    clients["dynamodb"].fail = {"lease"}
     result = cert.run("staging", aws, "r1", now=T0, make_client=no_client)
     assert result == {"result": "unknown: the lease could not be taken (AccessDeniedException)"}
 
@@ -239,8 +257,7 @@ def test_a_leftover_challenge_record_is_deleted_first(world):
 
 def test_after_a_failure_the_next_run_waits_and_orders_nothing(world):
     clients, aws = world
-    clients["dynamodb"].item = {"pk": {"S": "cert"}, "record": {"S": json.dumps(
-        {"failures": 1, "last_try": cert.iso(T0), "last_ordered": True, "result": "failed: x"})}}
+    clients["dynamodb"].seed({"failures": 1, "last_try": cert.iso(T0), "last_ordered": True, "result": "failed: x"})
     soon = T0 + datetime.timedelta(hours=23)
     assert cert.run("staging", aws, "r2", now=soon, make_client=no_client) == {"result": "waiting after a failure, 3600 s more"}
     record = clients["dynamodb"].record()
@@ -259,7 +276,7 @@ def unb64(text):
 
 class LetsEncrypt:
     """A local ACME server. Faults: invalid (the challenge fails validation), lose (drop the connection after
-    handling the named request once), never_valid (the order stays processing), no_dns (no DNS challenge offered),
+    handling the named request once), down (the named request never answers), never_valid (the order stays processing), no_dns (no DNS challenge offered),
     other_name (the certificate is for another name), long_chain (a chain above the parameter's limit)."""
 
     def __init__(self, route53, lifetime=days(90), ari=None):
@@ -324,6 +341,9 @@ class LetsEncrypt:
         protected = json.loads(unb64(body["protected"])) if body else {}
         payload = json.loads(unb64(body["payload"])) if body and body["payload"] else None
         self.requests.append(path)
+        if "down" in self.fault and path in self.fault:   # not reachable at all, however often it is asked
+            http.connection.close()
+            return
         if path in self.fault and path not in self.lost and "lose" in self.fault:
             self.lost.add(path)
             self.act(path, protected, payload)   # handled, but the answer never arrives
@@ -463,8 +483,8 @@ def test_a_second_run_does_nothing_and_a_run_past_the_renewal_time_issues_with_a
     assert go(world, le)["result"] == "issued"
     first = clients["ssm"].values["/testrobin/staging/ORIGIN_TLS_PAIR"]
     account = clients["ssm"].values["/testrobin/staging/ACME_ACCOUNT_KEY"]
-    clients["dynamodb"].item["record"] = {"S": json.dumps(dict(clients["dynamodb"].record(), failures=1,
-                                                                 last_try=cert.iso(T0), email_igor={"sent": False}))}
+    clients["dynamodb"].seed(dict(clients["dynamodb"].record(), failures=1, last_try=cert.iso(T0),
+                                  email_igor={"sent": False}))
     again = go(world, le, "r2")
     assert again["result"] == "nothing to do" and le.orders == 1
     kept = clients["dynamodb"].record()   # a run with nothing to do does not end an incident; only a success does
@@ -500,7 +520,7 @@ def test_production_keeps_its_own_parameters(world, le):
     ({"invalid"}, "ValidationError", True),
     ({"never_valid"}, "TimeoutError", True),
     ({"no_dns"}, "offers no DNS challenge", True),
-    ({"other_name"}, "the certificate is not for app.testrobin.ai", True),
+    ({"other_name"}, "Said: the certificate is not for app.testrobin.ai", True),
     ({"long_chain"}, "above the parameter's 8192", True),
     ({"lose", "/order"}, "", True),
     ({"lose", "/chall/1"}, "", True),
@@ -528,7 +548,7 @@ def test_a_record_that_never_gets_in_sync_fails_before_the_challenge_is_answered
     clock = iter(range(0, 100000, 30))
     monkeypatch.setattr(cert.time, "monotonic", lambda: next(clock))
     result = go(world, le)
-    assert "did not report the challenge record in sync" in result["result"]
+    assert result["result"] == "failed: Said: Route 53 did not report the challenge record in sync within 120 s"
     assert "/chall/1" not in le.requests and clients["route53"].txt is None
 
 
@@ -566,3 +586,138 @@ def test_a_pair_without_its_account_key_is_unknown(world, le):
     del clients["ssm"].values["/testrobin/staging/ACME_ACCOUNT_KEY"]
     result = go(world, le, "r2")
     assert "exists but /testrobin/staging/ACME_ACCOUNT_KEY does not" in result["result"] and le.orders == 1
+
+
+# --- more cases ------------------------------------------------------------------------
+
+PAIR_NAME, ACCOUNT_NAME = "/testrobin/staging/ORIGIN_TLS_PAIR", "/testrobin/staging/ACME_ACCOUNT_KEY"
+
+
+def test_a_renewal_that_cannot_reach_lets_encrypt_is_a_recorded_failure_and_keeps_the_incident(world, le):
+    clients, _ = world
+    assert go(world, le)["result"] == "issued"
+    le.fault = {"down", "/directory"}
+    due = datetime.datetime.now(UTC) + days(80)   # ten days left
+    result = go(world, le, "r2", now=due)
+    assert result == {"result": "failed: ConnectionError", "failures": 1, "email_igor": True}
+    record = clients["dynamodb"].record()
+    assert record["failures"] == 1 and record["last_ordered"] is False and record["last_try"] == cert.iso(due)
+    assert record["email_igor"]["why"] == "a failed renewal with less than 14 days left"
+    assert "lease_until" not in clients["dynamodb"].item and le.orders == 1
+
+
+def test_a_failure_while_deleting_a_leftover_record_is_recorded_without_its_text(world):
+    clients, aws = world
+    clients["route53"].txt = ['"left-behind-value"']
+
+    def refuse(**kw):
+        raise ServiceError("InvalidChangeBatch: left-behind-value")
+    clients["route53"].change_resource_record_sets = refuse
+    result = cert.run("staging", aws, "r1", now=T0, make_client=no_client)
+    assert result["result"].startswith("failed: ServiceError (InvalidChangeBatch") and result["failures"] == 1
+    assert "lease_until" not in clients["dynamodb"].item and clients["ssm"].puts == []
+
+
+def test_another_librarys_runtime_error_is_named_by_its_type_alone(world):
+    clients, aws = world
+
+    def broken(directory, account):
+        raise RuntimeError("sentinel-value-from-a-library")
+    result = cert.run("staging", aws, "r1", now=T0, make_client=broken)
+    assert result["result"] == "failed: RuntimeError"
+    assert "sentinel" not in json.dumps(clients["dynamodb"].record()) and "sentinel" not in json.dumps(result)
+
+
+def test_the_handler_logs_only_an_errors_type_if_the_run_ever_raises(monkeypatch, capsys):
+    import sys
+    import types
+    boto3 = types.SimpleNamespace(client=lambda name, config=None: object())
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
+    monkeypatch.setitem(sys.modules, "botocore.config", types.SimpleNamespace(Config=lambda **kw: None))
+    for name, value in (("CERT_MODE", "staging"), ("LIFECYCLE_TABLE", "t"), ("HOSTED_ZONE_ID", "Z1")):
+        monkeypatch.setenv(name, value)
+
+    def explode(*args, **kw):
+        raise ValueError("sentinel-in-an-escaped-error")
+    monkeypatch.setattr(cert, "run", explode)
+    result = cert.handler({}, types.SimpleNamespace(aws_request_id="r1"))
+    assert result == {"result": "failed: ValueError outside the run's boundary"}
+    assert "sentinel" not in capsys.readouterr().out
+
+
+def test_the_try_is_on_record_before_the_order_and_a_failed_last_write_does_not_allow_a_second_order(world, le, monkeypatch):
+    clients, _ = world
+    monkeypatch.setattr(cert, "ORDER_SECONDS", 3)
+    le.fault = {"invalid"}
+    clients["dynamodb"].fail = {"final"}
+    start = datetime.datetime.now(UTC)
+    first = go(world, le, "r1", now=start)
+    assert first["result"] == "failed: ValidationError" and first["record_written"] is False
+    kind, written = clients["dynamodb"].saves[0]
+    assert kind == "attempt" and written["staging"]["attempt"] == {"at": cert.iso(start)} and len(clients["dynamodb"].saves) == 1
+    clients["dynamodb"].fail = set()
+    le.authz_status = "pending"
+    later = start + datetime.timedelta(seconds=cert.LEASE_SECONDS + 12 * 3600)   # the lease has ended by itself
+    second = go(world, le, "r2", now=later)
+    assert second["result"].startswith("waiting after a failure") and le.orders == 1
+    record = clients["dynamodb"].record()
+    assert record["failures"] == 1 and record["last_ordered"] is True and "attempt" not in record
+    assert record["result"] == "failed: a try whose outcome was never recorded"
+    le.fault = set()
+    assert go(world, le, "r3", now=start + days(1) + datetime.timedelta(seconds=1))["result"] == "issued"
+
+
+def test_no_order_is_made_when_the_try_cannot_be_put_on_record(world, le):
+    clients, _ = world
+    clients["dynamodb"].fail = {"save"}
+    result = go(world, le)
+    assert "the try could not be put on record, so no order was made" in result["result"]
+    assert le.orders == 0 and PAIR_NAME not in clients["ssm"].values and clients["route53"].changes == []
+
+
+def test_a_record_that_cannot_be_read_is_left_as_it_is_and_only_the_lease_is_given_back(world):
+    clients, aws = world
+    before = {"failures": 2, "last_try": cert.iso(T0), "last_ordered": True,
+              "email_igor": {"since": cert.iso(T0), "why": "2 failed renewals in a row", "sent": False}}
+    clients["dynamodb"].seed(before)
+    clients["dynamodb"].fail = {"read"}
+    result = cert.run("staging", aws, "r1", now=T0 + days(2), make_client=no_client)
+    assert result == {"result": "unknown: the record could not be read (AccessDeniedException)"}
+    clients["dynamodb"].fail = set()
+    assert clients["dynamodb"].record() == before and clients["dynamodb"].saves == []
+    assert "lease_until" not in clients["dynamodb"].item and clients["route53"].changes == []
+
+
+@pytest.mark.parametrize("which", ["a key that does not parse", "another key"])
+def test_a_stored_key_that_does_not_belong_to_its_certificate_is_unknown_and_not_replaced(world, le, which):
+    clients, _ = world
+    assert go(world, le)["result"] == "issued"
+    key, chain = cert.split_pair(clients["ssm"].values[PAIR_NAME])
+    bad = "-----BEGIN PRIVATE KEY-----\nbm90IGEga2V5\n-----END PRIVATE KEY-----\n" if which.endswith("parse") else cert.new_key_pem()
+    clients["ssm"].values[PAIR_NAME] = bad + chain
+    result = go(world, le, "r2")
+    assert result["result"].startswith(f"unknown: {PAIR_NAME} holds something that is not a usable pair")
+    assert "bm90IGEga2V5" not in result["result"]
+    assert clients["ssm"].values[PAIR_NAME] == bad + chain and le.orders == 1
+    from backend import serve
+    with pytest.raises(SystemExit):   # the app refuses the same value
+        serve.tls_files(env={serve.PAIR_ENV: bad + chain})
+
+
+def test_each_mode_keeps_its_own_failures_and_incident(world, le, monkeypatch):
+    clients, _ = world
+    monkeypatch.setattr(cert, "ORDER_SECONDS", 3)
+    le.fault = {"invalid"}
+    start = datetime.datetime.now(UTC)
+    assert go(world, le, "r1", mode="staging", now=start)["failures"] == 1
+    le.fault, le.authz_status = set(), "pending"
+    soon = start + datetime.timedelta(minutes=5)
+    assert go(world, le, "r2", mode="production", now=soon)["result"] == "issued"   # staging's wait does not hold it
+    assert clients["dynamodb"].record("staging")["failures"] == 1
+    clients["dynamodb"].seed({**clients["dynamodb"].record("production"), "failures": 2, "email_igor": {"sent": False}},
+                             mode="production")
+    le.authz_status, le.order_status = "pending", "pending"
+    assert go(world, le, "r3", mode="staging", now=start + days(2))["result"] == "issued"
+    assert clients["dynamodb"].record("production")["email_igor"] == {"sent": False}   # staging's success ends nothing there
+
