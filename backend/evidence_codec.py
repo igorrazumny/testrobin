@@ -11,12 +11,20 @@ every attribute the record and its steps carry, the narrative and its state, the
 record computed itself, the criteria and the execution configuration. Nothing is added, dropped or recomputed.
 
 - A picture is stored apart only when that loses nothing: its data URL is a base64 one that decodes and encodes back
-  to the same text. Any other value in a picture's field stays in the record as it is.
+  to the same text. Any other value in a picture's field stays in the record as it is. The two never look alike in
+  what is stored: a picture's field is always {"picture": {"sha256", "head"}} or {"value": whatever it held}, so a
+  value that happens to be a dictionary is never read as a reference.
+- What from_stored returns is a record the app can use, or it raises ValueError: the stored record must carry every
+  attribute a new EvidenceRecord has (taken from the class itself, so it follows the code), and every reference
+  must have its shape. It never fills a gap from __init__'s defaults.
+- What to_stored returns shares nothing with the record it was made from: it is the JSON reading of what will be
+  stored, so a later change to the record in memory cannot reach a save already handed over.
 - A picture whose bytes cannot be loaded leaves its field empty, and from_stored names it in what it returns, so the
   reader can say the evidence is incomplete instead of showing a record that looks whole (clause 7).
 - A value that JSON cannot carry is refused with ValueError, never stored as something else.
-- Typed text: the record already keeps none in its actions (REQ-573 clause 7, backend/evidence.py); this module
-  stores the record as it is and adds no other copy.
+- Typed text: the record keeps none in its recorded actions (REQ-573 clause 7, backend/evidence.py). It does keep
+  the script as run, each step's value and the closing call's arguments, and so does what is stored: this module
+  removes nothing and adds no other copy. A wider redaction would be a decision of its own.
 """
 import base64
 import binascii
@@ -27,23 +35,42 @@ from backend.evidence import EvidenceRecord, StepEvidence
 
 SCHEMA = 1
 PICTURES = ("before_screenshot", "after_screenshot", "marker_screenshot")
+# What every record of this code carries: the attributes a new one has, apart from its steps.
+REQUIRED = frozenset(vars(EvidenceRecord("", "", ""))) - {"steps"}
 
 
 def _picture_out(value, images):
-    """A picture's field as stored: a reference to its bytes when the data URL survives the round trip exactly,
-    otherwise the value itself."""
+    """A picture's field as stored: {"picture": {...}} naming its bytes when the data URL survives the round trip
+    exactly, otherwise {"value": the field as it is}."""
+    kept = {"value": value}
     if not isinstance(value, str) or not value.startswith("data:") or ";base64," not in value:
-        return value
+        return kept
     head, _, encoded = value.partition(";base64,")
     try:
         data = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
-        return value
+        return kept
     if base64.b64encode(data).decode("ascii") != encoded or not data:
-        return value
+        return kept
     name = hashlib.sha256(data).hexdigest()
     images[name] = data
-    return {"picture": name, "head": head}
+    return {"picture": {"sha256": name, "head": head}}
+
+
+def _picture_in(stored, step_number, field, load, missing):
+    """A picture's field back from its stored form; ValueError when it has neither of the two shapes."""
+    if isinstance(stored, dict) and set(stored) == {"value"}:
+        return stored["value"]
+    ref = stored.get("picture") if isinstance(stored, dict) and set(stored) == {"picture"} else None
+    if (not isinstance(ref, dict) or set(ref) != {"sha256", "head"} or not isinstance(ref["head"], str)
+            or not isinstance(ref["sha256"], str) or len(ref["sha256"]) != 64
+            or any(c not in "0123456789abcdef" for c in ref["sha256"])):
+        raise ValueError("a stored picture field that is neither a value nor a reference")
+    data = load(ref["sha256"])
+    if data is None or hashlib.sha256(data).hexdigest() != ref["sha256"]:
+        missing.append({"step": step_number, "field": field, "picture": ref["sha256"]})
+        return None
+    return ref["head"] + ";base64," + base64.b64encode(data).decode("ascii")
 
 
 def to_stored(record, sequence, final=False):
@@ -62,9 +89,10 @@ def to_stored(record, sequence, final=False):
         text = json.dumps(stored, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"the record holds a value that cannot be stored ({type(exc).__name__})") from None
-    if json.loads(text) != stored:   # for example a key that is not text, which JSON would turn into text
+    detached = json.loads(text)
+    if detached != stored:   # for example a key that is not text, which JSON would turn into text
         raise ValueError("the record holds a value that would not come back as it went in")
-    return stored, images
+    return detached, images
 
 
 def from_stored(stored, load):
@@ -75,8 +103,13 @@ def from_stored(stored, load):
         raise ValueError("not a stored evidence record of this schema")
     if not isinstance(stored.get("record"), dict) or not isinstance(stored.get("steps"), list):
         raise ValueError("a stored evidence record without its record or its steps")
+    absent = sorted(REQUIRED - set(stored["record"]))
+    if absent or "steps" in stored["record"]:
+        raise ValueError("a stored evidence record without what every record carries: " + ", ".join(absent or ["steps apart"]))
     record = EvidenceRecord.__new__(EvidenceRecord)   # every attribute comes from the stored record, none from __init__
     for name, value in stored["record"].items():
+        if not isinstance(name, str) or not name.isidentifier():
+            raise ValueError("a stored evidence record with a name that is no attribute's")
         setattr(record, name, value)
     record.steps = []
     missing = []
@@ -86,13 +119,8 @@ def from_stored(stored, load):
         step = StepEvidence.__new__(StepEvidence)
         for name in StepEvidence.__slots__:
             value = fields[name]
-            if name in PICTURES and isinstance(value, dict):
-                data = load(value["picture"])
-                if data is None or hashlib.sha256(data).hexdigest() != value["picture"]:
-                    missing.append({"step": fields["step_number"], "field": name, "picture": value["picture"]})
-                    value = None
-                else:
-                    value = value["head"] + ";base64," + base64.b64encode(data).decode("ascii")
+            if name in PICTURES:
+                value = _picture_in(value, fields["step_number"], name, load, missing)
             setattr(step, name, value)
         record.steps.append(step)
     return record, missing

@@ -82,10 +82,10 @@ def test_pictures_leave_the_record_as_their_own_bytes_under_their_hash():
     stored, images = codec.to_stored(a_record(), 1)
     assert images == {hashlib.sha256(p).hexdigest(): p for p in (PNG_A, PNG_B, PNG_C)}
     step = stored["steps"][0]
-    assert step["before_screenshot"] == {"picture": hashlib.sha256(PNG_A).hexdigest(), "head": "data:image/png"}
+    assert step["before_screenshot"] == {"picture": {"sha256": hashlib.sha256(PNG_A).hexdigest(), "head": "data:image/png"}}
     text = json.dumps(stored)
     assert base64.b64encode(PNG_A).decode() not in text and len(text) < 6000
-    assert stored["steps"][1]["before_screenshot"] is None and stored["final"] is False
+    assert stored["steps"][1]["before_screenshot"] == {"value": None} and stored["final"] is False
 
 
 def test_the_same_picture_twice_is_one_object():
@@ -95,10 +95,18 @@ def test_the_same_picture_twice_is_one_object():
     assert len(images) == 3
 
 
-def test_typed_text_is_not_in_what_is_stored():   # REQ-573 clause 7 holds in the record; the codec adds no copy
-    stored, _ = codec.to_stored(a_record(), 1)
-    assert "hunter2" not in json.dumps(stored)
-    assert stored["steps"][0]["actions_done"][0]["args"] == {"x": 3, "text_chars": 7}
+def test_what_is_stored_holds_what_the_record_holds_and_nothing_more_of_typed_text():
+    """REQ-573 clause 7 as the record keeps it: no typed text in its recorded actions. The script as run, a step's
+    value and the closing call's arguments are in the record, and so in what is stored:
+    the codec removes nothing and adds no other copy."""
+    record = a_record()
+    record.script_text = "Type 'in-the-script' into the field"
+    record.steps[0].value = "in-the-value"
+    record.steps[0].tool_args = {"summary": "typed in-the-args"}
+    stored, _ = codec.to_stored(record, 1)
+    text = json.dumps(stored)
+    assert "hunter2" not in text and stored["steps"][0]["actions_done"][0]["args"] == {"x": 3, "text_chars": 7}
+    assert text.count("in-the-script") == 1 and text.count("in-the-value") == 1 and text.count("in-the-args") == 1
 
 
 @pytest.mark.parametrize("value", ["data:image/png;base64,not base64!", "data:image/png;base64,AAAA\n", "data:image/png;base64,",
@@ -108,7 +116,7 @@ def test_a_picture_field_that_would_not_survive_being_taken_apart_stays_in_the_r
     record = a_record()
     record.steps[0].before_screenshot = value
     stored, images = codec.to_stored(record, 1)
-    assert stored["steps"][0]["before_screenshot"] == value and len(images) == 2
+    assert stored["steps"][0]["before_screenshot"] == {"value": value} and len(images) == 2
     back, missing = codec.from_stored(json.loads(json.dumps(stored)), images.get)
     assert back.steps[0].before_screenshot == value and missing == []
 
@@ -137,6 +145,7 @@ def test_a_value_json_cannot_carry_is_refused_not_stored_as_something_else(spoil
 
 
 @pytest.mark.parametrize("bad", [None, [], {}, {"schema": 2, "record": {}, "steps": []}, {"schema": 1, "steps": []},
+                                 {"schema": 1, "record": {}, "steps": []},   # an empty record is no record
                                  {"schema": 1, "record": {}, "steps": [{"step_number": 1}]},
                                  {"schema": 1, "record": {}, "steps": "x"}])
 def test_something_that_is_not_a_stored_record_of_this_schema_is_refused(bad):
@@ -152,3 +161,69 @@ def test_every_attribute_a_record_or_a_step_carries_is_stored():   # a field add
     assert all(set(step) == set(StepEvidence.__slots__) for step in stored["steps"])
     back, _ = codec.from_stored(stored, images.get)
     assert back.something_new == {"added": "later"}
+
+
+@pytest.mark.parametrize("literal", [
+    {"capture_error": "closed"},
+    {"picture": hashlib.sha256(PNG_B).hexdigest(), "head": "data:image/png", "keep": "literal"},
+    {"picture": {"sha256": hashlib.sha256(PNG_B).hexdigest(), "head": "data:image/png"}},   # exactly a reference's shape
+    {"value": "x"}, ["a", 1], 7, True,
+])
+def test_a_dictionary_or_anything_else_in_a_picture_field_comes_back_as_itself(literal):
+    record = a_record()
+    record.steps[0].before_screenshot = literal
+    stored, images = codec.to_stored(record, 1)
+    assert stored["steps"][0]["before_screenshot"] == {"value": literal}
+    back, missing = codec.from_stored(json.loads(json.dumps(stored)), images.get)
+    assert back.steps[0].before_screenshot == literal and missing == []
+    assert type(back.steps[0].before_screenshot) is type(literal)
+
+
+def spoiled(change):
+    stored, images = codec.to_stored(a_record(), 1)
+    change(stored)
+    return stored, images
+
+
+@pytest.mark.parametrize("name", ["run_id", "finished_at", "narrative_state", "created_at", "overall_status"])
+def test_a_stored_record_without_an_attribute_every_record_carries_is_refused(name):
+    stored, images = spoiled(lambda s: s["record"].pop(name))
+    with pytest.raises(ValueError, match=name):
+        codec.from_stored(stored, images.get)
+
+
+def test_what_is_required_follows_the_class():
+    assert codec.REQUIRED == set(vars(EvidenceRecord("r", "t", "s"))) - {"steps"} and "run_id" in codec.REQUIRED
+
+
+@pytest.mark.parametrize("field", [
+    {"picture": {"sha256": "ab" * 32}},                                  # no head
+    {"picture": {"sha256": "ab" * 32, "head": 3}},
+    {"picture": {"sha256": "../x", "head": "data:image/png"}},
+    {"picture": {"sha256": "AB" * 32, "head": "data:image/png"}},
+    {"picture": {"sha256": "ab" * 32, "head": "data:image/png", "more": 1}},
+    {"picture": "ab" * 32}, {"picture": {}, "value": 1}, {}, "data:image/png;base64,QQ==", None,
+])
+def test_a_stored_picture_field_of_any_other_shape_is_refused_as_a_value_error(field):   # never a KeyError
+    stored, images = spoiled(lambda s: s["steps"][0].__setitem__("before_screenshot", field))
+    with pytest.raises(ValueError, match="neither a value nor a reference"):
+        codec.from_stored(stored, images.get)
+
+
+@pytest.mark.parametrize("change", [lambda s: s["record"].__setitem__("steps", []),
+                                    lambda s: s["record"].__setitem__("not an attribute", 1)])
+def test_a_stored_record_with_a_name_that_is_no_attributes_is_refused(change):
+    stored, images = spoiled(change)
+    with pytest.raises(ValueError):
+        codec.from_stored(stored, images.get)
+
+
+def test_what_to_stored_returns_shares_nothing_with_the_record():   # for a worker that saves later
+    record = a_record()
+    record.steps[0].tool_args = {"list": [1, 2]}
+    stored, _ = codec.to_stored(record, 1)
+    record.steps[0].tool_args["list"].append(3)
+    record.steps[0].actions_done[0]["args"]["x"] = 99
+    record.title = "changed"
+    assert stored["steps"][0]["tool_args"] == {"list": [1, 2]} and stored["record"]["title"] == "Login works"
+    assert stored["steps"][0]["actions_done"][0]["args"]["x"] == 3
