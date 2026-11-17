@@ -317,7 +317,7 @@ PY
 [ "$EXIT_CODE" = 0 ] || { echo "  NOT AS EXPECTED the container's exit code: ${EXIT_CODE}"; FAILED=1; }
 [ "$SSE" = AES256 ] || { echo "  NOT AS EXPECTED the stored object's encryption: ${SSE}"; FAILED=1; }
 if [ "$FAILED" = 0 ]; then
-  say "PASS: with real calls the role writes, reads and lists only under runs/ in its bucket; a missing object answers not found; everything else tried is denied"
+  say "PASS: with real calls the role writes and reads only under runs/ in its bucket and may list that bucket's keys; a missing object answers not found; everything else tried is denied"
 else
   say "FAIL: see the lines above"
 fi
