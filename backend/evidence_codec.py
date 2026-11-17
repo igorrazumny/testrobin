@@ -39,6 +39,17 @@ PICTURES = ("before_screenshot", "after_screenshot", "marker_screenshot")
 REQUIRED = frozenset(vars(EvidenceRecord("", "", ""))) - {"steps"}
 
 
+def admissible(name):
+    """Whether `name` may be an attribute of a record's data: an ordinary identifier that is not private or internal
+    (no leading underscore) and is not a name of the class itself, such as a method. Checked when a record is stored
+    and when it is read, so nothing accepted for storage is refused later, and nothing stored can replace a method
+    or the instance's own dictionary."""
+    return (isinstance(name, str) and name.isidentifier() and not name.startswith("_")
+            and name != "steps" and not hasattr(EvidenceRecord, name))
+
+
+
+
 def _picture_out(value, images):
     """A picture's field as stored: {"picture": {...}} naming its bytes when the data URL survives the round trip
     exactly, otherwise {"value": the field as it is}."""
@@ -83,8 +94,11 @@ def to_stored(record, sequence, final=False):
         for name in PICTURES:
             fields[name] = _picture_out(fields[name], images)
         steps.append(fields)
-    stored = {"schema": SCHEMA, "durable": True, "sequence": sequence, "final": bool(final),
-              "record": {name: value for name, value in vars(record).items() if name != "steps"}, "steps": steps}
+    fields = {name: value for name, value in vars(record).items() if name != "steps"}
+    if not all(admissible(name) for name in fields):
+        raise ValueError("the record carries an attribute whose name cannot be stored")
+    stored = {"schema": SCHEMA, "durable": True, "sequence": sequence, "final": bool(final), "record": fields,
+              "steps": steps}
     try:
         text = json.dumps(stored, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -104,12 +118,12 @@ def from_stored(stored, load):
     if not isinstance(stored.get("record"), dict) or not isinstance(stored.get("steps"), list):
         raise ValueError("a stored evidence record without its record or its steps")
     absent = sorted(REQUIRED - set(stored["record"]))
-    if absent or "steps" in stored["record"]:
-        raise ValueError("a stored evidence record without what every record carries: " + ", ".join(absent or ["steps apart"]))
+    if absent:
+        raise ValueError("a stored evidence record without what every record carries: " + ", ".join(absent))
+    if not all(admissible(name) for name in stored["record"]):   # before anything is set on the record
+        raise ValueError("a stored evidence record with a name that is no data attribute's")
     record = EvidenceRecord.__new__(EvidenceRecord)   # every attribute comes from the stored record, none from __init__
     for name, value in stored["record"].items():
-        if not isinstance(name, str) or not name.isidentifier():
-            raise ValueError("a stored evidence record with a name that is no attribute's")
         setattr(record, name, value)
     record.steps = []
     missing = []

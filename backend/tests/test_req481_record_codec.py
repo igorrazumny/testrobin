@@ -210,12 +210,34 @@ def test_a_stored_picture_field_of_any_other_shape_is_refused_as_a_value_error(f
         codec.from_stored(stored, images.get)
 
 
-@pytest.mark.parametrize("change", [lambda s: s["record"].__setitem__("steps", []),
-                                    lambda s: s["record"].__setitem__("not an attribute", 1)])
-def test_a_stored_record_with_a_name_that_is_no_attributes_is_refused(change):
-    stored, images = spoiled(change)
-    with pytest.raises(ValueError):
-        codec.from_stored(stored, images.get)
+@pytest.mark.parametrize("name", ["steps", "not an attribute", "__dict__", "__class__", "__init__", "__slots__",
+                                  "to_dict", "report_ready", "finalize", "add_step_evidence", "get_screenshots",
+                                  "_private", "_status_counts", "", "1x"])
+def test_a_stored_name_that_is_no_data_attributes_is_refused_before_anything_is_set(name):
+    for value in ({}, None, "invalid"):
+        stored, images = spoiled(lambda s: s["record"].__setitem__(name, value))
+        with pytest.raises(ValueError, match="no data attribute"):
+            codec.from_stored(stored, images.get)
+
+
+def test_every_name_of_the_class_is_refused_and_every_required_one_admitted():
+    assert all(not codec.admissible(name) for name in dir(EvidenceRecord))
+    assert all(codec.admissible(name) for name in codec.REQUIRED) and codec.admissible("something_new")
+
+
+@pytest.mark.parametrize("name", ["_private", "__weird__", "to_dict"])
+def test_a_record_carrying_such_a_name_is_refused_when_it_is_stored_too(name):   # nothing stored is refused later
+    record = a_record()
+    vars(record)[name] = 1
+    with pytest.raises(ValueError, match="cannot be stored"):
+        codec.to_stored(record, 1)
+
+
+def test_what_comes_back_is_a_record_whose_methods_are_its_classs():
+    stored, images = codec.to_stored(a_record(), 2, final=True)
+    back, _ = codec.from_stored(stored, images.get)
+    assert type(back) is EvidenceRecord and back.to_dict.__func__ is EvidenceRecord.to_dict
+    assert set(vars(back)) == codec.REQUIRED | {"steps"}
 
 
 def test_what_to_stored_returns_shares_nothing_with_the_record():   # for a worker that saves later
