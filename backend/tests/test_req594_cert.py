@@ -720,4 +720,3 @@ def test_each_mode_keeps_its_own_failures_and_incident(world, le, monkeypatch):
     le.authz_status, le.order_status = "pending", "pending"
     assert go(world, le, "r3", mode="staging", now=start + days(2))["result"] == "issued"
     assert clients["dynamodb"].record("production")["email_igor"] == {"sent": False}   # staging's success ends nothing there
-
