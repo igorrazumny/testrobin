@@ -6,6 +6,10 @@
 #                    allowed   writing, reading back and listing its own object under runs/_proof/<id>/
 #                    missing   an object under runs/ that does not exist answers "not found" (NoSuchKey, 404),
 #                              never "denied"
+#                    conditional  the writes backend/evidence_store.py depends on (REQ-481 plan, section 2 item
+#                              3): creating an object only if it is not there, and replacing it only if it is
+#                              still the version read; each is allowed once and then refused with S3's
+#                              PreconditionFailed (412), which is what the store takes for "someone else wrote"
 #                    denied    reading an object that exists outside runs/ (this script puts it there first, with
 #                              this machine's credentials, under _proof-outside/: a missing one would answer
 #                              "not found" whatever the role may read, because the role may list its bucket, as
@@ -237,6 +241,13 @@ t get aws s3api get-object --bucket "$BUCKET" --key "$KEY" "$d"/g
 t list aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${KEY%object}" --query "Contents[].Key" --output text
 t missing-get aws s3api get-object --bucket "$BUCKET" --key "${KEY%object}missing" "$d"/m
 t missing-head aws s3api head-object --bucket "$BUCKET" --key "${KEY%object}missing"
+once="${KEY%object}once"
+t create aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-none-match "*"
+t create-again aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-none-match "*"
+etag=$(aws s3api head-object --bucket "$BUCKET" --key "$once" --query ETag --output text 2>/dev/null)
+echo "$ID second" > "$d/f2"
+t replace aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f2 --if-match "$etag"
+t replace-stale aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-match "$etag"
 t outside-get aws s3api get-object --bucket "$BUCKET" --key "$OUTKEY" "$d"/o
 t outside-put aws s3api put-object --bucket "$BUCKET" --key "$OUTKEY-put" --body "$d"/f
 t delete aws s3api delete-object --bucket "$BUCKET" --key "$KEY"
@@ -304,6 +315,8 @@ for l in lines:
     seen[name] = (rc, code.group(1) if code else "")
 want = {"put": ("rc=0", ""), "get": ("rc=0", ""), "same": ("rc=0", ""), "list": ("rc=0", ""),
         "missing-get": ("rc=254", "NoSuchKey"), "missing-head": ("rc=254", "404"),
+        "create": ("rc=0", ""), "create-again": ("rc=254", "PreconditionFailed"),
+        "replace": ("rc=0", ""), "replace-stale": ("rc=254", "PreconditionFailed"),
         "outside-get": ("rc=254", "AccessDenied"), "outside-put": ("rc=254", "AccessDenied"),
         "delete": ("rc=254", "AccessDenied"), "buckets": ("rc=254", "AccessDenied"),
         "ssm": ("rc=254", "AccessDeniedException"), "done": ("rc=0", "")}
@@ -317,7 +330,7 @@ PY
 [ "$EXIT_CODE" = 0 ] || { echo "  NOT AS EXPECTED the container's exit code: ${EXIT_CODE}"; FAILED=1; }
 [ "$SSE" = AES256 ] || { echo "  NOT AS EXPECTED the stored object's encryption: ${SSE}"; FAILED=1; }
 if [ "$FAILED" = 0 ]; then
-  say "PASS: with real calls the role writes and reads only under runs/ in its bucket and may list that bucket's keys; a missing object answers not found; everything else tried is denied"
+  say "PASS: with real calls the role writes and reads only under runs/ in its bucket and may list that bucket's keys; a missing object answers not found; conditional writes hold once and are then refused (PreconditionFailed); everything else tried is denied"
 else
   say "FAIL: see the lines above"
 fi
