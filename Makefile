@@ -133,6 +133,11 @@ setup-wake:
 setup-evidence:
 	bash deploy/aws/setup-evidence.sh $(ARGS)
 
+# REQ-481 clause 3: proves the app's role with real calls in one disposable task (its own objects allowed, a missing
+# one "not found", everything else denied), then removes what it made. ARGS=--cleanup after an interrupted run.
+proof-evidence-role:
+	bash deploy/aws/proof-evidence-role.sh $(ARGS)
+
 # REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
 # service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
 # changed. ARGS=--cleanup removes what an interrupted run left behind.
