@@ -42,19 +42,27 @@ BUCKET="${PROJECT}-evidence-${ACCOUNT}"
 BUCKET_ARN="arn:aws:s3:::${BUCKET}"
 
 cause() { grep -m 1 '[^[:space:]]' "$1" | head -c 300; }   # the CLI writes a blank line before every error
+# The service's own code for a failed call, read from where the CLI puts it: "An error occurred (CODE) when calling
+# the OPERATION operation" at the start of the first line with text. The word is not looked for anywhere else in
+# the message, which can carry any text, a caller's ARN included.
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
 
 # Whether something exists: only the service's explicit not-found answer means absent. Any other failed read (denied,
 # throttled, unreachable, a bucket of that name in another account) is unknown, never absence.
 bucket_state() {  # 0 present and this account's, 1 absent, 2 unknown (the cause is printed)
   if aws s3api head-bucket --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" \
       >/dev/null 2>"$WORK/read.err"; then return 0; fi
-  if grep -q '(404)' "$WORK/read.err"; then return 1; fi
+  if error_code_is "$WORK/read.err" 404 HeadBucket; then return 1; fi
   echo "could not tell whether the bucket ${BUCKET} exists and is this account's: $(cause "$WORK/read.err")" >&2
   return 2
 }
 role_state() {  # 0 present, 1 absent, 2 unknown
   if aws iam get-role --role-name "$ROLE" >/dev/null 2>"$WORK/read.err"; then return 0; fi
-  if grep -q NoSuchEntity "$WORK/read.err"; then return 1; fi
+  if error_code_is "$WORK/read.err" NoSuchEntity GetRole; then return 1; fi
   echo "could not tell whether the role ${ROLE} exists: $(cause "$WORK/read.err")" >&2
   return 2
 }
@@ -97,7 +105,7 @@ if [ "$ACTION" = status ]; then
          if GOT=$(setting "$s"); then
            [ "$GOT" = "$(wanted "$s")" ] && echo "$(printf '%-14s' "${s}:") as set up" \
              || echo "$(printf '%-14s' "${s}:") NOT as set up (${GOT:-nothing}); run make setup-evidence"
-         elif grep -q -e 'NoSuch[A-Za-z]*Configuration' -e OwnershipControlsNotFoundError "$WORK/read.err"; then
+         elif error_code_is "$WORK/read.err" 'NoSuch[A-Za-z]*Configuration|OwnershipControlsNotFoundError' '[A-Za-z]+'; then
            echo "$(printf '%-14s' "${s}:") NOT as set up (none); run make setup-evidence"   # AWS's explicit word for none
          else
            echo "$(printf '%-14s' "${s}:") unreadable ($(cause "$WORK/read.err"))"
@@ -119,7 +127,7 @@ if [ "$ACTION" = remove ]; then
   rc=0; role_state || rc=$?
   case "$rc" in
     0) aws iam delete-role-policy --role-name "$ROLE" --policy-name "$ROLE" 2>"$WORK/read.err" \
-         || grep -q NoSuchEntity "$WORK/read.err" || die "could not remove the role's policy: $(cause "$WORK/read.err")"
+         || error_code_is "$WORK/read.err" NoSuchEntity DeleteRolePolicy || die "could not remove the role's policy: $(cause "$WORK/read.err")"
        aws iam delete-role --role-name "$ROLE" || die "the role ${ROLE} could not be removed (a task definition that names it keeps working only while it exists)"
        echo "role removed" ;;
     1) echo "role: none" ;;
