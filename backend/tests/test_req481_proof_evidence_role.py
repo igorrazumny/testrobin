@@ -37,7 +37,9 @@ with open(os.path.join(D, "task-calls.jsonl" if IN_TASK else "calls.jsonl"), "a"
     f.write(json.dumps(a) + "\n")
 P = os.path.join(D, "state.json")
 s = json.load(open(P)) if os.path.exists(P) else {"objects": {}, "tds": {}, "tasks": {}, "logs": False, "seq": 0}
-def save(): json.dump(s, open(P, "w"))
+def save():   # whole or not at all: another call of this stand-in may be reading the file
+    with open(P + f".{os.getpid()}", "w") as f: json.dump(s, f)
+    os.replace(P + f".{os.getpid()}", P)
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def out(v): print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
 def fail(code, op, text="refused"):   # as the CLI: nothing on stdout, a blank line, then the error
@@ -51,9 +53,11 @@ if IN_TASK:   # the calls the container makes with the role
         s["objects"][key] = [{"v": "v1", "body": open(arg("--body")).read(), "sse": "" if env("FAKE_NO_SSE") else "AES256"}]
         save(); out({"ETag": "\"abc\"", "ServerSideEncryption": "AES256", "VersionId": "v1"})
     if cmd == "s3api get-object":
-        if not (own or wide): fail("AccessDenied", "GetObject")
+        # As S3 answers: a key that does not exist is "not found" for whoever may list the bucket, whatever they
+        # may read (seen live 2026-11-17); without the listing right it is "denied". A key that exists is judged.
         if key not in s["objects"]:
             fail("AccessDenied", "GetObject") if env("FAKE_NO_LIST") else fail("NoSuchKey", "GetObject", "The specified key does not exist.")
+        if not (own or wide): fail("AccessDenied", "GetObject")
         open(a[-1], "w").write(s["objects"][key][-1]["body"]); out({"ContentLength": 1, "ETag": "\"abc\""})
     if cmd == "s3api head-object":
         if key not in s["objects"]:
@@ -94,6 +98,9 @@ if cmd == "s3api list-object-versions":
     v = [{"Key": k, "VersionId": o["v"]} for k, vs in s["objects"].items() if k.startswith(arg("--prefix")) for o in vs]
     if not v: sys.exit(0)   # the CLI prints nothing for an empty listing
     out({"Versions": v})
+if cmd == "s3api put-object":   # this machine's own write: only the object the role is to be refused
+    if not arg("--key").startswith("_proof-outside/") or "--expected-bucket-owner" not in a: violation()
+    s["objects"][arg("--key")] = [{"v": "v0", "body": open(arg("--body")).read(), "sse": "AES256"}]; save(); out({})
 if cmd == "s3api delete-object":
     if not arg("--key").startswith(("runs/_proof/", "_proof-outside/")) or not arg("--version-id"): violation()
     s["objects"].pop(arg("--key"), None); save(); out({})
@@ -176,6 +183,11 @@ def state(fake):
     return json.loads((fake / "state.json").read_text())
 
 
+def state_before_cleanup_had(fake, key):
+    """The object the role tried to read outside runs/ was really there: this machine had put that very key."""
+    return any(c[:2] == ["s3api", "put-object"] and c[c.index("--key") + 1] == key for c in calls(fake))
+
+
 def nothing_left(fake):
     s = state(fake)
     return (set(s["tds"].values()) <= {"DELETE_IN_PROGRESS"} and not s["logs"] and not s["objects"]
@@ -206,22 +218,24 @@ def test_the_task_carries_the_apps_role_and_runs_on_regular_capacity(fake):
     assert "capacityProvider=FARGATE,weight=1" in started and "--cluster" in started
     made = {" ".join(c[:2]) for c in calls(fake)}
     assert not made & {"iam create-role", "iam put-role-policy", "ecs update-service", "ecs create-service",
-                       "s3api put-object", "s3api put-bucket-policy"}
+                       "s3api put-bucket-policy"}
+    puts = [c[c.index("--key") + 1] for c in calls(fake) if c[:2] == ["s3api", "put-object"]]
+    assert len(puts) == 1 and puts[0].startswith("_proof-outside/")   # the one object the role must not read
 
 
 def test_the_containers_calls_name_only_the_proofs_keys(fake):
     assert run(fake).returncode == 0
     keys = {c[c.index("--key") + 1] for c in calls(fake, "task-calls.jsonl") if "--key" in c}
-    assert all(k.startswith("runs/_proof/") or k.startswith("_proof-outside/") for k in keys) and len(keys) == 3
+    assert all(k.startswith("runs/_proof/") or k.startswith("_proof-outside/") for k in keys) and len(keys) == 4
+    read_outside = [c for c in calls(fake, "task-calls.jsonl") if c[:2] == ["s3api", "get-object"] and "_proof-outside/" in " ".join(c)]
+    assert len(read_outside) == 1 and state_before_cleanup_had(fake, read_outside[0][read_outside[0].index("--key") + 1])
 
 
 def test_only_the_proofs_own_versions_are_deleted(fake):
     assert run(fake).returncode == 0
     deletes = [c for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
-    assert len(deletes) == 1
-    d = deletes[0]
-    assert d[d.index("--key") + 1].startswith("runs/_proof/") and "--version-id" in d
-    assert "--expected-bucket-owner" in d
+    assert sorted(d[d.index("--key") + 1].split("/")[0] for d in deletes) == ["_proof-outside", "runs"]
+    assert all("--version-id" in d and "--expected-bucket-owner" in d for d in deletes)
 
 
 @pytest.mark.parametrize("fault, named", [
