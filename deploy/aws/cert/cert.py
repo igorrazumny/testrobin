@@ -32,6 +32,10 @@ What holds for every run:
 3. An order is never sent before the try is on record. The record gets `attempt` first; when that write fails, no
    order is made. A run that finds an `attempt` nobody closed (the run died, or its last write failed) counts it as
    a failed order of that time, so the day's wait holds whatever happened to the run.
+5. Every recorded failure leaves `retry_after`, the time before which no new try is made: 12 hours on when no
+   order could have been sent, a day on when one may have been. It only ever moves later; only a stored
+   certificate removes it. So a failure of any kind, in any order, can neither leave the function unable to try
+   again nor shorten the day's wait an order earned.
 4. Each mode has its own record. Staging's failures never delay or excuse production, and the other way round. The
    lease is one for both: there is one DNS name.
 
@@ -109,12 +113,18 @@ def renewal(not_before, not_after, suggested=None):
 
 
 def waits(record, now):
-    """Seconds this run must still wait after the last failed try, 0 when it may go on."""
-    if not record.get("failures"):
-        return 0
-    last = parse(record["last_try"])
-    pause = WAIT_ORDER if record.get("last_ordered") else WAIT_NO_ORDER
-    return max(0, int((last + datetime.timedelta(seconds=pause) - now).total_seconds()))
+    """Seconds this run must still wait before it may try again, 0 when it may. The record's `retry_after` is the
+    one place that says so (rule 5)."""
+    until = record.get("retry_after")
+    return max(0, int((parse(until) - now).total_seconds())) if until else 0
+
+
+def hold(record, since, ordered):
+    """Rule 5: no new try before `since` plus the wait for this kind of failure, and never earlier than the record
+    already says. The time only ever moves later, so no later failure can shorten a wait that an order earned."""
+    until = since + datetime.timedelta(seconds=WAIT_ORDER if ordered else WAIT_NO_ORDER)
+    old = record.get("retry_after")
+    record["retry_after"] = iso(max(until, parse(old)) if old else until)
 
 
 def report(record, now):
@@ -345,9 +355,13 @@ def cause_of(exc):
 
 # --- one run --------------------------------------------------------------------------------------------------------
 
-def failed(record, cause, ordered, now):
-    """Count one failed try in the record and say whether the administrator is to be told (once per incident)."""
-    record.update(result=f"failed: {cause}", failures=record.get("failures", 0) + 1, last_ordered=ordered)
+def failed(record, cause, ordered, now, since=None):
+    """Count one failed try in the record, hold the next one off (rule 5) and say whether the administrator is to be told (once
+    per incident). `since` is when the try was made, when that is not now."""
+    since = since or now
+    record.update(result=f"failed: {cause}", failures=record.get("failures", 0) + 1, last_try=iso(since),
+                  last_ordered=ordered)
+    hold(record, since, ordered)
     record.pop("attempt", None)
     reason = report(record, now)
     if reason and not record.get("email_igor"):
@@ -360,8 +374,11 @@ def attempt(mode, aws, owner, now, directory, make_client, records, record, stat
     anything else for a failed try (run() is the one place that turns those into the record)."""
     pair_name, account_name = PREFIXES[mode] + PAIR, PREFIXES[mode] + ACCOUNT
     if record.get("attempt"):   # rule 3: a try nobody closed is a failed order of its time
-        record.update(last_try=record["attempt"]["at"])
-        failed(record, "a try whose outcome was never recorded", True, now)
+        try:
+            since = parse(record["attempt"]["at"])
+        except (KeyError, TypeError, ValueError):
+            since = now   # an open try without a readable time: the day counts from now, the longer wait
+        failed(record, "a try whose outcome was never recorded", True, now, since=since)
     if aws.clear_challenge():
         record["leftover_challenge_deleted"] = iso(now)
     pair, stored = aws.parameter(pair_name), None
@@ -384,10 +401,12 @@ def attempt(mode, aws, owner, now, directory, make_client, records, record, stat
         if now < when:
             record.update(result="nothing to do", checked=iso(now))   # failures stay until a try succeeds
             return {"result": "nothing to do", "next_renewal": record["next_renewal"]}
-    wait = waits(record, now)
+    try:
+        wait = waits(record, now)
+    except (TypeError, ValueError):
+        raise Unknown("the record's retry time cannot be read") from None
     if wait:
         return {"result": f"waiting after a failure, {wait} s more"}
-    record["last_try"] = iso(now)
     if account is None:
         account = new_key_pem()
         aws.store(account_name, account, overwrite=False)   # made once, never replaced
@@ -408,8 +427,8 @@ def attempt(mode, aws, owner, now, directory, make_client, records, record, stat
     when, why = renewal(leaf.not_valid_before_utc, leaf.not_valid_after_utc)
     record.update(describe(chain), next_renewal=iso(when), next_renewal_source=why, result="issued",
                   issued=iso(now), failures=0, last_ordered=False)
-    record.pop("email_igor", None)
-    record.pop("attempt", None)
+    for ended in ("email_igor", "attempt", "retry_after"):
+        record.pop(ended, None)
     return {"result": "issued", "serial": record["serial"], "not_after": record["not_after"]}
 
 

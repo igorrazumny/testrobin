@@ -64,13 +64,28 @@ def test_renewal_comes_with_a_third_of_the_lifetime_left_whatever_the_lifetime(l
 
 
 def test_the_wait_after_a_failure_is_twelve_hours_without_an_order_and_a_day_with_one():
-    last = {"failures": 1, "last_try": cert.iso(T0)}
     hours = lambda n: T0 + datetime.timedelta(hours=n)   # noqa: E731
-    assert cert.waits({}, T0) == 0 and cert.waits({"failures": 0, "last_try": cert.iso(T0)}, T0) == 0
-    assert cert.waits(last, hours(11)) == 3600 and cert.waits(last, hours(12)) == 0
-    ordered = dict(last, last_ordered=True)
+    assert cert.waits({}, T0) == 0 and cert.waits({"failures": 3}, T0) == 0   # only retry_after says to wait
+    record = {}
+    cert.failed(record, "x", False, T0)
+    assert record["retry_after"] == cert.iso(hours(12)) and record["last_try"] == cert.iso(T0)
+    assert cert.waits(record, hours(11)) == 3600 and cert.waits(record, hours(12)) == 0
+    ordered = {}
+    cert.failed(ordered, "x", True, T0)
     assert cert.waits(ordered, hours(12)) == 12 * 3600 and cert.waits(ordered, hours(23)) == 3600
-    assert cert.waits(ordered, hours(24)) == 0 and cert.waits(dict(ordered, failures=7), hours(23)) == 3600
+    assert cert.waits(ordered, hours(24)) == 0
+
+
+def test_the_retry_time_only_moves_later():
+    hours = lambda n: T0 + datetime.timedelta(hours=n)   # noqa: E731
+    record = {}
+    cert.failed(record, "an order", True, T0)                 # no try before T0 + 24 h
+    cert.failed(record, "something small", False, hours(1))   # would allow T0 + 13 h: must not shorten the day
+    assert record["retry_after"] == cert.iso(hours(24)) and record["failures"] == 2
+    cert.failed(record, "something small", False, hours(20))  # T0 + 32 h is later: it moves
+    assert record["retry_after"] == cert.iso(hours(32))
+    cert.failed(record, "an old open try", True, hours(33), since=hours(2))   # T0 + 26 h is earlier: it stays
+    assert record["retry_after"] == cert.iso(hours(32)) and record["last_try"] == cert.iso(hours(2))
 
 
 def test_igor_is_told_from_the_second_failure_or_with_less_than_fourteen_days_left():
@@ -257,7 +272,8 @@ def test_a_leftover_challenge_record_is_deleted_first(world):
 
 def test_after_a_failure_the_next_run_waits_and_orders_nothing(world):
     clients, aws = world
-    clients["dynamodb"].seed({"failures": 1, "last_try": cert.iso(T0), "last_ordered": True, "result": "failed: x"})
+    clients["dynamodb"].seed({"failures": 1, "last_try": cert.iso(T0), "last_ordered": True, "result": "failed: x",
+                              "retry_after": cert.iso(T0 + days(1))})
     soon = T0 + datetime.timedelta(hours=23)
     assert cert.run("staging", aws, "r2", now=soon, make_client=no_client) == {"result": "waiting after a failure, 3600 s more"}
     record = clients["dynamodb"].record()
@@ -539,7 +555,7 @@ def test_a_failed_try_stores_nothing_removes_the_challenge_and_is_recorded(world
     assert le.token not in json.dumps(record) and "127.0.0.1" not in json.dumps(record)   # no library's text
     assert "lease_until" not in clients["dynamodb"].item
     wait = cert.waits(record, cert.parse(record["last_try"]))
-    assert wait == (cert.WAIT_ORDER if ordered else cert.WAIT_NO_ORDER)
+    assert wait == (cert.WAIT_ORDER if ordered else cert.WAIT_NO_ORDER) and "attempt" not in record
 
 
 def test_a_record_that_never_gets_in_sync_fails_before_the_challenge_is_answered(world, le, monkeypatch):
@@ -569,7 +585,7 @@ def test_the_second_failure_in_a_row_says_igor_is_to_be_emailed_once_and_a_succe
     le.fault, le.authz_status = set(), "pending"
     assert go(world, le, "r4", now=start + days(3))["result"] == "issued"
     record = clients["dynamodb"].record()
-    assert record["failures"] == 0 and "email_igor" not in record
+    assert record["failures"] == 0 and "email_igor" not in record and "retry_after" not in record
 
 
 def test_a_pair_that_cannot_be_stored_is_a_failed_try(world, le):
@@ -606,16 +622,85 @@ def test_a_renewal_that_cannot_reach_lets_encrypt_is_a_recorded_failure_and_keep
     assert "lease_until" not in clients["dynamodb"].item and le.orders == 1
 
 
-def test_a_failure_while_deleting_a_leftover_record_is_recorded_without_its_text(world):
+class Refused(Exception):
+    """A service's refusal as botocore gives it: the code apart from a message that can carry any value."""
+
+    def __init__(self, code, message):
+        super().__init__(f"An error occurred ({code}): {message}")
+        self.response = {"Error": {"Code": code, "Message": message}}
+
+
+def test_a_failure_while_deleting_a_leftover_record_is_recorded_without_its_text(world, capsys):
     clients, aws = world
     clients["route53"].txt = ['"left-behind-value"']
 
     def refuse(**kw):
-        raise ServiceError("InvalidChangeBatch: left-behind-value")
+        raise Refused("InvalidChangeBatch", 'tried to delete "left-behind-value" but it was not found')
     clients["route53"].change_resource_record_sets = refuse
     result = cert.run("staging", aws, "r1", now=T0, make_client=no_client)
-    assert result["result"].startswith("failed: ServiceError (InvalidChangeBatch") and result["failures"] == 1
+    assert result == {"result": "failed: Refused (InvalidChangeBatch)", "failures": 1, "email_igor": False}
+    assert "left-behind" not in json.dumps(clients["dynamodb"].record()) + json.dumps(result) + capsys.readouterr().out
     assert "lease_until" not in clients["dynamodb"].item and clients["ssm"].puts == []
+
+
+def test_an_early_failure_does_not_keep_the_function_from_trying_again(world, le):   # sequence A
+    clients, _ = world
+    listing = clients["route53"].list_resource_record_sets
+
+    def down(**kw):
+        raise Refused("ServiceUnavailable", "try later")
+    clients["route53"].list_resource_record_sets = down
+    start = datetime.datetime.now(UTC)
+    first = go(world, le, "r1", now=start)
+    assert first["result"] == "failed: Refused (ServiceUnavailable)"
+    record = clients["dynamodb"].record()
+    assert record["last_try"] == cert.iso(start) and record["retry_after"] == cert.iso(start + datetime.timedelta(hours=12))
+    clients["route53"].list_resource_record_sets = listing
+    assert go(world, le, "r2", now=start + datetime.timedelta(hours=11))["result"].startswith("waiting after a failure")
+    assert go(world, le, "r3", now=start + datetime.timedelta(hours=13))["result"] == "issued" and le.orders == 1
+
+
+def test_a_later_small_failure_does_not_shorten_the_days_wait_after_an_order(world, le, monkeypatch):   # sequence B
+    clients, _ = world
+    monkeypatch.setattr(cert, "ORDER_SECONDS", 3)
+    le.fault = {"invalid"}
+    start = datetime.datetime.now(UTC)
+    assert go(world, le, "r1", now=start)["result"] == "failed: ValidationError" and le.orders == 1
+    le.fault, le.authz_status = set(), "pending"
+    listing = clients["route53"].list_resource_record_sets
+
+    def down(**kw):
+        raise Refused("ServiceUnavailable", "try later")
+    clients["route53"].list_resource_record_sets = down
+    half = start + datetime.timedelta(hours=12)
+    assert go(world, le, "r2", now=half)["result"] == "failed: Refused (ServiceUnavailable)"
+    clients["route53"].list_resource_record_sets = listing
+    record = clients["dynamodb"].record()
+    assert record["retry_after"] == cert.iso(start + days(1)) and record["failures"] == 2   # the day stands
+    assert go(world, le, "r3", now=half + datetime.timedelta(minutes=1))["result"].startswith("waiting")
+    assert go(world, le, "r4", now=start + datetime.timedelta(hours=23))["result"].startswith("waiting")
+    assert le.orders == 1
+    assert go(world, le, "r5", now=start + days(1) + datetime.timedelta(seconds=1))["result"] == "issued"
+    assert le.orders == 2
+
+
+def test_an_open_try_followed_by_a_cleanup_failure_still_holds_its_day(world, le):   # the two together
+    clients, _ = world
+    start = datetime.datetime.now(UTC)
+    clients["dynamodb"].seed({"attempt": {"at": cert.iso(start)}, "mode": "staging"})
+    listing = clients["route53"].list_resource_record_sets
+
+    def down(**kw):
+        raise Refused("ServiceUnavailable", "try later")
+    clients["route53"].list_resource_record_sets = down
+    second = go(world, le, "r2", now=start + datetime.timedelta(hours=12))
+    assert second["result"] == "failed: Refused (ServiceUnavailable)" and second["failures"] == 2
+    record = clients["dynamodb"].record()
+    assert "attempt" not in record and record["retry_after"] == cert.iso(start + days(1))
+    clients["route53"].list_resource_record_sets = listing
+    assert go(world, le, "r3", now=start + datetime.timedelta(hours=23))["result"].startswith("waiting")
+    assert go(world, le, "r4", now=start + days(1) + datetime.timedelta(seconds=1))["result"] == "issued"
+    assert le.orders == 1
 
 
 def test_another_librarys_runtime_error_is_named_by_its_type_alone(world):
