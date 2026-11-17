@@ -81,10 +81,12 @@ proof_tasks() {  # every task of the proof's family ECS still knows, as "<arn> <
     done
   done
 }
-unfinished_tasks() { proof_tasks | grep -v ' STOPPED$' || true; }   # those not yet actually stopped
-queued_definitions() {  # task definitions ECS is deleting (DELETE_IN_PROGRESS): not gone yet, and nothing more to do
-  aws ecs list-task-definitions --family-prefix "$NAME" --status DELETE_IN_PROGRESS --region "$REGION" \
-    --query 'taskDefinitionArns[]' --output text | tr '\t' '\n' | grep -v '^None$' | grep . || true
+queued_definitions() {  # task definitions ECS is deleting (DELETE_IN_PROGRESS): not gone yet, and nothing more to do.
+  # One per line; fails when the read fails, so a failed read is never an empty list.
+  local out
+  out=$(aws ecs list-task-definitions --family-prefix "$NAME" --status DELETE_IN_PROGRESS --region "$REGION" \
+          --query 'taskDefinitionArns[]' --output text 2>/dev/null) || return 1
+  printf '%s\n' "$out" | tr '\t' '\n' | grep -v '^None$' | grep . || true
 }
 
 leftovers() {  # what of a proof exists, one line each. A read that fails is named as well, never taken for absence.
@@ -115,15 +117,17 @@ leftovers() {  # what of a proof exists, one line each. A read that fails is nam
 
 cleanup() {
   # shellcheck disable=SC2319  # in the EXIT trap $? is the status that ended the run; called for --cleanup it is 0
-  local status=$? left=() state td item key ver arn open queued
+  local status=$? left=() state td item key ver arn last open queued
   set +e
   say "cleanup"
   # First every task of the proof is stopped, and seen stopped: until then its log, its task definition and its
   # objects stay, so nothing a running task still uses or writes is removed under it.
-  while read -r arn _; do
-    [ -n "$arn" ] || continue
-    aws ecs stop-task --cluster "$CLUSTER" --task "$arn" --reason "proof cleanup" --region "$REGION" >/dev/null
-  done < <(unfinished_tasks 2>/dev/null)
+  if open=$(proof_tasks 2>/dev/null); then   # a read that fails stops nothing here and is met again just below
+    while read -r arn last; do
+      [ -n "$arn" ] && [ "$last" != STOPPED ] || continue
+      aws ecs stop-task --cluster "$CLUSTER" --task "$arn" --reason "proof cleanup" --region "$REGION" >/dev/null
+    done <<< "$open"
+  fi
   open=unreadable
   for _ in $(seq 1 "$LIMIT"); do
     if open=$(proof_tasks 2>/dev/null); then
@@ -153,7 +157,12 @@ cleanup() {
     done < <(proof_versions 2>/dev/null)
   fi
   while IFS= read -r item; do left+=("$item"); done < <(leftovers)
-  queued=$(queued_definitions 2>/dev/null | tr '\n' ' ')
+  # Read once more for the closing line; a read that fails here is left unknown, never "none" (R1).
+  if queued=$(queued_definitions); then
+    queued=$(printf '%s' "$queued" | tr '\n' ' ')
+  elif [[ " ${left[*]-} " != *"task definitions being deleted (unreadable)"* ]]; then
+    left+=("task definitions being deleted (unreadable)")
+  fi
   rm -rf "$WORK"
   if [ "${#left[@]}" -gt 0 ]; then
     say "LEFT BEHIND: ${left[*]}"
@@ -174,7 +183,11 @@ if [ -n "$LEFT" ]; then
   printf '%s\n' "$LEFT" | sed 's/^/  /' >&2
   die "a previous proof left the above behind, or it could not be checked; nothing was made or removed. Remove it with: make proof-evidence-role ARGS=--cleanup"
 fi
-QUEUED=$(queued_definitions | tr '\n' ' ')   # read without fault just above, inside leftovers
+if ! QUEUED=$(queued_definitions); then   # it answered a moment ago, inside leftovers; a failure now is unknown too (R1)
+  rm -rf "$WORK"
+  die "could not read which task definitions ECS is still deleting; nothing was made or removed"
+fi
+QUEUED=$(printf '%s' "$QUEUED" | tr '\n' ' ')
 [ -z "${QUEUED// /}" ] || say "note: ECS is still deleting an earlier proof's task definition (nothing to do): ${QUEUED}"
 # What the proof stands on, read before anything is made: the bucket is this account's and the role exists.
 aws s3api head-bucket --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" >/dev/null \

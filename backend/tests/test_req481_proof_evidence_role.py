@@ -8,7 +8,8 @@ tries; FAKE_NO_LIST takes its listing right away, so a missing object reads deni
 encryption; FAKE_EXIT makes the container fail; FAKE_NEVER_STOPS keeps the task running until it is told to stop; a task told
 to stop keeps its last status for FAKE_STOP_LOOKS looks before it reads STOPPED, and for ever with FAKE_STUCK (ECS
 keeps what it was asked for, desired, apart from what is, last); a deleted task
-definition stays DELETE_IN_PROGRESS as in ECS, unless FAKE_TD_GONE; FAKE_NO_OTHER leaves the
+definition stays DELETE_IN_PROGRESS as in ECS, unless FAKE_TD_GONE; FAKE_FAIL_QUEUED fails the reads of the
+definitions being deleted, all of them or after a number that succeed; FAKE_NO_OTHER leaves the
 account with one bucket; FAKE_PRIOR leaves something of an earlier proof; FAKE_READ_FAIL fails the named reads;
 FAKE_KEEP_TD refuses the task definition's deletion. A call that names another cluster, family or log, or deletes
 an object outside runs/_proof/ and _proof-outside/, is recorded as a violation.
@@ -109,6 +110,10 @@ if cmd == "logs get-log-events":
 if cmd == "ecs list-tasks":
     assert arg("--desired-status") in ("RUNNING", "STOPPED"), a
     out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status")))
+if cmd == "ecs list-task-definitions" and arg("--status") == "DELETE_IN_PROGRESS" and env("FAKE_FAIL_QUEUED"):
+    # "all": every read of the definitions being deleted fails; a number: that many succeed first
+    s["queued_reads"] = s.get("queued_reads", 0) + 1; save()
+    if env("FAKE_FAIL_QUEUED") == "all" or s["queued_reads"] > int(env("FAKE_FAIL_QUEUED")): fail("ThrottlingException", "ListTaskDefinitions")
 if cmd == "ecs list-task-definitions": out("\t".join(k for k, st in s["tds"].items() if st == arg("--status")))
 if cmd == "ecs register-task-definition":
     td = json.load(open(arg("--cli-input-json")[len("file://"):]))
@@ -376,3 +381,36 @@ def test_arguments(fake):
     assert "unknown argument" in run(fake, "--remove").stderr
     assert "too many arguments" in run(fake, "--cleanup", "x").stderr
     assert calls(fake) == []
+
+
+QUEUED_TD = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:0"
+
+
+def test_a_start_that_cannot_read_the_definitions_being_deleted_makes_and_removes_nothing(fake):
+    (fake / "state.json").write_text(earlier({}, {QUEUED_TD: "DELETE_IN_PROGRESS"}))
+    for fails in ("all", "1"):   # every such read, or only the one after the inventory
+        r = run(fake, FAKE_FAIL_QUEUED=fails)
+        assert r.returncode == 1 and "nothing was made or removed" in r.stderr, fails
+        assert "PASS" not in r.stdout and "removed" not in r.stdout
+        s = json.loads((fake / "state.json").read_text())
+        s.pop("queued_reads", None)
+        (fake / "state.json").write_text(json.dumps(s))
+    assert "task definitions being deleted (unreadable)" in run(fake, FAKE_FAIL_QUEUED="all").stderr
+    made = {" ".join(c[:2]) for c in calls(fake)}
+    assert not made & {"ecs register-task-definition", "ecs run-task", "logs create-log-group", "s3api delete-object"}
+    assert state(fake)["tds"] == {QUEUED_TD: "DELETE_IN_PROGRESS"}
+
+
+def test_cleanup_that_cannot_read_the_definitions_being_deleted_does_not_claim_they_are_gone(fake):
+    (fake / "state.json").write_text(earlier({}, {QUEUED_TD: "DELETE_IN_PROGRESS"}))
+    r = run(fake, "--cleanup", FAKE_FAIL_QUEUED="all")
+    assert r.returncode == 1 and "LEFT BEHIND: task definitions being deleted (unreadable)" in r.stdout
+    assert "removed" not in r.stdout.replace("remove it with", "")
+
+
+@pytest.mark.parametrize("succeed", ["2", "3"])   # the cleanup's inventory read fails, or only its closing read
+def test_a_proof_whose_last_reads_of_the_definitions_being_deleted_fail_ends_unknown(fake, succeed):
+    r = run(fake, FAKE_FAIL_QUEUED=succeed)
+    assert "PASS:" in r.stdout                                   # the proof itself passed
+    assert r.returncode == 1 and "LEFT BEHIND: task definitions being deleted (unreadable)" in r.stdout
+    assert "removed" not in r.stdout.replace("remove it with", "")
