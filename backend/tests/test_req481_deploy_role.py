@@ -1,0 +1,67 @@
+"""REQ-481 clause 3: the deploy gives the app its own role and its evidence bucket's name (plan revision 5, step 1).
+
+deploy/aws/deploy-fargate.sh runs as itself against REQ-597's stand-in aws (no build), which records every call and
+the registered task definition. The role and the bucket are read before anything changes.
+"""
+import json
+
+import pytest
+
+from backend.tests.test_req597_deploy_keys import BASE, DEPLOY, calls, fake, run  # noqa: F401  (fake is a fixture)
+
+ROLE = "arn:aws:iam::123456789012:role/testrobin-task-role"
+BUCKET = "testrobin-evidence-123456789012"
+CHANGES = {"ecs register-task-definition", "ecs update-service", "ecs create-service", "ecs create-cluster",
+           "logs create-log-group", "ecr get-login-password"}
+
+
+def deploy(fake, **env):
+    return run(fake, DEPLOY, ssm=BASE, **env)
+
+
+def taskdef(fake):
+    return json.loads((fake / "taskdef.json").read_text())
+
+
+def env_of(fake):
+    return {e["name"]: e["value"] for e in taskdef(fake)["containerDefinitions"][0]["environment"]}
+
+
+def changed(fake):
+    return {" ".join(c[:2]) for c in calls(fake)} & CHANGES
+
+
+def test_with_the_role_and_its_bucket_the_task_gets_both(fake):
+    r = deploy(fake, FAKE_TASK_ROLE="yes")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"evidence: on (role testrobin-task-role, bucket {BUCKET})" in r.stdout
+    assert taskdef(fake)["taskRoleArn"] == ROLE and env_of(fake)["EVIDENCE_BUCKET"] == BUCKET
+    assert taskdef(fake)["executionRoleArn"].endswith(":role/testrobin-exec-role")   # the starting role is unchanged
+
+
+def test_without_the_role_the_task_is_as_before_and_the_deploy_says_so(fake):
+    r = deploy(fake)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "evidence: off (no role testrobin-task-role; make setup-evidence makes it)" in r.stdout
+    assert "taskRoleArn" not in taskdef(fake) and "EVIDENCE_BUCKET" not in env_of(fake)
+    assert not any(c[:2] == ["s3api", "head-bucket"] for c in calls(fake))
+
+
+@pytest.mark.parametrize("fault, said", [
+    ({"FAKE_TASK_ROLE": "denied"}, "could not tell whether the role testrobin-task-role exists (aws: [ERROR]: An error occurred (AccessDenied)"),
+    ({"FAKE_TASK_ROLE": "yes", "FAKE_NO_BUCKET": "1"}, f"exists but its bucket {BUCKET} cannot be read (aws: [ERROR]: An error occurred (404)"),
+    ({"FAKE_TASK_ROLE": "arn:aws:iam::999999999999:role/testrobin-task-role"}, "not this account's role"),
+    ({"FAKE_TASK_ROLE": "None"}, "not this account's role"),
+])
+def test_anything_else_stops_the_deploy_before_it_changes_anything(fake, fault, said):
+    r = deploy(fake, **fault)
+    assert r.returncode == 1 and said in r.stderr and "nothing was changed" in r.stderr, r.stdout + r.stderr
+    assert changed(fake) == set() and not (fake / "taskdef.json").exists()
+
+
+def test_the_role_and_the_bucket_are_read_before_the_first_change(fake):
+    assert deploy(fake, FAKE_TASK_ROLE="yes").returncode == 0
+    order = [" ".join(c[:2]) for c in calls(fake)]
+    first_change = min(order.index(c) for c in changed(fake))
+    role_read = next(i for i, c in enumerate(calls(fake)) if c[:2] == ["iam", "get-role"] and "testrobin-task-role" in c)
+    assert role_read < order.index("s3api head-bucket") < first_change

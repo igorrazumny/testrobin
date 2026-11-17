@@ -142,6 +142,43 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 echo "pre-flight OK"
 
+# --- evidence storage (REQ-481 clause 3; the plan, revision 5, step 1) ---
+# The app's own role and its evidence bucket, made and proved by make setup-evidence and make proof-evidence-role.
+# Read here, before anything changes. The task gets the role and the bucket's name only when both are there. Only
+# IAM's explicit "no such role" means off; any other failed read, or a role without its bucket, stops the deploy.
+TASK_ROLE_ARN=""
+EVIDENCE_BUCKET=""
+EVIDENCE_ERR="$(mktemp)" || die "mktemp failed"
+if TASK_ROLE_ARN=$(aws iam get-role --role-name "${PROJECT}-task-role" --query 'Role.Arn' --output text 2>"$EVIDENCE_ERR"); then
+  case "$TASK_ROLE_ARN" in
+    "arn:aws:iam::${ACCOUNT}:role/${PROJECT}-task-role") ;;
+    *) rm -f "$EVIDENCE_ERR"; die "the role ${PROJECT}-task-role read as '${TASK_ROLE_ARN}', not this account's role; nothing was changed" ;;
+  esac
+  EVIDENCE_BUCKET="${PROJECT}-evidence-${ACCOUNT}"
+  if ! aws s3api head-bucket --bucket "$EVIDENCE_BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" \
+      >/dev/null 2>"$EVIDENCE_ERR"; then
+    CAUSE=$(grep -m 1 '[^[:space:]]' "$EVIDENCE_ERR" | head -c 300); rm -f "$EVIDENCE_ERR"
+    die "the role ${PROJECT}-task-role exists but its bucket ${EVIDENCE_BUCKET} cannot be read (${CAUSE}); nothing was changed. See: make setup-evidence ARGS=--status"
+  fi
+  echo "evidence: on (role ${PROJECT}-task-role, bucket ${EVIDENCE_BUCKET})"
+elif grep -q NoSuchEntity "$EVIDENCE_ERR"; then
+  TASK_ROLE_ARN=""
+  echo "evidence: off (no role ${PROJECT}-task-role; make setup-evidence makes it)"
+else
+  CAUSE=$(grep -m 1 '[^[:space:]]' "$EVIDENCE_ERR" | head -c 300); rm -f "$EVIDENCE_ERR"
+  die "could not tell whether the role ${PROJECT}-task-role exists (${CAUSE}); nothing was changed"
+fi
+rm -f "$EVIDENCE_ERR"
+TASK_ROLE_JSON=""
+EVIDENCE_ENV=""
+if [ -n "$TASK_ROLE_ARN" ]; then
+  TASK_ROLE_JSON="
+  \"taskRoleArn\": \"${TASK_ROLE_ARN}\","
+  EVIDENCE_ENV=",
+      {\"name\": \"EVIDENCE_BUCKET\", \"value\": \"${EVIDENCE_BUCKET}\"}"
+fi
+# --- end evidence storage ---
+
 # --- the deploy guard (REQ-594; the protection on plan, revision 2, section 7) ---
 # Before anything changes (the build, the push, the log group and cluster, the task definition, the service): this
 # deploy replaces the running task, which ends any run on it while task protection stays off (until step 6). The
@@ -255,7 +292,7 @@ cat > "$TASKDEF_JSON" <<JSON
   "cpu": "${CPU}",
   "memory": "${MEM}",
   "runtimePlatform": {"cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX"},
-  "executionRoleArn": "${EXEC_ARN}",
+  "executionRoleArn": "${EXEC_ARN}",${TASK_ROLE_JSON}
   "containerDefinitions": [{
     "name": "${PROJECT}",
     "image": "${IMAGE}",
@@ -274,7 +311,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_ENV", "value": "production"},
       {"name": "TESTROBIN_INTERNAL_CIDRS", "value": "${VPC_CIDRS}"},
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
-      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}
+      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}${EVIDENCE_ENV}
     ],
     "secrets": [${SECRETS_JSON}${CONTROL_JSON}${AGENT_SECRETS}
     ],
