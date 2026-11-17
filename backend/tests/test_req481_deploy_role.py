@@ -73,4 +73,3 @@ def test_a_denial_whose_message_carries_the_words_no_such_entity_is_not_absence(
     assert r.returncode == 1 and "evidence: off" not in r.stdout
     assert "user/NoSuchEntity" in r.stderr and "could not tell whether the role" in r.stderr
     assert changed(fake) == set()
-
