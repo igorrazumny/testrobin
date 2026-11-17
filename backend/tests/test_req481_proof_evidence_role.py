@@ -1,0 +1,293 @@
+"""REQ-481 clause 3: deploy/aws/proof-evidence-role.sh proves the app's role with real calls in a disposable task.
+
+The script runs as itself against a stand-in aws. On run-task the stand-in runs the container's own program (the
+text the task definition carries) with sh; inside that task the same stand-in answers as S3 and SSM would for the
+role: only runs/ in its own bucket may be written, read and listed. It answers a failure as the real CLI does
+(nothing on stdout, a blank line before the error, status 254). Faults: FAKE_WIDE lets the role do everything it
+tries; FAKE_NO_LIST takes its listing right away, so a missing object reads denied; FAKE_NO_SSE stores without
+encryption; FAKE_EXIT makes the container fail; FAKE_NEVER_STOPS keeps the task running; FAKE_NO_OTHER leaves the
+account with one bucket; FAKE_PRIOR leaves something of an earlier proof; FAKE_READ_FAIL fails the named reads;
+FAKE_KEEP_TD refuses the task definition's deletion. A call that names another cluster, family or log, or deletes
+an object outside runs/_proof/ and _proof-outside/, is recorded as a violation.
+"""
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "deploy" / "aws" / "proof-evidence-role.sh"
+ACCOUNT = "123456789012"
+BUCKET = f"testrobin-evidence-{ACCOUNT}"
+NAME = "testrobin-evidence-proof"
+
+_FAKE_AWS = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"
+BUCKET = f"testrobin-evidence-{ACCT}"; NAME = "testrobin-evidence-proof"
+def env(name): return os.environ.get(name, "")
+IN_TASK = env("FAKE_IN_TASK")
+with open(os.path.join(D, "task-calls.jsonl" if IN_TASK else "calls.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+P = os.path.join(D, "state.json")
+s = json.load(open(P)) if os.path.exists(P) else {"objects": {}, "tds": {}, "tasks": {}, "logs": False, "seq": 0}
+def save(): json.dump(s, open(P, "w"))
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+def out(v): print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
+def fail(code, op, text="refused"):   # as the CLI: nothing on stdout, a blank line, then the error
+    sys.stderr.write(f"\naws: [ERROR]: An error occurred ({code}) when calling the {op} operation: {text}\n"); sys.exit(254)
+def violation(): open(os.path.join(D, "violation"), "a").write(json.dumps(a) + "\n"); sys.exit(98)
+
+if IN_TASK:   # the calls the container makes with the role
+    wide = env("FAKE_WIDE"); key = arg("--key") or ""; own = arg("--bucket") == BUCKET and key.startswith("runs/")
+    if cmd == "s3api put-object":
+        if not (own or wide): fail("AccessDenied", "PutObject")
+        s["objects"][key] = [{"v": "v1", "body": open(arg("--body")).read(), "sse": "" if env("FAKE_NO_SSE") else "AES256"}]
+        save(); out({"ETag": "\"abc\"", "ServerSideEncryption": "AES256", "VersionId": "v1"})
+    if cmd == "s3api get-object":
+        if not (own or wide): fail("AccessDenied", "GetObject")
+        if key not in s["objects"]:
+            fail("AccessDenied", "GetObject") if env("FAKE_NO_LIST") else fail("NoSuchKey", "GetObject", "The specified key does not exist.")
+        open(a[-1], "w").write(s["objects"][key][-1]["body"]); out({"ContentLength": 1, "ETag": "\"abc\""})
+    if cmd == "s3api head-object":
+        if key not in s["objects"]:
+            fail("403", "HeadObject", "Forbidden") if env("FAKE_NO_LIST") else fail("404", "HeadObject", "Not Found")
+        out({"ContentLength": 1})
+    if cmd == "s3api list-objects-v2":
+        if arg("--bucket") != BUCKET and not wide: fail("AccessDenied", "ListObjectsV2")
+        if env("FAKE_NO_LIST"): fail("AccessDenied", "ListObjectsV2")
+        out("\t".join(k for k in s["objects"] if k.startswith(arg("--prefix") or "")) or "None")
+    if cmd == "s3api delete-object":
+        if not wide: fail("AccessDenied", "DeleteObject")
+        s["objects"].pop(key, None); save(); out({})
+    if cmd == "s3api list-buckets":
+        if not wide: fail("AccessDenied", "ListBuckets")
+        out({"Buckets": []})
+    if cmd == "ssm get-parameter":
+        if not wide: fail("AccessDeniedException", "GetParameter")
+        out({"Parameter": {"Value": "x"}})
+    sys.exit(97)
+
+if cmd in env("FAKE_READ_FAIL").split(","): fail("AccessDenied", "Some", "denied")
+for flag, allowed in (("--cluster", "testrobin"), ("--family", NAME), ("--family-prefix", NAME),
+                      ("--log-group-name", "/ecs/" + NAME), ("--log-group-name-prefix", "/ecs/" + NAME)):
+    if flag in a and arg(flag) != allowed: violation()
+if a[0] == "s3api" and "--bucket" in a and arg("--bucket") != BUCKET: violation()
+if cmd == "sts get-caller-identity": out(ACCT)
+if cmd == "s3api head-bucket":
+    if env("FAKE_NO_BUCKET"): fail("404", "HeadBucket", "Not Found")
+    sys.exit(0)
+if cmd == "iam get-role":
+    if arg("--role-name") == "testrobin-task-role" and env("FAKE_NO_ROLE"): fail("NoSuchEntity", "GetRole")
+    out(f"arn:aws:iam::{ACCT}:role/{arg('--role-name')}")
+if cmd == "elbv2 describe-load-balancers": out("subnet-a\tsubnet-b")
+if cmd == "ec2 describe-security-groups": out("sg-1")
+if cmd == "s3api list-buckets": out("None" if env("FAKE_NO_OTHER") else "some-other-bucket")
+if cmd == "s3api list-object-versions":
+    assert arg("--prefix") in ("runs/_proof/", "_proof-outside/"), a
+    v = [{"Key": k, "VersionId": o["v"]} for k, vs in s["objects"].items() if k.startswith(arg("--prefix")) for o in vs]
+    if not v: sys.exit(0)   # the CLI prints nothing for an empty listing
+    out({"Versions": v})
+if cmd == "s3api delete-object":
+    if not arg("--key").startswith(("runs/_proof/", "_proof-outside/")) or not arg("--version-id"): violation()
+    s["objects"].pop(arg("--key"), None); save(); out({})
+if cmd == "s3api head-object":
+    o = s["objects"].get(arg("--key"))
+    if not o: fail("404", "HeadObject", "Not Found")
+    out(o[-1]["sse"] or "None")
+if cmd == "logs create-log-group": s["logs"] = True; save(); sys.exit(0)
+if cmd == "logs describe-log-groups": out("/ecs/" + NAME if s["logs"] else "")
+if cmd == "logs delete-log-group": s["logs"] = False; save(); sys.exit(0)
+if cmd == "logs get-log-events":
+    path = os.path.join(D, "task.log")
+    out([l for l in open(path).read().splitlines()] if os.path.exists(path) else [])
+if cmd == "ecs list-tasks": out("\t".join(k for k, t in s["tasks"].items() if t == "RUNNING"))
+if cmd == "ecs list-task-definitions": out("\t".join(k for k, st in s["tds"].items() if st == arg("--status")))
+if cmd == "ecs register-task-definition":
+    td = json.load(open(arg("--cli-input-json")[len("file://"):]))
+    json.dump(td, open(os.path.join(D, "taskdef.json"), "w"))
+    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task-definition/{NAME}:1"; s["tds"][arn] = "ACTIVE"; save(); out(arn)
+if cmd == "ecs run-task":
+    td = json.load(open(os.path.join(D, "taskdef.json"))); c = td["containerDefinitions"][0]
+    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task/testrobin/t1"
+    if env("FAKE_NEVER_STOPS"): s["tasks"][arn] = "RUNNING"; save(); out(arn)
+    s["tasks"][arn] = "STOPPED"; save()
+    e = dict(os.environ, FAKE_IN_TASK="1", TMPDIR=D, **{x["name"]: x["value"] for x in c["environment"]})
+    r = subprocess.run(c["entryPoint"] + c["command"], capture_output=True, text=True, env=e, timeout=60)
+    open(os.path.join(D, "task.log"), "w").write(r.stdout)
+    out(arn)
+if cmd == "ecs describe-tasks":
+    if "lastStatus" in arg("--query"): out(s["tasks"][arg("--tasks")])
+    out(env("FAKE_EXIT") or "0")
+if cmd == "ecs stop-task": s["tasks"][arg("--task")] = "STOPPED"; save(); sys.exit(0)
+if cmd == "ecs wait": sys.exit(0)
+if cmd == "ecs deregister-task-definition": s["tds"][arg("--task-definition")] = "INACTIVE"; save(); sys.exit(0)
+if cmd == "ecs delete-task-definitions":
+    if env("FAKE_KEEP_TD"): fail("AccessDenied", "DeleteTaskDefinitions")
+    s["tds"].pop(arg("--task-definitions"), None); save(); sys.exit(0)
+sys.stderr.write("stand-in: unexpected " + " ".join(a) + "\n"); sys.exit(97)
+'''
+
+
+@pytest.fixture
+def fake(tmp_path):
+    folder = tmp_path / "fake"
+    (folder / "bin").mkdir(parents=True)
+    (folder / "bin" / "aws").write_text(_FAKE_AWS)
+    (folder / "bin" / "aws").chmod(0o755)
+    return folder
+
+
+def run(fake, *args, **env):
+    e = dict(os.environ, FAKE_DIR=str(fake), PATH=f"{fake / 'bin'}:{os.environ['PATH']}", PROOF_PAUSE="0",
+             PROOF_LIMIT="3")
+    e.update(env)
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=120)
+
+
+def calls(fake, name="calls.jsonl"):
+    path = fake / name
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def state(fake):
+    return json.loads((fake / "state.json").read_text())
+
+
+def nothing_left(fake):
+    s = state(fake)
+    return not s["tds"] and not s["logs"] and not s["objects"] and "RUNNING" not in s["tasks"].values()
+
+
+def test_the_role_as_set_up_passes_and_everything_is_removed(fake):
+    r = run(fake)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS:" in r.stdout and "NOT AS EXPECTED" not in r.stdout
+    assert "removed everything the proof created (checked)" in r.stdout
+    assert nothing_left(fake) and not (fake / "violation").exists()
+    for case in ("put rc=0", "same rc=0", "missing-get rc=254", "missing-head rc=254", "outside-put rc=254",
+                 "delete rc=254", "buckets rc=254", "ssm rc=254", "other-bucket rc=254"):
+        assert f"CASE {case}" in r.stdout, case
+    assert "encryption (read with this machine's credentials): AES256" in r.stdout
+
+
+def test_the_task_carries_the_apps_role_and_runs_on_regular_capacity(fake):
+    assert run(fake).returncode == 0
+    td = json.loads((fake / "taskdef.json").read_text())
+    assert td["taskRoleArn"].endswith(":role/testrobin-task-role") and td["family"] == NAME
+    assert td["executionRoleArn"].endswith(":role/testrobin-exec-role")
+    started = next(c for c in calls(fake) if c[:2] == ["ecs", "run-task"])
+    assert "capacityProvider=FARGATE,weight=1" in started and "--cluster" in started
+    made = {" ".join(c[:2]) for c in calls(fake)}
+    assert not made & {"iam create-role", "iam put-role-policy", "ecs update-service", "ecs create-service",
+                       "s3api put-object", "s3api put-bucket-policy"}
+
+
+def test_the_containers_calls_name_only_the_proofs_keys(fake):
+    assert run(fake).returncode == 0
+    keys = {c[c.index("--key") + 1] for c in calls(fake, "task-calls.jsonl") if "--key" in c}
+    assert all(k.startswith("runs/_proof/") or k.startswith("_proof-outside/") for k in keys) and len(keys) == 3
+
+
+def test_only_the_proofs_own_versions_are_deleted(fake):
+    assert run(fake).returncode == 0
+    deletes = [c for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
+    assert len(deletes) == 1
+    d = deletes[0]
+    assert d[d.index("--key") + 1].startswith("runs/_proof/") and "--version-id" in d
+    assert "--expected-bucket-owner" in d
+
+
+@pytest.mark.parametrize("fault, named", [
+    ({"FAKE_WIDE": "1"}, ["outside-put: wanted", "delete: wanted", "buckets: wanted", "ssm: wanted",
+                          "other-bucket: wanted", "outside-get: wanted"]),
+    ({"FAKE_NO_LIST": "1"}, ["missing-get: wanted ('rc=254', 'NoSuchKey'), got ('rc=254', 'AccessDenied')",
+                             "missing-head: wanted ('rc=254', '404'), got ('rc=254', '403')", "list: wanted"]),
+    ({"FAKE_NO_SSE": "1"}, ["the stored object's encryption: None"]),
+    ({"FAKE_EXIT": "3"}, ["the container's exit code: 3"]),
+])
+def test_a_role_or_bucket_that_behaves_otherwise_fails_and_says_where(fake, fault, named):
+    r = run(fake, **fault)
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL:" in r.stdout and "PASS:" not in r.stdout
+    for text in named:
+        assert "NOT AS EXPECTED " + text in r.stdout, text
+    assert "removed everything the proof created (checked)" in r.stdout and nothing_left(fake)
+    if "FAKE_WIDE" in fault:   # what the role wrongly wrote outside runs/ was found and removed as well
+        deleted = [c[c.index("--key") + 1] for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
+        assert any(k.startswith("_proof-outside/") for k in deleted)
+
+
+def test_no_other_bucket_is_said_and_that_case_is_not_judged(fake):
+    r = run(fake, FAKE_NO_OTHER="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "none in this account, that case is not tried" in r.stdout and "CASE other-bucket" not in r.stdout
+
+
+def test_a_container_that_says_nothing_fails(fake):
+    (fake / "bin" / "sh").write_text("#!/bin/bash\nexit 0\n")   # the task runs, its program prints nothing
+    (fake / "bin" / "sh").chmod(0o755)
+    r = run(fake)
+    assert r.returncode == 1 and "put: wanted ('rc=0', ''), got no answer" in r.stdout
+    assert "done: wanted" in r.stdout and nothing_left(fake)
+
+
+def test_a_task_that_never_stops_fails_and_is_stopped(fake):
+    r = run(fake, FAKE_NEVER_STOPS="1")
+    assert r.returncode == 1 and "the task did not stop in time (last status: RUNNING)" in r.stderr
+    assert "PASS:" not in r.stdout
+    assert any(c[:2] == ["ecs", "stop-task"] for c in calls(fake)) and nothing_left(fake)
+
+
+@pytest.mark.parametrize("fault, text", [
+    ({"FAKE_NO_BUCKET": "1"}, "the bucket testrobin-evidence-123456789012 cannot be read"),
+    ({"FAKE_NO_ROLE": "1"}, "the role testrobin-task-role cannot be read"),
+])
+def test_without_the_bucket_or_the_role_nothing_is_made(fake, fault, text):
+    r = run(fake, **fault)
+    assert r.returncode == 1 and text in r.stderr and "run make setup-evidence first" in r.stderr
+    made = {" ".join(c[:2]) for c in calls(fake)}
+    assert not made & {"ecs register-task-definition", "ecs run-task", "logs create-log-group"}
+    assert "cleanup" not in r.stdout
+
+
+@pytest.mark.parametrize("read", ["ecs list-tasks", "ecs list-task-definitions", "logs describe-log-groups",
+                                  "s3api list-object-versions"])
+def test_a_start_that_cannot_check_for_an_earlier_proof_makes_and_removes_nothing(fake, read):
+    r = run(fake, FAKE_READ_FAIL=read)
+    assert r.returncode == 1 and "nothing was made or removed" in r.stderr
+    made = {" ".join(c[:2]) for c in calls(fake)}
+    assert not made & {"ecs register-task-definition", "ecs run-task", "logs create-log-group",
+                       "logs delete-log-group", "s3api delete-object", "ecs delete-task-definitions"}
+
+
+def test_an_earlier_proofs_leftovers_stop_the_start_and_cleanup_removes_them(fake):
+    (fake / "state.json").write_text(json.dumps({
+        "objects": {"runs/_proof/old/object": [{"v": "v9", "body": "x", "sse": "AES256"}],
+                    "runs/3f0c/record.json": [{"v": "v1", "body": "a run", "sse": "AES256"}]},
+        "tds": {f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{NAME}:1": "INACTIVE"}, "tasks": {}, "logs": True,
+        "seq": 0}))
+    r = run(fake)
+    assert r.returncode == 1 and "a previous proof left the above behind" in r.stderr
+    assert "objects under runs/_proof/ or _proof-outside/: 1 version(s)" in r.stderr and "log group" in r.stderr
+    assert state(fake)["logs"] and len(state(fake)["objects"]) == 2
+    r = run(fake, "--cleanup")
+    assert r.returncode == 0, r.stdout + r.stderr
+    s = state(fake)
+    assert list(s["objects"]) == ["runs/3f0c/record.json"] and not s["tds"] and not s["logs"]
+    assert not (fake / "violation").exists()
+
+
+def test_something_that_cannot_be_removed_is_named_and_fails(fake):
+    r = run(fake, FAKE_KEEP_TD="1")
+    assert r.returncode == 1
+    assert "LEFT BEHIND: task definitions INACTIVE" in r.stdout
+    assert "make proof-evidence-role ARGS=--cleanup" in r.stdout
+
+
+def test_arguments(fake):
+    assert "unknown argument" in run(fake, "--remove").stderr
+    assert "too many arguments" in run(fake, "--cleanup", "x").stderr
+    assert calls(fake) == []
