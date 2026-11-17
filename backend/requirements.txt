@@ -26,3 +26,7 @@ mcp==1.27.2
 # 2026-11-04); it speaks A2A protocol 1.0. Fits fastapi 0.115.8 as pinned. On
 # Python 3.11 it brings 13 supporting packages (protobuf, google-api-core, google-auth, ...).
 a2a-sdk[http-server]==1.3.0
+# REQ-481: the AWS SDK, for the evidence bucket through the task's own role (approved 2026-11-12). Imported
+# only in backend/evidence_store.py's from_environment(). It brings botocore, s3transfer, jmespath, python-dateutil
+# and six; urllib3 comes with requests already.
+boto3==1.43.127
