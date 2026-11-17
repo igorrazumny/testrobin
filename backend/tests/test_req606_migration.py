@@ -55,7 +55,7 @@ def test_existing_data_and_folders_survive_two_startups(database, state):
     with engine.connect() as c:
         first = c.execute(text("SELECT folder_id FROM test_cases WHERE id='case'")).scalar_one()
         assert first
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "005"
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "006"
     db.init_db()
     with engine.connect() as c:
         assert c.execute(text("SELECT folder_id FROM test_cases WHERE id='case'")).scalar_one() == first
