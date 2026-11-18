@@ -366,7 +366,8 @@ def test_progress_records_alone_never_read_stored_even_after_final_was_refused(w
     assert worker.state(RUN) == "incomplete"
 
 
-def test_drain_gives_back_within_its_limit_while_a_snapshot_is_at_work(worker, store, monkeypatch):   # rule 6
+@pytest.mark.parametrize("call", ["step", "final"])
+def test_a_save_still_taking_its_snapshot_counts_as_open_at_shutdown(worker, store, monkeypatch, call):   # rule 6
     real, entered, go_on = persist.evidence_codec.to_stored, threading.Event(), threading.Event()
 
     def slow(record, sequence, final):
@@ -378,15 +379,66 @@ def test_drain_gives_back_within_its_limit_while_a_snapshot_is_at_work(worker, s
     record = a_record()
     worker.begin(RUN, record, durable=True)
     settle(worker)
-    stepping = threading.Thread(target=worker.step, args=(RUN,))
-    stepping.start()
-    assert entered.wait(5)
+    record.finalize()
+    calling = threading.Thread(target=getattr(worker, call), args=(RUN,))
+    calling.start()
+    assert entered.wait(5)                         # the call was admitted and is inside its snapshot
     started = time.monotonic()
-    assert worker.drain(0.05) == 0                 # nothing is open: the snapshot at work holds none of drain's locks
+    assert worker.drain(0.05) == 1                 # not saved: it counts, and the limit holds
     assert time.monotonic() - started < 0.5
+    assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "not saved before the process stopped"
     go_on.set()
-    stepping.join(5)
+    calling.join(5)
     settle(worker)
+    assert worker.state(RUN) == "incomplete"       # the save that landed afterwards does not turn the mark back
+    assert [c[2] for c in store.calls if c[0] == "record"] == [0, 1]
+
+
+def test_a_call_waiting_for_the_runs_turn_counts_as_open_too(worker, store, monkeypatch):   # admitted, not yet snapshotting
+    real, entered, go_on = persist.evidence_codec.to_stored, threading.Event(), threading.Event()
+
+    def slow(record, sequence, final):
+        if sequence == 1:
+            entered.set()
+            go_on.wait(5)
+        return real(record, sequence, final)
+    monkeypatch.setattr(persist.evidence_codec, "to_stored", slow)
+    other = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    worker.begin(other, a_record(other), durable=True)
+    settle(worker)
+    first = threading.Thread(target=worker.step, args=(RUN,))
+    first.start()
+    assert entered.wait(5)
+    second = threading.Thread(target=worker.step, args=(RUN,))     # waits for the turn the first one holds
+    second.start()
+    time.sleep(0.1)
+    with worker.lock:
+        assert worker.runs[RUN]["open"] == 2 and worker.runs[other]["open"] == 0
+    assert worker.drain(0.05) == 1 and worker.state(other) == "saving"   # one run, and only that one
+    go_on.set()
+    first.join(5), second.join(5)
+    settle(worker)
+    with worker.lock:
+        assert worker.runs[RUN]["open"] == 0
+
+
+def test_calls_that_queue_nothing_close_their_own_count(worker, store):   # rule 6: refused, after final, not durable
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1)
+    record.steps[0].tool_args = {"pair": (1, 2)}
+    worker.step(RUN)                               # refused by the codec
+    record.steps[0].tool_args = None
+    record.finalize()
+    worker.final(RUN)
+    worker.step(RUN)                               # after final: nothing is handed over
+    worker.final(RUN)
+    settle(worker)
+    with worker.lock:
+        assert worker.runs[RUN]["open"] == 0
+    assert worker.drain(0.05) == 0
 
 
 def test_drain_gives_back_within_its_limit_even_when_its_own_lock_is_held(worker):   # the lock is inside the budget

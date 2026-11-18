@@ -21,8 +21,11 @@ The run's own code calls begin, step and final and goes on at once; the worker t
 5. A run reads "stored" only when the store has accepted its final record: the worker saw "written" for the job
    that carried it. A record the store calls superseded means another writer's record is there: that is incomplete
    evidence, never stored.
-6. At shutdown drain() gives back within its limit, the wait for this module's own locks included, and says how
-   many runs still had saves open, whatever their state; those are marked incomplete.
+6. A save is open from the moment its call is admitted (begin, step or final has found the run), through waiting
+   for the run's turn and taking the snapshot, until the worker has finished with it; a call that ends without
+   queuing anything closes its own count. At shutdown drain() gives back within its limit, the wait for this
+   module's own locks included, and says how many runs still had saves open, whatever their state; those are marked
+   incomplete, and a save that lands afterwards does not turn that back.
 
 state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
 """
@@ -62,14 +65,17 @@ class Persister:
                 if not durable or self.store is None:
                     self.runs[run_id] = None
                     return False
-                run = {"record": record, "sequence": -1, "closed": False, "open": 0, "state": "saving", "cause": None,
-                       "pictures": set(), "turn": threading.Lock()}
+                run = {"record": record, "sequence": -1, "closed": False, "open": 1, "state": "saving", "cause": None,
+                       "pictures": set(), "turn": threading.Lock()}   # open 1: record 0's save is admitted (rule 6)
                 run["turn"].acquire()                         # rule 4: record 0 goes first, whoever calls next
                 self.runs[run_id] = run
+            queued = False
             try:
-                self._snapshot(run_id, run, final=False)
+                queued = self._snapshot(run_id, run, final=False)
             finally:
                 run["turn"].release()
+                if not queued:
+                    self._not_queued(run)
             return True
         except Exception as exc:  # noqa: BLE001 - rule 1
             self._incomplete(run_id, cause_of(exc))
@@ -98,20 +104,31 @@ class Persister:
         try:
             with self.lock:
                 run = self.runs.get(run_id)
-            if run is None:                                   # rule 2: not durable, or never begun
-                return
-            with run["turn"]:                                 # rule 4: one call of a run at a time
-                self._snapshot(run_id, run, final)
+                if run is None:                               # rule 2: not durable, or never begun
+                    return
+                run["open"] += 1                              # rule 6: open from here on, before any waiting
+            queued = False
+            try:
+                with run["turn"]:                             # rule 4: one call of a run at a time
+                    queued = self._snapshot(run_id, run, final)
+            finally:
+                if not queued:
+                    self._not_queued(run)
         except Exception as exc:  # noqa: BLE001 - rule 1
             self._incomplete(run_id, cause_of(exc))
 
+    def _not_queued(self, run):
+        """A call that was admitted ends without a job for the worker: it closes its own count (rule 6)."""
+        with self.lock:
+            run["open"] -= 1
+
     def _snapshot(self, run_id, run, final):
-        """With the run's turn held: take the next sequence, snapshot the record and queue the job. A snapshot that
-        fails marks the evidence incomplete here, before the turn is given up (rule 5: no older job can then claim
-        the run is stored)."""
+        """With the run's turn held: take the next sequence, snapshot the record and queue the job; True when a job
+        was queued. A snapshot that fails marks the evidence incomplete here, before the turn is given up (rule 5:
+        no older job can then claim the run is stored)."""
         with self.lock:
             if run["closed"]:
-                return
+                return False
             run["sequence"] += 1
             sequence, record = run["sequence"], run["record"]
             if final:
@@ -121,13 +138,13 @@ class Persister:
             stored, pictures = evidence_codec.to_stored(record, sequence, final)   # rule 3; no lock of the module's dictionary held
         except Exception as exc:  # noqa: BLE001
             self._incomplete(run_id, cause_of(exc))
-            return
+            return False
         with self.lock:
-            run["open"] += 1
-            self.jobs.put((run_id, stored, pictures))
+            self.jobs.put((run_id, stored, pictures))         # its count, taken when the call was admitted, goes with it
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._work, name="evidence-persist", daemon=True)
                 self.thread.start()
+        return True
 
     def _incomplete(self, run_id, said):
         with self.lock:
