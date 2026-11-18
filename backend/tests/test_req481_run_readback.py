@@ -1,0 +1,212 @@
+"""REQ-481 step 2, plan item 8: GET /runs/{id} for a run that is no longer in this process's memory.
+
+The real routes, the real reader (backend/evidence_read.py), the real worker and store over the stand-in S3, and a
+real SQLite table for the runs' rows. The stand-in S3 is the store tests' own (it answers as S3 does)."""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+import backend.db
+from backend import evidence, evidence_persist as persist, evidence_read as reading, evidence_store as es, main, run_sweep
+from backend.db.models import Base, Run, RunStep
+from backend.evidence import EvidenceRecord
+from backend.orchestrator import ExecutionRun, active_runs
+from backend.routes import evidence as routes
+from backend.tests.test_req481_evidence_store import S3
+from backend.tests.test_req481_read_path import PICTURES, url
+
+RUN = "3f0c2d1e-5a6b-4c7d-8e9f-0a1b2c3d4e5f"
+OWNER = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/0123456789abcdef0123456789abcdef#start-1"
+T0 = datetime(2026, 11, 18, 12, 0, 0)
+GONE = {"error": f"Run not found: {RUN}"}
+
+
+@pytest.fixture
+def s3():
+    return S3()
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    engine = create_engine(f"sqlite:///{tmp_path / 'runs.db'}")
+    Base.metadata.create_all(engine)
+    make = sessionmaker(bind=engine)
+    state = {"down": False}
+
+    def get_db():
+        if state["down"]:
+            raise RuntimeError("the database is away")
+        session = make()
+        try:
+            yield session
+        finally:
+            session.close()
+    monkeypatch.setattr(backend.db, "use_db", lambda: True)
+    monkeypatch.setattr(backend.db, "get_db", get_db)
+    session = make()
+    session.down = lambda: state.update(down=True)
+    yield session
+    session.close()
+
+
+@pytest.fixture
+def process(s3, db, monkeypatch):
+    """A process over the same store and database with nothing of any run in memory."""
+    monkeypatch.setattr(evidence, "active_evidence", {})
+    monkeypatch.setattr(persist, "_shared", persist.Persister(es.EvidenceStore("evidence", s3)))
+    reading._kept.clear()
+    active_runs.pop(RUN, None)
+
+    def restart():
+        evidence.active_evidence.clear()
+        monkeypatch.setattr(persist, "_shared", persist.Persister(es.EvidenceStore("evidence", s3)))
+        reading._kept.clear()
+    yield restart
+    active_runs.pop(RUN, None)
+
+
+@pytest.fixture
+def client():
+    return TestClient(main.app)
+
+
+def a_row(db, status="running", summary=None, mark=es.MARK, finished=None, app_id=None):
+    row = Run(id=RUN, org_id="org-1", app_id=app_id, status=status, result_summary=summary, created_at=T0,
+              finished_at=finished, evidence=mark)
+    run_sweep.claim(row, OWNER, T0)
+    db.add(row)
+    db.commit()
+
+
+def a_saved_run(steps=(("passed", ""), ("failed", "")), final=True):
+    """A headless run saved by the real worker: one step per (status, verification method)."""
+    worker = persist.shared()
+    record = EvidenceRecord(RUN, "Sign in works", "api", initiated_by="a@b.example", mode="headless")
+    evidence.active_evidence[RUN] = record
+    worker.begin(RUN, record, durable=True)
+    for number, (status, method) in enumerate(steps, 1):
+        record.add_step_evidence({"step_number": number, "intent": f"step {number}"},
+                                 {"status": status, "verification_method": method, "step_summary": f"saw {number}",
+                                  "error": "boom" if status == "error" else None, "started_at": 100.0 + number,
+                                  "finished_at": 101.0 + number,
+                                  "evidence": {"capture_semantics": 2, "actions": 1, "before_screenshot": url(PICTURES[0]),
+                                               "after_screenshot": url(PICTURES[1])}})
+        worker.step(RUN)
+    if final:
+        record.finalize()
+        worker.final(RUN)
+    assert worker.drain(5) == 0
+    return record
+
+
+def test_a_finished_run_reads_after_a_restart_in_the_shape_the_page_knows(process, client, db, s3):
+    record = a_saved_run()
+    a_row(db, "completed", {"passed": 1, "failed": 1, "skipped": 0, "errors": 0, "total": 2}, finished=T0 + timedelta(seconds=90), app_id="app-1")
+    process()
+    got = client.get(f"/runs/{RUN}").json()
+    assert set(got) == set(ExecutionRun(RUN, "s", []).to_dict())             # every key the page reads live, no other
+    assert got["run_id"] == RUN and got["status"] == "completed" and got["title"] == "Sign in works"
+    assert got["headless"] is True and got["app_id"] == "app-1" and got["warnings"] == [] and got["status_message"] is None
+    assert got["total_steps"] == 2 and got["current_step"] == 2
+    assert got["summary"] == {"passed": 1, "failed": 1, "skipped": 0, "errors": 0, "total": 2}
+    assert [(r["step_number"], r["status"], r["result_data"]["step_summary"]) for r in got["results"]] == [(1, "passed", "saw 1"), (2, "failed", "saw 2")]
+    assert set(got["results"][0]) == {"step_number", "status", "action_sent", "result_data", "started_at", "finished_at", "retries", "error"}
+    assert (got["results"][0]["started_at"], got["results"][0]["finished_at"]) == (101.0, 102.0)
+    assert got["started_at"] == record.created_at                              # the record's own start, as live
+    assert got["finished_at"] == (T0 + timedelta(seconds=90)).replace(tzinfo=timezone.utc).timestamp()
+    assert "screenshot" not in str(got)                                      # pictures are the evidence routes' to give
+
+
+def test_the_times_of_a_row_are_read_as_utc(process, client, db):
+    a_row(db, "completed", {"total": 0}, mark=None, finished=T0 + timedelta(seconds=90))
+    got = client.get(f"/runs/{RUN}").json()
+    noon = datetime(2026, 11, 18, 12, 0, 0, tzinfo=timezone.utc).timestamp()   # whatever zone this machine is in
+    assert got["started_at"] == noon and got["finished_at"] == noon + 90
+
+
+def test_a_run_cut_off_reads_running_until_it_is_marked_and_then_failed_with_the_reason(process, client, db):
+    a_saved_run(steps=(("passed", ""),), final=False)                        # one step saved, then the process ended
+    a_row(db)
+    process()
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["status"] == "running" and got["status_message"] is None and [r["status"] for r in got["results"]] == ["passed"]
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["status"] == "failed" and got["status_message"] == run_sweep.MESSAGE == "TestRobin stopped during the run"
+    assert [r["status"] for r in got["results"]] == ["passed"] and got["finished_at"] is not None
+    assert got["summary"] == {"passed": 1, "failed": 0, "skipped": 0, "errors": 0, "total": 1}
+
+
+def test_a_step_that_ended_in_an_error_keeps_its_method_and_error(process, client, db):
+    a_saved_run(steps=(("error", "ai_error"),))
+    a_row(db, "failed", {"passed": 0, "failed": 0, "skipped": 0, "errors": 1, "total": 3, "status_message": "it broke"})
+    process()
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["status_message"] == "it broke" and got["total_steps"] == 3 and got["current_step"] == 1
+    assert got["results"][0]["error"] == "boom" and got["results"][0]["result_data"]["verification_method"] == "ai_error"
+
+
+def test_a_run_with_nothing_stored_reads_its_step_rows(process, client, db):
+    a_row(db, "completed", {"passed": 1, "failed": 1, "skipped": 0, "errors": 0, "total": 2}, mark=None)   # from before
+    db.add_all([RunStep(run_id=RUN, step_order=2, action_type="click", status="failed", result={"status": "failed", "error": "no button"}),
+                RunStep(run_id=RUN, step_order=1, action_type="click", status="passed", result={"status": "passed"})])
+    db.commit()
+    got = client.get(f"/runs/{RUN}").json()
+    assert [(r["step_number"], r["status"], r["error"]) for r in got["results"]] == [(1, "passed", None), (2, "failed", "no button")]
+    assert got["results"][1]["result_data"] == {"status": "failed", "error": "no button"}
+    assert got["status"] == "completed" and got["title"] == "" and got["headless"] is False
+
+
+def test_a_kept_run_whose_evidence_was_not_saved_reads_its_row_with_no_steps(process, client, db):
+    a_row(db, "completed", {"passed": 2, "failed": 0, "skipped": 0, "errors": 0, "total": 2})
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["status"] == "completed" and got["results"] == [] and got["summary"]["passed"] == 2 and got["current_step"] == 0
+
+
+@pytest.mark.parametrize("run_id", [RUN, "not-a-run", "x" * 36])
+def test_a_run_no_row_knows_is_not_found_as_before(process, client, db, s3, run_id):
+    assert client.get(f"/runs/{run_id}").json().get("error", "").startswith("Run not found: ")
+    assert s3.calls == []
+
+
+def test_a_run_with_a_stored_record_and_no_row_is_not_found(process, client, db):
+    a_saved_run()
+    process()
+    assert client.get(f"/runs/{RUN}").json() == GONE
+
+
+def test_a_database_that_cannot_be_asked_is_unavailable_never_a_missing_run(process, client, db):
+    a_saved_run()
+    a_row(db, "completed")
+    process()
+    db.down()
+    r = client.get(f"/runs/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
+
+
+@pytest.mark.parametrize("what", ["record.json", "images/"])
+def test_a_store_that_cannot_be_read_is_unavailable_never_a_run_without_steps(process, client, db, s3, what):
+    a_saved_run()
+    a_row(db, "completed")
+    process()
+    s3.fault("get", "AccessDenied", what)
+    r = client.get(f"/runs/{RUN}")
+    assert r.status_code == 500 and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
+    assert client.get(f"/runs/{RUN}").json()["status"] == "completed"       # and it reads once the store answers
+
+
+def test_a_run_in_memory_is_answered_from_memory_and_nothing_else_is_asked(process, client, db, s3):
+    a_row(db, "failed")
+    live = ExecutionRun(RUN, "session", [{"step_number": 1}], title="Live")
+    active_runs[RUN] = live
+    db.down()
+    assert client.get(f"/runs/{RUN}").json() == live.to_dict() and s3.calls == []
+
+
+def test_a_process_that_keeps_nothing_still_reads_the_row(process, client, db, monkeypatch):
+    monkeypatch.setattr(persist, "_shared", persist.Persister(None))
+    a_row(db, "completed", {"total": 1}, mark=None)
+    assert client.get(f"/runs/{RUN}").json()["status"] == "completed"

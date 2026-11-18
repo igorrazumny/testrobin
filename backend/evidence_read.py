@@ -30,10 +30,18 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
   its final record: what was not saved by then will not be;
 - not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
   that means is decided elsewhere (plan item 7).
+
+run() gives what the run page reads (the shape of backend/orchestrator.py's ExecutionRun.to_dict) for a run that
+is not in memory (plan item 8). The row decides the status: "running" until its owner ends it or the sweep marks
+it interrupted (backend/run_sweep.py), then what was written, with the reason as status_message. The steps come
+from the stored record (final or not), or, where nothing is stored, from the run's step rows; with neither there
+are none, and the page words such a run by its own rules. A run with no row is nobody's here, as before. The
+run's warnings (REQ-586) are not stored anywhere yet and read as none.
 """
 import logging
 import threading
 from collections import OrderedDict
+from datetime import timezone
 
 from backend import evidence_codec, evidence_persist, evidence_store
 
@@ -164,3 +172,75 @@ def report(run_id, render, live=None):
     except evidence_store.Unavailable as exc:
         logger.error("REQ-481 the report of run %s could not be stored: %s", run_id, evidence_persist.cause_of(exc))
         return Found("saving")
+
+
+def row_of(run_id):
+    """The database's row for the run with its step rows, as a dict; None when there is no row or no database.
+    Raises when the database cannot be asked."""
+    from backend.db import get_db, use_db
+    if not use_db():
+        return None
+    from backend.db.models import Run, RunStep
+    db = next(get_db())
+    try:
+        row = db.query(Run.status, Run.result_summary, Run.app_id, Run.created_at, Run.finished_at).filter(Run.id == run_id).first()
+        if row is None:
+            return None
+        steps = db.query(RunStep.step_order, RunStep.status, RunStep.result).filter(RunStep.run_id == run_id).order_by(RunStep.step_order).all()
+    finally:
+        db.close()
+    return {"status": row[0], "summary": row[1] if isinstance(row[1], dict) else {}, "app_id": row[2],
+            "created_at": row[3], "finished_at": row[4], "steps": [tuple(s) for s in steps]}
+
+
+def _epoch(moment):
+    """A row's time (stored without a zone, in UTC) as the seconds the run page counts in; None stays None."""
+    if moment is None:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+
+
+_WORDS = {"passed": ("done", "passed"), "failed": ("failed", "element_not_found"),
+          "skipped": ("skipped", "pending", "not_run"), "errors": ("error",)}
+
+
+def run(run_id):
+    """What the run page reads for a run that is not in memory: "run" with the dictionary in `data`; "unknown"
+    when no row knows the run; "unavailable" when the database or the store could not be asked."""
+    try:
+        evidence_store.EvidenceStore.prefix(run_id)
+    except (ValueError, AttributeError, TypeError):
+        return Found("unknown")
+    try:
+        row = row_of(run_id)
+    except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
+        return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
+    if row is None:
+        return Found("unknown")
+    found = find(run_id)
+    if found.state == "unavailable":
+        return found
+    record = found.record if found.state == "stored" else None
+    if record is not None:
+        results = [{"step_number": s.step_number, "status": s.actual_status, "action_sent": None,
+                    "result_data": {"status": s.actual_status, "verification_method": s.verification_method,
+                                    "step_summary": s.step_summary, "error": s.error},
+                    "started_at": s.started_at, "finished_at": s.finished_at, "retries": 0, "error": s.error}
+                   for s in record.steps]
+    else:
+        results = [{"step_number": order, "status": status, "action_sent": None, "result_data": result,
+                    "started_at": None, "finished_at": None, "retries": 0,
+                    "error": result.get("error") if isinstance(result, dict) else None}
+                   for order, status, result in row["steps"]]
+    kept = row["summary"]
+    summary = {word: kept.get(word, sum(1 for r in results if str(r["status"]).lower() in statuses))
+               for word, statuses in _WORDS.items()}
+    summary["total"] = kept.get("total", len(results))
+    return Found("run", data={
+        "run_id": run_id, "session_id": "", "status": row["status"], "total_steps": summary["total"],
+        "current_step": len(results),
+        "started_at": record.created_at if record is not None else _epoch(row["created_at"]),
+        "finished_at": _epoch(row["finished_at"]), "status_message": kept.get("status_message"),
+        "next_check_at": None, "app_id": row["app_id"] or "", "title": record.title if record is not None else "",
+        "results": results, "warnings": [], "headless": record is not None and record.mode == "headless",
+        "summary": summary})

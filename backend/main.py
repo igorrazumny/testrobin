@@ -1239,8 +1239,9 @@ def list_runs(app_id: str = None, authorization: str = Header(None)):
 def get_run(run_id: str):
     """Get the status and results of an execution run."""
     run = active_runs.get(run_id)
-    if not run:
-        return {"error": f"Run not found: {run_id}"}
+    if not run:   # REQ-481: after a restart the run's row and its stored record answer (backend/evidence_read.py)
+        from backend.routes.evidence import stored_run
+        return stored_run(run_id)
     return run.to_dict()
 
 
