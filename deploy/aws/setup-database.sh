@@ -292,6 +292,13 @@ if [ "$c" = 0 ]; then
   if [ "$w" = 1 ]; then MEMBERS=none; else MEMBERS="${WRITER}:writer:in-sync"; fi
   [ "$shape" = "$(wanted cluster)" ] || die "the cluster ${CLUSTER} exists and is not as this setup makes it; nothing was changed: ${shape} (wanted: $(wanted cluster))"
   unset MEMBERS
+  # The same holds for whose key encrypts it and for its writer: checked here, before anything is changed, and again
+  # after the setup.
+  k=$(key_manager) || die "the cluster's storage key could not be asked about; nothing was changed: $(cause "$WORK/read.err")"
+  [ "$k" = AWS ] || die "the cluster ${CLUSTER} exists and its storage key is not AWS's own (managed by: ${k}); nothing was changed"
+  if [ "$w" = 0 ]; then
+    [ "$(found writer)" = "$(wanted writer)" ] || die "the writer ${WRITER} exists and is not as this setup makes it; nothing was changed: $(found writer)"
+  fi
   if [ "$u" = 0 ]; then
     [ "$p" = 0 ] || die "the cluster ${CLUSTER} was used in production and its admin parameter is missing: its master's phrase is not set anew by this script; nothing was changed"
   fi

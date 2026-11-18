@@ -376,3 +376,44 @@ def test_the_status_says_that_the_parameters_value_is_not_read(aws):
     assert aws.run().returncode == 0
     assert "its value is never read here" in aws.run("--status").stdout
     assert not [c for c in aws.calls("ssm", "get-parameter") if "--with-decryption" in c]
+
+
+# --- The key and the writer are part of "is this cluster this setup's own" --------
+def test_an_existing_cluster_with_a_key_aws_does_not_manage_keeps_its_masters_phrase(aws):
+    before = a_cluster(aws)
+    r = aws.run(FAKE_KEY_MANAGER="CUSTOMER")
+    assert r.returncode != 0 and "managed by: CUSTOMER" in r.stderr and "nothing was changed" in r.stderr
+    assert aws.state == before and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_an_existing_cluster_whose_key_cannot_be_asked_about_keeps_its_masters_phrase(aws):
+    before = a_cluster(aws)
+    r = aws.run(FAKE_READ_FAIL="kms describe-key")
+    assert r.returncode != 0 and "nothing was changed" in r.stderr
+    assert aws.state == before and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+@pytest.mark.parametrize("what, word", [({"DBInstanceClass": "db.r6g.large"}, "class=db.r6g.large"), ({"PubliclyAccessible": True}, "public=True")])
+def test_an_existing_writer_that_is_not_this_setups_keeps_the_masters_phrase(aws, what, word):
+    a_cluster(aws)
+    s = aws.state
+    s["writer"] = {"DBInstanceClass": "db.serverless", "DBClusterIdentifier": "testrobin", "PubliclyAccessible": False,
+                   "Engine": "aurora-postgresql", "EngineVersion": "16.13", "DBInstanceStatus": "available", **what}
+    s["cluster"]["DBClusterMembers"] = [{"DBInstanceIdentifier": "testrobin-1", "IsClusterWriter": True, "DBClusterParameterGroupStatus": "in-sync"}]
+    aws.set(**s)
+    before = aws.state
+    r = aws.run()
+    assert r.returncode != 0 and word in r.stderr and "nothing was changed" in r.stderr
+    assert aws.state == before and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_an_unfinished_run_with_its_own_writer_and_no_parameter_is_finished(aws):   # the control
+    a_cluster(aws)
+    s = aws.state
+    s["writer"] = {"DBInstanceClass": "db.serverless", "DBClusterIdentifier": "testrobin", "PubliclyAccessible": False,
+                   "Engine": "aurora-postgresql", "EngineVersion": "16.13", "DBInstanceStatus": "available"}
+    s["cluster"]["DBClusterMembers"] = [{"DBInstanceIdentifier": "testrobin-1", "IsClusterWriter": True, "DBClusterParameterGroupStatus": "in-sync"}]
+    aws.set(**s)
+    r = aws.run()
+    assert r.returncode == 0, r.stderr
+    assert len(aws.state["phrases"]) == 2 and aws.calls("rds", "create-db-instance") == []
