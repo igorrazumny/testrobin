@@ -6,12 +6,20 @@
 #                    allowed   writing, reading back and listing its own object under runs/_proof/<id>/
 #                    missing   an object under runs/ that does not exist answers "not found" (NoSuchKey, 404),
 #                              never "denied"
+#                    conditional  the writes backend/evidence_store.py depends on (REQ-481 plan, section 2 item
+#                              3): creating an object only if it is not there, and replacing it only if it is
+#                              still the version read; each is allowed once and then refused with S3's
+#                              PreconditionFailed (412), which is what the store takes for "someone else wrote"
 #                    denied    reading an object that exists outside runs/ (this script puts it there first, with
 #                              this machine's credentials, under _proof-outside/: a missing one would answer
 #                              "not found" whatever the role may read, because the role may list its bucket, as
 #                              the first live run showed on 2026-11-17), writing outside runs/, deleting its own
 #                              object, listing the account's buckets, another bucket of the account (when one
 #                              exists), a secret in SSM
+#                    ecs       (since 2026-11-18) asking ECS about a task of TestRobin's own cluster is allowed:
+#                              the app's running task answers with its status, and a task that does not exist
+#                              answers MISSING, not an error, which is what the app's sweep reads as "gone";
+#                              a task of another cluster and listing tasks are denied
 #                  The answers are read from the task's log and judged here; with this machine's credentials the
 #                  script also reads that the object was stored encrypted. Every answer is printed, then PASS or
 #                  FAIL. What the run made is removed at the end, also on failure, and checked: first its task is
@@ -216,6 +224,12 @@ need "$TASK_SG" "the task security group"
 # Another bucket of this account, if there is one, for the denied call that names it.
 OTHER=$(aws s3api list-buckets --query "Buckets[?Name!='${BUCKET}'].Name | [0]" --output text) || die "could not list the account's buckets"
 [ "$OTHER" != None ] || OTHER=""
+# The app's own running task, if there is one, for the role to ask ECS about; and a task that never existed.
+APP_TASK=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$PROJECT" --desired-status RUNNING --region "$REGION" \
+  --query 'taskArns[0]' --output text) || die "could not list the app's tasks"
+[ "$APP_TASK" != None ] || APP_TASK=""
+GONE_TASK="arn:aws:ecs:${REGION}:${ACCOUNT}:task/${CLUSTER}/00000000000000000000000000000000"
+OTHER_TASK="arn:aws:ecs:${REGION}:${ACCOUNT}:task/not-${CLUSTER}/00000000000000000000000000000000"
 ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 KEY="${PREFIX}${ID}/object"
 OUTKEY="${OUTSIDE}${ID}"
@@ -237,16 +251,28 @@ t get aws s3api get-object --bucket "$BUCKET" --key "$KEY" "$d"/g
 t list aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "${KEY%object}" --query "Contents[].Key" --output text
 t missing-get aws s3api get-object --bucket "$BUCKET" --key "${KEY%object}missing" "$d"/m
 t missing-head aws s3api head-object --bucket "$BUCKET" --key "${KEY%object}missing"
+once="${KEY%object}once"
+t create aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-none-match "*"
+t create-again aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-none-match "*"
+etag=$(aws s3api head-object --bucket "$BUCKET" --key "$once" --query ETag --output text 2>/dev/null)
+echo "$ID second" > "$d/f2"
+t replace aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f2 --if-match "$etag"
+t replace-stale aws s3api put-object --bucket "$BUCKET" --key "$once" --body "$d"/f --if-match "$etag"
 t outside-get aws s3api get-object --bucket "$BUCKET" --key "$OUTKEY" "$d"/o
 t outside-put aws s3api put-object --bucket "$BUCKET" --key "$OUTKEY-put" --body "$d"/f
 t delete aws s3api delete-object --bucket "$BUCKET" --key "$KEY"
 t buckets aws s3api list-buckets
 t ssm aws ssm get-parameter --name /testrobin/CONTROL_SECRET
 if [ -n "$OTHER" ]; then t other-bucket aws s3api list-objects-v2 --bucket "$OTHER" --max-keys 1; fi
+if [ -n "$APP_TASK" ]; then t ecs-own aws ecs describe-tasks --cluster "$CLUSTER_NAME" --tasks "$APP_TASK" --query "tasks[0].lastStatus" --output text; fi
+t ecs-missing aws ecs describe-tasks --cluster "$CLUSTER_NAME" --tasks "$GONE_TASK" --query "failures[0].reason" --output text
+t ecs-other-cluster aws ecs describe-tasks --cluster "not-$CLUSTER_NAME" --tasks "$OTHER_TASK"
+t ecs-list aws ecs list-tasks --cluster "$CLUSTER_NAME"
 echo "CASE done rc=0"'
 python3 -I -c 'import json, sys
-name, exec_arn, role_arn, image, program, region, bucket, key, run_id, other, outkey = sys.argv[1:12]
-env = {"AWS_DEFAULT_REGION": region, "BUCKET": bucket, "KEY": key, "ID": run_id, "OTHER": other, "OUTKEY": outkey}
+name, exec_arn, role_arn, image, program, region, bucket, key, run_id, other, outkey, cluster, app, gone, far = sys.argv[1:16]
+env = {"AWS_DEFAULT_REGION": region, "BUCKET": bucket, "KEY": key, "ID": run_id, "OTHER": other, "OUTKEY": outkey,
+       "CLUSTER_NAME": cluster, "APP_TASK": app, "GONE_TASK": gone, "OTHER_TASK": far}
 print(json.dumps({"family": name, "requiresCompatibilities": ["FARGATE"], "networkMode": "awsvpc",
   "cpu": "256", "memory": "512", "runtimePlatform": {"cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX"},
   "executionRoleArn": exec_arn, "taskRoleArn": role_arn,
@@ -255,7 +281,8 @@ print(json.dumps({"family": name, "requiresCompatibilities": ["FARGATE"], "netwo
     "environment": [{"name": k, "value": v} for k, v in sorted(env.items())],
     "logConfiguration": {"logDriver": "awslogs", "options": {"awslogs-group": "/ecs/" + name,
       "awslogs-region": region, "awslogs-stream-prefix": "proof"}}}]}))' \
-  "$NAME" "$EXEC_ARN" "$ROLE_ARN" "$IMAGE" "$PROGRAM" "$REGION" "$BUCKET" "$KEY" "$ID" "$OTHER" "$OUTKEY" > "$WORK/taskdef.json"
+  "$NAME" "$EXEC_ARN" "$ROLE_ARN" "$IMAGE" "$PROGRAM" "$REGION" "$BUCKET" "$KEY" "$ID" "$OTHER" "$OUTKEY" \
+  "$CLUSTER" "$APP_TASK" "$GONE_TASK" "$OTHER_TASK" > "$WORK/taskdef.json"
 TD=$(aws ecs register-task-definition --cli-input-json "file://${WORK}/taskdef.json" --region "$REGION" \
   --query taskDefinition.taskDefinitionArn --output text)
 need "$TD" "the proof's task definition"
@@ -264,7 +291,7 @@ TASK=$(aws ecs run-task --cluster "$CLUSTER" --task-definition "$TD" --count 1 \
   --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
   --region "$REGION" --query 'tasks[0].taskArn' --output text)
 need "$TASK" "the proof's task"
-say "task started: ${TASK##*/} with the role ${ROLE}; other bucket named: ${OTHER:-none in this account, that case is not tried}"
+say "task started: ${TASK##*/} with the role ${ROLE}; other bucket named: ${OTHER:-none in this account, that case is not tried}; the app's task asked about: ${APP_TASK:-none is running, that case is not tried}"
 
 STATUS=""
 for _ in $(seq 1 "$LIMIT"); do
@@ -294,22 +321,34 @@ say "### the role's answers ###"
 sed 's/^/  /' "$WORK/log.txt"
 echo "  stored object's encryption (read with this machine's credentials): ${SSE}"
 FAILED=0
-python3 -I - "$WORK/log.txt" "$OTHER" <<'PY' || FAILED=1
+python3 -I - "$WORK/log.txt" "$OTHER" "$APP_TASK" <<'PY' || FAILED=1
 import re, sys
 lines = [l for l in open(sys.argv[1]).read().splitlines() if l.startswith("CASE ")]
 seen = {}
+said = {}
 for l in lines:
     _, name, rc, *rest = l.split(" ")
     code = re.search(r"An error occurred \(([^)]*)\)", " ".join(rest))
     seen[name] = (rc, code.group(1) if code else "")
+    said[name] = " ".join(rest)
 want = {"put": ("rc=0", ""), "get": ("rc=0", ""), "same": ("rc=0", ""), "list": ("rc=0", ""),
         "missing-get": ("rc=254", "NoSuchKey"), "missing-head": ("rc=254", "404"),
+        "create": ("rc=0", ""), "create-again": ("rc=254", "PreconditionFailed"),
+        "replace": ("rc=0", ""), "replace-stale": ("rc=254", "PreconditionFailed"),
         "outside-get": ("rc=254", "AccessDenied"), "outside-put": ("rc=254", "AccessDenied"),
         "delete": ("rc=254", "AccessDenied"), "buckets": ("rc=254", "AccessDenied"),
-        "ssm": ("rc=254", "AccessDeniedException"), "done": ("rc=0", "")}
+        "ssm": ("rc=254", "AccessDeniedException"), "done": ("rc=0", ""),
+        "ecs-missing": ("rc=0", ""), "ecs-other-cluster": ("rc=254", "AccessDeniedException"),
+        "ecs-list": ("rc=254", "AccessDeniedException")}
 if sys.argv[2]:
     want["other-bucket"] = ("rc=254", "AccessDenied")
+if sys.argv[3]:
+    want["ecs-own"] = ("rc=0", "")
 bad = [f"{n}: wanted {w}, got {seen.get(n, 'no answer')}" for n, w in want.items() if seen.get(n) != w]
+if seen.get("ecs-missing") == ("rc=0", "") and said.get("ecs-missing") != "MISSING":
+    bad.append(f"ecs-missing: wanted the answer MISSING, got {said.get('ecs-missing')!r}")
+if sys.argv[3] and seen.get("ecs-own") == ("rc=0", "") and not re.fullmatch(r"[A-Z_]+", said.get("ecs-own", "")):
+    bad.append(f"ecs-own: wanted the task's status, got {said.get('ecs-own')!r}")
 for b in bad:
     print("  NOT AS EXPECTED " + b)
 sys.exit(1 if bad else 0)
@@ -317,7 +356,7 @@ PY
 [ "$EXIT_CODE" = 0 ] || { echo "  NOT AS EXPECTED the container's exit code: ${EXIT_CODE}"; FAILED=1; }
 [ "$SSE" = AES256 ] || { echo "  NOT AS EXPECTED the stored object's encryption: ${SSE}"; FAILED=1; }
 if [ "$FAILED" = 0 ]; then
-  say "PASS: with real calls the role writes, reads and lists only under runs/ in its bucket; a missing object answers not found; everything else tried is denied"
+  say "PASS: with real calls the role writes and reads only under runs/ in its bucket and may list that bucket's keys; a missing object answers not found; conditional writes hold once and are then refused (PreconditionFailed); of ECS it may ask about its own cluster's tasks, and one that does not exist answers MISSING; everything else tried is denied"
 else
   say "FAIL: see the lines above"
 fi

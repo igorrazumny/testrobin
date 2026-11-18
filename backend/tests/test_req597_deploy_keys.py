@@ -42,7 +42,26 @@ elif cmd == "ssm get-parameter":
 elif cmd == "ssm get-parameters":
     print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
 elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
-elif cmd == "iam get-role": print("arn:aws:iam::123456789012:role/testrobin-exec-role")
+elif cmd == "iam get-role" and arg("--role-name") == "testrobin-task-role":
+    # REQ-481: the app's own role. FAKE_TASK_ROLE: unset or "yes" = it exists, as in the account since 2026-11-16;
+    # "absent" = IAM says there is no such role (as the CLI does: nothing on stdout, a blank line, the error, 254);
+    # "denied" = the read is refused, with a message that names a caller called NoSuchEntity, as a denial may;
+    # "silent" = it fails and says nothing; anything else is printed
+    mode = os.environ.get("FAKE_TASK_ROLE", "yes")
+    if mode == "silent": sys.exit(254)
+    if mode in ("absent", "denied"):
+        text = ("(NoSuchEntity) when calling the GetRole operation: refused" if mode == "absent" else
+                "(AccessDenied) when calling the GetRole operation: User: arn:aws:iam::123456789012:user/NoSuchEntity "
+                "is not authorized to perform: iam:GetRole; An error occurred (NoSuchEntity) when calling the GetRole operation")
+        print(f"\naws: [ERROR]: An error occurred {text}", file=sys.stderr)
+        sys.exit(254)
+    print("arn:aws:iam::123456789012:role/testrobin-task-role" if mode == "yes" else mode)
+elif cmd == "iam get-role": print("arn:aws:iam::123456789012:role/" + arg("--role-name"))
+elif cmd == "s3api head-bucket":   # REQ-481: FAKE_NO_BUCKET = the evidence bucket cannot be read
+    assert arg("--bucket") == "testrobin-evidence-123456789012" and arg("--expected-bucket-owner") == "123456789012", a
+    if os.environ.get("FAKE_NO_BUCKET"):
+        print("\naws: [ERROR]: An error occurred (404) when calling the HeadBucket operation: Not Found", file=sys.stderr)
+        sys.exit(254)
 elif cmd == "ecs register-task-definition":
     with open(arg("--cli-input-json")[len("file://"):]) as src, open(os.path.join(D, "taskdef.json"), "w") as dst:
         dst.write(src.read())

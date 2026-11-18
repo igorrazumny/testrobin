@@ -208,6 +208,8 @@ def evidence_state(record):
 
 
 def outcome(record):
+    if getattr(record, "interrupted", None):  # REQ-481 clause 6: a run cut off by a stop is an execution error,
+        return "EXECUTION ERROR"               # whatever the steps saved before the stop show
     words = [result_word(s) for s in record.steps]
     if not words:  # the run ended before its first step (the browser did not start, for example)
         return "EXECUTION ERROR"
@@ -307,20 +309,30 @@ class TestRobinPDF(FPDF):
         self.cell(0, 5, f"Report {self.rid} - Run {self.record.run_id[:8]} - Page {self.page_no()}/{{nb}}", align="C")
 
 
-def generate_report(record: EvidenceRecord) -> bytes:
-    """Two passes: the first learns the page of every step section for the ledger's page column."""
-    first = _render(record, {})
-    return bytes(_render(record, first.step_pages).output())
+# REQ-481 clause 7: said on the first page of a report whose run's evidence could not all be saved.
+INCOMPLETE_NOTE = ("Evidence incomplete: a save of this run's evidence failed. "
+                   "This report holds what was recorded; steps or pictures may be missing.")
 
 
-def _render(record, step_pages):
+INTERRUPTED_NOTE = ("Evidence incomplete: TestRobin stopped during the run. "
+                    "This report holds the steps saved before it stopped.")
+
+
+def generate_report(record: EvidenceRecord, incomplete: bool = False) -> bytes:
+    """Two passes: the first learns the page of every step section for the ledger's page column. `incomplete`
+    puts REQ-481's note on the first page; without it the document is byte for byte what it always was."""
+    first = _render(record, {}, incomplete)
+    return bytes(_render(record, first.step_pages, incomplete).output())
+
+
+def _render(record, step_pages, incomplete=False):
     pdf = TestRobinPDF(record)
     pdf.step_pages = {}
     pdf.alias_nb_pages()
     pdf.set_auto_page_break(auto=True, margin=22)
     stamp = record.finished_at or record.created_at
     pdf.set_creation_date(datetime.fromtimestamp(float(stamp), timezone.utc))  # the same bytes every time
-    _first_page(pdf, record)
+    _first_page(pdf, record, incomplete)
     _summary_page(pdf, record, step_pages)
     pdf.add_page()
     pdf.start_section("Step evidence")
@@ -359,11 +371,18 @@ def _row(pdf, col_w, label, value, fs=9, lh=6, fill=True, bold_value=False):
     pdf.set_xy(x0, y0 + lh * n)
 
 
-def _first_page(pdf, record):
+def _first_page(pdf, record, incomplete=False):
     """Clause 1: the record, not a title."""
     pdf.add_page()
     pdf.start_section("Execution record")
     _heading(pdf, "Test Execution Evidence Report", 18)
+    if incomplete:
+        pdf.set_font(_F, "B", 10)
+        pdf.set_text_color(*COLOURS[ERROR])
+        pdf.multi_cell(0, 5, INTERRUPTED_NOTE if getattr(record, "interrupted", None) else INCOMPLETE_NOTE,
+                       new_x="LMARGIN", new_y="NEXT")
+        pdf.set_text_color(0, 0, 0)
+        pdf.ln(2)
     demo = (getattr(record, "initiated_by", "") or "").lower() == DEMO_EMAIL
     if demo:
         pdf.set_font(_F, "", 9)
@@ -411,7 +430,9 @@ def _first_page(pdf, record):
     if not record.steps:
         pdf.cell(0, 6, "No step was executed: the run ended before its first step.", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
-    _row(pdf, cw, "Evidence state", evidence_state(record), bold_value=True)
+    # REQ-481 clause 7: one state on the page. A run whose evidence could not all be saved is incomplete,
+    # whatever its pictures show; the test's result above is unchanged by it.
+    _row(pdf, cw, "Evidence state", "incomplete, review required" if incomplete else evidence_state(record), bold_value=True)
     _row(pdf, cw, "Review state", "Review: not recorded in TestRobin")
     pdf.ln(4)
     pdf.set_font(_F, "", 8)

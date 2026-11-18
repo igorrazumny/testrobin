@@ -138,6 +138,17 @@ setup-evidence:
 proof-evidence-role:
 	bash deploy/aws/proof-evidence-role.sh $(ARGS)
 
+# REQ-594 phase 2 step 5 (the database plan, step 2): the database that sleeps, the AWS side only (cluster, writer,
+# security group, the master's parameter). Safe to repeat. ARGS=--status only reads; ARGS=--remove is the way back
+# before the move and refuses once the cluster was used in production.
+setup-database:
+	bash deploy/aws/setup-database.sh $(ARGS)
+
+# REQ-594 phase 2 step 5 (the database plan, step 1): reads what is in TestRobin's database and around it, in one
+# disposable task with read-only sessions; writes nothing, removes what it made. ARGS=--cleanup after an interrupted run.
+db-inventory:
+	bash deploy/aws/db-inventory.sh $(ARGS)
+
 # REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
 # service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
 # changed. ARGS=--cleanup removes what an interrupted run left behind.

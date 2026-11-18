@@ -5,7 +5,10 @@
 #                  bucket owner owns every object, encrypted at rest, versioned, old versions gone after 30 days and
 #                  current objects never (clause 5); each setting is read back. The task role testrobin-task-role,
 #                  the app's first: it may write and read objects under runs/ in that bucket and list that bucket
-#                  (so a missing object answers "not found", never "denied"), and nothing else; read back, then
+#                  (so a missing object answers "not found", never "denied"); and, since 2026-11-18, it may ask
+#                  ECS about tasks of TestRobin's own cluster and nothing else of ECS, so that after a restart the
+#                  app can tell that the task which was running a run has ended (plan section 2 item 7: a run is
+#                  marked interrupted only on evidence of its owner's end). Nothing else; read back, then
 #                  proved with IAM's simulator, allowed and denied. The running app is not changed: the deploy
 #                  gives the task this role in a later change.
 #   --status       only reads: the bucket and each setting, the role.
@@ -42,19 +45,27 @@ BUCKET="${PROJECT}-evidence-${ACCOUNT}"
 BUCKET_ARN="arn:aws:s3:::${BUCKET}"
 
 cause() { grep -m 1 '[^[:space:]]' "$1" | head -c 300; }   # the CLI writes a blank line before every error
+# The service's own code for a failed call, read from where the CLI puts it: "An error occurred (CODE) when calling
+# the OPERATION operation" at the start of the first line with text. The word is not looked for anywhere else in
+# the message, which can carry any text, a caller's ARN included.
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
 
 # Whether something exists: only the service's explicit not-found answer means absent. Any other failed read (denied,
 # throttled, unreachable, a bucket of that name in another account) is unknown, never absence.
 bucket_state() {  # 0 present and this account's, 1 absent, 2 unknown (the cause is printed)
   if aws s3api head-bucket --bucket "$BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" \
       >/dev/null 2>"$WORK/read.err"; then return 0; fi
-  if grep -q '(404)' "$WORK/read.err"; then return 1; fi
+  if error_code_is "$WORK/read.err" 404 HeadBucket; then return 1; fi
   echo "could not tell whether the bucket ${BUCKET} exists and is this account's: $(cause "$WORK/read.err")" >&2
   return 2
 }
 role_state() {  # 0 present, 1 absent, 2 unknown
   if aws iam get-role --role-name "$ROLE" >/dev/null 2>"$WORK/read.err"; then return 0; fi
-  if grep -q NoSuchEntity "$WORK/read.err"; then return 1; fi
+  if error_code_is "$WORK/read.err" NoSuchEntity GetRole; then return 1; fi
   echo "could not tell whether the role ${ROLE} exists: $(cause "$WORK/read.err")" >&2
   return 2
 }
@@ -97,7 +108,7 @@ if [ "$ACTION" = status ]; then
          if GOT=$(setting "$s"); then
            [ "$GOT" = "$(wanted "$s")" ] && echo "$(printf '%-14s' "${s}:") as set up" \
              || echo "$(printf '%-14s' "${s}:") NOT as set up (${GOT:-nothing}); run make setup-evidence"
-         elif grep -q -e 'NoSuch[A-Za-z]*Configuration' -e OwnershipControlsNotFoundError "$WORK/read.err"; then
+         elif error_code_is "$WORK/read.err" 'NoSuch[A-Za-z]*Configuration|OwnershipControlsNotFoundError' '[A-Za-z]+'; then
            echo "$(printf '%-14s' "${s}:") NOT as set up (none); run make setup-evidence"   # AWS's explicit word for none
          else
            echo "$(printf '%-14s' "${s}:") unreadable ($(cause "$WORK/read.err"))"
@@ -119,7 +130,7 @@ if [ "$ACTION" = remove ]; then
   rc=0; role_state || rc=$?
   case "$rc" in
     0) aws iam delete-role-policy --role-name "$ROLE" --policy-name "$ROLE" 2>"$WORK/read.err" \
-         || grep -q NoSuchEntity "$WORK/read.err" || die "could not remove the role's policy: $(cause "$WORK/read.err")"
+         || error_code_is "$WORK/read.err" NoSuchEntity DeleteRolePolicy || die "could not remove the role's policy: $(cause "$WORK/read.err")"
        aws iam delete-role --role-name "$ROLE" || die "the role ${ROLE} could not be removed (a task definition that names it keeps working only while it exists)"
        echo "role removed" ;;
     1) echo "role: none" ;;
@@ -167,7 +178,9 @@ cat > "$WORK/policy.json" <<JSON
 {"Version": "2012-10-17", "Statement": [
   {"Sid": "OwnRunObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"],
    "Resource": "${BUCKET_ARN}/runs/*"},
-  {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "${BUCKET_ARN}"}]}
+  {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "${BUCKET_ARN}"},
+  {"Sid": "IsARunsOwnerStillThere", "Effect": "Allow", "Action": "ecs:DescribeTasks",
+   "Resource": "arn:aws:ecs:${REGION}:${ACCOUNT}:task/${PROJECT}/*"}]}
 JSON
 same() { python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$1" "$2"; }
 rc=0; role_state || rc=$?
@@ -208,6 +221,7 @@ decide() {  # $1 action, $2 resource; prints the decision
 allows() { local d; d=$(decide "$@") || return 1; [ "$d" = allowed ]; }
 denies() { local d; d=$(decide "$@") || return 1; [ "$d" = implicitDeny ] || [ "$d" = explicitDeny ]; }
 OTHER="arn:aws:s3:::not-${BUCKET}"
+OWN_TASK="arn:aws:ecs:${REGION}:${ACCOUNT}:task/${PROJECT}/0123456789abcdef0123456789abcdef"
 proved=no
 for _ in $(seq 1 "$TRIES"); do
   if allows s3:PutObject "${BUCKET_ARN}/runs/r1/record.json" \
@@ -222,11 +236,17 @@ for _ in $(seq 1 "$TRIES"); do
      && denies s3:ListAllMyBuckets '*' \
      && denies s3:PutBucketPolicy "$BUCKET_ARN" \
      && denies s3:DeleteBucket "$BUCKET_ARN" \
-     && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}/DATABASE_URL"; then
+     && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}/DATABASE_URL" \
+     && allows ecs:DescribeTasks "$OWN_TASK" \
+     && denies ecs:DescribeTasks "arn:aws:ecs:${REGION}:${ACCOUNT}:task/not-${PROJECT}/0123456789abcdef0123456789abcdef" \
+     && denies ecs:StopTask "$OWN_TASK" \
+     && denies ecs:ListTasks '*' \
+     && denies ecs:UpdateService "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${PROJECT}/${PROJECT}" \
+     && denies ecs:RunTask "arn:aws:ecs:${REGION}:${ACCOUNT}:task-definition/${PROJECT}:1"; then
     proved=yes; break
   fi
   sleep "$PAUSE"
 done
-[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own evidence"
-echo "the role writes and reads only runs/ in its bucket and lists only that bucket: proved with IAM's simulator"
+[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own evidence and its own cluster's tasks"
+echo "the role writes and reads only runs/ in its bucket, lists only that bucket, and of ECS may only ask about tasks of the cluster ${PROJECT}: proved with IAM's simulator"
 echo "The app is unchanged: no task has this role yet. Its behaviour with real calls (an existing, a missing and a denied object) is proved live before anything relies on it (plan section 2, item 2)."

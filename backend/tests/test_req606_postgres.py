@@ -50,7 +50,7 @@ def test_postgres_migration_twice_and_old_writer_overlap(postgres, state):
     with engine.connect() as c:
         first = c.execute(text("SELECT folder_id FROM test_cases WHERE id='case'")).scalar_one()
         assert first
-        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "005"
+        assert c.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "006"
     # The old task's SQL still works during rollout and after a code rollback.
     with engine.begin() as c:
         c.execute(text("INSERT INTO test_cases (id,org_id,app_id,title) VALUES ('overlap','org','app','Old task')"))

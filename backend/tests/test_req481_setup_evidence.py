@@ -32,7 +32,9 @@ def arg(flag): return a[a.index(flag) + 1] if flag in a else None
 def fail(code, op, text):   # as the CLI: nothing on stdout, a blank line, then the error
     sys.stderr.write(f"\naws: [ERROR]: An error occurred ({code}) when calling the {op} operation: {text}\n"); sys.exit(254)
 def doc(flag): return json.load(open(arg(flag)[len("file://"):]))
-if cmd in env("FAKE_READ_FAIL").split(","): fail("AccessDenied", "Some", "denied")
+# a refusal whose message carries the very words a missing thing is told by
+if cmd in env("FAKE_READ_FAIL").split(","):
+    fail("AccessDenied", "Some", "denied for user/NoSuchEntity (404) NoSuchLifecycleConfiguration OwnershipControlsNotFoundError")
 s3 = state.setdefault("s3", {})
 def put(name, value):
     if env("FAKE_DROP") != name: s3[name] = value; save()
@@ -154,20 +156,26 @@ def test_the_role_reaches_only_its_own_evidence_and_only_ecs_tasks_of_this_accou
     s = state(fake)
     assert s["policy"]["Statement"] == [
         {"Sid": "OwnRunObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": f"{ARN}/runs/*"},
-        {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": ARN}]
+        {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": ARN},
+        {"Sid": "IsARunsOwnerStillThere", "Effect": "Allow", "Action": "ecs:DescribeTasks",
+         "Resource": f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/*"}]
     trust = s["trust"]["Statement"][0]
     assert trust["Principal"] == {"Service": "ecs-tasks.amazonaws.com"}
     assert trust["Condition"] == {"StringEquals": {"aws:SourceAccount": ACCOUNT},
                                   "ArnLike": {"aws:SourceArn": f"arn:aws:ecs:us-east-2:{ACCOUNT}:*"}}
     simulated = [json.loads(line) for line in (fake / "simulated.jsonl").read_text().splitlines()]
     allowed = {(a, r) for a, r, d in simulated if d == "allowed"}
+    task = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/0123456789abcdef0123456789abcdef"
     assert allowed == {("s3:PutObject", f"{ARN}/runs/r1/record.json"), ("s3:GetObject", f"{ARN}/runs/r1/record.json"),
-                       ("s3:ListBucket", ARN)}
+                       ("s3:ListBucket", ARN), ("ecs:DescribeTasks", task)}       # of ECS: asking about its own cluster's tasks
     denied = {(a, r) for a, r, d in simulated if d != "allowed"}
     for case in (("s3:PutObject", f"{ARN}/other/r1"), ("s3:DeleteObject", f"{ARN}/runs/r1/record.json"),
                  ("s3:GetObject", f"arn:aws:s3:::not-{BUCKET}/runs/r1/record.json"), ("s3:ListBucket", f"arn:aws:s3:::not-{BUCKET}"),
                  ("s3:ListAllMyBuckets", "*"), ("s3:PutBucketPolicy", ARN), ("s3:DeleteBucket", ARN),
-                 ("ssm:GetParameter", f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/DATABASE_URL")):
+                 ("ssm:GetParameter", f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/DATABASE_URL"),
+                 ("ecs:DescribeTasks", task.replace("task/testrobin/", "task/not-testrobin/")), ("ecs:StopTask", task),
+                 ("ecs:ListTasks", "*"), ("ecs:UpdateService", f"arn:aws:ecs:us-east-2:{ACCOUNT}:service/testrobin/testrobin"),
+                 ("ecs:RunTask", f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/testrobin:1")):
         assert case in denied, case
 
 

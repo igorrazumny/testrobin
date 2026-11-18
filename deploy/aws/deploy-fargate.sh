@@ -142,6 +142,55 @@ if [ "${#missing[@]}" -gt 0 ]; then
 fi
 echo "pre-flight OK"
 
+# --- evidence storage (REQ-481 clause 3; the plan, revision 5, step 1) ---
+# The app's own role and its evidence bucket, made and proved by make setup-evidence and make proof-evidence-role.
+# Read here, before anything changes. Every task gets the role and the bucket's name: the app saves each run's
+# evidence there from its first step (backend/evidence_persist.py), so a task without them would run tests whose
+# reports do not survive it. No role, a failed read, or a role without its bucket stops the deploy with nothing
+# changed. (Until 2026-11-18 IAM's explicit "no such role" meant a deploy without evidence.)
+# The service's own code for a failed call, read from where the CLI puts it: "An error occurred (CODE) when calling
+# the OPERATION operation" at the start of the first line with text. The word is not looked for anywhere else in
+# the message, which can carry any text, a caller's ARN included.
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
+TASK_ROLE_ARN=""
+EVIDENCE_BUCKET=""
+EVIDENCE_ERR="$(mktemp)" || die "mktemp failed"
+if TASK_ROLE_ARN=$(aws iam get-role --role-name "${PROJECT}-task-role" --query 'Role.Arn' --output text 2>"$EVIDENCE_ERR"); then
+  case "$TASK_ROLE_ARN" in
+    "arn:aws:iam::${ACCOUNT}:role/${PROJECT}-task-role") ;;
+    *) rm -f "$EVIDENCE_ERR"; die "the role ${PROJECT}-task-role read as '${TASK_ROLE_ARN}', not this account's role; nothing was changed" ;;
+  esac
+  EVIDENCE_BUCKET="${PROJECT}-evidence-${ACCOUNT}"
+  if ! aws s3api head-bucket --bucket "$EVIDENCE_BUCKET" --expected-bucket-owner "$ACCOUNT" --region "$REGION" \
+      >/dev/null 2>"$EVIDENCE_ERR"; then
+    CAUSE=$(grep -m 1 '[^[:space:]]' "$EVIDENCE_ERR" | head -c 300); rm -f "$EVIDENCE_ERR"
+    die "the role ${PROJECT}-task-role exists but its bucket ${EVIDENCE_BUCKET} cannot be read (${CAUSE}); nothing was changed. See: make setup-evidence ARGS=--status"
+  fi
+  echo "evidence: on (role ${PROJECT}-task-role, bucket ${EVIDENCE_BUCKET})"
+elif error_code_is "$EVIDENCE_ERR" NoSuchEntity GetRole; then
+  rm -f "$EVIDENCE_ERR"
+  die "there is no role ${PROJECT}-task-role, so the app could not keep its runs' evidence (REQ-481); nothing was changed. Make it and its bucket first: make setup-evidence"
+else
+  CAUSE=$(grep -m 1 '[^[:space:]]' "$EVIDENCE_ERR" | head -c 300); rm -f "$EVIDENCE_ERR"
+  die "could not tell whether the role ${PROJECT}-task-role exists (${CAUSE}); nothing was changed"
+fi
+rm -f "$EVIDENCE_ERR"
+[ -n "$TASK_ROLE_ARN" ] && [ -n "$EVIDENCE_BUCKET" ] || die "the evidence role or bucket was not read; nothing was changed"
+TASK_ROLE_JSON="
+  \"taskRoleArn\": \"${TASK_ROLE_ARN}\","
+EVIDENCE_ENV=",
+      {\"name\": \"EVIDENCE_BUCKET\", \"value\": \"${EVIDENCE_BUCKET}\"}"
+# How long ECS waits between asking the container to stop and killing it (its default is 30 s). The app needs, one
+# after the other: 10 s until a stopping server closes open connections (backend/serve.py, GRACEFUL), the runs'
+# own way out (the browser's stop, and up to 30 s for a report's narrative), and 20 s for the evidence worker to
+# store what was handed over (backend/evidence_persist.py, DRAIN_SECONDS). Fargate allows at most 120.
+STOP_TIMEOUT=90
+# --- end evidence storage ---
+
 # --- the deploy guard (REQ-594; the protection on plan, revision 2, section 7) ---
 # Before anything changes (the build, the push, the log group and cluster, the task definition, the service): this
 # deploy replaces the running task, which ends any run on it while task protection stays off (until step 6). The
@@ -255,11 +304,12 @@ cat > "$TASKDEF_JSON" <<JSON
   "cpu": "${CPU}",
   "memory": "${MEM}",
   "runtimePlatform": {"cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX"},
-  "executionRoleArn": "${EXEC_ARN}",
+  "executionRoleArn": "${EXEC_ARN}",${TASK_ROLE_JSON}
   "containerDefinitions": [{
     "name": "${PROJECT}",
     "image": "${IMAGE}",
     "essential": true,
+    "stopTimeout": ${STOP_TIMEOUT},
     "portMappings": [{"containerPort": 8080, "protocol": "tcp"}],
     "environment": [
       {"name": "RUNROBIN_USE_DB", "value": "true"},
@@ -274,7 +324,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_ENV", "value": "production"},
       {"name": "TESTROBIN_INTERNAL_CIDRS", "value": "${VPC_CIDRS}"},
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
-      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}
+      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}${EVIDENCE_ENV}
     ],
     "secrets": [${SECRETS_JSON}${CONTROL_JSON}${AGENT_SECRETS}
     ],

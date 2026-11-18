@@ -4,9 +4,10 @@
 FROM node:20-slim AS jsx-build
 WORKDIR /build
 RUN npm install @babel/cli @babel/core @babel/preset-react @babel/plugin-transform-optional-chaining
-COPY dashboard/app.jsx dashboard/folders.jsx ./
+COPY dashboard/app.jsx dashboard/folders.jsx dashboard/panels.jsx ./
 RUN npx babel app.jsx --presets=@babel/preset-react --plugins=@babel/plugin-transform-optional-chaining -o app.compiled.js
 RUN npx babel folders.jsx --presets=@babel/preset-react --plugins=@babel/plugin-transform-optional-chaining -o folders.compiled.js
+RUN npx babel panels.jsx --presets=@babel/preset-react --plugins=@babel/plugin-transform-optional-chaining -o panels.compiled.js
 
 # Stage 2: Python app
 FROM python:3.11-slim
@@ -28,6 +29,7 @@ COPY backend/ /app/backend/
 COPY dashboard/ /app/dashboard/
 COPY --from=jsx-build /build/app.compiled.js /app/dashboard/app.compiled.js
 COPY --from=jsx-build /build/folders.compiled.js /app/dashboard/folders.compiled.js
+COPY --from=jsx-build /build/panels.compiled.js /app/dashboard/panels.compiled.js
 COPY VERSION /app/
 # REQ-573 (amended 2026-11-07): the evidence report names the version the image was built from. The
 # deploy passes <UTC date>.<short sha of main>, which replaces the repository file's number; without
