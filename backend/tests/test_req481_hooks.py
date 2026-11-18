@@ -500,3 +500,14 @@ def test_an_end_that_could_not_be_written_for_an_unknown_reason_is_not_a_loss(wo
     record.finalize()
     worker.final("run-y", run.status.value)
     assert worker.drain(5) == 0 and store.sealed == ["run-y"]              # its evidence is saved and sealed as usual
+
+
+def test_the_app_hands_the_runs_warnings_over_with_its_final_record(worker, store, engine):   # clause 1a
+    written = []
+    plain = store.write_record
+    store.write_record = lambda run_id, stored: (written.append(dict(stored)), plain(run_id, stored))[1]
+    engine["first"] = lambda run: run.warnings.append({"type": "popup", "text": "A dialog opened."})
+    asyncio.run(start_and_end())
+    assert worker.drain(5) == 0
+    assert written[-1]["final"] is True and written[-1]["warnings"] == [{"type": "popup", "text": "A dialog opened."}]
+    assert written[-1]["ended"] in ("completed", "aborted", "failed") and all("warnings" not in w for w in written[:-1])
