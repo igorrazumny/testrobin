@@ -33,7 +33,8 @@ def free_port():
 
 @pytest.fixture(scope="module")
 def pems(tmp_path_factory):
-    """A test authority, a leaf for app.testrobin.ai signed by it, and the leaf's key: (key, leaf, authority)."""
+    """A test authority, a leaf for app.testrobin.ai signed by it, and the leaf's key: (key, leaf, authority).
+    Signed with SHA-256 by name: LibreSSL's default is SHA-1, which Python 3.13 refuses."""
     if not shutil.which("openssl"):
         pytest.skip("openssl is needed to make a test certificate")
     d = tmp_path_factory.mktemp("pem")
@@ -42,9 +43,9 @@ def pems(tmp_path_factory):
     def openssl(*args):
         subprocess.run(["openssl", *args], check=True, capture_output=True, cwd=d)
 
-    openssl("req", "-x509", *ec, "-keyout", "ca-k.pem", "-out", "ca.pem", "-days", "1", "-subj", "/CN=test authority")
-    openssl("req", *ec, "-keyout", "k.pem", "-out", "leaf.csr", "-subj", "/CN=app.testrobin.ai")
-    openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-k.pem", "-CAcreateserial",
+    openssl("req", "-x509", "-sha256", *ec, "-keyout", "ca-k.pem", "-out", "ca.pem", "-days", "1", "-subj", "/CN=test authority")
+    openssl("req", "-sha256", *ec, "-keyout", "k.pem", "-out", "leaf.csr", "-subj", "/CN=app.testrobin.ai")
+    openssl("x509", "-req", "-sha256", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca-k.pem", "-CAcreateserial",
             "-out", "leaf.pem", "-days", "1")
     return (d / "k.pem").read_text(), (d / "leaf.pem").read_text(), (d / "ca.pem").read_text()
 
