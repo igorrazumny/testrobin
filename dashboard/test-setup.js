@@ -1,4 +1,5 @@
 import './folders.jsx';  // REQ-606: the separate browser script loads before app.compiled.js
+import './panels.jsx';   // the panels moved out of app.jsx: loaded before it, as in the page
 import React from 'react';
 import * as ReactDOMClient from 'react-dom/client';
 import { cleanup } from '@testing-library/react';

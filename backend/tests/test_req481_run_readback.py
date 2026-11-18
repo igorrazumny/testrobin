@@ -11,7 +11,7 @@ from sqlalchemy.orm import sessionmaker
 
 import backend.db
 from backend import evidence, evidence_persist as persist, evidence_read as reading, evidence_store as es, main, run_sweep
-from backend.db.models import Base, Run, RunStep
+from backend.db.models import Base, Organization, Run, RunStep
 from backend.evidence import EvidenceRecord
 from backend.orchestrator import ExecutionRun, active_runs
 from backend.routes import evidence as routes
@@ -328,14 +328,23 @@ def test_an_unsealed_final_record_of_a_run_marked_interrupted_reads_as_the_run_p
     assert client.get(f"/runs/{RUN}").json()["status"] == "failed" and judge.asked == []      # the row had the answer
 
 
-def test_a_sealed_final_record_asks_nobody(process, client, db, s3, owners):
+def test_a_sealed_final_record_asks_its_row_and_never_the_judge(process, client, db, s3, owners):
     judge = owners(RuntimeError("must not be asked"))
     a_saved_run()
     a_row(db, "completed")
     process()
-    db.down()
     page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
     assert "Evidence incomplete" not in page and judge.asked == []
+
+
+def test_a_sealed_final_record_whose_row_cannot_be_read_is_unavailable_until_it_can(process, client, db, s3, owners):
+    owners("gone")
+    a_saved_run()
+    a_row(db, "completed")
+    process()
+    db.down()
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
 
 
 @pytest.mark.parametrize("trouble", ["the database", "the judge"])
@@ -357,3 +366,63 @@ def test_an_unsealed_final_record_with_no_row_or_no_owner_waits(process, client,
     row = Run(id=RUN, org_id="org-1", status="completed", result_summary={}, created_at=T0, evidence=es.MARK)
     db.add(row); db.commit()                                                         # a row nobody claimed
     assert client.get(f"/reports/{RUN}").status_code == 202 and judge.asked == []
+
+
+# --- more cases -----------------------------------------------------------------------------------
+INTERRUPTED = "Evidence incomplete: TestRobin stopped during the run."
+
+
+@pytest.mark.parametrize("beside", ["nothing", "a failed-save mark", "a missing picture", "a seal that landed late"])
+def test_a_row_that_says_interrupted_gives_the_interrupted_report_whatever_the_store_holds_beside_it(process, client, db, s3, owners, beside):
+    judge = owners("gone")
+    if beside == "a failed-save mark":
+        for _ in range(es.ATTEMPTS):
+            s3.fault("put", "AccessDenied", "record.json")              # record 0 fails: every later record carries the mark
+    a_saved_run(steps=(("passed", ""),))
+    s3.faults.clear()
+    final = s3.record()
+    assert final["final"] is True and ("incomplete" in final) == (beside == "a failed-save mark")
+    if beside != "a seal that landed late":
+        s3.objects.pop(f"runs/{RUN}/complete.json", None)
+    if beside == "a missing picture":
+        del s3.objects[next(k for k in s3.objects if "/images/" in k)]
+    a_row(db)
+    process()
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True      # the sweep's mark, as the row holds it
+    assert client.get(f"/runs/{RUN}").json()["status"] == "failed"
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200
+    page = " ".join(pdf_text(r.content).split())
+    assert INTERRUPTED in page and "Outcome: EXECUTION ERROR." in page and "Outcome: PASSED" not in page
+    assert "a save of this run's evidence failed" not in page and "Evidence state complete" not in page
+    assert judge.asked == []                                                # the row had the answer
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content
+
+
+def demo_org(db):
+    from backend.demo import ORG_SLUG
+    db.add(Organization(id="org-demo", name="Demo", slug=ORG_SLUG))
+    db.commit()
+
+
+def test_a_row_the_demo_kept_for_its_caps_is_nobodys_run(process, client, db, s3):   # REQ-612
+    demo_org(db)
+    row = Run(id=RUN, org_id="org-demo", app_id="app-1", status="running", result_summary=None, created_at=T0)
+    db.add(row); db.commit()                                              # as the demo's cleanup leaves it: bare, still "running"
+    assert client.get(f"/runs/{RUN}").json() == GONE                      # as before this change
+    assert s3.calls == []                                                 # and the store is not even asked
+
+
+def test_a_customers_row_in_another_organization_still_reads(process, client, db):   # the control
+    demo_org(db)
+    db.add(Organization(id="org-1", name="Customer", slug="customer")); db.commit()
+    a_row(db, "completed", {"total": 0}, mark=None)
+    assert client.get(f"/runs/{RUN}").json()["status"] == "completed"
+
+
+def test_a_row_whose_organization_is_not_in_the_table_is_not_taken_for_a_demo_row(process, client, db):
+    """A row whose organization is not in the table is no demo row (an old customer row keeps reading); only the demo's
+    own organization, by its fixed slug, is excluded."""
+    a_row(db, "completed", {"total": 0}, mark=None)                       # org-1 has no Organization row here
+    assert client.get(f"/runs/{RUN}").json()["status"] == "completed"

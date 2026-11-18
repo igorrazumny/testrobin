@@ -40,6 +40,10 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    it: backend/evidence_read.py decides from the store alone, never from this process's memory. A seal whose own answer is lost leaves this worker reading incomplete while the store may hold
    it; readers go by the store.
 
+9. A run taken from this process (backend/run_sweep.py rule 7) is abandoned here: abandon() closes it, nothing
+   more is handed over for it, what is still queued is not stored, and no seal is written. Its evidence is what
+   the store held when it was taken.
+
 state(run_id) says what this process knows of its own saves of the run: None (not durable), "saving", "stored"
 or "incomplete". Whether a run's evidence is complete is the store's to say (rule 8): a report, and anything else
 shown to a user, goes by the seal, not by this.
@@ -128,7 +132,7 @@ class Persister:
                     self.runs[run_id] = None
                     return False
                 run = {"record": record, "sequence": -1, "closed": False, "open": 1, "state": "saving", "cause": None,
-                       "pictures": set(), "pending": {}, "turn": threading.Lock()}
+                       "pictures": set(), "pending": {}, "turn": threading.Lock(), "abandoned": False, "ended": None}
                 # open 1: record 0's save is admitted (rule 6); pictures: stored; pending: held, not stored yet (rule 7)
                 run["turn"].acquire()                         # rule 4: record 0 goes first, whoever calls next
                 self.runs[run_id] = run
@@ -150,9 +154,33 @@ class Persister:
         """A step's evidence was added to the record: save the record as it is now."""
         self._hand_over(run_id, final=False)
 
-    def final(self, run_id):
-        """The record is complete (finalized, its narrative settled): save it as the final record."""
+    def final(self, run_id, ended=None):
+        """The record is complete (finalized, its narrative settled): save it as the final record. `ended` is the
+        run's own terminal status; the final record carries it, so that a row that missed its end can be given it
+        (backend/run_sweep.py rule 6)."""
+        try:
+            with self.lock:
+                run = self.runs.get(run_id)
+                if run is not None:
+                    run["ended"] = ended
+        except Exception:  # noqa: BLE001 - rule 1
+            pass
         self._hand_over(run_id, final=True)
+
+    def abandon(self, run_id, said="the run was taken from this process"):
+        """Rule 9. Never raises."""
+        try:
+            with self.lock:
+                run = self.runs.get(run_id)
+                if run is None:
+                    return
+                run["abandoned"], run["closed"], run["record"] = True, True, None
+                if run["state"] != "incomplete":
+                    run["state"], run["cause"] = "incomplete", said
+                self._let_go(run)
+            logger.error("REQ-481 evidence of run %s is abandoned: %s", run_id, said)
+        except Exception:  # noqa: BLE001 - rule 1
+            pass
 
     def state(self, run_id):
         with self.lock:
@@ -216,6 +244,8 @@ class Persister:
                 run["record"] = None                          # and the record in memory is let go
         try:
             stored, pictures = evidence_codec.to_stored(record, sequence, final)   # rule 3; no lock of the module's dictionary held
+            if final and run["ended"]:
+                stored = dict(stored, ended=run["ended"])
         except Exception as exc:  # noqa: BLE001
             self._incomplete(run_id, cause_of(exc))
             return False
@@ -248,6 +278,8 @@ class Persister:
             try:
                 for name in names:
                     with self.lock:
+                        if run["abandoned"]:
+                            raise RuntimeError("abandoned")   # rule 9: nothing more of this run is stored
                         if name in run["pictures"]:
                             continue
                         data = run["pending"][name]           # held since the call that first carried it (rule 7)
@@ -256,6 +288,8 @@ class Persister:
                         run["pictures"].add(name)
                         run["pending"].pop(name, None)
                 with self.lock:                               # rule 1, kept where a restart can read it: a record
+                    if run["abandoned"]:
+                        raise RuntimeError("abandoned")       # rule 9
                     said = run["cause"] if run["state"] == "incomplete" else None   # written after a failed save says so
                 if said is not None:
                     stored = dict(stored, incomplete=said)
