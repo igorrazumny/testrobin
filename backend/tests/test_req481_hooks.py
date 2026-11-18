@@ -72,6 +72,24 @@ def store():
 
 
 @pytest.fixture
+def logged():
+    """What the app's logger wrote, read with a handler of its own: that logger does not pass its lines on, so
+    pytest's caplog sees them only while nothing has imported the app."""
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, entry):
+            lines.append(entry)
+    log, handler = logging.getLogger("testrobin"), Keep(level=logging.DEBUG)
+    before = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.DEBUG)
+    yield lines
+    log.removeHandler(handler)
+    log.setLevel(before)
+
+
+@pytest.fixture
 def worker(store, monkeypatch):
     """The process's worker for this test, with the stand-in store; the app finds it through shared()."""
     made = persist.Persister(store)
@@ -159,7 +177,7 @@ def test_a_demo_visitors_run_is_never_handed_to_the_store_whatever_happens_to_th
     assert store.calls == [] and worker.state(run_id) is None
 
 
-def test_a_store_that_refuses_everything_changes_nothing_of_the_run(worker, store, engine, caplog):
+def test_a_store_that_refuses_everything_changes_nothing_of_the_run(worker, store, engine, logged):
     async def go(refuse):
         store.refuse = refuse
         run_id, answer = await start()
@@ -168,11 +186,10 @@ def test_a_store_that_refuses_everything_changes_nothing_of_the_run(worker, stor
 
     _, good_answer, good_record, good_status = asyncio.run(go(False))
     assert worker.drain(5) == 0
-    with caplog.at_level(logging.ERROR, logger="testrobin"):
-        run_id, answer, record, status = asyncio.run(go(True))
-        assert worker.drain(5) == 0
+    run_id, answer, record, status = asyncio.run(go(True))
+    assert worker.drain(5) == 0
     assert worker.state(run_id) == "incomplete"
-    assert any("REQ-481" in r.message and run_id in r.getMessage() for r in caplog.records)
+    assert any("REQ-481" in r.getMessage() and run_id in r.getMessage() and r.levelno == logging.ERROR for r in logged)
     assert status == good_status and set(answer) == set(good_answer) and answer["status"] == good_answer["status"]
     same = ("overall_status", "passed", "failed", "total_steps")
     assert {k: record.get(k) for k in same} == {k: good_record.get(k) for k in same}
@@ -208,7 +225,9 @@ def test_a_run_that_is_cancelled_still_hands_over_its_final_record(worker, store
     assert final[0][5] not in ("", "running", None)             # finalized before it was handed over
 
 
-def test_the_runs_row_carries_the_mark_only_when_its_evidence_is_kept(worker, store, engine, monkeypatch):
+@pytest.fixture
+def rows(monkeypatch):
+    """Database mode with a session that keeps what is added: the runs' rows by id, and the steps' rows."""
     added = []
 
     class Session:
@@ -228,27 +247,48 @@ def test_the_runs_row_carries_the_mark_only_when_its_evidence_is_kept(worker, st
     monkeypatch.setattr(db, "get_db", lambda: iter([Session()]))
     monkeypatch.setattr(applications, "get_application", lambda s, org, app_id: None)
     monkeypatch.setattr(audit, "log_action", lambda *a, **k: None)
-    monkeypatch.setattr(m, "_mirror_run_status_to_db", lambda run, db_run_id: None)
+    mirrored = []
+    monkeypatch.setattr(m, "_mirror_run_status_to_db", lambda run, db_run_id: mirrored.append(db_run_id))
+    return types.SimpleNamespace(runs=lambda: {row.id: row for row in added if hasattr(row, "evidence")},
+                                 steps=lambda: [row.run_id for row in added if hasattr(row, "step_order")],
+                                 mirrored=mirrored)
 
-    async def go(visitor):
-        token = dv.CURRENT.set(visitor) if visitor else None
-        try:
-            run_id, _ = await start(app_id="app-1")
-        finally:
-            if token:
-                dv.CURRENT.reset(token)
-        await ended()
-        return run_id
 
+async def start_and_end(visitor=None, **more):
+    token = dv.CURRENT.set(visitor) if visitor else None
+    try:
+        run_id, _ = await start(**more)
+    finally:
+        if token:
+            dv.CURRENT.reset(token)
+    await ended()
+    return run_id
+
+
+def test_every_kept_run_has_its_row_with_the_mark_from_its_creation(worker, store, engine, rows):
     visitor = dv.register()
     try:
-        kept, demo = asyncio.run(go(None)), asyncio.run(go(visitor))
+        of_an_app = asyncio.run(start_and_end(app_id="app-1"))
+        of_an_agent = asyncio.run(start_and_end())                  # as MCP and A2A start a run: no application, no test case
+        demo_of_an_app = asyncio.run(start_and_end(visitor, app_id="app-1"))
+        demo_alone = asyncio.run(start_and_end(visitor))
     finally:
         dv.reset()
     assert worker.drain(5) == 0
-    rows = {row.id: row for row in added if hasattr(row, "evidence")}
-    assert rows[kept].evidence == "durable-v1" == evidence_store.MARK
-    assert rows[demo].evidence is None
+    made = rows.runs()
+    assert made[of_an_app].evidence == "durable-v1" == evidence_store.MARK
+    assert made[of_an_agent].evidence == "durable-v1" and made[of_an_agent].org_id == USER.org_id
+    assert made[demo_of_an_app].evidence is None and demo_alone not in made      # a visitor's run is never marked
+    assert worker.state(of_an_agent) == "stored" and of_an_agent in rows.mirrored   # its row gets its end like any other
+    # Steps go to the database as before REQ-481: for a run of an application or test case, not for an agent's.
+    assert set(rows.steps()) == {of_an_app}
+
+
+def test_a_kept_run_whose_saves_all_fail_still_has_its_marked_row(worker, store, engine, rows):   # told apart after a restart
+    store.refuse = True
+    run_id = asyncio.run(start_and_end())
+    assert worker.drain(5) == 0 and worker.state(run_id) == "incomplete" and store.calls == []
+    assert rows.runs()[run_id].evidence == "durable-v1"
 
 
 def test_without_a_bucket_named_no_run_is_kept_and_the_row_carries_no_mark(engine, monkeypatch):
@@ -265,21 +305,21 @@ async def _start_and_end():
     return run_id
 
 
-def test_a_named_bucket_whose_store_cannot_be_made_keeps_the_run_and_reads_incomplete(engine, monkeypatch, caplog):
+def test_a_named_bucket_whose_store_cannot_be_made_keeps_the_run_and_reads_incomplete(engine, monkeypatch, logged):
     def broken(*a, **k):
         raise RuntimeError("no region, sentinel-text")
     monkeypatch.setenv("EVIDENCE_BUCKET", "a-bucket")
     monkeypatch.setattr(persist, "_shared", None)
     monkeypatch.setattr(evidence_store, "from_environment", broken)
-    with caplog.at_level(logging.ERROR, logger="testrobin"):
-        run_id = asyncio.run(_start_and_end())
-        assert persist.shared().drain(5) == 0
+    run_id = asyncio.run(_start_and_end())
+    assert persist.shared().drain(5) == 0
     assert persist.shared().state(run_id) == "incomplete"         # kept, and it says so: never "not kept"
     assert engine["runs"][run_id].status.value not in ("running", "pending")
-    assert "sentinel-text" not in caplog.text and "could not be made" in caplog.text
+    text = "\n".join(r.getMessage() for r in logged)
+    assert "sentinel-text" not in text and "could not be made" in text
 
 
-def test_a_batch_runs_children_are_begun_and_finalized(worker, store, monkeypatch):
+def test_a_batch_runs_children_are_not_kept(worker, store, monkeypatch):   # this route records no step and makes no row
     async def execute_run(run, send, queue):
         return None
 
@@ -315,7 +355,7 @@ def test_a_batch_runs_children_are_begun_and_finalized(worker, store, monkeypatc
         return answer
     answer = asyncio.run(go())
     assert answer["status"] == "started" and worker.drain(5) == 0
-    assert [c[2:5] for c in store.calls] == [(0, False, 0), (1, True, 0)]
+    assert store.calls == [] and all(run is None for run in worker.runs.values())
 
 
 # --- the wait at shutdown (backend/serve.py) --------------------------------------------------------------------------
@@ -333,12 +373,11 @@ class Draining:
     (2, logging.ERROR, "2 run(s) still had evidence to save"),
     (None, logging.ERROR, "could not be told"),               # unknown is said as unknown, never as all saved
 ])
-def test_the_process_waits_for_the_worker_last_and_says_what_it_was_told(caplog, answer, level, words):
+def test_the_process_waits_for_the_worker_last_and_says_what_it_was_told(logged, answer, level, words):
     worker = Draining(answer)
-    with caplog.at_level(logging.INFO, logger="testrobin"):
-        assert serve.save_evidence_before_exit(worker) == answer
+    assert serve.save_evidence_before_exit(worker) == answer
     assert worker.calls == 1
-    said = [r for r in caplog.records if "REQ-481" in r.getMessage()]
+    said = [r for r in logged if "REQ-481" in r.getMessage()]
     assert len(said) == 1 and said[0].levelno == level and words in said[0].getMessage()
 
 
@@ -355,6 +394,30 @@ def test_main_waits_for_the_evidence_after_the_servers_and_their_tasks_have_ende
     monkeypatch.setattr(serve, "save_evidence_before_exit", lambda: order.append("evidence"))
     serve.main()
     assert order == ["served", "evidence"]
+
+
+@pytest.mark.parametrize("the_wait", ["works", "fails too"])
+def test_main_waits_for_the_evidence_also_when_a_listener_ends_with_an_error(monkeypatch, the_wait, logged):
+    order = []
+    import backend.db_wait as db_wait
+    monkeypatch.setattr(serve, "tls_files", lambda: None)
+    monkeypatch.setattr(db_wait, "wait_for_database", lambda: None)
+    monkeypatch.setattr(serve, "listeners", lambda app, tls: [])
+
+    async def run(servers):
+        order.append("served")
+        raise RuntimeError("the listener broke")
+
+    def wait():
+        order.append("evidence")
+        if the_wait == "fails too":
+            raise ValueError("the wait broke")
+    monkeypatch.setattr(serve, "run", run)
+    monkeypatch.setattr(serve, "save_evidence_before_exit", wait)
+    with pytest.raises(RuntimeError, match="the listener broke"):      # what ended the servers is what the process ends with
+        serve.main()
+    assert order == ["served", "evidence"]
+    assert (the_wait == "fails too") == any("the wait for the evidence at shutdown failed" in r.getMessage() for r in logged)
 
 
 def test_a_stopping_server_closes_open_connections_after_a_bounded_wait():

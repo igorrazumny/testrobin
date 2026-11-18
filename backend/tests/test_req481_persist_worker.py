@@ -75,6 +75,22 @@ def settle(worker):
     assert worker.drain(5) == 0
 
 
+@pytest.fixture
+def logged():
+    """What the app's logger wrote, read with a handler of its own (that logger does not pass its lines on once the
+    app has been imported, so pytest's own capture then sees nothing)."""
+    import logging
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, entry):
+            lines.append(entry.getMessage())
+    log, handler = logging.getLogger("testrobin"), Keep()
+    log.addHandler(handler)
+    yield lines
+    log.removeHandler(handler)
+
+
 def test_a_durable_run_is_saved_in_order_record_zero_each_step_then_the_final_record(worker, store):
     record = a_record()
     assert worker.begin(RUN, record, durable=True) is True
@@ -166,7 +182,7 @@ def test_a_picture_is_stored_once_per_run_and_before_the_record_that_names_it(wo
 
 
 @pytest.mark.parametrize("what", ["image", "record"])
-def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker, store, what, caplog):   # rule 1, clause 7
+def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker, store, what, logged):   # rule 1, clause 7
     record = a_record()
     worker.begin(RUN, record, durable=True)
     settle(worker)
@@ -179,7 +195,7 @@ def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker
     assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "Refused (SlowDown)"
     assert record.overall_status != "pending" and len(record.steps) == 1     # the run and its record are untouched
     assert store.calls[-1] == ("record", RUN, 2, True, 1)                    # later saves are still tried
-    assert "sentinel-text" not in caplog.text and "incomplete" in caplog.text
+    assert "sentinel-text" not in "\n".join(logged) and any("incomplete" in line for line in logged)
 
 
 def test_incomplete_stays_incomplete(worker, store):

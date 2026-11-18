@@ -931,8 +931,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
         if result.result_data and result.result_data.get("hitl_intervention"):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
-        # Persist RunStep to DB for ALCOA+ audit trail
-        if db_run_id and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
+        # Persist RunStep to DB for ALCOA+ audit trail (as before REQ-481: only for a run of an application or test case)
+        if db_run_id and steps_in_db and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
             try:
                 from backend.db import use_db, get_db
                 if use_db():
@@ -973,9 +973,12 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
         except Exception as e:
             logger.warning("WebSocket send failed (run %s): %s", run_id, e)
 
-    # Persist run to DB if DB mode active (must happen before async task)
+    # Persist run to DB if DB mode active (must happen before async task). REQ-481: every kept run has its row,
+    # with the mark, from its creation: also a run with no application or test case (an agent's start through MCP
+    # or A2A), so that after a restart a run whose evidence could not be saved is told from one nobody knows.
     db_run_id = None
-    if req.app_id or req.test_case_id:
+    steps_in_db = bool(req.app_id or req.test_case_id)
+    if steps_in_db or durable:
         from backend.db import use_db, get_db
         if use_db():
             if user:
@@ -1146,15 +1149,13 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
                                     config_id=execution_config.config_id(), testrobin_version=APP_VERSION,
                                     app_url=req.app_url or "")
             record.browser = "the user's browser (TestRobin extension)"
-            active_evidence[child_id] = record
-            evidence_persist.shared().begin(child_id, record, durable=not demo_visitors.owner(child_id))  # REQ-481
+            active_evidence[child_id] = record  # REQ-481: not kept. This route records no step and makes no row
             try:
                 await execute_run(run, _safe_send, queue)
             except Exception as e:
                 logger.warning("Batch child %s failed: %s", child_id, e)
             finally:
                 record.finalize()
-                evidence_persist.shared().final(child_id)  # REQ-481
             save_trace(run.to_dict())
 
         await _safe_send({"type": "batch_complete", "batch_id": batch_id,
