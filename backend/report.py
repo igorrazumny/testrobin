@@ -383,7 +383,10 @@ def _first_page(pdf, record, incomplete=False):
         pdf.set_text_color(*COLOURS[ERROR])
         note = INTERRUPTED_NOTE if getattr(record, "interrupted", None) else INCOMPLETE_NOTE
         if getattr(record, "unsaved_steps", None):   # clause 7a: say how many steps are not in this report
-            note += " {} of the run's {} steps were not saved.".format(*record.unsaved_steps)
+            missing, counted = record.unsaved_steps
+            note += (" How many steps the run had is not recorded." if counted is None
+                     else " The run counted {} steps and {} are saved here.".format(counted, len(record.steps)) if not missing
+                     else " {} of the run's {} steps were not saved.".format(missing, counted))
         pdf.multi_cell(0, 5, note, new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
         pdf.ln(2)

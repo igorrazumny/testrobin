@@ -351,14 +351,17 @@ ENDED = ("completed", "aborted")
 def _ended_unsaved(record, row):
     """Clause 7a: the copy the report is made from for a run whose row says it ended (completed or aborted) while
     only a record that is not final is stored, once the process that ran it is confirmed gone; None until then
-    (and for any other row). When fewer steps are stored than the row counted, the copy says how many are missing:
-    the report then cannot state the outcome from its evidence (backend/report.py)."""
+    (and for any other row). When the stored steps are not exactly as many as the row counted, or the row's counts
+    are not recorded, the copy says so: the report then cannot state the outcome from its evidence
+    (backend/report.py). As many stored as counted is the only case in which the saved steps' own outcome stands."""
     if row is None or row["status"] not in ENDED or _writer_ended(row) != "gone":
         return None
     record = copy.deepcopy(record)
     record.finalize()
     record.finished_at = _epoch(row["finished_at"]) or record.finished_at
-    counted = sum(int(row["summary"].get(word) or 0) for word in ("passed", "failed", "skipped", "errors"))
-    if counted > len(record.steps):
-        record.unsaved_steps = (counted - len(record.steps), counted)
+    counts = [row["summary"].get(word) for word in ("passed", "failed", "skipped", "errors")]
+    if not all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts):
+        record.unsaved_steps = (None, None)        # how many steps the run had is not recorded: nothing can be said
+    elif sum(counts) != len(record.steps):         # fewer stored than counted, or more: the two do not agree
+        record.unsaved_steps = (max(sum(counts) - len(record.steps), 0), sum(counts))
     return record

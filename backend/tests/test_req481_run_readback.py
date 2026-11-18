@@ -535,3 +535,18 @@ def test_a_run_without_warnings_and_a_run_with_no_final_record_show_none(process
     a_row(db)
     process()
     assert client.get(f"/runs/{RUN}").json()["warnings"] == [] and "warnings" not in s3.record()
+
+
+@pytest.mark.parametrize("summary, words", [
+    ({}, "How many steps the run had is not recorded."),
+    ({"passed": "1", "failed": 0, "skipped": 0, "errors": 0}, "How many steps the run had is not recorded."),
+    ({"passed": 0, "failed": 0, "skipped": 0, "errors": 0}, "The run counted 0 steps and 1 are saved here."),
+])
+def test_a_count_that_is_not_recorded_or_does_not_agree_is_inconclusive_never_taken_as_complete(process, client, db, s3, owners, summary, words):
+    owners("gone")
+    a_saved_run(steps=(("passed", ""),), final=False)
+    a_row(db, "completed", summary, finished=T0 + timedelta(seconds=90))
+    process()
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert SAVE_FAILED + " " + words in page and "Outcome: INCONCLUSIVE." in page and "Outcome: PASSED" not in page
+    assert "Passed" in page                                                # the saved step keeps its own result
