@@ -8,6 +8,12 @@
 #   ROLE_HOST            the cluster's writer endpoint as the operator's script read it from AWS
 #   ROLE_WRITER          the writer's own name, as the server itself must give it
 #   ROLE_TRIES, ROLE_PAUSE  how often the first connection is tried while the cluster resumes, and the pause
+#   ROLE_CALL_S          the longest one call of the client may take, whatever the server does (150)
+#   ROLE_DEADLINE        the longest the whole program runs (480): it ends by itself, with or without an operator
+# The application's credential never reaches the server as text: the client hashes it before any statement names it
+# (psql's \password), so no statement log can hold it, and it is on no command line.
+# Every session carries a statement and a lock bound, every call of the client a bound of its own, and the program a
+# deadline: a server that stalls, a held lock or a lost operator cannot keep the task, and the cluster, awake.
 # Every line it prints begins with "ROLE "; the last one is "ROLE done rc=<n>". No credential and no address is
 # printed: a failure is reported as one of a fixed list of causes, or with PostgreSQL's own message with any
 # address replaced.
@@ -15,7 +21,12 @@ set -u
 umask 077
 d=$(mktemp -d) || { echo "ROLE done rc=1"; exit 1; }
 say() { echo "ROLE $*"; }
-stop() { say "STOPPED: $*"; say "done rc=1"; rm -rf "$d"; exit 1; }
+granted=0
+deadline=${ROLE_DEADLINE:-480}
+( sleep "$deadline"; kill -TERM $$ ) >/dev/null 2>&1 &     # the program's own end, whoever started it
+watch=$!
+trap 'kill "$watch" 2>/dev/null; rm -rf "$d"' EXIT
+stop() { say "STOPPED: $*"; say "done rc=1"; exit 1; }
 clean() { sed -E 's/"[^" ]*\.amazonaws\.com"/"(the database)"/g; s/\(([0-9]{1,3}\.){3}[0-9]{1,3}\)/(address)/g; s#postgres(ql)?(\+[a-z0-9]+)?://[^ ]*#(address)#g' "$1" | head -n 5 | tr '\n' ' '; }
 
 # --- step 1: both strings, before any connection -------------------------------------------------------------------
@@ -49,17 +60,39 @@ unset ADMIN_URL NEXT_URL
 plain "$a_phrase" && plain "$n_phrase" || stop "a string's credential has a character the setup's generator never makes"
 say "strings: both name this cluster's writer endpoint, port 5432; the application's names ${ROLE_NAME} and ${ROLE_DB}; no option"
 
+command -v timeout >/dev/null || stop "this image has no timeout program: no call could be bounded, so none is made"
 export PGCONNECT_TIMEOUT=20 PGAPPNAME=testrobin-db-role PGSSLMODE=require
+call_s=${ROLE_CALL_S:-150}
+bounds="-c statement_timeout=120000 -c lock_timeout=5000"   # on every session, before its first statement
 [ -z "${ROLE_NO_TLS:-}" ] || export PGSSLMODE=disable       # the tests' local server has no certificate
-readonly_on="-c default_transaction_read_only=on -c statement_timeout=120000 -c lock_timeout=5000"
+readonly_on="-c default_transaction_read_only=on $bounds"
 as_master() { export PGHOST=$a_host PGPORT=$a_port PGUSER=$a_user PGPASSWORD=$a_phrase PGDATABASE=$1; }
 as_app() { export PGHOST=$n_host PGPORT=$n_port PGUSER=$n_user PGPASSWORD=$n_phrase PGDATABASE=$n_db; }
 # One statement or script from stdin, with the names as psql variables; its rows on stdout, its errors in $d/err.
-q() { psql -X -w -q -A -t -F '|' -v ON_ERROR_STOP=1 -v r="$ROLE_NAME" -v d="$ROLE_DB" "$@" 2>"$d/err"; }
+# A call that does not end within its bound is ended (timeout's status 124) and reads as a failure of that call.
+q() {
+  timeout "$call_s" psql -X -w -q -A -t -F '|' -v ON_ERROR_STOP=1 -v r="$ROLE_NAME" -v d="$ROLE_DB" "$@" 2>"$d/err"
+  rc=$?
+  [ "$rc" != 124 ] || echo "no answer from the server within ${call_s} s" >"$d/err"
+  return "$rc"
+}
 ask() { q "$@" || stop "a read failed: $(clean "$d/err")"; }
 
 # --- step 2: the master's connection, through the cluster's resume ---------------------------------------------------
+export PGOPTIONS="$bounds"
 [ "$MODE" = check ] && export PGOPTIONS="$readonly_on"
+# The deadline: the program says so, takes its own grant away if one is out, and ends. The shell acts on it once the
+# client's running call has returned, which its own bound sees to.
+on_deadline() {
+  say "STOPPED: the task's own deadline of ${deadline} s was reached"
+  if [ "$granted" = 1 ]; then
+    as_master postgres
+    if echo 'revoke :"r" from current_user;' | q; then say "the master's right to act as the role was taken away again"
+    else say "the master's right to act as the role could NOT be taken away: the next run does it, and --check fails until then"; fi
+  fi
+  say "done rc=1"; exit 1
+}
+trap on_deadline TERM
 as_master postgres
 began=$(date +%s); try=0; tries=${ROLE_TRIES:-12}
 while :; do
@@ -128,15 +161,26 @@ if [ "$MODE" = check ]; then
 fi
 if [ "$MODE" = apply ]; then
   # --- step 5: the role, by the rights the cluster's master has (it is not a superuser) ------------------------------
+  # The credential is set by psql's own \password: the client hashes it (as the server's password_encryption says)
+  # and only the hash is in the statement. It is read from this shell's pipe, never from a command line. A role
+  # that exists without a credential cannot log in, so making it first opens nothing.
+  set_credential() {
+    printf '%s\n%s\n' "$n_phrase" "$n_phrase" | timeout "$call_s" psql -X -w -q -v ON_ERROR_STOP=1 -c "\\password \"${ROLE_NAME}\"" >/dev/null 2>"$d/err"
+    rc=$?
+    [ "$rc" != 124 ] || echo "no answer from the server within ${call_s} s" >"$d/err"
+    return "$rc"
+  }
   if [ -z "$found_role" ]; then
-    q -v p="$n_phrase" <<'SQL' || stop "the role could not be made: $(clean "$d/err")"
-create role :"r" login password :'p';
+    q <<'SQL' || stop "the role could not be made: $(clean "$d/err")"
+create role :"r" login;
 SQL
+    set_credential || stop "the role was made and its credential could not be set (run this again): $(clean "$d/err")"
     say "role: made (login, the application's credential; every other attribute PostgreSQL's default)"
   else
-    q -v p="$n_phrase" <<'SQL' || stop "the role could not be set: $(clean "$d/err")"
-alter role :"r" login nocreaterole nocreatedb password :'p';
+    q <<'SQL' || stop "the role could not be set: $(clean "$d/err")"
+alter role :"r" login nocreaterole nocreatedb;
 SQL
+    set_credential || stop "the role's credential could not be set: $(clean "$d/err")"
     say "role: set (login, no creating of roles or databases, the application's credential)"
   fi
   # --- step 6: the database; no transaction joins it to step 5 (step 7) ----------------------------------------------
@@ -148,6 +192,7 @@ SQL
     if create; then
       say "database: made by the master as it is"
     elif grep -q -F 'must be able to SET ROLE' "$d/err"; then
+      granted=1
       q <<'SQL' || stop "the master could not be given the right to act as the role: $(clean "$d/err")"
 grant :"r" to current_user with set true, inherit false;
 SQL
@@ -156,6 +201,7 @@ SQL
       q <<'SQL' || stop "the master's right to act as the role could NOT be taken away again: $(clean "$d/err")"
 revoke :"r" from current_user;
 SQL
+      granted=0
       [ "$made" = 1 ] || stop "the database could not be made: $(clean "$d/create.err")"
       say "database: made; the master was given the right to act as the role for that statement, and it was taken away again"
     else
@@ -210,5 +256,4 @@ bad=""
 [ -z "$bad" ] || stop "NOT as the plan says:${bad}"
 say "as the plan says (section 14): the role, its database, and nothing more"
 say "done rc=0"
-rm -rf "$d"
 exit 0

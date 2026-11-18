@@ -295,7 +295,8 @@ def program(tmp_path, **change):
     bin_dir.mkdir(exist_ok=True)
     (bin_dir / "psql").write_text(f"#!/bin/sh\necho reached >> {tmp_path}/psql-reached\nexit 2\n")
     (bin_dir / "psql").chmod(0o755)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "ROLE_TRIES": "1", "ROLE_PAUSE": "0", **GOOD, **change}
+    tools = os.path.dirname(shutil.which("timeout") or "/usr/bin/timeout")       # GNU timeout: in the task's image; coreutils here
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin:{tools}", "ROLE_TRIES": "1", "ROLE_PAUSE": "0", **GOOD, **change}
     env = {k: v for k, v in env.items() if v is not None}
     r = subprocess.run(["sh", str(PROGRAM)], capture_output=True, text=True, env=env, timeout=60)
     return r, (tmp_path / "psql-reached").exists()
@@ -326,6 +327,14 @@ def test_a_string_that_does_not_name_exactly_the_intended_target_stops_before_an
     assert "Phrase" not in r.stdout + r.stderr
 
 
+def test_without_a_timeout_program_no_call_is_made(tmp_path):
+    r, reached = program(tmp_path, PATH=f"{tmp_path / 'bin'}:/usr/bin:/bin") if not os.path.exists("/usr/bin/timeout") else (None, None)
+    if r is None:
+        pytest.skip("this machine has /usr/bin/timeout")
+    assert r.returncode == 1 and "this image has no timeout program" in r.stdout and not reached
+
+
+@pytest.mark.skipif(not shutil.which("timeout"), reason="GNU timeout (in the task's image; coreutils on a developer's machine)")
 def test_good_strings_pass_step_one_in_both_spellings_and_then_the_connection_is_tried(tmp_path):
     for scheme in ("postgresql://", "postgresql+psycopg2://", "postgres://"):
         r, reached = program(tmp_path, NEXT_URL=scheme + GOOD["NEXT_URL"].split("://", 1)[1])
@@ -346,7 +355,9 @@ def server():
     docker = lambda *a, **k: subprocess.run(["docker", *a], capture_output=True, text=True, timeout=k.get("timeout", 300), input=k.get("input"))  # noqa: E731
     assert docker("network", "create", tag).returncode == 0
     try:
-        assert docker("run", "-d", "--rm", "--name", tag, "--network", tag, "-e", "POSTGRES_PASSWORD=superPhrase", IMAGE).returncode == 0
+        # every statement is logged, the successful ones too: what the tests then look for in the server's log
+        assert docker("run", "-d", "--rm", "--name", tag, "--network", tag, "-e", "POSTGRES_PASSWORD=superPhrase", IMAGE,
+                      "postgres", "-c", "log_statement=all").returncode == 0
         for _ in range(60):
             if docker("exec", tag, "psql", "-U", "postgres", "-c", "select 1").returncode == 0:
                 break
@@ -367,6 +378,8 @@ def server():
             return docker("run", "--rm", "--network", tag, "-v", f"{PROGRAM}:/task.sh:ro", *flags, IMAGE, "sh", "/task.sh")
         task.login = lambda phrase: docker("run", "--rm", "--network", tag, "-e", f"PGPASSWORD={phrase}", IMAGE,    # over the network,
                                            "psql", "-h", tag, "-U", "runrobin", "-d", "postgres", "-c", "select 1")   # as the task connects
+        task.server_log = lambda: (lambda r: r.stdout + r.stderr)(docker("logs", tag))
+        task.exec = lambda *a, **k: docker("exec", *a[:0], "-i", tag, *a, **k)
         yield task, sql
     finally:
         docker("rm", "-f", tag)
@@ -470,3 +483,81 @@ def test_a_grant_left_by_an_interrupted_run_never_passes_check_and_the_next_run_
     assert r.returncode == 0 and "roles that may act as it 0" in r.stdout and DONE in r.stdout
     assert task("check").returncode == 0
     assert task(phrase="appPhrase-3").returncode == 0 and connects(task, "appPhrase-3")    # the creator's admin option is still there
+
+
+# --- The credential never reaches the server as text ---------------------------------------
+@needs_docker
+def test_the_credential_is_in_no_statement_the_server_logs_made_set_or_refused(server):
+    task, sql = server
+    assert task(phrase="firstPhrase-AAA111").returncode == 0                       # made
+    assert task(phrase="secondPhrase-BBB222").returncode == 0                      # set again
+    log = task.server_log()
+    assert "create role" in log.lower() and "alter" in log.lower()                 # the statements are in the log,
+    assert "firstPhrase-AAA111" not in log and "secondPhrase-BBB222" not in log    # the credential is not,
+    assert "SCRAM-SHA-256$" in log                                                 # only what the client made of it
+    assert connects(task, "secondPhrase-BBB222") and not connects(task, "firstPhrase-AAA111")
+
+
+@needs_docker
+def test_a_refused_change_leaves_no_credential_in_the_servers_log_either(server):
+    task, sql = server
+    # an otherwise fitting role that another administrator made: this master may not alter it
+    assert sql("create role runrobin login;").returncode == 0
+    r = task(phrase="refusedPhrase-CCC333")
+    assert r.returncode == 1 and "the role could not be set" in r.stdout and "refusedPhrase" not in r.stdout + r.stderr
+    assert "refusedPhrase-CCC333" not in task.server_log()
+    assert sql("set role testrobin_admin; select 1;").returncode == 0
+    assert sql("grant runrobin to testrobin_admin with admin option;").returncode == 0     # now it may alter it; the credential's own statement can still fail
+    assert sql("alter role testrobin_admin nocreaterole;").returncode == 0
+    r = task(phrase="refusedPhrase-DDD444")
+    assert r.returncode == 1 and "refusedPhrase" not in r.stdout + r.stderr
+    assert "refusedPhrase-DDD444" not in task.server_log()
+
+
+# --- the task ends by itself: a held lock, a server that does not answer, a lost operator ------------------------------
+@needs_docker
+def test_a_held_lock_ends_the_statement_and_the_run_says_so(server):
+    import threading
+    import time
+    task, sql = server
+    assert task().returncode == 0
+    holder = threading.Thread(target=lambda: sql("begin; alter role runrobin nocreatedb; select pg_sleep(25); commit;"))
+    holder.start()
+    time.sleep(2)
+    began = time.monotonic()
+    r = task(phrase="lockedPhrase-EEE555")
+    took = time.monotonic() - began
+    holder.join()
+    assert r.returncode == 1 and "the role could not be set" in r.stdout and "lock timeout" in r.stdout, r.stdout
+    assert took < 20                                                              # the lock was held for 25 s: the run did not wait it out
+    assert not connects(task, "lockedPhrase-EEE555") and connects(task, "appPhrase-1")
+
+
+def stalled(tmp_path, seconds, **change):
+    """The program with a client that connects and then never answers."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "psql").write_text(f"#!/bin/sh\nexec sleep {seconds}\n")
+    (bin_dir / "psql").chmod(0o755)
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin:{os.path.dirname(shutil.which('timeout'))}", "ROLE_TRIES": "1", "ROLE_PAUSE": "0", **GOOD, **change}
+    import time
+    began = time.monotonic()
+    r = subprocess.run(["sh", str(PROGRAM)], capture_output=True, text=True, env=env, timeout=120)
+    return r, time.monotonic() - began
+
+
+needs_timeout = pytest.mark.skipif(not shutil.which("timeout"), reason="GNU timeout (in the task's image; coreutils on a developer's machine)")
+
+
+@needs_timeout
+def test_a_server_that_never_answers_ends_the_call_at_its_bound(tmp_path):
+    r, took = stalled(tmp_path, 60, ROLE_CALL_S="2")
+    assert r.returncode == 1 and "the master could not connect in 1 tries" in r.stdout and r.stdout.strip().endswith("ROLE done rc=1")
+    assert took < 15
+
+
+@needs_timeout
+def test_the_program_ends_at_its_own_deadline_whoever_started_it(tmp_path):
+    r, took = stalled(tmp_path, 4, ROLE_CALL_S="100", ROLE_DEADLINE="2", ROLE_TRIES="50")
+    assert r.returncode == 1 and "STOPPED: the task's own deadline of 2 s was reached" in r.stdout
+    assert r.stdout.strip().endswith("ROLE done rc=1") and took < 15
