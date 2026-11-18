@@ -136,8 +136,11 @@ def get_evidence_json(run_id: str):
 
 @router.get("/evidence/{run_id}/state")
 def get_evidence_state(run_id: str):
-    """REQ-481 clause 7b: the state of the run's evidence as the page words it, from what is stored."""
-    return evidence_read.state(run_id)
+    """REQ-481 clause 7b: the state of the run's evidence as the page words it, from what is stored. A run still in
+    memory is given as the report's route gives it: its record, once it is report-ready and its saves have ended."""
+    record = evidence.active_evidence.get(run_id)
+    live = record if record is not None and record.report_ready() and evidence_persist.shared().settled(run_id) else None
+    return evidence_read.state(run_id, live)
 
 
 @router.get("/evidence/{run_id}/screenshots/{step_num}/{phase}")

@@ -71,6 +71,18 @@ test.each([
   expect(box.textContent).toBe("This run's evidence state could not be read. Reload the page to try again.");
 });
 
+test.each([
+  ['a failed response with a complete-shaped body', () => answer({ state: 'complete', text: null }, false)],
+  ['a state this page does not know', () => answer({ state: 'archived', text: null })],
+  ['an incomplete state without its sentence', () => answer({ state: 'failed' })],
+  ['an incomplete state with an empty sentence', () => answer({ state: 'failed', text: '' })],
+])('%s reads as unreadable, never as nothing', async (_name, reply) => {
+  serve(reply);
+  render(<EvidenceState runId="run-1" done={true} />);
+  const box = await screen.findByRole('alert');
+  expect(box.textContent).toBe("This run's evidence state could not be read. Reload the page to try again.");
+});
+
 test('another run\'s late answer never shows on this run, and leaving stops the asking', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   let release;

@@ -46,9 +46,8 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
   completed or aborted gets clause 7a's report, and one its own process wrote as failed gets the interrupted
   report too (clause 7c), each only once that process is confirmed gone.
 
-state() gives the evidence state the page shows (clause 7b), by these same rules and from the store, so the page
-and the report never disagree. One difference is known: it asks for no picture, so a picture that vanished from
-under a sealed run shows only in the report.
+state() gives the evidence state the page shows (clause 7b): a published report's own verdict, stored with it,
+and otherwise the very decision a report would be made from (_decide), so the page and the report never disagree.
 
 run() gives what the run page reads (the shape of backend/orchestrator.py's ExecutionRun.to_dict) for a run that
 is not in memory (plan item 8). The row decides the status: "running" until its owner ends it or the sweep marks
@@ -176,7 +175,8 @@ def report(run_id, render, live=None):
     "saving" when it was made and could not be stored (only then: a store that cannot be read is "unavailable",
     for a run in memory as for any other); or one of find()'s answers. `live` is the run's own
     record when the run is in memory, report-ready, and every save of it has ended. `render(record, incomplete)`
-    makes the PDF; what it raises is the caller's."""
+    makes the PDF; what it raises is the caller's. The report is published with its verdict (_decide's word and
+    whether the run's final record stood behind it), which state() reads back."""
     store = evidence_persist.shared().store
     if store is None:
         return Found("unknown")
@@ -191,13 +191,30 @@ def report(run_id, render, live=None):
         return Found("pdf", data=stored.data)
     if stored.state == "unavailable":
         return _unavailable(run_id, stored.cause)
+    instead, record, word, final = _decide(run_id, live)
+    if instead is not None:
+        return instead
+    pdf = render(record, word != "complete")
+    try:
+        return Found("pdf", data=store.publish_report(run_id, pdf, {"evidence": word, "final": "1" if final else "0"}))
+    except evidence_store.Unavailable as exc:
+        logger.error("REQ-481 the report of run %s could not be stored: %s", run_id, evidence_persist.cause_of(exc))
+        return Found("saving")
+
+
+def _decide(run_id, live=None):
+    """What a report of the run would be made from, now, with nothing made or published: (None, record, word,
+    final), where word is "complete", "failed" (a save failed, or the final evidence was never saved) or "stopped"
+    (the interrupted report) and final says whether the run's final record stands behind it; or (answer, ...) with
+    the Found to give instead: one of find()'s, or "pending". report() and state() both decide here, so what the
+    page says and what the report says are one decision."""
     found = find(run_id)
     if found.state == "unavailable":
-        return found
+        return found, None, None, False
     whole = found.state == "stored" and found.final and found.record.report_ready()
     if whole:
         failed = bool(found.missing or found.incomplete)       # established in the store itself
-        record, incomplete = found.record, failed or not found.sealed
+        record, word = found.record, "failed" if failed or not found.sealed else "complete"
         if live is None:
             # The run's row has the first word for every stored record of a run this process does not hold: a row
             # that says interrupted gives the interrupted report, whatever the store shows beside it (a mark, a
@@ -206,38 +223,31 @@ def report(run_id, render, live=None):
             try:
                 row = row_of(run_id)
                 if _interrupted(row):
-                    record, incomplete = _cut_off(found.record, row), True
+                    record, word = _cut_off(found.record, row), "stopped"
                 elif not failed and not found.sealed and _writer_ended(row) is None:
-                    return Found("pending")
+                    return Found("pending"), None, None, False
             except Exception as exc:  # noqa: BLE001 - a row or an owner that cannot be asked decides nothing
-                return _unavailable(run_id, "the run's row or its owner: " + evidence_persist.cause_of(exc))
-    elif live is not None:
-        record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
-    elif found.state != "stored":
-        return found
-    else:
-        try:
-            row = row_of(run_id)
-        except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
-            return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
-        if _interrupted(row):
-            record, incomplete = _cut_off(found.record, row), True
-        else:
-            try:
-                record = _ended_unsaved(found.record, row)
-                if record is None and _failed_unsaved(row):     # clause 7c: as an interrupted run's
-                    record = _cut_off(found.record, row)
-            except Exception as exc:  # noqa: BLE001 - an owner that cannot be asked about decides nothing
-                return _unavailable(run_id, "the run's owner: " + evidence_persist.cause_of(exc))
-            if record is None:
-                return Found("pending")
-            incomplete = True
-    pdf = render(record, incomplete)
+                return _unavailable(run_id, "the run's row or its owner: " + evidence_persist.cause_of(exc)), None, None, False
+        return None, record, word, True
+    if live is not None:
+        return None, live, "failed", False    # the store lacks something of it, and nothing more will be saved
+    if found.state != "stored":
+        return found, None, None, False
     try:
-        return Found("pdf", data=store.publish_report(run_id, pdf))
-    except evidence_store.Unavailable as exc:
-        logger.error("REQ-481 the report of run %s could not be stored: %s", run_id, evidence_persist.cause_of(exc))
-        return Found("saving")
+        row = row_of(run_id)
+    except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
+        return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc)), None, None, False
+    if _interrupted(row):
+        return None, _cut_off(found.record, row), "stopped", False
+    try:
+        record, word = _ended_unsaved(found.record, row), "failed"
+        if record is None and _failed_unsaved(row):     # clause 7c: as an interrupted run's
+            record, word = _cut_off(found.record, row), "stopped"
+    except Exception as exc:  # noqa: BLE001 - an owner that cannot be asked about decides nothing
+        return _unavailable(run_id, "the run's owner: " + evidence_persist.cause_of(exc)), None, None, False
+    if record is None:
+        return Found("pending"), None, None, False
+    return None, record, word, False
 
 
 def row_of(run_id):
@@ -388,47 +398,44 @@ def _said(word, final=True):
     return {"state": word, "text": SAID[word], "warnings_recorded": not unrecorded, "note": NO_WARNINGS if unrecorded else None}
 
 
-def state(run_id):
-    """Clause 7b: the state of a run's evidence, by report()'s own rules, so the two never disagree: the store's
-    seal, a failed save's mark and the run's row decide; this process's memory says only whether it is itself
-    still writing (then "saving", and no store is asked) or was the writer and has finished (then nothing more
-    will come). Never raises; whatever cannot be asked is "unknown", never complete and never incomplete."""
+def state(run_id, live=None):
+    """Clause 7b: the state of a run's evidence. Never raises; whatever cannot be asked is "unknown", never complete
+    and never incomplete. In this order:
+
+    1. This process is still writing the run: "saving", and nothing is asked.
+    2. The run's evidence is not kept, known without the store: this process decided so (a demo visitor's run,
+       REQ-612), there is no store, or the database's row carries no mark or does not exist. Then nothing is shown,
+       whatever the store would answer.
+    3. A report is published: its own verdict, stored with it. The report is the canonical word, and it is there
+       for good, so the page says what it says, also when the store has changed since.
+    4. Otherwise the very decision a report would be made from now (_decide), with `live` as the report's route
+       gives it: the page and a report asked for at this moment cannot disagree."""
     try:
         worker = evidence_persist.shared()
         mine = worker.settled(run_id)          # None: not this process's durable run; False: saves open; True: all ended
         if mine is False:
             return _said("saving")
-        store = worker.store
-        if store is None:
+        if worker.store is None or worker.kept(run_id) is False:
             return _said("not_kept")
-        found = find(run_id, pictures=False)
-        if found.state == "unavailable":
+        evidence_store.EvidenceStore.prefix(run_id)
+        if mine is None and mark_of(run_id) != evidence_store.MARK:
+            return _said("not_kept")             # no row, a demo's row, or a run from before evidence was kept
+        published = worker.store.report_verdict(run_id)
+        if published.state == "unavailable":
             return _said("unknown")
-        if found.state == "not-saved" or (mine and found.state != "stored"):
+        if published.state == "stored":
+            word = published.data.get("evidence")
+            return _said(word, published.data.get("final") == "1") if word in ("complete", "failed", "stopped") else _said("unknown")
+        instead, _record, word, final = _decide(run_id, live)
+        if instead is None:
+            return _said(word, final)
+        if instead.state == "pending":
+            return _said("saving")
+        if instead.state == "not-saved":
             return _said("not_saved", final=False)
-        if found.state != "stored":
-            return _said("not_kept")             # a run from before evidence was kept, a demo visitor's, no run at all
-        row = row_of(run_id)
-        if mine is None and _interrupted(row):   # the row has the first word, as for the report
-            return _said("stopped", found.final)
-        if found.final:
-            if found.incomplete:
-                return _said("failed")
-            seal = store.read_seal(run_id)
-            if seal.state == "unavailable":
-                return _said("unknown")
-            if seal.state == "stored":
-                return _said("complete")
-            return _said("failed") if mine or _writer_ended(row) == "gone" else _said("saving")
-        if mine:
-            return _said("failed", final=False)   # this process was the writer and its saves have ended without a final record
-        if row is None:
-            return _said("unknown")
-        if row["status"] in ENDED and _writer_ended(row) == "gone":
-            return _said("failed", final=False)
-        if _failed_unsaved(row):
-            return _said("stopped", final=False)
-        return _said("saving")
+        return _said("unknown") if instead.state == "unavailable" else _said("not_kept")
+    except (ValueError, AttributeError, TypeError):
+        return _said("not_kept")                 # not a run's id
     except Exception as exc:  # noqa: BLE001 - a store, a database or an owner that cannot be asked decides nothing
         logger.error("REQ-481 the evidence state of run %s could not be read: %s", run_id, evidence_persist.cause_of(exc))
         return _said("unknown")

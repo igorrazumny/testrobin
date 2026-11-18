@@ -171,3 +171,81 @@ def test_the_states_sentences_are_the_requirements(process):
     assert reading.SAID == {"complete": None, "not_kept": None, "saving": "Evidence is being saved.", "failed": FAILED,
                             "stopped": STOPPED, "not_saved": NOT_SAVED, "unknown": UNKNOWN}
     assert reading.NO_WARNINGS == NO_WARNINGS
+
+
+# --- One decision with the report, the published report's word, and no store for a run that is not kept
+def sealed(process, db):
+    a_saved_run()
+    a_row(db, "completed", {"passed": 1, "failed": 1, "total": 2})
+    process()
+
+
+def a_picture(s3):
+    return next(k for k in s3.objects if "/images/" in k)
+
+
+def test_a_picture_gone_from_under_a_sealed_run_reads_incomplete_as_its_report_does(process, client, db, s3):
+    sealed(process, db)
+    del s3.objects[a_picture(s3)]
+    assert state(client) == {"state": "failed", "text": FAILED, "warnings_recorded": True, "note": None}
+    code, page = report(client)
+    assert code == 200 and "a save of this run's evidence failed" in page
+    process()
+    assert state(client)["state"] == "failed" and report(client) == (code, page)
+
+
+def test_a_picture_that_cannot_be_read_reads_unknown_while_the_report_is_unavailable(process, client, db, s3):
+    sealed(process, db)
+    for _ in range(4):
+        s3.fault("get", "AccessDenied", "/images/")
+    assert state(client)["state"] == "unknown"
+    assert client.get(f"/reports/{RUN}").status_code == 500
+    s3.faults.clear()
+    assert state(client)["state"] == "complete" and report(client)[0] == 200
+
+
+def test_a_published_report_has_the_last_word_whatever_the_store_holds_later(process, client, db, s3):
+    sealed(process, db)
+    code, page = report(client)                              # published complete
+    assert code == 200 and "Evidence incomplete" not in page
+    assert s3.metadata[f"runs/{RUN}/report.pdf"] == {"evidence": "complete", "final": "1"}
+    del s3.objects[a_picture(s3)]
+    process()
+    assert state(client)["state"] == "complete" and report(client) == (code, page)   # the report is that document for good
+
+
+def test_a_report_published_without_a_verdict_is_never_guessed_at(process, client, db, s3):
+    sealed(process, db)
+    assert report(client)[0] == 200
+    s3.metadata[f"runs/{RUN}/report.pdf"] = {}
+    assert state(client)["state"] == "unknown"
+    s3.fault("get", "SlowDown", "report.pdf")
+    assert state(client)["state"] == "unknown"
+
+
+def test_a_run_whose_records_could_not_be_saved_has_its_live_report_and_the_page_says_so_before_and_after_a_restart(process, client, db, s3):
+    for _ in range(200):
+        s3.fault("put", "AccessDenied", "record.json")       # every save of the record is refused while the run goes
+    a_saved_run()
+    s3.faults.clear()                                        # storage is back
+    a_row(db, "completed", {"passed": 1, "failed": 1, "total": 2})
+    assert f"runs/{RUN}/record.json" not in s3.objects
+    wanted = {"state": "failed", "text": FAILED, "warnings_recorded": False, "note": NO_WARNINGS}
+    assert state(client) == wanted                           # before any report is asked for: what one would say
+    code, page = report(client)
+    assert code == 200 and "a save of this run's evidence failed" in page
+    assert s3.metadata[f"runs/{RUN}/report.pdf"] == {"evidence": "failed", "final": "0"}
+    assert state(client) == wanted
+    process()                                                # after a restart nothing but the published report is left
+    assert state(client) == wanted and report(client) == (code, page)
+
+
+def test_a_demo_visitors_run_shows_nothing_and_the_store_is_never_asked(process, client, db, s3):
+    from backend.evidence import EvidenceRecord
+    persist.shared().begin(RUN, EvidenceRecord(RUN, "t", "api", mode="headless"), durable=False)
+    a_row(db, "completed", {"total": 0}, mark=None)
+    s3.fault("get", "AccessDenied", "record.json")
+    before = len(s3.calls)
+    assert state(client) == {"state": "not_kept", "text": None, "warnings_recorded": True, "note": None}
+    process()                                                # and by its row alone, with nothing in memory
+    assert state(client)["state"] == "not_kept" and s3.calls[before:] == []

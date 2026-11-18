@@ -466,7 +466,7 @@ TIMERS = {  # every timer in the dashboard, and what it does; a new one must be 
     "dashboard/panels.jsx": {"reject(new Error(\"Save timed out": "no request",
                              "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
                              "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request",
-                             "if (d && d.state === \"saving\" && ++asks < 120) timer = setTimeout(ask, 5000)":
+                             "if (got.state === \"saving\" && ++asks < 120) timer = setTimeout(ask, 5000)":
                                  "REQ-481 clause 7b: an evidence state that reads being saved is asked again, marked"}}
 
 
