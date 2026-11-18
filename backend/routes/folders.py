@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Header
 from pydantic import BaseModel, Field
 
-from backend import folders
+from backend import demo_visitors, folders
 from backend.db.models import TestCase, TestFolder
 
 router = APIRouter()
@@ -70,7 +70,18 @@ def folder_cases(folder_id: str, authorization: str = Header(None)):
         folder = folders.get_folder(db, user.org_id, folder_id)
         cases = db.query(TestCase).filter_by(org_id=user.org_id, folder_id=folder.id).order_by(
             TestCase.title, TestCase.id).all()
-        return {"folder": folder.to_dict(), "test_cases": [folders.case_data(db, user.org_id, c) for c in cases]}
+        latest = folders.latest_runs(db, user.org_id, [c.id for c in cases], _may_see(user))
+        return {"folder": folder.to_dict(), "test_cases": [
+            {**folders.case_data(db, user.org_id, c), "latest_run": latest.get(c.id)} for c in cases]}
+
+
+def _may_see(user):
+    """REQ-481 clause 8 with REQ-612: a demo visitor sees only the runs of their own session; everyone else sees
+    their organization's runs except a demo visitor's, which are closed to all others."""
+    if getattr(user, "role", None) == "demo":
+        visitor = demo_visitors.CURRENT.get()
+        return lambda run_id: demo_visitors.may_read(run_id, visitor)
+    return lambda run_id: demo_visitors.owner(run_id) is None
 
 
 class CaseCreate(BaseModel):
