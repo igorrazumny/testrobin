@@ -26,6 +26,11 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    queuing anything closes its own count. At shutdown drain() gives back within its limit, the wait for this
    module's own locks included, and says how many runs still had saves open, whatever their state; those are marked
    incomplete, and a save that lands afterwards does not turn that back.
+7. A picture's bytes are held once per run, however many saves wait: from the call that first carried it until the
+   store has it, or until the run's saves have ended. A waiting save names its pictures; it does not carry them. So a
+   store that is slow or down costs one copy of what it has not taken yet, never one copy per step (measured
+   2026-11-18: 50 steps with three 800 kB pictures each would otherwise queue about 3 GB in a 2 GB task, and a
+   process that dies of it would change the run, against clause 7).
 
 state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
 """
@@ -66,7 +71,8 @@ class Persister:
                     self.runs[run_id] = None
                     return False
                 run = {"record": record, "sequence": -1, "closed": False, "open": 1, "state": "saving", "cause": None,
-                       "pictures": set(), "turn": threading.Lock()}   # open 1: record 0's save is admitted (rule 6)
+                       "pictures": set(), "pending": {}, "turn": threading.Lock()}
+                # open 1: record 0's save is admitted (rule 6); pictures: stored; pending: held, not stored yet (rule 7)
                 run["turn"].acquire()                         # rule 4: record 0 goes first, whoever calls next
                 self.runs[run_id] = run
             queued = False
@@ -123,6 +129,14 @@ class Persister:
         """A call that was admitted ends without a job for the worker: it closes its own count (rule 6)."""
         with self.lock:
             run["open"] -= 1
+            self._let_go(run)
+
+    @staticmethod
+    def _let_go(run):
+        """With the lock held: once nothing more can be handed over for a run and none of its saves is open, the
+        pictures still held for it are let go (rule 7); a picture the store never took is then not retried."""
+        if run["closed"] and not run["open"]:
+            run["pending"].clear()
 
     def _snapshot(self, run_id, run, final):
         """With the run's turn held: take the next sequence, snapshot the record and queue the job; True when a job
@@ -149,7 +163,10 @@ class Persister:
                 thread = threading.Thread(target=self._work, name="evidence-persist", daemon=True)
                 thread.start()
                 self.thread = thread
-            self.jobs.put((run_id, stored, pictures))
+            for name, data in pictures.items():               # rule 7: held once, whatever is already waiting
+                if name not in run["pictures"]:
+                    run["pending"].setdefault(name, data)
+            self.jobs.put((run_id, stored, tuple(pictures)))
         return True
 
     def _incomplete(self, run_id, said):
@@ -161,17 +178,19 @@ class Persister:
 
     def _work(self):
         while True:
-            run_id, stored, pictures = self.jobs.get()
+            run_id, stored, names = self.jobs.get()
             run = self.runs[run_id]
             failed = None
             try:
-                with self.lock:
-                    known = set(run["pictures"])
-                for name, data in pictures.items():
-                    if name not in known:
-                        self.store.put_image(run_id, name, data)
-                        with self.lock:
-                            run["pictures"].add(name)
+                for name in names:
+                    with self.lock:
+                        if name in run["pictures"]:
+                            continue
+                        data = run["pending"][name]           # held since the call that first carried it (rule 7)
+                    self.store.put_image(run_id, name, data)
+                    with self.lock:
+                        run["pictures"].add(name)
+                        run["pending"].pop(name, None)
                 answer = self.store.write_record(run_id, stored)
                 if answer != "written":                       # rule 5: superseded, or anything else, is not ours stored
                     failed = "the store holds another writer's record"
@@ -183,6 +202,7 @@ class Persister:
                 run["open"] -= 1
                 if failed is None and stored["final"] and run["state"] == "saving":
                     run["state"] = "stored"                   # rule 5: the store accepted this run's final record
+                self._let_go(run)
             self.jobs.task_done()
 
     def drain(self, seconds=DRAIN_SECONDS, clock=time.monotonic, sleep=time.sleep):
