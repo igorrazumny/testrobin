@@ -63,7 +63,8 @@ elif cmd == "rds create-db-cluster":
         "VpcSecurityGroups": [{"VpcSecurityGroupId": g, "Status": "active"} for g in d["VpcSecurityGroupIds"]],
         "DBSubnetGroup": d["DBSubnetGroupName"], "DBClusterParameterGroup": d["DBClusterParameterGroupName"],
         "MasterUsername": d["MasterUsername"], "DBClusterMembers": [], "Endpoint": "testrobin.cluster-abc.us-east-2.rds.amazonaws.com",
-        "Port": d["Port"], "DBClusterIdentifier": d["DBClusterIdentifier"]}
+        "Port": int(env("FAKE_PORT") or d["Port"]), "DBClusterIdentifier": d["DBClusterIdentifier"], "Status": "available",
+        "KmsKeyId": "arn:aws:kms:us-east-2:123456789012:key/1111"}
     state["created"] = d; save()
 elif cmd == "rds modify-db-cluster":
     if "--cli-input-json" in a: state["phrases"] = state.get("phrases", []) + [doc()["MasterUserPassword"]]
@@ -78,8 +79,10 @@ elif cmd == "rds describe-db-instances":
 elif cmd == "rds create-db-instance":
     assert "--no-publicly-accessible" in a and arg("--db-cluster-identifier") == "testrobin", a
     state["writer"] = {"DBInstanceClass": env("FAKE_CLASS") or arg("--db-instance-class"), "DBClusterIdentifier": "testrobin",
-                       "PubliclyAccessible": False, "Engine": arg("--engine"), "EngineVersion": state["cluster"]["EngineVersion"]}
-    state["cluster"]["DBClusterMembers"] = [{"DBInstanceIdentifier": arg("--db-instance-identifier"), "IsClusterWriter": True}]; save()
+                       "PubliclyAccessible": False, "Engine": arg("--engine"), "EngineVersion": state["cluster"]["EngineVersion"],
+                       "DBInstanceStatus": env("FAKE_WRITER_STATUS") or "available"}
+    state["cluster"]["DBClusterMembers"] = [{"DBInstanceIdentifier": arg("--db-instance-identifier"), "IsClusterWriter": True,
+                                             "DBClusterParameterGroupStatus": env("FAKE_PARAM_STATUS") or "in-sync"}]; save()
 elif cmd == "rds delete-db-instance": del state["writer"]; state.get("cluster", {})["DBClusterMembers"] = []; save()
 elif cmd == "rds wait": pass
 elif cmd == "ssm get-parameter":
@@ -88,6 +91,9 @@ elif cmd == "ssm get-parameter":
     print(state["param"]["Type"])
 elif cmd == "ssm put-parameter": state["param"] = doc(); save()
 elif cmd == "ssm delete-parameter": del state["param"]; save()
+elif cmd == "kms describe-key":
+    assert arg("--key-id") == "arn:aws:kms:us-east-2:123456789012:key/1111", a
+    print(env("FAKE_KEY_MANAGER") or "AWS")
 elif cmd == "rds describe-db-proxies": print(env("FAKE_PROXIES"))
 elif cmd == "rds describe-db-proxy-targets": print(env("FAKE_PROXY_TARGETS"))
 elif cmd == "rds describe-integrations":
@@ -176,7 +182,7 @@ def test_status_tells_missing_as_set_up_and_not_as_set_up_apart(aws):
     assert aws.calls("rds", "create-db-cluster") == [] and "group" not in aws.state     # it only reads
     assert aws.run().returncode == 0
     r = aws.run("--status")
-    assert r.stdout.count("as set up") == 5 and "NOT" not in r.stdout and "missing" not in r.stdout
+    assert r.stdout.count("as set up") == 6 and "NOT" not in r.stdout and "missing" not in r.stdout   # five parts and the key
     s = aws.state; s["cluster"]["BackupRetentionPeriod"] = 1; aws.set(**s)
     r = aws.run("--status")
     assert "cluster:        NOT as set up (" in r.stdout and "backup-days=1" in r.stdout
@@ -285,3 +291,88 @@ def test_the_makefile_runs_it_and_passes_arguments():
 def test_an_unknown_or_extra_argument_is_refused_before_anything_is_asked(aws, args):
     r = aws.run(*args)
     assert r.returncode != 0 and aws.calls() == []
+
+
+# --- more cases -----------------------------------------------------------------------------------
+CHANGES = ("create", "put", "modify", "authorize", "delete")
+
+
+def a_cluster(aws, **changes):
+    """A cluster as this setup makes it before its writer, with its group, and no admin parameter."""
+    assert aws.run(FAKE_WRITE_FAIL="ssm put-parameter").returncode != 0
+    s = aws.state
+    s["cluster"].update(changes)
+    aws.set(**s)
+    aws.forget()
+    return dict(aws.state)
+
+
+@pytest.mark.parametrize("what, env, word", [
+    ({"MasterUsername": "another_admin"}, {}, "not as this setup makes it"),
+    ({"DeletionProtection": False}, {}, "not as this setup makes it"),
+    ({"Port": 5433}, {}, "not as this setup makes it"),
+    ({}, {"FAKE_READ_FAIL": "rds list-tags-for-resource"}, "tags could not be read"),
+])
+def test_a_cluster_that_is_not_plainly_this_setups_own_keeps_its_masters_phrase(aws, what, env, word):
+    before = a_cluster(aws, **what)
+    r = aws.run(**env)
+    assert r.returncode != 0 and word in r.stderr and "nothing was" in r.stderr
+    assert aws.state == before and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_a_cluster_used_in_production_never_gets_a_new_phrase(aws):
+    before = a_cluster(aws)
+    aws.set(tags=["project", "testrobin:used-in-production"])
+    before["tags"] = ["project", "testrobin:used-in-production"]
+    r = aws.run()
+    assert r.returncode != 0 and "used in production" in r.stderr
+    assert aws.state == before and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_a_cluster_without_its_group_is_not_this_setups(aws):
+    before = a_cluster(aws)
+    s = aws.state; del s["group"]; (aws.dir / "state.json").write_text(json.dumps(s))
+    r = aws.run()
+    assert r.returncode != 0 and "not this setup's cluster" in r.stderr and "group" not in aws.state
+    assert not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_the_plain_unfinished_run_is_still_finished(aws):   # the control
+    a_cluster(aws)
+    r = aws.run()
+    assert r.returncode == 0, r.stderr
+    assert len(aws.state["phrases"]) == 2 and "writer" in aws.state
+
+
+@pytest.mark.parametrize("env, word", [
+    ({"FAKE_PORT": "5433"}, "port=5433"),
+    ({"FAKE_PARAM_STATUS": "pending-reboot"}, "testrobin-1:writer:pending-reboot"),
+    ({"FAKE_WRITER_STATUS": "deleting"}, "status=deleting"),
+    ({"FAKE_KEY_MANAGER": "CUSTOMER"}, "managed by: CUSTOMER"),
+])
+def test_what_is_wanted_and_not_yet_so_is_never_read_back_as_set_up(aws, env, word):
+    r = aws.run(**env)
+    assert r.returncode != 0 and word in r.stderr and "each read back" not in r.stdout
+    status = aws.run("--status", **env).stdout
+    assert "NOT as set up" in status and status.count("as set up") - status.count("NOT as set up") < 6
+    r = aws.run(**env)                                                   # and a second run does not pass it either
+    assert r.returncode != 0 and "each read back" not in r.stdout
+
+
+def test_a_storage_key_that_cannot_be_asked_about_fails_and_reads_unreadable(aws):
+    r = aws.run(FAKE_READ_FAIL="kms describe-key")
+    assert r.returncode != 0 and "could not be asked about" in r.stderr
+    assert "storage key:    unreadable" in aws.run("--status", FAKE_READ_FAIL="kms describe-key").stdout
+
+
+@pytest.mark.parametrize("read", ["rds describe-db-clusters", "rds describe-db-instances", "ssm get-parameter", "ec2 describe-security-groups"])
+def test_from_nothing_a_read_that_fails_leaves_nothing_behind(aws, read):   # the partial setup, reproduced
+    r = aws.run(FAKE_READ_FAIL=read)
+    assert r.returncode != 0 and "nothing was created or changed" in r.stderr
+    assert aws.state == {} and not [c for c in aws.calls() if c[1].startswith(CHANGES)]
+
+
+def test_the_status_says_that_the_parameters_value_is_not_read(aws):
+    assert aws.run().returncode == 0
+    assert "its value is never read here" in aws.run("--status").stdout
+    assert not [c for c in aws.calls("ssm", "get-parameter") if "--with-decryption" in c]

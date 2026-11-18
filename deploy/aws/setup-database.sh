@@ -8,9 +8,14 @@
 #                  from 0 to 2 capacity units, pausing after 10 minutes without connections; one writer
 #                  `testrobin-1`, serverless, not publicly reachable; a security group that admits port 5432 from
 #                  the app's task security group and from nothing else; the master's connection string in the
-#                  SSM parameter /testrobin/DATABASE_ADMIN_URL, which no task of the app is given. Everything is
-#                  read back, and each thing that would keep the cluster from pausing (plan section 3) is read
-#                  back as absent. Creating the writer takes about ten minutes.
+#                  SSM parameter /testrobin/DATABASE_ADMIN_URL, which no task of the app is given. All four are read
+#                  before anything is made. What is read back: the cluster's and the writer's state (available), the
+#                  port, each setting named above, that the storage key is AWS's own, that the parameter group is
+#                  applied on the writer and not only wanted, and that nothing which would keep the cluster from
+#                  pausing (plan section 3) is there. Not read back: the admin parameter's value (only that it is a
+#                  SecureString). A cluster that exists is touched only if it is this setup's own, unused one:
+#                  as this setup makes it, and not tagged as used in production. Creating the writer takes about
+#                  ten minutes.
 #   --status       only reads: each part says "as set up", "NOT as set up" with what was found, "missing", or
 #                  "unreadable" with the cause. A failed read is never reported as missing.
 #   --remove       the way back before the move. Refuses once the cluster carries the tag that the move puts on
@@ -124,8 +129,12 @@ PY
 import json, sys
 c = json.load(open(sys.argv[1]))
 s = c.get("ServerlessV2ScalingConfiguration") or {}
-members = sorted("{}:{}".format(m.get("DBInstanceIdentifier"), "writer" if m.get("IsClusterWriter") else "reader") for m in c.get("DBClusterMembers", []))
+# a member's parameter status says whether the group's settings are applied on it ("in-sync") or only wanted
+members = sorted("{}:{}:{}".format(m.get("DBInstanceIdentifier"), "writer" if m.get("IsClusterWriter") else "reader",
+                                   m.get("DBClusterParameterGroupStatus")) for m in c.get("DBClusterMembers", []))
 print(" ".join([
+    "status={}".format(c.get("Status")),
+    "port={}".format(c.get("Port")),
     "engine={}:{}".format(c.get("Engine"), c.get("EngineVersion")),
     "encrypted={}".format(c.get("StorageEncrypted")),
     "backup-days={}".format(c.get("BackupRetentionPeriod")),
@@ -143,8 +152,8 @@ PY
     writer) python3 -I - "$WORK/writer.json" <<'PY'
 import json, sys
 i = json.load(open(sys.argv[1]))
-print("class={} cluster={} public={} engine={}:{}".format(i.get("DBInstanceClass"), i.get("DBClusterIdentifier"),
-      i.get("PubliclyAccessible"), i.get("Engine"), i.get("EngineVersion")))
+print("status={} class={} cluster={} public={} engine={}:{}".format(i.get("DBInstanceStatus"), i.get("DBInstanceClass"),
+      i.get("DBClusterIdentifier"), i.get("PubliclyAccessible"), i.get("Engine"), i.get("EngineVersion")))
 PY
       ;;
     param) cat "$WORK/param.txt" ;;
@@ -153,10 +162,18 @@ PY
 wanted() {  # $1 = which; "members" depends on whether the writer exists yet, so the cluster's line is compared whole
   case "$1" in
     group) echo "tcp:${PORT}-${PORT}:${TASK_GROUP}" ;;
-    cluster) echo "engine=${ENGINE}:${VERSION} encrypted=True backup-days=${BACKUP_DAYS} deletion-protection=True capacity=${MIN_ACU}-${MAX_ACU} pause-after=${PAUSE_S} groups=${GROUP_ID:-?} subnets=${SUBNETS} parameters=${FAMILY_GROUP} master=${ADMIN} members=${WRITER}:writer" ;;
-    writer) echo "class=db.serverless cluster=${CLUSTER} public=False engine=${ENGINE}:${VERSION}" ;;
+    cluster) echo "status=available port=${PORT} engine=${ENGINE}:${VERSION} encrypted=True backup-days=${BACKUP_DAYS} deletion-protection=True capacity=${MIN_ACU}-${MAX_ACU} pause-after=${PAUSE_S} groups=${GROUP_ID:-?} subnets=${SUBNETS} parameters=${FAMILY_GROUP} master=${ADMIN} members=${MEMBERS-${WRITER}:writer:in-sync}" ;;
+    writer) echo "status=available class=db.serverless cluster=${CLUSTER} public=False engine=${ENGINE}:${VERSION}" ;;
     param) echo SecureString ;;
   esac
+}
+# The key the cluster's storage is encrypted with: the plan asks for AWS's own key for RDS, at no cost. "AWS" when
+# KMS says AWS manages that key; anything else, or a key that cannot be asked about, is said as it is.
+key_manager() {
+  local key
+  key=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("KmsKeyId") or "")' "$WORK/cluster.json")
+  [ -n "$key" ] || { echo "no-key"; return 0; }
+  aws kms describe-key --key-id "$key" --query 'KeyMetadata.KeyManager' --output text 2>"$WORK/read.err"
 }
 group_id() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))[0]["GroupId"])' "$WORK/group.json"; }
 
@@ -195,8 +212,13 @@ if [ "$ACTION" = status ]; then
   s=$(state_of group_state); [ "$s" = 0 ] && GROUP_ID=$(group_id)
   report "security group:" group "$s" || true
   report "cluster:" cluster "$(state_of cluster_state)" || true
+  if [ -s "$WORK/cluster.json" ] && [ "$(state_of cluster_state)" = 0 ]; then
+    if k=$(key_manager); then [ "$k" = AWS ] && line "storage key:" "as set up" || line "storage key:" "NOT as set up (managed by ${k})"
+    else line "storage key:" "unreadable ($(cause "$WORK/read.err"))"; fi
+  fi
   report "writer:" writer "$(state_of writer_state)" || true
   report "admin parameter:" param "$(state_of param_state)" || true
+  line "" "(the parameter's type is read; its value is never read here: the next change's task proves that it connects)"
   if out=$(outside); then
     [ "$out" = none ] && line "nothing in the way of pausing:" " as set up" || line "in the way of pausing:" " NOT as set up (${out})"
   else
@@ -245,8 +267,36 @@ fi
 
 # --- setup ---------------------------------------------------------------------------------------------------------------
 network
+# Everything is read before anything is made: a state nobody can tell stops the setup with nothing created.
+g=$(state_of group_state); [ "$g" != 2 ] || die "the security group's state is unknown; nothing was created or changed"
+c=$(state_of cluster_state); [ "$c" != 2 ] || die "the cluster's state is unknown; nothing was created or changed"
+p=$(state_of param_state); [ "$p" != 2 ] || die "the admin parameter's state is unknown; nothing was created or changed"
+w=$(state_of writer_state); [ "$w" != 2 ] || die "the writer's state is unknown; nothing was created or changed"
+if [ "$c" = 0 ]; then
+  # An earlier run may have stopped while the cluster or its writer was still being made: wait for them (a read),
+  # then read again, so that what is compared is what is there and not what is on its way.
+  aws rds wait db-cluster-available --db-cluster-identifier "$CLUSTER" || die "the cluster ${CLUSTER} exists and is not available; nothing was changed"
+  if [ "$w" = 0 ]; then
+    aws rds wait db-instance-available --db-instance-identifier "$WRITER" || die "the writer ${WRITER} exists and is not available; nothing was changed"
+    [ "$(state_of writer_state)" = 0 ] || die "the writer cannot be read again; nothing was changed"
+  fi
+  [ "$(state_of cluster_state)" = 0 ] || die "the cluster cannot be read again; nothing was changed"
+  # A cluster of this name that exists is this setup's own, unused one only if it says so itself: it is as this setup
+  # makes it (before or after its writer), and it does not carry the tag of use in production. Otherwise nothing of it
+  # is changed, its master's phrase least of all: a missing parameter alone proves nothing.
+  u=$(state_of used_in_production)
+  [ "$u" != 2 ] || die "the cluster's tags could not be read; nothing was created or changed"
+  [ "$g" = 0 ] || die "the cluster ${CLUSTER} exists and the security group ${GROUP} does not: this is not this setup's cluster; nothing was changed"
+  GROUP_ID=$(group_id)
+  shape=$(found cluster)
+  if [ "$w" = 1 ]; then MEMBERS=none; else MEMBERS="${WRITER}:writer:in-sync"; fi
+  [ "$shape" = "$(wanted cluster)" ] || die "the cluster ${CLUSTER} exists and is not as this setup makes it; nothing was changed: ${shape} (wanted: $(wanted cluster))"
+  unset MEMBERS
+  if [ "$u" = 0 ]; then
+    [ "$p" = 0 ] || die "the cluster ${CLUSTER} was used in production and its admin parameter is missing: its master's phrase is not set anew by this script; nothing was changed"
+  fi
+fi
 echo "### the security group (${GROUP}) ###"
-g=$(state_of group_state); [ "$g" != 2 ] || die "the security group's state is unknown"
 if [ "$g" = 1 ]; then
   aws ec2 create-security-group --group-name "$GROUP" --vpc-id "$VPC" \
     --description "TestRobin Aurora: PostgreSQL from the app's tasks only" >/dev/null || die "the security group could not be created"
@@ -266,8 +316,6 @@ fi
 echo "admits port ${PORT} from the app's task security group (${TASK_GROUP}) and from nothing else: read back"
 
 echo "### the cluster (${CLUSTER}) ###"
-c=$(state_of cluster_state); [ "$c" != 2 ] || die "the cluster's state is unknown"
-p=$(state_of param_state); [ "$p" != 2 ] || die "the admin parameter's state is unknown"
 new_phrase() { python3 -I -c 'import secrets; print(secrets.token_urlsafe(33))' >"$WORK/phrase"; }
 if [ "$c" = 1 ]; then
   [ "$p" = 1 ] || die "the parameter ${ADMIN_PARAM} exists while the cluster does not: it belongs to something else; nothing was created"
@@ -316,10 +364,11 @@ PY
   rm -f "$WORK/param.json" "$WORK/phrase"
   echo "the master's connection string is in ${ADMIN_PARAM} (written, never printed)"
 fi
-[ "$(state_of param_state)" = 0 ] && [ "$(found param)" = "$(wanted param)" ] || die "the admin parameter is not a SecureString that can be read back"
+[ "$(state_of param_state)" = 0 ] && [ "$(found param)" = "$(wanted param)" ] || die "the admin parameter is not a SecureString"
+# Its value is not read back by this script. When this run wrote it, it holds this cluster's endpoint and the phrase this
+# run set. A parameter found from an earlier run is taken as that run left it; the next change's task proves it connects.
 
 echo "### the writer (${WRITER}) ###"
-w=$(state_of writer_state); [ "$w" != 2 ] || die "the writer's state is unknown"
 if [ "$w" = 1 ]; then
   aws rds create-db-instance --db-instance-identifier "$WRITER" --db-cluster-identifier "$CLUSTER" --engine "$ENGINE" \
     --db-instance-class db.serverless --no-publicly-accessible --tags "Key=project,Value=${PROJECT}" >/dev/null \
@@ -330,13 +379,17 @@ if [ "$w" = 1 ]; then
 else
   echo "present"
 fi
+aws rds wait db-instance-available --db-instance-identifier "$WRITER" || die "the writer is not available"
+[ "$(state_of writer_state)" = 0 ] || die "the writer cannot be read back"
 [ "$(found writer)" = "$(wanted writer)" ] || die "the writer is not as this setup makes it: $(found writer)"
 
 echo "### read back ###"
 [ "$(state_of cluster_state)" = 0 ] || die "the cluster cannot be read back"
 [ "$(found cluster)" = "$(wanted cluster)" ] || die "the cluster is not as this setup makes it: $(found cluster) (wanted: $(wanted cluster))"
+k=$(key_manager) || die "the storage key could not be asked about: $(cause "$WORK/read.err")"
+[ "$k" = AWS ] || die "the cluster's storage is not encrypted with AWS's own key for RDS (the key is managed by: ${k})"
 out=$(outside) || die "what stands in the way of pausing could not be read: $(cause "$WORK/read.err")"
 [ "$out" = none ] || die "something would keep the cluster from pausing: ${out}"
-echo "the cluster: ${ENGINE} ${VERSION}, encrypted, ${BACKUP_DAYS} days of backups, deletion protection on, ${MIN_ACU} to ${MAX_ACU} capacity units, pausing after ${PAUSE_S} s, one serverless writer that is not publicly reachable, the default parameter group: each read back"
+echo "the cluster: available on port ${PORT}, ${ENGINE} ${VERSION}, encrypted with AWS's own key, its parameter group applied on the writer (in-sync), ${BACKUP_DAYS} days of backups, deletion protection on, ${MIN_ACU} to ${MAX_ACU} capacity units, pausing after ${PAUSE_S} s, one serverless writer that is not publicly reachable, the default parameter group: each read back"
 echo "nothing in the way of pausing: no proxy in front of it, no integration reading from it, no global database: each list read"
 echo "The app is unchanged and nothing points at this cluster. Next: the application's role and its database inside it (plan section 14), then the rehearsal."
