@@ -90,8 +90,10 @@ def mark_of(run_id):
     return None if row is None else (row[0] or "")
 
 
-def find(run_id):
-    """The stored evidence of a run that is not in memory, as one of the answers in the header."""
+def find(run_id, pictures=True):
+    """The stored evidence of a run that is not in memory, as one of the answers in the header. With `pictures`
+    false no picture is asked for (each reads as missing) and nothing is kept: for a reader that wants the steps
+    only, as the run page does."""
     store = evidence_persist.shared().store
     if store is None:
         return Found("unknown")
@@ -102,7 +104,7 @@ def find(run_id):
     with _lock:
         if run_id in _kept:
             _kept.move_to_end(run_id)
-            return _kept[run_id]
+            return _kept[run_id]            # whole, pictures and all: good for either reader
     try:
         read = store.read_record(run_id)
     except Exception as exc:  # noqa: BLE001 - the store's own reads do not raise; a store that does is unknown too
@@ -111,6 +113,8 @@ def find(run_id):
         return _unavailable(run_id, read.cause)
     if read.state == "stored":
         def load(name):
+            if not pictures:
+                return None
             picture = store.read_image(run_id, name)
             if picture.state == "unavailable":
                 raise _NotAsked(picture.cause)
@@ -123,7 +127,7 @@ def find(run_id):
             return _unavailable(run_id, f"the stored record cannot be used ({exc})")
         found = Found("stored", record, missing, final=read.data.get("final") is True,
                       incomplete=read.data.get("incomplete") or None)
-        if found.final:
+        if found.final and pictures:
             with _lock:
                 _kept[run_id] = found
                 while len(_kept) > KEEP:
@@ -228,7 +232,7 @@ def run(run_id):
         return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
     if row is None:
         return Found("unknown")
-    found = find(run_id)
+    found = find(run_id, pictures=False)    # the page asks the evidence routes for pictures; none is read here
     if found.state == "unavailable":
         return found
     record = found.record if found.state == "stored" else None

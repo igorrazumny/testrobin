@@ -117,7 +117,10 @@ def test_a_finished_run_reads_after_a_restart_in_the_shape_the_page_knows(proces
     assert (got["results"][0]["started_at"], got["results"][0]["finished_at"]) == (101.0, 102.0)
     assert got["started_at"] == record.created_at                              # the record's own start, as live
     assert got["finished_at"] == (T0 + timedelta(seconds=90)).replace(tzinfo=timezone.utc).timestamp()
-    assert "screenshot" not in str(got)                                      # pictures are the evidence routes' to give
+    assert "screenshot" not in str(got)                                      # pictures are the evidence routes' to give,
+    assert not [c for c in s3.calls if c[0] == "get" and "/images/" in c[1]]  # and none was even read for this
+    assert RUN not in reading._kept                                          # nor is a record without them kept as whole
+    assert client.get(f"/evidence/{RUN}/screenshots/1/before").content == PICTURES[0]
 
 
 def test_the_times_of_a_row_are_read_as_utc(process, client, db):
@@ -187,12 +190,11 @@ def test_a_database_that_cannot_be_asked_is_unavailable_never_a_missing_run(proc
     assert r.status_code == 500 and r.headers["Retry-After"] == "60" and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
 
 
-@pytest.mark.parametrize("what", ["record.json", "images/"])
-def test_a_store_that_cannot_be_read_is_unavailable_never_a_run_without_steps(process, client, db, s3, what):
+def test_a_store_that_cannot_be_read_is_unavailable_never_a_run_without_steps(process, client, db, s3):
     a_saved_run()
     a_row(db, "completed")
     process()
-    s3.fault("get", "AccessDenied", what)
+    s3.fault("get", "AccessDenied", "record.json")
     r = client.get(f"/runs/{RUN}")
     assert r.status_code == 500 and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
     assert client.get(f"/runs/{RUN}").json()["status"] == "completed"       # and it reads once the store answers
