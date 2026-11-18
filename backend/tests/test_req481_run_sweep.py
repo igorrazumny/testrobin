@@ -336,3 +336,145 @@ def test_the_keeper_is_started_before_the_listeners(monkeypatch):
     monkeypatch.setattr(serve, "save_evidence_before_exit", lambda: order.append("evidence"))
     serve.main()
     assert order == ["keeper", "listeners", "served", "evidence"]
+
+
+# --- more cases -----------------------------------------------------------------------------------
+# rule 6: a run that finished is never made an interrupted one
+GONE = {THEM: (run_owner.GONE, "ECS says the task has stopped")}
+END = ("completed", {"passed": 2, "failed": 0, "skipped": 0, "errors": 0, "total": 2, "reconciled": True})
+
+
+def test_a_suspect_whose_final_record_is_stored_gets_its_own_end_not_an_interruption(db):
+    a_run(db, "r1", beat=0)
+    asked = []
+    seen = sweep.sweep(db, Verdicts(**GONE), ME, at(600), ended=lambda run_id: asked.append(run_id) or END)
+    status, owner, summary, _, finished = read(db, "r1")
+    assert (status, summary) == END and finished is not None and owner == THEM and asked == ["r1"]
+    assert seen == [("r1", "finished", "the store holds its final record")]
+    assert "interrupted" not in summary and summary.get("status_message") is None
+
+
+def test_a_suspect_with_no_final_record_stored_is_interrupted_as_before(db):
+    a_run(db, "r1", beat=0)
+    seen = sweep.sweep(db, Verdicts(**GONE), ME, at(600), ended=lambda run_id: None)
+    assert read(db, "r1")[0] == "failed" and read(db, "r1")[2]["interrupted"] is True and seen[0][1] == "interrupted"
+
+
+def test_a_store_that_cannot_be_asked_leaves_the_suspect_as_it_is(db):
+    a_run(db, "r1", beat=0)
+
+    def away(run_id):
+        raise RuntimeError("the store is away")
+    seen = sweep.sweep(db, Verdicts(**GONE), ME, at(600), ended=away)
+    assert read(db, "r1")[0] == "running" and seen == [("r1", "unknown", "its stored evidence could not be asked about (RuntimeError)")]
+    assert sweep.sweep(db, Verdicts(**GONE), ME, at(700), ended=lambda run_id: END)[0][1] == "finished"   # and it is looked at again
+
+
+def test_the_store_is_asked_only_about_a_suspect_whose_owner_is_gone(db):
+    a_run(db, "r1", beat=0)
+    asked = []
+    sweep.sweep(db, Verdicts(**{THEM: (run_owner.ALIVE, "running")}), ME, at(600), ended=lambda run_id: asked.append(run_id))
+    assert asked == [] and read(db, "r1")[0] == "running"
+
+
+def test_the_keeper_gives_the_sweep_its_way_of_asking_the_store(db):
+    a_run(db, "r1", beat=-600)
+    k = sweep.Keeper(ME, Verdicts(**GONE), Sessions(db), clock=Tick(), ended=lambda run_id: END)
+    k.once()
+    assert read(db, "r1")[0] == "completed"
+
+
+def test_what_the_store_holds_of_a_runs_end(monkeypatch):
+    from backend import evidence, evidence_persist as persist, evidence_store as es
+    from backend.evidence import EvidenceRecord
+    from backend.tests.test_req481_evidence_store import S3
+    s3, run_id = S3(), "3f0c2d1e-5a6b-4c7d-8e9f-0a1b2c3d4e5f"
+    worker = persist.Persister(es.EvidenceStore("evidence", s3))
+    monkeypatch.setattr(persist, "_shared", worker)
+    assert sweep.stored_end(run_id) is None                                 # nothing stored
+    record = EvidenceRecord(run_id, "A run", "api")
+    worker.begin(run_id, record, durable=True)
+    record.add_step_evidence({"step_number": 1, "intent": "x"}, {"status": "passed"})
+    record.add_step_evidence({"step_number": 2, "intent": "y"}, {"status": "failed"})
+    worker.step(run_id)
+    assert worker.drain(5) == 0 and sweep.stored_end(run_id) is None        # a record that is not final says nothing
+    record.finalize()
+    worker.final(run_id, "aborted")
+    assert worker.drain(5) == 0
+    assert sweep.stored_end(run_id) == ("aborted", {"passed": 1, "failed": 1, "skipped": 0, "errors": 0, "total": 2, "reconciled": True})
+    s3.fault("get", "AccessDenied", "record.json")
+    with pytest.raises(RuntimeError):
+        sweep.stored_end(run_id)                                            # unreadable is not "no final record"
+    monkeypatch.setattr(persist, "_shared", persist.Persister(None))
+    assert sweep.stored_end(run_id) is None                                 # a process that keeps nothing
+
+
+# rule 8: one failed try at this process's surroundings settles nothing for good
+ARN = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "a" * 32
+
+
+def test_a_task_name_that_could_not_be_read_is_tried_again_and_its_runs_are_handed_to_it(monkeypatch, db, logged):
+    monkeypatch.setattr(sweep, "_shared", None)
+    tries, made = [], []
+
+    def read_arn():
+        tries.append(1)
+        if len(tries) < 3:
+            raise ValueError("no task named")
+        return ARN
+    k = sweep.shared(sessions=Sessions(db), read_arn=read_arn, ecs_client=lambda: made.append(1) or "an ECS client")
+    stand_in = k.owner
+    assert stand_in.startswith("unreadable-") and made == []
+    db.add(sweep.claim(Run(id="mine", org_id="o", status="running", created_at=at(0)), k.owner)); db.commit()
+    a_run(db, "theirs", owner=THEM)
+    k.once()                                                               # still unreadable: nothing changes
+    assert k.owner == stand_in and read(db, "mine")[1] == stand_in and len(tries) == 2
+    k.once()
+    assert k.owner == ARN + "#" + run_owner.START_ID and read(db, "mine")[1] == k.owner and read(db, "theirs")[1] == THEM
+    assert k.owners.me == ARN and k.owners.ecs == "an ECS client" and made == [1]
+    k.once()
+    assert len(tries) == 3 and made == [1]                                 # known now: asked no more
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_an_ecs_client_that_could_not_be_made_is_tried_again(monkeypatch, db):
+    monkeypatch.setattr(sweep, "_shared", None)
+    tries = []
+
+    def client():
+        tries.append(1)
+        if len(tries) < 2:
+            raise OSError("no credentials yet")
+        return "an ECS client"
+    k = sweep.shared(sessions=Sessions(db), read_arn=lambda: ARN, ecs_client=client)
+    assert k.owners.ecs is None and k.owner.startswith(ARN)
+    k.once()
+    assert k.owners.ecs == "an ECS client" and len(tries) == 2
+    k.once()
+    assert len(tries) == 2
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_outside_ecs_nothing_is_tried_again(monkeypatch, db):
+    monkeypatch.setattr(sweep, "_shared", None)
+    made = []
+    k = sweep.shared(sessions=Sessions(db), read_arn=lambda: None, ecs_client=lambda: made.append(1))
+    k.once(); k.once()
+    assert made == [] and k.owner.startswith("local#") and k.read_arn is None and k.make_ecs is None
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+# rule 7: a run taken from this process is lost to it
+def test_a_run_the_keeper_finds_taken_is_lost_for_good(monkeypatch, db):
+    a_run(db, "r1", owner=ME)
+    k = keeper(db)
+    monkeypatch.setattr(sweep, "_shared", k)
+    k.watch("r1")
+    assert sweep.lost("r1") is False
+    assert sweep.interrupt(db, "r1", ME, at(5)) is True                    # another process took it
+    k.once()
+    assert sweep.lost("r1") is True and "r1" not in k.watched
+    k.once()
+    assert sweep.lost("r1") is True and sweep.lost("r2") is False
+    monkeypatch.setattr(sweep, "_shared", None)
+    assert sweep.lost("r1") is False                                       # a process without a keeper lost nothing

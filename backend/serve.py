@@ -145,7 +145,9 @@ def keep_runs():
     from backend import run_sweep
     from backend.orchestrator import active_runs
 
-    def taken(run_id):
+    def taken(run_id):   # run_sweep rule 7: stopped, and nothing more of it is stored from here
+        from backend import evidence_persist
+        evidence_persist.shared().abandon(run_id)
         run = active_runs.get(run_id)
         if run is not None:
             run.abort_requested = True

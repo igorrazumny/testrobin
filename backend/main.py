@@ -709,6 +709,8 @@ def _mirror_run_status_to_db(run, db_run_id):
         # this process's name. A run judged interrupted in the meantime keeps that, and nothing more is written.
         if not run_sweep.finish(db, db_run_id, keeper.owner, run.status.value, summary):
             logger.error("REQ-481 run %s: its end was not written; its row is not this process's running run", db_run_id)
+            keeper.lose(db_run_id)                              # rule 7: nothing more of it is written from here
+            evidence_persist.shared().abandon(run.run_id)
             return
         from backend.audit import log_action
         org_id = db.query(RunModel.org_id).filter(RunModel.id == db_run_id).scalar()
@@ -718,7 +720,8 @@ def _mirror_run_status_to_db(run, db_run_id):
 
 
 def _trace_unless_demo(run):
-    return None if demo_visitors.owner(run.run_id) else save_trace(run.to_dict())  # REQ-612: nothing of a visitor is kept
+    # REQ-612: nothing of a visitor is kept; REQ-481: nor of a run taken from this process (run_sweep rule 7)
+    return None if demo_visitors.owner(run.run_id) or run_sweep.lost(run.run_id) else save_trace(run.to_dict())
 
 
 def _finalize_run(run, record, db_run_id, run_id):
@@ -746,8 +749,9 @@ def _finalize_run(run, record, db_run_id, run_id):
     # REQ-573 clause 6: the run path attaches REQ-582's narrative next, so the report waits for it (bounded)
     _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
-    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
+    # REQ-481: the row's end first, since that is where a run taken from this process is found out; the trace after
     _step("db_mirror", lambda: None if demo_visitors.owner(run_id) else _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
     # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
     # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
     # always defined. Do NOT run this service on <3.11.
@@ -930,7 +934,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
         # Persist RunStep to DB for ALCOA+ audit trail (as before REQ-481: only for a run of an application or test case)
-        if db_run_id and steps_in_db and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
+        if db_run_id and steps_in_db and not demo_visitors.owner(run_id) and not run_sweep.lost(db_run_id):  # REQ-612; REQ-481 rule 7
             try:
                 from backend.db import use_db, get_db
                 if use_db():
@@ -1067,7 +1071,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 # narrative is in the PDF with no extra save.
                 await record.attach_narrative_async()
             finally:
-                evidence_persist.shared().final(run_id)  # REQ-481: the final record, however the run ended
+                evidence_persist.shared().final(run_id, run.status.value)  # REQ-481: the final record, however the run ended
 
     demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 
