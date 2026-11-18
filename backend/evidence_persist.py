@@ -33,13 +33,17 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    process that dies of it would change the run, against clause 7).
 
 state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
+
+shared() is the process's one worker, made at first use with the store the environment names (EVIDENCE_BUCKET). With
+no bucket named no run is durable (a developer's machine). A bucket that is named but whose store cannot be made is
+a failure like any other: runs are kept, and every one of them reads incomplete.
 """
 import logging
 import queue
 import threading
 import time
 
-from backend import evidence_codec
+from backend import evidence_codec, evidence_store
 
 logger = logging.getLogger("testrobin")
 DRAIN_SECONDS = 20
@@ -50,6 +54,35 @@ def cause_of(exc):
     answer = getattr(exc, "response", None)
     code = answer.get("Error", {}).get("Code") if isinstance(answer, dict) else None
     return type(exc).__name__ + (f" ({code})" if isinstance(code, str) and code else "")
+
+
+class Down:
+    """The store of a process whose real one could not be made: it refuses every save, so the evidence of each run
+    reads incomplete instead of "not kept", which would say nobody meant to keep it."""
+
+    def put_image(self, run_id, name, data):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+    def write_record(self, run_id, stored):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+
+_shared = None
+_shared_lock = threading.Lock()
+
+
+def shared():
+    """This process's worker (see the header). Never raises."""
+    global _shared
+    with _shared_lock:
+        if _shared is None:
+            try:
+                store = evidence_store.from_environment()
+            except Exception as exc:  # noqa: BLE001 - rule 1: the app runs; its evidence reads incomplete
+                logger.error("REQ-481 the evidence store could not be made: %s", cause_of(exc))
+                store = Down()
+            _shared = Persister(store)
+        return _shared
 
 
 class Persister:

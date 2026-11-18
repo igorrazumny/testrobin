@@ -46,6 +46,7 @@ logger = logging.getLogger("testrobin")
 PAIR_ENV = "ORIGIN_TLS_PAIR"
 REPLACED_ENV = ("ORIGIN_TLS_CERT", "ORIGIN_TLS_KEY")   # read until 2026-11; never set in production
 KEEP_ALIVE = 75   # seconds; above the load balancer's 60 s idle timeout and CloudFront's 5 s origin keep-alive
+GRACEFUL = 10     # seconds a stopping server waits for open connections (a run page's stream) before closing them
 
 
 class Listener(uvicorn.Server):
@@ -87,7 +88,8 @@ def listeners(app, tls, host="0.0.0.0", port=None, tls_port=None):
     """The servers: plain HTTP on PORT with the app's lifespan, and TLS on TLS_PORT without it."""
     port = int(os.environ.get("PORT") or 8080) if port is None else port
     tls_port = int(os.environ.get("TLS_PORT") or 8443) if tls_port is None else tls_port
-    common = {"host": host, "log_level": "info", "proxy_headers": False, "timeout_keep_alive": KEEP_ALIVE}
+    common = {"host": host, "log_level": "info", "proxy_headers": False, "timeout_keep_alive": KEEP_ALIVE,
+              "timeout_graceful_shutdown": GRACEFUL}
     servers = [Listener(uvicorn.Config(app, port=port, lifespan="auto", **common))]
     if tls:
         servers.append(Listener(uvicorn.Config(app, port=tls_port, lifespan="off", ssl_certfile=tls, **common)))
@@ -124,7 +126,23 @@ def main():
     servers = listeners(app, tls)
     if tls is None:
         logger.info("TLS listener off: %s is not set (REQ-594)", PAIR_ENV)
-    asyncio.run(run(servers))
+    asyncio.run(run(servers))   # back when the servers have finished and every task still running was cancelled
+    save_evidence_before_exit()
+
+
+def save_evidence_before_exit(worker=None):
+    """REQ-481: the last thing the process does. The runs' tasks have ended (each handed over its final record on
+    the way out), so the evidence worker now gets its 20 seconds. What it says is logged as it is: a number of runs
+    that were not saved in time, or that it could not be told, which is unknown and never "all saved"."""
+    from backend import evidence_persist
+    left = (worker or evidence_persist.shared()).drain()
+    if left is None:
+        logger.error("REQ-481 at shutdown it could not be told whether every run's evidence was saved")
+    elif left:
+        logger.error("REQ-481 at shutdown %d run(s) still had evidence to save; they read incomplete", left)
+    else:
+        logger.info("REQ-481 at shutdown every save that was handed over had finished")
+    return left
 
 
 if __name__ == "__main__":

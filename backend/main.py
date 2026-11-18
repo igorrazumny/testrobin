@@ -44,6 +44,7 @@ from backend.grounding import vision_locate
 from backend import execution_config  # REQ-573: the execution-configuration id the report names
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
+from backend import evidence_persist, evidence_store  # REQ-481: runs save their evidence as they go
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
@@ -903,6 +904,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     if not req.headless:
         record.browser = "the user's browser (TestRobin extension)"
     active_evidence[run_id] = record
+    # REQ-481: decided once, here, and kept: a demo visitor's run is never stored (REQ-612). Record 0 is handed over.
+    durable = evidence_persist.shared().begin(run_id, record, durable=not demo_visitors.owner(run_id))
 
     def _on_step_complete(step, result):
         """Callback: record evidence for each completed step."""
@@ -954,6 +957,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             except Exception as e:
                 logger.warning("RunStep persist failed: %s", e)
 
+        evidence_persist.shared().step(run_id)  # REQ-481: the record as it is now, this step's pictures included
         # REQ-040: notify any SSE subscribers that the run state changed.
         push_run_event(run_id)
 
@@ -983,6 +987,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                         test_case_id=req.test_case_id or None,
                         triggered_by=user.id, trigger_type="manual",
                         status="running",
+                        evidence=evidence_store.MARK if durable else None,  # REQ-481: written with the row, never later
                     )
                     db.add(db_run)
                     db.commit()
@@ -1050,13 +1055,16 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             # "running" row). _teardown_and_finalize() runs the fallible teardown in
             # a try whose inner `finally` performs the (synchronous) persistence,
             # so it completes even through a cancelled or raising teardown.
-            await _teardown_and_finalize(run, driver, record, _db_run_id, run_id)
-            # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
-            # raises, bounded by its own timeout. An immediate report download gets the
-            # deterministic fallback finalize() set; the richer narrative overwrites it seconds
-            # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
-            # narrative is in the PDF with no extra save.
-            await record.attach_narrative_async()
+            try:
+                await _teardown_and_finalize(run, driver, record, _db_run_id, run_id)
+                # REQ-582: attach the verbal execution-summary narrative LAST. Best-effort, never
+                # raises, bounded by its own timeout. An immediate report download gets the
+                # deterministic fallback finalize() set; the richer narrative overwrites it seconds
+                # later. /reports/{run_id} reads this SAME live record from active_evidence, so the
+                # narrative is in the PDF with no extra save.
+                await record.attach_narrative_async()
+            finally:
+                evidence_persist.shared().final(run_id)  # REQ-481: the final record, however the run ended
 
     demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 
@@ -1139,12 +1147,14 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
                                     app_url=req.app_url or "")
             record.browser = "the user's browser (TestRobin extension)"
             active_evidence[child_id] = record
+            evidence_persist.shared().begin(child_id, record, durable=not demo_visitors.owner(child_id))  # REQ-481
             try:
                 await execute_run(run, _safe_send, queue)
             except Exception as e:
                 logger.warning("Batch child %s failed: %s", child_id, e)
             finally:
                 record.finalize()
+                evidence_persist.shared().final(child_id)  # REQ-481
             save_trace(run.to_dict())
 
         await _safe_send({"type": "batch_complete", "batch_id": batch_id,
