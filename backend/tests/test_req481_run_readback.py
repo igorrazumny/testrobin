@@ -254,8 +254,8 @@ def test_a_cut_off_runs_report_is_unavailable_while_the_database_cannot_be_asked
     assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
 
 
-def test_a_run_that_ended_some_other_way_with_no_final_record_stored_still_waits(process, client, db, s3):
-    """Open: what such a report should say is not decided, so none is made."""
+def test_a_run_that_ended_with_no_final_record_stored_waits_while_its_process_may_be_alive(process, client, db, s3):
+    """Clause 7a needs the process confirmed gone; this owner is a task nobody here can ask about."""
     a_saved_run(steps=(("passed", ""),), final=False)
     a_row(db, "completed", {"passed": 2, "failed": 0, "skipped": 0, "errors": 0, "total": 2})
     process()
@@ -447,3 +447,155 @@ def test_making_the_interrupted_report_leaves_the_evidence_as_the_store_holds_it
     fresh = client.get(f"/evidence/{RUN}").json()
     assert after == fresh and after["overall_status"] == "passed"
     assert "TestRobin stopped" not in str(after) and s3.objects[f"runs/{RUN}/record.json"] == stored
+
+
+# --- clause 7a (delegation of 2026-11-18): a run that ended, but whose final evidence was never saved -------------
+SAVE_FAILED = "Evidence incomplete: a save of this run's evidence failed. This report holds what was recorded; steps or pictures may be missing."
+
+
+def ended_unsaved(process, db, counted, status="completed", saved=(("passed", ""),)):
+    a_saved_run(steps=saved, final=False)
+    a_row(db, status, {"passed": counted, "failed": 0, "skipped": 0, "errors": 0, "total": counted}, finished=T0 + timedelta(seconds=90))
+    process()
+
+
+@pytest.mark.parametrize("status", ["completed", "aborted"])
+def test_once_its_process_is_gone_the_report_is_made_from_the_saved_steps_with_the_note(process, client, db, s3, owners, status):
+    judge = owners("gone")
+    ended_unsaved(process, db, counted=1, status=status)
+    stored = s3.objects[f"runs/{RUN}/record.json"]
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200 and judge.asked == [OWNER]
+    page = " ".join(pdf_text(r.content).split())
+    assert SAVE_FAILED in page and "were not saved" not in page            # every step the run counted is here
+    assert "Outcome: PASSED." in page and "Evidence state incomplete, review required" in page
+    assert "TestRobin stopped" not in page
+    assert s3.objects[f"runs/{RUN}/record.json"] == stored                 # made from a copy; the record is as it was
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content
+    assert client.get(f"/runs/{RUN}").json()["status"] == status          # the run page keeps the row's own result
+
+
+def test_with_fewer_steps_saved_than_the_run_counted_the_outcome_is_inconclusive_and_the_note_says_how_many(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=3)
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert SAVE_FAILED + " 2 of the run's 3 steps were not saved." in page
+    assert "Outcome: INCONCLUSIVE." in page and "Outcome: PASSED" not in page
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["status"] == "completed" and got["summary"]["passed"] == 3   # the row's own result, untouched
+
+
+@pytest.mark.parametrize("verdict", ["alive", "unknown"])
+def test_while_its_process_is_alive_or_cannot_be_judged_no_report_is_made(process, client, db, s3, owners, verdict):
+    owners(verdict)
+    ended_unsaved(process, db, counted=1)
+    assert client.get(f"/reports/{RUN}").status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_judge_that_cannot_be_asked_is_unavailable_for_an_ended_run_too(process, client, db, s3, owners):
+    owners(RuntimeError("ecs is away"))
+    ended_unsaved(process, db, counted=1)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_run_whose_own_process_wrote_failed_is_outside_clause_7a_and_still_waits(process, client, db, s3, owners):
+    """Open: the requirement names completed and aborted; a crash status the owner wrote
+    itself, with no final record, is not decided."""
+    owners("gone")
+    ended_unsaved(process, db, counted=1, status="failed")
+    assert client.get(f"/reports/{RUN}").status_code == 202
+
+
+# --- clause 1a: a run's warnings are kept with its evidence and shown again -----------------------------------------------
+WARNINGS = [{"type": "login_wall", "text": "The page asked for a login TestRobin's browser does not have."},
+            {"type": "popup", "text": "A dialog opened that the headless browser cannot drive."}]
+
+
+def test_a_runs_warnings_read_after_a_restart_exactly_as_they_showed_live(process, client, db, s3):
+    worker = persist.shared()
+    record = EvidenceRecord(RUN, "Sign in works", "api", mode="headless")
+    evidence.active_evidence[RUN] = record
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    live = ExecutionRun(RUN, "s", [])
+    live.warnings = [dict(w) for w in WARNINGS]
+    worker.final(RUN, "completed", live.warnings)
+    assert worker.drain(5) == 0
+    a_row(db, "completed", {"total": 0})
+    process()
+    got = client.get(f"/runs/{RUN}").json()
+    assert got["warnings"] == live.to_dict()["warnings"] == WARNINGS
+    assert "login" not in " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split()).lower()   # not in the report
+
+
+def test_a_run_without_warnings_and_a_run_with_no_final_record_show_none(process, client, db, s3):
+    a_saved_run(final=False)
+    a_row(db)
+    process()
+    assert client.get(f"/runs/{RUN}").json()["warnings"] == [] and "warnings" not in s3.record()
+
+
+@pytest.mark.parametrize("summary, words", [
+    ({}, "How many steps the run had is not recorded."),
+    ({"passed": "1", "failed": 0, "skipped": 0, "errors": 0}, "How many steps the run had is not recorded."),
+    ({"passed": 0, "failed": 0, "skipped": 0, "errors": 0}, "The run counted 0 steps and 1 are saved here."),
+])
+def test_a_count_that_is_not_recorded_or_does_not_agree_is_inconclusive_never_taken_as_complete(process, client, db, s3, owners, summary, words):
+    owners("gone")
+    a_saved_run(steps=(("passed", ""),), final=False)
+    a_row(db, "completed", summary, finished=T0 + timedelta(seconds=90))
+    process()
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert SAVE_FAILED + " " + words in page and "Outcome: INCONCLUSIVE." in page and "Outcome: PASSED" not in page
+    assert "Passed" in page                                                # the saved step keeps its own result
+
+
+# --- A report made from saved steps states nothing about the run as a whole ----------
+NO_OVERALL = "The run's steps are not all accounted for in this evidence, so no overall status is stated here."
+
+
+def test_a_partial_reports_own_lines_speak_of_the_saved_steps_and_state_no_overall_result(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=3)                                   # one passed step saved, three counted
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "INCONCLUSIVE" in page and "Overall status" not in page and "Executed 1 step" not in page
+    assert "1 step saved: 1 passed, 0 failed, 0 errored, 0 skipped. " + NO_OVERALL in page
+    assert "1 of the 1 saved steps passed; 0 exceptions." in page and "1 saved steps: 1 passed" in page
+    assert "1 of 1 steps passed" not in page and "Passed" in page           # the saved step keeps its own result
+
+
+def test_no_saved_step_of_a_run_that_counted_steps_is_not_called_no_executed_step(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=2, saved=())
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert SAVE_FAILED + " 2 of the run's 2 steps were not saved." in page and "Outcome: INCONCLUSIVE." in page
+    assert "No step's evidence was saved." in page and "No step was executed" not in page
+    assert "0 steps saved: 0 passed, 0 failed, 0 errored, 0 skipped. " + NO_OVERALL in page and "Executed 0 step" not in page
+
+
+def test_with_every_counted_step_saved_the_reports_lines_stay_those_of_a_whole_run(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=1)
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Executed 1 step: 1 passed, 0 failed, 0 errored, 0 skipped. Overall status: passed." in page
+    assert "1 of 1 steps passed; 0 exceptions." in page and "saved steps" not in page and NO_OVERALL not in page
+
+
+def test_a_run_that_counted_no_step_and_saved_none_still_reads_as_ended_before_its_first_step(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=0, saved=())
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "No step was executed: the run ended before its first step." in page and "No step's evidence was saved" not in page
+
+
+def test_an_interrupted_runs_report_counts_what_was_saved_never_what_was_executed(process, client, db, s3):
+    a_saved_run(steps=(), final=False)
+    a_row(db)
+    process()
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Outcome: EXECUTION ERROR." in page and "No step's evidence was saved." in page
+    assert "No step was executed" not in page and "Executed 0 step" not in page
+    assert "0 steps saved: 0 passed, 0 failed, 0 errored, 0 skipped. Overall status: error." in page
