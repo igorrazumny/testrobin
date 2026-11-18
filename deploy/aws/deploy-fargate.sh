@@ -144,8 +144,10 @@ echo "pre-flight OK"
 
 # --- evidence storage (REQ-481 clause 3; the plan, revision 5, step 1) ---
 # The app's own role and its evidence bucket, made and proved by make setup-evidence and make proof-evidence-role.
-# Read here, before anything changes. The task gets the role and the bucket's name only when both are there. Only
-# IAM's explicit "no such role" means off; any other failed read, or a role without its bucket, stops the deploy.
+# Read here, before anything changes. Every task gets the role and the bucket's name: the app saves each run's
+# evidence there from its first step (backend/evidence_persist.py), so a task without them would run tests whose
+# reports do not survive it. No role, a failed read, or a role without its bucket stops the deploy with nothing
+# changed. (Until 2026-11-18 IAM's explicit "no such role" meant a deploy without evidence.)
 # The service's own code for a failed call, read from where the CLI puts it: "An error occurred (CODE) when calling
 # the OPERATION operation" at the start of the first line with text. The word is not looked for anywhere else in
 # the message, which can carry any text, a caller's ARN included.
@@ -170,21 +172,23 @@ if TASK_ROLE_ARN=$(aws iam get-role --role-name "${PROJECT}-task-role" --query '
   fi
   echo "evidence: on (role ${PROJECT}-task-role, bucket ${EVIDENCE_BUCKET})"
 elif error_code_is "$EVIDENCE_ERR" NoSuchEntity GetRole; then
-  TASK_ROLE_ARN=""
-  echo "evidence: off (no role ${PROJECT}-task-role; make setup-evidence makes it)"
+  rm -f "$EVIDENCE_ERR"
+  die "there is no role ${PROJECT}-task-role, so the app could not keep its runs' evidence (REQ-481); nothing was changed. Make it and its bucket first: make setup-evidence"
 else
   CAUSE=$(grep -m 1 '[^[:space:]]' "$EVIDENCE_ERR" | head -c 300); rm -f "$EVIDENCE_ERR"
   die "could not tell whether the role ${PROJECT}-task-role exists (${CAUSE}); nothing was changed"
 fi
 rm -f "$EVIDENCE_ERR"
-TASK_ROLE_JSON=""
-EVIDENCE_ENV=""
-if [ -n "$TASK_ROLE_ARN" ]; then
-  TASK_ROLE_JSON="
+[ -n "$TASK_ROLE_ARN" ] && [ -n "$EVIDENCE_BUCKET" ] || die "the evidence role or bucket was not read; nothing was changed"
+TASK_ROLE_JSON="
   \"taskRoleArn\": \"${TASK_ROLE_ARN}\","
-  EVIDENCE_ENV=",
+EVIDENCE_ENV=",
       {\"name\": \"EVIDENCE_BUCKET\", \"value\": \"${EVIDENCE_BUCKET}\"}"
-fi
+# How long ECS waits between asking the container to stop and killing it (its default is 30 s). The app needs, one
+# after the other: 10 s until a stopping server closes open connections (backend/serve.py, GRACEFUL), the runs'
+# own way out (the browser's stop, and up to 30 s for a report's narrative), and 20 s for the evidence worker to
+# store what was handed over (backend/evidence_persist.py, DRAIN_SECONDS). Fargate allows at most 120.
+STOP_TIMEOUT=90
 # --- end evidence storage ---
 
 # --- the deploy guard (REQ-594; the protection on plan, revision 2, section 7) ---
@@ -305,6 +309,7 @@ cat > "$TASKDEF_JSON" <<JSON
     "name": "${PROJECT}",
     "image": "${IMAGE}",
     "essential": true,
+    "stopTimeout": ${STOP_TIMEOUT},
     "portMappings": [{"containerPort": 8080, "protocol": "tcp"}],
     "environment": [
       {"name": "RUNROBIN_USE_DB", "value": "true"},
