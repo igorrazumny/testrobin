@@ -24,18 +24,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "aws" / "db-inventory.sh"
 SQL = ROOT / "deploy" / "aws" / "db-inventory.sql"
-NAME = "testrobin-db-inventory"
+PREFIX = "testrobin-db-inventory-"
+OTHER = PREFIX + "20261118T100000Z-4242-7"          # another inventory, started by someone else and still at work
 PASSWORD = "sentinel-PASSWORD-9f3"
 HOST = "testrobin-db.c1abcdefghij.us-east-2.rds.amazonaws.com"
 URL = f"postgresql+psycopg2://testrobin:{PASSWORD}@{HOST}:5432/testrobin"
 
 _FAKE_AWS = r'''#!/usr/bin/env python3
 import json, os, subprocess, sys
-D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"; NAME = "testrobin-db-inventory"
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"; PRE = "testrobin-db-inventory-"
 def env(name): return os.environ.get(name, "")
 with open(os.path.join(D, "calls.jsonl"), "a") as f: f.write(json.dumps(a) + "\n")
 P = os.path.join(D, "state.json")
-s = json.load(open(P)) if os.path.exists(P) else {"tds": {}, "tasks": {}, "logs": False}
+s = json.load(open(P)) if os.path.exists(P) else {"tds": {}, "tasks": {}, "logs": []}
 def save():
     with open(P + f".{os.getpid()}", "w") as f: json.dump(s, f)
     os.replace(P + f".{os.getpid()}", P)
@@ -44,6 +45,7 @@ def out(v): print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
 def fail(code, op, text="refused"):
     sys.stderr.write(f"\naws: [ERROR]: An error occurred ({code}) when calling the {op} operation: {text}\n"); sys.exit(254)
 def violation(): open(os.path.join(D, "violation"), "a").write(json.dumps(a) + "\n"); sys.exit(98)
+def family_of(arn): return arn.split("/")[-1].split(":")[0]
 
 READS = {"sts get-caller-identity", "rds describe-db-instances", "rds describe-db-proxies", "ec2 describe-security-groups",
          "lambda list-functions", "scheduler list-schedules", "events list-rules", "ecs list-task-definition-families",
@@ -52,9 +54,14 @@ READS = {"sts get-caller-identity", "rds describe-db-instances", "rds describe-d
 OWN = {"logs create-log-group", "logs delete-log-group", "ecs register-task-definition", "ecs run-task", "ecs stop-task",
        "ecs deregister-task-definition", "ecs delete-task-definitions"}
 if cmd not in READS | OWN: violation()                      # anything else, an SSM read of the secret included
-for flag, allowed in (("--cluster", "testrobin"), ("--family", NAME), ("--family-prefix", NAME),
-                      ("--log-group-name", "/ecs/" + NAME), ("--log-group-name-prefix", "/ecs/" + NAME)):
-    if flag in a and arg(flag) != allowed: violation()
+if "--cluster" in a and arg("--cluster") != "testrobin": violation()
+for flag, lead in (("--family", PRE), ("--family-prefix", PRE), ("--log-group-name", "/ecs/" + PRE), ("--log-group-name-prefix", "/ecs/" + PRE)):
+    if flag in a and not arg(flag).startswith(lead): violation()
+if cmd in OWN:   # what a call changes, by the inventory it belongs to: the tests ask whose it was
+    whose = (arg("--log-group-name") or "")[len("/ecs/"):] or family_of(arg("--task-definition") or arg("--task-definitions") or "") \
+        or s["tasks"].get(arg("--task") or "", {}).get("family", "")
+    if cmd == "ecs register-task-definition": whose = json.load(open(arg("--cli-input-json")[len("file://"):]))["family"]
+    with open(os.path.join(D, "changed.jsonl"), "a") as f: f.write(json.dumps([cmd, whose]) + "\n")
 if cmd in env("FAKE_READ_FAIL").split(","): fail("AccessDenied", "Some", "User: arn:aws:iam::1:user/x is not authorized")
 if cmd in env("FAKE_EMPTY").split(","): out("[]" if arg("--output") == "json" else "")
 if cmd == "sts get-caller-identity": out(ACCT)
@@ -71,26 +78,36 @@ if cmd == "ecs list-task-definition-families": out("testrobin\ttestrobin-other")
 if cmd == "ecs describe-task-definition": out("1" if arg("--task-definition") == "testrobin" else "0")
 if cmd == "iam get-role": out(f"arn:aws:iam::{ACCT}:role/{arg('--role-name')}")
 if cmd == "elbv2 describe-load-balancers": out("subnet-a\tsubnet-b")
-if cmd == "logs create-log-group": s["logs"] = True; save(); sys.exit(0)
-if cmd == "logs describe-log-groups": out("/ecs/" + NAME if s["logs"] else "")
-if cmd == "logs delete-log-group": s["logs"] = False; save(); sys.exit(0)
+if cmd == "logs create-log-group":
+    name = arg("--log-group-name")[len("/ecs/"):]
+    if env("FAKE_LOG_FAILS"): fail("ResourceAlreadyExistsException", "CreateLogGroup", "The specified log group already exists")
+    s["logs"].append(name); save(); sys.exit(0)
+if cmd == "logs describe-log-groups":
+    lead = arg("--log-group-name-prefix")[len("/ecs/"):]
+    out("\t".join("/ecs/" + n for n in s["logs"] if n.startswith(lead)))
+if cmd == "logs delete-log-group":
+    name = arg("--log-group-name")[len("/ecs/"):]
+    if name in s["logs"]: s["logs"].remove(name)
+    save(); sys.exit(0)
 if cmd == "logs get-log-events":
     path = os.path.join(D, "task.log")
     out(open(path).read().splitlines() if os.path.exists(path) else [])
 if cmd == "ecs list-tasks":
     assert arg("--desired-status") in ("RUNNING", "STOPPED"), a
-    out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status")))
-if cmd == "ecs list-task-definitions": out("\t".join(k for k, st in s["tds"].items() if st == arg("--status")))
+    if "--family" not in a: out("arn:aws:ecs:us-east-2:123456789012:task/testrobin/the-app")   # what runs in the cluster now
+    out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status") and t["family"] == arg("--family")))
+if cmd == "ecs list-task-definitions":
+    out("\t".join(k for k, st in s["tds"].items() if st == arg("--status") and family_of(k).startswith(arg("--family-prefix"))))
 if cmd == "ecs register-task-definition":
     td = json.load(open(arg("--cli-input-json")[len("file://"):]))
     json.dump(td, open(os.path.join(D, "taskdef.json"), "w"))
-    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task-definition/{NAME}:1"; s["tds"][arn] = "ACTIVE"; save(); out(arn)
+    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task-definition/{td['family']}:1"; s["tds"][arn] = "ACTIVE"; save(); out(arn)
 if cmd == "ecs run-task":
     td = json.load(open(os.path.join(D, "taskdef.json"))); c = td["containerDefinitions"][0]
-    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task/testrobin/t1"
-    if "taskRoleArn" in td or "FARGATE,weight=1" not in " ".join(a): violation()
-    if env("FAKE_NEVER_STOPS"): s["tasks"][arn] = {"desired": "RUNNING", "last": "RUNNING"}; save(); out(arn)
-    s["tasks"][arn] = {"desired": "STOPPED", "last": "STOPPED"}; save()
+    arn = f"arn:aws:ecs:us-east-2:{ACCT}:task/testrobin/{td['family'][-20:]}"
+    if "taskRoleArn" in td or "FARGATE,weight=1" not in " ".join(a) or family_of(arg("--task-definition")) != td["family"]: violation()
+    if env("FAKE_NEVER_STOPS"): s["tasks"][arn] = {"desired": "RUNNING", "last": "RUNNING", "family": td["family"]}; save(); out(arn)
+    s["tasks"][arn] = {"desired": "STOPPED", "last": "STOPPED", "family": td["family"]}; save()
     given = {x["name"]: x["value"] for x in c["environment"]}
     given.update({x["name"]: env("FAKE_URL") for x in c["secrets"]})       # as ECS injects a secret
     if env("FAKE_DOCKER"):   # the real image, as ECS would run it
@@ -104,6 +121,7 @@ if cmd == "ecs run-task":
     open(os.path.join(D, "task.log"), "w").write(r.stdout + r.stderr)
     s["exit"] = r.returncode; save(); out(arn)
 if cmd == "ecs describe-tasks":
+    if arg("--tasks").endswith("/the-app"): out("arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:60")
     if "lastStatus" in arg("--query"):
         t = s["tasks"][arg("--tasks")]
         if t["desired"] == "STOPPED" and t["last"] != "STOPPED": t["last"] = "STOPPED"; save(); out("DEACTIVATING")
@@ -172,12 +190,30 @@ def state(fake):
     return json.loads((fake / "state.json").read_text())
 
 
+def changed(fake):
+    """Every call that changed something, as [what, whose]: whose is the inventory's own name."""
+    path = fake / "changed.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def another_inventory(fake):
+    """Someone else's inventory, at work: its task running, its definition active, its log there."""
+    (fake / "state.json").write_text(json.dumps({
+        "tds": {f"arn:aws:ecs:us-east-2:123456789012:task-definition/{OTHER}:9": "ACTIVE"},
+        "tasks": {"arn:aws:ecs:us-east-2:123456789012:task/testrobin/other": {"desired": "RUNNING", "last": "RUNNING", "family": OTHER}},
+        "logs": [OTHER]}))
+
+
 def clean(fake, r):
-    """Nothing of the inventory is left, nothing outside it was touched, and no secret was shown."""
+    """Nothing of this run's inventory is left, nothing of anyone else's was touched, and no secret was shown."""
     assert not (fake / "violation").exists(), (fake / "violation").read_text()
     s = state(fake)
-    assert all(t["last"] == "STOPPED" for t in s["tasks"].values()) and s["logs"] is False
-    assert all(status == "DELETE_IN_PROGRESS" for status in s["tds"].values())
+    own = lambda name: name.startswith(PREFIX) and name != OTHER   # noqa: E731
+    assert all(t["last"] == "STOPPED" for t in s["tasks"].values() if own(t["family"]))
+    assert not [name for name in s["logs"] if own(name)]
+    assert all(status == "DELETE_IN_PROGRESS" for arn, status in s["tds"].items() if own(arn.split("/")[-1].split(":")[0]))
+    whose = {name for _, name in changed(fake)}
+    assert len(whose) <= 1 and OTHER not in whose and all(own(name) for name in whose), changed(fake)   # one name, its own
     shown = r.stdout + r.stderr
     assert PASSWORD not in shown and HOST not in shown and "10.0.1.5" not in shown, shown
     return shown
@@ -198,9 +234,12 @@ def test_the_inventory_reads_every_section_in_a_read_only_session_and_leaves_not
     assert len(sections()) >= 20 and sections()[-1] == "end"
     assert "removed what the inventory created (checked)" in shown
     for around in ("instance", "proxies", "who-may-connect", "functions-in-a-network", "schedules", "rules",
-                   "task-definitions-given-the-database"):
+                   "task-definitions-given-the-database", "task-definitions-of-running-tasks"):
         assert f"AROUND {around}" in shown
-    assert "AROUND proxies\n  (none)" in shown and "AROUND task-definitions-given-the-database\n  testrobin\n" in shown
+    assert "AROUND proxies\n  (none)" in shown
+    assert "(the latest active revision of each family only; older revisions are not read)\n  testrobin\n" in shown   # its scope said
+    assert "whatever its revision)\n  arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:60\n" in shown
+    assert "what each one targets is not read here" in shown
 
 
 def test_the_task_gets_the_secret_from_ecs_and_this_machine_never_reads_it(fake):
@@ -287,7 +326,8 @@ def test_a_read_around_the_database_that_fails_is_unreadable_never_none(fake, re
 def test_an_empty_answer_reads_none(fake):
     r = run(fake, FAKE_EMPTY="events list-rules,lambda list-functions")
     shown = clean(fake, r)
-    assert r.returncode == 0 and "AROUND rules\n  (none)" in shown and "AROUND functions-in-a-network\n  (none)" in shown
+    assert r.returncode == 0 and "AROUND functions-in-a-network\n  (none)" in shown
+    assert "AROUND rules (by name; what each one targets is not read here)\n  (none)" in shown
 
 
 def test_a_task_that_does_not_stop_is_stopped_seen_stopped_and_removed(fake):
@@ -296,6 +336,7 @@ def test_a_task_that_does_not_stop_is_stopped_seen_stopped_and_removed(fake):
     assert r.returncode == 1 and "the task did not stop in time" in shown
     assert any(c[:2] == ["ecs", "stop-task"] for c in calls(fake))
     assert "removed what the inventory created (checked)" in shown
+    assert [c for c, _ in changed(fake)].index("ecs stop-task") < [c for c, _ in changed(fake)].index("logs delete-log-group")
 
 
 def test_a_container_that_fails_makes_the_inventory_incomplete(fake):
@@ -304,14 +345,58 @@ def test_a_container_that_fails_makes_the_inventory_incomplete(fake):
     assert r.returncode == 1 and "the container's exit code: 137" in shown and "INCOMPLETE" in shown
 
 
-def test_what_an_earlier_run_left_stops_a_new_one_and_cleanup_removes_it(fake):
-    (fake / "state.json").write_text(json.dumps({"tds": {}, "tasks": {}, "logs": True}))
-    r = run(fake)
-    assert r.returncode == 1 and "a previous inventory left the above behind" in r.stderr
-    assert not any(c[:2] in (["ecs", "run-task"], ["ecs", "register-task-definition"]) for c in calls(fake))
+def test_each_run_names_what_it_makes_after_itself(fake):
+    names = set()
+    for _ in range(2):
+        assert run(fake).returncode == 0
+        td = json.loads((fake / "taskdef.json").read_text())
+        names.add(td["family"])
+        assert td["containerDefinitions"][0]["logConfiguration"]["options"]["awslogs-group"] == "/ecs/" + td["family"]
+    assert len(names) == 2 and all(re.fullmatch(PREFIX + r"\d{8}T\d{6}Z-\d+-\d+", name) for name in names)
+
+
+@pytest.mark.parametrize("fault", [{}, {"FAKE_LOG_FAILS": "1"}, {"FAKE_NEVER_STOPS": "1"}, {"FAKE_PG": "down"},
+                                   {"FAKE_READ_FAIL": "ecs register-task-definition"}, {"FAKE_READ_FAIL": "ecs run-task"}])
+def test_another_inventory_at_work_is_never_touched_however_this_one_ends(fake, fault):
+    another_inventory(fake)
+    before = state(fake)
+    r = run(fake, **fault)
+    shown = clean(fake, r)
+    after = state(fake)
+    assert after["tasks"]["arn:aws:ecs:us-east-2:123456789012:task/testrobin/other"] == before["tasks"]["arn:aws:ecs:us-east-2:123456789012:task/testrobin/other"]
+    assert after["tds"][f"arn:aws:ecs:us-east-2:123456789012:task-definition/{OTHER}:9"] == "ACTIVE" and OTHER in after["logs"]
+    assert f"note: another inventory's resources exist ({OTHER}); they are not touched" in shown
+    assert (r.returncode == 0) == (fault == {})
+
+
+def test_cleanup_removes_what_an_interrupted_inventory_left_and_leaves_one_at_work_alone(fake):
+    another_inventory(fake)
+    s = state(fake)
+    left = PREFIX + "20261117T090000Z-1-1"                               # an interrupted run: its task long stopped
+    s["tds"][f"arn:aws:ecs:us-east-2:123456789012:task-definition/{left}:1"] = "ACTIVE"
+    s["tasks"]["arn:aws:ecs:us-east-2:123456789012:task/testrobin/left"] = {"desired": "STOPPED", "last": "STOPPED", "family": left}
+    s["logs"].append(left)
+    (fake / "state.json").write_text(json.dumps(s))
     r = run(fake, "--cleanup")
-    assert r.returncode == 0 and "removed everything the inventory created (checked)" in r.stdout
-    assert state(fake)["logs"] is False and run(fake).returncode == 0
+    after = state(fake)
+    assert r.returncode == 1 and f"{left}: removed (checked)" in r.stdout          # not everything could go
+    assert left not in after["logs"] and after["tds"][f"arn:aws:ecs:us-east-2:123456789012:task-definition/{left}:1"] == "DELETE_IN_PROGRESS"
+    assert f"{OTHER}: its tasks are not confirmed stopped" in r.stdout and "ends by itself; run this again afterwards" in r.stdout
+    assert OTHER in after["logs"] and after["tds"][f"arn:aws:ecs:us-east-2:123456789012:task-definition/{OTHER}:9"] == "ACTIVE"
+    assert after["tasks"]["arn:aws:ecs:us-east-2:123456789012:task/testrobin/other"]["last"] == "RUNNING"
+    assert {name for _, name in changed(fake)} == {left} and not any(c[:2] == ["ecs", "stop-task"] for c in calls(fake))
+    assert not (fake / "violation").exists()
+
+
+def test_cleanup_with_nothing_left_says_so_and_a_failed_listing_removes_nothing(fake):
+    r = run(fake, "--cleanup")
+    assert r.returncode == 0 and "nothing of an inventory was found" in r.stdout and changed(fake) == []
+    another_inventory(fake)
+    r = run(fake, "--cleanup", FAKE_READ_FAIL="logs describe-log-groups")
+    assert r.returncode == 1 and "could not read which inventories left something; nothing was removed" in r.stderr
+    assert changed(fake) == []
+    r = run(fake, FAKE_READ_FAIL="ecs list-task-definitions")
+    assert r.returncode == 1 and "nothing was made" in r.stderr and changed(fake) == []
 
 
 def test_bad_arguments_change_nothing(fake):
@@ -322,6 +407,7 @@ def test_bad_arguments_change_nothing(fake):
 
 def test_the_queries_only_read():
     text = re.sub(r"--[^\n]*", "", SQL.read_text()).lower()
+    text = re.sub(r"^\\set [^\n]*", "", text, flags=re.M)                  # psql's own variable, no statement
     text = re.sub(r"'[^']*'", "''", text)                                    # what is inside a string is not a statement
     words = set(re.findall(r"[a-z_]+", text))
     writing = {"insert", "update", "delete", "truncate", "create", "alter", "drop", "grant", "revoke", "copy", "vacuum",
@@ -330,6 +416,9 @@ def test_the_queries_only_read():
     assert not words & writing, words & writing
     assert "query" not in words                                              # no other session's statement text
     statements = [s for s in re.split(r";|\\gexec", text) if s.strip()]
+    # a setting's value is printed only through the case that withholds what could carry a credential
+    assert "setconfig::text" not in text and len(re.findall(r"\(value withheld\)", SQL.read_text())) >= 3
+    assert not re.search(r"select name, setting\b", text)
     for statement in statements:
         body = re.sub(r"\\(echo|t)[^\n]*", "", statement).strip()         # psql's own \echo and \t are no statements
         assert not body or body.startswith("select"), body[:80]
@@ -359,6 +448,12 @@ def test_the_real_client_reads_a_real_postgresql_holding_the_apps_schema(fake): 
                                    "from backend.db import init_db; init_db()"], capture_output=True, text=True, cwd=ROOT,
                                   env=dict(os.environ, DATABASE_URL=local, RUNROBIN_USE_DB="true"), timeout=300)
         assert migrated.returncode == 0, migrated.stderr[-2000:]
+        planted = f"host=db.internal.example user=someone {'pass' + 'word'}={PASSWORD}"     # a key/value connection string
+        for statement in (f"alter role testrobin set app.connection to '{planted}'",
+                          f"alter database testrobin set app.other to '{planted}'",
+                          "alter role testrobin set search_path to public"):
+            done = docker("exec", server, "psql", "-U", "testrobin", "-d", "testrobin", "-v", "ON_ERROR_STOP=1", "-c", statement)
+            assert done.returncode == 0, done.stderr
         r = run(fake, FAKE_URL=f"postgresql+psycopg2://testrobin:{phrase}@{server}:5432/testrobin", FAKE_DOCKER=net,
                 INVENTORY_LIMIT="30")
         shown = r.stdout + r.stderr
@@ -367,6 +462,9 @@ def test_the_real_client_reads_a_real_postgresql_holding_the_apps_schema(fake): 
         assert r.returncode == 0, shown
         assert "INVENTORY read-only on" in shown and "INVENTORY done rc=0" in shown and "ERROR" not in shown
         assert phrase not in shown
+        assert PASSWORD not in shown and "db.internal.example" not in shown        # a setting's value can hold anything
+        assert "|app.connection|(value withheld)" in shown and "|app.other|(value withheld)" in shown
+        assert "|search_path|public" in shown                                      # a name on the list is still shown
         for name in sections():
             assert f"  SECTION {name}" in shown
         assert "public.runs|" in shown and "public.alembic_version|1" in shown      # exact row counts by table

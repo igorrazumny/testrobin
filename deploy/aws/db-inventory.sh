@@ -15,8 +15,15 @@
 #                  schedules and rules, and task definitions that are given DATABASE_URL.
 #                  A section that cannot be read says "unreadable" with the cause; it is never printed as empty.
 #                  What the run made (a task definition, a log) is removed at the end, also on failure, after its
-#                  task has been seen stopped. The app's service, tasks and task definitions are never changed.
-#   --cleanup      removes what an interrupted run left behind, with the same check.
+#                  task has been seen stopped. Each run names what it makes after itself (the time, its process
+#                  and a random number), so what carries that name is this run's own and nothing else's: its
+#                  cleanup touches that name only, also when an answer was lost, and two inventories started
+#                  together cannot remove each other's task, log or definition.
+#                  The app's service, tasks and task definitions are never changed.
+#   --cleanup      removes what interrupted inventories left behind. An inventory whose task has not stopped is
+#                  left alone and named: it ends by itself, and --cleanup can be run again afterwards.
+# Reading is not lock-free: the exact row counts take the ordinary read lock on each table, as any query does,
+# waiting at most 5 seconds for it and running at most 120 seconds per statement.
 # The database's credentials are never printed and its address is masked: a connection that fails is reported
 # as one of a fixed list of causes, and a query's error has any server address replaced before it is printed.
 set -euo pipefail
@@ -24,7 +31,7 @@ REGION=us-east-2
 CLUSTER=testrobin
 PROJECT=testrobin
 DB_INSTANCE="${PROJECT}-db"
-NAME="${PROJECT}-db-inventory"     # the task definition family and its log
+PREFIX="${PROJECT}-db-inventory"   # every inventory's task definition family and log begin with this
 IMAGE=public.ecr.aws/docker/library/postgres:16.13   # the server's version (read 2026-11-18); arm64 exists
 PAUSE="${INVENTORY_PAUSE:-10}"     # seconds between looks at the task or its log
 LIMIT="${INVENTORY_LIMIT:-60}"     # looks per wait, at most
@@ -46,12 +53,13 @@ WORK=$(mktemp -d) || die "mktemp"
 chmod 700 "$WORK"
 ACCOUNT=$(aws sts get-caller-identity --query Account --output text) || die "aws is not configured"
 need "$ACCOUNT" "AWS account id"
+NAME="${PREFIX}-$(date -u +%Y%m%dT%H%M%SZ)-$$-${RANDOM}"   # this run's own family and log: nobody else has this name
 
-own_tasks() {  # every task of this family ECS still knows, as "<arn> <lastStatus>" lines; fails on a failed read.
+tasks_of() {  # $1 a family: every task of it ECS still knows, as "<arn> <lastStatus>" lines; fails on a failed read.
   # Both desired states: a task told to stop is gone from the default listing while it may still run.
   local desired arns arn status
   for desired in RUNNING STOPPED; do
-    arns=$(aws ecs list-tasks --cluster "$CLUSTER" --family "$NAME" --desired-status "$desired" --region "$REGION" \
+    arns=$(aws ecs list-tasks --cluster "$CLUSTER" --family "$1" --desired-status "$desired" --region "$REGION" \
              --query 'taskArns[]' --output text) || return 1
     for arn in $arns; do
       [ "$arn" = None ] && continue
@@ -62,37 +70,42 @@ own_tasks() {  # every task of this family ECS still knows, as "<arn> <lastStatu
     done
   done
 }
-queued_definitions() {  # task definitions ECS is still deleting; fails when the read fails, never an empty list then
+definitions_of() {  # $1 a family or the prefix, $2 a status: its task definitions, one per line; fails on a failed read
   local out
-  out=$(aws ecs list-task-definitions --family-prefix "$NAME" --status DELETE_IN_PROGRESS --region "$REGION" \
-          --query 'taskDefinitionArns[]' --output text 2>/dev/null) || return 1
+  out=$(aws ecs list-task-definitions --family-prefix "$1" --status "$2" --region "$REGION" \
+          --query 'taskDefinitionArns[]' --output text) || return 1
   printf '%s\n' "$out" | tr '\t' '\n' | grep -v '^None$' | grep . || true
 }
-leftovers() {  # what of an inventory exists, one line each. A read that fails is named as well, never taken for absence.
+logs_of() {  # $1 a family or the prefix: the log groups that begin with it, one per line; fails on a failed read
+  local out
+  out=$(aws logs describe-log-groups --log-group-name-prefix "/ecs/$1" --region "$REGION" \
+          --query 'logGroups[].logGroupName' --output text) || return 1
+  printf '%s\n' "$out" | tr '\t' '\n' | grep -v '^None$' | grep . || true
+}
+left_of() {  # $1 a family: what of it exists, one line each; a read that fails is named, never taken for absence
   local state tds logs tasks
-  if tasks=$(own_tasks 2>/dev/null); then
+  if tasks=$(tasks_of "$1" 2>/dev/null); then
     tasks=$(printf '%s\n' "$tasks" | grep -v ' STOPPED$' | tr '\n' ' ')
-    [ -z "${tasks// /}" ] || echo "tasks not stopped: ${tasks}"
+    [ -z "${tasks// /}" ] || echo "$1: tasks not stopped: ${tasks}"
   else
-    echo "tasks (unreadable)"
+    echo "$1: tasks (unreadable)"
   fi
   for state in ACTIVE INACTIVE; do
-    tds=$(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
-            --query 'taskDefinitionArns[]' --output text 2>/dev/null) || tds=unreadable
-    [ -z "$tds" ] || [ "$tds" = None ] || echo "task definitions ${state}: ${tds}"
+    if tds=$(definitions_of "$1" "$state" 2>/dev/null); then
+      [ -z "$tds" ] || echo "$1: task definitions ${state}: ${tds//$'\n'/ }"
+    else
+      echo "$1: task definitions ${state} (unreadable)"
+    fi
   done
-  queued_definitions >/dev/null 2>&1 || echo "task definitions being deleted (unreadable)"
-  logs=$(aws logs describe-log-groups --log-group-name-prefix "/ecs/${NAME}" --region "$REGION" \
-           --query "logGroups[?logGroupName=='/ecs/${NAME}'].logGroupName" --output text 2>/dev/null) || logs=unreadable
-  [ -z "$logs" ] || [ "$logs" = None ] || echo "log group /ecs/${NAME} (${logs})"
+  if logs=$(logs_of "$1" 2>/dev/null); then
+    [ -z "$logs" ] || echo "$1: log group ${logs//$'\n'/ }"
+  else
+    echo "$1: log group (unreadable)"
+  fi
 }
-
-cleanup() {
-  # shellcheck disable=SC2319  # in the EXIT trap $? is the status that ended the run; called for --cleanup it is 0
-  local status=$? left=() state td item arn last open queued
-  set +e
-  say "cleanup"
-  if open=$(own_tasks 2>/dev/null); then   # first the task is stopped and seen stopped; until then its log stays
+remove_one() {  # $1 a family, $2 "stop" to stop its tasks first (this run's own) or "leave" (another run's may be at work)
+  local arn last open td state
+  if [ "$2" = stop ] && open=$(tasks_of "$1" 2>/dev/null); then
     while read -r arn last; do
       [ -n "$arn" ] && [ "$last" != STOPPED ] || continue
       aws ecs stop-task --cluster "$CLUSTER" --task "$arn" --reason "inventory cleanup" --region "$REGION" >/dev/null
@@ -100,58 +113,68 @@ cleanup() {
   fi
   open=unreadable
   for _ in $(seq 1 "$LIMIT"); do
-    if open=$(own_tasks 2>/dev/null); then
+    if open=$(tasks_of "$1" 2>/dev/null); then
       open=$(printf '%s\n' "$open" | grep -v ' STOPPED$' | grep .) || { open=""; break; }
     else
       open=unreadable
     fi
+    [ "$2" = stop ] || break            # another run's task is not waited for
     sleep "$PAUSE"
   done
   if [ -n "$open" ]; then
-    say "the inventory's tasks are not confirmed stopped (${open//$'\n'/; }): its log and task definition are kept"
-  else
-    for state in ACTIVE INACTIVE; do
-      for td in $(aws ecs list-task-definitions --family-prefix "$NAME" --status "$state" --region "$REGION" \
-                    --query 'taskDefinitionArns[]' --output text 2>/dev/null); do
-        [ "$td" = None ] && continue
-        [ "$state" = ACTIVE ] && aws ecs deregister-task-definition --task-definition "$td" --region "$REGION" >/dev/null
-        aws ecs delete-task-definitions --task-definitions "$td" --region "$REGION" >/dev/null
-      done
+    say "$1: its tasks are not confirmed stopped (${open//$'\n'/; }): its log and task definition are kept"
+    return 1
+  fi
+  for state in ACTIVE INACTIVE; do
+    for td in $(definitions_of "$1" "$state" 2>/dev/null); do
+      [ "$state" = ACTIVE ] && aws ecs deregister-task-definition --task-definition "$td" --region "$REGION" >/dev/null
+      aws ecs delete-task-definitions --task-definitions "$td" --region "$REGION" >/dev/null
     done
-    aws logs delete-log-group --log-group-name "/ecs/${NAME}" --region "$REGION" 2>/dev/null
-  fi
-  while IFS= read -r item; do [ -z "$item" ] || left+=("$item"); done <<< "$(leftovers)"
-  if queued=$(queued_definitions); then
-    queued=$(printf '%s' "$queued" | tr '\n' ' ')
-  elif [[ " ${left[*]-} " != *"task definitions being deleted (unreadable)"* ]]; then
-    left+=("task definitions being deleted (unreadable)")
-  fi
+  done
+  aws logs delete-log-group --log-group-name "/ecs/$1" --region "$REGION" 2>/dev/null
+  return 0
+}
+inventories() {  # every inventory that has a task definition or a log, by its name, one per line; fails on a failed read
+  local a i l
+  a=$(definitions_of "${PREFIX}-" ACTIVE) || return 1
+  i=$(definitions_of "${PREFIX}-" INACTIVE) || return 1
+  l=$(logs_of "${PREFIX}-") || return 1
+  { printf '%s\n%s\n' "$a" "$i" | sed -E 's#^.*/##; s#:[0-9]+$##'; printf '%s\n' "$l" | sed 's#^/ecs/##'; } | grep . | sort -u || true
+}
+
+cleanup() {  # at the end of a run: only what carries this run's own name
+  # shellcheck disable=SC2319  # in the EXIT trap $? is the status that ended the run
+  local status=$? left
+  set +e
+  say "cleanup"
+  remove_one "$NAME" stop
+  left=$(left_of "$NAME")
   rm -rf "$WORK"
-  if [ "${#left[@]}" -gt 0 ]; then
-    say "LEFT BEHIND: ${left[*]}"
+  if [ -n "$left" ]; then
+    say "LEFT BEHIND: ${left//$'\n'/; }"
     say "remove it with: make db-inventory ARGS=--cleanup"
     [ "$status" = 0 ] && status=1
-  elif [ -n "${queued// /}" ]; then
-    say "removed what the inventory created (checked): tasks stopped, no log. ECS is still deleting its task definition, which can take up to an hour and needs nothing more: ${queued}"
   else
-    say "removed everything the inventory created (checked)"
+    say "removed what the inventory created (checked): its task stopped, no log, no task definition left to remove (ECS finishes deleting a definition in its own time)"
   fi
   exit "$status"
 }
 
-if [ "$MODE" = cleanup ]; then cleanup; fi
-LEFT=$(leftovers)
-if [ -n "$LEFT" ]; then
+if [ "$MODE" = cleanup ]; then
+  ALL=$(inventories) || { rm -rf "$WORK"; die "could not read which inventories left something; nothing was removed"; }
+  STATUS=0
+  for one in $ALL; do
+    remove_one "$one" leave || STATUS=1
+    LEFT=$(left_of "$one")
+    if [ -n "$LEFT" ]; then say "LEFT BEHIND: ${LEFT//$'\n'/; }"; STATUS=1; else say "$one: removed (checked)"; fi
+  done
+  [ -n "$ALL" ] || say "nothing of an inventory was found"
+  [ "$STATUS" = 0 ] || say "an inventory whose task has not stopped ends by itself; run this again afterwards"
   rm -rf "$WORK"
-  printf '%s\n' "$LEFT" | sed 's/^/  /' >&2
-  die "a previous inventory left the above behind, or it could not be checked; nothing was made or removed. Remove it with: make db-inventory ARGS=--cleanup"
+  exit "$STATUS"
 fi
-if ! QUEUED=$(queued_definitions); then
-  rm -rf "$WORK"
-  die "could not read which task definitions ECS is still deleting; nothing was made or removed"
-fi
-QUEUED=$(printf '%s' "$QUEUED" | tr '\n' ' ')
-[ -z "${QUEUED// /}" ] || say "note: ECS is still deleting an earlier inventory's task definition (nothing to do): ${QUEUED}"
+OTHERS=$(inventories) || { rm -rf "$WORK"; die "could not read whether another inventory's resources exist; nothing was made"; }
+[ -z "$OTHERS" ] || say "note: another inventory's resources exist (${OTHERS//$'\n'/, }); they are not touched. If none is running, remove them with: make db-inventory ARGS=--cleanup"
 trap cleanup EXIT
 
 # --- around the database, with this machine's credentials (read-only calls) ---
@@ -179,8 +202,8 @@ else
 fi
 around functions-in-a-network aws lambda list-functions --region "$REGION" --output json \
   --query 'Functions[?VpcConfig.VpcId].{name:FunctionName,groups:VpcConfig.SecurityGroupIds}'
-around schedules aws scheduler list-schedules --region "$REGION" --query 'Schedules[].{name:Name,state:State}' --output json
-around rules aws events list-rules --region "$REGION" --query 'Rules[].{name:Name,state:State,schedule:ScheduleExpression}' --output json
+around "schedules (by name; what each one targets is not read here)" aws scheduler list-schedules --region "$REGION" --query 'Schedules[].{name:Name,state:State}' --output json
+around "rules (by name; what each one targets is not read here)" aws events list-rules --region "$REGION" --query 'Rules[].{name:Name,state:State,schedule:ScheduleExpression}' --output json
 with_database() {  # every active task definition family whose latest revision is given DATABASE_URL; fails on a failed read
   local families family got
   families=$(aws ecs list-task-definition-families --status ACTIVE --region "$REGION" --query 'families[]' --output text) || return 1
@@ -191,7 +214,16 @@ with_database() {  # every active task definition family whose latest revision i
     [ "$got" = 0 ] || echo "$family"
   done
 }
-around task-definitions-given-the-database with_database
+around "task-definitions-given-the-database (the latest active revision of each family only; older revisions are not read)" with_database
+running_definitions() {  # the task definition of every task running in the cluster now; fails on a failed read
+  local arns arn
+  arns=$(aws ecs list-tasks --cluster "$CLUSTER" --desired-status RUNNING --region "$REGION" --query 'taskArns[]' --output text) || return 1
+  for arn in $arns; do
+    [ "$arn" = None ] && continue
+    aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$arn" --region "$REGION" --query 'tasks[0].taskDefinitionArn' --output text || return 1
+  done
+}
+around "task-definitions-of-running-tasks (what runs now, whatever its revision)" running_definitions
 
 # --- inside the database: one disposable task ---
 say "### setup: ${NAME} (nothing of the app changes) ###"
