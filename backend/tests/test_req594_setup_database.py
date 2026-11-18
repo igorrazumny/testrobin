@@ -90,10 +90,12 @@ elif cmd == "rds delete-db-instance": del state["writer"]; state.get("cluster", 
 elif cmd == "rds wait": pass
 elif cmd == "ssm get-parameter":
     assert "--with-decryption" not in a, "the parameter's value is never read"
-    if "param" not in state: fail("ParameterNotFound", "GetParameter", "")
-    print(state["param"]["Type"])
+    key = {"/testrobin/DATABASE_ADMIN_URL": "param", "/testrobin/DATABASE_URL_NEXT": "next"}[arg("--name")]
+    if key == "next" and env("FAKE_NEXT_UNREADABLE"): fail("AccessDeniedException", "GetParameter", "not authorized")
+    if key not in state: fail("ParameterNotFound", "GetParameter", "")
+    print(state[key]["Type"])
 elif cmd == "ssm put-parameter": state["param"] = doc(); save()
-elif cmd == "ssm delete-parameter": del state["param"]; save()
+elif cmd == "ssm delete-parameter": del state[{"/testrobin/DATABASE_ADMIN_URL": "param", "/testrobin/DATABASE_URL_NEXT": "next"}[arg("--name")]]; save()
 elif cmd == "kms describe-key":
     assert arg("--key-id") == "arn:aws:kms:us-east-2:123456789012:key/1111", a
     print(env("FAKE_KEY_MANAGER") or "AWS")
@@ -270,6 +272,19 @@ def test_remove_takes_away_what_was_never_used_and_only_that(aws):
     order = [c[1] for c in aws.calls() if c[1].startswith("delete")]
     assert order == ["delete-db-instance", "delete-db-cluster", "delete-parameter", "delete-security-group"]
     assert aws.run("--remove").returncode == 0                              # again, with nothing there
+
+
+def test_remove_takes_the_roles_parameter_with_the_cluster_and_never_calls_an_unreadable_one_gone(aws):
+    """Plan section 15: the string setup-database-role.sh stored names a role that goes with the cluster."""
+    assert aws.run().returncode == 0
+    aws.set(next={"Type": "SecureString"})
+    aws.forget()
+    r = aws.run("--remove", FAKE_NEXT_UNREADABLE="1")
+    assert r.returncode == 1 and "the next connection string's state is unknown; it was not removed" in r.stderr
+    assert "next" in aws.state
+    r = aws.run("--remove")
+    assert r.returncode == 0 and "removed: the parameter /testrobin/DATABASE_URL_NEXT" in r.stdout and "next" not in aws.state
+    assert aws.run().returncode == 0 and "next" not in aws.state           # the setup itself never makes it
 
 
 @pytest.mark.parametrize("how", ["tagged", "unreadable"])
