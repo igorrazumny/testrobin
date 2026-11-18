@@ -219,7 +219,9 @@ class Keeper:
         at it. Never raises: a failed try is logged by its type and the next asker tries again."""
         if self.read_arn is None:
             return True
-        with self.naming:
+        if not self.naming.acquire(blocking=False):    # another asker is at it: nobody queues behind a slow read
+            return self.read_arn is None
+        try:
             if self.read_arn is None:
                 return True
             try:
@@ -233,6 +235,8 @@ class Keeper:
             self.owner, self.owners.me, self.read_arn = run_owner.owner_of(arn), arn, None
             logger.info("REQ-481 this task's name is known now; runs can be started")
             return True
+        finally:
+            self.naming.release()
 
     def lose(self, run_id):
         """Rule 7: the run is no longer this process's; nothing more of it is written here."""
@@ -350,26 +354,41 @@ def _ecs():
     return boto3.client("ecs", config=Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 2}))
 
 
-IDENTITY_WAIT_S = 3.0     # how long a request to start a run waits for the task's name, beyond one try's own time
-UNAVAILABLE = "TestRobin is starting and cannot run tests yet. Try again in a minute."
-
-
+IDENTITY_WAIT_S = 3.0     # the longest a request to start a run waits for the task's name, whatever a read takes
 IDENTITY_PAUSE_S = 0.5
+UNAVAILABLE = "TestRobin is starting and cannot run tests yet. Try again in a minute."
 
 
 async def refusal(wait_s=None, pause=None):
     """Clause 6a (rule 8): None when this process may start a run; else the answer to give instead, after trying
     for the task's name for a short bounded time. Called before any browser work and before any row, so a refused
-    request leaves nothing behind and trying again makes one run, not two."""
+    request leaves nothing behind and trying again makes one run, not two.
+
+    Once the name is established this returns at once, without giving way to any other request, so nothing a
+    caller checked before it can have changed. While it is not, the wait is the caller's own and ends at its own
+    deadline: a read that is slow is left to finish by itself, and requests do not queue behind one another.
+    A request refused at its deadline stays refused whatever the read it left
+    behind finds later. A caller asks before it checks anything that can change."""
     import asyncio
     from fastapi.responses import JSONResponse
-    keeper, until = shared(), time.monotonic() + (IDENTITY_WAIT_S if wait_s is None else wait_s)
-    while not await asyncio.to_thread(keeper.identify):
-        if time.monotonic() >= until:
-            return JSONResponse(status_code=500, headers={"Retry-After": "60"},
-                                content={"error": UNAVAILABLE, "retry": True})
-        await asyncio.sleep(IDENTITY_PAUSE_S if pause is None else pause)
-    return None
+    keeper = _shared
+    if keeper is not None and keeper.read_arn is None:
+        return None
+    until = time.monotonic() + (IDENTITY_WAIT_S if wait_s is None else wait_s)   # the deadline first: making the
+    while True:                                                                  # keeper counts against it too
+        left = until - time.monotonic()
+        if left <= 0:
+            break
+        try:
+            if keeper is None:      # a cold process: shared() reads the name itself, off the event loop
+                keeper = await asyncio.wait_for(asyncio.to_thread(shared), left)
+                continue
+            if await asyncio.wait_for(asyncio.to_thread(keeper.identify), left):
+                return None
+        except asyncio.TimeoutError:
+            break
+        await asyncio.sleep(min(IDENTITY_PAUSE_S if pause is None else pause, max(until - time.monotonic(), 0)))
+    return JSONResponse(status_code=500, headers={"Retry-After": "60"}, content={"error": UNAVAILABLE, "retry": True})
 
 
 def lost(run_id):

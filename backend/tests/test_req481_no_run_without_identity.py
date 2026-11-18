@@ -178,3 +178,79 @@ def test_the_keeper_keeps_trying_for_the_name_and_then_for_the_client(name):
     tries = name.tries
     name.keeper.once()
     assert name.tries == tries and made == [1]                             # known now: asked no more
+
+
+# --- The wait is each request's own, and nothing checked before it goes stale ----------
+def test_a_slow_read_and_many_requests_at_once_each_end_at_their_own_deadline(name):
+    import time as clock
+    slow = {"reads": 0}
+
+    def read_arn():
+        slow["reads"] += 1
+        clock.sleep(0.6)                                                   # a metadata endpoint that hangs
+        raise ValueError("no task named")
+    name.keeper.read_arn = read_arn
+
+    async def go():
+        loop = asyncio.get_running_loop()
+
+        async def one():
+            began = loop.time()
+            return await sweep.refusal(), loop.time() - began
+        return await asyncio.gather(*(one() for _ in range(8)))
+    answers = asyncio.run(go())
+    assert all(refused(answer) for answer, _ in answers)
+    assert max(took for _, took in answers) < 0.3                          # 0.05 s each: none waits out the read, none queues
+    assert slow["reads"] == 1                                              # one read at a time, the others do not pile up
+
+
+def test_a_cold_process_whose_keeper_is_slow_to_make_is_refused_at_the_same_deadline(name, monkeypatch):
+    import time as clock
+    made, keeper = [], name.keeper
+    monkeypatch.setattr(sweep, "_shared", None)
+
+    def slow_shared(*a, **k):
+        made.append(1)
+        clock.sleep(0.6)                                                   # its first read of the name hangs
+        return keeper
+    monkeypatch.setattr(sweep, "shared", slow_shared)
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        return await sweep.refusal(), loop.time() - began
+    answer, took = asyncio.run(go())
+    assert refused(answer) and took < 0.3 and made == [1]
+
+
+def test_an_established_name_answers_without_giving_way(name):
+    name.known_from = 0
+    assert name.keeper.identify() is True
+    step = sweep.refusal().__await__()
+    with pytest.raises(StopIteration) as done:                             # finished on its first step: no await was taken
+        next(step)
+    assert done.value.value is None
+
+
+def test_a_session_that_goes_away_during_the_wait_is_answered_as_not_connected(name, monkeypatch):
+    monkeypatch.setattr("backend.auth_local.get_current_user", lambda *a, **k: USER)
+    monkeypatch.setattr(browser_sessions, "owned_by", lambda *a: True)
+    monkeypatch.setattr(execution_slots, "spawn", lambda *a, **k: 1 / 0)
+    read = name.keeper.read_arn
+
+    def the_session_leaves_then_the_name_reads():
+        m.active_connections.pop("s-1", None)
+        name.known_from = 0
+        return read()
+    for ask, expected in ((lambda: m.start_parallel_run(m.ParallelRunRequest(session_ids=["s-1"], steps=[{"intent": "x"}]), authorization=None),
+                           {"error": "Sessions not connected: ['s-1']"}),
+                          (lambda: m.start_batch_run(m.BatchRunRequest(session_id="s-1", test_case_ids=["tc-1"]), authorization=None),
+                           {"error": "No session connected: s-1"})):
+        import backend.db as db
+        monkeypatch.setattr(db, "use_db", lambda: True)
+        monkeypatch.setitem(m.active_connections, "s-1", object())
+        monkeypatch.setattr(sweep, "_shared", None)
+        name.known_from, name.tries = None, 0
+        keeper = sweep.shared(sessions=lambda: None, read_arn=read, ecs_client=lambda: "an ECS client")
+        keeper.read_arn = the_session_leaves_then_the_name_reads
+        assert asyncio.run(ask()) == expected                              # no KeyError, and nothing started
