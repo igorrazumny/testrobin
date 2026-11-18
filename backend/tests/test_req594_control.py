@@ -273,7 +273,8 @@ def test_the_wrappers_sit_inside_the_origin_check():
 # --- the dashboard's automatic refreshes mark themselves ----------------------------------------------------
 
 def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
-    app_jsx = (ROOT / "dashboard" / "app.jsx").read_text()
+    # the page's own scripts: app.jsx and, since the split of 2026-11-18, the panels moved out of it (panels.jsx)
+    app_jsx = (ROOT / "dashboard" / "app.jsx").read_text() + "\n" + (ROOT / "dashboard" / "panels.jsx").read_text()
     assert 'const BACKGROUND = { headers: { "X-TestRobin-Background": "1" } };' in app_jsx
     for call_site in ("authFetch(`${API_BASE}/sessions`, BACKGROUND)", "authFetch(`${API_BASE}/runs/${runId}`, BACKGROUND)",
                       "authFetch(`${API_BASE}/evidence/${runId}`, BACKGROUND)"):
@@ -285,6 +286,9 @@ def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
     assert len(unmarked) == 1 and "pick the transport" in app_jsx[max(0, unmarked[0] - 400):unmarked[0]]
     folders = (ROOT / "dashboard" / "folders.jsx").read_text()
     assert 'json("/folder-runs/" + run.id, { headers: { "X-TestRobin-Background": "1" } })' in folders
+    # REQ-481 clause 8: reading a test case's newest stored run, and reading it again while it runs, is not use
+    assert 'json("/runs/" + id, { headers: { "X-TestRobin-Background": "1" } })' in folders
+    assert len(re.findall(r'json\("/runs/"', folders)) == 1
 
 
 # --- the deploy ---------------------------------------------------------------------------------------------
@@ -444,6 +448,8 @@ def test_the_runs_own_follow_up_and_the_reports_retries_are_marked_as_background
 
 TIMERS = {  # every timer in the dashboard, and what it does; a new one must be added here, classified
     "dashboard/folders.jsx": {"setInterval(() => poll(), 500)": "background poll (marked)",
+                              "if (status === \"running\") setTimeout(() => { if (alive.current) readStored(tc); }, 5000)":
+                                  "REQ-481 clause 8: a stored run that still reads running is read again, marked",
                               "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request"},
     "dashboard/app.jsx": {"if (++misses < 120) setTimeout(tick, 1000)": "followCaseRun, marked",
                           "if (status === \"running\") setTimeout(tick, 1000)": "followCaseRun, marked",
@@ -453,10 +459,16 @@ TIMERS = {  # every timer in the dashboard, and what it does; a new one must be 
                           "pollHandle = setInterval(async () => {": "run poll, marked",
                           "await new Promise(r => setTimeout(r, 3000))": "report retries, marked",
                           "const iv = setInterval(check, 3000)": "sessions poll, marked",
-                          "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked",
-                          "reject(new Error(\"Save timed out": "no request",
-                          "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
-                          "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+                          "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked"},
+    "dashboard/panels.jsx": {"reject(new Error(\"Save timed out": "no request",
+                             "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
+                             "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+
+
+def test_every_script_of_the_dashboard_is_in_the_timers_list():
+    """A script added to the page (as panels.jsx was) must be listed, or its timers would go unclassified unseen."""
+    scripts = {"dashboard/" + p.name for p in (ROOT / "dashboard").glob("*.jsx")}
+    assert scripts == set(TIMERS), f"list these scripts in TIMERS: {sorted(scripts - set(TIMERS))}"
 
 
 def test_every_timer_of_the_dashboard_is_classified():
