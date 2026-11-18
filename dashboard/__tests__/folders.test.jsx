@@ -480,13 +480,96 @@ test('an answer for another run is not taken as this test\'s result',async()=>{
   expect(screen.queryByText('Passed')).toBeNull();
 });
 
-test('a run of this visit is shown instead of the stored one',async()=>{
+test('a run this visit starts after the listing was read is shown instead of the stored one',async()=>{
   const req = withStored({ run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:1000, finished_at:1012.5 });
-  await openMixed({ request:req, outcome:worded, caseResults:{ c1:{ status:'failed', run_id:'run-now', order:3, started:1, finished:2 } } });
-  await waitFor(() => expect(calls.some(c => c.url==='/runs/run-9')).toBe(true));
-  await screen.findByText('Last result');
-  expect(screen.getAllByText('Failed').length).toBeGreaterThan(0);
+  const props = { request:req, report:vi.fn(), demo:false, onOpenCase:vi.fn(), onSystems:vi.fn(), outcome:worded };
+  const view = render(<FolderPanel {...props}/>);
+  fireEvent.click(await screen.findByRole('button',{name:/^Mixed/}));
+  await screen.findByText('Case one');
+  await screen.findAllByText('Passed');                                  // the stored run shows
+  view.rerender(<FolderPanel {...props} caseResults={{ c1:{ status:'failed', run_id:'run-now', order:3, started:1, finished:2 } }}/>);
+  await screen.findAllByText('Failed');                                  // then this visit runs the case: that is newer
   expect(screen.queryByText('Passed')).toBeNull();
+});
+
+// The newest run wins, wherever it was started
+test('a stored run the listing names after this visit ran the case is shown instead of this visit\'s older run',async()=>{
+  const req = withStored({ run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:1000, finished_at:1012.5 });
+  await openMixed({ request:req, outcome:worded, caseResults:{ c1:{ status:'failed', run_id:'run-earlier', order:3, started:1, finished:2 } } });
+  await screen.findAllByText('Passed');                                  // another tab or person ran it since: the listing says so
+  expect(screen.queryByText('Failed')).toBeNull();
+});
+
+test('the same run seen live in this visit is not replaced by its stored reading',async()=>{
+  const req = withStored({ run_id:'run-9', status:'running', results:[], started_at:1000 });
+  await openMixed({ request:req, outcome:worded, caseResults:{ c1:{ status:'failed', run_id:'run-9', order:3, started:1, finished:2 } } });
+  await waitFor(() => expect(calls.some(c => c.url==='/runs/run-9')).toBe(true));
+  await screen.findAllByText('Failed');
+});
+
+// Only the run the newest listing names may speak for a case
+function deferred() { let done; const promise = new Promise(r => { done = r; }); return { promise, done }; }
+function twoListings() {
+  const old = deferred();
+  const req = vi.fn((url,opts={}) => {
+    if (url==='/runs/run-old') return old.promise;
+    if (url==='/runs/run-new') return response(200,{ run_id:'run-new', status:'completed', results:[{status:'passed'}], started_at:2000, finished_at:2003 });
+    return request(url,opts);
+  });
+  return { req, old };
+}
+async function reopenWithNewer(req) {
+  cases[0] = { ...cases[0], latest_run:'run-old' };
+  render(<FolderPanel request={req} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()} outcome={worded}/>);
+  fireEvent.click(await screen.findByRole('button',{name:/^Mixed/}));
+  await screen.findByText('Case one');
+  cases[0] = { ...cases[0], latest_run:'run-new' };                      // someone ran it again
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));           // close,
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));           // and open again: a new listing
+  await screen.findAllByText('Passed');
+}
+
+test('a late answer for a run the listing no longer names does not replace the newer result',async()=>{
+  const { req, old } = twoListings();
+  await reopenWithNewer(req);
+  old.done({ ok:true, status:200, json:()=>Promise.resolve({ run_id:'run-old', status:'completed', results:[{status:'failed'}] }) });
+  await new Promise(r => setTimeout(r, 20));
+  expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  expect(screen.queryByText('Failed')).toBeNull();
+});
+
+test('a late error for a run the listing no longer names does not make the newer result unreadable',async()=>{
+  const { req, old } = twoListings();
+  await reopenWithNewer(req);
+  old.done({ ok:false, status:500, json:()=>Promise.resolve({ error:'TestRobin could not read this evidence.' }) });
+  await new Promise(r => setTimeout(r, 20));
+  expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  expect(screen.queryByText(/could not be read/)).toBeNull();
+});
+
+test('a re-read scheduled for a run the listing no longer names is dropped',async()=>{
+  vi.useFakeTimers({ shouldAdvanceTime:true });
+  try {
+    cases[0] = { ...cases[0], latest_run:'run-old' };
+    const asked = [];
+    const req = vi.fn((url,opts={}) => {
+      if (url.startsWith('/runs/')) asked.push(url);
+      if (url==='/runs/run-old') return response(200,{ run_id:'run-old', status:'running', results:[], started_at:1000 });
+      if (url==='/runs/run-new') return response(200,{ run_id:'run-new', status:'completed', results:[{status:'passed'}], started_at:2000, finished_at:2003 });
+      return request(url,opts);
+    });
+    render(<FolderPanel request={req} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()} outcome={worded}/>);
+    fireEvent.click(await screen.findByRole('button',{name:/^Mixed/}));
+    await screen.findByText('Case one');
+    await waitFor(() => expect(asked).toEqual(['/runs/run-old']));       // its re-read is scheduled for 5 s on
+    cases[0] = { ...cases[0], latest_run:'run-new' };
+    fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));
+    fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));
+    await screen.findAllByText('Passed');
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(asked.filter(u => u==='/runs/run-old').length).toBe(1);       // the old run is never read again
+    expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
 });
 
 test('a test case with no stored run asks for nothing and reads Not run',async()=>{

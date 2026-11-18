@@ -50,15 +50,25 @@ def test_another_organizations_run_is_never_named(environment):
     assert listing(environment, suite) == {"c1": None, "c2": None}
 
 
+def demo_login(visitor):
+    """A demo visitor's real login, as POST /demo/enter gives it; the route reads the visitor from it."""
+    from backend import auth_local
+    return "Bearer " + auth_local.create_access_token("u", "o1", "e", "demo", extra={"visitor": visitor} if visitor else None)
+
+
 def test_a_demo_visitor_is_named_only_the_runs_of_their_own_session(environment, monkeypatch):
+    from types import SimpleNamespace
+    from backend import auth_local
     suite = suite_with_both(environment)
     runs(("r-signed-in", "c1", 9, {}), ("r-mine", "c1", 5, {}), ("r-other-visitor", "c1", 7, {}), ("r-mine-older", "c1", 1, {}))
     monkeypatch.setattr(demo_visitors, "RUN_OWNER", {"r-mine": "me", "r-mine-older": "me", "r-other-visitor": "them"})
     monkeypatch.setattr(demo_visitors, "known", lambda visitor: visitor in ("me", "them"))
-    token = demo_visitors.CURRENT.set("me")
-    try:
-        assert listing(environment, suite, headers={"Authorization": "demo"}) == {"c1": "r-mine", "c2": None}
-    finally:
-        demo_visitors.CURRENT.reset(token)
-    assert listing(environment, suite, headers={"Authorization": "demo"}) == {"c1": None, "c2": None}   # no session: none
+    plain = auth_local.get_current_user
+    monkeypatch.setattr(auth_local, "get_current_user", lambda authorization: SimpleNamespace(
+        id="u", org_id="o1", role="demo", email="demo@example.test") if str(authorization).startswith("Bearer ") else plain(authorization))
+    assert demo_visitors.CURRENT.get() is None                                   # nothing sets the request's context here,
+    assert listing(environment, suite, headers={"Authorization": demo_login("me")}) == {"c1": "r-mine", "c2": None}
+    assert listing(environment, suite, headers={"Authorization": demo_login("them")}) == {"c1": "r-other-visitor", "c2": None}
+    assert listing(environment, suite, headers={"Authorization": demo_login("gone")}) == {"c1": None, "c2": None}   # an ended session
+    assert listing(environment, suite, headers={"Authorization": demo_login(None)}) == {"c1": None, "c2": None}     # no visitor named
     assert listing(environment, suite) == {"c1": "r-signed-in", "c2": None}      # a visitor's run is closed to all others

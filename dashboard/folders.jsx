@@ -168,6 +168,9 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const [known, setKnown] = React.useState({});  // REQ-610 clause 4: what this visit's suite executions showed
   const [stored, setStored] = React.useState({});  // REQ-481 clause 8: each test case's newest stored run
   const alive = React.useRef(true);
+  const wanted = React.useRef({});      // test case id -> the stored run the newest listing names for it (or null)
+  const moment = React.useRef(0);       // this page's own order of events: no clock, so no clock can disagree
+  const firstSeen = React.useRef({});   // run id -> the moment this visit first knew of that run
   React.useEffect(() => () => { alive.current = false; }, []);
   const [headless, setHeadless] = React.useState(true);
   const [sessions, setSessions] = React.useState([]);
@@ -196,30 +199,42 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const latestLoad = React.useRef({});
   async function loadCases(id) {
     const load = latestLoad.current[id] = (latestLoad.current[id] || 0) + 1;
+    const asked = ++moment.current;               // when this listing was asked for, in the page's own order
     const data = await json("/folders/" + id + "/cases");
     if (latestLoad.current[id] !== load) return;  // a newer load started: this older answer may predate a move
     if (!Array.isArray(data.test_cases)) throw new Error("Test cases could not be loaded.");
     setCasesBy(by => ({ ...by, [id]: data.test_cases }));
-    data.test_cases.forEach(readStored);
+    for (const tc of data.test_cases) {
+      const before = wanted.current[tc.id];
+      wanted.current[tc.id] = tc.latest_run || null;   // from here on only this run's answers count for this case
+      if (before && before !== tc.latest_run) setStored(now => { const next = { ...now }; delete next[tc.id]; return next; });
+      readStored(tc, asked);
+    }
   }
   // REQ-481 clause 8: the newest stored run of a test case, worded by the report's own rules: the page's runOutcome
   // (dashboard/app.jsx, a global of the page), or `outcome` when given. A run that cannot be read or worded is said
-  // to be unreadable, never shown as Not run
-  function readStored(tc) {
+  // to be unreadable, never shown as Not run. An answer, an error or a re-read counts only while the newest listing
+  // still names this very run for the case: whatever belongs to an older listing is dropped (`current`).
+  function readStored(tc, asked) {
     const id = tc.latest_run;
     if (!id) return;
+    const current = () => alive.current && wanted.current[tc.id] === id;
     json("/runs/" + id, { headers: { "X-TestRobin-Background": "1" } }).then(d => {
-      if (!alive.current) return;
+      if (!current()) return;
       if (d.run_id !== id) throw new Error("not this run");
       const status = (outcome || globalThis.runOutcome)(d);
-      setStored(now => ({ ...now, [tc.id]: { status, run_id: id, started: d.started_at ? d.started_at * 1000 : null,
+      setStored(now => ({ ...now, [tc.id]: { status, run_id: id, asked, started: d.started_at ? d.started_at * 1000 : null,
         finished: status !== "running" && d.finished_at ? d.finished_at * 1000 : null } }));
-      if (status === "running") setTimeout(() => { if (alive.current) readStored(tc); }, 5000);
+      if (status === "running") setTimeout(() => { if (current()) readStored(tc, asked); }, 5000);
     }).catch(() => {
-      if (alive.current) setStored(now => ({ ...now, [tc.id]: { status: "inconclusive", run_id: id,
+      if (current()) setStored(now => ({ ...now, [tc.id]: { status: "inconclusive", run_id: id, asked,
         reason: "This test's latest result could not be read. Reload the page to try again." } }));
     });
   }
+  React.useEffect(() => {  // note when this visit first knew of each of its runs, in the page's own order of events
+    for (const entry of [...Object.values(known), ...Object.values(caseResults || {})])
+      if (entry && entry.run_id && firstSeen.current[entry.run_id] === undefined) firstSeen.current[entry.run_id] = ++moment.current;
+  });
   function toggle(id) {
     const opening = !open.has(id);
     setOpen(now => { const next = new Set(now); opening ? next.add(id) : next.delete(id); return next; });
@@ -372,8 +387,13 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const total = childrenOf(null).reduce((n, f) => n + (f.test_count || 0), 0);
   function resultOf(id) {  // the newest thing this visit knows about a test case
     const a = known[id], b = (caseResults || {})[id];
-    const visit = !a ? b : !b ? a : (b.order || 0) > (a.order || 0) ? b : a;
-    return visit || stored[id];  // a run of this visit is newer than what was stored when the list was read
+    const visit = !a ? b : !b ? a : (b.order || 0) > (a.order || 0) ? b : a, kept = stored[id];
+    if (!visit || !kept) return visit || kept;
+    if (!visit.run_id || visit.run_id === kept.run_id) return visit;   // still starting, or the same run seen live
+    // REQ-481 clause 8: the newest run wins, wherever it was started. The listing names the newest run the server
+    // knows; if it was asked for after this visit knew of its own run and names another, that other run is newer.
+    const seen = firstSeen.current[visit.run_id];
+    return seen !== undefined && seen < kept.asked ? kept : visit;
   }
   const nameForm = <form className="inline-form" onSubmit={saveFolder}>
     <input className="field" aria-label="Suite name" maxLength={255} value={name} onChange={e => setName(e.target.value)} autoFocus />

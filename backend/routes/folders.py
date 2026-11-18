@@ -70,16 +70,20 @@ def folder_cases(folder_id: str, authorization: str = Header(None)):
         folder = folders.get_folder(db, user.org_id, folder_id)
         cases = db.query(TestCase).filter_by(org_id=user.org_id, folder_id=folder.id).order_by(
             TestCase.title, TestCase.id).all()
-        latest = folders.latest_runs(db, user.org_id, [c.id for c in cases], _may_see(user))
+        latest = folders.latest_runs(db, user.org_id, [c.id for c in cases], _may_see(user, authorization))
         return {"folder": folder.to_dict(), "test_cases": [
             {**folders.case_data(db, user.org_id, c), "latest_run": latest.get(c.id)} for c in cases]}
 
 
-def _may_see(user):
+def _may_see(user, authorization):
     """REQ-481 clause 8 with REQ-612: a demo visitor sees only the runs of their own session; everyone else sees
-    their organization's runs except a demo visitor's, which are closed to all others."""
+    their organization's runs except a demo visitor's, which are closed to all others. The visitor is read from
+    the request's own login (backend/demo.py demo_claims), as the demo's guard reads it: the request context that
+    names a visitor is set only around requests that create something, not around this one."""
     if getattr(user, "role", None) == "demo":
-        visitor = demo_visitors.CURRENT.get()
+        from backend.demo import demo_claims
+        claims = demo_claims(authorization)
+        visitor = claims.get("visitor") if claims else None
         return lambda run_id: demo_visitors.may_read(run_id, visitor)
     return lambda run_id: demo_visitors.owner(run_id) is None
 
