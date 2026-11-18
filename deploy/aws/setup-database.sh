@@ -18,7 +18,7 @@
 #                  ten minutes.
 #   --status       only reads: each part says "as set up", "NOT as set up" with what was found, "missing", or
 #                  "unreadable" with the cause. A failed read is never reported as missing.
-#   --remove       the way back before the move. Refuses once the cluster carries the tag that the move puts on
+#   --remove       the way back before the move; it takes the role's parameter /testrobin/DATABASE_URL_NEXT too. Refuses once the cluster carries the tag that the move puts on
 #                  it (used in production), or when its tags cannot be read: after the move the cluster may hold
 #                  data that is needed, whatever the app's parameter says. No script removes that tag.
 set -euo pipefail
@@ -33,6 +33,7 @@ SUBNETS="${PROJECT}-subnets"
 GROUP="${PROJECT}-aurora-sg"
 ADMIN="${PROJECT}_admin"
 ADMIN_PARAM="/${PROJECT}/DATABASE_ADMIN_URL"
+NEXT_PARAM="/${PROJECT}/DATABASE_URL_NEXT"   # the role's string for this cluster, made by setup-database-role.sh; goes with the cluster
 USED_TAG="${PROJECT}:used-in-production"
 MIN_ACU=0; MAX_ACU=2; PAUSE_S=600; BACKUP_DAYS=7; PORT=5432
 export AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
@@ -94,6 +95,11 @@ param_state() {   # the parameter's type only: its value is never read here
   if aws ssm get-parameter --name "$ADMIN_PARAM" --query Parameter.Type --output text >"$WORK/param.txt" 2>"$WORK/read.err"; then return 0; fi
   if error_code_is "$WORK/read.err" ParameterNotFound GetParameter; then return 1; fi
   echo "could not tell whether the parameter ${ADMIN_PARAM} exists: $(cause "$WORK/read.err")" >&2; return 2
+}
+next_param_state() {   # the application's next connection string (setup-database-role.sh makes it): its existence only
+  if aws ssm get-parameter --name "$NEXT_PARAM" --query Parameter.Type --output text >"$WORK/next.txt" 2>"$WORK/read.err"; then return 0; fi
+  if error_code_is "$WORK/read.err" ParameterNotFound GetParameter; then return 1; fi
+  echo "could not tell whether the parameter ${NEXT_PARAM} exists: $(cause "$WORK/read.err")" >&2; return 2
 }
 state_of() { local rc=0; "$1" || rc=$?; echo "$rc"; }
 
@@ -259,6 +265,8 @@ if [ "$ACTION" = remove ]; then
   fi
   p=$(state_of param_state); [ "$p" != 2 ] || die "the parameter's state is unknown; it was not removed"
   if [ "$p" = 0 ]; then aws ssm delete-parameter --name "$ADMIN_PARAM" >/dev/null || die "the parameter could not be deleted"; echo "removed: the parameter ${ADMIN_PARAM}"; fi
+  n=$(state_of next_param_state); [ "$n" != 2 ] || die "the next connection string's state is unknown; it was not removed"
+  if [ "$n" = 0 ]; then aws ssm delete-parameter --name "$NEXT_PARAM" >/dev/null || die "the parameter ${NEXT_PARAM} could not be deleted"; echo "removed: the parameter ${NEXT_PARAM} (the role it named went with the cluster)"; fi
   g=$(state_of group_state); [ "$g" != 2 ] || die "the security group's state is unknown; it was not removed"
   if [ "$g" = 0 ]; then aws ec2 delete-security-group --group-id "$(group_id)" >/dev/null || die "the security group could not be deleted"; echo "removed: the security group ${GROUP}"; fi
   echo "nothing of this setup is left. The old database and the app were never touched."
