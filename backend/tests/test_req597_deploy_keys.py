@@ -43,14 +43,14 @@ elif cmd == "ssm get-parameters":
     print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
 elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
 elif cmd == "iam get-role" and arg("--role-name") == "testrobin-task-role":
-    # REQ-481: the app's own role. FAKE_TASK_ROLE: unset = IAM says there is no such role (as the CLI does: nothing
-    # on stdout, a blank line, the error, 254); "yes" = it exists; "denied" = the read is refused, with a message
-    # that names a caller called NoSuchEntity, as a denial may; "silent" = it fails
-    # and says nothing; anything else is printed
-    mode = os.environ.get("FAKE_TASK_ROLE", "")
+    # REQ-481: the app's own role. FAKE_TASK_ROLE: unset or "yes" = it exists, as in the account since 2026-11-16;
+    # "absent" = IAM says there is no such role (as the CLI does: nothing on stdout, a blank line, the error, 254);
+    # "denied" = the read is refused, with a message that names a caller called NoSuchEntity, as a denial may;
+    # "silent" = it fails and says nothing; anything else is printed
+    mode = os.environ.get("FAKE_TASK_ROLE", "yes")
     if mode == "silent": sys.exit(254)
-    if mode in ("", "denied"):
-        text = ("(NoSuchEntity) when calling the GetRole operation: refused" if not mode else
+    if mode in ("absent", "denied"):
+        text = ("(NoSuchEntity) when calling the GetRole operation: refused" if mode == "absent" else
                 "(AccessDenied) when calling the GetRole operation: User: arn:aws:iam::123456789012:user/NoSuchEntity "
                 "is not authorized to perform: iam:GetRole; An error occurred (NoSuchEntity) when calling the GetRole operation")
         print(f"\naws: [ERROR]: An error occurred {text}", file=sys.stderr)
