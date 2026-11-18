@@ -5,7 +5,10 @@
 #                  bucket owner owns every object, encrypted at rest, versioned, old versions gone after 30 days and
 #                  current objects never (clause 5); each setting is read back. The task role testrobin-task-role,
 #                  the app's first: it may write and read objects under runs/ in that bucket and list that bucket
-#                  (so a missing object answers "not found", never "denied"), and nothing else; read back, then
+#                  (so a missing object answers "not found", never "denied"); and, since 2026-11-18, it may ask
+#                  ECS about tasks of TestRobin's own cluster and nothing else of ECS, so that after a restart the
+#                  app can tell that the task which was running a run has ended (plan section 2 item 7: a run is
+#                  marked interrupted only on evidence of its owner's end). Nothing else; read back, then
 #                  proved with IAM's simulator, allowed and denied. The running app is not changed: the deploy
 #                  gives the task this role in a later change.
 #   --status       only reads: the bucket and each setting, the role.
@@ -175,7 +178,9 @@ cat > "$WORK/policy.json" <<JSON
 {"Version": "2012-10-17", "Statement": [
   {"Sid": "OwnRunObjects", "Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"],
    "Resource": "${BUCKET_ARN}/runs/*"},
-  {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "${BUCKET_ARN}"}]}
+  {"Sid": "TellMissingFromDenied", "Effect": "Allow", "Action": "s3:ListBucket", "Resource": "${BUCKET_ARN}"},
+  {"Sid": "IsARunsOwnerStillThere", "Effect": "Allow", "Action": "ecs:DescribeTasks",
+   "Resource": "arn:aws:ecs:${REGION}:${ACCOUNT}:task/${PROJECT}/*"}]}
 JSON
 same() { python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' "$1" "$2"; }
 rc=0; role_state || rc=$?
@@ -216,6 +221,7 @@ decide() {  # $1 action, $2 resource; prints the decision
 allows() { local d; d=$(decide "$@") || return 1; [ "$d" = allowed ]; }
 denies() { local d; d=$(decide "$@") || return 1; [ "$d" = implicitDeny ] || [ "$d" = explicitDeny ]; }
 OTHER="arn:aws:s3:::not-${BUCKET}"
+OWN_TASK="arn:aws:ecs:${REGION}:${ACCOUNT}:task/${PROJECT}/0123456789abcdef0123456789abcdef"
 proved=no
 for _ in $(seq 1 "$TRIES"); do
   if allows s3:PutObject "${BUCKET_ARN}/runs/r1/record.json" \
@@ -230,11 +236,17 @@ for _ in $(seq 1 "$TRIES"); do
      && denies s3:ListAllMyBuckets '*' \
      && denies s3:PutBucketPolicy "$BUCKET_ARN" \
      && denies s3:DeleteBucket "$BUCKET_ARN" \
-     && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}/DATABASE_URL"; then
+     && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/${PROJECT}/DATABASE_URL" \
+     && allows ecs:DescribeTasks "$OWN_TASK" \
+     && denies ecs:DescribeTasks "arn:aws:ecs:${REGION}:${ACCOUNT}:task/not-${PROJECT}/0123456789abcdef0123456789abcdef" \
+     && denies ecs:StopTask "$OWN_TASK" \
+     && denies ecs:ListTasks '*' \
+     && denies ecs:UpdateService "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${PROJECT}/${PROJECT}" \
+     && denies ecs:RunTask "arn:aws:ecs:${REGION}:${ACCOUNT}:task-definition/${PROJECT}:1"; then
     proved=yes; break
   fi
   sleep "$PAUSE"
 done
-[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own evidence"
-echo "the role writes and reads only runs/ in its bucket and lists only that bucket: proved with IAM's simulator"
+[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own evidence and its own cluster's tasks"
+echo "the role writes and reads only runs/ in its bucket, lists only that bucket, and of ECS may only ask about tasks of the cluster ${PROJECT}: proved with IAM's simulator"
 echo "The app is unchanged: no task has this role yet. Its behaviour with real calls (an existing, a missing and a denied object) is proved live before anything relies on it (plan section 2, item 2)."

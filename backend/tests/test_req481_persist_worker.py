@@ -590,3 +590,22 @@ def test_a_run_that_is_not_closed_keeps_what_the_store_has_not_taken(worker, sto
     worker.step(RUN)
     settle(worker)                               # nothing open, but the run can still hand over: not let go
     assert held(worker) == [PNG[0]]
+
+
+def test_every_record_written_after_a_failed_save_carries_the_cause_and_none_before_it(worker, store):   # rule 1
+    written = []
+    plain = store.write_record
+    store.write_record = lambda run_id, stored: (written.append(dict(stored)), plain(run_id, stored))[1]
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    store.fail["image"] = Refused("SlowDown")       # the step's picture is refused: that save fails
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    settle(worker)
+    record.finalize()
+    worker.final(RUN)                               # the final save succeeds, picture and all
+    settle(worker)
+    assert [(w["sequence"], w.get("incomplete")) for w in written] == [(0, None), (2, "Refused (SlowDown)")]
+    assert written[-1]["final"] is True and worker.state(RUN) == "incomplete"
+    assert "incomplete" not in written[0]           # a record written while all is well carries no such key

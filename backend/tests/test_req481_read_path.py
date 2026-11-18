@@ -145,7 +145,7 @@ def test_a_picture_that_is_gone_is_shown_as_missing_and_the_report_says_the_evid
     r = client.get(f"/reports/{RUN}")
     assert r.status_code == 200 and s3.objects[f"runs/{RUN}/report.pdf"][0] == r.content   # published as it is
     first_page = pdf_text(r.content).split("Run ID")[0]
-    assert "Evidence incomplete: TestRobin could not save all of this run's evidence." in " ".join(first_page.split())
+    assert "Evidence incomplete: a save of this run's evidence failed." in " ".join(first_page.split())
 
 
 def test_a_report_without_the_note_is_byte_for_byte_what_it_was(process):
@@ -202,8 +202,9 @@ def test_a_kept_run_whose_evidence_was_not_saved_gets_a_report_that_says_so_once
         s3.fault("get", "AccessDenied", "record.json")
     a_live_run(worker)
     assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and worker.settled(RUN) is True
-    held = client.get(f"/reports/{RUN}")                                # storage still refuses: the report waits
-    assert held.status_code == 202 and held.json()["status"] == "saving" and held.headers["Retry-After"] == "60"
+    held = client.get(f"/reports/{RUN}")                                # storage cannot even be read: unavailable,
+    assert held.status_code == 500 and held.headers["Retry-After"] == "60"   # as for a run that is not in memory
+    assert held.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
     assert not any(k.endswith("report.pdf") for k in s3.objects)
     s3.faults.clear()                                                   # storage answers again; the run's record is not there
     r = client.get(f"/reports/{RUN}")
@@ -383,3 +384,94 @@ def test_a_live_run_is_still_answered_from_memory_and_the_store_is_not_asked(pro
     assert client.get(f"/evidence/{RUN}").json()["title"] == "Live"
     assert client.get(f"/reports/{RUN}").status_code == 202
     assert s3.calls == []
+
+
+# --- more cases ------------------------------------------------------------------------------------
+def a_run_whose_first_save_failed(worker, s3):
+    """Record 0 cannot be written (every try refused); the step's and the final save then succeed."""
+    for _ in range(es.ATTEMPTS):
+        s3.fault("put", "AccessDenied", "record.json")
+    record = EvidenceRecord(RUN, "A run", "api", initiated_by="a@b.example", mode="headless")
+    evidence.active_evidence[RUN] = record
+    worker.begin(RUN, record, durable=True)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and not s3.faults
+    record.add_step_evidence({"step_number": 1, "intent": "x"},
+                             {"status": "passed", "evidence": {"capture_semantics": 2, "actions": 1,
+                                                               "before_screenshot": url(PICTURES[0]), "after_screenshot": url(PICTURES[1])}})
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and worker.settled(RUN) is True
+    return record
+
+
+@pytest.mark.parametrize("first_download", ["while the run is in memory", "after a restart"])
+def test_a_run_one_of_whose_saves_failed_says_so_in_its_report_also_when_later_saves_succeeded(process, client, s3, first_download):
+    a_run_whose_first_save_failed(persist.shared(), s3)
+    stored = s3.record()
+    assert stored["final"] is True and stored["incomplete"] == "Unavailable"       # kept where a restart can read it
+    assert all(name in " ".join(s3.objects) for name in ("record.json", "/images/"))   # and nothing is missing in the store
+    if first_download == "after a restart":
+        process()
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200 and r.content == s3.objects[f"runs/{RUN}/report.pdf"][0]
+    page = " ".join(pdf_text(r.content).split())
+    assert "Evidence incomplete: a save of this run's evidence failed." in page
+    assert "Evidence state incomplete, review required" in page and "Evidence state complete" not in page   # one state
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content
+
+
+def test_a_run_whose_saves_all_succeeded_carries_no_mark_and_no_note(process, client, s3):   # the control
+    a_live_run(persist.shared())
+    assert persist.shared().drain(5) == 0
+    assert "incomplete" not in s3.record()
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Evidence incomplete" not in page and "Evidence state" in page
+
+
+def test_the_note_changes_the_evidence_state_and_never_the_tests_result(process):
+    from backend.report import generate_report, outcome
+    record = EvidenceRecord(RUN, "A run", "api")
+    record.add_step_evidence({"step_number": 1, "intent": "x"},
+                             {"status": "passed", "evidence": {"capture_semantics": 2, "actions": 1,
+                                                               "before_screenshot": url(PICTURES[0]), "after_screenshot": url(PICTURES[1])}})
+    record.finalize()
+    plain, noted = (" ".join(pdf_text(generate_report(record, incomplete=flag)).split()) for flag in (False, True))
+    assert "Evidence state complete" in plain and "Evidence incomplete" not in plain
+    assert "Evidence state incomplete, review required" in noted and "Evidence state complete" not in noted
+    word = outcome(record)
+    assert word in plain and word in noted                                # the result reads the same in both
+
+
+@pytest.mark.parametrize("what", ["report.pdf", "record.json", "images/"])
+def test_for_a_run_in_memory_too_a_store_that_cannot_be_read_is_unavailable_not_saving(process, client, s3, what):
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0 and worker.settled(RUN) is True
+    s3.fault("get", "AccessDenied", what)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+    s3.faults.clear()
+    assert client.get(f"/reports/{RUN}").status_code == 200              # and it is served once the store answers
+
+
+def test_for_a_run_in_memory_a_report_that_cannot_be_published_is_being_saved(process, client, s3):   # 202 is for this only
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0
+    for _ in range(es.ATTEMPTS):
+        s3.fault("put", "SlowDown", "report.pdf")
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 202 and r.json()["status"] == "saving" and r.headers["Retry-After"] == "60"
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_run_marked_incomplete_after_its_final_record_landed_says_so_too(process, client, s3):   # the worker's word counts
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0 and "incomplete" not in s3.record()     # the final record was written before the mark
+    worker._incomplete(RUN, "not saved before shutdown")                 # as the shutdown's wait does (rule 6)
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Evidence incomplete: a save of this run's evidence failed." in page and "Evidence state complete" not in page

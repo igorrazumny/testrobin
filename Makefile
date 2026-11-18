@@ -138,6 +138,11 @@ setup-evidence:
 proof-evidence-role:
 	bash deploy/aws/proof-evidence-role.sh $(ARGS)
 
+# REQ-594 phase 2 step 5 (the database plan, step 1): reads what is in TestRobin's database and around it, in one
+# disposable task with read-only sessions; writes nothing, removes what it made. ARGS=--cleanup after an interrupted run.
+db-inventory:
+	bash deploy/aws/db-inventory.sh $(ARGS)
+
 # REQ-594 phase 2 step 3 (design section 1): proves what ECS task scale-in protection does, on a disposable
 # service beside the app (about 15 minutes); removes everything it made, also on failure. The app is never
 # changed. ARGS=--cleanup removes what an interrupted run left behind.
