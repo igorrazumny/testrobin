@@ -2,7 +2,7 @@
 
 Plan: revision 5, section 2 item 7. A run's row names its owner (the task
 and the process running it, backend/run_owner.py) and carries a heartbeat. This module is the database's side of
-that, and nothing calls it yet. Its rules:
+that; backend/main.py claims and ends runs through it and backend/serve.py starts its keeper. Its rules:
 
 1. Ownership and the heartbeat are written by updates that touch only `owner` and `heartbeat_at`; they never
    touch a run's status or its result.
@@ -15,6 +15,29 @@ that, and nothing calls it yet. Its rules:
    the run.
 5. A database that cannot be asked decides nothing: every function here lets its error out, and the caller
    tries again later. Nothing is marked from a failed read.
+6. A run that finished is never made an interrupted one. Before a suspect whose owner is gone is marked, the
+   evidence store is asked: when it holds the run's final record, the run ended, and its row gets that end (the
+   status the record carries, the counts of its steps), not the interruption. When the store cannot be asked the
+   run is left as it is and looked at again.
+7. A run taken from this process is lost to it for good: Keeper.lost names it, and whoever would still write
+   anything of that run asks first (lost(run_id)): step rows, the trace, the evidence worker
+   (backend/evidence_persist.py rule 9). So a recovered owner writes nothing more (plan item 7).
+   **Taken is read from the run's row and from nowhere else** (held): the row is there and no longer reads
+   running under one of this process's names. It is never concluded from an update that matched nothing, which
+   may only mean that the names it was given were a moment old, nor from a list of watched runs copied a moment
+   ago, which a run that has just ended normally may still be on. So: the owner's own end (end) tries again with
+   the names as they are now and calls the run taken only when the row says so; the keeper's fence asks the row
+   of each watched run and marks it lost only if it is still watched at that very moment (the owner unwatches
+   its run before it writes the end). A row that is not there, or cannot be read, decides nothing.
+8. Not knowing who this process is, or having no ECS client, is never settled for good by one failed try. Until
+   the task's name is read, runs are claimed under a stand-in name nobody else has; every round tries again. Once
+   the name is known, new runs are claimed under it, and the stand-in stays this process's name too, for good:
+   the heartbeat, the watch and the owner's own end hold for a run under either name, so a run claimed in the
+   very moment of the change is never taken for another's. Every round hands the rows still under the stand-in,
+   finished ones included, to the real name (an update of `owner` only), so that later nobody has to judge an
+   owner that names no task. A process that ends before it learns its name leaves its rows under the stand-in:
+   nobody may call that owner gone, and they wait for the alert the plan gives such runs. The ECS client is
+   tried again every round too.
 
 An interrupted run reads as REQ-485's crash-terminal status, "failed", with the message MESSAGE: an execution
 error, not a test result.
@@ -54,9 +77,14 @@ def claim(row, owner, at=None):
     return row
 
 
+def _names(owner):
+    """One owner's name, or the several names of one process (rule 8), as a list."""
+    return [owner] if isinstance(owner, str) else sorted(owner)
+
+
 def beat(db, owner, at=None):
     """This owner is still running its runs. Returns how many rows said so."""
-    done = db.execute(update(Run).where(Run.owner == owner, Run.status == RUNNING)
+    done = db.execute(update(Run).where(Run.owner.in_(_names(owner)), Run.status == RUNNING)
                       .values(heartbeat_at=at or _now()))
     db.commit()
     return done.rowcount
@@ -67,7 +95,7 @@ def suspects(db, owner, at=None):
     run_owner.STALE_S, or missing. A run with no owner recorded (from before ownership existed) is not listed."""
     limit = (at or _now()) - timedelta(seconds=run_owner.STALE_S)
     rows = db.query(Run.id, Run.owner).filter(
-        Run.status == RUNNING, Run.owner.isnot(None), Run.owner != owner,
+        Run.status == RUNNING, Run.owner.isnot(None), Run.owner.notin_(_names(owner)),
         or_(Run.heartbeat_at.is_(None), Run.heartbeat_at < limit)).order_by(Run.created_at).all()
     return [(row[0], row[1]) for row in rows]
 
@@ -82,23 +110,88 @@ def interrupt(db, run_id, owner, at=None):
 
 
 def finish(db, run_id, owner, status, summary, at=None):
-    """The owner's own end of its run: written only while the run still reads running under its name. False when
-    it does not (rule 4): the caller then writes nothing more of the run."""
-    done = db.execute(update(Run).where(Run.id == run_id, Run.status == RUNNING, Run.owner == owner)
+    """The owner's own end of its run: written only while the run still reads running under its name (any of its
+    names, rule 8). False when it does not (rule 4): the caller then writes nothing more of the run."""
+    done = db.execute(update(Run).where(Run.id == run_id, Run.status == RUNNING, Run.owner.in_(_names(owner)))
                       .values(status=status, finished_at=at or _now(), result_summary=summary))
     db.commit()
     return done.rowcount == 1
 
 
-def sweep(db, owners, owner, at=None):
-    """One pass: every suspect whose owner is gone is marked interrupted. Returns [(run id, what, why)] with what
-    one of "interrupted", "taken by another" (the conditional update found it changed), "alive" or "unknown"."""
+def adopt(db, stand_in, owner):
+    """Rule 8: every row claimed under the stand-in name, running or finished, is this owner's. Touches `owner`
+    only."""
+    done = db.execute(update(Run).where(Run.owner == stand_in).values(owner=owner))
+    db.commit()
+    return done.rowcount
+
+
+def stored_end(run_id):
+    """Rule 6: what the evidence store holds of a run's end. None when it holds no final record (or nothing is
+    kept in this process); (status, summary) when it does; raises when it cannot be told."""
+    from backend import evidence_codec, evidence_persist
+    store = evidence_persist.shared().store
+    if store is None:
+        return None
+    read = store.read_record(run_id)
+    if read.state == "unavailable":
+        raise RuntimeError(f"the stored record could not be read ({read.cause})")
+    if read.state != "stored" or read.data.get("final") is not True:
+        return None
+    record, _missing = evidence_codec.from_stored(read.data, lambda name: None)
+    total, passed, failed, errors, skipped = record._status_counts()
+    return (read.data.get("ended") or "completed",
+            {"passed": passed, "failed": failed, "skipped": skipped, "errors": errors, "total": total, "reconciled": True})
+
+
+def held(db, run_id, owner):
+    """Rule 7: what the run's row says of this owner's hold on it: "ours" (it reads running under one of the
+    owner's names), "taken" (the row is there and does not), or "absent" (no such row: nothing is known)."""
+    row = db.query(Run.status, Run.owner).filter(Run.id == run_id).first()
+    db.commit()                                        # end the read's transaction: the next read sees what is new
+    if row is None:
+        return "absent"
+    return "ours" if row[0] == RUNNING and row[1] in _names(owner) else "taken"
+
+
+def end(db, run_id, names, status, summary, tries=3):
+    """The owner's own end of its run, safe against its own change of name (rule 8) in between: "written";
+    "taken" when the row says the run is no longer this process's running run; "unknown" when neither could be
+    established. `names()` gives the process's names as they are now; it is asked again before every try."""
+    for _ in range(tries):
+        if finish(db, run_id, names(), status, summary):
+            return "written"
+        hold = held(db, run_id, names())
+        if hold == "taken":
+            return "taken"
+        if hold == "absent":
+            return "unknown"
+    return "unknown"
+
+
+def sweep(db, owners, owner, at=None, ended=None):
+    """One pass: every suspect whose owner is gone is marked interrupted, unless the store holds its final record:
+    then its row gets that end (rule 6; `ended(run_id)` is stored_end's shape). Returns [(run id, what, why)] with
+    what one of "interrupted", "finished", "taken by another" (the conditional update found it changed), "alive"
+    or "unknown"."""
     seen = []
     for run_id, theirs in suspects(db, owner, at):
         verdict, why = owners.verdict(theirs)
         if verdict != run_owner.GONE:
             seen.append((run_id, verdict, why))
             continue
+        if ended is not None:
+            try:
+                end = ended(run_id)
+            except Exception as exc:  # noqa: BLE001 - rule 6: without the store's answer nothing is decided
+                seen.append((run_id, run_owner.UNKNOWN, f"its stored evidence could not be asked about ({type(exc).__name__})"))
+                continue
+            if end is not None:
+                done = finish(db, run_id, theirs, end[0], end[1], at)
+                if done:
+                    logger.error("REQ-481 run %s had finished before its owner ended; its row now says so", run_id)
+                seen.append((run_id, "finished" if done else "taken by another", "the store holds its final record"))
+                continue
         if interrupt(db, run_id, theirs, at):
             logger.error("REQ-481 run %s was interrupted: %s", run_id, why)
             seen.append((run_id, "interrupted", why))
@@ -109,16 +202,47 @@ def sweep(db, owners, owner, at=None):
 
 def still_running(db, owner):
     """The ids of the runs that read running under this owner."""
-    return {row[0] for row in db.query(Run.id).filter(Run.owner == owner, Run.status == RUNNING).all()}
+    return {row[0] for row in db.query(Run.id).filter(Run.owner.in_(_names(owner)), Run.status == RUNNING).all()}
 
 
 class Keeper:
     """`sessions()` gives a database session to use and close; `owners` answers verdicts (run_owner.Owners);
     `taken(run_id)` is called once for a watched run that is no longer this owner's running run."""
 
-    def __init__(self, owner, owners, sessions, taken=None, clock=time.monotonic):
+    def __init__(self, owner, owners, sessions, taken=None, clock=time.monotonic, ended=None, read_arn=None, make_ecs=None):
         self.owner, self.owners, self.sessions, self.taken, self.clock = owner, owners, sessions, taken, clock
         self.watched, self.lock, self.swept_at, self.thread = set(), threading.Lock(), None, None
+        self.ended = ended                 # rule 6: stored_end, or None where nothing is kept
+        self.lost = set()                  # rule 7: runs taken from this process
+        self.aliases = set()               # rule 8: the stand-in name this process claimed under before it knew its own
+        self.read_arn, self.make_ecs = read_arn, make_ecs   # rule 8: what is still to be found out, else None
+
+    @property
+    def names(self):
+        """Every name a run of this process may carry (rule 8)."""
+        return {self.owner} | self.aliases
+
+    def lose(self, run_id):
+        """Rule 7: the run is no longer this process's; nothing more of it is written here."""
+        with self.lock:
+            self.watched.discard(run_id)
+            self.lost.add(run_id)
+
+    def _identity(self, db):
+        """Rule 8: one more try at this task's name and at the ECS client, while either is missing."""
+        if self.read_arn is not None:
+            arn = self.read_arn()                      # raises again: the next round tries again
+            named = run_owner.owner_of(arn)
+            self.aliases.add(self.owner)               # first: the old name stays ours, whatever is claimed meanwhile
+            self.owner, self.owners.me, self.read_arn = named, arn, None
+            logger.info("REQ-481 this task's name is known now; new runs are claimed under it")
+            if arn is None:
+                self.make_ecs = None                   # not in ECS after all: no client is needed
+        for stand_in in sorted(self.aliases):          # every round: also a run claimed under it a moment ago
+            adopt(db, stand_in, self.owner)
+        if self.read_arn is None and self.make_ecs is not None and self.owners.ecs is None:
+            self.owners.ecs = self.make_ecs()
+            self.make_ecs = None
 
     def watch(self, run_id):
         with self.lock:
@@ -136,12 +260,13 @@ class Keeper:
             logger.error("REQ-481 the keeper could not reach the database (%s)", type(exc).__name__)
             return
         try:
-            self._step("heartbeat", lambda: beat(db, self.owner))
+            self._step("identity", lambda: self._identity(db))
+            self._step("heartbeat", lambda: beat(db, self.names))
             self._step("watched runs", lambda: self._fence(db))
             now = self.clock()
             if self.swept_at is None or now - self.swept_at >= SWEEP_S:
                 self.swept_at = now
-                self._step("sweep", lambda: sweep(db, self.owners, self.owner))
+                self._step("sweep", lambda: sweep(db, self.owners, self.names, ended=self.ended))
         finally:
             try:
                 db.close()
@@ -160,9 +285,14 @@ class Keeper:
             watched = set(self.watched)
         if not watched:
             return
-        gone = watched - still_running(db, self.owner)
-        for run_id in sorted(gone):
-            self.unwatch(run_id)
+        for run_id in sorted(watched):
+            if held(db, run_id, self.names) != "taken":
+                continue
+            with self.lock:                            # rule 7: only a run still watched at this very moment
+                if run_id not in self.watched:
+                    continue                           # its owner has ended it meanwhile, normally
+                self.watched.discard(run_id)
+                self.lost.add(run_id)
             logger.error("REQ-481 run %s no longer reads running under this process's name; it is stopped here", run_id)
             if self.taken is not None:
                 self.taken(run_id)
@@ -193,21 +323,22 @@ def shared(sessions=None, taken=None, read_arn=run_owner.read_task_arn, ecs_clie
     global _shared
     with _shared_lock:
         if _shared is None:
-            ecs = None
+            ecs, again, make = None, None, ecs_client or _ecs
             try:
                 arn = read_arn()
-            except Exception as exc:  # noqa: BLE001 - in ECS and unable to tell which task: no guess
-                logger.error("REQ-481 this task's own name could not be read (%s); its runs cannot be judged later", type(exc).__name__)
-                arn = "unreadable-" + run_owner.START_ID
-            if arn is not None and not arn.startswith("unreadable-"):
+            except Exception as exc:  # noqa: BLE001 - in ECS and unable to tell which task: no guess, and rule 8
+                logger.error("REQ-481 this task's own name could not be read (%s); the keeper tries again every round", type(exc).__name__)
+                arn, again = "unreadable-" + run_owner.START_ID, read_arn
+            if arn is not None and again is None:
                 try:
-                    ecs = ecs_client() if ecs_client else _ecs()
-                except Exception as exc:  # noqa: BLE001 - without it every other task's verdict is unknown
-                    logger.error("REQ-481 the ECS client could not be made (%s)", type(exc).__name__)
+                    ecs = make()
+                except Exception as exc:  # noqa: BLE001 - without it every other task's verdict is unknown; rule 8
+                    logger.error("REQ-481 the ECS client could not be made (%s); the keeper tries again every round", type(exc).__name__)
             if sessions is None:
                 from backend.db import get_db
                 sessions = lambda: next(get_db())   # noqa: E731
-            _shared = Keeper(run_owner.owner_of(arn), run_owner.Owners(arn, ecs), sessions, taken)
+            _shared = Keeper(run_owner.owner_of(arn), run_owner.Owners(arn, ecs), sessions, taken, ended=stored_end,
+                             read_arn=again, make_ecs=make if arn is not None and ecs is None else None)
         return _shared
 
 
@@ -215,3 +346,9 @@ def _ecs():
     import boto3
     from botocore.config import Config
     return boto3.client("ecs", config=Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 2}))
+
+
+def lost(run_id):
+    """Rule 7: whether the run was taken from this process. Never raises; a process without a keeper lost nothing."""
+    keeper = _shared
+    return keeper is not None and run_id in keeper.lost
