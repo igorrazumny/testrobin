@@ -538,7 +538,469 @@ function TestCasePanel({ appId, onLoadCase }) {
   );
 }
 
+function ScriptEditorPanel({ onExecute, appId, text, onTextChange, title, onTitleChange, sessionCount }) {
+  const [executing, setExecuting] = React.useState(false);
+  // REQ-586: headless is the DEFAULT execution mode (server-side, no install,
+  // no window to lose). The extension — the user's OWN browser, the only way to
+  // reach targets behind their login/session or on their internal network — is
+  // an explicit opt-in. `headless` defaults true; the toggle below opts INTO the
+  // extension, so checked = use-my-own-browser = !headless.
+  const [headless, setHeadless] = React.useState(true);
+  const [uploading, setUploading] = React.useState(false);
+  const [error, setError] = React.useState(null);
+  const [fileHandle, setFileHandle] = React.useState(null); // File System Access API handle
+  const [saveStatus, setSaveStatus] = React.useState(null); // "saved" briefly after successful save
+  const saveTimerRef = React.useRef(null);
+  const textareaRef = React.useRef(null);
+  const lineNumRef = React.useRef(null);
+  const fileRef = React.useRef(null);
+
+  React.useEffect(() => () => { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); }, []);
+
+  const lineCount = Math.max((text.match(/\n/g) || []).length + 1, 12);
+  const lineNums = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
+
+  const handleExecute = async () => {
+    if (!text.trim()) return;
+    // REQ-584: a headless run executes server-side with NO extension — skip the session gate.
+    if (!headless && sessionCount < 1) { setError("No browser connected. Open the TestRobin extension and click Connect."); return; }
+    setExecuting(true);
+    setError(null);
+    try {
+      // Step 1: Compile script to steps
+      const compileResp = await authFetch(`${API_BASE}/test-cases/compile-text`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, title, app_id: appId || "" }),
+      });
+      const compileData = await compileResp.json();
+      if (!compileResp.ok || compileData.error) { setError(compileData.error || compileData.detail || `Compile error (${compileResp.status})`); return; }
+      if (!Array.isArray(compileData.steps) || compileData.steps.length === 0) { setError("No executable steps found in script"); return; }
+
+      // Step 2: pick the transport. Headless needs NO extension session; the
+      // extension path auto-picks the first connected session as before.
+      let sessionId;
+      if (headless) {
+        sessionId = "headless-" + Date.now();
+      } else {
+        const sessResp = await authFetch(`${API_BASE}/sessions`);
+        const sessData = await sessResp.json();
+        const sessions = sessData.sessions || [];
+        if (sessions.length === 0) { setError("No browser session connected. Open the extension and click Connect."); return; }
+        sessionId = sessions[0].session_id;
+      }
+
+      // Step 3: Start execution
+      onExecute(compileData.title, compileData.steps, sessionId, text, headless);
+    } catch (e) {
+      if (!_signingOut) setError(`Execute failed: ${e.message}`);
+    } finally {
+      setExecuting(false);
+    }
+  };
+
+  const handleImport = async () => {
+    setUploading(true);
+    setError(null);
+    try {
+      // Use File System Access API to get a persistent file handle
+      // REQ-516: skip the picker in cross-origin iframes (Google Sites embed)
+      // — the call would throw "Cross origin sub frames aren't allowed to show
+      // a file picker". The hidden-<input type=file> fallback below works in
+      // iframes and is what the rest of the planet uses.
+      if (window.showOpenFilePicker && !IN_IFRAME) {
+        const [handle] = await window.showOpenFilePicker({
+          types: [{ description: "Test scripts", accept: { "text/*": [".txt", ".csv", ".json"] } }],
+          multiple: false,
+        });
+        setFileHandle(handle);
+        const file = await handle.getFile();
+        // For plain text files, load directly into editor
+        if (file.name.endsWith(".txt") || file.name.endsWith(".csv") || file.name.endsWith(".json")) {
+          const content = await file.text();
+          onTextChange(content);
+          onTitleChange(file.name.replace(/\.[^.]+$/, ""));
+        } else {
+          // For PDF/DOCX, use server-side parsing
+          const form = new FormData();
+          form.append("file", file);
+          const resp = await authFetch(`${API_BASE}/test-cases/parse-to-text`, { method: "POST", body: form });
+          const data = await resp.json();
+          if (data.error) { setError(data.error); return; }
+          onTextChange(data.text || "");
+          onTitleChange(data.title || file.name);
+        }
+      } else {
+        // Fallback for browsers without File System Access API
+        fileRef.current?.click();
+      }
+    } catch (e) {
+      if (e.name !== "AbortError") setError(`Import failed: ${e.message}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleFileUploadFallback = async (file) => {
+    if (!file) return;
+    setUploading(true);
+    setError(null);
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const resp = await authFetch(`${API_BASE}/test-cases/parse-to-text`, { method: "POST", body: form });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onTextChange(data.text || "");
+      onTitleChange(data.title || file.name);
+    } catch (e) {
+      if (!_signingOut) setError(`Import failed: ${e.message}`);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleSave = async () => {
+    if (!text.trim()) return;
+    setError(null);
+    setSaveStatus(null);
+    // REQ-516: track which branch actually ran in a local
+    // variable so the status assignment doesn't rely on the React state
+    // closure (which would see stale `fileHandle` and `setFileHandle`
+    // values for a first-time save). Explicit branch tagging avoids
+    // that failure.
+    let savePath = null;
+    try {
+      if (fileHandle) {
+        const fileName = fileHandle.name || "(unknown)";
+        console.log(`[TestRobin] Save: writing ${text.length} chars to "${fileName}"`);
+        const writable = await Promise.race([
+          fileHandle.createWritable(),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Save timed out — file may have been moved or permissions revoked. Try Import again.")), 3000)),
+        ]);
+        await writable.write(text);
+        await writable.close();
+        console.log(`[TestRobin] Save: successfully wrote to "${fileName}"`);
+        savePath = "saved";  // in-place write via persistent handle
+      // REQ-516: same iframe block as Import — skip showSaveFilePicker in
+      // cross-origin iframes and fall through to the blob-download path so
+      // the script is saveable from inside Google Sites. UX is "saved to
+      // Downloads" instead of a Save-As dialog, which is the only
+      // browser-allowed save UX from within an iframe.
+      } else if (window.showSaveFilePicker && !IN_IFRAME) {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: (title || "test_script") + ".txt",
+          types: [{ description: "Text file", accept: { "text/plain": [".txt"] } }],
+        });
+        setFileHandle(handle);
+        const writable = await handle.createWritable();
+        await writable.write(text);
+        await writable.close();
+        savePath = "saved";  // first-time Save-As via picker
+      } else {
+        // REQ-516: defer revocation by one tick so the
+        // synchronous a.click() can fully kick off the download before
+        // the URL is invalidated (immediate revoke is a known race in
+        // some browsers). setTimeout also guarantees revocation runs
+        // even if click() throws under a strict iframe sandbox policy —
+        // the URL would otherwise leak.
+        const blob = new Blob([text], { type: "text/plain" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = (title || "test_script") + ".txt";
+        try {
+          a.click();
+        } finally {
+          setTimeout(() => URL.revokeObjectURL(url), 0);
+        }
+        savePath = "downloaded";  // iframe context OR browser lacks FSA API
+      }
+      // Visual confirmation — uses the local `savePath` variable tagged in
+      // each branch above. Previously inferred from
+      // `fileHandle` + `IN_IFRAME` + `!window.showSaveFilePicker`, but
+      // `fileHandle` was stale in the first-time-save closure and the
+      // nested ternary just-happened to evaluate correctly. Local-variable
+      // tagging is explicit and immune to React-state staleness.
+      if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+      setSaveStatus(savePath);
+      saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000);
+    } catch (e) {
+      if (e.name === "AbortError") return; // user cancelled picker
+      setFileHandle(null); // reset stale handle
+      setError(`Save failed: ${e.message}`);
+    }
+  };
+
+  const handleScroll = () => {
+    if (lineNumRef.current && textareaRef.current) {
+      lineNumRef.current.scrollTop = textareaRef.current.scrollTop;
+    }
+  };
+
+  return (
+    <div className="card">
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "8px" }}>
+        <h2 style={{ margin: 0 }}>Script Editor</h2>
+        {!isDemo() && <div style={{ display: "flex", gap: "6px" }}>
+          <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
+            onClick={handleImport} disabled={uploading}>
+            {uploading ? "Loading..." : "Import"}
+          </button>
+          <button className="btn" style={{ background: "#e9ecef", color: "#333", fontSize: "12px", padding: "4px 12px" }}
+            onClick={handleSave} disabled={!text.trim()}>
+            {fileHandle ? "Save" : "Save As"}
+          </button>
+          {saveStatus === "saved" && <span style={{ fontSize: "11px", color: "#28a745", alignSelf: "center" }}>Saved</span>}
+          {saveStatus === "downloaded" && <span title="Saved to your Downloads folder (browser doesn't allow Save-As inside an embedded iframe)" style={{ fontSize: "11px", color: "#28a745", alignSelf: "center" }}>Downloaded</span>}
+          <input ref={fileRef} type="file" accept=".csv,.json,.txt,.pdf,.docx"
+            onChange={(e) => { if (e.target.files[0]) handleFileUploadFallback(e.target.files[0]); e.target.value = ""; }}
+            style={{ display: "none" }} />
+        </div>}
+      </div>
+      <p className="file-info" style={{ marginBottom: "8px" }}>{isDemo()
+        ? "Live demo: this test case is read-only. Click Execute to run it in TestRobin's browser and watch it live."
+        : "Write test steps in plain text, or import a file. Click Execute to run."}</p>
+      <input
+        className="step-edit"
+        placeholder="Script title (e.g., 'Monthly Report Generation')"
+        value={title}
+        readOnly={isDemo()}
+        onChange={(e) => onTitleChange(e.target.value)}
+        style={{ marginBottom: "8px" }}
+      />
+      <div style={{ display: "flex", border: "1px solid #ccc", borderRadius: "4px", overflow: "hidden", fontFamily: "'SF Mono','Fira Code','Consolas',monospace", fontSize: "13px" }}>
+        <div
+          ref={lineNumRef}
+          style={{ background: "#f5f5f5", color: "#999", padding: "8px 8px 8px 4px", textAlign: "right",
+            lineHeight: "1.5", userSelect: "none", minWidth: "36px", overflow: "hidden", whiteSpace: "pre",
+            borderRight: "1px solid #ddd" }}
+        >{lineNums}</div>
+        <textarea
+          ref={textareaRef}
+          value={text}
+          readOnly={isDemo()}
+          onChange={(e) => onTextChange(e.target.value)}
+          onScroll={handleScroll}
+          placeholder={"1. Navigate to https://example.com\n2. Click on the login button\n3. Type username in the email field\n4. Type password in the password field\n5. Click Sign In\n6. Verify the dashboard loads"}
+          rows={12}
+          style={{ flex: 1, border: "none", outline: "none", resize: "vertical", padding: "8px",
+            lineHeight: "1.5", fontFamily: "inherit", fontSize: "inherit" }}
+        />
+      </div>
+      {error && <p style={{ color: "#dc3545", fontSize: "12px", marginTop: "8px" }}>{error}</p>}
+      <div className="actions">
+        <button className="btn btn-primary" onClick={handleExecute}
+          disabled={executing || !text.trim() || (!headless && sessionCount < 1)}
+          title={(!headless && sessionCount < 1) ? "Connect the extension, or uncheck 'Use my own browser' to run headless" : ""}>
+          {executing ? "Starting..." : (headless ? "Execute" : "Execute (extension)")}
+        </button>
+        {!isDemo() && <label style={{ marginLeft: "10px", fontSize: "12px", color: "#333", cursor: "pointer", userSelect: "none" }}
+          title="REQ-586: runs headless by default (server-side, no install). Check this to drive your OWN browser via the extension — needed for sites behind your login or on your internal network.">
+          <input type="checkbox" checked={!headless} onChange={(e) => setHeadless(!e.target.checked)}
+            style={{ marginRight: "4px", verticalAlign: "middle" }} />
+          Use my own browser (extension)
+        </label>}
+        {!headless && sessionCount < 1 && <span style={{ color: "#999", fontSize: "12px", marginLeft: "8px" }}>Connect browser extension to execute</span>}
+      </div>
+    </div>
+  );
+}
+
+function ApplicationList({ onSelect }) {
+  const [apps, setApps] = React.useState(null);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState(null);
+  const [showCreate, setShowCreate] = React.useState(false);
+  const [editingApp, setEditingApp] = React.useState(null);
+
+  const loadApps = () => {
+    setLoading(true);
+    authFetch("/applications")
+      .then((r) => r.json())
+      .then((data) => { setApps(data.applications || []); setLoading(false); })
+      .catch((e) => { if (!_signingOut) setError(`Failed to load: ${e.message}`); setLoading(false); });
+  };
+
+  React.useEffect(() => { loadApps(); }, []);
+
+  const handleCreated = () => {
+    setShowCreate(false);
+    loadApps();
+  };
+
+  const handleDelete = async (e, appId, appName) => {
+    e.stopPropagation();
+    if (!confirm(`Delete "${appName}"? This will remove all test cases, runs, and documents.`)) return;
+    try {
+      const resp = await authFetch(`/applications/${appId}`, { method: "DELETE" });
+      if (resp.ok) loadApps();
+    } catch (err) { /* ignore */ }
+  };
+
+  const handleEditClick = (e, app) => {
+    e.stopPropagation();
+    setEditingApp(editingApp?.id === app.id ? null : app);
+  };
+
+  if (loading) return <div className="card"><p>Loading applications...</p></div>;
+  if (error) return <div className="card" style={{ borderLeft: "3px solid #dc3545" }}><p style={{ color: "#dc3545" }}>{error}</p></div>;
+
+  return (
+    <>
+      <div className="card">
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <h2>Systems</h2>
+          {!isDemo() && <button className="btn btn-primary" onClick={() => setShowCreate(!showCreate)}>
+            {showCreate ? "Cancel" : "New System"}
+          </button>}
+        </div>
+      </div>
+
+      {showCreate && <CreateApplicationForm onCreated={handleCreated} onCancel={() => setShowCreate(false)} />}
+
+      {apps.length === 0 && !showCreate && (
+        <div className="card"><p style={{ color: "#999" }}>No systems yet. Create one to start testing.</p></div>
+      )}
+
+      {apps.map((app) => (
+        <div key={app.id}>
+          <div className="app-card" onClick={() => onSelect(app)}>
+            <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
+              <div style={{ flex: 1 }}>
+                <div style={{ fontSize: "16px", fontWeight: 600, color: "#333" }}>{app.name}</div>
+                {app.url && <div style={{ fontSize: "12px", color: "#0056b3", marginTop: "2px" }}>{app.url}</div>}
+                {app.description && <div style={{ fontSize: "13px", color: "#999", marginTop: "4px" }}>{app.description}</div>}
+                <div style={{ fontSize: "11px", color: "#aaa", marginTop: "4px", display: "flex", gap: "12px" }}>
+                  {app.test_case_count != null && <span>{app.test_case_count} test case{app.test_case_count !== 1 ? "s" : ""}</span>}
+                  {app.document_count != null && <span>{app.document_count} doc{app.document_count !== 1 ? "s" : ""}</span>}
+                </div>
+              </div>
+              {!isDemo() && <div style={{ display: "flex", gap: "4px" }} onClick={(e) => e.stopPropagation()}>
+                <button className="btn btn-secondary" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleEditClick(e, app)}>Edit</button>
+                <button className="btn btn-danger" style={{ padding: "2px 8px", fontSize: "11px" }} onClick={(e) => handleDelete(e, app.id, app.name)}>Delete</button>
+              </div>}
+              <span style={{ color: "#999", fontSize: "18px" }}>{"\u25B8"}</span>
+            </div>
+          </div>
+          {editingApp?.id === app.id && (
+            <EditApplicationForm app={app} onSaved={() => { setEditingApp(null); loadApps(); }} onCancel={() => setEditingApp(null)} />
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+
+function EditApplicationForm({ app, onSaved, onCancel }) {
+  const [name, setName] = React.useState(app.name);
+  const [url, setUrl] = React.useState(app.url || "");
+  const [description, setDescription] = React.useState(app.description || "");
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState(null);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const resp = await authFetch(`/applications/${app.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), url: url.trim() || null, description: description.trim() || null }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onSaved(data);
+    } catch (e) {
+      if (!_signingOut) setError(`Failed: ${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card" style={{ borderLeft: "3px solid #0056b3" }}>
+      <h2>Edit System</h2>
+      <form onSubmit={handleSubmit}>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
+          <input className="step-edit" value={name} onChange={(e) => setName(e.target.value)} required />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>URL</label>
+          <input className="step-edit" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://..." />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Description</label>
+          <textarea className="step-edit" value={description} onChange={(e) => setDescription(e.target.value)} rows={3} style={{ resize: "vertical" }} />
+        </div>
+        {error && <p style={{ color: "#dc3545", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
+        <div className="actions">
+          <button type="submit" className="btn btn-success" disabled={saving || !name.trim()}>{saving ? "Saving..." : "Save"}</button>
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function CreateApplicationForm({ onCreated, onCancel }) {
+  const [name, setName] = React.useState("");
+  const [url, setUrl] = React.useState("");
+  const [description, setDescription] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+  const [error, setError] = React.useState(null);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!name.trim()) return;
+    setSaving(true);
+    setError(null);
+    try {
+      const resp = await authFetch("/applications", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name.trim(), url: url.trim() || null, description: description.trim() || null }),
+      });
+      const data = await resp.json();
+      if (data.error) { setError(data.error); return; }
+      onCreated(data);
+    } catch (e) {
+      if (!_signingOut) setError(`Failed: ${e.message}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="card">
+      <h2>New System</h2>
+      <form onSubmit={handleSubmit}>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Name *</label>
+          <input className="step-edit" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. PKM System" required />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>URL</label>
+          <input className="step-edit" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://pkm.example.com" />
+        </div>
+        <div style={{ marginBottom: "12px" }}>
+          <label style={{ display: "block", fontSize: "13px", color: "#999", marginBottom: "4px" }}>Description</label>
+          <textarea className="step-edit" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What does this application do?" rows={3} style={{ resize: "vertical" }} />
+        </div>
+        {error && <p style={{ color: "#dc3545", fontSize: "13px", marginBottom: "8px" }}>{error}</p>}
+        <div className="actions">
+          <button type="submit" className="btn btn-success" disabled={saving || !name.trim()}>{saving ? "Creating..." : "Create"}</button>
+          <button type="button" className="btn btn-secondary" onClick={onCancel}>Cancel</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 // For app.jsx and the tests (in the browser, top-level functions are already on window)
 if (typeof globalThis !== "undefined") {
-  Object.assign(globalThis, { GeneratePanel, GapAnalysisPanel, RunHistoryPanel, AppDocuments, TestCaseEditor, TestCasePanel });
+  Object.assign(globalThis, { GeneratePanel, GapAnalysisPanel, RunHistoryPanel, AppDocuments, TestCaseEditor, TestCasePanel, ScriptEditorPanel, ApplicationList, EditApplicationForm, CreateApplicationForm });
 }
