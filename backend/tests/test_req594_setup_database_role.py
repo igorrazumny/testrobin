@@ -370,7 +370,9 @@ def server():
         assert docker("run", "-d", "--rm", "--name", tag, "--network", tag, "-e", "POSTGRES_PASSWORD=superPhrase", IMAGE,
                       "postgres", "-c", "log_statement=all").returncode == 0
         for _ in range(60):
-            if docker("exec", tag, "psql", "-U", "postgres", "-c", "select 1").returncode == 0:
+            # over TCP: the image first runs a temporary server on its socket only, and stops it again before the
+            # real one starts; a readiness check on the socket can meet that one
+            if docker("exec", tag, "psql", "-h", "127.0.0.1", "-U", "postgres", "-c", "select 1").returncode == 0:
                 break
             subprocess.run(["sleep", "1"])
         sql = lambda text, db="postgres": docker("exec", "-i", tag, "psql", "-U", "postgres", "-d", db, "-v", "ON_ERROR_STOP=1", "-q", "-A", "-t", input=text)  # noqa: E731
