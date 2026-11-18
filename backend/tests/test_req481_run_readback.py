@@ -426,3 +426,24 @@ def test_a_row_whose_organization_is_not_in_the_table_is_not_taken_for_a_demo_ro
     own organization, by its fixed slug, is excluded."""
     a_row(db, "completed", {"total": 0}, mark=None)                       # org-1 has no Organization row here
     assert client.get(f"/runs/{RUN}").json()["status"] == "completed"
+
+
+# --- The interrupted report is made from a copy; what every other reader gets stays ------------
+@pytest.mark.parametrize("cache", ["cold", "warmed by a reader"])
+def test_making_the_interrupted_report_leaves_the_evidence_as_the_store_holds_it(process, client, db, s3, owners, cache):
+    owners("gone")
+    a_saved_run(steps=(("passed", ""),))                                   # sealed and final: the kind this module keeps
+    a_row(db)
+    process()
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    if cache == "warmed by a reader":
+        client.get(f"/evidence/{RUN}")
+    stored = s3.objects[f"runs/{RUN}/record.json"]
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert INTERRUPTED in page and "Outcome: EXECUTION ERROR." in page
+    after = client.get(f"/evidence/{RUN}").json()
+    assert RUN in reading._kept                                            # it is the kept one that is read here
+    process()                                                              # and after a restart, straight from the store
+    fresh = client.get(f"/evidence/{RUN}").json()
+    assert after == fresh and after["overall_status"] == "passed"
+    assert "TestRobin stopped" not in str(after) and s3.objects[f"runs/{RUN}/record.json"] == stored

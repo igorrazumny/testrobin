@@ -52,6 +52,7 @@ from the stored record (final or not), or, where nothing is stored, from the run
 are none, and the page words such a run by its own rules. A run with no row is nobody's here, as before. The
 run's warnings (REQ-586) are not stored anywhere yet and read as none.
 """
+import copy
 import logging
 import threading
 from collections import OrderedDict
@@ -302,8 +303,11 @@ def run(run_id):
 
 def _cut_off(record, row):
     """The copy the report of an interrupted run is made from: the stored record as it was, ended at the moment
-    the row was marked, as an execution error. `record` is this call's own rebuild, never the stored one."""
+    the row was marked, as an execution error. A copy of its own, always: `record` may be the rebuilt record this
+    module keeps for every other reader (a sealed final one), and that one stays as the store holds it.
+    """
     reason = row["summary"].get("status_message") or "TestRobin stopped during the run"
+    record = copy.deepcopy(record)
     record.finalize()
     record.finished_at = _epoch(row["finished_at"]) or record.finished_at
     record.overall_status, record.interrupted = "error", reason
