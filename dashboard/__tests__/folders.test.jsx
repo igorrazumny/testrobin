@@ -440,3 +440,72 @@ test('failed loading is visible instead of an empty successful view',async()=>{
   render(<FolderPanel request={()=>response(503,{detail:'Service unavailable'})} demo={false}/>);
   expect((await screen.findByRole('alert')).textContent).toContain('Service unavailable');
 });
+
+// REQ-481 clause 8: each test row shows its newest stored run after a reload
+const worded = d => d.status === 'running' ? 'running' : d.results.every(r => r.status === 'passed') ? 'passed' : 'failed';
+function withStored(run, status=200) {
+  cases[0] = { ...cases[0], latest_run:'run-9' };
+  return vi.fn((url,opts={}) => {
+    if (url==='/runs/run-9') { calls.push({url,method:'GET',headers:opts.headers}); return response(status, run); }
+    return request(url,opts);
+  });
+}
+
+test('a test case with a stored run shows that result after a reload, with its report',async()=>{
+  const req = withStored({ run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:1000, finished_at:1012.5 });
+  await openMixed({ request:req, outcome:worded });
+  await screen.findByText('Last result');
+  expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  expect(screen.queryByText(/Not run yet/)).toBeNull();
+  expect(screen.getByText('12.5 s')).toBeDefined();
+  expect(screen.getByText('Report')).toBeDefined();
+  expect(screen.getByText('Evidence report')).toBeDefined();
+  const asked = calls.filter(c => c.url==='/runs/run-9');
+  expect(asked.length).toBe(1);                                         // read once, not followed
+  expect(asked[0].headers['X-TestRobin-Background']).toBe('1');         // REQ-594: reading a result is not use
+});
+
+test('a stored run that cannot be read is said so, never shown as Not run',async()=>{
+  const req = withStored({ error:'TestRobin could not read this evidence.' }, 500);
+  await openMixed({ request:req, outcome:worded });
+  await screen.findByText("This test's latest result could not be read. Reload the page to try again.");
+  expect(screen.queryByText(/Not run yet/)).toBeNull();
+  expect(screen.getAllByText('Inconclusive').length).toBeGreaterThan(0);
+});
+
+test('an answer for another run is not taken as this test\'s result',async()=>{
+  const req = withStored({ run_id:'someone-else', status:'completed', results:[{status:'passed'}] });
+  await openMixed({ request:req, outcome:worded });
+  await screen.findByText("This test's latest result could not be read. Reload the page to try again.");
+  expect(screen.queryByText('Passed')).toBeNull();
+});
+
+test('a run of this visit is shown instead of the stored one',async()=>{
+  const req = withStored({ run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:1000, finished_at:1012.5 });
+  await openMixed({ request:req, outcome:worded, caseResults:{ c1:{ status:'failed', run_id:'run-now', order:3, started:1, finished:2 } } });
+  await waitFor(() => expect(calls.some(c => c.url==='/runs/run-9')).toBe(true));
+  await screen.findByText('Last result');
+  expect(screen.getAllByText('Failed').length).toBeGreaterThan(0);
+  expect(screen.queryByText('Passed')).toBeNull();
+});
+
+test('a test case with no stored run asks for nothing and reads Not run',async()=>{
+  const req = vi.fn(request);
+  await openMixed({ request:req, outcome:worded });
+  expect(calls.some(c => c.url.startsWith('/runs/'))).toBe(false);
+  expect(screen.getByText('Not run yet — run the test to collect a result and evidence.')).toBeDefined();
+});
+
+test('without the property the page\'s own outcome rule words the stored run, and with no rule at all it is unreadable',async()=>{
+  const run = { run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:1000, finished_at:1012.5 };
+  globalThis.runOutcome = worded;
+  try {
+    await openMixed({ request:withStored(run) });
+    await screen.findByText('Last result');
+    expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  } finally { delete globalThis.runOutcome; }
+  cleanup();
+  await openMixed({ request:withStored(run) });
+  await screen.findByText("This test's latest result could not be read. Reload the page to try again.");
+  expect(screen.queryByText(/Not run yet/)).toBeNull();
+});

@@ -151,7 +151,7 @@ function ago(r) {
   return minutes < 1 ? "just now" : minutes < 60 ? minutes + " min ago" : Math.floor(minutes / 60) + " h ago";
 }
 
-function FolderPanel({ request, report, demo, version, sessionless, caseResults, onOpenCase, onRunCase, onSystems }) {
+function FolderPanel({ request, report, demo, version, sessionless, caseResults, outcome, onOpenCase, onRunCase, onSystems }) {
   const [folders, setFolders] = React.useState([]);
   const [open, setOpen] = React.useState(() => new Set());
   const [openCases, setOpenCases] = React.useState(() => new Set());
@@ -166,6 +166,9 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const [newCase, setNewCase] = React.useState(null);  // { suite, title, app_id, systems }
   const [run, setRun] = React.useState(null);
   const [known, setKnown] = React.useState({});  // REQ-610 clause 4: what this visit's suite executions showed
+  const [stored, setStored] = React.useState({});  // REQ-481 clause 8: each test case's newest stored run
+  const alive = React.useRef(true);
+  React.useEffect(() => () => { alive.current = false; }, []);
   const [headless, setHeadless] = React.useState(true);
   const [sessions, setSessions] = React.useState([]);
   const [session, setSession] = React.useState("");
@@ -197,6 +200,25 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
     if (latestLoad.current[id] !== load) return;  // a newer load started: this older answer may predate a move
     if (!Array.isArray(data.test_cases)) throw new Error("Test cases could not be loaded.");
     setCasesBy(by => ({ ...by, [id]: data.test_cases }));
+    data.test_cases.forEach(readStored);
+  }
+  // REQ-481 clause 8: the newest stored run of a test case, worded by the report's own rules: the page's runOutcome
+  // (dashboard/app.jsx, a global of the page), or `outcome` when given. A run that cannot be read or worded is said
+  // to be unreadable, never shown as Not run
+  function readStored(tc) {
+    const id = tc.latest_run;
+    if (!id) return;
+    json("/runs/" + id, { headers: { "X-TestRobin-Background": "1" } }).then(d => {
+      if (!alive.current) return;
+      if (d.run_id !== id) throw new Error("not this run");
+      const status = (outcome || globalThis.runOutcome)(d);
+      setStored(now => ({ ...now, [tc.id]: { status, run_id: id, started: d.started_at ? d.started_at * 1000 : null,
+        finished: status !== "running" && d.finished_at ? d.finished_at * 1000 : null } }));
+      if (status === "running") setTimeout(() => { if (alive.current) readStored(tc); }, 5000);
+    }).catch(() => {
+      if (alive.current) setStored(now => ({ ...now, [tc.id]: { status: "inconclusive", run_id: id,
+        reason: "This test's latest result could not be read. Reload the page to try again." } }));
+    });
   }
   function toggle(id) {
     const opening = !open.has(id);
@@ -350,7 +372,8 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const total = childrenOf(null).reduce((n, f) => n + (f.test_count || 0), 0);
   function resultOf(id) {  // the newest thing this visit knows about a test case
     const a = known[id], b = (caseResults || {})[id];
-    return !a ? b : !b ? a : (b.order || 0) > (a.order || 0) ? b : a;
+    const visit = !a ? b : !b ? a : (b.order || 0) > (a.order || 0) ? b : a;
+    return visit || stored[id];  // a run of this visit is newer than what was stored when the list was read
   }
   const nameForm = <form className="inline-form" onSubmit={saveFolder}>
     <input className="field" aria-label="Suite name" maxLength={255} value={name} onChange={e => setName(e.target.value)} autoFocus />
