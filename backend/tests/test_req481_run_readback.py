@@ -500,12 +500,7 @@ def test_a_judge_that_cannot_be_asked_is_unavailable_for_an_ended_run_too(proces
     assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
 
 
-def test_a_run_whose_own_process_wrote_failed_is_outside_clause_7a_and_still_waits(process, client, db, s3, owners):
-    """Open: the requirement names completed and aborted; a crash status the owner wrote
-    itself, with no final record, is not decided."""
-    owners("gone")
-    ended_unsaved(process, db, counted=1, status="failed")
-    assert client.get(f"/reports/{RUN}").status_code == 202
+# A run its own process wrote as failed, with no final record: clause 7c, backend/tests/test_req481_evidence_state.py.
 
 
 # --- clause 1a: a run's warnings are kept with its evidence and shown again -----------------------------------------------

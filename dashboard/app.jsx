@@ -707,6 +707,8 @@ function UnifiedStepView({ title, sourceFile, steps, runId, runStatus, headless,
         </div>
       )}
 
+      {globalThis.EvidenceState && <globalThis.EvidenceState runId={runId} done={!!isDone} />}
+
       {(() => {
         // REQ-585: the LATEST per-step frame to mirror in the live panel. The
         // per-step "marker" frame already has the click pointer burned in

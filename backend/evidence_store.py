@@ -107,6 +107,17 @@ class EvidenceStore:
     def read_report(self, run_id):
         return self._get(self.prefix(run_id) + "report.pdf")
 
+    def report_verdict(self, run_id):
+        """What the published report says of the run's evidence, without reading the report: "stored" with the
+        verdict it was published with (a dict of words; empty for a report published without one), "absent" when
+        no report is published, or "unavailable". One byte of the object is asked for; its metadata comes with it."""
+        try:
+            answer = self.s3.get_object(Bucket=self.bucket, Key=self.prefix(run_id) + "report.pdf", Range="bytes=0-0")
+            return Read("stored", dict(answer.get("Metadata") or {}), answer.get("ETag"))
+        except Exception as exc:  # noqa: BLE001 - told apart by the service's code
+            code = code_of(exc)
+            return Read("absent") if code in ABSENT_CODES else Read("unavailable", cause=code)
+
     def read_image(self, run_id, sha256):
         return self._get(self.prefix(run_id) + f"images/{self._hash(sha256)}.png")
 
@@ -125,24 +136,26 @@ class EvidenceStore:
             raise ValueError("a picture is named by its SHA-256 in hexadecimal")
         return text
 
-    def _put(self, key, body, content_type, **condition):
+    def _put(self, key, body, content_type, metadata=None, **condition):
         """One conditional PUT. Returns ("written" | "exists" | "unknown", code): exists means the condition did
         not hold (412); unknown is everything else, a conflict S3 asks to retry (409) included, which says nothing
         of what is stored, so the caller reads back."""
         try:
+            if metadata:
+                condition["Metadata"] = metadata
             self.s3.put_object(Bucket=self.bucket, Key=key, Body=body, ContentType=content_type, **condition)
             return "written", None
         except Exception as exc:  # noqa: BLE001
             code = code_of(exc)
             return ("exists" if code in EXISTS_CODES else "unknown"), code
 
-    def _create(self, key, body, content_type, same):
+    def _create(self, key, body, content_type, same, metadata=None):
         """Create the object once and return the stored bytes: these, or the ones already there. Each round that
         does not end in "written" or "exists" reads back; only an object that is there, and passes `same`, settles
         it, and a key that is still absent is tried again. Unavailable when it cannot be told what is stored."""
         code = cause = None
         for _ in range(ATTEMPTS):
-            outcome, code = self._put(key, body, content_type, IfNoneMatch="*")
+            outcome, code = self._put(key, body, content_type, metadata, IfNoneMatch="*")
             if outcome == "written":
                 return body
             read = self._get(key)
@@ -197,11 +210,14 @@ class EvidenceStore:
             # answer. Either way the next round reads what is stored now and decides again from that.
         raise Unavailable(f"the record could not be stored after {ATTEMPTS} tries ({code})")
 
-    def publish_report(self, run_id, pdf):
-        """Publish the report once and return the canonical bytes: these, or the ones already stored. Raises
-        Unavailable when it cannot be told which bytes are stored; then nothing may be served."""
+    def publish_report(self, run_id, pdf, verdict=None):
+        """Publish the report once and return the canonical bytes: these, or the ones already stored. `verdict`
+        (short words: what this report says of the run's evidence) is stored with it, in the same write, as the
+        object's metadata, so whoever asks later what the report says need not read or judge anything again
+        (report_verdict). Raises Unavailable when it cannot be told which bytes are stored; then nothing may be
+        served."""
         try:
-            return self._create(self.prefix(run_id) + "report.pdf", pdf, "application/pdf", lambda stored: True)
+            return self._create(self.prefix(run_id) + "report.pdf", pdf, "application/pdf", lambda stored: True, verdict)
         except Unavailable as exc:
             raise Unavailable(f"the report could not be published: {exc}") from None
 

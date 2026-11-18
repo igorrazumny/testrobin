@@ -190,6 +190,12 @@ class Persister:
             run = self.runs.get(run_id)
             return run["state"] if run else None
 
+    def kept(self, run_id):
+        """Whether this process decided to keep the run's evidence: True, False (a demo visitor's run, or no store),
+        or None for a run this process never began."""
+        with self.lock:
+            return None if run_id not in self.runs else self.runs[run_id] is not None
+
     def cause(self, run_id):
         with self.lock:
             run = self.runs.get(run_id)
