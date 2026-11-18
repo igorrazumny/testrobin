@@ -6,7 +6,9 @@ The run's own code calls begin, step and final and goes on at once; the worker t
 
 1. No call raises. Whatever fails while handing over or storing is caught, logged with a cause that is safe to keep
    (an error's type and a service's code), and marks that run's evidence incomplete. Incomplete stays incomplete,
-   and the first cause is the one kept.
+   and the first cause is the one kept. It is kept durably too: every record written after a failed save carries
+   that cause as "incomplete", the final record included, so the report of a run one of whose saves failed says
+   so also when later saves succeeded, and also after a restart (clause 7).
 2. Whether a run is durable is decided by the first begin for it, and that decision is kept, yes or no. A run that
    is not durable (a demo visitor's, REQ-612, or a process without a store) is never handed to the store, whatever
    is called for it later, a second begin included.
@@ -31,8 +33,16 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    store that is slow or down costs one copy of what it has not taken yet, never one copy per step (measured
    2026-11-18: 50 steps with three 800 kB pictures each would otherwise queue about 3 GB in a 2 GB task, and a
    process that dies of it would change the run, against clause 7).
+8. Complete is said once, in the store, and only there. When the store has accepted the final record of a run
+   none of whose saves failed, the worker writes the run's seal (runs/<id>/complete.json) and only then reads
+   "stored". A failure that shows only during the final save (its answer lost, the shutdown's limit reached while
+   it was in flight) leaves no seal, so a report made after a restart reads incomplete exactly as one made before
+   it: backend/evidence_read.py decides from the store alone, never from this process's memory. A seal whose own answer is lost leaves this worker reading incomplete while the store may hold
+   it; readers go by the store.
 
-state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
+state(run_id) says what this process knows of its own saves of the run: None (not durable), "saving", "stored"
+or "incomplete". Whether a run's evidence is complete is the store's to say (rule 8): a report, and anything else
+shown to a user, goes by the seal, not by this.
 
 shared() is the process's one worker, made at first use with the store the environment names (EVIDENCE_BUCKET). With
 no bucket named no run is durable (a developer's machine). A bucket that is named but whose store cannot be made is
@@ -65,6 +75,20 @@ class Down:
 
     def write_record(self, run_id, stored):
         raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+    def publish_report(self, run_id, pdf):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+    def seal(self, run_id):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+    def read_record(self, run_id):      # a reader gets "unavailable", never "absent" (backend/evidence_read.py)
+        return evidence_store.Read("unavailable", cause="the evidence store could not be made when the process started")
+
+    read_report = read_seal = read_record
+
+    def read_image(self, run_id, sha256):
+        return self.read_record(run_id)
 
 
 _shared = None
@@ -139,6 +163,13 @@ class Persister:
         with self.lock:
             run = self.runs.get(run_id)
             return run["cause"] if run else None
+
+    def settled(self, run_id):
+        """Whether nothing more will be saved for the run: its final record was handed over, or could not be, and
+        no save of it is open. None for a run that is not durable. Until then a reader waits (a report)."""
+        with self.lock:
+            run = self.runs.get(run_id)
+            return None if run is None else bool(run["closed"] and not run["open"])
 
     # --- inside ------------------------------------------------------------------------------------------------------
     def _hand_over(self, run_id, final):
@@ -224,9 +255,18 @@ class Persister:
                     with self.lock:
                         run["pictures"].add(name)
                         run["pending"].pop(name, None)
+                with self.lock:                               # rule 1, kept where a restart can read it: a record
+                    said = run["cause"] if run["state"] == "incomplete" else None   # written after a failed save says so
+                if said is not None:
+                    stored = dict(stored, incomplete=said)
                 answer = self.store.write_record(run_id, stored)
                 if answer != "written":                       # rule 5: superseded, or anything else, is not ours stored
                     failed = "the store holds another writer's record"
+                elif stored["final"]:
+                    with self.lock:
+                        whole = run["state"] == "saving"      # rule 8: no save of this run has failed, up to now
+                    if whole:
+                        self.store.seal(run_id)
             except Exception as exc:  # noqa: BLE001 - rule 1
                 failed = cause_of(exc)
             if failed is not None:
