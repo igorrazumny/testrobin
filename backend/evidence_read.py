@@ -32,8 +32,11 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
 - not yet ("pending") from a final record that has no seal and no such failure when the run is not in this
   process's memory: its writer may still be at work in another process, and a report published now would say for
   good that a save failed when none did. It waits until the seal is there or the
-  end of the run's owner is known. Complete is never said without the seal, and never from this process's
-  memory, so a restart cannot turn an incomplete report into a complete one;
+  end of the run's owner is known: the row says the run was interrupted (then the report is the interrupted
+  one, below, so that report and run page agree), or the row names an owner that backend/run_owner.py finds
+  gone (then no seal will ever come, and the report carries the note). An owner that is alive or cannot be
+  judged leaves it waiting. Complete is never said without the seal, and never from this process's memory, so a
+  restart cannot turn an incomplete report into a complete one;
 - from a stored record that is not final and whose run is not in memory, only once the run's row says the run
   was interrupted (backend/run_sweep.py wrote that on evidence of its owner's end): then from a settled copy of
   that record, as an execution error with the note that TestRobin stopped during the run (clause 6). The stored
@@ -183,9 +186,17 @@ def report(run_id, render, live=None):
     whole = found.state == "stored" and found.final and found.record.report_ready()
     if whole:
         failed = bool(found.missing or found.incomplete)       # established in the store itself
-        if not failed and not found.sealed and live is None:
-            return Found("pending")                              # no seal yet, and its writer may still be at work
         record, incomplete = found.record, failed or not found.sealed
+        if not failed and not found.sealed and live is None:     # no seal yet: is its writer still at work?
+            try:
+                row = row_of(run_id)
+                ended = _writer_ended(row)
+            except Exception as exc:  # noqa: BLE001 - a row or an owner that cannot be asked decides nothing
+                return _unavailable(run_id, "the run's row or its owner: " + evidence_persist.cause_of(exc))
+            if ended is None:
+                return Found("pending")
+            if ended == "interrupted":
+                record = _cut_off(found.record, row)
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
     elif found.state != "stored":
@@ -215,14 +226,14 @@ def row_of(run_id):
     from backend.db.models import Run, RunStep
     db = next(get_db())
     try:
-        row = db.query(Run.status, Run.result_summary, Run.app_id, Run.created_at, Run.finished_at).filter(Run.id == run_id).first()
+        row = db.query(Run.status, Run.result_summary, Run.app_id, Run.created_at, Run.finished_at, Run.owner).filter(Run.id == run_id).first()
         if row is None:
             return None
         steps = db.query(RunStep.step_order, RunStep.status, RunStep.result).filter(RunStep.run_id == run_id).order_by(RunStep.step_order).all()
     finally:
         db.close()
     return {"status": row[0], "summary": row[1] if isinstance(row[1], dict) else {}, "app_id": row[2],
-            "created_at": row[3], "finished_at": row[4], "steps": [tuple(s) for s in steps]}
+            "created_at": row[3], "finished_at": row[4], "owner": row[5], "steps": [tuple(s) for s in steps]}
 
 
 def _epoch(moment):
@@ -287,3 +298,18 @@ def _cut_off(record, row):
     record.overall_status, record.interrupted = "error", reason
     record.execution_summary = f"{reason}. {record._fallback_summary()}"
     return record
+
+
+def _writer_ended(row):
+    """Whether the process that was saving a run's evidence is known to have ended: "interrupted" when the row
+    says so (the sweep wrote it on evidence), "gone" when the row's owner is judged gone now, None otherwise:
+    no row, no owner, an owner that is alive, or one nobody can judge (unknown is never gone)."""
+    if row is None:
+        return None
+    if row["summary"].get("interrupted") is True and row["status"] != "running":
+        return "interrupted"
+    if not row["owner"]:
+        return None
+    from backend import run_owner, run_sweep
+    verdict, _why = run_sweep.shared().owners.verdict(row["owner"])
+    return "gone" if verdict == run_owner.GONE else None
