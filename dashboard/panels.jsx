@@ -1000,7 +1000,39 @@ function CreateApplicationForm({ onCreated, onCancel }) {
   );
 }
 
+// REQ-481 clause 7b: the state of an ended run's evidence, as the server reads it from what is stored
+// (GET /evidence/{run}/state). Complete evidence, and a run whose evidence is not kept, show nothing. While it reads
+// "being saved" it is asked again every 5 seconds, for at most ten minutes; every ask is marked as background, so
+// showing a state never keeps TestRobin awake (REQ-594 clause 5). An answer that cannot be read is said so: never
+// shown as complete, never as incomplete.
+const EVIDENCE_UNREAD = { state: "unknown", text: "This run's evidence state could not be read. Reload the page to try again." };
+function EvidenceState({ runId, done }) {
+  const [said, setSaid] = React.useState(null);
+  React.useEffect(() => {
+    setSaid(null);
+    if (!runId || !done) return;
+    let alive = true, timer = null, asks = 0;
+    const ask = () => authFetch(`${API_BASE}/evidence/${runId}/state`, { headers: { "X-TestRobin-Background": "1" } })
+      .then(r => r.json()).then(d => {
+        if (!alive) return;
+        setSaid(d && typeof d.state === "string" ? d : EVIDENCE_UNREAD);
+        if (d && d.state === "saving" && ++asks < 120) timer = setTimeout(ask, 5000);
+      }).catch(() => { if (alive && !_signingOut) setSaid(EVIDENCE_UNREAD); });
+    ask();
+    return () => { alive = false; clearTimeout(timer); };
+  }, [runId, done]);
+  if (!said || !said.text) return null;
+  const quiet = said.state === "saving";
+  return (
+    <div className="card" data-testid="evidence-state" role={quiet ? "status" : "alert"}
+         style={quiet ? { borderLeft: "4px solid #9aa5b1", background: "#f6f8fa" } : { borderLeft: "4px solid #c62828", background: "#fdecea" }}>
+      <p style={{ margin: 0, fontSize: "13px", color: quiet ? "#3d4852" : "#7f1d1d" }}>{said.text}</p>
+      {said.note && <p style={{ margin: "8px 0 0", fontSize: "13px", color: "#7f1d1d" }}>{said.note}</p>}
+    </div>
+  );
+}
+
 // For app.jsx and the tests (in the browser, top-level functions are already on window)
 if (typeof globalThis !== "undefined") {
-  Object.assign(globalThis, { GeneratePanel, GapAnalysisPanel, RunHistoryPanel, AppDocuments, TestCaseEditor, TestCasePanel, ScriptEditorPanel, ApplicationList, EditApplicationForm, CreateApplicationForm });
+  Object.assign(globalThis, { EvidenceState, GeneratePanel, GapAnalysisPanel, RunHistoryPanel, AppDocuments, TestCaseEditor, TestCasePanel, ScriptEditorPanel, ApplicationList, EditApplicationForm, CreateApplicationForm });
 }
