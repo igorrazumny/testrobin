@@ -281,6 +281,9 @@ def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
         assert call_site in app_jsx
     assert app_jsx.count("authFetch(`${API_BASE}/sessions`, BACKGROUND)") == 2   # the two interval polls
     assert not re.search(r"authFetch\(`\$\{API_BASE\}/evidence/\$\{runId\}`\)", app_jsx)
+    # REQ-481 clause 7b: asking for an ended run's evidence state, and asking again while it is being saved, is not use
+    assert 'authFetch(`${API_BASE}/evidence/${runId}/state`, { headers: { "X-TestRobin-Background": "1" } })' in app_jsx
+    assert len(re.findall(r"/evidence/\$\{runId\}/state", app_jsx)) == 1
     # the one unmarked /sessions call picks the transport when a person starts a run: that is use
     unmarked = [m.start() for m in re.finditer(r"authFetch\(`\$\{API_BASE\}/sessions`\)", app_jsx)]
     assert len(unmarked) == 1 and "pick the transport" in app_jsx[max(0, unmarked[0] - 400):unmarked[0]]
@@ -462,7 +465,9 @@ TIMERS = {  # every timer in the dashboard, and what it does; a new one must be 
                           "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked"},
     "dashboard/panels.jsx": {"reject(new Error(\"Save timed out": "no request",
                              "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
-                             "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+                             "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request",
+                             "if (got.state === \"saving\" && ++asks < 120) timer = setTimeout(ask, 5000)":
+                                 "REQ-481 clause 7b: an evidence state that reads being saved is asked again, marked"}}
 
 
 def test_every_script_of_the_dashboard_is_in_the_timers_list():

@@ -32,6 +32,7 @@ class Timeout(Exception):
 class S3:
     def __init__(self):
         self.objects, self.calls, self.faults, self.between, self.n = {}, [], [], None, 0
+        self.metadata = {}
 
     def fault(self, operation, how, key_part=""):
         self.faults.append([operation, how, key_part])
@@ -43,8 +44,8 @@ class S3:
                 return f[1]
         return None
 
-    def get_object(self, Bucket, Key):
-        assert Bucket == "evidence"
+    def get_object(self, Bucket, Key, Range=None):
+        assert Bucket == "evidence" and Range in (None, "bytes=0-0")
         self.calls.append(("get", Key))
         how = self._fault("get", Key)
         if how == "timeout":
@@ -57,10 +58,12 @@ class S3:
         if self.between:
             hook, self.between = self.between, None
             hook()
-        return {"Body": io.BytesIO(body), "ETag": etag}
+        return {"Body": io.BytesIO(body[:1] if Range else body), "ETag": etag, "Metadata": dict(self.metadata.get(Key, {}))}
 
-    def put_object(self, Bucket, Key, Body, ContentType, IfNoneMatch=None, IfMatch=None):
+    def put_object(self, Bucket, Key, Body, ContentType, IfNoneMatch=None, IfMatch=None, Metadata=None):
         assert Bucket == "evidence" and (IfNoneMatch == "*") != (IfMatch is not None), "every write is conditional"
+        # as S3: metadata is short text, keys in lower case
+        assert Metadata is None or all(isinstance(k, str) and isinstance(v, str) and k == k.lower() for k, v in Metadata.items())
         self.calls.append(("put", Key))
         how = self._fault("put", Key)
         if how == "before":
@@ -75,6 +78,7 @@ class S3:
             raise Refused("PreconditionFailed", 412)
         self.n += 1
         self.objects[Key] = (bytes(Body), f'"etag-{self.n}"')
+        self.metadata[Key] = dict(Metadata or {})
         if how == "after":
             raise Timeout()
         return {"ETag": self.objects[Key][1]}
