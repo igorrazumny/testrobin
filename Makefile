@@ -144,6 +144,13 @@ proof-evidence-role:
 setup-database:
 	bash deploy/aws/setup-database.sh $(ARGS)
 
+# REQ-594 phase 2 step 5 (the database plan, sections 14 and 15): the application's role and its empty database
+# inside that cluster, made by one disposable task and read back on the role's own connection; its connection
+# string waits in /testrobin/DATABASE_URL_NEXT. Safe to repeat before the move. ARGS=--check only reads;
+# ARGS=--cleanup after an interrupted run.
+setup-database-role:
+	bash deploy/aws/setup-database-role.sh $(ARGS)
+
 # REQ-594 phase 2 step 5 (the database plan, step 1): reads what is in TestRobin's database and around it, in one
 # disposable task with read-only sessions; writes nothing, removes what it made. ARGS=--cleanup after an interrupted run.
 db-inventory:
