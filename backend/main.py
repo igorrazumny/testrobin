@@ -707,7 +707,7 @@ def _mirror_run_status_to_db(run, db_run_id):
         keeper.unwatch(db_run_id)
         # REQ-481 clause 6 (run_sweep rule 4): the end is written only while the row still reads running under
         # this process's name. A run judged interrupted in the meantime keeps that, and nothing more is written.
-        if not run_sweep.finish(db, db_run_id, keeper.owner, run.status.value, summary):
+        if not run_sweep.finish(db, db_run_id, keeper.names, run.status.value, summary):
             logger.error("REQ-481 run %s: its end was not written; its row is not this process's running run", db_run_id)
             keeper.lose(db_run_id)                              # rule 7: nothing more of it is written from here
             evidence_persist.shared().abandon(run.run_id)

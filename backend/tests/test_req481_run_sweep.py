@@ -478,3 +478,76 @@ def test_a_run_the_keeper_finds_taken_is_lost_for_good(monkeypatch, db):
     assert sweep.lost("r1") is True and sweep.lost("r2") is False
     monkeypatch.setattr(sweep, "_shared", None)
     assert sweep.lost("r1") is False                                       # a process without a keeper lost nothing
+
+
+# --- The change of name is safe for a run claimed while it happens -----------------
+def learning(monkeypatch, db, taken=None):
+    """A keeper that could not read its task's name at first and can from the next round on."""
+    monkeypatch.setattr(sweep, "_shared", None)
+    state = {"known": False}
+
+    def read_arn():
+        if not state["known"]:
+            raise ValueError("no task named")
+        return ARN
+    k = sweep.shared(sessions=Sessions(db), taken=taken, read_arn=read_arn, ecs_client=lambda: "an ECS client")
+    stand_in = k.owner
+    state["known"] = True
+    return k, stand_in
+
+
+def test_a_run_claimed_under_the_old_name_while_the_name_changes_stays_this_processs(monkeypatch, db):
+    told = []
+    k, stand_in = learning(monkeypatch, db, taken=told.append)
+    plain = sweep.adopt
+
+    def adopt_then_a_request_lands(session, old, new):
+        done = plain(session, old, new)
+        if not session.query(Run).filter(Run.id == "late").count():      # a request that read the owner a moment ago
+            session.add(sweep.claim(Run(id="late", org_id="o", status="running", created_at=at(0)), stand_in, at(-900)))
+            session.commit()
+            k.watch("late")
+        return done
+    monkeypatch.setattr(sweep, "adopt", adopt_then_a_request_lands)
+    k.once()
+    status, owner, _, heartbeat, _ = read(db, "late")
+    assert k.owner.startswith(ARN) and k.names == {k.owner, stand_in}
+    assert status == "running" and owner == stand_in                       # still under the old name for this round,
+    assert heartbeat is not None and heartbeat.replace(tzinfo=timezone.utc) > at(0)   # heartbeaten all the same,
+    assert told == [] and not sweep.lost("late") and "late" in k.watched   # and not taken for another's
+    k.once()
+    assert read(db, "late")[1] == k.owner and told == [] and not sweep.lost("late")    # the next round hands it over
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_a_run_still_under_the_old_name_is_ended_by_its_own_process_and_never_swept_by_it(monkeypatch, db):
+    k, stand_in = learning(monkeypatch, db)
+    k._identity(db)                                                        # the name is known; nothing was there to hand over
+    db.add(sweep.claim(Run(id="late", org_id="o", status="running", created_at=at(0)), stand_in, at(-900))); db.commit()
+    assert sweep.suspects(db, k.names, at(0)) == []                        # stale as it is, it is this process's own
+    assert sweep.still_running(db, k.names) == {"late"}
+    assert sweep.finish(db, "late", k.names, "completed", {"passed": 1}) is True
+    assert read(db, "late")[0] == "completed"
+    assert sweep.finish(db, "other", k.names, "completed", {}) is False
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_rows_finished_under_the_stand_in_are_handed_to_the_real_name_too(monkeypatch, db):
+    monkeypatch.setattr(sweep, "_shared", None)
+    state = {"known": False}
+
+    def read_arn():
+        if not state["known"]:
+            raise ValueError("no task named")
+        return ARN
+    k = sweep.shared(sessions=Sessions(db), read_arn=read_arn, ecs_client=lambda: "an ECS client")
+    stand_in = k.owner
+    for run_id, status in (("done", "completed"), ("cut", "failed"), ("going", "running")):
+        db.add(sweep.claim(Run(id=run_id, org_id="o", status=status, created_at=at(0)), stand_in))
+    a_run(db, "theirs", owner=THEM, status="completed")
+    db.commit()
+    state["known"] = True
+    k.once()
+    assert {read(db, r)[1] for r in ("done", "cut", "going")} == {k.owner} and k.owner.startswith(ARN)
+    assert read(db, "theirs")[1] == THEM and [read(db, r)[0] for r in ("done", "cut", "going")] == ["completed", "failed", "running"]
+    monkeypatch.setattr(sweep, "_shared", None)

@@ -24,9 +24,14 @@ that; backend/main.py claims and ends runs through it and backend/serve.py start
    (lost(run_id)): step rows, the trace, the evidence worker (backend/evidence_persist.py rule 9). So a recovered
    owner writes nothing more (plan item 7).
 8. Not knowing who this process is, or having no ECS client, is never settled for good by one failed try. Until
-   the task's name is read, runs are claimed under a stand-in name nobody else has; every round tries again, and
-   once the name is known the rows claimed under the stand-in are handed to it (an update of `owner` only). The
-   ECS client is tried again every round too.
+   the task's name is read, runs are claimed under a stand-in name nobody else has; every round tries again. Once
+   the name is known, new runs are claimed under it, and the stand-in stays this process's name too, for good:
+   the heartbeat, the watch and the owner's own end hold for a run under either name, so a run claimed in the
+   very moment of the change is never taken for another's. Every round hands the rows still under the stand-in,
+   finished ones included, to the real name (an update of `owner` only), so that later nobody has to judge an
+   owner that names no task. A process that ends before it learns its name leaves its rows under the stand-in:
+   nobody may call that owner gone, and they wait for the alert the plan gives such runs. The ECS client is
+   tried again every round too.
 
 An interrupted run reads as REQ-485's crash-terminal status, "failed", with the message MESSAGE: an execution
 error, not a test result.
@@ -66,9 +71,14 @@ def claim(row, owner, at=None):
     return row
 
 
+def _names(owner):
+    """One owner's name, or the several names of one process (rule 8), as a list."""
+    return [owner] if isinstance(owner, str) else sorted(owner)
+
+
 def beat(db, owner, at=None):
     """This owner is still running its runs. Returns how many rows said so."""
-    done = db.execute(update(Run).where(Run.owner == owner, Run.status == RUNNING)
+    done = db.execute(update(Run).where(Run.owner.in_(_names(owner)), Run.status == RUNNING)
                       .values(heartbeat_at=at or _now()))
     db.commit()
     return done.rowcount
@@ -79,7 +89,7 @@ def suspects(db, owner, at=None):
     run_owner.STALE_S, or missing. A run with no owner recorded (from before ownership existed) is not listed."""
     limit = (at or _now()) - timedelta(seconds=run_owner.STALE_S)
     rows = db.query(Run.id, Run.owner).filter(
-        Run.status == RUNNING, Run.owner.isnot(None), Run.owner != owner,
+        Run.status == RUNNING, Run.owner.isnot(None), Run.owner.notin_(_names(owner)),
         or_(Run.heartbeat_at.is_(None), Run.heartbeat_at < limit)).order_by(Run.created_at).all()
     return [(row[0], row[1]) for row in rows]
 
@@ -94,17 +104,18 @@ def interrupt(db, run_id, owner, at=None):
 
 
 def finish(db, run_id, owner, status, summary, at=None):
-    """The owner's own end of its run: written only while the run still reads running under its name. False when
-    it does not (rule 4): the caller then writes nothing more of the run."""
-    done = db.execute(update(Run).where(Run.id == run_id, Run.status == RUNNING, Run.owner == owner)
+    """The owner's own end of its run: written only while the run still reads running under its name (any of its
+    names, rule 8). False when it does not (rule 4): the caller then writes nothing more of the run."""
+    done = db.execute(update(Run).where(Run.id == run_id, Run.status == RUNNING, Run.owner.in_(_names(owner)))
                       .values(status=status, finished_at=at or _now(), result_summary=summary))
     db.commit()
     return done.rowcount == 1
 
 
 def adopt(db, stand_in, owner):
-    """Rule 8: the running rows claimed under the stand-in name are this owner's. Touches `owner` only."""
-    done = db.execute(update(Run).where(Run.owner == stand_in, Run.status == RUNNING).values(owner=owner))
+    """Rule 8: every row claimed under the stand-in name, running or finished, is this owner's. Touches `owner`
+    only."""
+    done = db.execute(update(Run).where(Run.owner == stand_in).values(owner=owner))
     db.commit()
     return done.rowcount
 
@@ -160,7 +171,7 @@ def sweep(db, owners, owner, at=None, ended=None):
 
 def still_running(db, owner):
     """The ids of the runs that read running under this owner."""
-    return {row[0] for row in db.query(Run.id).filter(Run.owner == owner, Run.status == RUNNING).all()}
+    return {row[0] for row in db.query(Run.id).filter(Run.owner.in_(_names(owner)), Run.status == RUNNING).all()}
 
 
 class Keeper:
@@ -172,7 +183,13 @@ class Keeper:
         self.watched, self.lock, self.swept_at, self.thread = set(), threading.Lock(), None, None
         self.ended = ended                 # rule 6: stored_end, or None where nothing is kept
         self.lost = set()                  # rule 7: runs taken from this process
+        self.aliases = set()               # rule 8: the stand-in name this process claimed under before it knew its own
         self.read_arn, self.make_ecs = read_arn, make_ecs   # rule 8: what is still to be found out, else None
+
+    @property
+    def names(self):
+        """Every name a run of this process may carry (rule 8)."""
+        return {self.owner} | self.aliases
 
     def lose(self, run_id):
         """Rule 7: the run is no longer this process's; nothing more of it is written here."""
@@ -185,11 +202,13 @@ class Keeper:
         if self.read_arn is not None:
             arn = self.read_arn()                      # raises again: the next round tries again
             named = run_owner.owner_of(arn)
-            adopt(db, self.owner, named)
-            logger.info("REQ-481 this task's name is known now; its runs are claimed under it")
+            self.aliases.add(self.owner)               # first: the old name stays ours, whatever is claimed meanwhile
             self.owner, self.owners.me, self.read_arn = named, arn, None
+            logger.info("REQ-481 this task's name is known now; new runs are claimed under it")
             if arn is None:
                 self.make_ecs = None                   # not in ECS after all: no client is needed
+        for stand_in in sorted(self.aliases):          # every round: also a run claimed under it a moment ago
+            adopt(db, stand_in, self.owner)
         if self.read_arn is None and self.make_ecs is not None and self.owners.ecs is None:
             self.owners.ecs = self.make_ecs()
             self.make_ecs = None
@@ -211,12 +230,12 @@ class Keeper:
             return
         try:
             self._step("identity", lambda: self._identity(db))
-            self._step("heartbeat", lambda: beat(db, self.owner))
+            self._step("heartbeat", lambda: beat(db, self.names))
             self._step("watched runs", lambda: self._fence(db))
             now = self.clock()
             if self.swept_at is None or now - self.swept_at >= SWEEP_S:
                 self.swept_at = now
-                self._step("sweep", lambda: sweep(db, self.owners, self.owner, ended=self.ended))
+                self._step("sweep", lambda: sweep(db, self.owners, self.names, ended=self.ended))
         finally:
             try:
                 db.close()
@@ -235,7 +254,7 @@ class Keeper:
             watched = set(self.watched)
         if not watched:
             return
-        gone = watched - still_running(db, self.owner)
+        gone = watched - still_running(db, self.names)
         for run_id in sorted(gone):
             self.lose(run_id)
             logger.error("REQ-481 run %s no longer reads running under this process's name; it is stopped here", run_id)
