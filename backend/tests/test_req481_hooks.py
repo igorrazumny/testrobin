@@ -278,6 +278,10 @@ def test_every_kept_run_has_its_row_with_the_mark_from_its_creation(worker, stor
     made = rows.runs()
     assert made[of_an_app].evidence == "durable-v1" == evidence_store.MARK
     assert made[of_an_agent].evidence == "durable-v1" and made[of_an_agent].org_id == USER.org_id
+    from backend import run_owner, run_sweep                       # REQ-481 clause 6: each row is this process's from its insert
+    for row in made.values():
+        assert row.owner == run_sweep.shared().owner and row.owner.endswith("#" + run_owner.START_ID)
+        assert row.heartbeat_at is not None
     assert made[demo_of_an_app].evidence is None and demo_alone not in made      # a visitor's run is never marked
     assert worker.state(of_an_agent) == "stored" and of_an_agent in rows.mirrored   # its row gets its end like any other
     # Steps go to the database as before REQ-481: for a run of an application or test case, not for an agent's.

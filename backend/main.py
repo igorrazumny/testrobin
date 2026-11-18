@@ -44,7 +44,7 @@ from backend.grounding import vision_locate
 from backend import execution_config  # REQ-573: the execution-configuration id the report names
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
-from backend import evidence_persist, evidence_store  # REQ-481: runs save their evidence as they go
+from backend import evidence_persist, evidence_store, run_sweep  # REQ-481: runs save their evidence; a run has its owner
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
@@ -698,23 +698,21 @@ def _mirror_run_status_to_db(run, db_run_id):
     from backend.db.models import Run as RunModel
     db = next(get_db())
     try:
-        db_run = db.query(RunModel).filter_by(id=db_run_id).first()
-        if db_run:
-            db_run.status = run.status.value
-            # REQ-485: the Run table has no status_message column, so
-            # carry the crash reason in result_summary (JSON) — the DB tier keeps
-            # the diagnostic context, not just the trace.
-            summary = run._summary()
-            if run.status_message:
-                summary = {**summary, "status_message": run.status_message}
-            db_run.result_summary = summary
-            db.commit()
-        # NOTE (REQ-485): log_action fires even when db_run
-        # is None (org_id=None). Behavior preserved.
+        # REQ-485: the Run table has no status_message column, so carry the crash reason in
+        # result_summary (JSON): the DB tier keeps the diagnostic context, not just the trace.
+        summary = run._summary()
+        if run.status_message:
+            summary = {**summary, "status_message": run.status_message}
+        keeper = run_sweep.shared()
+        keeper.unwatch(db_run_id)
+        # REQ-481 clause 6 (run_sweep rule 4): the end is written only while the row still reads running under
+        # this process's name. A run judged interrupted in the meantime keeps that, and nothing more is written.
+        if not run_sweep.finish(db, db_run_id, keeper.owner, run.status.value, summary):
+            logger.error("REQ-481 run %s: its end was not written; its row is not this process's running run", db_run_id)
+            return
         from backend.audit import log_action
-        log_action(db, db_run.org_id if db_run else None, None,
-                   "complete_run", "run", db_run_id,
-                   detail={"status": run.status.value})
+        org_id = db.query(RunModel.org_id).filter(RunModel.id == db_run_id).scalar()
+        log_action(db, org_id, None, "complete_run", "run", db_run_id, detail={"status": run.status.value})
     finally:
         db.close()
 
@@ -992,9 +990,11 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                         status="running",
                         evidence=evidence_store.MARK if durable else None,  # REQ-481: written with the row, never later
                     )
+                    run_sweep.claim(db_run, run_sweep.shared().owner)  # REQ-481 clause 6: this process's, from the insert
                     db.add(db_run)
                     db.commit()
                     db_run_id = run_id
+                    run_sweep.shared().watch(run_id)
                     from backend.audit import log_action
                     log_action(db, user.org_id, user.id, "start_run", "run", run_id,
                                detail={"app_id": req.app_id, "steps": len(req.steps)})

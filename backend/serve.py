@@ -123,6 +123,7 @@ def main():
     from backend.db_wait import wait_for_database
     wait_for_database()
     from backend.asgi import app
+    keep_runs()
     servers = listeners(app, tls)
     if tls is None:
         logger.info("TLS listener off: %s is not set (REQ-594)", PAIR_ENV)
@@ -133,6 +134,24 @@ def main():
             save_evidence_before_exit()
         except Exception:  # noqa: BLE001 - whatever ended the servers is what the process ends with
             logger.exception("REQ-481 the wait for the evidence at shutdown failed")
+
+
+def keep_runs():
+    """REQ-481 clause 6: start this process's heartbeat and sweep (backend/run_sweep.py), in database mode. A run
+    the keeper finds taken from this process is told to stop."""
+    from backend.db import use_db
+    if not use_db():
+        return None
+    from backend import run_sweep
+    from backend.orchestrator import active_runs
+
+    def taken(run_id):
+        run = active_runs.get(run_id)
+        if run is not None:
+            run.abort_requested = True
+    keeper = run_sweep.shared(taken=taken)
+    keeper.start()
+    return keeper
 
 
 def save_evidence_before_exit(worker=None):

@@ -151,3 +151,188 @@ def test_a_verdict_is_asked_only_for_suspects(db):
     a_run(db, "mine", owner=ME)
     owners = Verdicts()
     assert sweep.sweep(db, owners, ME, at(300)) == [] and owners.asked == []
+
+
+# --- the keeper: one thread's worth of rounds -------------------------------------------------------------------------
+class Sessions:
+    """Hands out the test's session and counts; `fail` makes the database unreachable."""
+
+    def __init__(self, db):
+        self.db, self.opened, self.fail = db, 0, None
+
+    def __call__(self):
+        self.opened += 1
+        if self.fail:
+            raise self.fail
+        return _Open(self.db)
+
+
+class _Open:
+    def __init__(self, db):
+        self._db, self.closed = db, False
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def close(self):
+        self.closed = True
+
+
+class Tick:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def logged():
+    import logging
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, entry):
+            lines.append(entry.getMessage())
+    log, handler = logging.getLogger("testrobin"), Keep()
+    log.addHandler(handler)
+    yield lines
+    log.removeHandler(handler)
+
+
+def keeper(db, owners=None, taken=None, clock=None):
+    return sweep.Keeper(ME, owners or Verdicts(), Sessions(db), taken, clock or Tick())
+
+
+def test_a_round_beats_and_the_sweep_runs_at_once_then_once_a_minute(db):
+    a_run(db, "mine", owner=ME, beat=-1000)
+    a_run(db, "theirs", owner=THEM, beat=-1000)
+    owners, clock = Verdicts(**{THEM: (run_owner.UNKNOWN, "not yet")}), Tick()
+    k = keeper(db, owners, clock=clock)
+    before = read(db, "mine")[3]
+    k.once()
+    assert read(db, "mine")[3] > before and owners.asked == [THEM]         # beaten, and swept at the first round
+    clock.now = 30
+    k.once()
+    assert owners.asked == [THEM]                                          # not yet a minute: no second sweep
+    clock.now = 60
+    k.once()
+    assert owners.asked == [THEM, THEM]
+    assert k.sessions.opened == 3 and sweep.BEAT_S == 30 and sweep.SWEEP_S == 60
+
+
+def test_a_watched_run_that_was_taken_is_reported_once_and_unwatched(db, logged):
+    a_run(db, "kept", owner=ME)
+    a_run(db, "taken", owner=ME)
+    told = []
+    k = keeper(db, taken=told.append)
+    k.watch("kept")
+    k.watch("taken")
+    k.once()
+    assert told == []
+    assert sweep.interrupt(db, "taken", ME) is True                        # another process judged this owner gone
+    k.once()
+    k.once()
+    assert told == ["taken"] and k.watched == {"kept"}
+    assert any("run taken no longer reads running under this process's name" in line for line in logged)
+    k.unwatch("kept")
+    assert sweep.finish(db, "kept", ME, "completed", {}) is True
+    k.once()
+    assert told == ["taken"]                                               # a run it no longer watches is not reported
+
+
+def test_a_round_that_fails_is_logged_by_its_type_and_the_next_one_runs(db, logged):
+    a_run(db, "mine", owner=ME, beat=-1000)
+    k = keeper(db)
+    k.sessions.fail = RuntimeError("password=sentinel-text")
+    k.once()
+    assert any("could not reach the database (RuntimeError)" in line for line in logged)
+
+    class Broken(Verdicts):
+        def verdict(self, owner):
+            raise ValueError("sentinel-text")
+    a_run(db, "theirs", owner=THEM, beat=-1000)
+    k = sweep.Keeper(ME, Broken(), Sessions(db), None, Tick())
+    before = read(db, "mine")[3]
+    k.once()                                                               # the sweep fails; the heartbeat was written
+    assert read(db, "mine")[3] > before and any("the keeper's sweep failed (ValueError)" in line for line in logged)
+    assert "sentinel-text" not in "\n".join(logged)
+    assert read(db, "theirs")[0] == "running"
+
+
+def test_the_keeper_starts_one_thread(db):
+    k = keeper(db)
+    slept = []
+    first = k.start(sleep=slept.append, rounds=2)
+    first.join(5)
+    assert slept == [sweep.BEAT_S, sweep.BEAT_S] and k.sessions.opened == 2
+    assert k.start() is first and first.daemon and first.name == "run-keeper"
+
+
+@pytest.mark.parametrize("where, owner_starts, asks_ecs", [
+    ("outside ECS", "local#", False),
+    ("in ECS", "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "a" * 32 + "#", True),
+    ("in ECS, its own name unreadable", "unreadable-", False),
+])
+def test_the_processs_keeper_is_made_from_its_surroundings(monkeypatch, db, where, owner_starts, asks_ecs, logged):
+    monkeypatch.setattr(sweep, "_shared", None)
+    made = []
+
+    def read_arn():
+        if where == "outside ECS":
+            return None
+        if where == "in ECS":
+            return "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "a" * 32
+        raise ValueError("no task named")
+    k = sweep.shared(sessions=Sessions(db), read_arn=read_arn, ecs_client=lambda: made.append(1) or "an ECS client")
+    assert k.owner.startswith(owner_starts) and k.owner.endswith("#" + run_owner.START_ID)
+    assert bool(made) == asks_ecs and (k.owners.ecs == "an ECS client") == asks_ecs
+    assert sweep.shared() is k                                             # one per process
+    if where.endswith("unreadable"):
+        assert any("this task's own name could not be read (ValueError)" in line for line in logged)
+        # a later process, unreadable too, can never judge this one gone by a shared made-up name
+        later = run_owner.Owners("unreadable-" + "f" * 32, None, start_id="later")
+        assert later.verdict(k.owner)[0] == run_owner.UNKNOWN
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+# --- the process starts its keeper (backend/serve.py) -------------------------------------------------------------------
+def test_the_server_starts_the_keeper_in_database_mode_and_a_taken_run_is_told_to_stop(monkeypatch, db):
+    import backend.db as db_mod
+    from backend import serve
+    from backend.orchestrator import active_runs
+    monkeypatch.setattr(sweep, "_shared", None)
+    monkeypatch.setattr(run_owner, "read_task_arn", lambda *a, **k: None)
+    monkeypatch.setattr(sweep.run_owner, "read_task_arn", lambda *a, **k: None)
+    started = []
+    monkeypatch.setattr(sweep.Keeper, "start", lambda self, *a, **k: started.append(self))
+    monkeypatch.setattr(db_mod, "use_db", lambda: False)
+    assert serve.keep_runs() is None and started == []                     # no database: no rows to keep
+    monkeypatch.setattr(db_mod, "use_db", lambda: True)
+    monkeypatch.setattr(sweep, "shared", lambda taken=None, **k: sweep.Keeper("local#x", Verdicts(), Sessions(db), taken, Tick()))
+    k = serve.keep_runs()
+    assert started == [k]
+
+    class ARun:
+        abort_requested = False
+    monkeypatch.setitem(active_runs, "r-taken", ARun())
+    k.taken("r-taken")
+    k.taken("r-unknown")                                                   # a run this process no longer holds: nothing to stop
+    assert active_runs["r-taken"].abort_requested is True
+
+
+def test_the_keeper_is_started_before_the_listeners(monkeypatch):
+    from backend import serve
+    import backend.db_wait as db_wait
+    order = []
+    monkeypatch.setattr(serve, "tls_files", lambda: None)
+    monkeypatch.setattr(db_wait, "wait_for_database", lambda: None)
+    monkeypatch.setattr(serve, "keep_runs", lambda: order.append("keeper"))
+    monkeypatch.setattr(serve, "listeners", lambda app, tls: order.append("listeners") or [])
+
+    async def run(servers):
+        order.append("served")
+    monkeypatch.setattr(serve, "run", run)
+    monkeypatch.setattr(serve, "save_evidence_before_exit", lambda: order.append("evidence"))
+    serve.main()
+    assert order == ["keeper", "listeners", "served", "evidence"]
