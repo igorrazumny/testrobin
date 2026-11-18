@@ -25,12 +25,15 @@ report() gives the run's report as it is stored, or makes it once and publishes 
 the same bytes (clause 2), and only what is stored is ever given out (plan item 4):
 
 - from the stored final record, when it is report-ready and every picture it names is there;
-- with the note that the evidence is incomplete (clause 7): from the stored final record when the store holds no
-  seal for the run, a picture is gone, or the record carries the worker's mark that a save had failed (also when
-  later saves succeeded); or, for a run still in this process's memory whose saves have all ended, from the live
-  record when the store does not hold its final record: what was not saved by then will not be. The store alone
-  decides this, never this process's memory, so the report reads the same before and after a restart. (A final
-  record read in the moment before another process writes its seal is reported incomplete: the careful side.)
+- with the note that the evidence is incomplete (clause 7), only on an established failure: a picture the
+  final record names is gone; the record carries the worker's mark that a save had failed (also when later saves
+  succeeded); or the run is still in this process's memory, its saves have all ended, and the store holds no
+  seal or no final record: this process was the writer, so what was not saved by then will not be;
+- not yet ("pending") from a final record that has no seal and no such failure when the run is not in this
+  process's memory: its writer may still be at work in another process, and a report published now would say for
+  good that a save failed when none did. It waits until the seal is there or the
+  end of the run's owner is known (plan item 7, a later change). Complete is never said without the seal, and
+  never from this process's memory, so a restart cannot turn an incomplete report into a complete one;
 - not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
   that means is decided elsewhere (plan item 7).
 """
@@ -163,8 +166,11 @@ def report(run_id, render, live=None):
     if found.state == "unavailable":
         return found
     whole = found.state == "stored" and found.final and found.record.report_ready()
-    if whole:   # complete only when sealed, with every picture there and no mark of a failed save: the store's word
-        record, incomplete = found.record, bool(found.missing or found.incomplete or not found.sealed)
+    if whole:
+        failed = bool(found.missing or found.incomplete)       # established in the store itself
+        if not failed and not found.sealed and live is None:
+            return Found("pending")                              # no seal yet, and its writer may still be at work
+        record, incomplete = found.record, failed or not found.sealed
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
     else:

@@ -40,7 +40,9 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    it: backend/evidence_read.py decides from the store alone, never from this process's memory. A seal whose own answer is lost leaves this worker reading incomplete while the store may hold
    it; readers go by the store.
 
-state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
+state(run_id) says what this process knows of its own saves of the run: None (not durable), "saving", "stored"
+or "incomplete". Whether a run's evidence is complete is the store's to say (rule 8): a report, and anything else
+shown to a user, goes by the seal, not by this.
 
 shared() is the process's one worker, made at first use with the store the environment names (EVIDENCE_BUCKET). With
 no bucket named no run is durable (a developer's machine). A bucket that is named but whose store cannot be made is

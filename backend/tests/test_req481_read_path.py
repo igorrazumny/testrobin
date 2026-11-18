@@ -493,6 +493,20 @@ def both_ways(process, client, s3, first_download):
 WHEN = pytest.mark.parametrize("first_download", ["while the run is in memory", "after a restart"])
 
 
+def unsealed(process, client, s3, first_download):
+    """A final record with no seal and no failure the store itself shows. The writer's own process, its saves
+    ended, reports it incomplete, and that stays the report. Any other process cannot tell a failed writer from
+    one still at work: it waits and publishes nothing. Nobody reports it complete."""
+    if first_download == "while the run is in memory":
+        page = both_ways(process, client, s3, first_download)
+        assert NOTE in page and "Evidence state incomplete, review required" in page and "Evidence state complete" not in page
+        return
+    process()
+    for _ in range(2):
+        r = client.get(f"/reports/{RUN}")
+        assert r.status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
 @WHEN
 def test_a_sealed_run_reads_complete_whenever_its_report_is_first_made(process, client, s3, first_download):   # the control
     worker = persist.shared()
@@ -503,7 +517,7 @@ def test_a_sealed_run_reads_complete_whenever_its_report_is_first_made(process, 
 
 
 @WHEN
-def test_a_final_record_that_landed_with_its_answer_lost_reads_incomplete_both_ways(process, client, s3, first_download):
+def test_a_final_record_that_landed_with_its_answer_lost_is_never_reported_complete(process, client, s3, first_download):
     worker = persist.shared()
     a_live_run(worker, final=False)
     assert worker.drain(5) == 0
@@ -523,12 +537,11 @@ def test_a_final_record_that_landed_with_its_answer_lost_reads_incomplete_both_w
     s3.faults.clear()
     assert s3.record()["final"] is True and "incomplete" not in s3.record()      # the final record is there, unmarked,
     assert f"runs/{RUN}/complete.json" not in s3.objects                          # and nothing says complete
-    page = both_ways(process, client, s3, first_download)
-    assert NOTE in page and "Evidence state incomplete, review required" in page and "Evidence state complete" not in page
+    unsealed(process, client, s3, first_download)
 
 
 @WHEN
-def test_a_run_marked_incomplete_while_its_final_record_was_in_flight_reads_incomplete_both_ways(process, client, s3, first_download):
+def test_a_run_marked_incomplete_while_its_final_record_was_in_flight_is_never_reported_complete(process, client, s3, first_download):
     worker = persist.shared()
     a_live_run(worker, final=False)
     assert worker.drain(5) == 0
@@ -542,12 +555,11 @@ def test_a_run_marked_incomplete_while_its_final_record_was_in_flight_reads_inco
     worker.final(RUN)
     assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete"
     assert s3.record()["final"] is True and f"runs/{RUN}/complete.json" not in s3.objects
-    page = both_ways(process, client, s3, first_download)
-    assert NOTE in page and "Evidence state complete" not in page
+    unsealed(process, client, s3, first_download)
 
 
 @WHEN
-def test_a_seal_that_could_not_be_stored_reads_incomplete_both_ways(process, client, s3, first_download):
+def test_a_seal_that_could_not_be_stored_is_never_reported_complete(process, client, s3, first_download):
     worker = persist.shared()
     a_live_run(worker, final=False)
     assert worker.drain(5) == 0
@@ -556,7 +568,7 @@ def test_a_seal_that_could_not_be_stored_reads_incomplete_both_ways(process, cli
     worker.final(RUN)
     assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and f"runs/{RUN}/complete.json" not in s3.objects
     s3.faults.clear()
-    assert NOTE in both_ways(process, client, s3, first_download)
+    unsealed(process, client, s3, first_download)
 
 
 @WHEN
@@ -598,3 +610,37 @@ def test_a_final_record_without_a_seal_is_read_again_and_never_kept_as_complete(
     assert found.state == "stored" and found.final and found.sealed is False and RUN not in reading._kept
     s3.objects[f"runs/{RUN}/complete.json"] = seal                 # another process's seal arrives
     assert reading.find(RUN).sealed is True and RUN in reading._kept
+
+
+
+def test_a_healthy_writer_between_its_final_record_and_its_seal_is_waited_for_by_another_process(process, client, s3):
+    import threading
+    writer = persist.shared()
+    reached, go = threading.Event(), threading.Event()
+    plain = writer.store.seal
+
+    def held(run_id):
+        reached.set()
+        assert go.wait(10)
+        return plain(run_id)
+    writer.store.seal = held
+    a_live_run(writer)
+    assert reached.wait(10) and s3.record()["final"] is True          # the final record is stored; the seal is not yet
+    process()                                                          # another process: its own worker, nothing in memory
+    for _ in range(2):
+        r = client.get(f"/reports/{RUN}")
+        assert r.status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects
+    assert client.get(f"/evidence/{RUN}").json()["steps"]             # its evidence reads meanwhile
+    go.set()
+    assert writer.drain(5) == 0 and writer.state(RUN) == "stored" and writer.cause(RUN) is None
+    page = page_of(client)
+    assert NOTE not in page                                            # and the one report ever published is the true one
+    process()
+    assert NOTE not in page_of(client)
+
+
+def test_an_established_failure_is_reported_by_any_process_without_waiting_for_a_seal(process, client, s3):
+    a_run_whose_first_save_failed(persist.shared(), s3)                # the final record carries the mark; no seal follows
+    assert f"runs/{RUN}/complete.json" not in s3.objects and s3.record()["incomplete"]
+    process()
+    assert NOTE in page_of(client)
