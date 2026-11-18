@@ -44,7 +44,7 @@ from backend.grounding import vision_locate
 from backend import execution_config  # REQ-573: the execution-configuration id the report names
 from backend.compiler import compile_steps
 from backend.evidence import EvidenceRecord, active_evidence
-from backend import evidence_persist, evidence_store  # REQ-481: runs save their evidence as they go
+from backend import evidence_persist, evidence_store, run_sweep  # REQ-481: runs save their evidence; a run has its owner
 from backend.gap_analysis import analyze_gaps
 from backend.generator import generate_test_cases
 from backend.lora_pipeline import build_training_dataset, get_dataset_info, validate_dataset
@@ -698,29 +698,32 @@ def _mirror_run_status_to_db(run, db_run_id):
     from backend.db.models import Run as RunModel
     db = next(get_db())
     try:
-        db_run = db.query(RunModel).filter_by(id=db_run_id).first()
-        if db_run:
-            db_run.status = run.status.value
-            # REQ-485: the Run table has no status_message column, so
-            # carry the crash reason in result_summary (JSON) — the DB tier keeps
-            # the diagnostic context, not just the trace.
-            summary = run._summary()
-            if run.status_message:
-                summary = {**summary, "status_message": run.status_message}
-            db_run.result_summary = summary
-            db.commit()
-        # NOTE (REQ-485): log_action fires even when db_run
-        # is None (org_id=None). Behavior preserved.
+        # REQ-485: the Run table has no status_message column, so carry the crash reason in
+        # result_summary (JSON): the DB tier keeps the diagnostic context, not just the trace.
+        summary = run._summary()
+        if run.status_message:
+            summary = {**summary, "status_message": run.status_message}
+        keeper = run_sweep.shared()
+        keeper.unwatch(db_run_id)
+        # REQ-481 clause 6 (run_sweep rule 4): the end is written only while the row still reads running under
+        # this process's name. A run judged interrupted in the meantime keeps that, and nothing more is written.
+        wrote = run_sweep.end(db, db_run_id, lambda: keeper.names, run.status.value, summary)
+        if wrote != "written":
+            logger.error("REQ-481 run %s: its end was not written (%s)", db_run_id, wrote)
+            if wrote == "taken":                                    # rule 7: the row says so; nothing more is written
+                keeper.lose(db_run_id)
+                evidence_persist.shared().abandon(run.run_id)
+            return
         from backend.audit import log_action
-        log_action(db, db_run.org_id if db_run else None, None,
-                   "complete_run", "run", db_run_id,
-                   detail={"status": run.status.value})
+        org_id = db.query(RunModel.org_id).filter(RunModel.id == db_run_id).scalar()
+        log_action(db, org_id, None, "complete_run", "run", db_run_id, detail={"status": run.status.value})
     finally:
         db.close()
 
 
 def _trace_unless_demo(run):
-    return None if demo_visitors.owner(run.run_id) else save_trace(run.to_dict())  # REQ-612: nothing of a visitor is kept
+    # REQ-612: nothing of a visitor is kept; REQ-481: nor of a run taken from this process (run_sweep rule 7)
+    return None if demo_visitors.owner(run.run_id) or run_sweep.lost(run.run_id) else save_trace(run.to_dict())
 
 
 def _finalize_run(run, record, db_run_id, run_id):
@@ -748,8 +751,9 @@ def _finalize_run(run, record, db_run_id, run_id):
     # REQ-573 clause 6: the run path attaches REQ-582's narrative next, so the report waits for it (bounded)
     _step("record.finalize", lambda: record.finalize(narrative_pending=True))
     _step("push_run_event", lambda: push_run_event(run_id))              # REQ-040: flip live UI to done
-    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
+    # REQ-481: the row's end first, since that is where a run taken from this process is found out; the trace after
     _step("db_mirror", lambda: None if demo_visitors.owner(run_id) else _mirror_run_status_to_db(run, db_run_id))  # REQ-582/485: DB status
+    _step("save_trace", lambda: _trace_unless_demo(run))              # REQ-582: durable trace
     # NB BaseExceptionGroup is a Python 3.11+ builtin (REQ-485); the prod
     # image pins `python:3.11-slim` (Dockerfile), and CI/local run 3.13 — so it is
     # always defined. Do NOT run this service on <3.11.
@@ -932,7 +936,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
             ev.hitl_intervention = result.result_data["hitl_intervention"]
 
         # Persist RunStep to DB for ALCOA+ audit trail (as before REQ-481: only for a run of an application or test case)
-        if db_run_id and steps_in_db and not demo_visitors.owner(run_id):  # REQ-612: a visitor's steps are never stored
+        if db_run_id and steps_in_db and not demo_visitors.owner(run_id) and not run_sweep.lost(db_run_id):  # REQ-612; REQ-481 rule 7
             try:
                 from backend.db import use_db, get_db
                 if use_db():
@@ -992,9 +996,11 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                         status="running",
                         evidence=evidence_store.MARK if durable else None,  # REQ-481: written with the row, never later
                     )
+                    run_sweep.claim(db_run, run_sweep.shared().owner)  # REQ-481 clause 6: this process's, from the insert
                     db.add(db_run)
                     db.commit()
                     db_run_id = run_id
+                    run_sweep.shared().watch(run_id)
                     from backend.audit import log_action
                     log_action(db, user.org_id, user.id, "start_run", "run", run_id,
                                detail={"app_id": req.app_id, "steps": len(req.steps)})
@@ -1067,7 +1073,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 # narrative is in the PDF with no extra save.
                 await record.attach_narrative_async()
             finally:
-                evidence_persist.shared().final(run_id)  # REQ-481: the final record, however the run ended
+                evidence_persist.shared().final(run_id, run.status.value)  # REQ-481: the final record, however the run ended
 
     demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 

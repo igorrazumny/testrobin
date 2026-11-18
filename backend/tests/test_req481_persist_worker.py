@@ -680,3 +680,61 @@ def test_a_run_marked_incomplete_while_its_final_record_is_in_flight_is_not_seal
     worker.final(RUN)
     settle(worker)
     assert store.calls[-1][:4] == ("record", RUN, 1, True) and store.seals == [] and worker.state(RUN) == "incomplete"
+
+
+# --- rule 9: a run taken from this process is abandoned -------------------------------------------------------------------
+def test_an_abandoned_run_stores_nothing_more_and_is_never_sealed(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    before = list(store.calls)
+    worker.abandon(RUN)
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN, "aborted")
+    settle(worker)
+    assert store.calls == before and store.seals == []
+    assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "the run was taken from this process"
+    assert worker.settled(RUN) is True
+
+
+def test_what_was_queued_before_a_run_was_abandoned_is_not_stored(worker, store):
+    import threading
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    store.gate = threading.Event()                    # the store holds the next call until the gate opens
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)                                  # in flight, held at its first store call
+    add_step(record, 2, PNG[1])
+    worker.step(RUN)                                  # queued behind it
+    record.finalize()
+    worker.final(RUN, "completed")                    # and the final record behind that
+    worker.abandon(RUN)
+    store.gate.set()
+    settle(worker)
+    assert not [c for c in store.calls if c[0] == "record" and c[2] >= 1] and store.seals == []
+    assert worker.settled(RUN) is True
+
+
+def test_abandoning_never_raises_and_a_run_that_is_not_kept_is_left_alone(store):
+    worker = persist.Persister(store)
+    worker.abandon("nobody")
+    worker.begin(RUN, a_record(), durable=False)
+    worker.abandon(RUN)
+    assert worker.state(RUN) is None
+
+
+def test_the_final_record_carries_the_runs_own_end(worker, store):
+    written = []
+    plain = store.write_record
+    store.write_record = lambda run_id, stored: (written.append(dict(stored)), plain(run_id, stored))[1]
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN, "aborted")
+    settle(worker)
+    assert [w.get("ended") for w in written] == [None, None, "aborted"]

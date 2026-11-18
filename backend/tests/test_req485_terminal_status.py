@@ -121,54 +121,85 @@ def test_finalize_run_persists_trace_despite_record_finalize_raising(tmp_path, m
     assert pushed == ["r1"]  # SSE notify still fired
 
 
-def test_finalize_run_mirrors_failed_status_to_db(tmp_path, monkeypatch):
+def _runs_table(tmp_path, monkeypatch):
+    """The app's own Run table in a database of the test's own, and the keeper that names this process (REQ-481
+    clause 6: a run's end is written by a conditional update, which a hand-made session cannot answer)."""
+    import backend.audit as audit_mod
+    import backend.db as db_mod
     import backend.main as main
     import backend.traces as traces
-    import backend.db as db_mod
-    import backend.audit as audit_mod
+    from backend import run_sweep
+    from backend.db.models import Base
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    engine = create_engine(f"sqlite:///{tmp_path / 'runs.db'}")
+    Base.metadata.create_all(engine)
+    make = sessionmaker(bind=engine)
     monkeypatch.setattr(traces, "TRACES_DIR", tmp_path)
     monkeypatch.setattr(main, "push_run_event", lambda rid: None)
-
-    class _FakeRow:
-        org_id = "org1"
-        status = None
-        result_summary = None
-
-    row = _FakeRow()
-    committed = {}
-
-    class _FakeQuery:
-        def filter_by(self, **_):
-            return self
-
-        def first(self):
-            return row
-
-    class _FakeDB:
-        def query(self, _model):
-            return _FakeQuery()
-
-        def commit(self):
-            committed["ok"] = True
-
-        def close(self):
-            pass
-
     monkeypatch.setattr(db_mod, "use_db", lambda: True)
-    monkeypatch.setattr(db_mod, "get_db", lambda: iter([_FakeDB()]))
-    monkeypatch.setattr(audit_mod, "log_action", lambda *a, **k: None)
+    monkeypatch.setattr(db_mod, "get_db", lambda: iter([make()]))
+    audited = []
+    monkeypatch.setattr(audit_mod, "log_action", lambda *a, **k: audited.append(a[1:]))
+    monkeypatch.setattr(run_sweep, "_shared", run_sweep.Keeper("this-task#this-process", None, make))
+    return make, audited
 
-    class _Record:
-        def finalize(self):
-            pass
 
+class _Record:
+    def finalize(self, narrative_pending=False):
+        pass
+
+
+def test_finalize_run_mirrors_failed_status_to_db(tmp_path, monkeypatch):
+    import backend.main as main
+    from backend import run_sweep
+    from backend.db.models import Run
+    make, audited = _runs_table(tmp_path, monkeypatch)
+    db = make()
+    db.add(run_sweep.claim(Run(id="db-id-9", org_id="org1", status="running"), "this-task#this-process"))
+    db.commit()
     run = _run()
     run.status = RunStatus.RUNNING
     run.ensure_terminal()
     main._finalize_run(run, _Record(), "db-id-9", "r9")
+    db.expire_all()
+    row = db.query(Run).filter(Run.id == "db-id-9").one()
     assert row.status == "failed"       # DB row mirrored to the terminal status
     assert row.result_summary and row.result_summary.get("status_message")  # crash reason kept
-    assert committed.get("ok") is True  # commit actually happened
+    assert row.finished_at is not None and audited == [("org1", None, "complete_run", "run", "db-id-9")]
+
+
+def test_a_run_judged_interrupted_in_the_meantime_keeps_that_and_its_owner_writes_nothing(tmp_path, monkeypatch):   # REQ-481 clause 6
+    import backend.main as main
+    from backend import run_sweep
+    from backend.db.models import Run
+    make, audited = _runs_table(tmp_path, monkeypatch)
+    db = make()
+    db.add(run_sweep.claim(Run(id="db-id-9", org_id="org1", status="running"), "this-task#this-process"))
+    db.commit()
+    assert run_sweep.interrupt(db, "db-id-9", "this-task#this-process") is True     # a sweeper judged this owner gone
+    run = _run()
+    run.status = RunStatus.COMPLETED
+    main._finalize_run(run, _Record(), "db-id-9", "r9")
+    db.expire_all()
+    row = db.query(Run).filter(Run.id == "db-id-9").one()
+    assert row.status == "failed" and row.result_summary == {"status_message": run_sweep.MESSAGE, "interrupted": True}
+    assert audited == []                                                             # and no end is recorded for it
+
+
+def test_a_run_with_no_row_of_this_process_writes_nothing(tmp_path, monkeypatch):
+    import backend.main as main
+    from backend.db.models import Run
+    make, audited = _runs_table(tmp_path, monkeypatch)
+    db = make()
+    db.add(Run(id="another", org_id="org1", status="running", owner="another-task#p"))
+    db.commit()
+    run = _run()
+    run.status = RunStatus.COMPLETED
+    main._finalize_run(run, _Record(), "another", "r9")                             # not this process's run
+    main._finalize_run(run, _Record(), "no-such-row", "r9")
+    db.expire_all()
+    assert db.query(Run).filter(Run.id == "another").one().status == "running" and audited == []
 
 
 # --- the actual caller finally: persistence must survive a CANCELLED or raising
@@ -239,7 +270,7 @@ def test_finalize_run_persists_when_a_step_raises_baseexception(tmp_path, monkey
     monkeypatch.setattr(main, "push_run_event", lambda rid: None)
 
     class _BaseRaisingRecord:
-        def finalize(self):
+        def finalize(self, narrative_pending=False):   # as the record's own finalize is called since REQ-573
             raise KeyboardInterrupt("boom")  # a BaseException, NOT an Exception
 
     run = _run()

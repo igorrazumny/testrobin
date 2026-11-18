@@ -283,6 +283,10 @@ def test_every_kept_run_has_its_row_with_the_mark_from_its_creation(worker, stor
     made = rows.runs()
     assert made[of_an_app].evidence == "durable-v1" == evidence_store.MARK
     assert made[of_an_agent].evidence == "durable-v1" and made[of_an_agent].org_id == USER.org_id
+    from backend import run_owner, run_sweep                       # REQ-481 clause 6: each row is this process's from its insert
+    for row in made.values():
+        assert row.owner == run_sweep.shared().owner and row.owner.endswith("#" + run_owner.START_ID)
+        assert row.heartbeat_at is not None
     assert made[demo_of_an_app].evidence is None and demo_alone not in made      # a visitor's run is never marked
     assert worker.state(of_an_agent) == "stored" and of_an_agent in rows.mirrored   # its row gets its end like any other
     # Steps go to the database as before REQ-481: for a run of an application or test case, not for an agent's.
@@ -429,3 +433,70 @@ def test_a_stopping_server_closes_open_connections_after_a_bounded_wait():
     for listener in serve.listeners(app=lambda *a: None, tls=None, port=0):
         assert listener.config.timeout_graceful_shutdown == serve.GRACEFUL
     assert 0 < serve.GRACEFUL <= 15                                # an open run page cannot hold the process back
+
+
+# --- a run taken from this process writes nothing more (backend/run_sweep.py rule 7) ----------
+def test_a_run_taken_from_this_process_writes_no_step_row_no_evidence_no_seal_and_no_trace(worker, store, engine, rows, monkeypatch):
+    from backend import run_sweep
+    keeper = run_sweep.Keeper("this-process#1", None, lambda: None)
+    monkeypatch.setattr(run_sweep, "_shared", keeper)
+    traces = []
+    monkeypatch.setattr(m, "save_trace", lambda data: traces.append(data["run_id"]))
+    taken = []
+
+    def fenced(run):                                   # what backend/serve.py's keep_runs does when the keeper sees it taken
+        assert worker.drain(5) == 0                    # record 0 is stored: that is what the store held when it was taken
+        taken.append(len(store.calls))
+        keeper.lose(run.run_id)
+        worker.abandon(run.run_id)
+        run.abort_requested = True
+    engine["first"] = fenced
+    run_id = asyncio.run(start_and_end(app_id="app-1"))
+    assert worker.drain(5) == 0
+    assert rows.steps() == []                                              # no step row,
+    assert len(store.calls) == taken[0] and store.sealed == []             # nothing more of its evidence, no seal,
+    assert traces == []                                                    # and no trace
+    assert [c for c in store.calls if c[0] == "record"] and all(c[2] == 0 for c in store.calls if c[0] == "record")
+    control = asyncio.run(start_and_end(app_id="app-1")) if not engine.update(first=None) else None
+    assert worker.drain(5) == 0 and rows.steps() == [control, control] and traces == [control] and store.sealed == [control]
+
+
+def test_an_end_the_row_refuses_makes_the_run_lost_and_abandons_its_evidence(worker, store, monkeypatch):
+    from backend import run_sweep
+    import backend.db as db
+    keeper = run_sweep.Keeper("this-process#1", None, lambda: None)
+    monkeypatch.setattr(run_sweep, "_shared", keeper)
+    monkeypatch.setattr(db, "use_db", lambda: True)
+    monkeypatch.setattr(db, "get_db", lambda: iter([types.SimpleNamespace(close=lambda: None)]))
+    monkeypatch.setattr(run_sweep, "end", lambda *a, **k: "taken")         # the row says it is no longer this process's running run
+    run = m.ExecutionRun("run-x", "s", [])
+    run.ensure_terminal()
+    record = m.EvidenceRecord("run-x", "A run", "api")
+    worker.begin("run-x", record, durable=True)
+    assert worker.drain(5) == 0
+    before = list(store.calls)
+    m._mirror_run_status_to_db(run, "run-x")
+    assert run_sweep.lost("run-x") is True
+    record.finalize()
+    worker.final("run-x", run.status.value)
+    assert worker.drain(5) == 0 and store.calls == before and store.sealed == []
+    assert m._trace_unless_demo(run) is None                               # and its trace is not written either
+
+
+def test_an_end_that_could_not_be_written_for_an_unknown_reason_is_not_a_loss(worker, store, monkeypatch):
+    from backend import run_sweep
+    import backend.db as db
+    keeper = run_sweep.Keeper("this-process#1", None, lambda: None)
+    monkeypatch.setattr(run_sweep, "_shared", keeper)
+    monkeypatch.setattr(db, "use_db", lambda: True)
+    monkeypatch.setattr(db, "get_db", lambda: iter([types.SimpleNamespace(close=lambda: None)]))
+    monkeypatch.setattr(run_sweep, "end", lambda *a, **k: "unknown")
+    run = m.ExecutionRun("run-y", "s", [])
+    run.ensure_terminal()
+    record = m.EvidenceRecord("run-y", "A run", "api")
+    worker.begin("run-y", record, durable=True)
+    m._mirror_run_status_to_db(run, "run-y")
+    assert run_sweep.lost("run-y") is False
+    record.finalize()
+    worker.final("run-y", run.status.value)
+    assert worker.drain(5) == 0 and store.sealed == ["run-y"]              # its evidence is saved and sealed as usual
