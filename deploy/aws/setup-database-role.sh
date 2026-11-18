@@ -40,7 +40,8 @@ USED_TAG="${PROJECT}:used-in-production"
 PREFIX="${PROJECT}-db-role"          # every run's task definition family and log begin with this
 IMAGE=public.ecr.aws/docker/library/postgres:16.13   # the server's version; arm64 exists
 PAUSE="${ROLE_SETUP_PAUSE:-10}"      # seconds between looks at the task or its log
-LIMIT="${ROLE_SETUP_LIMIT:-60}"      # looks per wait, at most: ten minutes, longer than the program's own deadline (480 s)
+LIMIT="${ROLE_SETUP_LIMIT:-90}"      # looks per wait, at most: 15 minutes, longer than the longest the program can take
+                                     # (its deadline of 480 s, the call running then, and one call of cleanup: 780 s)
 export AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
 HERE=$(cd "$(dirname "$0")" && pwd)
 
