@@ -33,8 +33,16 @@ The run's own code calls begin, step and final and goes on at once; the worker t
    store that is slow or down costs one copy of what it has not taken yet, never one copy per step (measured
    2026-11-18: 50 steps with three 800 kB pictures each would otherwise queue about 3 GB in a 2 GB task, and a
    process that dies of it would change the run, against clause 7).
+8. Complete is said once, in the store, and only there. When the store has accepted the final record of a run
+   none of whose saves failed, the worker writes the run's seal (runs/<id>/complete.json) and only then reads
+   "stored". A failure that shows only during the final save (its answer lost, the shutdown's limit reached while
+   it was in flight) leaves no seal, so a report made after a restart reads incomplete exactly as one made before
+   it: backend/evidence_read.py decides from the store alone, never from this process's memory. A seal whose own answer is lost leaves this worker reading incomplete while the store may hold
+   it; readers go by the store.
 
-state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
+state(run_id) says what this process knows of its own saves of the run: None (not durable), "saving", "stored"
+or "incomplete". Whether a run's evidence is complete is the store's to say (rule 8): a report, and anything else
+shown to a user, goes by the seal, not by this.
 
 shared() is the process's one worker, made at first use with the store the environment names (EVIDENCE_BUCKET). With
 no bucket named no run is durable (a developer's machine). A bucket that is named but whose store cannot be made is
@@ -71,10 +79,13 @@ class Down:
     def publish_report(self, run_id, pdf):
         raise evidence_store.Unavailable("the evidence store could not be made when the process started")
 
+    def seal(self, run_id):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
     def read_record(self, run_id):      # a reader gets "unavailable", never "absent" (backend/evidence_read.py)
         return evidence_store.Read("unavailable", cause="the evidence store could not be made when the process started")
 
-    read_report = read_record
+    read_report = read_seal = read_record
 
     def read_image(self, run_id, sha256):
         return self.read_record(run_id)
@@ -251,6 +262,11 @@ class Persister:
                 answer = self.store.write_record(run_id, stored)
                 if answer != "written":                       # rule 5: superseded, or anything else, is not ours stored
                     failed = "the store holds another writer's record"
+                elif stored["final"]:
+                    with self.lock:
+                        whole = run["state"] == "saving"      # rule 8: no save of this run has failed, up to now
+                    if whole:
+                        self.store.seal(run_id)
             except Exception as exc:  # noqa: BLE001 - rule 1
                 failed = cause_of(exc)
             if failed is not None:

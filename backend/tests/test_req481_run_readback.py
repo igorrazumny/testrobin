@@ -269,3 +269,91 @@ def test_only_a_record_marked_interrupted_changes_the_reports_outcome():
     assert outcome(record) == "PASSED"
     record.interrupted = "TestRobin stopped during the run"
     assert outcome(record) == "EXECUTION ERROR"
+
+
+# --- a final record without a seal, asked for by a process that does not hold the run -------
+def unsealed_final(process, db, s3, status="completed", summary=None):
+    a_saved_run()
+    del s3.objects[f"runs/{RUN}/complete.json"]                       # the final record landed; nothing says complete
+    a_row(db, status, summary if summary is not None else {"passed": 1, "failed": 1, "skipped": 0, "errors": 0, "total": 2})
+    process()
+
+
+class Owners:
+    def __init__(self, verdict):
+        self.said, self.asked = verdict, []
+
+    def verdict(self, owner):
+        self.asked.append(owner)
+        if isinstance(self.said, Exception):
+            raise self.said
+        return self.said, "said so"
+
+
+@pytest.fixture
+def owners(monkeypatch):
+    def set_to(verdict):
+        judge = Owners(verdict)
+        monkeypatch.setattr(run_sweep, "shared", lambda *a, **k: type("Keeper", (), {"owners": judge})())
+        return judge
+    return set_to
+
+
+@pytest.mark.parametrize("verdict", ["alive", "unknown"])
+def test_an_unsealed_final_record_waits_while_its_writer_is_alive_or_cannot_be_judged(process, client, db, s3, owners, verdict):
+    judge = owners(verdict)
+    unsealed_final(process, db, s3)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects and judge.asked == [OWNER]
+
+
+def test_an_unsealed_final_record_whose_writer_is_gone_is_reported_incomplete_never_complete(process, client, db, s3, owners):
+    owners("gone")
+    unsealed_final(process, db, s3)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200
+    page = " ".join(pdf_text(r.content).split())
+    assert "Evidence incomplete: a save of this run's evidence failed." in page and "Evidence state complete" not in page
+    assert "TestRobin stopped during the run" not in page and "FAILED" in page       # the run's own result stands
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content
+
+
+def test_an_unsealed_final_record_of_a_run_marked_interrupted_reads_as_the_run_page_does(process, client, db, s3, owners):
+    judge = owners("alive")
+    unsealed_final(process, db, s3, status="running", summary={})
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Evidence incomplete: TestRobin stopped during the run." in page and "Outcome: EXECUTION ERROR." in page
+    assert client.get(f"/runs/{RUN}").json()["status"] == "failed" and judge.asked == []      # the row had the answer
+
+
+def test_a_sealed_final_record_asks_nobody(process, client, db, s3, owners):
+    judge = owners(RuntimeError("must not be asked"))
+    a_saved_run()
+    a_row(db, "completed")
+    process()
+    db.down()
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Evidence incomplete" not in page and judge.asked == []
+
+
+@pytest.mark.parametrize("trouble", ["the database", "the judge"])
+def test_an_unsealed_final_record_is_unavailable_when_the_end_of_its_writer_cannot_be_asked(process, client, db, s3, owners, trouble):
+    owners(RuntimeError("ecs is away"))
+    unsealed_final(process, db, s3)
+    if trouble == "the database":
+        db.down()
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_an_unsealed_final_record_with_no_row_or_no_owner_waits(process, client, db, s3, owners):
+    judge = owners("gone")
+    a_saved_run()
+    del s3.objects[f"runs/{RUN}/complete.json"]
+    process()
+    assert client.get(f"/reports/{RUN}").status_code == 202                         # no row at all
+    row = Run(id=RUN, org_id="org-1", status="completed", result_summary={}, created_at=T0, evidence=es.MARK)
+    db.add(row); db.commit()                                                         # a row nobody claimed
+    assert client.get(f"/reports/{RUN}").status_code == 202 and judge.asked == []

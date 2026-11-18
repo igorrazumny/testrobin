@@ -326,3 +326,32 @@ def test_a_missing_picture_is_absent_and_a_refused_one_unavailable(store, s3):
     assert store.read_image(RUN, SHA).state == "absent"
     s3.fault("get", "AccessDenied")
     assert store.read_image(RUN, SHA).state == "unavailable"
+
+
+# --- the seal (the worker's rule 8) ------------------------------------------------------------------------------------
+def test_a_seal_is_written_once_and_read_as_stored_and_no_seal_reads_absent(store, s3):
+    assert store.read_seal(RUN).state == "absent"
+    store.seal(RUN)
+    store.seal(RUN)                                                   # again: the one that is there settles it
+    assert store.read_seal(RUN).state == "stored" and s3.objects[f"runs/{RUN}/complete.json"][0] == es.SEAL
+    assert [c for c in s3.calls if c == ("put", f"runs/{RUN}/complete.json")] and s3.n == 1
+
+
+def test_a_seal_whose_answer_is_lost_is_settled_by_reading_back_and_one_that_cannot_be_told_raises(store, s3):
+    s3.fault("put", "after", "complete.json")                         # it landed; the answer did not arrive
+    store.seal(RUN)
+    assert store.read_seal(RUN).state == "stored"
+    del s3.objects[f"runs/{RUN}/complete.json"]
+    s3.fault("put", "after", "complete.json")
+    s3.fault("get", "AccessDenied", "complete.json")                  # landed, and the read-back is refused: unknown
+    with pytest.raises(es.Unavailable):
+        store.seal(RUN)
+    assert f"runs/{RUN}/complete.json" in s3.objects
+
+
+def test_a_seal_that_cannot_be_read_or_is_no_seal_is_unavailable_never_absent(store, s3):
+    store.seal(RUN)
+    s3.fault("get", "SlowDown", "complete.json")
+    assert store.read_seal(RUN).state == "unavailable"
+    s3.objects[f"runs/{RUN}/complete.json"] = (b"{}", '"x"')
+    assert store.read_seal(RUN).state == "unavailable"
