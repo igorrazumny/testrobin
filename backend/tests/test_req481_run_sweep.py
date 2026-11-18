@@ -551,3 +551,92 @@ def test_rows_finished_under_the_stand_in_are_handed_to_the_real_name_too(monkey
     assert {read(db, r)[1] for r in ("done", "cut", "going")} == {k.owner} and k.owner.startswith(ARN)
     assert read(db, "theirs")[1] == THEM and [read(db, r)[0] for r in ("done", "cut", "going")] == ["completed", "failed", "running"]
     monkeypatch.setattr(sweep, "_shared", None)
+
+
+# --- Taken is read from the run's row and from nowhere else (rule 7) ---------------
+REAL = ARN + "#" + run_owner.START_ID
+
+
+def test_what_a_row_says_of_an_owners_hold(db):
+    a_run(db, "mine", owner=ME)
+    a_run(db, "theirs", owner=THEM)
+    a_run(db, "ended", owner=ME, status="completed")
+    assert [sweep.held(db, r, {ME, "old-name"}) for r in ("mine", "theirs", "ended", "nobody")] == ["ours", "taken", "taken", "absent"]
+
+
+def test_an_end_given_names_a_moment_old_is_written_with_the_names_as_they_are_now(db):   # the captured set
+    a_run(db, "mine", owner=REAL)                       # the keeper has just handed the row to the real name
+    asked = []
+
+    def names():                                        # the first answer is the one main captured before that
+        asked.append(1)
+        return {"unreadable-old#1"} if len(asked) == 1 else {REAL, "unreadable-old#1"}
+    assert sweep.end(db, "mine", names, "completed", {"passed": 1}) == "written"
+    assert read(db, "mine")[0] == "completed" and len(asked) >= 3
+
+
+def test_an_end_is_called_taken_only_when_the_row_says_so(db):
+    a_run(db, "mine", owner=ME)
+    assert sweep.interrupt(db, "mine", ME, at(5)) is True
+    assert sweep.end(db, "mine", lambda: {ME}, "completed", {}) == "taken" and read(db, "mine")[0] == "failed"
+    a_run(db, "theirs", owner=THEM)
+    assert sweep.end(db, "theirs", lambda: {ME}, "completed", {}) == "taken" and read(db, "theirs")[0] == "running"
+    assert sweep.end(db, "nobody", lambda: {ME}, "completed", {}) == "unknown"
+
+
+def test_a_run_that_ends_normally_while_the_fence_looks_is_not_called_taken(monkeypatch, db):
+    a_run(db, "mine", owner=ME)
+    told = []
+    k = keeper(db, taken=told.append)
+    monkeypatch.setattr(sweep, "_shared", k)
+    k.watch("mine")
+    plain = sweep.held
+
+    def the_owner_ends_it_first(session, run_id, owner):
+        if run_id == "mine" and "mine" in k.watched:     # as main does: unwatch, then write the end
+            k.unwatch("mine")
+            assert sweep.finish(session, "mine", k.names, "completed", {"passed": 1}) is True
+        return plain(session, run_id, owner)
+    monkeypatch.setattr(sweep, "held", the_owner_ends_it_first)
+    k.once()
+    assert read(db, "mine")[0] == "completed" and told == [] and not sweep.lost("mine")
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_a_watched_run_whose_row_is_not_there_yet_is_not_called_taken(monkeypatch, db):
+    told = []
+    k = keeper(db, taken=told.append)
+    monkeypatch.setattr(sweep, "_shared", k)
+    k.watch("not-inserted-yet")
+    k.once()
+    assert told == [] and not sweep.lost("not-inserted-yet") and "not-inserted-yet" in k.watched
+    monkeypatch.setattr(sweep, "_shared", None)
+
+
+def test_the_real_end_of_a_run_survives_the_keepers_change_of_name_in_between(monkeypatch, db):   # through main
+    from backend import main as m, evidence_persist as persist
+    import backend.audit as audit
+    import backend.db as dbm
+    k, stand_in = learning(monkeypatch, db)
+    db.add(sweep.claim(Run(id="mine", org_id="o", status="running", created_at=at(0)), stand_in)); db.commit()
+    k.watch("mine")
+    monkeypatch.setattr(dbm, "use_db", lambda: True)
+    monkeypatch.setattr(dbm, "get_db", lambda: iter([_Open(db)]))
+    audited, abandoned = [], []
+    monkeypatch.setattr(audit, "log_action", lambda *a, **kw: audited.append(a[3]))
+    monkeypatch.setattr(persist.shared(), "abandon", lambda run_id, *a: abandoned.append(run_id))
+    plain = sweep.finish
+    state = {"first": True}
+
+    def the_keeper_learns_its_name_first(session, run_id, owner, status, summary, at=None):
+        if state.pop("first", None):                    # main has captured its names; now the keeper's round runs
+            k.once()
+        return plain(session, run_id, owner, status, summary, at)
+    monkeypatch.setattr(sweep, "finish", the_keeper_learns_its_name_first)
+    run = m.ExecutionRun("mine", "s", [])
+    run.ensure_terminal()
+    m._mirror_run_status_to_db(run, "mine")
+    status, owner, _, _, _ = read(db, "mine")
+    assert status == run.status.value and owner == k.owner and k.owner.startswith(ARN)
+    assert not sweep.lost("mine") and abandoned == [] and audited == ["complete_run"]
+    monkeypatch.setattr(sweep, "_shared", None)

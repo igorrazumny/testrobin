@@ -468,7 +468,7 @@ def test_an_end_the_row_refuses_makes_the_run_lost_and_abandons_its_evidence(wor
     monkeypatch.setattr(run_sweep, "_shared", keeper)
     monkeypatch.setattr(db, "use_db", lambda: True)
     monkeypatch.setattr(db, "get_db", lambda: iter([types.SimpleNamespace(close=lambda: None)]))
-    monkeypatch.setattr(run_sweep, "finish", lambda *a, **k: False)        # the row is no longer this process's running run
+    monkeypatch.setattr(run_sweep, "end", lambda *a, **k: "taken")         # the row says it is no longer this process's running run
     run = m.ExecutionRun("run-x", "s", [])
     run.ensure_terminal()
     record = m.EvidenceRecord("run-x", "A run", "api")
@@ -481,3 +481,22 @@ def test_an_end_the_row_refuses_makes_the_run_lost_and_abandons_its_evidence(wor
     worker.final("run-x", run.status.value)
     assert worker.drain(5) == 0 and store.calls == before and store.sealed == []
     assert m._trace_unless_demo(run) is None                               # and its trace is not written either
+
+
+def test_an_end_that_could_not_be_written_for_an_unknown_reason_is_not_a_loss(worker, store, monkeypatch):
+    from backend import run_sweep
+    import backend.db as db
+    keeper = run_sweep.Keeper("this-process#1", None, lambda: None)
+    monkeypatch.setattr(run_sweep, "_shared", keeper)
+    monkeypatch.setattr(db, "use_db", lambda: True)
+    monkeypatch.setattr(db, "get_db", lambda: iter([types.SimpleNamespace(close=lambda: None)]))
+    monkeypatch.setattr(run_sweep, "end", lambda *a, **k: "unknown")
+    run = m.ExecutionRun("run-y", "s", [])
+    run.ensure_terminal()
+    record = m.EvidenceRecord("run-y", "A run", "api")
+    worker.begin("run-y", record, durable=True)
+    m._mirror_run_status_to_db(run, "run-y")
+    assert run_sweep.lost("run-y") is False
+    record.finalize()
+    worker.final("run-y", run.status.value)
+    assert worker.drain(5) == 0 and store.sealed == ["run-y"]              # its evidence is saved and sealed as usual

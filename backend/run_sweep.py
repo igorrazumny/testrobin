@@ -19,10 +19,16 @@ that; backend/main.py claims and ends runs through it and backend/serve.py start
    evidence store is asked: when it holds the run's final record, the run ended, and its row gets that end (the
    status the record carries, the counts of its steps), not the interruption. When the store cannot be asked the
    run is left as it is and looked at again.
-7. A run taken from this process is lost to it for good: Keeper.lost names it from the moment the keeper sees it,
-   or the owner's own end is refused, and whoever would still write anything of that run asks first
-   (lost(run_id)): step rows, the trace, the evidence worker (backend/evidence_persist.py rule 9). So a recovered
-   owner writes nothing more (plan item 7).
+7. A run taken from this process is lost to it for good: Keeper.lost names it, and whoever would still write
+   anything of that run asks first (lost(run_id)): step rows, the trace, the evidence worker
+   (backend/evidence_persist.py rule 9). So a recovered owner writes nothing more (plan item 7).
+   **Taken is read from the run's row and from nowhere else** (held): the row is there and no longer reads
+   running under one of this process's names. It is never concluded from an update that matched nothing, which
+   may only mean that the names it was given were a moment old, nor from a list of watched runs copied a moment
+   ago, which a run that has just ended normally may still be on. So: the owner's own end (end) tries again with
+   the names as they are now and calls the run taken only when the row says so; the keeper's fence asks the row
+   of each watched run and marks it lost only if it is still watched at that very moment (the owner unwatches
+   its run before it writes the end). A row that is not there, or cannot be read, decides nothing.
 8. Not knowing who this process is, or having no ECS client, is never settled for good by one failed try. Until
    the task's name is read, runs are claimed under a stand-in name nobody else has; every round tries again. Once
    the name is known, new runs are claimed under it, and the stand-in stays this process's name too, for good:
@@ -136,6 +142,31 @@ def stored_end(run_id):
     total, passed, failed, errors, skipped = record._status_counts()
     return (read.data.get("ended") or "completed",
             {"passed": passed, "failed": failed, "skipped": skipped, "errors": errors, "total": total, "reconciled": True})
+
+
+def held(db, run_id, owner):
+    """Rule 7: what the run's row says of this owner's hold on it: "ours" (it reads running under one of the
+    owner's names), "taken" (the row is there and does not), or "absent" (no such row: nothing is known)."""
+    row = db.query(Run.status, Run.owner).filter(Run.id == run_id).first()
+    db.commit()                                        # end the read's transaction: the next read sees what is new
+    if row is None:
+        return "absent"
+    return "ours" if row[0] == RUNNING and row[1] in _names(owner) else "taken"
+
+
+def end(db, run_id, names, status, summary, tries=3):
+    """The owner's own end of its run, safe against its own change of name (rule 8) in between: "written";
+    "taken" when the row says the run is no longer this process's running run; "unknown" when neither could be
+    established. `names()` gives the process's names as they are now; it is asked again before every try."""
+    for _ in range(tries):
+        if finish(db, run_id, names(), status, summary):
+            return "written"
+        hold = held(db, run_id, names())
+        if hold == "taken":
+            return "taken"
+        if hold == "absent":
+            return "unknown"
+    return "unknown"
 
 
 def sweep(db, owners, owner, at=None, ended=None):
@@ -254,9 +285,14 @@ class Keeper:
             watched = set(self.watched)
         if not watched:
             return
-        gone = watched - still_running(db, self.names)
-        for run_id in sorted(gone):
-            self.lose(run_id)
+        for run_id in sorted(watched):
+            if held(db, run_id, self.names) != "taken":
+                continue
+            with self.lock:                            # rule 7: only a run still watched at this very moment
+                if run_id not in self.watched:
+                    continue                           # its owner has ended it meanwhile, normally
+                self.watched.discard(run_id)
+                self.lost.add(run_id)
             logger.error("REQ-481 run %s no longer reads running under this process's name; it is stopped here", run_id)
             if self.taken is not None:
                 self.taken(run_id)
