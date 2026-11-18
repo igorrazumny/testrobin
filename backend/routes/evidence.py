@@ -55,6 +55,17 @@ def _stored_record(run_id):
     return None, None
 
 
+def stored_run(run_id):
+    """GET /runs/{id} for a run that is not in memory (plan item 8): what the run page reads, from the run's row and
+    its stored record; storage or database trouble is never answered as a missing run."""
+    found = evidence_read.run(run_id)
+    if found.state == "run":
+        return found.data
+    if found.state == "unavailable":
+        return _unavailable()
+    return {"error": f"Run not found: {run_id}"}
+
+
 def _stored_report(run_id, live=None):
     """The report as it is stored, made and published once if it is not yet (REQ-481 clause 2). `live` is the
     record of a run still in memory whose saves have ended."""
