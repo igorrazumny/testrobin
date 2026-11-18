@@ -5,19 +5,26 @@ The run's own code calls begin, step and final and goes on at once; the worker t
 (backend/evidence_store.py), off the event loop. Nothing here can change a test's result:
 
 1. No call raises. Whatever fails while handing over or storing is caught, logged with a cause that is safe to keep
-   (an error's type and a service's code), and marks that run's evidence incomplete. Incomplete stays incomplete.
-2. Whether a run is durable is decided once, in begin, and frozen. A run that is not durable (a demo visitor's,
-   REQ-612, or a process without a store) is never handed to the store, whatever is called for it later.
+   (an error's type and a service's code), and marks that run's evidence incomplete. Incomplete stays incomplete,
+   and the first cause is the one kept.
+2. Whether a run is durable is decided by the first begin for it, and that decision is kept, yes or no. A run that
+   is not durable (a demo visitor's, REQ-612, or a process without a store) is never handed to the store, whatever
+   is called for it later, a second begin included.
 3. What is stored is what the record held at the moment of the call: begin, step and final each take a detached
-   snapshot (backend/evidence_codec.py) before they return, so later changes to the record in memory cannot reach a
-   save already handed over. A record the codec refuses is incomplete evidence, never stored as something else.
+   snapshot (backend/evidence_codec.py) before they return. A record the codec refuses is incomplete evidence,
+   never stored as something else.
 4. One run's saves keep their order: record 0, one per step, then the final record, each with the next sequence.
-   After the final record nothing more is handed over for that run. A picture is stored before the record that
-   names it, and once per run.
-5. At shutdown drain() waits up to its limit for the queue to empty; what is left is marked incomplete.
+   One run's calls take their turn one after another, begin's record 0 first, so no call can get between a run's
+   start and its first record, or between a sequence and its snapshot. After final is called nothing more is handed
+   over for that run, also when the final snapshot itself failed, and the record in memory is let go. A picture is
+   stored before the record that names it, and once per run.
+5. A run reads "stored" only when the store has accepted its final record: the worker saw "written" for the job
+   that carried it. A record the store calls superseded means another writer's record is there: that is incomplete
+   evidence, never stored.
+6. At shutdown drain() gives back within its limit, the wait for this module's own locks included, and says how
+   many runs still had saves open, whatever their state; those are marked incomplete.
 
-state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" (the final record and
-all its pictures are stored) or "incomplete".
+state(run_id) says what a reader may tell the user: None (not durable), "saving", "stored" or "incomplete".
 """
 import logging
 import queue
@@ -41,34 +48,40 @@ class Persister:
     def __init__(self, store):
         self.store = store
         self.jobs = queue.Queue()
-        self.runs = {}                     # run_id -> its state; only durable runs are in here
-        self.lock = threading.Lock()
+        self.runs = {}                     # run_id -> its state, or None for a run decided not durable (rule 2)
+        self.lock = threading.Lock()       # guards runs and every state's fields; never held during a snapshot or a store call
         self.thread = None
 
     # --- what the run's code calls: none of these raises, none waits for the store ---------------------------------
     def begin(self, run_id, record, durable):
-        """Start keeping a run's evidence when `durable` and there is a store; True when it is kept."""
+        """Decide, once, whether this run's evidence is kept, and hand over record 0. True when it is kept."""
         try:
-            if not durable or self.store is None:
-                return False
             with self.lock:
-                if run_id in self.runs:
-                    return True
-                self.runs[run_id] = {"record": record, "sequence": -1, "final": False, "open": 0, "state": "saving",
-                                     "cause": None, "pictures": set()}
-            self._hand_over(run_id, final=False)
+                if run_id in self.runs:                       # rule 2: the first decision stands
+                    return self.runs[run_id] is not None
+                if not durable or self.store is None:
+                    self.runs[run_id] = None
+                    return False
+                run = {"record": record, "sequence": -1, "closed": False, "open": 0, "state": "saving", "cause": None,
+                       "pictures": set(), "turn": threading.Lock()}
+                run["turn"].acquire()                         # rule 4: record 0 goes first, whoever calls next
+                self.runs[run_id] = run
+            try:
+                self._snapshot(run_id, run, final=False)
+            finally:
+                run["turn"].release()
             return True
         except Exception as exc:  # noqa: BLE001 - rule 1
-            self._incomplete(run_id, exc)
+            self._incomplete(run_id, cause_of(exc))
             return False
 
     def step(self, run_id):
         """A step's evidence was added to the record: save the record as it is now."""
-        self._safely(run_id, final=False)
+        self._hand_over(run_id, final=False)
 
     def final(self, run_id):
         """The record is complete (finalized, its narrative settled): save it as the final record."""
-        self._safely(run_id, final=True)
+        self._hand_over(run_id, final=True)
 
     def state(self, run_id):
         with self.lock:
@@ -81,28 +94,42 @@ class Persister:
             return run["cause"] if run else None
 
     # --- inside ------------------------------------------------------------------------------------------------------
-    def _safely(self, run_id, final):
-        try:
-            self._hand_over(run_id, final)
-        except Exception as exc:  # noqa: BLE001 - rule 1
-            self._incomplete(run_id, exc)
-
     def _hand_over(self, run_id, final):
+        try:
+            with self.lock:
+                run = self.runs.get(run_id)
+            if run is None:                                   # rule 2: not durable, or never begun
+                return
+            with run["turn"]:                                 # rule 4: one call of a run at a time
+                self._snapshot(run_id, run, final)
+        except Exception as exc:  # noqa: BLE001 - rule 1
+            self._incomplete(run_id, cause_of(exc))
+
+    def _snapshot(self, run_id, run, final):
+        """With the run's turn held: take the next sequence, snapshot the record and queue the job. A snapshot that
+        fails marks the evidence incomplete here, before the turn is given up (rule 5: no older job can then claim
+        the run is stored)."""
         with self.lock:
-            run = self.runs.get(run_id)
-            if run is None or run["final"]:      # rule 2: not durable; rule 4: nothing after the final record
+            if run["closed"]:
                 return
             run["sequence"] += 1
-            run["final"] = final
-            stored, pictures = evidence_codec.to_stored(run["record"], run["sequence"], final)   # rule 3
+            sequence, record = run["sequence"], run["record"]
+            if final:
+                run["closed"] = True                          # nothing after final, whether its snapshot works or not
+                run["record"] = None                          # and the record in memory is let go
+        try:
+            stored, pictures = evidence_codec.to_stored(record, sequence, final)   # rule 3; no lock of the module's dictionary held
+        except Exception as exc:  # noqa: BLE001
+            self._incomplete(run_id, cause_of(exc))
+            return
+        with self.lock:
             run["open"] += 1
             self.jobs.put((run_id, stored, pictures))
             if self.thread is None or not self.thread.is_alive():
                 self.thread = threading.Thread(target=self._work, name="evidence-persist", daemon=True)
                 self.thread.start()
 
-    def _incomplete(self, run_id, exc):
-        said = cause_of(exc)
+    def _incomplete(self, run_id, said):
         with self.lock:
             run = self.runs.get(run_id)
             if run is not None and run["state"] != "incomplete":
@@ -112,41 +139,51 @@ class Persister:
     def _work(self):
         while True:
             run_id, stored, pictures = self.jobs.get()
+            run = self.runs[run_id]
+            failed = None
             try:
                 with self.lock:
-                    known = set(self.runs[run_id]["pictures"])
+                    known = set(run["pictures"])
                 for name, data in pictures.items():
                     if name not in known:
                         self.store.put_image(run_id, name, data)
                         with self.lock:
-                            self.runs[run_id]["pictures"].add(name)
-                self.store.write_record(run_id, stored)
-                failed = None
+                            run["pictures"].add(name)
+                answer = self.store.write_record(run_id, stored)
+                if answer != "written":                       # rule 5: superseded, or anything else, is not ours stored
+                    failed = "the store holds another writer's record"
             except Exception as exc:  # noqa: BLE001 - rule 1
-                failed = exc
+                failed = cause_of(exc)
             if failed is not None:
                 self._incomplete(run_id, failed)
             with self.lock:
-                run = self.runs[run_id]
                 run["open"] -= 1
-                if run["final"] and run["open"] == 0 and run["state"] == "saving":
-                    run["state"] = "stored"
+                if failed is None and stored["final"] and run["state"] == "saving":
+                    run["state"] = "stored"                   # rule 5: the store accepted this run's final record
             self.jobs.task_done()
 
     def drain(self, seconds=DRAIN_SECONDS, clock=time.monotonic, sleep=time.sleep):
-        """Wait up to `seconds` for every handed-over save; mark what is left incomplete. Returns how many runs
-        were left with saves still open."""
+        """Wait up to `seconds` for every handed-over save, the wait for this module's lock included. Returns how
+        many runs still had saves open at the end (0: all saved), each marked incomplete unless it already was; None
+        when not even that could be read within the limit."""
         end = clock() + seconds
-        while clock() < end:
-            with self.lock:
-                if not any(run["open"] for run in self.runs.values()):
+        while True:
+            left = end - clock()
+            if not self.lock.acquire(timeout=max(0.0, min(left, 0.05))):
+                if left <= 0:
+                    logger.error("REQ-481 the evidence worker could not be read within %s s at shutdown", seconds)
+                    return None
+                continue
+            try:
+                waiting = [(run_id, run) for run_id, run in self.runs.items() if run is not None and run["open"]]
+                if not waiting:
                     return 0
+                if left <= 0:
+                    for run_id, run in waiting:
+                        if run["state"] != "incomplete":
+                            run["state"], run["cause"] = "incomplete", "not saved before the process stopped"
+                        logger.error("REQ-481 evidence of run %s was not saved before the process stopped", run_id)
+                    return len(waiting)
+            finally:
+                self.lock.release()
             sleep(0.05)
-        left = 0
-        with self.lock:
-            for run_id, run in self.runs.items():
-                if run["open"] and run["state"] != "incomplete":
-                    run["state"], run["cause"] = "incomplete", "not saved before the process stopped"
-                    left += 1
-                    logger.error("REQ-481 evidence of run %s is incomplete: not saved before the process stopped", run_id)
-        return left

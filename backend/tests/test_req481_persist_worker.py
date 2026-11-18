@@ -4,8 +4,11 @@ The worker runs as it is, with its own thread, against a stand-in store that rec
 fails on request. Records are real EvidenceRecords built through the app's own code.
 """
 import base64
+import gc
 import hashlib
 import threading
+import time
+import weakref
 
 import pytest
 
@@ -147,6 +150,7 @@ def test_nothing_is_handed_over_after_the_final_record(worker, store):   # rule 
     worker.final(RUN)
     settle(worker)
     assert store.calls == [("record", RUN, 0, False, 0), ("record", RUN, 1, True, 0)]
+    assert worker.state(RUN) == "stored" and worker.cause(RUN) is None   # the later calls did nothing at all
 
 
 def test_a_picture_is_stored_once_per_run_and_before_the_record_that_names_it(worker, store):
@@ -210,7 +214,7 @@ def test_no_call_raises_even_when_everything_is_broken(store):   # rule 1
         def __getattr__(self, name):
             raise RuntimeError("sentinel-text")
     worker = persist.Persister(store)
-    assert worker.begin(RUN, Broken(), durable=True) is False
+    assert worker.begin(RUN, Broken(), durable=True) is True      # kept: the decision stands, the evidence is incomplete
     worker.step(RUN)
     worker.final(RUN)
     worker.step("never-begun")
@@ -259,3 +263,162 @@ def test_at_shutdown_what_could_not_be_saved_in_time_is_marked_incomplete(worker
 def test_drain_returns_at_once_when_nothing_is_open(worker):
     ticks = iter(range(0, 1000))
     assert worker.drain(20, clock=lambda: next(ticks), sleep=lambda s: pytest.fail("no wait is needed")) == 0
+
+
+# --- more cases ------------------------------------------------------------------------
+
+def test_a_run_decided_not_durable_stays_so_when_begin_is_called_again(worker, store):   # rule 2
+    record = a_record()
+    assert worker.begin(RUN, record, durable=False) is False
+    assert worker.begin(RUN, record, durable=True) is False       # the first decision stands
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert store.calls == [] and worker.state(RUN) is None
+
+
+def test_a_run_decided_durable_stays_so_when_begin_is_called_again_with_no(worker, store):
+    record = a_record()
+    assert worker.begin(RUN, record, durable=True) is True and worker.begin(RUN, record, durable=False) is True
+    settle(worker)
+    assert store.calls == [("record", RUN, 0, False, 0)]
+
+
+def test_record_zero_goes_first_even_when_final_is_called_while_begin_is_still_at_work(worker, store, monkeypatch):   # rule 4
+    real, entered, go_on = persist.evidence_codec.to_stored, threading.Event(), threading.Event()
+
+    def slow(record, sequence, final):
+        if sequence == 0:
+            entered.set()
+            go_on.wait(5)
+        return real(record, sequence, final)
+    monkeypatch.setattr(persist.evidence_codec, "to_stored", slow)
+    record = a_record()
+    record.finalize()
+    beginning = threading.Thread(target=worker.begin, args=(RUN, record, True))
+    beginning.start()
+    assert entered.wait(5)                                         # begin is inside its snapshot of record 0
+    finishing = threading.Thread(target=worker.final, args=(RUN,))
+    finishing.start()
+    time.sleep(0.1)
+    assert store.calls == [] and finishing.is_alive()              # final waits for the run's turn
+    go_on.set()
+    beginning.join(5), finishing.join(5)
+    settle(worker)
+    assert store.calls == [("record", RUN, 0, False, 0), ("record", RUN, 1, True, 0)] and worker.state(RUN) == "stored"
+
+
+def test_a_final_record_the_store_calls_superseded_is_not_stored(worker, store):   # rule 5
+    store.write_record = lambda run_id, stored: store.calls.append(("record", run_id, stored["sequence"])) or "superseded"
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "the store holds another writer's record"
+
+
+def test_with_the_real_store_an_older_stored_record_makes_the_evidence_incomplete(tmp_path):   
+    from backend import evidence_store
+    from backend.tests.test_req481_evidence_store import S3
+    s3 = S3()
+    real = evidence_store.EvidenceStore("evidence", s3)
+    import json
+    s3.objects[f"runs/{RUN}/record.json"] = (json.dumps({"sequence": 5, "final": False}).encode(), '"other"')
+    worker = persist.Persister(real)
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert worker.state(RUN) == "incomplete"
+    assert json.loads(s3.objects[f"runs/{RUN}/record.json"][0]) == {"sequence": 5, "final": False}
+
+
+def test_a_final_snapshot_that_fails_never_lets_an_older_save_claim_stored(worker, store):   # rule 5
+    store.gate = threading.Event()                 # record 0 is queued but the store has not taken it yet
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    record.title = {"a tuple": (1, 2)}             # the final snapshot will be refused
+    worker.final(RUN)
+    assert worker.state(RUN) == "incomplete"       # already, before record 0 lands
+    store.gate.set()
+    settle(worker)
+    assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "ValueError"
+    worker.step(RUN)                               # and nothing more is handed over after final
+    settle(worker)
+    assert [c[2] for c in store.calls if c[0] == "record"] == [0]
+
+
+def test_progress_records_alone_never_read_stored_even_after_final_was_refused(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1)
+    worker.step(RUN)
+    settle(worker)
+    assert worker.state(RUN) == "saving"
+    record.steps[0].tool_args = {"pair": (1, 2)}
+    worker.final(RUN)
+    settle(worker)
+    assert worker.state(RUN) == "incomplete"
+
+
+def test_drain_gives_back_within_its_limit_while_a_snapshot_is_at_work(worker, store, monkeypatch):   # rule 6
+    real, entered, go_on = persist.evidence_codec.to_stored, threading.Event(), threading.Event()
+
+    def slow(record, sequence, final):
+        if sequence == 1:
+            entered.set()
+            go_on.wait(5)
+        return real(record, sequence, final)
+    monkeypatch.setattr(persist.evidence_codec, "to_stored", slow)
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    stepping = threading.Thread(target=worker.step, args=(RUN,))
+    stepping.start()
+    assert entered.wait(5)
+    started = time.monotonic()
+    assert worker.drain(0.05) == 0                 # nothing is open: the snapshot at work holds none of drain's locks
+    assert time.monotonic() - started < 0.5
+    go_on.set()
+    stepping.join(5)
+    settle(worker)
+
+
+def test_drain_gives_back_within_its_limit_even_when_its_own_lock_is_held(worker):   # the lock is inside the budget
+    worker.lock.acquire()
+    try:
+        started = time.monotonic()
+        assert worker.drain(0.1) is None
+        assert time.monotonic() - started < 0.6
+    finally:
+        worker.lock.release()
+
+
+def test_drain_counts_every_run_with_saves_open_also_one_already_incomplete(worker, store):   # rule 6
+    store.gate = threading.Event()
+    other = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"
+    worker.begin(RUN, a_record(), durable=True)
+    worker.begin(other, a_record(other), durable=True)
+    worker._incomplete(RUN, "an earlier failure")
+    assert worker.drain(0.05) == 2
+    assert worker.cause(RUN) == "an earlier failure" and worker.cause(other) == "not saved before the process stopped"
+    store.gate.set()
+    settle(worker)
+
+
+def test_the_record_in_memory_is_let_go_once_final_is_called(worker, store):
+    record = a_record()
+    add_step(record, 1, PNG[0])
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    seen = weakref.ref(record)
+    del record
+    gc.collect()
+    assert seen() is None and worker.state(RUN) == "stored"
