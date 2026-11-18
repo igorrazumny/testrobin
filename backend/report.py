@@ -229,9 +229,16 @@ def counts(record):
     return {w: words.count(w) for w in (PASSED, FAILED, ERROR, INCONCLUSIVE, NOT_RUN)}
 
 
+def of_saved(record):
+    """REQ-481 clauses 6 and 7a: whether this report is made from the steps that were saved of a run that had, or
+    may have had, more: an interrupted run, or one whose saved steps are not all the run counted. Its report-level
+    lines then speak of the saved steps and never of the run as a whole."""
+    return bool(getattr(record, "interrupted", None) or getattr(record, "unsaved_steps", None))
+
+
 def summary_sentence(record):
     c = counts(record)
-    return (f"{len(record.steps)} steps: {c[PASSED]} passed, {c[FAILED]} failed, {c[ERROR]} execution errors, "
+    return (f"{len(record.steps)} {'saved ' if of_saved(record) else ''}steps: {c[PASSED]} passed, {c[FAILED]} failed, {c[ERROR]} execution errors, "
             f"{c[INCONCLUSIVE]} inconclusive, {c[NOT_RUN]} not run. Outcome: {outcome(record)}.")
 
 
@@ -432,10 +439,12 @@ def _first_page(pdf, record, incomplete=False):
     pdf.set_text_color(0, 0, 0)
     pdf.set_font(_F, "", 10)
     exceptions = len(record.steps) - c[PASSED]
-    pdf.cell(0, 6, _s(f"{c[PASSED]} of {len(record.steps)} steps passed; {exceptions} exception"
+    pdf.cell(0, 6, _s(f"{c[PASSED]} of {'the ' if of_saved(record) else ''}{len(record.steps)} "
+                      f"{'saved ' if of_saved(record) else ''}steps passed; {exceptions} exception"
                       f"{'' if exceptions == 1 else 's'}."), new_x="LMARGIN", new_y="NEXT")
-    if not record.steps:
-        pdf.cell(0, 6, "No step was executed: the run ended before its first step.", new_x="LMARGIN", new_y="NEXT")
+    if not record.steps:   # no saved step is not "no executed step" when the record is not the whole run
+        pdf.cell(0, 6, "No step's evidence was saved." if of_saved(record)
+                 else "No step was executed: the run ended before its first step.", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
     # REQ-481 clause 7: one state on the page. A run whose evidence could not all be saved is incomplete,
     # whatever its pictures show; the test's result above is unchanged by it.

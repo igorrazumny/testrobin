@@ -550,3 +550,52 @@ def test_a_count_that_is_not_recorded_or_does_not_agree_is_inconclusive_never_ta
     page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
     assert SAVE_FAILED + " " + words in page and "Outcome: INCONCLUSIVE." in page and "Outcome: PASSED" not in page
     assert "Passed" in page                                                # the saved step keeps its own result
+
+
+# --- A report made from saved steps states nothing about the run as a whole ----------
+NO_OVERALL = "The run's steps are not all accounted for in this evidence, so no overall status is stated here."
+
+
+def test_a_partial_reports_own_lines_speak_of_the_saved_steps_and_state_no_overall_result(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=3)                                   # one passed step saved, three counted
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "INCONCLUSIVE" in page and "Overall status" not in page and "Executed 1 step" not in page
+    assert "1 step saved: 1 passed, 0 failed, 0 errored, 0 skipped. " + NO_OVERALL in page
+    assert "1 of the 1 saved steps passed; 0 exceptions." in page and "1 saved steps: 1 passed" in page
+    assert "1 of 1 steps passed" not in page and "Passed" in page           # the saved step keeps its own result
+
+
+def test_no_saved_step_of_a_run_that_counted_steps_is_not_called_no_executed_step(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=2, saved=())
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert SAVE_FAILED + " 2 of the run's 2 steps were not saved." in page and "Outcome: INCONCLUSIVE." in page
+    assert "No step's evidence was saved." in page and "No step was executed" not in page
+    assert "0 steps saved: 0 passed, 0 failed, 0 errored, 0 skipped. " + NO_OVERALL in page and "Executed 0 step" not in page
+
+
+def test_with_every_counted_step_saved_the_reports_lines_stay_those_of_a_whole_run(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=1)
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Executed 1 step: 1 passed, 0 failed, 0 errored, 0 skipped. Overall status: passed." in page
+    assert "1 of 1 steps passed; 0 exceptions." in page and "saved steps" not in page and NO_OVERALL not in page
+
+
+def test_a_run_that_counted_no_step_and_saved_none_still_reads_as_ended_before_its_first_step(process, client, db, s3, owners):
+    owners("gone")
+    ended_unsaved(process, db, counted=0, saved=())
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "No step was executed: the run ended before its first step." in page and "No step's evidence was saved" not in page
+
+
+def test_an_interrupted_runs_report_counts_what_was_saved_never_what_was_executed(process, client, db, s3):
+    a_saved_run(steps=(), final=False)
+    a_row(db)
+    process()
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
+    assert "Outcome: EXECUTION ERROR." in page and "No step's evidence was saved." in page
+    assert "No step was executed" not in page and "Executed 0 step" not in page
+    assert "0 steps saved: 0 passed, 0 failed, 0 errored, 0 skipped. Overall status: error." in page

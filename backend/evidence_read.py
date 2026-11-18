@@ -321,8 +321,16 @@ def _cut_off(record, row):
     record.finalize()
     record.finished_at = _epoch(row["finished_at"]) or record.finished_at
     record.overall_status, record.interrupted = "error", reason
-    record.execution_summary = f"{reason}. {record._fallback_summary()}"
+    record.execution_summary = f"{reason}. " + _saved_summary(record, "Overall status: error.")
     return record
+
+
+def _saved_summary(record, tail):
+    """The overview of a report made from the saved steps of a run that had, or may have had, more: it counts what
+    was saved and says nothing of what was executed (the record's own fallback says "Executed n steps")."""
+    total, passed, failed, errors, skipped = record._status_counts()
+    return (f"{total} step{'s' if total != 1 else ''} saved: {passed} passed, {failed} failed, {errors} errored, "
+            f"{skipped} skipped. {tail}")
 
 
 def _writer_ended(row):
@@ -364,4 +372,7 @@ def _ended_unsaved(record, row):
         record.unsaved_steps = (None, None)        # how many steps the run had is not recorded: nothing can be said
     elif sum(counts) != len(record.steps):         # fewer stored than counted, or more: the two do not agree
         record.unsaved_steps = (max(sum(counts) - len(record.steps), 0), sum(counts))
+    if getattr(record, "unsaved_steps", None):     # the overview states no result for the run either
+        record.execution_summary = _saved_summary(
+            record, "The run's steps are not all accounted for in this evidence, so no overall status is stated here.")
     return record
