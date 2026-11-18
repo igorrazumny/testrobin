@@ -34,3 +34,4 @@ website/.next/
 
 # REQ-606: generated alongside app.compiled.js at build time
 dashboard/folders.compiled.js
+dashboard/panels.compiled.js
