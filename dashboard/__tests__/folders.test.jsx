@@ -572,6 +572,43 @@ test('a re-read scheduled for a run the listing no longer names is dropped',asyn
   } finally { vi.useRealTimers(); }
 });
 
+// A newer listing supersedes an older read also when both name the SAME run
+async function reopenSameRun(late) {
+  cases[0] = { ...cases[0], latest_run:'run-9' };
+  const first = deferred(); const asked = [];
+  const req = vi.fn((url,opts={}) => {
+    if (url==='/runs/run-9') { asked.push(url); return asked.length===1 ? first.promise
+      : response(200,{ run_id:'run-9', status:'completed', results:[{status:'passed'}], started_at:2000, finished_at:2003 }); }
+    return request(url,opts);
+  });
+  render(<FolderPanel request={req} report={vi.fn()} demo={false} onOpenCase={vi.fn()} onSystems={vi.fn()} outcome={worded}/>);
+  fireEvent.click(await screen.findByRole('button',{name:/^Mixed/}));
+  await screen.findByText('Case one');
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));           // close,
+  fireEvent.click(screen.getByRole('button',{name:/^Mixed/}));           // and open again: a new listing, the same run
+  await screen.findAllByText('Passed');
+  first.done(late);                                                      // only now the first read answers
+  await new Promise(r => setTimeout(r, 20));
+  return asked;
+}
+
+test('an older read of the same run that answers late as running does not undo its completed result or poll again',async()=>{
+  vi.useFakeTimers({ shouldAdvanceTime:true });
+  try {
+    const asked = await reopenSameRun({ ok:true, status:200, json:()=>Promise.resolve({ run_id:'run-9', status:'running', results:[], started_at:2000 }) });
+    expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+    expect(screen.queryByText('Running')).toBeNull();
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(asked.length).toBe(2);                                        // the superseded read schedules nothing
+  } finally { vi.useRealTimers(); }
+});
+
+test('an older read of the same run that fails late does not make its completed result unreadable',async()=>{
+  await reopenSameRun({ ok:false, status:500, json:()=>Promise.resolve({ error:'TestRobin could not read this evidence.' }) });
+  expect(screen.getAllByText('Passed').length).toBeGreaterThan(0);
+  expect(screen.queryByText(/could not be read/)).toBeNull();
+});
+
 test('a test case with no stored run asks for nothing and reads Not run',async()=>{
   const req = vi.fn(request);
   await openMixed({ request:req, outcome:worded });

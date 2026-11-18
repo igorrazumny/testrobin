@@ -169,6 +169,7 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   const [stored, setStored] = React.useState({});  // REQ-481 clause 8: each test case's newest stored run
   const alive = React.useRef(true);
   const wanted = React.useRef({});      // test case id -> the stored run the newest listing names for it (or null)
+  const listed = React.useRef({});      // test case id -> the moment its newest listing was asked for
   const moment = React.useRef(0);       // this page's own order of events: no clock, so no clock can disagree
   const firstSeen = React.useRef({});   // run id -> the moment this visit first knew of that run
   React.useEffect(() => () => { alive.current = false; }, []);
@@ -205,8 +206,10 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
     if (!Array.isArray(data.test_cases)) throw new Error("Test cases could not be loaded.");
     setCasesBy(by => ({ ...by, [id]: data.test_cases }));
     for (const tc of data.test_cases) {
-      const before = wanted.current[tc.id];
-      wanted.current[tc.id] = tc.latest_run || null;   // from here on only this run's answers count for this case
+      if ((listed.current[tc.id] || 0) > asked) continue;   // a listing asked for later already spoke for this case
+      listed.current[tc.id] = asked;                   // from here on only this listing's reads count for this case,
+      const before = wanted.current[tc.id];            // also when it names the same run as the one before it
+      wanted.current[tc.id] = tc.latest_run || null;   // and only this run's answers
       if (before && before !== tc.latest_run) setStored(now => { const next = { ...now }; delete next[tc.id]; return next; });
       readStored(tc, asked);
     }
@@ -214,11 +217,12 @@ function FolderPanel({ request, report, demo, version, sessionless, caseResults,
   // REQ-481 clause 8: the newest stored run of a test case, worded by the report's own rules: the page's runOutcome
   // (dashboard/app.jsx, a global of the page), or `outcome` when given. A run that cannot be read or worded is said
   // to be unreadable, never shown as Not run. An answer, an error or a re-read counts only while the newest listing
-  // still names this very run for the case: whatever belongs to an older listing is dropped (`current`).
+  // still names this very run for the case, and only for the read that listing started: whatever belongs to an
+  // older listing is dropped, also an older read of the same run and its re-reads (`current`).
   function readStored(tc, asked) {
     const id = tc.latest_run;
     if (!id) return;
-    const current = () => alive.current && wanted.current[tc.id] === id;
+    const current = () => alive.current && wanted.current[tc.id] === id && listed.current[tc.id] === asked;
     json("/runs/" + id, { headers: { "X-TestRobin-Background": "1" } }).then(d => {
       if (!current()) return;
       if (d.run_id !== id) throw new Error("not this run");
