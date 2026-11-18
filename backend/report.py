@@ -308,7 +308,7 @@ class TestRobinPDF(FPDF):
 
 
 # REQ-481 clause 7: said on the first page of a report whose run's evidence could not all be saved.
-INCOMPLETE_NOTE = ("Evidence incomplete: TestRobin could not save all of this run's evidence. "
+INCOMPLETE_NOTE = ("Evidence incomplete: a save of this run's evidence failed. "
                    "This report holds what was recorded; steps or pictures may be missing.")
 
 
@@ -423,7 +423,9 @@ def _first_page(pdf, record, incomplete=False):
     if not record.steps:
         pdf.cell(0, 6, "No step was executed: the run ended before its first step.", new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
-    _row(pdf, cw, "Evidence state", evidence_state(record), bold_value=True)
+    # REQ-481 clause 7: one state on the page. A run whose evidence could not all be saved is incomplete,
+    # whatever its pictures show; the test's result above is unchanged by it.
+    _row(pdf, cw, "Evidence state", "incomplete, review required" if incomplete else evidence_state(record), bold_value=True)
     _row(pdf, cw, "Review state", "Review: not recorded in TestRobin")
     pdf.ln(4)
     pdf.set_font(_F, "", 8)

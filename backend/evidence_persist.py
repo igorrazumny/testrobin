@@ -6,7 +6,9 @@ The run's own code calls begin, step and final and goes on at once; the worker t
 
 1. No call raises. Whatever fails while handing over or storing is caught, logged with a cause that is safe to keep
    (an error's type and a service's code), and marks that run's evidence incomplete. Incomplete stays incomplete,
-   and the first cause is the one kept.
+   and the first cause is the one kept. It is kept durably too: every record written after a failed save carries
+   that cause as "incomplete", the final record included, so the report of a run one of whose saves failed says
+   so also when later saves succeeded, and also after a restart (clause 7).
 2. Whether a run is durable is decided by the first begin for it, and that decision is kept, yes or no. A run that
    is not durable (a demo visitor's, REQ-612, or a process without a store) is never handed to the store, whatever
    is called for it later, a second begin included.
@@ -242,6 +244,10 @@ class Persister:
                     with self.lock:
                         run["pictures"].add(name)
                         run["pending"].pop(name, None)
+                with self.lock:                               # rule 1, kept where a restart can read it: a record
+                    said = run["cause"] if run["state"] == "incomplete" else None   # written after a failed save says so
+                if said is not None:
+                    stored = dict(stored, incomplete=said)
                 answer = self.store.write_record(run_id, stored)
                 if answer != "written":                       # rule 5: superseded, or anything else, is not ours stored
                     failed = "the store holds another writer's record"

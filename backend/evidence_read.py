@@ -6,7 +6,8 @@ backend/routes/evidence.py ask here once they do not find the run in memory. The
 
 - "stored"       the record was read and rebuilt (backend/evidence_codec.py), with every picture it names, or
                  with the ones that could not be had named in `missing`. `final` says whether it is the run's
-                 final record.
+                 final record, and `incomplete` carries the cause when a save of the run had failed before
+                 this record was written (the worker's mark, backend/evidence_persist.py rule 1).
 - "not-saved"    the store says there is no record, and the database's row for the run carries the mark
                  "durable-v1": the run's evidence was meant to be kept and is not there.
 - "before"       the store has no record and the row carries no mark: a run from before TestRobin kept evidence
@@ -23,9 +24,10 @@ report() gives the run's report as it is stored, or makes it once and publishes 
 the same bytes (clause 2), and only what is stored is ever given out (plan item 4):
 
 - from the stored final record, when it is report-ready and every picture it names is there;
-- with the note that the evidence is incomplete (clause 7), from the stored final record when a picture is gone,
-  or, for a run still in this process's memory whose saves have all ended, from the live record when the store
-  does not hold its final record: what was not saved by then will not be;
+- with the note that the evidence is incomplete (clause 7): from the stored final record when a picture is gone
+  or the record carries the worker's mark that a save had failed (also when later saves succeeded); or, for a run
+  still in this process's memory whose saves have all ended, from the live record when the store does not hold
+  its final record: what was not saved by then will not be;
 - not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
   that means is decided elsewhere (plan item 7).
 """
@@ -45,9 +47,9 @@ class Found:
     """One answer: state, and for "stored" the record, what is missing and whether it is final; for "pdf" the
     bytes in `data`; for "unavailable" the cause."""
 
-    def __init__(self, state, record=None, missing=(), final=False, data=None, cause=None):
+    def __init__(self, state, record=None, missing=(), final=False, data=None, cause=None, incomplete=None):
         self.state, self.record, self.missing, self.final = state, record, list(missing), final
-        self.data, self.cause = data, cause
+        self.data, self.cause, self.incomplete = data, cause, incomplete
 
     def __repr__(self):
         return f"Found({self.state!r}{', ' + str(self.cause) if self.cause else ''})"
@@ -108,7 +110,8 @@ def find(run_id):
             return _unavailable(run_id, f"a picture could not be read ({exc})")
         except ValueError as exc:
             return _unavailable(run_id, f"the stored record cannot be used ({exc})")
-        found = Found("stored", record, missing, final=read.data.get("final") is True)
+        found = Found("stored", record, missing, final=read.data.get("final") is True,
+                      incomplete=read.data.get("incomplete") or None)
         if found.final:
             with _lock:
                 _kept[run_id] = found
@@ -126,7 +129,8 @@ def find(run_id):
 
 def report(run_id, render, live=None):
     """The run's report: "pdf" with the stored bytes; "pending" when there is nothing yet to make it from;
-    "saving" when it was made and could not be stored; or one of find()'s answers. `live` is the run's own
+    "saving" when it was made and could not be stored (only then: a store that cannot be read is "unavailable",
+    for a run in memory as for any other); or one of find()'s answers. `live` is the run's own
     record when the run is in memory, report-ready, and every save of it has ended. `render(record, incomplete)`
     makes the PDF; what it raises is the caller's."""
     store = evidence_persist.shared().store
@@ -147,12 +151,11 @@ def report(run_id, render, live=None):
     if found.state == "unavailable":
         return found
     whole = found.state == "stored" and found.final and found.record.report_ready()
-    if whole and not found.missing:
-        record, incomplete = found.record, False
+    if whole:   # incomplete when a picture is gone, or a save of the run had failed, whatever succeeded afterwards
+        marked = live is not None and evidence_persist.shared().state(run_id) == "incomplete"
+        record, incomplete = found.record, bool(found.missing or found.incomplete or marked)
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
-    elif whole:
-        record, incomplete = found.record, True
     else:
         return Found("pending") if found.state == "stored" else found
     pdf = render(record, incomplete)

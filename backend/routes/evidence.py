@@ -65,9 +65,9 @@ def _stored_report(run_id, live=None):
         return JSONResponse(status_code=500, content={"error": f"PDF generation failed: {e}"})
     if found.state == "pdf":
         return _pdf(run_id, found.data)
-    if found.state == "unavailable" and live is None:
+    if found.state == "unavailable":   # the store or the database could not be read: the same answer for every run
         return _unavailable()
-    if found.state in ("saving", "unavailable"):   # for a run still here, storage trouble is a wait, not an error
+    if found.state == "saving":        # made, and not stored yet: nothing unstored is given out
         return JSONResponse(status_code=202, headers={"Retry-After": "60"},
                             content={"status": "saving", "message": "The report is being saved; try again in a minute.",
                                      "retry_after_s": 60})
