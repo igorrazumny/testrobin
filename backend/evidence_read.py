@@ -28,8 +28,11 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
   or the record carries the worker's mark that a save had failed (also when later saves succeeded); or, for a run
   still in this process's memory whose saves have all ended, from the live record when the store does not hold
   its final record: what was not saved by then will not be;
-- not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
-  that means is decided elsewhere (plan item 7).
+- from a stored record that is not final and whose run is not in memory, only once the run's row says the run
+  was interrupted (backend/run_sweep.py wrote that on evidence of its owner's end): then from a settled copy of
+  that record, as an execution error with the note that TestRobin stopped during the run (clause 6). The stored
+  record itself is never rewritten. Until the row says so the report waits ("pending"); a row that ended some
+  other way with no final record stored waits too, and what its report should say is still open.
 
 run() gives what the run page reads (the shape of backend/orchestrator.py's ExecutionRun.to_dict) for a run that
 is not in memory (plan item 8). The row decides the status: "running" until its owner ends it or the sweep marks
@@ -164,8 +167,16 @@ def report(run_id, render, live=None):
         record, incomplete = found.record, bool(found.missing or found.incomplete or marked)
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
+    elif found.state != "stored":
+        return found
     else:
-        return Found("pending") if found.state == "stored" else found
+        try:
+            row = row_of(run_id)
+        except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
+            return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
+        if row is None or row["summary"].get("interrupted") is not True or row["status"] == "running":
+            return Found("pending")
+        record, incomplete = _cut_off(found.record, row), True
     pdf = render(record, incomplete)
     try:
         return Found("pdf", data=store.publish_report(run_id, pdf))
@@ -244,3 +255,14 @@ def run(run_id):
         "next_check_at": None, "app_id": row["app_id"] or "", "title": record.title if record is not None else "",
         "results": results, "warnings": [], "headless": record is not None and record.mode == "headless",
         "summary": summary})
+
+
+def _cut_off(record, row):
+    """The copy the report of an interrupted run is made from: the stored record as it was, ended at the moment
+    the row was marked, as an execution error. `record` is this call's own rebuild, never the stored one."""
+    reason = row["summary"].get("status_message") or "TestRobin stopped during the run"
+    record.finalize()
+    record.finished_at = _epoch(row["finished_at"]) or record.finished_at
+    record.overall_status, record.interrupted = "error", reason
+    record.execution_summary = f"{reason}. {record._fallback_summary()}"
+    return record

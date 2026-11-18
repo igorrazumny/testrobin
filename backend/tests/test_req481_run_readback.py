@@ -16,7 +16,7 @@ from backend.evidence import EvidenceRecord
 from backend.orchestrator import ExecutionRun, active_runs
 from backend.routes import evidence as routes
 from backend.tests.test_req481_evidence_store import S3
-from backend.tests.test_req481_read_path import PICTURES, url
+from backend.tests.test_req481_read_path import PICTURES, pdf_text, url
 
 RUN = "3f0c2d1e-5a6b-4c7d-8e9f-0a1b2c3d4e5f"
 OWNER = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/0123456789abcdef0123456789abcdef#start-1"
@@ -210,3 +210,60 @@ def test_a_process_that_keeps_nothing_still_reads_the_row(process, client, db, m
     monkeypatch.setattr(persist, "_shared", persist.Persister(None))
     a_row(db, "completed", {"total": 1}, mark=None)
     assert client.get(f"/runs/{RUN}").json()["status"] == "completed"
+
+
+# --- the report of a run that was cut off (clause 6) ---------------------------------------------------------------------
+def cut_off(process, db):
+    a_saved_run(steps=(("passed", ""),), final=False)
+    a_row(db)
+    process()
+
+
+def test_the_report_of_a_cut_off_run_waits_until_the_run_is_marked_interrupted(process, client, db, s3):
+    cut_off(process, db)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects      # still running, as far as anyone knows
+
+
+def test_once_marked_its_report_is_an_execution_error_that_says_testrobin_stopped(process, client, db, s3):
+    cut_off(process, db)
+    stored = s3.objects[f"runs/{RUN}/record.json"]
+    assert run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5)) is True
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200 and r.headers["content-type"] == "application/pdf"
+    page = " ".join(pdf_text(r.content).split())
+    assert "Evidence incomplete: TestRobin stopped during the run. This report holds the steps saved before it stopped." in page
+    assert "EXECUTION ERROR" in page and "Outcome: EXECUTION ERROR." in page and "PASSED" not in page.replace("1 passed", "")
+    assert "Evidence state incomplete, review required" in page and "Evidence state complete" not in page
+    assert "a save of this run's evidence failed" not in page                          # the other note is not this run's
+    assert "step 1" in page                                                            # the step saved before the stop remains
+    assert r.content == s3.objects[f"runs/{RUN}/report.pdf"][0]                        # published once,
+    assert s3.objects[f"runs/{RUN}/record.json"] == stored                             # from a copy: the record is as it was
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content                          # and the same document for good
+    assert client.get(f"/evidence/{RUN}").json()["steps"][0]["step_number"] == 1
+
+
+def test_a_cut_off_runs_report_is_unavailable_while_the_database_cannot_be_asked(process, client, db, s3):
+    cut_off(process, db)
+    run_sweep.interrupt(db, RUN, OWNER, T0 + timedelta(minutes=5))
+    db.down()
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_run_that_ended_some_other_way_with_no_final_record_stored_still_waits(process, client, db, s3):
+    """Open: what such a report should say is not decided, so none is made."""
+    a_saved_run(steps=(("passed", ""),), final=False)
+    a_row(db, "completed", {"passed": 2, "failed": 0, "skipped": 0, "errors": 0, "total": 2})
+    process()
+    assert client.get(f"/reports/{RUN}").status_code == 202 and f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_only_a_record_marked_interrupted_changes_the_reports_outcome():
+    from backend.report import outcome
+    record = EvidenceRecord(RUN, "A run", "api")
+    record.add_step_evidence({"step_number": 1, "intent": "x"}, {"status": "passed"})
+    assert outcome(record) == "PASSED"
+    record.interrupted = "TestRobin stopped during the run"
+    assert outcome(record) == "EXECUTION ERROR"
