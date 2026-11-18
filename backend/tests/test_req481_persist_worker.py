@@ -75,6 +75,22 @@ def settle(worker):
     assert worker.drain(5) == 0
 
 
+@pytest.fixture
+def logged():
+    """What the app's logger wrote, read with a handler of its own (that logger does not pass its lines on once the
+    app has been imported, so pytest's own capture then sees nothing)."""
+    import logging
+    lines = []
+
+    class Keep(logging.Handler):
+        def emit(self, entry):
+            lines.append(entry.getMessage())
+    log, handler = logging.getLogger("testrobin"), Keep()
+    log.addHandler(handler)
+    yield lines
+    log.removeHandler(handler)
+
+
 def test_a_durable_run_is_saved_in_order_record_zero_each_step_then_the_final_record(worker, store):
     record = a_record()
     assert worker.begin(RUN, record, durable=True) is True
@@ -166,7 +182,7 @@ def test_a_picture_is_stored_once_per_run_and_before_the_record_that_names_it(wo
 
 
 @pytest.mark.parametrize("what", ["image", "record"])
-def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker, store, what, caplog):   # rule 1, clause 7
+def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker, store, what, logged):   # rule 1, clause 7
     record = a_record()
     worker.begin(RUN, record, durable=True)
     settle(worker)
@@ -179,7 +195,7 @@ def test_a_save_that_fails_marks_the_evidence_incomplete_and_nothing_else(worker
     assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "Refused (SlowDown)"
     assert record.overall_status != "pending" and len(record.steps) == 1     # the run and its record are untouched
     assert store.calls[-1] == ("record", RUN, 2, True, 1)                    # later saves are still tried
-    assert "sentinel-text" not in caplog.text and "incomplete" in caplog.text
+    assert "sentinel-text" not in "\n".join(logged) and any("incomplete" in line for line in logged)
 
 
 def test_incomplete_stays_incomplete(worker, store):
@@ -498,3 +514,79 @@ def test_a_worker_thread_that_cannot_be_started_queues_nothing_and_the_counts_st
         assert worker.runs[RUN]["open"] == 0 and worker.jobs.unfinished_tasks == 0
     assert worker.drain(0.05) == 0 and worker.state(RUN) == "incomplete"
     assert store.calls == [("record", RUN, 1, True, 0)]
+
+
+# --- rule 7: a picture's bytes are held once per run, however many saves wait ----------------------------------------
+def held(worker, run_id=RUN):
+    """Every bytes object the worker holds for a run: in its waiting saves and beside them."""
+    in_jobs = [value for job in list(worker.jobs.queue) for part in job[1:]
+               for value in (part.values() if isinstance(part, dict) else part) if isinstance(value, bytes)]
+    return in_jobs + list(worker.runs[run_id]["pending"].values())
+
+
+def test_waiting_saves_hold_each_picture_once_not_once_per_step(worker, store):
+    store.gate = threading.Event()   # the store does not answer: every save after the first waits
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    big = [bytes([n]) * 50_000 for n in range(1, 13)]
+    for number, picture in enumerate(big, start=1):
+        add_step(record, number, picture)
+        worker.step(RUN)             # this save's record names every picture so far
+    assert sorted(held(worker)) == sorted(big)            # 12 pictures held, not 1 + 2 + ... + 12
+    store.gate.set()
+    settle(worker)
+    assert [c[2] for c in store.calls if c[0] == "image"] == [hashlib.sha256(p).hexdigest() for p in big]
+    assert held(worker) == []                              # each is let go once the store has it
+    add_step(record, 13, big[0])
+    worker.step(RUN)                                       # names twelve stored pictures again
+    settle(worker)
+    assert held(worker) == []                              # a picture the store has is not held a second time
+
+
+def test_a_picture_the_store_refused_is_tried_again_by_the_next_save_and_named_only_once_stored(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    store.fail["image"] = Refused("SlowDown")
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    settle(worker)
+    assert ("record", RUN, 1, False, 1) not in store.calls and held(worker) == [PNG[0]]   # kept for the next try
+    add_step(record, 2, PNG[1])
+    worker.step(RUN)
+    settle(worker)
+    assert store.calls[-3:] == [("image", RUN, SHA[0]), ("image", RUN, SHA[1]), ("record", RUN, 2, False, 2)]
+    assert held(worker) == [] and worker.state(RUN) == "incomplete"   # a later success does not undo the failure
+
+
+@pytest.mark.parametrize("ending", ["stored", "final refused by the store", "final snapshot refused"])
+def test_nothing_is_held_for_a_run_once_its_saves_have_ended(worker, store, monkeypatch, ending):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    store.fail["image"] = Refused("SlowDown")   # so a picture is still held when the run ends
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    settle(worker)
+    assert held(worker) == [PNG[0]]
+    if ending == "stored":
+        pass
+    elif ending == "final refused by the store":
+        store.fail["image"] = Refused("AccessDenied")
+    else:
+        monkeypatch.setattr(persist.evidence_codec, "to_stored", lambda *a, **k: (_ for _ in ()).throw(ValueError("no")))
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert held(worker) == []
+    assert worker.state(RUN) == "incomplete"    # the refused picture of step 1 keeps it so in every ending
+
+
+def test_a_run_that_is_not_closed_keeps_what_the_store_has_not_taken(worker, store):
+    store.fail["image"] = Refused("SlowDown")
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    settle(worker)                               # nothing open, but the run can still hand over: not let go
+    assert held(worker) == [PNG[0]]
