@@ -413,30 +413,6 @@ def test_what_the_store_holds_of_a_runs_end(monkeypatch):
 ARN = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "a" * 32
 
 
-def test_a_task_name_that_could_not_be_read_is_tried_again_and_its_runs_are_handed_to_it(monkeypatch, db, logged):
-    monkeypatch.setattr(sweep, "_shared", None)
-    tries, made = [], []
-
-    def read_arn():
-        tries.append(1)
-        if len(tries) < 3:
-            raise ValueError("no task named")
-        return ARN
-    k = sweep.shared(sessions=Sessions(db), read_arn=read_arn, ecs_client=lambda: made.append(1) or "an ECS client")
-    stand_in = k.owner
-    assert stand_in.startswith("unreadable-") and made == []
-    db.add(sweep.claim(Run(id="mine", org_id="o", status="running", created_at=at(0)), k.owner)); db.commit()
-    a_run(db, "theirs", owner=THEM)
-    k.once()                                                               # still unreadable: nothing changes
-    assert k.owner == stand_in and read(db, "mine")[1] == stand_in and len(tries) == 2
-    k.once()
-    assert k.owner == ARN + "#" + run_owner.START_ID and read(db, "mine")[1] == k.owner and read(db, "theirs")[1] == THEM
-    assert k.owners.me == ARN and k.owners.ecs == "an ECS client" and made == [1]
-    k.once()
-    assert len(tries) == 3 and made == [1]                                 # known now: asked no more
-    monkeypatch.setattr(sweep, "_shared", None)
-
-
 def test_an_ecs_client_that_could_not_be_made_is_tried_again(monkeypatch, db):
     monkeypatch.setattr(sweep, "_shared", None)
     tries = []
@@ -478,79 +454,6 @@ def test_a_run_the_keeper_finds_taken_is_lost_for_good(monkeypatch, db):
     assert sweep.lost("r1") is True and sweep.lost("r2") is False
     monkeypatch.setattr(sweep, "_shared", None)
     assert sweep.lost("r1") is False                                       # a process without a keeper lost nothing
-
-
-# --- The change of name is safe for a run claimed while it happens -----------------
-def learning(monkeypatch, db, taken=None):
-    """A keeper that could not read its task's name at first and can from the next round on."""
-    monkeypatch.setattr(sweep, "_shared", None)
-    state = {"known": False}
-
-    def read_arn():
-        if not state["known"]:
-            raise ValueError("no task named")
-        return ARN
-    k = sweep.shared(sessions=Sessions(db), taken=taken, read_arn=read_arn, ecs_client=lambda: "an ECS client")
-    stand_in = k.owner
-    state["known"] = True
-    return k, stand_in
-
-
-def test_a_run_claimed_under_the_old_name_while_the_name_changes_stays_this_processs(monkeypatch, db):
-    told = []
-    k, stand_in = learning(monkeypatch, db, taken=told.append)
-    plain = sweep.adopt
-
-    def adopt_then_a_request_lands(session, old, new):
-        done = plain(session, old, new)
-        if not session.query(Run).filter(Run.id == "late").count():      # a request that read the owner a moment ago
-            session.add(sweep.claim(Run(id="late", org_id="o", status="running", created_at=at(0)), stand_in, at(-900)))
-            session.commit()
-            k.watch("late")
-        return done
-    monkeypatch.setattr(sweep, "adopt", adopt_then_a_request_lands)
-    k.once()
-    status, owner, _, heartbeat, _ = read(db, "late")
-    assert k.owner.startswith(ARN) and k.names == {k.owner, stand_in}
-    assert status == "running" and owner == stand_in                       # still under the old name for this round,
-    assert heartbeat is not None and heartbeat.replace(tzinfo=timezone.utc) > at(0)   # heartbeaten all the same,
-    assert told == [] and not sweep.lost("late") and "late" in k.watched   # and not taken for another's
-    k.once()
-    assert read(db, "late")[1] == k.owner and told == [] and not sweep.lost("late")    # the next round hands it over
-    monkeypatch.setattr(sweep, "_shared", None)
-
-
-def test_a_run_still_under_the_old_name_is_ended_by_its_own_process_and_never_swept_by_it(monkeypatch, db):
-    k, stand_in = learning(monkeypatch, db)
-    k._identity(db)                                                        # the name is known; nothing was there to hand over
-    db.add(sweep.claim(Run(id="late", org_id="o", status="running", created_at=at(0)), stand_in, at(-900))); db.commit()
-    assert sweep.suspects(db, k.names, at(0)) == []                        # stale as it is, it is this process's own
-    assert sweep.still_running(db, k.names) == {"late"}
-    assert sweep.finish(db, "late", k.names, "completed", {"passed": 1}) is True
-    assert read(db, "late")[0] == "completed"
-    assert sweep.finish(db, "other", k.names, "completed", {}) is False
-    monkeypatch.setattr(sweep, "_shared", None)
-
-
-def test_rows_finished_under_the_stand_in_are_handed_to_the_real_name_too(monkeypatch, db):
-    monkeypatch.setattr(sweep, "_shared", None)
-    state = {"known": False}
-
-    def read_arn():
-        if not state["known"]:
-            raise ValueError("no task named")
-        return ARN
-    k = sweep.shared(sessions=Sessions(db), read_arn=read_arn, ecs_client=lambda: "an ECS client")
-    stand_in = k.owner
-    for run_id, status in (("done", "completed"), ("cut", "failed"), ("going", "running")):
-        db.add(sweep.claim(Run(id=run_id, org_id="o", status=status, created_at=at(0)), stand_in))
-    a_run(db, "theirs", owner=THEM, status="completed")
-    db.commit()
-    state["known"] = True
-    k.once()
-    assert {read(db, r)[1] for r in ("done", "cut", "going")} == {k.owner} and k.owner.startswith(ARN)
-    assert read(db, "theirs")[1] == THEM and [read(db, r)[0] for r in ("done", "cut", "going")] == ["completed", "failed", "running"]
-    monkeypatch.setattr(sweep, "_shared", None)
 
 
 # --- Taken is read from the run's row and from nowhere else (rule 7) ---------------
@@ -610,33 +513,4 @@ def test_a_watched_run_whose_row_is_not_there_yet_is_not_called_taken(monkeypatc
     k.watch("not-inserted-yet")
     k.once()
     assert told == [] and not sweep.lost("not-inserted-yet") and "not-inserted-yet" in k.watched
-    monkeypatch.setattr(sweep, "_shared", None)
-
-
-def test_the_real_end_of_a_run_survives_the_keepers_change_of_name_in_between(monkeypatch, db):   # through main
-    from backend import main as m, evidence_persist as persist
-    import backend.audit as audit
-    import backend.db as dbm
-    k, stand_in = learning(monkeypatch, db)
-    db.add(sweep.claim(Run(id="mine", org_id="o", status="running", created_at=at(0)), stand_in)); db.commit()
-    k.watch("mine")
-    monkeypatch.setattr(dbm, "use_db", lambda: True)
-    monkeypatch.setattr(dbm, "get_db", lambda: iter([_Open(db)]))
-    audited, abandoned = [], []
-    monkeypatch.setattr(audit, "log_action", lambda *a, **kw: audited.append(a[3]))
-    monkeypatch.setattr(persist.shared(), "abandon", lambda run_id, *a: abandoned.append(run_id))
-    plain = sweep.finish
-    state = {"first": True}
-
-    def the_keeper_learns_its_name_first(session, run_id, owner, status, summary, at=None):
-        if state.pop("first", None):                    # main has captured its names; now the keeper's round runs
-            k.once()
-        return plain(session, run_id, owner, status, summary, at)
-    monkeypatch.setattr(sweep, "finish", the_keeper_learns_its_name_first)
-    run = m.ExecutionRun("mine", "s", [])
-    run.ensure_terminal()
-    m._mirror_run_status_to_db(run, "mine")
-    status, owner, _, _, _ = read(db, "mine")
-    assert status == run.status.value and owner == k.owner and k.owner.startswith(ARN)
-    assert not sweep.lost("mine") and abandoned == [] and audited == ["complete_run"]
     monkeypatch.setattr(sweep, "_shared", None)

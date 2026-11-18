@@ -130,9 +130,11 @@ class FolderRunRequest(BaseModel):
 
 @router.post("/folders/{folder_id}/run")
 async def run_folder(folder_id: str, req: FolderRunRequest, authorization: str = Header(None)):
-    from backend import folder_runs
+    from backend import folder_runs, run_sweep
     with folders.organization_db(authorization) as (db, user):
         selection = folders.snapshot(db, user.org_id, folder_id)
+    if (refused := await run_sweep.refusal()) is not None:  # REQ-481 clause 6a: a suite is not started case by case into refusals
+        return refused
     return folder_runs.start(folder_id, user, selection, authorization, req.headless, req.session_id)
 
 

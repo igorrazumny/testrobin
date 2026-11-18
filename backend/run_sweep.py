@@ -29,15 +29,15 @@ that; backend/main.py claims and ends runs through it and backend/serve.py start
    the names as they are now and calls the run taken only when the row says so; the keeper's fence asks the row
    of each watched run and marks it lost only if it is still watched at that very moment (the owner unwatches
    its run before it writes the end). A row that is not there, or cannot be read, decides nothing.
-8. Not knowing who this process is, or having no ECS client, is never settled for good by one failed try. Until
-   the task's name is read, runs are claimed under a stand-in name nobody else has; every round tries again. Once
-   the name is known, new runs are claimed under it, and the stand-in stays this process's name too, for good:
-   the heartbeat, the watch and the owner's own end hold for a run under either name, so a run claimed in the
-   very moment of the change is never taken for another's. Every round hands the rows still under the stand-in,
-   finished ones included, to the real name (an update of `owner` only), so that later nobody has to judge an
-   owner that names no task. A process that ends before it learns its name leaves its rows under the stand-in:
-   nobody may call that owner gone, and they wait for the alert the plan gives such runs. The ECS client is
-   tried again every round too.
+8. Not knowing who this process is, or having no ECS client, is never settled for good by one failed try: the
+   keeper tries again every round, and so does every request to start a run. **Clause 6a: in ECS no run is started
+   by a process that has not established its own task's name.** refusal() is asked on every path that admits a
+   run (backend/main.py start_run, which the suite runs and the agent runs go through, start-batch and parallel;
+   backend/routes/folders.py for a suite run as a whole) before any browser work and before any row: it tries the
+   name for a short bounded time and otherwise gives the answer to send, a 500 with Retry-After 60 (never 502 to
+   504, which REQ-594's edge reads as waking). So a run's row is only ever claimed under the task's real name: no
+   stand-in name is claimed under, and there is nothing to hand over later. Until the name is known the keeper
+   carries a placeholder that no row bears. Outside ECS the name is "local" at once and nothing is refused.
 
 An interrupted run reads as REQ-485's crash-terminal status, "failed", with the message MESSAGE: an execution
 error, not a test result.
@@ -46,8 +46,8 @@ Keeper is the process's side: one thread that beats every BEAT_S seconds and swe
 at once. It also tells the app when a run it is watching no longer reads running under this process's name
 (rule 4), so the app can stop that run. Whatever fails in a round is logged by its type and the next round runs
 all the same. shared() makes the process's keeper from its surroundings: in ECS the task's own ARN and an ECS
-client; outside ECS the owner reads "local"; in ECS with a task that cannot be read, a name nobody else has, so
-that nothing is ever judged by a guess.
+client; outside ECS the owner reads "local"; in ECS with a task that cannot be read yet, a placeholder no row
+bears (rule 8), so that nothing is ever judged, or claimed, by a guess.
 """
 import logging
 import threading
@@ -78,7 +78,7 @@ def claim(row, owner, at=None):
 
 
 def _names(owner):
-    """One owner's name, or the several names of one process (rule 8), as a list."""
+    """One owner's name, or a set of names, as a list."""
     return [owner] if isinstance(owner, str) else sorted(owner)
 
 
@@ -116,14 +116,6 @@ def finish(db, run_id, owner, status, summary, at=None):
                       .values(status=status, finished_at=at or _now(), result_summary=summary))
     db.commit()
     return done.rowcount == 1
-
-
-def adopt(db, stand_in, owner):
-    """Rule 8: every row claimed under the stand-in name, running or finished, is this owner's. Touches `owner`
-    only."""
-    done = db.execute(update(Run).where(Run.owner == stand_in).values(owner=owner))
-    db.commit()
-    return done.rowcount
 
 
 def stored_end(run_id):
@@ -214,13 +206,33 @@ class Keeper:
         self.watched, self.lock, self.swept_at, self.thread = set(), threading.Lock(), None, None
         self.ended = ended                 # rule 6: stored_end, or None where nothing is kept
         self.lost = set()                  # rule 7: runs taken from this process
-        self.aliases = set()               # rule 8: the stand-in name this process claimed under before it knew its own
         self.read_arn, self.make_ecs = read_arn, make_ecs   # rule 8: what is still to be found out, else None
+        self.naming = threading.Lock()     # one try at the name at a time
 
     @property
     def names(self):
-        """Every name a run of this process may carry (rule 8)."""
-        return {self.owner} | self.aliases
+        """The name a run of this process carries: one, since no run is claimed before it is established (rule 8)."""
+        return {self.owner}
+
+    def identify(self):
+        """Rule 8: whether this process's name is established (outside ECS: always). While it is not, one more try
+        at it. Never raises: a failed try is logged by its type and the next asker tries again."""
+        if self.read_arn is None:
+            return True
+        with self.naming:
+            if self.read_arn is None:
+                return True
+            try:
+                arn = self.read_arn()
+            except Exception as exc:  # noqa: BLE001 - not known yet; nothing is guessed
+                logger.error("REQ-481 this task's own name could not be read (%s)", type(exc).__name__)
+                return False
+            if arn is None:
+                self.make_ecs = None                   # not in ECS after all: no client is needed
+            # the name first, and only then "established": whoever reads read_arn as None finds the real owner
+            self.owner, self.owners.me, self.read_arn = run_owner.owner_of(arn), arn, None
+            logger.info("REQ-481 this task's name is known now; runs can be started")
+            return True
 
     def lose(self, run_id):
         """Rule 7: the run is no longer this process's; nothing more of it is written here."""
@@ -228,20 +240,10 @@ class Keeper:
             self.watched.discard(run_id)
             self.lost.add(run_id)
 
-    def _identity(self, db):
+    def _identity(self):
         """Rule 8: one more try at this task's name and at the ECS client, while either is missing."""
-        if self.read_arn is not None:
-            arn = self.read_arn()                      # raises again: the next round tries again
-            named = run_owner.owner_of(arn)
-            self.aliases.add(self.owner)               # first: the old name stays ours, whatever is claimed meanwhile
-            self.owner, self.owners.me, self.read_arn = named, arn, None
-            logger.info("REQ-481 this task's name is known now; new runs are claimed under it")
-            if arn is None:
-                self.make_ecs = None                   # not in ECS after all: no client is needed
-        for stand_in in sorted(self.aliases):          # every round: also a run claimed under it a moment ago
-            adopt(db, stand_in, self.owner)
-        if self.read_arn is None and self.make_ecs is not None and self.owners.ecs is None:
-            self.owners.ecs = self.make_ecs()
+        if self.identify() and self.make_ecs is not None and self.owners.ecs is None:
+            self.owners.ecs = self.make_ecs()          # raises again: the next round tries again
             self.make_ecs = None
 
     def watch(self, run_id):
@@ -260,7 +262,7 @@ class Keeper:
             logger.error("REQ-481 the keeper could not reach the database (%s)", type(exc).__name__)
             return
         try:
-            self._step("identity", lambda: self._identity(db))
+            self._step("identity", self._identity)
             self._step("heartbeat", lambda: beat(db, self.names))
             self._step("watched runs", lambda: self._fence(db))
             now = self.clock()
@@ -327,8 +329,8 @@ def shared(sessions=None, taken=None, read_arn=run_owner.read_task_arn, ecs_clie
             try:
                 arn = read_arn()
             except Exception as exc:  # noqa: BLE001 - in ECS and unable to tell which task: no guess, and rule 8
-                logger.error("REQ-481 this task's own name could not be read (%s); the keeper tries again every round", type(exc).__name__)
-                arn, again = "unreadable-" + run_owner.START_ID, read_arn
+                logger.error("REQ-481 this task's own name could not be read (%s); no run is started until it is", type(exc).__name__)
+                arn, again = "unreadable-" + run_owner.START_ID, read_arn   # a placeholder: no row is claimed under it
             if arn is not None and again is None:
                 try:
                     ecs = make()
@@ -346,6 +348,28 @@ def _ecs():
     import boto3
     from botocore.config import Config
     return boto3.client("ecs", config=Config(connect_timeout=3, read_timeout=10, retries={"total_max_attempts": 2}))
+
+
+IDENTITY_WAIT_S = 3.0     # how long a request to start a run waits for the task's name, beyond one try's own time
+UNAVAILABLE = "TestRobin is starting and cannot run tests yet. Try again in a minute."
+
+
+IDENTITY_PAUSE_S = 0.5
+
+
+async def refusal(wait_s=None, pause=None):
+    """Clause 6a (rule 8): None when this process may start a run; else the answer to give instead, after trying
+    for the task's name for a short bounded time. Called before any browser work and before any row, so a refused
+    request leaves nothing behind and trying again makes one run, not two."""
+    import asyncio
+    from fastapi.responses import JSONResponse
+    keeper, until = shared(), time.monotonic() + (IDENTITY_WAIT_S if wait_s is None else wait_s)
+    while not await asyncio.to_thread(keeper.identify):
+        if time.monotonic() >= until:
+            return JSONResponse(status_code=500, headers={"Retry-After": "60"},
+                                content={"error": UNAVAILABLE, "retry": True})
+        await asyncio.sleep(IDENTITY_PAUSE_S if pause is None else pause)
+    return None
 
 
 def lost(run_id):
