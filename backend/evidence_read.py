@@ -42,8 +42,13 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
 - from a stored record that is not final and whose run is not in memory, only once the run's row says the run
   was interrupted (backend/run_sweep.py wrote that on evidence of its owner's end): then from a settled copy of
   that record, as an execution error with the note that TestRobin stopped during the run (clause 6). The stored
-  record itself is never rewritten. Until the row says so the report waits ("pending"); a row that ended some
-  other way with no final record stored waits too, and what its report should say is still open.
+  record itself is never rewritten. Until the row says so the report waits ("pending"). A row that ended as
+  completed or aborted gets clause 7a's report, and one its own process wrote as failed gets the interrupted
+  report too (clause 7c), each only once that process is confirmed gone.
+
+state() gives the evidence state the page shows (clause 7b), by these same rules and from the store, so the page
+and the report never disagree. One difference is known: it asks for no picture, so a picture that vanished from
+under a sealed run shows only in the report.
 
 run() gives what the run page reads (the shape of backend/orchestrator.py's ExecutionRun.to_dict) for a run that
 is not in memory (plan item 8). The row decides the status: "running" until its owner ends it or the sweep marks
@@ -220,6 +225,8 @@ def report(run_id, render, live=None):
         else:
             try:
                 record = _ended_unsaved(found.record, row)
+                if record is None and _failed_unsaved(row):     # clause 7c: as an interrupted run's
+                    record = _cut_off(found.record, row)
             except Exception as exc:  # noqa: BLE001 - an owner that cannot be asked about decides nothing
                 return _unavailable(run_id, "the run's owner: " + evidence_persist.cause_of(exc))
             if record is None:
@@ -354,6 +361,77 @@ def _interrupted(row):
 
 
 ENDED = ("completed", "aborted")
+
+
+def _failed_unsaved(row):
+    """Clause 7c: the run's row says failed by its own process's word (not the sweep's: that is _interrupted), and
+    that process is confirmed gone. Asked only where the store holds no final record."""
+    return row is not None and row["status"] == "failed" and not _interrupted(row) and _writer_ended(row) == "gone"
+
+
+# Clause 7b: the evidence state as the page words it. "complete" and "not_kept" show nothing.
+SAID = {
+    "complete": None, "not_kept": None,
+    "saving": "Evidence is being saved.",
+    "failed": ("Evidence incomplete: a save of this run's evidence failed. The test's result is unchanged. "
+               "The report holds what was recorded; steps or pictures may be missing."),
+    "stopped": "Evidence incomplete: TestRobin stopped during this run. The report holds the steps saved before it stopped.",
+    "not_saved": "Evidence not saved: this run's evidence could not be stored. The test's result is unchanged, and no report is available.",
+    "unknown": "This run's evidence state could not be read. Reload the page to try again.",
+}
+NO_WARNINGS = "Warnings raised during this run were not recorded."
+
+
+def _said(word, final=True):
+    """One state: its word, its sentence, and whether the run's warnings are known (only a final record has them)."""
+    unrecorded = not final and word in ("failed", "stopped", "not_saved")
+    return {"state": word, "text": SAID[word], "warnings_recorded": not unrecorded, "note": NO_WARNINGS if unrecorded else None}
+
+
+def state(run_id):
+    """Clause 7b: the state of a run's evidence, by report()'s own rules, so the two never disagree: the store's
+    seal, a failed save's mark and the run's row decide; this process's memory says only whether it is itself
+    still writing (then "saving", and no store is asked) or was the writer and has finished (then nothing more
+    will come). Never raises; whatever cannot be asked is "unknown", never complete and never incomplete."""
+    try:
+        worker = evidence_persist.shared()
+        mine = worker.settled(run_id)          # None: not this process's durable run; False: saves open; True: all ended
+        if mine is False:
+            return _said("saving")
+        store = worker.store
+        if store is None:
+            return _said("not_kept")
+        found = find(run_id, pictures=False)
+        if found.state == "unavailable":
+            return _said("unknown")
+        if found.state == "not-saved" or (mine and found.state != "stored"):
+            return _said("not_saved", final=False)
+        if found.state != "stored":
+            return _said("not_kept")             # a run from before evidence was kept, a demo visitor's, no run at all
+        row = row_of(run_id)
+        if mine is None and _interrupted(row):   # the row has the first word, as for the report
+            return _said("stopped", found.final)
+        if found.final:
+            if found.incomplete:
+                return _said("failed")
+            seal = store.read_seal(run_id)
+            if seal.state == "unavailable":
+                return _said("unknown")
+            if seal.state == "stored":
+                return _said("complete")
+            return _said("failed") if mine or _writer_ended(row) == "gone" else _said("saving")
+        if mine:
+            return _said("failed", final=False)   # this process was the writer and its saves have ended without a final record
+        if row is None:
+            return _said("unknown")
+        if row["status"] in ENDED and _writer_ended(row) == "gone":
+            return _said("failed", final=False)
+        if _failed_unsaved(row):
+            return _said("stopped", final=False)
+        return _said("saving")
+    except Exception as exc:  # noqa: BLE001 - a store, a database or an owner that cannot be asked decides nothing
+        logger.error("REQ-481 the evidence state of run %s could not be read: %s", run_id, evidence_persist.cause_of(exc))
+        return _said("unknown")
 
 
 def _ended_unsaved(record, row):

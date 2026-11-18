@@ -134,6 +134,12 @@ def get_evidence_json(run_id: str):
     return record.to_dict()
 
 
+@router.get("/evidence/{run_id}/state")
+def get_evidence_state(run_id: str):
+    """REQ-481 clause 7b: the state of the run's evidence as the page words it, from what is stored."""
+    return evidence_read.state(run_id)
+
+
 @router.get("/evidence/{run_id}/screenshots/{step_num}/{phase}")
 def get_screenshot(run_id: str, step_num: int, phase: str):
     """Get a screenshot image for a specific step.
