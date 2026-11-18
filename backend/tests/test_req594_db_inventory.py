@@ -74,6 +74,12 @@ if cmd == "ec2 describe-security-groups":
 if cmd == "lambda list-functions": out([{"name": "testrobin-lifecycle", "groups": ["sg-lambda"]}])
 if cmd == "scheduler list-schedules": out([])
 if cmd == "events list-rules": out([{"name": "testrobin-lifecycle-tick", "state": "ENABLED", "schedule": "rate(1 minute)"}])
+if cmd == "ecs list-task-definition-families" and "--family-prefix" in a:
+    # As ECS: this listing does take a beginning of a name; a family is listed while it has a definition that is
+    # ACTIVE or INACTIVE (FAKE_LISTS_DELETED: also while ECS is still deleting its last one).
+    assert arg("--status") == "ALL", a
+    keep = ("ACTIVE", "INACTIVE", "DELETE_IN_PROGRESS") if env("FAKE_LISTS_DELETED") else ("ACTIVE", "INACTIVE")
+    out("\t".join(sorted({family_of(k) for k, st in s["tds"].items() if st in keep and family_of(k).startswith(arg("--family-prefix"))})))
 if cmd == "ecs list-task-definition-families": out("testrobin\ttestrobin-other")
 if cmd == "ecs describe-task-definition": out("1" if arg("--task-definition") == "testrobin" else "0")
 if cmd == "iam get-role": out(f"arn:aws:iam::{ACCT}:role/{arg('--role-name')}")
@@ -97,7 +103,8 @@ if cmd == "ecs list-tasks":
     if "--family" not in a: out("arn:aws:ecs:us-east-2:123456789012:task/testrobin/the-app")   # what runs in the cluster now
     out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status") and t["family"] == arg("--family")))
 if cmd == "ecs list-task-definitions":
-    out("\t".join(k for k, st in s["tds"].items() if st == arg("--status") and family_of(k).startswith(arg("--family-prefix"))))
+    # As ECS: --family-prefix is the family's WHOLE name here; a beginning of a name finds nothing ("testrobin" 60 revisions, "testrobi" none).
+    out("\t".join(k for k, st in s["tds"].items() if st == arg("--status") and family_of(k) == arg("--family-prefix")))
 if cmd == "ecs register-task-definition":
     td = json.load(open(arg("--cli-input-json")[len("file://"):]))
     json.dump(td, open(os.path.join(D, "taskdef.json"), "w"))
@@ -121,7 +128,11 @@ if cmd == "ecs run-task":
     open(os.path.join(D, "task.log"), "w").write(r.stdout + r.stderr)
     s["exit"] = r.returncode; save(); out(arn)
 if cmd == "ecs describe-tasks":
-    if arg("--tasks").endswith("/the-app"): out("arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:60")
+    if arg("--tasks").endswith("/the-app"):   # as ECS: a task it cannot describe is an empty list and a reason, no error
+        if env("FAKE_APP_TASK") == "missing": out({"tasks": [], "failures": [{"arn": arg("--tasks"), "reason": "MISSING"}]})
+        if env("FAKE_APP_TASK") == "silent": out({"tasks": [], "failures": []})
+        if env("FAKE_APP_TASK") == "another": out({"tasks": [{"taskArn": "arn:another", "taskDefinitionArn": "arn:td"}], "failures": []})
+        out({"tasks": [{"taskArn": arg("--tasks"), "taskDefinitionArn": "arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:60"}], "failures": []})
     if "lastStatus" in arg("--query"):
         t = s["tasks"][arg("--tasks")]
         if t["desired"] == "STOPPED" and t["last"] != "STOPPED": t["last"] = "STOPPED"; save(); out("DEACTIVATING")
@@ -313,7 +324,7 @@ def test_a_connection_lost_during_the_queries_shows_no_address_or_password(fake)
 
 
 @pytest.mark.parametrize("read", ["rds describe-db-proxies", "lambda list-functions", "scheduler list-schedules",
-                                  "events list-rules", "ecs list-task-definition-families", "ecs describe-task-definition",
+                                  "events list-rules", "ecs describe-task-definition",
                                   "rds describe-db-instances"])
 def test_a_read_around_the_database_that_fails_is_unreadable_never_none(fake, read):
     r = run(fake, FAKE_READ_FAIL=read)
@@ -395,8 +406,47 @@ def test_cleanup_with_nothing_left_says_so_and_a_failed_listing_removes_nothing(
     r = run(fake, "--cleanup", FAKE_READ_FAIL="logs describe-log-groups")
     assert r.returncode == 1 and "could not read which inventories left something; nothing was removed" in r.stderr
     assert changed(fake) == []
-    r = run(fake, FAKE_READ_FAIL="ecs list-task-definitions")
+    r = run(fake, FAKE_READ_FAIL="ecs list-task-definition-families")      # the start cannot see who else is there
     assert r.returncode == 1 and "nothing was made" in r.stderr and changed(fake) == []
+    r = run(fake, "--cleanup", FAKE_READ_FAIL="ecs list-task-definition-families")
+    assert r.returncode == 1 and "nothing was removed" in r.stderr and changed(fake) == []
+
+
+def test_a_run_that_cannot_read_its_own_definitions_at_the_end_says_what_may_be_left(fake):
+    r = run(fake, FAKE_READ_FAIL="ecs list-task-definitions")
+    assert r.returncode == 1 and "LEFT BEHIND" in r.stdout and "task definitions ACTIVE (unreadable)" in r.stdout
+    assert "removed what the inventory created (checked)" not in r.stdout      # unknown is not "removed"
+
+
+@pytest.mark.parametrize("left", ["an active definition and no log", "an inactive definition and no log", "a log and no definition"])
+def test_cleanup_finds_an_inventory_by_its_definition_alone_or_its_log_alone(fake, left):
+    name = PREFIX + "20261117T090000Z-1-1"
+    arn = f"arn:aws:ecs:us-east-2:123456789012:task-definition/{name}:1"
+    (fake / "state.json").write_text(json.dumps({
+        "tds": {} if left.startswith("a log") else {arn: "ACTIVE" if left.startswith("an active") else "INACTIVE"},
+        "tasks": {}, "logs": [name] if left.startswith("a log") else []}))
+    r = run(fake, "--cleanup")
+    after = state(fake)
+    assert r.returncode == 0 and f"{name}: removed (checked)" in r.stdout and "nothing of an inventory was found" not in r.stdout
+    assert after["logs"] == [] and all(status == "DELETE_IN_PROGRESS" for status in after["tds"].values())
+    assert {whose for _, whose in changed(fake)} == {name}
+
+
+def test_a_family_ecs_still_lists_while_deleting_it_is_nothing_to_do(fake):
+    name = PREFIX + "20261117T090000Z-1-1"
+    (fake / "state.json").write_text(json.dumps({
+        "tds": {f"arn:aws:ecs:us-east-2:123456789012:task-definition/{name}:1": "DELETE_IN_PROGRESS"}, "tasks": {}, "logs": []}))
+    r = run(fake, "--cleanup", FAKE_LISTS_DELETED="1")
+    assert r.returncode == 0 and "nothing of an inventory was found" in r.stdout and changed(fake) == []
+
+
+@pytest.mark.parametrize("how, why", [("missing", "MISSING"), ("silent", "no answer about it"), ("another", "no answer about it")])
+def test_a_listed_task_that_ecs_does_not_describe_makes_that_section_unreadable(fake, how, why):
+    r = run(fake, FAKE_APP_TASK=how)
+    shown = clean(fake, r)
+    assert r.returncode == 1 and "INCOMPLETE" in shown and "DONE:" not in shown
+    assert f"whatever its revision)\n  unreadable (the task the-app was listed but ECS did not describe it ({why}))" in shown
+    assert "whatever its revision)\n  (none)" not in shown
 
 
 def test_bad_arguments_change_nothing(fake):

@@ -70,7 +70,9 @@ tasks_of() {  # $1 a family: every task of it ECS still knows, as "<arn> <lastSt
     done
   done
 }
-definitions_of() {  # $1 a family or the prefix, $2 a status: its task definitions, one per line; fails on a failed read
+definitions_of() {  # $1 a family's whole name, $2 a status: its task definitions, one per line; fails on a failed read.
+  # ECS matches the whole family name here, whatever the option is called: a beginning of a name finds nothing
+  # (read from the account on 2026-11-18).
   local out
   out=$(aws ecs list-task-definitions --family-prefix "$1" --status "$2" --region "$REGION" \
           --query 'taskDefinitionArns[]' --output text) || return 1
@@ -135,11 +137,14 @@ remove_one() {  # $1 a family, $2 "stop" to stop its tasks first (this run's own
   return 0
 }
 inventories() {  # every inventory that has a task definition or a log, by its name, one per line; fails on a failed read
-  local a i l
-  a=$(definitions_of "${PREFIX}-" ACTIVE) || return 1
-  i=$(definitions_of "${PREFIX}-" INACTIVE) || return 1
+  # Families are found by the listing that does take a beginning of a name (ListTaskDefinitionFamilies); each one's
+  # definitions are then asked for by its whole name. A log without a definition, and a definition without a log,
+  # both count.
+  local f l
+  f=$(aws ecs list-task-definition-families --family-prefix "${PREFIX}-" --status ALL --region "$REGION" \
+        --query 'families[]' --output text) || return 1
   l=$(logs_of "${PREFIX}-") || return 1
-  { printf '%s\n%s\n' "$a" "$i" | sed -E 's#^.*/##; s#:[0-9]+$##'; printf '%s\n' "$l" | sed 's#^/ecs/##'; } | grep . | sort -u || true
+  { printf '%s\n' "$f" | tr '\t' '\n' | grep -v '^None$'; printf '%s\n' "$l" | sed 's#^/ecs/##'; } | grep . | sort -u || true
 }
 
 cleanup() {  # at the end of a run: only what carries this run's own name
@@ -163,12 +168,15 @@ cleanup() {  # at the end of a run: only what carries this run's own name
 if [ "$MODE" = cleanup ]; then
   ALL=$(inventories) || { rm -rf "$WORK"; die "could not read which inventories left something; nothing was removed"; }
   STATUS=0
+  FOUND=0
   for one in $ALL; do
+    [ -n "$(left_of "$one")" ] || continue      # a family ECS still lists while it finishes deleting it: nothing to do
+    FOUND=1
     remove_one "$one" leave || STATUS=1
     LEFT=$(left_of "$one")
     if [ -n "$LEFT" ]; then say "LEFT BEHIND: ${LEFT//$'\n'/; }"; STATUS=1; else say "$one: removed (checked)"; fi
   done
-  [ -n "$ALL" ] || say "nothing of an inventory was found"
+  [ "$FOUND" = 1 ] || say "nothing of an inventory was found"
   [ "$STATUS" = 0 ] || say "an inventory whose task has not stopped ends by itself; run this again afterwards"
   rm -rf "$WORK"
   exit "$STATUS"
@@ -220,7 +228,17 @@ running_definitions() {  # the task definition of every task running in the clus
   arns=$(aws ecs list-tasks --cluster "$CLUSTER" --desired-status RUNNING --region "$REGION" --query 'taskArns[]' --output text) || return 1
   for arn in $arns; do
     [ "$arn" = None ] && continue
-    aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$arn" --region "$REGION" --query 'tasks[0].taskDefinitionArn' --output text || return 1
+    # ECS answers a task it cannot describe with an empty list and a reason, and no error: only a task that is
+    # named back with its definition counts, anything else makes the section unreadable.
+    aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$arn" --region "$REGION" --output json | python3 -I -c 'import json, sys
+want = sys.argv[1]
+answer = json.load(sys.stdin)
+named = [t for t in answer.get("tasks") or [] if t.get("taskArn") == want and t.get("taskDefinitionArn")]
+if len(named) != 1 or answer.get("failures"):
+    why = ((answer.get("failures") or [{}])[0].get("reason")) or "no answer about it"
+    sys.stderr.write("\nthe task %s was listed but ECS did not describe it (%s)\n" % (want.split("/")[-1], why))
+    sys.exit(1)
+print(named[0]["taskDefinitionArn"])' "$arn" || return 1
   done
 }
 around "task-definitions-of-running-tasks (what runs now, whatever its revision)" running_definitions
