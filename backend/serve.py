@@ -76,7 +76,9 @@ def tls_files(env=None, folder=None):
         with os.fdopen(fd, "w", encoding="ascii") as out:
             out.write(pair if pair.endswith("\n") else pair + "\n")
         os.chmod(path, 0o600)
-        # The key must belong to the first certificate in the value, so a chain in the wrong order fails here too.
+        # What this proves: the value parses, and the key belongs to the first certificate in it. It does not prove
+        # the rest of the chain, the name or the dates: those are checked when the
+        # certificate is issued and when the served one is read (certificate plan, section 9).
         ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(path)
     except (ssl.SSLError, OSError, ValueError) as exc:
         raise SystemExit(f"{PAIR_ENV} does not load as a key followed by its certificate chain "

@@ -1075,7 +1075,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                 # narrative is in the PDF with no extra save.
                 await record.attach_narrative_async()
             finally:
-                evidence_persist.shared().final(run_id, run.status.value)  # REQ-481: the final record, however the run ended
+                evidence_persist.shared().final(run_id, run.status.value, getattr(run, "warnings", None))  # REQ-481: the final record
 
     demo_visitors.follow(run_id, execution_slots.spawn(_run_and_trace(), [] if req.headless else [req.session_id]))
 

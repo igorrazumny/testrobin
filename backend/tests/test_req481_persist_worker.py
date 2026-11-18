@@ -738,3 +738,30 @@ def test_the_final_record_carries_the_runs_own_end(worker, store):
     worker.final(RUN, "aborted")
     settle(worker)
     assert [w.get("ended") for w in written] == [None, None, "aborted"]
+
+
+def test_the_final_record_carries_the_runs_warnings_as_type_and_text_only(worker, store):   # clause 1a
+    written = []
+    plain = store.write_record
+    store.write_record = lambda run_id, stored: (written.append(dict(stored)), plain(run_id, stored))[1]
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN, "completed", [{"type": "popup", "text": "A dialog opened.", "other": object()}, "not a warning", None])
+    settle(worker)
+    assert [w.get("warnings") for w in written] == [None, None, [{"type": "popup", "text": "A dialog opened."}]]
+    assert worker.state(RUN) == "stored"
+
+
+def test_a_final_record_of_a_run_without_warnings_has_no_such_key(worker, store):
+    written = []
+    plain = store.write_record
+    store.write_record = lambda run_id, stored: (written.append(dict(stored)), plain(run_id, stored))[1]
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    worker.final(RUN, "completed", [])
+    settle(worker)
+    assert "warnings" not in written[-1] and written[-1]["final"] is True
