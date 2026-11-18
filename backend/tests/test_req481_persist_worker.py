@@ -474,3 +474,27 @@ def test_the_record_in_memory_is_let_go_once_final_is_called(worker, store):
     del record
     gc.collect()
     assert seen() is None and worker.state(RUN) == "stored"
+
+
+def test_a_worker_thread_that_cannot_be_started_queues_nothing_and_the_counts_stay_right(worker, store, monkeypatch):
+    real_start, fail = threading.Thread.start, {"left": 1}
+
+    def start(self):
+        if self.name == "evidence-persist" and fail["left"]:
+            fail["left"] -= 1
+            raise RuntimeError("can't start new thread")
+        return real_start(self)
+    monkeypatch.setattr(threading.Thread, "start", start)
+    record = a_record()
+    assert worker.begin(RUN, record, durable=True) is True       # kept; its first save could not be handed over
+    with worker.lock:
+        assert worker.runs[RUN]["open"] == 0 and worker.jobs.unfinished_tasks == 0 and worker.thread is None
+    assert worker.state(RUN) == "incomplete" and worker.cause(RUN) == "RuntimeError"
+    assert worker.drain(0.05) == 0
+    record.finalize()
+    worker.final(RUN)                                            # the thread starts now and the final record is saved
+    settle(worker)
+    with worker.lock:
+        assert worker.runs[RUN]["open"] == 0 and worker.jobs.unfinished_tasks == 0
+    assert worker.drain(0.05) == 0 and worker.state(RUN) == "incomplete"
+    assert store.calls == [("record", RUN, 1, True, 0)]

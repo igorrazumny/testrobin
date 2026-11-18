@@ -72,11 +72,13 @@ class Persister:
             queued = False
             try:
                 queued = self._snapshot(run_id, run, final=False)
+            except Exception as exc:  # noqa: BLE001 - the run is kept; its first save is not: incomplete
+                self._incomplete(run_id, cause_of(exc))
             finally:
                 run["turn"].release()
                 if not queued:
                     self._not_queued(run)
-            return True
+            return True                                       # the decision, whatever became of record 0
         except Exception as exc:  # noqa: BLE001 - rule 1
             self._incomplete(run_id, cause_of(exc))
             return False
@@ -140,10 +142,14 @@ class Persister:
             self._incomplete(run_id, cause_of(exc))
             return False
         with self.lock:
-            self.jobs.put((run_id, stored, pictures))         # its count, taken when the call was admitted, goes with it
+            # The worker first, the job second: if the thread cannot be started this raises with nothing queued, and
+            # the caller gives its count back. Once the job is in the queue its count belongs to the worker, and
+            # nothing after the put can fail.
             if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(target=self._work, name="evidence-persist", daemon=True)
-                self.thread.start()
+                thread = threading.Thread(target=self._work, name="evidence-persist", daemon=True)
+                thread.start()
+                self.thread = thread
+            self.jobs.put((run_id, stored, pictures))
         return True
 
     def _incomplete(self, run_id, said):
