@@ -40,8 +40,13 @@ def grants(s, action, resource, ctx):
 with open(os.path.join(D, "calls.jsonl"), "a") as f: f.write(json.dumps(a) + "\n")
 def violation(): open(os.path.join(D, "violation"), "a").write(json.dumps(a) + "\n"); sys.exit(98)
 if "--with-decryption" in a or "Parameter.Value" in " ".join(a): violation()      # a parameter's value is never read
-if cmd in env("FAKE_DENY").split(","):   # a read refused: never taken for absence
-    sys.stderr.write("\nAn error occurred (AccessDeniedException) when calling the operation\n"); sys.exit(254)
+OPS = {"iam get-role": "GetRole", "lambda get-function": "GetFunction", "lambda get-function-configuration": "GetFunctionConfiguration",
+       "events describe-rule": "DescribeRule", "ssm get-parameter": "GetParameter", "dynamodb describe-table": "DescribeTable",
+       "dynamodb get-item": "GetItem", "route53 list-hosted-zones-by-name": "ListHostedZonesByName", "lambda get-policy": "GetPolicy"}
+if cmd in env("FAKE_DENY").split(","):   # a read refused, as AWS words it; FAKE_DENY_CALLER names the caller (any name at all)
+    who = env("FAKE_DENY_CALLER") or "operator"
+    sys.stderr.write(f"\naws: [ERROR]: An error occurred (AccessDenied) when calling the {OPS.get(cmd, 'Some')} operation: User: "
+                     f"arn:aws:iam::{ACCT}:user/{who} is not authorized to perform this action\n"); sys.exit(254)
 P = os.path.join(D, "state.json")
 state = json.load(open(P)) if os.path.exists(P) else {"params": []}
 def save(): json.dump(state, open(P, "w"))
@@ -61,9 +66,15 @@ elif cmd == "route53 list-hosted-zones-by-name":
     print(env("FAKE_ZONE") or "testrobin.ai.\t/hostedzone/Z0TESTZONE123\tFalse")
 elif cmd == "iam get-role":
     named("--role-name")
-    if not state.get("role"): gone("An error occurred (NoSuchEntity) when calling the GetRole operation")
-    print(f"arn:aws:iam::{ACCT}:role/{NAME}" if "Arn" in (arg("--query") or "") else NAME)
-elif cmd == "iam create-role": named("--role-name"); copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
+    if not state.get("role"): gone("An error occurred (NoSuchEntity) when calling the GetRole operation: The role cannot be found.")
+    q = arg("--query") or ""
+    if "AssumeRolePolicyDocument" in q:
+        if env("FAKE_TRUST_UNREADABLE"): gone("An error occurred (AccessDenied) when calling the GetRole operation: not authorized")
+        print(json.dumps(state["trust"]))
+    else: print(f"arn:aws:iam::{ACCT}:role/{NAME}" if "Arn" in q else NAME)
+elif cmd == "iam create-role":
+    named("--role-name"); copy("--assume-role-policy-document", "file://", "trust.json")
+    state["role"] = True; state["trust"] = json.load(open(os.path.join(D, "trust.json"))); save()
 elif cmd == "iam put-role-policy":
     named("--role-name"); named("--policy-name")
     copy("--policy-document", "file://", "policy.json")
@@ -99,7 +110,8 @@ elif cmd in ("lambda create-function", "lambda update-function-code", "lambda up
         if state["tries"] <= int(env("FAKE_ASSUME_FAILS") or "0"):
             gone("An error occurred (InvalidParameterValueException): The role defined for the function cannot be assumed by Lambda.")
         if arg("--architectures") != "arm64": violation()
-    fn = state.get("function") or {}
+    fn = state.get("function") or {"arch": "arm64"}
+    if cmd == "lambda update-function-code" and arg("--architectures") != "arm64": violation()
     if "--zip-file" in a: copy("--zip-file", "fileb://", "function.zip"); fn["code"] = fn.get("code", 0) + 1
     if "--environment" in a:
         fn["env"] = json.load(open(arg("--environment")[len("file://"):]))["Variables"]
@@ -111,24 +123,41 @@ elif cmd == "lambda get-function-configuration":
     fn = state.get("function")
     if not fn: gone("An error occurred (ResourceNotFoundException) when calling the GetFunctionConfiguration operation")
     q = arg("--query")
-    if "FunctionArn" in q: print("\t".join([env("FAKE_MODE_READ") or fn["env"]["CERT_MODE"], fn["timeout"], "arm64", f"arn:aws:lambda:us-east-2:{ACCT}:function:{NAME}"]))
+    if q == "Architectures[0]": print(fn.get("arch", "arm64"))
+    elif "FunctionArn" in q: print("\t".join([env("FAKE_MODE_READ") or fn["env"]["CERT_MODE"], fn["timeout"], fn.get("arch", "arm64"), f"arn:aws:lambda:us-east-2:{ACCT}:function:{NAME}"]))
     else: print("Active\t" + fn["env"]["CERT_MODE"])
 elif cmd == "events put-rule":
     named("--name")
     state["rule"] = arg("--schedule-expression"); save(); print(f"arn:aws:events:us-east-2:{ACCT}:rule/{NAME}")
 elif cmd == "lambda add-permission":
-    if state.get("permission"): gone("An error occurred (ResourceConflictException): The statement id provided already exists.")
-    state["permission"] = True; save()
+    named("--function-name")
+    state["adds"] = state.get("adds", 0) + 1; save()
+    if state["adds"] <= int(env("FAKE_PERMISSION_BUSY") or "0"):    # Lambda busy: the same code as "already there"
+        gone("An error occurred (ResourceConflictException) when calling the AddPermission operation: The operation cannot be performed at this time. An update is in progress")
+    if env("FAKE_PERMISSION_NEVER"): gone("An error occurred (ResourceConflictException) when calling the AddPermission operation: An update is in progress")
+    if state.get("permission"): gone("An error occurred (ResourceConflictException) when calling the AddPermission operation: The statement id provided already exists.")
+    state["permission"] = {"Sid": arg("--statement-id"), "Effect": "Allow", "Principal": {"Service": arg("--principal")}, "Action": arg("--action"),
+                           "Resource": f"arn:aws:lambda:us-east-2:{ACCT}:function:{NAME}", "Condition": {"ArnLike": {"AWS:SourceArn": arg("--source-arn")}}}
+    save()
+elif cmd == "lambda remove-permission":
+    named("--function-name"); state.pop("permission", None); save()
+elif cmd == "lambda get-policy":
+    named("--function-name")
+    if not state.get("permission"): gone("An error occurred (ResourceNotFoundException) when calling the GetPolicy operation: The resource you requested does not exist.")
+    print(json.dumps({"Version": "2012-10-17", "Id": "default", "Statement": [state["permission"]]}))
 elif cmd == "events put-targets": print("0")
 elif cmd == "lambda invoke":
     named("--function-name")
     if "--cli-read-timeout" not in a or int(arg("--cli-read-timeout")) <= 600: violation()   # the run can take minutes
     out = [x for x in a if x.endswith("out.json")][0]
+    if env("FAKE_NO_INVOKE_PERMISSION_CHECK") == "" and not state.get("permission"): violation()   # the schedule's right is settled first
     answer = json.loads(env("FAKE_ANSWER") or '{"result": "issued", "serial": "abc123", "not_after": "2027-02-16T00:00:00Z"}')
     open(out, "w").write(json.dumps(answer))
     mode = state["function"]["env"]["CERT_MODE"]
     rec = state.get("record") or {}
-    rec[mode] = {"result": answer.get("result"), "serial": "abc123", "not_after": "2027-02-16T00:00:00Z", "failures": 0}
+    if not env("FAKE_RECORD_STALE"):
+        rec[mode] = {"result": answer.get("result"), "serial": "abc123", "not_after": "2027-02-16T00:00:00Z", "failures": 0,
+                     "next_renewal": "2027-01-17T00:00:00Z"}
     state["record"] = rec
     if answer.get("result") == "issued" and not env("FAKE_NO_PAIR"):
         state["params"] = sorted(set(state["params"]) | {("/testrobin/staging/" if mode == "staging" else "/testrobin/") + n for n in ("ORIGIN_TLS_PAIR", "ACME_ACCOUNT_KEY")})
@@ -164,7 +193,7 @@ if os.environ.get("FAKE_PIP_HUGE"):
         f.truncate(251 * 1024 * 1024)
 '''
 
-WRITES = {"iam create-role", "iam put-role-policy", "iam delete-role", "iam delete-role-policy", "logs create-log-group",
+WRITES = {"lambda remove-permission", "iam create-role", "iam put-role-policy", "iam delete-role", "iam delete-role-policy", "logs create-log-group",
           "logs put-retention-policy", "lambda create-function", "lambda update-function-code", "lambda update-function-configuration",
           "lambda add-permission", "lambda invoke", "lambda delete-function", "events put-rule", "events put-targets",
           "events remove-targets", "events delete-rule"}
@@ -288,6 +317,7 @@ def test_what_is_missing_or_cannot_be_built_stops_before_anything_in_aws_changes
 
 @pytest.mark.parametrize("more, words", [
     ({"FAKE_TAMPER": "1"}, "the role's policy is not the one just set"),
+    ({"FAKE_TRUST_UNREADABLE": "1"}, "who may take the role could not be read"),
     ({"FAKE_INLINE": "testrobin-cert\tsomething-else"}, "carries another inline policy"),
     ({"FAKE_ATTACHED": "AdministratorAccess"}, "has attached policies"),
     ({"FAKE_SIM_ALLOW": "1"}, "IAM's simulator does not show the role limited"),
@@ -307,6 +337,11 @@ def test_a_role_that_is_not_proved_limited_gets_no_function(aws, more, words):
     ({"FAKE_ANSWER": '{"result": "waiting after a failure, 40000 s more"}'}, "did not issue or confirm", False),
     ({"FAKE_INVOKE_ERROR": "Unhandled"}, "the function's run failed (Unhandled)", False),
     ({"FAKE_NO_PAIR": "1"}, "the mode's pair is not stored as a SecureString (missing)", False),
+    ({"FAKE_ANSWER": '{"result": "issued", "serial": "abc123", "not_after": "2027-02-16T00:00:00Z", "record_written": false}'},
+     "its record does not stand behind it (the run could not write its record)", False),
+    ({"FAKE_RECORD_STALE": "1"}, "its record does not stand behind it (the record of mode production names no certificate)", False),
+    ({"FAKE_ANSWER": '{"result": "issued", "serial": "def456", "not_after": "2027-02-16T00:00:00Z"}'},
+     "is not that of the certificate this run issued", False),
     ({"FAKE_MODE_READ": "staging"}, "the function is not as set: mode staging", False),
 ])
 def test_only_a_run_that_issued_or_needs_nothing_is_done(aws, more, words, done):
@@ -336,7 +371,7 @@ def test_status_only_reads_and_never_calls_an_unreadable_thing_missing(aws):
     assert "parameter /testrobin/staging/ORIGIN_TLS_PAIR: present" in r.stdout and "parameter /testrobin/ORIGIN_TLS_PAIR: missing" in r.stdout
     assert "staging:" in r.stdout and "result: issued" in r.stdout and "serial: abc123" in r.stdout
     r = aws.run("--status", FAKE_DENY="lambda get-function-configuration,ssm get-parameter")
-    assert "function:   unreadable (An error occurred (AccessDeniedException)" in r.stdout and "function:   missing" not in r.stdout
+    assert "function:   unreadable (aws: [ERROR]: An error occurred (AccessDenied)" in r.stdout and "function:   missing" not in r.stdout
     assert "parameter /testrobin/staging/ORIGIN_TLS_PAIR: unreadable" in r.stdout
 
 
@@ -364,3 +399,68 @@ def test_the_real_bundle_builds_for_lambdas_platform_and_is_well_under_its_limit
     built = [n for n in names if n.endswith(".so")]
     assert built and all("aarch64-linux" in n or n.endswith("abi3.so") for n in built)       # none of this machine's own
     assert (aws.path / "function.zip").stat().st_size < 20 * 1024 * 1024 and sum(i.file_size for i in bundle.infolist()) < 80 * 1024 * 1024
+
+
+# --- more cases ---------------------------------------------------------------------------
+@pytest.mark.parametrize("caller", ["NoSuchEntity", "ParameterNotFound", "ResourceNotFoundException"])
+@pytest.mark.parametrize("denied", ["iam get-role", "lambda get-function", "dynamodb describe-table"])
+def test_a_denial_whose_caller_is_named_like_a_missing_thing_is_still_a_denial(aws, caller, denied):
+    """The code is read from its place, for the operation asked; a word anywhere else in the message is not it."""
+    r = aws.run("staging", FAKE_DENY=denied, FAKE_DENY_CALLER=caller)
+    assert r.returncode == 1 and "could not read whether it exists" in r.stderr
+    made = aws.writes()
+    # nothing is made of the thing whose existence could not be read, and nothing after it
+    assert not [c for c in made if c.startswith("lambda ") or c.startswith("events ")]
+    assert made == [] or denied == "lambda get-function"     # the role comes before the function in the setup
+    aws.forget()
+    if denied != "dynamodb describe-table":
+        r = aws.run("--remove", FAKE_DENY=denied, FAKE_DENY_CALLER=caller)
+        assert r.returncode == 1 and not [c for c in aws.writes() if c in ("lambda delete-function", "iam delete-role")][-1:] or denied == "lambda get-function"
+    if denied == "iam get-role":                              # --status reads the role with the same call
+        r = aws.run("--status", FAKE_DENY=denied, FAKE_DENY_CALLER=caller)
+        assert "role:       unreadable (aws: [ERROR]: An error occurred (AccessDenied)" in r.stdout and "role:       missing" not in r.stdout
+
+
+def test_the_schedules_right_is_read_from_the_functions_policy_not_taken_from_a_conflict(aws):
+    """A conflict can mean busy; then there is no statement, and the setup must not say done."""
+    r = aws.run("staging", FAKE_PERMISSION_NEVER="1")
+    assert r.returncode == 1 and "is not in the function's policy after 3 tries" in r.stderr and "lambda invoke" not in aws.calls()
+    r = aws.run("staging", FAKE_PERMISSION_BUSY="1")         # busy once, then it takes
+    assert r.returncode == 0 and "read from its policy" in r.stdout
+    made = aws.state["permission"]
+    assert made["Principal"] == {"Service": "events.amazonaws.com"} and made["Action"] == "lambda:InvokeFunction"
+    assert made["Condition"] == {"ArnLike": {"AWS:SourceArn": f"arn:aws:events:us-east-2:{ACCOUNT}:rule/testrobin-cert"}}
+
+
+def test_a_statement_of_that_name_for_another_rule_is_replaced_and_read_again(aws):
+    assert aws.run("staging").returncode == 0
+    state = aws.state
+    state["permission"]["Condition"] = {"ArnLike": {"AWS:SourceArn": f"arn:aws:events:us-east-2:{ACCOUNT}:rule/another-rule"}}
+    (aws.path / "state.json").write_text(json.dumps(state))
+    aws.forget()
+    r = aws.run("staging")
+    assert r.returncode == 0 and "lambda remove-permission" in aws.calls()
+    assert aws.state["permission"]["Condition"]["ArnLike"]["AWS:SourceArn"].endswith(":rule/testrobin-cert")
+    r = aws.run("staging", FAKE_DENY="lambda get-policy")
+    assert r.returncode == 1 and "the schedule's right to invoke it is unknown" in r.stderr
+
+
+def test_an_existing_role_that_others_may_take_is_given_nothing(aws):
+    """Who may take the role is checked before it gets the certificate's rights, for an existing role too."""
+    assert aws.run("staging").returncode == 0
+    state = aws.state
+    state["trust"]["Statement"].append({"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::999999999999:root"}, "Action": "sts:AssumeRole"})
+    (aws.path / "state.json").write_text(json.dumps(state))
+    aws.forget()
+    r = aws.run("production")
+    assert r.returncode == 1 and "may be taken by someone other than Lambda alone; it was given nothing" in r.stderr
+    assert aws.writes() == [] and aws.state["function"]["env"]["CERT_MODE"] == "staging"
+
+
+def test_an_existing_function_of_another_architecture_is_refused_before_its_code_is_replaced(aws):
+    assert aws.run("staging").returncode == 0
+    state = aws.state
+    state["function"]["arch"] = "x86_64"
+    (aws.path / "state.json").write_text(json.dumps(state))
+    r = aws.run("staging")
+    assert r.returncode == 1 and "is x86_64, not arm64; nothing of it was changed" in r.stderr and aws.state["function"]["code"] == 1

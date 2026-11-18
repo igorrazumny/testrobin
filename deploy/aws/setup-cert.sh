@@ -40,18 +40,22 @@ export AWS_DEFAULT_REGION="$REGION" AWS_PAGER=""
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
-# probe CMD...: prints the answer, or "missing" only when AWS says the thing does not exist; any other failed read
-# is "unreadable (<cause>)" and returns 1, never absence (the rule of setup-lifecycle.sh).
-probe() {
-  local out err
-  if out=$("$@" 2>"$WORK/probe.err"); then echo "${out:-present}"; return 0; fi
-  err=$(grep -m 1 '[^[:space:]]' "$WORK/probe.err" || true)   # the CLI writes a blank line before its error
-  case "$err" in
-    *ResourceNotFoundException*|*NoSuchEntity*|*ParameterNotFound*) echo missing ;;
-    *) echo "unreadable (${err:-no answer})"; return 1 ;;
-  esac
+# The service's own code for a failed call, read from the start of the first line with text and for the operation
+# that was asked, never looked for anywhere else in a message: a denial can name a caller called NoSuchEntity.
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
 }
-present() {  # 0 when it exists, 1 when AWS says it does not; stops the script when it cannot be read
+# probe OPERATION CMD...: prints the answer, or "missing" only when AWS says, for that operation, that the thing
+# does not exist; any other failed read is "unreadable (<cause>)" and returns 1, never absence.
+probe() {
+  local op=$1 out; shift
+  if out=$("$@" 2>"$WORK/probe.err"); then echo "${out:-present}"; return 0; fi
+  if error_code_is "$WORK/probe.err" 'ResourceNotFoundException|NoSuchEntity|ParameterNotFound' "$op"; then echo missing; return 0; fi
+  echo "unreadable ($(grep -m 1 '[^[:space:]]' "$WORK/probe.err" | head -c 300))"; return 1
+}
+present() {  # OPERATION CMD...: 0 when it exists, 1 when AWS says it does not; stops the script when it cannot be read
   local seen
   seen=$(probe "$@") || die "could not read whether it exists: $seen; nothing more was changed"
   [ "$seen" != missing ]
@@ -79,7 +83,8 @@ param_arn() { echo "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter$1"; }
 
 show_records() {  # each mode's record from get-item's JSON on stdin: no key material is ever in it (cert.py)
   python3 -I -c 'import json, sys
-item = json.load(sys.stdin).get("Item") or {}
+text = sys.stdin.read()                      # the CLI prints nothing at all for an item that is not there
+item = (json.loads(text) if text.strip() else {}).get("Item") or {}
 try:
     records = json.loads(item["record"]["S"]) if "record" in item else {}
 except (ValueError, KeyError, TypeError):
@@ -99,15 +104,15 @@ latest() {
 }
 
 if [ "$ACTION" = status ]; then
-  echo "role:       $(probe aws iam get-role --role-name "$NAME" --query Role.RoleName --output text)"
-  echo "function:   $(probe aws lambda get-function-configuration --function-name "$NAME" --query '[State,Environment.Variables.CERT_MODE]' --output text | tr '\t' ' ')"
-  echo "schedule:   $(probe aws events describe-rule --name "$NAME" --query '[State,ScheduleExpression]' --output text | tr '\t' ' ')"
+  echo "role:       $(probe GetRole aws iam get-role --role-name "$NAME" --query Role.RoleName --output text)"
+  echo "function:   $(probe GetFunctionConfiguration aws lambda get-function-configuration --function-name "$NAME" --query '[State,Environment.Variables.CERT_MODE]' --output text | tr '\t' ' ')"
+  echo "schedule:   $(probe DescribeRule aws events describe-rule --name "$NAME" --query '[State,ScheduleExpression]' --output text | tr '\t' ' ')"
   for p in "${PARAMS[@]}"; do   # never the value: only that it exists
-    seen=$(probe aws ssm get-parameter --name "$p" --query Parameter.Name --output text) && [ "$seen" != missing ] && seen=present
+    seen=$(probe GetParameter aws ssm get-parameter --name "$p" --query Parameter.Name --output text) && [ "$seen" != missing ] && seen=present
     echo "parameter ${p}: ${seen}"
   done
   echo "the function's records:"
-  seen=$(probe latest) || { echo "  $seen"; exit 0; }
+  seen=$(probe GetItem latest) || { echo "  $seen"; exit 0; }
   case "$seen" in
     missing) echo "  (no table)" ;;
     present) echo "  (no run recorded yet)" ;;
@@ -117,16 +122,16 @@ if [ "$ACTION" = status ]; then
 fi
 
 if [ "$ACTION" = remove ]; then
-  if present aws events describe-rule --name "$NAME"; then
+  if present DescribeRule aws events describe-rule --name "$NAME"; then
     aws events remove-targets --rule "$NAME" --ids 1 >/dev/null
     aws events delete-rule --name "$NAME"
     echo "schedule removed"
   fi
-  if present aws lambda get-function --function-name "$NAME"; then
+  if present GetFunction aws lambda get-function --function-name "$NAME"; then
     aws lambda delete-function --function-name "$NAME"
     echo "function removed"
   fi
-  if present aws iam get-role --role-name "$NAME"; then
+  if present GetRole aws iam get-role --role-name "$NAME"; then
     aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
     aws iam delete-role --role-name "$NAME"
     echo "role removed"
@@ -137,7 +142,7 @@ fi
 
 # --- what must be there before anything is made -------------------------------------------------------------------------
 echo "### before anything is made ###"
-present aws dynamodb describe-table --table-name "$TABLE" || die "the lifecycle table ${TABLE} is missing: make setup-lifecycle first"
+present DescribeTable aws dynamodb describe-table --table-name "$TABLE" || die "the lifecycle table ${TABLE} is missing: make setup-lifecycle first"
 aws route53 list-hosted-zones-by-name --dns-name "$DOMAIN" --max-items 1 \
   --query 'HostedZones[0].[Name,Id,Config.PrivateZone]' --output text >"$WORK/zone.txt" || die "the zone of ${DOMAIN} could not be read"
 read -r ZONE_NAME ZONE_PATH ZONE_PRIVATE < "$WORK/zone.txt" || true
@@ -201,13 +206,29 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
-if present aws iam get-role --role-name "$NAME"; then
+if present GetRole aws iam get-role --role-name "$NAME"; then
   echo "present"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
     --description "TestRobin certificate function (REQ-594 clause 6)" >/dev/null
   echo "created"
 fi
+# Who may take the role is read before it is given anything, for a role that was there as for a new one: only
+# Lambda, and nothing else. A role that trusts anyone else is not given the certificate's rights; a person looks
+# (The permissions' proof says nothing about who may use them).
+aws iam get-role --role-name "$NAME" --query Role.AssumeRolePolicyDocument --output json > "$WORK/trusted.json" \
+  || die "who may take the role could not be read; the role was given nothing"
+python3 -I -c 'import json, sys
+want, got = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+def plain(doc):
+    out = []
+    for s in doc.get("Statement") or []:
+        s = dict(s); s.pop("Sid", None)
+        out.append(json.dumps(s, sort_keys=True))
+    return sorted(out)
+sys.exit(0 if isinstance(got, dict) and plain(got) == plain(want) else 1)' "$WORK/trust.json" "$WORK/trusted.json" \
+  || die "the role ${NAME} may be taken by someone other than Lambda alone; it was given nothing: a person looks"
+echo "only Lambda may take the role: read back"
 aws iam put-role-policy --role-name "$NAME" --policy-name "$NAME" --policy-document "file://${WORK}/policy.json"
 ROLE_ARN=$(aws iam get-role --role-name "$NAME" --query Role.Arn --output text)
 need "$ROLE_ARN" "the role's ARN"
@@ -292,8 +313,11 @@ aws logs create-log-group --log-group-name "$LOG_GROUP" 2>/dev/null || true  # i
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION"
 SETTINGS=(--runtime python3.13 --handler cert.handler --role "$ROLE_ARN" --timeout "$TIMEOUT" --memory-size "$MEMORY"
           --environment "file://${WORK}/env.json")
-if present aws lambda get-function --function-name "$NAME"; then
-  aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/cert.zip" >/dev/null
+if present GetFunction aws lambda get-function --function-name "$NAME"; then
+  WAS=$(aws lambda get-function-configuration --function-name "$NAME" --query 'Architectures[0]' --output text) \
+    || die "the existing function's architecture could not be read; nothing of it was changed"
+  [ "$WAS" = arm64 ] || die "the existing function ${NAME} is ${WAS}, not arm64; nothing of it was changed (remove it first: --remove)"
+  aws lambda update-function-code --function-name "$NAME" --architectures arm64 --zip-file "fileb://${WORK}/cert.zip" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME"
   aws lambda update-function-configuration --function-name "$NAME" "${SETTINGS[@]}" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME"
@@ -323,11 +347,36 @@ echo "### the schedule, every 12 hours ###"
 RULE_ARN=$(aws events put-rule --name "$NAME" --schedule-expression "rate(12 hours)" --state ENABLED \
   --description "TestRobin certificate function (REQ-594 clause 6)" --query RuleArn --output text)
 need "$RULE_ARN" "the schedule's ARN"
-if ! aws lambda add-permission --function-name "$NAME" --statement-id "${NAME}-schedule" \
-    --action lambda:InvokeFunction --principal events.amazonaws.com --source-arn "$RULE_ARN" >/dev/null 2>"$WORK/permission.err"; then
-  grep -q ResourceConflictException "$WORK/permission.err" \
-    || { cat "$WORK/permission.err" >&2; die "the schedule may not invoke the function"; }
-fi
+# The schedule's right to invoke the function is read from the function's own policy, never taken from an answer:
+# a conflict can mean the statement is there, is another one under the same name, or that Lambda was busy.
+# A statement of that name that is not exactly this one is replaced, and read again.
+permitted() {  # 0 exactly this statement is there; 1 none of that name; 2 one of that name that is another; 3 unreadable
+  if ! aws lambda get-policy --function-name "$NAME" --query Policy --output text >"$WORK/fpolicy.json" 2>"$WORK/fpolicy.err"; then
+    error_code_is "$WORK/fpolicy.err" ResourceNotFoundException GetPolicy && return 1
+    return 3
+  fi
+  python3 -I -c 'import json, sys
+doc = json.load(open(sys.argv[1])); sid, fn, rule = sys.argv[2:5]
+named = [s for s in doc.get("Statement") or [] if s.get("Sid") == sid]
+if not named: sys.exit(1)
+want = {"Sid": sid, "Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "lambda:InvokeFunction",
+        "Resource": fn, "Condition": {"ArnLike": {"AWS:SourceArn": rule}}}
+sys.exit(0 if len(named) == 1 and named[0] == want else 2)' "$WORK/fpolicy.json" "${NAME}-schedule" "$FUNCTION_ARN" "$RULE_ARN"
+}
+allowed=no
+for _ in $(seq 1 "$TRIES"); do
+  rc=0; permitted || rc=$?
+  case "$rc" in
+    0) allowed=yes; break ;;
+    1) aws lambda add-permission --function-name "$NAME" --statement-id "${NAME}-schedule" --action lambda:InvokeFunction \
+         --principal events.amazonaws.com --source-arn "$RULE_ARN" >/dev/null 2>"$WORK/permission.err" || true ;;
+    2) aws lambda remove-permission --function-name "$NAME" --statement-id "${NAME}-schedule" >/dev/null 2>"$WORK/permission.err" || true ;;
+    *) die "the function's policy could not be read ($(grep -m 1 '[^[:space:]]' "$WORK/fpolicy.err" | head -c 200)); the schedule's right to invoke it is unknown" ;;
+  esac
+  sleep "$PAUSE"
+done
+[ "$allowed" = yes ] || die "the schedule's right to invoke the function is not in the function's policy after ${TRIES} tries ($(grep -m 1 '[^[:space:]]' "$WORK/permission.err" 2>/dev/null | head -c 200))"
+echo "the schedule, and nothing else under that name, may invoke the function: read from its policy"
 FAILED=$(aws events put-targets --rule "$NAME" --targets "Id=1,Arn=${FUNCTION_ARN}" --query FailedEntryCount --output text)
 [ "$FAILED" = "0" ] || die "the schedule's target was refused (${FAILED} failed)"
 
@@ -347,7 +396,26 @@ case "$RESULT" in
   issued|"nothing to do") ;;
   *) die "the run did not issue or confirm a certificate (${RESULT}); the function and its schedule stay, and its record above says why" ;;
 esac
-SEEN=$(probe aws ssm get-parameter --name "${PARAMS[$([ "$MODE" = staging ] && echo 2 || echo 0)]}" --query Parameter.Type --output text) \
+# And only with its record written: the run says when its last write failed, and the mode's own record must hold
+# the certificate the run spoke of. An older record, or none, is not this run's proof.
+python3 -I -c 'import json, sys
+stored = open(sys.argv[2]).read()             # empty when there is no item
+answer, item, mode = json.load(open(sys.argv[1])), (json.loads(stored) if stored.strip() else {}).get("Item") or {}, sys.argv[3]
+if answer.get("record_written") is False:
+    sys.exit("the run could not write its record")
+try:
+    record = json.loads(item["record"]["S"]).get(mode)
+except (KeyError, ValueError, TypeError, AttributeError):
+    record = None
+if not isinstance(record, dict) or not record.get("serial") or not record.get("not_after"):
+    sys.exit("the record of mode %s names no certificate" % mode)
+if answer["result"] == "issued" and (record.get("result") != "issued" or record.get("serial") != answer.get("serial")):
+    sys.exit("the record of mode %s is not that of the certificate this run issued" % mode)
+if answer["result"] == "nothing to do" and answer.get("next_renewal") != record.get("next_renewal"):
+    sys.exit("the record of mode %s is not the one this run read" % mode)' "$WORK/out.json" "$WORK/item.json" "$MODE" 2>"$WORK/record.err" \
+  || die "the run answered ${RESULT}, but its record does not stand behind it ($(head -c 200 "$WORK/record.err")); the step is not finished: run it again"
+echo "the mode's record holds that certificate: read back"
+SEEN=$(probe GetParameter aws ssm get-parameter --name "${PARAMS[$([ "$MODE" = staging ] && echo 2 || echo 0)]}" --query Parameter.Type --output text) \
   || die "the stored pair could not be asked about: ${SEEN}"
 [ "$SEEN" = SecureString ] || die "the mode's pair is not stored as a SecureString (${SEEN})"
 echo "DONE (${MODE}): the function runs every 12 hours; its pair is stored (never read here). The app is unchanged: no deploy reads the pair yet."
