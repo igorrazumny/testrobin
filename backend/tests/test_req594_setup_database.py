@@ -45,6 +45,9 @@ elif cmd == "ec2 describe-security-groups":
     print(json.dumps([state["group"]] if "group" in state else []))
 elif cmd == "ec2 create-security-group":
     assert arg("--vpc-id") == "vpc-1" and arg("--group-name") == "testrobin-aurora-sg", a
+    import re   # as EC2 answered the first live run on 2026-11-18: a description outside this set is refused
+    if not re.fullmatch(r"[a-zA-Z0-9. _\-:/()#,@\[\]+=&;{}!$*]{0,255}", arg("--description") or ""):
+        fail("InvalidParameterValue", "CreateSecurityGroup", "Invalid security group description. Valid descriptions are strings less than 256 characters from the following set:  a-zA-Z0-9. _-:/()#,@[]+=&;{}!$*")
     state["group"] = {"GroupId": "sg-new", "IpPermissions": []}; save()
 elif cmd == "ec2 authorize-security-group-ingress":
     assert arg("--group-id") == "sg-new" and arg("--protocol") == "tcp", a
@@ -417,3 +420,10 @@ def test_an_unfinished_run_with_its_own_writer_and_no_parameter_is_finished(aws)
     r = aws.run()
     assert r.returncode == 0, r.stderr
     assert len(aws.state["phrases"]) == 2 and aws.calls("rds", "create-db-instance") == []
+
+
+def test_the_groups_description_is_one_ec2_accepts(aws):   # the first live run, 2026-11-18: an apostrophe was refused
+    assert aws.run().returncode == 0
+    (made,) = aws.calls("ec2", "create-security-group")
+    description = made[made.index("--description") + 1]
+    assert "'" not in description and description == "TestRobin Aurora: PostgreSQL from the app tasks only"
