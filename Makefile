@@ -105,6 +105,12 @@ exec-role-policy:
 setup-lifecycle:
 	bash deploy/aws/setup-lifecycle.sh $(ARGS)
 
+# REQ-594 clause 6 (certificate plan sections 3, 4 and 9): the certificate function testrobin-cert, its role (proved),
+# its bundle and its 12-hour schedule, then one checked run. The mode is always named: make setup-cert ARGS=staging
+# first, then ARGS=production. ARGS=--status reads only; the way back: ARGS=--remove (the parameters and the item stay).
+setup-cert:
+	bash deploy/aws/setup-cert.sh $(ARGS)
+
 # REQ-594 phase 2 step 3: the operator commands, in dry run (deploy/aws/lifecycle.sh; the operator plan's section 4).
 # Each writes the operators' dry-run item intent#dry-run only, then asks the reconciler once and says what it recorded.
 # lifecycle-status only reads. hold: HOURS=n, 1 to 72. sleep: refuses with work or unknown; ARGS=--force asks, typed.
