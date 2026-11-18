@@ -334,6 +334,17 @@ def test_without_a_timeout_program_no_call_is_made(tmp_path):
     assert r.returncode == 1 and "this image has no timeout program" in r.stdout and not reached
 
 
+def test_a_run_that_ends_leaves_no_process_behind(tmp_path):
+    """The watchdog's sleep ends with the program, whether it stops at step 1 or later."""
+    import time
+    mark = "487"                                              # a deadline nobody else sleeps for
+    program(tmp_path, ROLE_DEADLINE=mark, NEXT_URL="mysql://x")
+    program(tmp_path, ROLE_DEADLINE=mark)
+    time.sleep(0.5)
+    left = subprocess.run(["pgrep", "-f", f"sleep {mark}"], capture_output=True, text=True).stdout.split()
+    assert left == []
+
+
 @pytest.mark.skipif(not shutil.which("timeout"), reason="GNU timeout (in the task's image; coreutils on a developer's machine)")
 def test_good_strings_pass_step_one_in_both_spellings_and_then_the_connection_is_tried(tmp_path):
     for scheme in ("postgresql://", "postgresql+psycopg2://", "postgres://"):
