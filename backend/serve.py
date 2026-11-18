@@ -126,8 +126,13 @@ def main():
     servers = listeners(app, tls)
     if tls is None:
         logger.info("TLS listener off: %s is not set (REQ-594)", PAIR_ENV)
-    asyncio.run(run(servers))   # back when the servers have finished and every task still running was cancelled
-    save_evidence_before_exit()
+    try:
+        asyncio.run(run(servers))   # back when the servers have finished and every task still running was cancelled
+    finally:                        # also when a listener raised: the runs' tasks were cancelled and handed over all the same
+        try:
+            save_evidence_before_exit()
+        except Exception:  # noqa: BLE001 - whatever ended the servers is what the process ends with
+            logger.exception("REQ-481 the wait for the evidence at shutdown failed")
 
 
 def save_evidence_before_exit(worker=None):
