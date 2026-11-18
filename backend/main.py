@@ -833,6 +833,8 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
     """
     from backend.auth_local import get_current_user
     user = get_current_user(authorization)
+    if (refused := await run_sweep.refusal()) is not None:  # REQ-481 clause 6a: in ECS, no run before this task's name is established
+        return refused
 
     # REQ-583: headless is an SSRF primitive — it navigates arbitrary
     # URLs server-side and returns screenshots of the response. It is OFF by
@@ -1104,7 +1106,9 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
         return JSONResponse(status_code=501, content={"error": "DB not enabled"})
 
     user = get_current_user(authorization)
-    if not browser_sessions.owned_by(req.session_id, user.org_id):  # REQ-597 clause 1
+    if (refused := await run_sweep.refusal()) is not None:  # REQ-481 clause 6a; asked before the session is checked
+        return refused
+    if req.session_id not in active_connections or not browser_sessions.owned_by(req.session_id, user.org_id):  # REQ-597 clause 1
         return {"error": f"No session connected: {req.session_id}"}
     if execution_slots.blocked():
         return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})
@@ -1368,13 +1372,14 @@ async def start_parallel_run(req: ParallelRunRequest, authorization: str = Heade
     """Start parallel execution across multiple sessions of the caller's organization (REQ-597)."""
     from backend.auth_local import get_current_user
     org_id = get_current_user(authorization).org_id
+    if (refused := await run_sweep.refusal()) is not None:  # REQ-481 clause 6a; asked before the sessions are checked
+        return refused
     missing = [sid for sid in req.session_ids
                if sid not in active_connections or not browser_sessions.owned_by(sid, org_id)]
     if missing:
         return {"error": f"Sessions not connected: {missing}"}
     if not req.steps:
         return {"error": "No steps to execute"}
-
     if execution_slots.blocked():
         return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})
     run_id = str(uuid.uuid4())
