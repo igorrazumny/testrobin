@@ -305,8 +305,9 @@ if [ "$c" = 0 ]; then
 fi
 echo "### the security group (${GROUP}) ###"
 if [ "$g" = 1 ]; then
+  # EC2 takes only a-zA-Z0-9. _-:/()#,@[]+=&;{}!$* in a group's description (its own words, 2026-11-18): no apostrophe
   aws ec2 create-security-group --group-name "$GROUP" --vpc-id "$VPC" \
-    --description "TestRobin Aurora: PostgreSQL from the app's tasks only" >/dev/null || die "the security group could not be created"
+    --description "TestRobin Aurora: PostgreSQL from the app tasks only" >/dev/null || die "the security group could not be created"
   [ "$(state_of group_state)" = 0 ] || die "the security group was created and cannot be read back"
   echo "created"
 else
