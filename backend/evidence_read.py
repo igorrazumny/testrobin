@@ -6,8 +6,9 @@ backend/routes/evidence.py ask here once they do not find the run in memory. The
 
 - "stored"       the record was read and rebuilt (backend/evidence_codec.py), with every picture it names, or
                  with the ones that could not be had named in `missing`. `final` says whether it is the run's
-                 final record, and `incomplete` carries the cause when a save of the run had failed before
-                 this record was written (the worker's mark, backend/evidence_persist.py rule 1).
+                 final record, `incomplete` carries the cause when a save of the run had failed before
+                 this record was written (the worker's mark, backend/evidence_persist.py rule 1), and `sealed`
+                 says whether the store holds the run's seal (rule 8): only a sealed run's evidence is complete.
 - "not-saved"    the store says there is no record, and the database's row for the run carries the mark
                  "durable-v1": the run's evidence was meant to be kept and is not there.
 - "before"       the store has no record and the row carries no mark: a run from before TestRobin kept evidence
@@ -24,10 +25,12 @@ report() gives the run's report as it is stored, or makes it once and publishes 
 the same bytes (clause 2), and only what is stored is ever given out (plan item 4):
 
 - from the stored final record, when it is report-ready and every picture it names is there;
-- with the note that the evidence is incomplete (clause 7): from the stored final record when a picture is gone
-  or the record carries the worker's mark that a save had failed (also when later saves succeeded); or, for a run
-  still in this process's memory whose saves have all ended, from the live record when the store does not hold
-  its final record: what was not saved by then will not be;
+- with the note that the evidence is incomplete (clause 7): from the stored final record when the store holds no
+  seal for the run, a picture is gone, or the record carries the worker's mark that a save had failed (also when
+  later saves succeeded); or, for a run still in this process's memory whose saves have all ended, from the live
+  record when the store does not hold its final record: what was not saved by then will not be. The store alone
+  decides this, never this process's memory, so the report reads the same before and after a restart. (A final
+  record read in the moment before another process writes its seal is reported incomplete: the careful side.)
 - not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
   that means is decided elsewhere (plan item 7).
 """
@@ -47,9 +50,10 @@ class Found:
     """One answer: state, and for "stored" the record, what is missing and whether it is final; for "pdf" the
     bytes in `data`; for "unavailable" the cause."""
 
-    def __init__(self, state, record=None, missing=(), final=False, data=None, cause=None, incomplete=None):
+    def __init__(self, state, record=None, missing=(), final=False, data=None, cause=None, incomplete=None,
+                 sealed=False):
         self.state, self.record, self.missing, self.final = state, record, list(missing), final
-        self.data, self.cause, self.incomplete = data, cause, incomplete
+        self.data, self.cause, self.incomplete, self.sealed = data, cause, incomplete, sealed
 
     def __repr__(self):
         return f"Found({self.state!r}{', ' + str(self.cause) if self.cause else ''})"
@@ -113,6 +117,14 @@ def find(run_id):
         found = Found("stored", record, missing, final=read.data.get("final") is True,
                       incomplete=read.data.get("incomplete") or None)
         if found.final:
+            try:
+                seal = store.read_seal(run_id)
+            except Exception as exc:  # noqa: BLE001
+                return _unavailable(run_id, "the seal: " + evidence_persist.cause_of(exc))
+            if seal.state == "unavailable":
+                return _unavailable(run_id, f"the seal could not be read ({seal.cause})")
+            found.sealed = seal.state == "stored"
+        if found.final and found.sealed:      # an unsealed one is read again: its seal may still be on its way
             with _lock:
                 _kept[run_id] = found
                 while len(_kept) > KEEP:
@@ -151,9 +163,8 @@ def report(run_id, render, live=None):
     if found.state == "unavailable":
         return found
     whole = found.state == "stored" and found.final and found.record.report_ready()
-    if whole:   # incomplete when a picture is gone, or a save of the run had failed, whatever succeeded afterwards
-        marked = live is not None and evidence_persist.shared().state(run_id) == "incomplete"
-        record, incomplete = found.record, bool(found.missing or found.incomplete or marked)
+    if whole:   # complete only when sealed, with every picture there and no mark of a failed save: the store's word
+        record, incomplete = found.record, bool(found.missing or found.incomplete or not found.sealed)
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
     else:

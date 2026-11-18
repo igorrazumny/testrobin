@@ -468,10 +468,133 @@ def test_for_a_run_in_memory_a_report_that_cannot_be_published_is_being_saved(pr
     assert f"runs/{RUN}/report.pdf" not in s3.objects
 
 
-def test_a_run_marked_incomplete_after_its_final_record_landed_says_so_too(process, client, s3):   # the worker's word counts
+# --- The store alone says complete (the worker's rule 8) ----------------------------------
+NOTE = "Evidence incomplete: a save of this run's evidence failed."
+
+
+def page_of(client):
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200, r.text
+    return " ".join(pdf_text(r.content).split())
+
+
+def both_ways(process, client, s3, first_download):
+    """The report's first page, first asked for while the run is in memory or only after a restart; then again
+    after another restart, where it must be the same stored document."""
+    if first_download == "after a restart":
+        process()
+    first = client.get(f"/reports/{RUN}")
+    assert first.status_code == 200, first.text
+    process()
+    assert client.get(f"/reports/{RUN}").content == first.content == s3.objects[f"runs/{RUN}/report.pdf"][0]
+    return " ".join(pdf_text(first.content).split())
+
+
+WHEN = pytest.mark.parametrize("first_download", ["while the run is in memory", "after a restart"])
+
+
+@WHEN
+def test_a_sealed_run_reads_complete_whenever_its_report_is_first_made(process, client, s3, first_download):   # the control
     worker = persist.shared()
     a_live_run(worker)
-    assert worker.drain(5) == 0 and "incomplete" not in s3.record()     # the final record was written before the mark
-    worker._incomplete(RUN, "not saved before shutdown")                 # as the shutdown's wait does (rule 6)
-    page = " ".join(pdf_text(client.get(f"/reports/{RUN}").content).split())
-    assert "Evidence incomplete: a save of this run's evidence failed." in page and "Evidence state complete" not in page
+    assert worker.drain(5) == 0 and worker.state(RUN) == "stored" and s3.objects[f"runs/{RUN}/complete.json"][0] == es.SEAL
+    page = both_ways(process, client, s3, first_download)
+    assert NOTE not in page and "Evidence state" in page
+
+
+@WHEN
+def test_a_final_record_that_landed_with_its_answer_lost_reads_incomplete_both_ways(process, client, s3, first_download):
+    worker = persist.shared()
+    a_live_run(worker, final=False)
+    assert worker.drain(5) == 0
+    s3.fault("put", "after", "record.json")                      # the final PUT lands; its answer is lost,
+    plain = s3.put_object
+
+    def put(**call):
+        try:
+            return plain(**call)
+        finally:
+            if call["Key"].endswith("record.json"):
+                s3.fault("get", "AccessDenied", "record.json")   # and the read-back that follows is refused
+    s3.put_object = put
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and worker.settled(RUN) is True
+    s3.put_object = plain
+    s3.faults.clear()
+    assert s3.record()["final"] is True and "incomplete" not in s3.record()      # the final record is there, unmarked,
+    assert f"runs/{RUN}/complete.json" not in s3.objects                          # and nothing says complete
+    page = both_ways(process, client, s3, first_download)
+    assert NOTE in page and "Evidence state incomplete, review required" in page and "Evidence state complete" not in page
+
+
+@WHEN
+def test_a_run_marked_incomplete_while_its_final_record_was_in_flight_reads_incomplete_both_ways(process, client, s3, first_download):
+    worker = persist.shared()
+    a_live_run(worker, final=False)
+    assert worker.drain(5) == 0
+    plain = worker.store.write_record
+
+    def lands_late(run_id, stored):
+        answer = plain(run_id, stored)
+        worker._incomplete(run_id, "not saved before shutdown")   # the shutdown's limit, reached while the call ran
+        return answer
+    worker.store.write_record = lands_late
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete"
+    assert s3.record()["final"] is True and f"runs/{RUN}/complete.json" not in s3.objects
+    page = both_ways(process, client, s3, first_download)
+    assert NOTE in page and "Evidence state complete" not in page
+
+
+@WHEN
+def test_a_seal_that_could_not_be_stored_reads_incomplete_both_ways(process, client, s3, first_download):
+    worker = persist.shared()
+    a_live_run(worker, final=False)
+    assert worker.drain(5) == 0
+    for _ in range(es.ATTEMPTS):
+        s3.fault("put", "SlowDown", "complete.json")
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and f"runs/{RUN}/complete.json" not in s3.objects
+    s3.faults.clear()
+    assert NOTE in both_ways(process, client, s3, first_download)
+
+
+@WHEN
+def test_the_store_decides_also_against_this_process_s_memory(process, client, s3, first_download):
+    """The seal landed and its answer was lost for good: this worker reads incomplete, the store says complete.
+    The report goes by the store, so it reads the same whenever it is first made."""
+    worker = persist.shared()
+    a_live_run(worker, final=False)
+    assert worker.drain(5) == 0
+    s3.fault("put", "after", "complete.json")
+    s3.fault("get", "AccessDenied", "complete.json")
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and f"runs/{RUN}/complete.json" in s3.objects
+    page = both_ways(process, client, s3, first_download)
+    assert NOTE not in page
+
+
+@WHEN
+def test_a_seal_that_cannot_be_read_is_unavailable_and_nothing_is_published(process, client, s3, first_download):
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "stored"
+    if first_download == "after a restart":
+        process()
+    s3.fault("get", "SlowDown", "complete.json")
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.headers["Retry-After"] == "60" and r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+    assert NOTE not in page_of(client)                             # once the store answers: sealed, so complete
+
+
+def test_a_final_record_without_a_seal_is_read_again_and_never_kept_as_complete(process, client, s3):
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0
+    seal = s3.objects.pop(f"runs/{RUN}/complete.json")
+    process()
+    found = reading.find(RUN)
+    assert found.state == "stored" and found.final and found.sealed is False and RUN not in reading._kept
+    s3.objects[f"runs/{RUN}/complete.json"] = seal                 # another process's seal arrives
+    assert reading.find(RUN).sealed is True and RUN in reading._kept

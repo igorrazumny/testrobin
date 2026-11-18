@@ -29,7 +29,7 @@ class Store:
     """Records what the worker gives it, in order; refuses on request."""
 
     def __init__(self):
-        self.calls, self.refuse = [], False
+        self.calls, self.refuse, self.sealed = [], False, []
 
     def put_image(self, run_id, name, data):
         if self.refuse:
@@ -42,6 +42,11 @@ class Store:
         self.calls.append(("record", run_id, stored["sequence"], stored["final"], len(stored["steps"]),
                            stored["record"]["overall_status"]))
         return "written"
+
+    def seal(self, run_id):
+        if self.refuse:
+            raise evidence_store.Unavailable("refused")
+        self.sealed.append(run_id)
 
 
 class Driver:
