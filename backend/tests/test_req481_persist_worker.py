@@ -32,7 +32,7 @@ class Refused(Exception):
 
 class Store:
     def __init__(self):
-        self.calls, self.fail, self.gate = [], {}, None
+        self.calls, self.fail, self.gate, self.seals = [], {}, None, []
 
     def _maybe_fail(self, what):
         if self.gate is not None:
@@ -50,6 +50,10 @@ class Store:
         self._maybe_fail("record")
         self.calls.append(("record", run_id, stored["sequence"], stored["final"], len(stored["steps"])))
         return "written"
+
+    def seal(self, run_id):
+        self._maybe_fail("seal")
+        self.seals.append(run_id)
 
 
 def a_record(run_id=RUN):
@@ -609,3 +613,70 @@ def test_every_record_written_after_a_failed_save_carries_the_cause_and_none_bef
     assert [(w["sequence"], w.get("incomplete")) for w in written] == [(0, None), (2, "Refused (SlowDown)")]
     assert written[-1]["final"] is True and worker.state(RUN) == "incomplete"
     assert "incomplete" not in written[0]           # a record written while all is well carries no such key
+
+
+# --- rule 8: the seal ----------------------------------------------------------------------------------------------------
+def test_the_seal_follows_the_final_record_of_a_run_none_of_whose_saves_failed(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    settle(worker)
+    assert store.seals == [] and worker.state(RUN) == "saving"      # no seal before the final record
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert store.seals == [RUN] and worker.state(RUN) == "stored"
+
+
+@pytest.mark.parametrize("what", ["image", "record"])
+def test_a_run_one_of_whose_saves_failed_is_never_sealed(worker, store, what):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    store.fail[what] = Refused("SlowDown")
+    add_step(record, 1, PNG[0])
+    worker.step(RUN)
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert store.calls[-1][:4] == ("record", RUN, 2, True) and store.seals == [] and worker.state(RUN) == "incomplete"
+
+
+def test_a_final_record_that_fails_is_not_sealed(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    record.finalize()
+    store.fail["record"] = Refused("AccessDenied")
+    worker.final(RUN)
+    settle(worker)
+    assert store.seals == [] and worker.state(RUN) == "incomplete"
+
+
+def test_a_seal_that_cannot_be_stored_leaves_the_run_incomplete_never_stored(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    record.finalize()
+    store.fail["seal"] = Refused("SlowDown")
+    worker.final(RUN)
+    settle(worker)
+    assert store.seals == [] and worker.state(RUN) == "incomplete" and worker.cause(RUN) == "Refused (SlowDown)"
+
+
+def test_a_run_marked_incomplete_while_its_final_record_is_in_flight_is_not_sealed(worker, store):
+    record = a_record()
+    worker.begin(RUN, record, durable=True)
+    settle(worker)
+    plain = store.write_record
+
+    def lands_late(run_id, stored):
+        answer = plain(run_id, stored)
+        if stored["final"]:
+            worker._incomplete(run_id, "not saved before shutdown")   # the shutdown's limit, reached meanwhile (rule 6)
+        return answer
+    store.write_record = lands_late
+    record.finalize()
+    worker.final(RUN)
+    settle(worker)
+    assert store.calls[-1][:4] == ("record", RUN, 1, True) and store.seals == [] and worker.state(RUN) == "incomplete"
