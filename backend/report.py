@@ -208,6 +208,8 @@ def evidence_state(record):
 
 
 def outcome(record):
+    if getattr(record, "interrupted", None):  # REQ-481 clause 6: a run cut off by a stop is an execution error,
+        return "EXECUTION ERROR"               # whatever the steps saved before the stop show
     words = [result_word(s) for s in record.steps]
     if not words:  # the run ended before its first step (the browser did not start, for example)
         return "EXECUTION ERROR"
@@ -312,6 +314,10 @@ INCOMPLETE_NOTE = ("Evidence incomplete: a save of this run's evidence failed. "
                    "This report holds what was recorded; steps or pictures may be missing.")
 
 
+INTERRUPTED_NOTE = ("Evidence incomplete: TestRobin stopped during the run. "
+                    "This report holds the steps saved before it stopped.")
+
+
 def generate_report(record: EvidenceRecord, incomplete: bool = False) -> bytes:
     """Two passes: the first learns the page of every step section for the ledger's page column. `incomplete`
     puts REQ-481's note on the first page; without it the document is byte for byte what it always was."""
@@ -373,7 +379,8 @@ def _first_page(pdf, record, incomplete=False):
     if incomplete:
         pdf.set_font(_F, "B", 10)
         pdf.set_text_color(*COLOURS[ERROR])
-        pdf.multi_cell(0, 5, INCOMPLETE_NOTE, new_x="LMARGIN", new_y="NEXT")
+        pdf.multi_cell(0, 5, INTERRUPTED_NOTE if getattr(record, "interrupted", None) else INCOMPLETE_NOTE,
+                       new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
         pdf.ln(2)
     demo = (getattr(record, "initiated_by", "") or "").lower() == DEMO_EMAIL

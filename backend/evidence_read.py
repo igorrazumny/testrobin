@@ -32,14 +32,31 @@ the same bytes (clause 2), and only what is stored is ever given out (plan item 
 - not yet ("pending") from a final record that has no seal and no such failure when the run is not in this
   process's memory: its writer may still be at work in another process, and a report published now would say for
   good that a save failed when none did. It waits until the seal is there or the
-  end of the run's owner is known (plan item 7, a later change). Complete is never said without the seal, and
-  never from this process's memory, so a restart cannot turn an incomplete report into a complete one;
-- not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
-  that means is decided elsewhere (plan item 7).
+  row names an owner that backend/run_owner.py finds gone (then no seal will ever come, and the report carries
+  the note). An owner that is alive or cannot be
+  judged leaves it waiting. Complete is never said without the seal, and never from this process's memory, so a
+  restart cannot turn an incomplete report into a complete one;
+- the interrupted report, whenever the row of a run that is not in memory says the run was interrupted,
+  whatever the store holds beside it: a final record, sealed or not, marked or not. The row has the first word,
+  so that the report and the run page never disagree;
+- from a stored record that is not final and whose run is not in memory, only once the run's row says the run
+  was interrupted (backend/run_sweep.py wrote that on evidence of its owner's end): then from a settled copy of
+  that record, as an execution error with the note that TestRobin stopped during the run (clause 6). The stored
+  record itself is never rewritten. Until the row says so the report waits ("pending"); a row that ended some
+  other way with no final record stored waits too, and what its report should say is still open.
+
+run() gives what the run page reads (the shape of backend/orchestrator.py's ExecutionRun.to_dict) for a run that
+is not in memory (plan item 8). The row decides the status: "running" until its owner ends it or the sweep marks
+it interrupted (backend/run_sweep.py), then what was written, with the reason as status_message. The steps come
+from the stored record (final or not), or, where nothing is stored, from the run's step rows; with neither there
+are none, and the page words such a run by its own rules. A run with no row is nobody's here, as before. The
+run's warnings (REQ-586) are not stored anywhere yet and read as none.
 """
+import copy
 import logging
 import threading
 from collections import OrderedDict
+from datetime import timezone
 
 from backend import evidence_codec, evidence_persist, evidence_store
 
@@ -86,8 +103,10 @@ def mark_of(run_id):
     return None if row is None else (row[0] or "")
 
 
-def find(run_id):
-    """The stored evidence of a run that is not in memory, as one of the answers in the header."""
+def find(run_id, pictures=True):
+    """The stored evidence of a run that is not in memory, as one of the answers in the header. With `pictures`
+    false no picture is asked for (each reads as missing) and nothing is kept: for a reader that wants the steps
+    only, as the run page does."""
     store = evidence_persist.shared().store
     if store is None:
         return Found("unknown")
@@ -98,7 +117,7 @@ def find(run_id):
     with _lock:
         if run_id in _kept:
             _kept.move_to_end(run_id)
-            return _kept[run_id]
+            return _kept[run_id]            # whole, pictures and all: good for either reader
     try:
         read = store.read_record(run_id)
     except Exception as exc:  # noqa: BLE001 - the store's own reads do not raise; a store that does is unknown too
@@ -107,6 +126,8 @@ def find(run_id):
         return _unavailable(run_id, read.cause)
     if read.state == "stored":
         def load(name):
+            if not pictures:
+                return None
             picture = store.read_image(run_id, name)
             if picture.state == "unavailable":
                 raise _NotAsked(picture.cause)
@@ -119,7 +140,7 @@ def find(run_id):
             return _unavailable(run_id, f"the stored record cannot be used ({exc})")
         found = Found("stored", record, missing, final=read.data.get("final") is True,
                       incomplete=read.data.get("incomplete") or None)
-        if found.final:
+        if found.final and pictures:              # the run page's read (no pictures) needs no seal and keeps nothing
             try:
                 seal = store.read_seal(run_id)
             except Exception as exc:  # noqa: BLE001
@@ -127,7 +148,7 @@ def find(run_id):
             if seal.state == "unavailable":
                 return _unavailable(run_id, f"the seal could not be read ({seal.cause})")
             found.sealed = seal.state == "stored"
-        if found.final and found.sealed:      # an unsealed one is read again: its seal may still be on its way
+        if found.final and found.sealed and pictures:   # an unsealed one is read again: its seal may still be on its way
             with _lock:
                 _kept[run_id] = found
                 while len(_kept) > KEEP:
@@ -168,16 +189,147 @@ def report(run_id, render, live=None):
     whole = found.state == "stored" and found.final and found.record.report_ready()
     if whole:
         failed = bool(found.missing or found.incomplete)       # established in the store itself
-        if not failed and not found.sealed and live is None:
-            return Found("pending")                              # no seal yet, and its writer may still be at work
         record, incomplete = found.record, failed or not found.sealed
+        if live is None:
+            # The run's row has the first word for every stored record of a run this process does not hold: a row
+            # that says interrupted gives the interrupted report, whatever the store shows beside it (a mark, a
+            # missing picture, even a seal that landed late), so that the report and the run page never disagree.
+            # Only then: no seal and no failure, is its writer still at work?
+            try:
+                row = row_of(run_id)
+                if _interrupted(row):
+                    record, incomplete = _cut_off(found.record, row), True
+                elif not failed and not found.sealed and _writer_ended(row) is None:
+                    return Found("pending")
+            except Exception as exc:  # noqa: BLE001 - a row or an owner that cannot be asked decides nothing
+                return _unavailable(run_id, "the run's row or its owner: " + evidence_persist.cause_of(exc))
     elif live is not None:
         record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
+    elif found.state != "stored":
+        return found
     else:
-        return Found("pending") if found.state == "stored" else found
+        try:
+            row = row_of(run_id)
+        except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
+            return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
+        if not _interrupted(row):
+            return Found("pending")
+        record, incomplete = _cut_off(found.record, row), True
     pdf = render(record, incomplete)
     try:
         return Found("pdf", data=store.publish_report(run_id, pdf))
     except evidence_store.Unavailable as exc:
         logger.error("REQ-481 the report of run %s could not be stored: %s", run_id, evidence_persist.cause_of(exc))
         return Found("saving")
+
+
+def row_of(run_id):
+    """The database's row for the run with its step rows, as a dict; None when there is no row or no database.
+    Raises when the database cannot be asked."""
+    from backend.db import get_db, use_db
+    if not use_db():
+        return None
+    from backend.db.models import Organization, Run, RunStep
+    from backend.demo import ORG_SLUG
+    db = next(get_db())
+    try:
+        row = db.query(Run.status, Run.result_summary, Run.app_id, Run.created_at, Run.finished_at, Run.owner, Organization.slug).outerjoin(
+            Organization, Organization.id == Run.org_id).filter(Run.id == run_id).first()
+        if row is None:
+            return None
+        steps = db.query(RunStep.step_order, RunStep.status, RunStep.result).filter(RunStep.run_id == run_id).order_by(RunStep.step_order).all()
+    finally:
+        db.close()
+    return {"status": row[0], "summary": row[1] if isinstance(row[1], dict) else {}, "app_id": row[2],
+            "created_at": row[3], "finished_at": row[4], "owner": row[5], "demo": row[6] == ORG_SLUG,
+            "steps": [tuple(s) for s in steps]}
+
+
+def _epoch(moment):
+    """A row's time (stored without a zone, in UTC) as the seconds the run page counts in; None stays None."""
+    if moment is None:
+        return None
+    return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
+
+
+_WORDS = {"passed": ("done", "passed"), "failed": ("failed", "element_not_found"),
+          "skipped": ("skipped", "pending", "not_run"), "errors": ("error",)}
+
+
+def run(run_id):
+    """What the run page reads for a run that is not in memory: "run" with the dictionary in `data`; "unknown"
+    when no row knows the run; "unavailable" when the database or the store could not be asked."""
+    try:
+        evidence_store.EvidenceStore.prefix(run_id)
+    except (ValueError, AttributeError, TypeError):
+        return Found("unknown")
+    try:
+        row = row_of(run_id)
+    except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
+        return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
+    if row is None or row["demo"]:
+        # REQ-612: a demo visitor's run is readable only while it is in memory and theirs (backend/demo.py). The demo
+        # keeps bare rows of the last day to count its caps; such a row is nobody's run here, as before this change.
+        # Told by the row's organization, which is durable, never by memory.
+        return Found("unknown")
+    found = find(run_id, pictures=False)    # the page asks the evidence routes for pictures; none is read here
+    if found.state == "unavailable":
+        return found
+    record = found.record if found.state == "stored" else None
+    if record is not None:
+        results = [{"step_number": s.step_number, "status": s.actual_status, "action_sent": None,
+                    "result_data": {"status": s.actual_status, "verification_method": s.verification_method,
+                                    "step_summary": s.step_summary, "error": s.error},
+                    "started_at": s.started_at, "finished_at": s.finished_at, "retries": 0, "error": s.error}
+                   for s in record.steps]
+    else:
+        results = [{"step_number": order, "status": status, "action_sent": None, "result_data": result,
+                    "started_at": None, "finished_at": None, "retries": 0,
+                    "error": result.get("error") if isinstance(result, dict) else None}
+                   for order, status, result in row["steps"]]
+    kept = row["summary"]
+    summary = {word: kept.get(word, sum(1 for r in results if str(r["status"]).lower() in statuses))
+               for word, statuses in _WORDS.items()}
+    summary["total"] = kept.get("total", len(results))
+    return Found("run", data={
+        "run_id": run_id, "session_id": "", "status": row["status"], "total_steps": summary["total"],
+        "current_step": len(results),
+        "started_at": record.created_at if record is not None else _epoch(row["created_at"]),
+        "finished_at": _epoch(row["finished_at"]), "status_message": kept.get("status_message"),
+        "next_check_at": None, "app_id": row["app_id"] or "", "title": record.title if record is not None else "",
+        "results": results, "warnings": [], "headless": record is not None and record.mode == "headless",
+        "summary": summary})
+
+
+def _cut_off(record, row):
+    """The copy the report of an interrupted run is made from: the stored record as it was, ended at the moment
+    the row was marked, as an execution error. A copy of its own, always: `record` may be the rebuilt record this
+    module keeps for every other reader (a sealed final one), and that one stays as the store holds it.
+    """
+    reason = row["summary"].get("status_message") or "TestRobin stopped during the run"
+    record = copy.deepcopy(record)
+    record.finalize()
+    record.finished_at = _epoch(row["finished_at"]) or record.finished_at
+    record.overall_status, record.interrupted = "error", reason
+    record.execution_summary = f"{reason}. {record._fallback_summary()}"
+    return record
+
+
+def _writer_ended(row):
+    """Whether the process that was saving a run's evidence is known to have ended: "interrupted" when the row
+    says so (the sweep wrote it on evidence), "gone" when the row's owner is judged gone now, None otherwise:
+    no row, no owner, an owner that is alive, or one nobody can judge (unknown is never gone)."""
+    if row is None:
+        return None
+    if _interrupted(row):
+        return "interrupted"
+    if not row["owner"]:
+        return None
+    from backend import run_owner, run_sweep
+    verdict, _why = run_sweep.shared().owners.verdict(row["owner"])
+    return "gone" if verdict == run_owner.GONE else None
+
+
+def _interrupted(row):
+    """Whether the run's row says the run was interrupted (backend/run_sweep.py wrote that on evidence)."""
+    return row is not None and row["summary"].get("interrupted") is True and row["status"] != "running"
