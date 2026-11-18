@@ -31,6 +31,7 @@ ATTEMPTS = 4                 # how often one write is tried against other writer
 ABSENT_CODES = {"NoSuchKey", "404", "NotFound"}
 EXISTS_CODES = {"PreconditionFailed", "412"}              # the condition did not hold: for a create, the key exists
 CONFLICT_CODES = {"ConditionalRequestConflict", "409"}    # S3 could not decide yet: says nothing of what is stored
+SEAL = b'{"complete": true}\n'                             # runs/<id>/complete.json, written after the final record
 
 
 class Unavailable(Exception):
@@ -108,6 +109,13 @@ class EvidenceStore:
 
     def read_image(self, run_id, sha256):
         return self._get(self.prefix(run_id) + f"images/{self._hash(sha256)}.png")
+
+    def read_seal(self, run_id):
+        """Whether the run's evidence was sealed complete: stored, absent, or unavailable (nobody knows)."""
+        read = self._get(self.prefix(run_id) + "complete.json")
+        if read.state == "stored" and read.data != SEAL:
+            return Read("unavailable", cause="the stored seal is not a seal")
+        return read
 
     # --- writing ------------------------------------------------------------------------------------------------
     @staticmethod
@@ -196,6 +204,15 @@ class EvidenceStore:
             return self._create(self.prefix(run_id) + "report.pdf", pdf, "application/pdf", lambda stored: True)
         except Unavailable as exc:
             raise Unavailable(f"the report could not be published: {exc}") from None
+
+
+    def seal(self, run_id):
+        """Say, once and for good, that every save of the run was accepted (the worker's rule 8). Raises Unavailable
+        when it cannot be told whether the seal is stored; whoever reads the run then finds out from the store."""
+        try:
+            self._create(self.prefix(run_id) + "complete.json", SEAL, "application/json", lambda stored: stored == SEAL)
+        except Unavailable as exc:
+            raise Unavailable(f"the seal could not be stored: {exc}") from None
 
 
 def from_environment(env=None, client=None):
