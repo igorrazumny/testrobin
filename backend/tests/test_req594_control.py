@@ -273,7 +273,8 @@ def test_the_wrappers_sit_inside_the_origin_check():
 # --- the dashboard's automatic refreshes mark themselves ----------------------------------------------------
 
 def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
-    app_jsx = (ROOT / "dashboard" / "app.jsx").read_text()
+    # the page's own scripts: app.jsx and, since the split of 2026-11-18, the panels moved out of it (panels.jsx)
+    app_jsx = (ROOT / "dashboard" / "app.jsx").read_text() + "\n" + (ROOT / "dashboard" / "panels.jsx").read_text()
     assert 'const BACKGROUND = { headers: { "X-TestRobin-Background": "1" } };' in app_jsx
     for call_site in ("authFetch(`${API_BASE}/sessions`, BACKGROUND)", "authFetch(`${API_BASE}/runs/${runId}`, BACKGROUND)",
                       "authFetch(`${API_BASE}/evidence/${runId}`, BACKGROUND)"):
@@ -453,10 +454,16 @@ TIMERS = {  # every timer in the dashboard, and what it does; a new one must be 
                           "pollHandle = setInterval(async () => {": "run poll, marked",
                           "await new Promise(r => setTimeout(r, 3000))": "report retries, marked",
                           "const iv = setInterval(check, 3000)": "sessions poll, marked",
-                          "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked",
-                          "reject(new Error(\"Save timed out": "no request",
-                          "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
-                          "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+                          "const iv = setInterval(fetchEvidence, 1000)": "evidence poll, marked"},
+    "dashboard/panels.jsx": {"reject(new Error(\"Save timed out": "no request",
+                             "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request",
+                             "saveTimerRef.current = setTimeout(() => setSaveStatus(null), 2000)": "no request"}}
+
+
+def test_every_script_of_the_dashboard_is_in_the_timers_list():
+    """A script added to the page (as panels.jsx was) must be listed, or its timers would go unclassified unseen."""
+    scripts = {"dashboard/" + p.name for p in (ROOT / "dashboard").glob("*.jsx")}
+    assert scripts == set(TIMERS), f"list these scripts in TIMERS: {sorted(scripts - set(TIMERS))}"
 
 
 def test_every_timer_of_the_dashboard_is_classified():
