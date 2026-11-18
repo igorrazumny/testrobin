@@ -151,6 +151,13 @@ class Persister:
             run = self.runs.get(run_id)
             return run["cause"] if run else None
 
+    def settled(self, run_id):
+        """Whether nothing more will be saved for the run: its final record was handed over, or could not be, and
+        no save of it is open. None for a run that is not durable. Until then a reader waits (a report)."""
+        with self.lock:
+            run = self.runs.get(run_id)
+            return None if run is None else bool(run["closed"] and not run["open"])
+
     # --- inside ------------------------------------------------------------------------------------------------------
     def _hand_over(self, run_id, final):
         try:

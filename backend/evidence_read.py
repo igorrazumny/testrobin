@@ -19,9 +19,15 @@ A picture that is absent is named in `missing`; a picture that could not be aske
 unavailable, since a later try may have it. A final record is kept in memory for the next request (a report, then
 its pictures), at most KEEP of them; a record that is not final is read again each time.
 
-report() gives the run's report as it is stored, or makes it once from a final, complete record and publishes it
-create-only, so everyone gets the same bytes (clause 2). It makes none from a record that is not final, not
-report-ready, or not complete: that answer says so, and nothing is published.
+report() gives the run's report as it is stored, or makes it once and publishes it create-only, so everyone gets
+the same bytes (clause 2), and only what is stored is ever given out (plan item 4):
+
+- from the stored final record, when it is report-ready and every picture it names is there;
+- with the note that the evidence is incomplete (clause 7), from the stored final record when a picture is gone,
+  or, for a run still in this process's memory whose saves have all ended, from the live record when the store
+  does not hold its final record: what was not saved by then will not be;
+- not at all from a stored record that is not final and whose run is not in memory: its run was cut off, and what
+  that means is decided elsewhere (plan item 7).
 """
 import logging
 import threading
@@ -118,11 +124,11 @@ def find(run_id):
     return Found("not-saved" if mark == evidence_store.MARK else "before")
 
 
-def report(run_id, render):
-    """The run's report for a run that is not in memory: "pdf" with the stored bytes; "pending" when the stored
-    record is not final or not report-ready; "incomplete" when it is final but not all of its pictures are there;
-    "saving" when the report was made and could not be stored; or one of find()'s answers. `render(record)` makes
-    the PDF; what it raises is the caller's."""
+def report(run_id, render, live=None):
+    """The run's report: "pdf" with the stored bytes; "pending" when there is nothing yet to make it from;
+    "saving" when it was made and could not be stored; or one of find()'s answers. `live` is the run's own
+    record when the run is in memory, report-ready, and every save of it has ended. `render(record, incomplete)`
+    makes the PDF; what it raises is the caller's."""
     store = evidence_persist.shared().store
     if store is None:
         return Found("unknown")
@@ -138,13 +144,18 @@ def report(run_id, render):
     if stored.state == "unavailable":
         return _unavailable(run_id, stored.cause)
     found = find(run_id)
-    if found.state != "stored":
+    if found.state == "unavailable":
         return found
-    if not found.final or not found.record.report_ready():
-        return Found("pending")
-    if found.missing:
-        return Found("incomplete", missing=found.missing)
-    pdf = render(found.record)
+    whole = found.state == "stored" and found.final and found.record.report_ready()
+    if whole and not found.missing:
+        record, incomplete = found.record, False
+    elif live is not None:
+        record, incomplete = live, True       # the store lacks something of it, and nothing more will be saved
+    elif whole:
+        record, incomplete = found.record, True
+    else:
+        return Found("pending") if found.state == "stored" else found
+    pdf = render(record, incomplete)
     try:
         return Found("pdf", data=store.publish_report(run_id, pdf))
     except evidence_store.Unavailable as exc:

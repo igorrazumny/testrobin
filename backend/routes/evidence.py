@@ -20,7 +20,7 @@ import logging
 from fastapi import APIRouter
 from fastapi.responses import JSONResponse, Response
 
-from backend import evidence, evidence_read
+from backend import evidence, evidence_persist, evidence_read
 from backend.report import generate_report
 
 logger = logging.getLogger("testrobin")
@@ -29,7 +29,6 @@ router = APIRouter()
 UNAVAILABLE = "TestRobin cannot read this run's evidence at the moment. Try again in a minute."
 NOT_SAVED = "This run's evidence could not be saved, so it is not available."
 BEFORE = "This report is from before TestRobin kept reports and is no longer available."
-INCOMPLETE = "This run's evidence was not saved completely, so its report cannot be made."
 
 
 def _unavailable():
@@ -56,18 +55,19 @@ def _stored_record(run_id):
     return None, None
 
 
-def _stored_report(run_id):
-    """The report of a run that is not in memory (REQ-481 clause 2: the stored document, made once)."""
+def _stored_report(run_id, live=None):
+    """The report as it is stored, made and published once if it is not yet (REQ-481 clause 2). `live` is the
+    record of a run still in memory whose saves have ended."""
     try:
-        found = evidence_read.report(run_id, generate_report)
+        found = evidence_read.report(run_id, lambda record, incomplete: generate_report(record, incomplete=incomplete), live)
     except Exception as e:  # noqa: BLE001 - the renderer's failure, as for a live run
         logger.error("PDF generation failed for %s: %s", run_id, e)
         return JSONResponse(status_code=500, content={"error": f"PDF generation failed: {e}"})
     if found.state == "pdf":
         return _pdf(run_id, found.data)
-    if found.state == "unavailable":
+    if found.state == "unavailable" and live is None:
         return _unavailable()
-    if found.state == "saving":
+    if found.state in ("saving", "unavailable"):   # for a run still here, storage trouble is a wait, not an error
         return JSONResponse(status_code=202, headers={"Retry-After": "60"},
                             content={"status": "saving", "message": "The report is being saved; try again in a minute.",
                                      "retry_after_s": 60})
@@ -75,8 +75,8 @@ def _stored_report(run_id):
         return JSONResponse(status_code=202, headers={"Retry-After": "3"},
                             content={"status": "completing", "retry_after_s": 3,
                                      "message": "The run has not finished; the report is available once it has."})
-    if found.state in ("incomplete", "not-saved"):
-        return JSONResponse(status_code=404, content={"error": INCOMPLETE if found.state == "incomplete" else NOT_SAVED})
+    if found.state == "not-saved":
+        return JSONResponse(status_code=404, content={"error": NOT_SAVED})
     if found.state == "before":
         return JSONResponse(status_code=404, content={"error": BEFORE})
     return JSONResponse(status_code=404, content={"error": f"No evidence record for run: {run_id}"})
@@ -94,6 +94,13 @@ def get_report(run_id: str):
         return JSONResponse(status_code=202, headers={"Retry-After": "3"},
                             content={"status": "completing", "message": message, "retry_after_s": 3})
 
+    settled = evidence_persist.shared().settled(run_id)
+    if settled is not None:   # REQ-481: a kept run's report is given out only as it is stored, the same for everyone
+        if not settled:
+            return JSONResponse(status_code=202, headers={"Retry-After": "3"},
+                                content={"status": "saving", "retry_after_s": 3,
+                                         "message": "The report is being saved; try again in a few seconds."})
+        return _stored_report(run_id, live=record)
     try:
         pdf_bytes = generate_report(record)
     except Exception as e:

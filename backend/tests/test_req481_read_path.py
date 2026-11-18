@@ -97,7 +97,7 @@ def test_the_report_after_a_restart_is_one_stored_document_the_same_bytes_for_ev
     assert f'filename="testrobin_evidence_{RUN[:8]}.pdf"' in first.headers["content-disposition"]
     assert s3.objects[f"runs/{RUN}/report.pdf"][0] == first.content                 # published, and what was served
     process()                                                                       # another restart, another renderer
-    monkeypatch.setattr(routes, "generate_report", lambda record: b"%PDF-another renderer's bytes")
+    monkeypatch.setattr(routes, "generate_report", lambda record, incomplete=False: b"%PDF-another renderer's bytes")
     again = client.get(f"/reports/{RUN}")
     assert again.status_code == 200 and hashlib.sha256(again.content).digest() == hashlib.sha256(first.content).digest()
     assert [c for c in s3.calls if c == ("put", f"runs/{RUN}/report.pdf")] == [("put", f"runs/{RUN}/report.pdf")]
@@ -107,7 +107,7 @@ def test_two_first_requests_with_different_renderers_get_the_same_document(proce
     a_run(process)
     rendered = []
 
-    def racing(record):                     # while this one renders, another process publishes its own rendering
+    def racing(record, incomplete=False):   # while this one renders, another process publishes its own rendering
         if not rendered:
             s3.objects[f"runs/{RUN}/report.pdf"] = (b"%PDF-the other process was first", '"etag-other"')
         rendered.append(1)
@@ -131,15 +131,107 @@ def test_storage_that_cannot_be_asked_is_never_answered_as_absence(process, clie
     assert f"runs/{RUN}/report.pdf" not in s3.objects                   # and nothing was published from a failed read
 
 
-def test_a_picture_that_is_gone_is_shown_as_missing_and_no_report_is_made_from_what_is_left(process, client, s3):
+def pdf_text(data):
+    pdfplumber = pytest.importorskip("pdfplumber")
+    return "\n".join((page.extract_text() or "") for page in pdfplumber.open(io.BytesIO(data)).pages)
+
+
+def test_a_picture_that_is_gone_is_shown_as_missing_and_the_report_says_the_evidence_is_incomplete(process, client, s3):
     a_run(process)
     gone = [k for k in s3.objects if "/images/" in k][0]
     del s3.objects[gone]
     shown = client.get(f"/evidence/{RUN}").json()
     assert sorted(step["has_before_screenshot"] for step in shown["steps"]) == [False, True]
     r = client.get(f"/reports/{RUN}")
-    assert r.status_code == 404 and r.json() == {"error": routes.INCOMPLETE}
+    assert r.status_code == 200 and s3.objects[f"runs/{RUN}/report.pdf"][0] == r.content   # published as it is
+    first_page = pdf_text(r.content).split("Run ID")[0]
+    assert "Evidence incomplete: TestRobin could not save all of this run's evidence." in " ".join(first_page.split())
+
+
+def test_a_report_without_the_note_is_byte_for_byte_what_it_was(process):
+    from backend.report import INCOMPLETE_NOTE, generate_report
+    record = EvidenceRecord(RUN, "A run", "api")
+    record.add_step_evidence({"step_number": 1, "intent": "x"}, {"status": "passed", "evidence": {"before_screenshot": url(PICTURES[0])}})
+    record.finalize()
+    plain, noted = generate_report(record), generate_report(record, incomplete=True)
+    assert plain == generate_report(record, incomplete=False) and plain != noted
+    assert INCOMPLETE_NOTE.split(":")[0] not in pdf_text(plain) and "Evidence incomplete" in pdf_text(noted)
+
+
+# --- a kept run that is still in memory: its report is given out only as it is stored (plan item 4) ------------------
+def a_live_run(worker, final=True):
+    record = EvidenceRecord(RUN, "A run", "api", initiated_by="a@b.example", mode="headless")
+    evidence.active_evidence[RUN] = record
+    worker.begin(RUN, record, durable=True)
+    record.add_step_evidence({"step_number": 1, "intent": "x"}, {"status": "passed", "evidence": {"before_screenshot": url(PICTURES[0])}})
+    worker.step(RUN)
+    record.finalize()
+    if final:
+        worker.final(RUN)
+    return record
+
+
+def test_a_kept_runs_report_is_the_same_document_before_and_after_a_restart(process, client, s3):
+    worker = persist.shared()
+    a_live_run(worker)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "stored"
+    before = client.get(f"/reports/{RUN}")
+    assert before.status_code == 200 and before.content == s3.objects[f"runs/{RUN}/report.pdf"][0]
+    assert "Evidence incomplete" not in pdf_text(before.content)
+    process()                                                           # a deploy, a restart, a Spot replacement
+    after = client.get(f"/reports/{RUN}")
+    assert after.status_code == 200
+    assert hashlib.sha256(after.content).hexdigest() == hashlib.sha256(before.content).hexdigest()   # REQ-481's acceptance
+
+
+def test_while_a_kept_runs_saves_are_open_its_report_waits_and_nothing_is_given_out_from_memory(process, client, s3):
+    worker = persist.shared()
+    a_live_run(worker, final=False)                                     # report-ready, its final record not handed over yet
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 202 and r.json()["status"] == "saving" and r.headers["Retry-After"] == "3"
     assert f"runs/{RUN}/report.pdf" not in s3.objects
+    worker.final(RUN)
+    assert worker.drain(5) == 0
+    assert client.get(f"/reports/{RUN}").status_code == 200
+
+
+def test_a_kept_run_whose_evidence_was_not_saved_gets_a_report_that_says_so_once_it_can_be_stored(process, client, s3):
+    worker = persist.shared()
+    for _ in range(40):
+        s3.fault("put", "AccessDenied", "runs/")                       # every save of the run is refused
+        s3.fault("get", "AccessDenied", "record.json")
+    a_live_run(worker)
+    assert worker.drain(5) == 0 and worker.state(RUN) == "incomplete" and worker.settled(RUN) is True
+    held = client.get(f"/reports/{RUN}")                                # storage still refuses: the report waits
+    assert held.status_code == 202 and held.json()["status"] == "saving" and held.headers["Retry-After"] == "60"
+    assert not any(k.endswith("report.pdf") for k in s3.objects)
+    s3.faults.clear()                                                   # storage answers again; the run's record is not there
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200 and r.content == s3.objects[f"runs/{RUN}/report.pdf"][0]
+    assert "Evidence incomplete" in pdf_text(r.content)
+    process()
+    assert client.get(f"/reports/{RUN}").content == r.content           # and that document stays the run's report
+
+
+def test_a_run_that_is_not_kept_is_served_from_memory_as_before(process, client, s3):
+    worker = persist.shared()
+    record = EvidenceRecord(RUN, "A demo visitor's run", "api")
+    evidence.active_evidence[RUN] = record
+    assert worker.begin(RUN, record, durable=False) is False
+    record.finalize()
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 200 and r.content[:5] == b"%PDF-" and s3.calls == [] and worker.settled(RUN) is None
+
+
+def test_settled_says_when_nothing_more_will_be_saved(process):
+    worker = persist.shared()
+    assert worker.settled("nobody") is None
+    record = EvidenceRecord(RUN, "A run", "api")
+    worker.begin(RUN, record, durable=True)
+    assert worker.drain(5) == 0 and worker.settled(RUN) is False        # nothing open, but the run can still hand over
+    record.finalize()
+    worker.final(RUN)
+    assert worker.drain(5) == 0 and worker.settled(RUN) is True
 
 
 def test_a_record_that_is_not_final_gives_its_evidence_and_no_report_yet(process, client, s3):
@@ -248,7 +340,7 @@ def test_a_report_that_cannot_be_stored_is_not_served_and_is_served_once_it_is(p
 def test_a_renderer_that_fails_answers_as_for_a_live_run(process, client, monkeypatch, s3):
     a_run(process)
 
-    def broken(record):
+    def broken(record, incomplete=False):
         raise RuntimeError("no font")
     monkeypatch.setattr(routes, "generate_report", broken)
     r = client.get(f"/reports/{RUN}")
