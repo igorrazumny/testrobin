@@ -50,7 +50,8 @@ is not in memory (plan item 8). The row decides the status: "running" until its 
 it interrupted (backend/run_sweep.py), then what was written, with the reason as status_message. The steps come
 from the stored record (final or not), or, where nothing is stored, from the run's step rows; with neither there
 are none, and the page words such a run by its own rules. A run with no row is nobody's here, as before. The
-run's warnings (REQ-586) are not stored anywhere yet and read as none.
+run's warnings (REQ-586) are read from its final record, which carries them (clause 1a); a run with no final
+record stored has none to show.
 """
 import copy
 import logging
@@ -71,9 +72,10 @@ class Found:
     bytes in `data`; for "unavailable" the cause."""
 
     def __init__(self, state, record=None, missing=(), final=False, data=None, cause=None, incomplete=None,
-                 sealed=False):
+                 sealed=False, warnings=()):
         self.state, self.record, self.missing, self.final = state, record, list(missing), final
         self.data, self.cause, self.incomplete, self.sealed = data, cause, incomplete, sealed
+        self.warnings = list(warnings)         # the run's own warnings as its final record carries them (clause 1a)
 
     def __repr__(self):
         return f"Found({self.state!r}{', ' + str(self.cause) if self.cause else ''})"
@@ -139,7 +141,8 @@ def find(run_id, pictures=True):
         except ValueError as exc:
             return _unavailable(run_id, f"the stored record cannot be used ({exc})")
         found = Found("stored", record, missing, final=read.data.get("final") is True,
-                      incomplete=read.data.get("incomplete") or None)
+                      incomplete=read.data.get("incomplete") or None,
+                      warnings=[w for w in (read.data.get("warnings") or []) if isinstance(w, dict)])
         if found.final and pictures:              # the run page's read (no pictures) needs no seal and keeps nothing
             try:
                 seal = store.read_seal(run_id)
@@ -212,9 +215,16 @@ def report(run_id, render, live=None):
             row = row_of(run_id)
         except Exception as exc:  # noqa: BLE001 - a database that cannot be asked decides nothing
             return _unavailable(run_id, "the database: " + evidence_persist.cause_of(exc))
-        if not _interrupted(row):
-            return Found("pending")
-        record, incomplete = _cut_off(found.record, row), True
+        if _interrupted(row):
+            record, incomplete = _cut_off(found.record, row), True
+        else:
+            try:
+                record = _ended_unsaved(found.record, row)
+            except Exception as exc:  # noqa: BLE001 - an owner that cannot be asked about decides nothing
+                return _unavailable(run_id, "the run's owner: " + evidence_persist.cause_of(exc))
+            if record is None:
+                return Found("pending")
+            incomplete = True
     pdf = render(record, incomplete)
     try:
         return Found("pdf", data=store.publish_report(run_id, pdf))
@@ -297,7 +307,7 @@ def run(run_id):
         "started_at": record.created_at if record is not None else _epoch(row["created_at"]),
         "finished_at": _epoch(row["finished_at"]), "status_message": kept.get("status_message"),
         "next_check_at": None, "app_id": row["app_id"] or "", "title": record.title if record is not None else "",
-        "results": results, "warnings": [], "headless": record is not None and record.mode == "headless",
+        "results": results, "warnings": list(found.warnings) if record is not None else [], "headless": record is not None and record.mode == "headless",
         "summary": summary})
 
 
@@ -333,3 +343,22 @@ def _writer_ended(row):
 def _interrupted(row):
     """Whether the run's row says the run was interrupted (backend/run_sweep.py wrote that on evidence)."""
     return row is not None and row["summary"].get("interrupted") is True and row["status"] != "running"
+
+
+ENDED = ("completed", "aborted")
+
+
+def _ended_unsaved(record, row):
+    """Clause 7a: the copy the report is made from for a run whose row says it ended (completed or aborted) while
+    only a record that is not final is stored, once the process that ran it is confirmed gone; None until then
+    (and for any other row). When fewer steps are stored than the row counted, the copy says how many are missing:
+    the report then cannot state the outcome from its evidence (backend/report.py)."""
+    if row is None or row["status"] not in ENDED or _writer_ended(row) != "gone":
+        return None
+    record = copy.deepcopy(record)
+    record.finalize()
+    record.finished_at = _epoch(row["finished_at"]) or record.finished_at
+    counted = sum(int(row["summary"].get(word) or 0) for word in ("passed", "failed", "skipped", "errors"))
+    if counted > len(record.steps):
+        record.unsaved_steps = (counted - len(record.steps), counted)
+    return record

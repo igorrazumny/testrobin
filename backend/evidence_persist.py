@@ -132,7 +132,8 @@ class Persister:
                     self.runs[run_id] = None
                     return False
                 run = {"record": record, "sequence": -1, "closed": False, "open": 1, "state": "saving", "cause": None,
-                       "pictures": set(), "pending": {}, "turn": threading.Lock(), "abandoned": False, "ended": None}
+                       "pictures": set(), "pending": {}, "turn": threading.Lock(), "abandoned": False, "ended": None,
+                       "warnings": []}
                 # open 1: record 0's save is admitted (rule 6); pictures: stored; pending: held, not stored yet (rule 7)
                 run["turn"].acquire()                         # rule 4: record 0 goes first, whoever calls next
                 self.runs[run_id] = run
@@ -154,15 +155,17 @@ class Persister:
         """A step's evidence was added to the record: save the record as it is now."""
         self._hand_over(run_id, final=False)
 
-    def final(self, run_id, ended=None):
+    def final(self, run_id, ended=None, warnings=None):
         """The record is complete (finalized, its narrative settled): save it as the final record. `ended` is the
         run's own terminal status; the final record carries it, so that a row that missed its end can be given it
-        (backend/run_sweep.py rule 6)."""
+        (backend/run_sweep.py rule 6). `warnings` are the run's own (REQ-586), kept with its evidence so that the
+        run page shows them again after a restart (REQ-481 clause 1a); only their type and text are kept."""
         try:
+            kept = [{"type": str(w.get("type", "")), "text": str(w.get("text", ""))} for w in (warnings or []) if isinstance(w, dict)]
             with self.lock:
                 run = self.runs.get(run_id)
                 if run is not None:
-                    run["ended"] = ended
+                    run["ended"], run["warnings"] = ended, kept
         except Exception:  # noqa: BLE001 - rule 1
             pass
         self._hand_over(run_id, final=True)
@@ -246,6 +249,8 @@ class Persister:
             stored, pictures = evidence_codec.to_stored(record, sequence, final)   # rule 3; no lock of the module's dictionary held
             if final and run["ended"]:
                 stored = dict(stored, ended=run["ended"])
+            if final and run["warnings"]:
+                stored = dict(stored, warnings=run["warnings"])
         except Exception as exc:  # noqa: BLE001
             self._incomplete(run_id, cause_of(exc))
             return False

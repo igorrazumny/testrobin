@@ -210,6 +210,8 @@ def evidence_state(record):
 def outcome(record):
     if getattr(record, "interrupted", None):  # REQ-481 clause 6: a run cut off by a stop is an execution error,
         return "EXECUTION ERROR"               # whatever the steps saved before the stop show
+    if getattr(record, "unsaved_steps", None):  # REQ-481 clause 7a: fewer steps saved than the run counted: the
+        return "INCONCLUSIVE"                    # outcome cannot be stated from the evidence
     words = [result_word(s) for s in record.steps]
     if not words:  # the run ended before its first step (the browser did not start, for example)
         return "EXECUTION ERROR"
@@ -379,8 +381,10 @@ def _first_page(pdf, record, incomplete=False):
     if incomplete:
         pdf.set_font(_F, "B", 10)
         pdf.set_text_color(*COLOURS[ERROR])
-        pdf.multi_cell(0, 5, INTERRUPTED_NOTE if getattr(record, "interrupted", None) else INCOMPLETE_NOTE,
-                       new_x="LMARGIN", new_y="NEXT")
+        note = INTERRUPTED_NOTE if getattr(record, "interrupted", None) else INCOMPLETE_NOTE
+        if getattr(record, "unsaved_steps", None):   # clause 7a: say how many steps are not in this report
+            note += " {} of the run's {} steps were not saved.".format(*record.unsaved_steps)
+        pdf.multi_cell(0, 5, note, new_x="LMARGIN", new_y="NEXT")
         pdf.set_text_color(0, 0, 0)
         pdf.ln(2)
     demo = (getattr(record, "initiated_by", "") or "").lower() == DEMO_EMAIL
