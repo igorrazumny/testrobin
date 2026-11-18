@@ -1,0 +1,293 @@
+"""REQ-481: after a restart, reports and evidence are read from the store (backend/evidence_read.py and the routes).
+
+A run is saved by the real worker into the real EvidenceStore over the stand-in S3 of the store's own tests (with
+conditional writes and scripted faults). Then the process "restarts": the run leaves memory, the worker is a new
+one over the same store, and nothing rebuilt is kept. The app's own routes are then asked through a test client.
+"""
+import base64
+import hashlib
+import io
+
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from backend import evidence, evidence_persist as persist, evidence_read as reading, evidence_store as es, main
+from backend.evidence import EvidenceRecord
+from backend.routes import evidence as routes
+from backend.tests.test_req481_evidence_store import S3
+
+RUN = "3f0c2d1e-5a6b-4c7d-8e9f-0a1b2c3d4e5f"
+OTHER = "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+
+def png(color):
+    buf = io.BytesIO()
+    Image.new("RGB", (320, 200), color).save(buf, "PNG")
+    return buf.getvalue()
+
+
+PICTURES = [png("navy"), png("teal")]
+
+
+def url(data):
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+@pytest.fixture
+def s3():
+    return S3()
+
+
+@pytest.fixture
+def process(s3, monkeypatch):
+    """Starts a new process over the same store: nothing of a run in memory, a new worker, nothing rebuilt kept."""
+    monkeypatch.setattr(evidence, "active_evidence", {})
+    monkeypatch.setattr(reading, "mark_of", lambda run_id: None)
+
+    def restart(store="the same"):
+        evidence.active_evidence.clear()
+        worker = persist.Persister(es.EvidenceStore("evidence", s3) if store == "the same" else store)
+        monkeypatch.setattr(persist, "_shared", worker)
+        reading._kept.clear()
+        return worker
+    restart()
+    return restart
+
+
+def a_run(process, run_id=RUN, final=True, steps=2):
+    """A signed-in run as the hooks save it; returns what its live record answered before the restart."""
+    worker = persist.shared()
+    record = EvidenceRecord(run_id, "A run", "api", initiated_by="a@b.example", mode="headless")
+    evidence.active_evidence[run_id] = record
+    assert worker.begin(run_id, record, durable=True) is True
+    for number in range(1, steps + 1):
+        record.add_step_evidence({"step_number": number, "intent": f"step {number}"},
+                                 {"status": "passed", "evidence": {"capture_semantics": 2, "actions": 1,
+                                                                   "before_screenshot": url(PICTURES[number % 2])}})
+        worker.step(run_id)
+    if final:
+        record.finalize()
+        worker.final(run_id)
+    assert worker.drain(5) == 0
+    live = record.to_dict()
+    process()
+    return live
+
+
+@pytest.fixture
+def client():
+    return TestClient(main.app)
+
+
+def test_after_a_restart_the_evidence_and_its_pictures_read_as_they_did_live(process, client, s3):
+    live = a_run(process)
+    assert RUN not in evidence.active_evidence
+    assert client.get(f"/evidence/{RUN}").json() == live
+    shot = client.get(f"/evidence/{RUN}/screenshots/1/before")
+    assert shot.status_code == 200 and shot.headers["content-type"] == "image/png" and shot.content == PICTURES[1]
+    assert client.get(f"/evidence/{RUN}/screenshots/1/after").json() == {"error": "No screenshot"}
+    assert client.get(f"/evidence/{RUN}/screenshots/9/before").json() == {"error": "Step not found"}
+
+
+def test_the_report_after_a_restart_is_one_stored_document_the_same_bytes_for_everyone(process, client, s3, monkeypatch):
+    a_run(process)
+    first = client.get(f"/reports/{RUN}")
+    assert first.status_code == 200 and first.headers["content-type"] == "application/pdf" and first.content[:5] == b"%PDF-"
+    assert f'filename="testrobin_evidence_{RUN[:8]}.pdf"' in first.headers["content-disposition"]
+    assert s3.objects[f"runs/{RUN}/report.pdf"][0] == first.content                 # published, and what was served
+    process()                                                                       # another restart, another renderer
+    monkeypatch.setattr(routes, "generate_report", lambda record: b"%PDF-another renderer's bytes")
+    again = client.get(f"/reports/{RUN}")
+    assert again.status_code == 200 and hashlib.sha256(again.content).digest() == hashlib.sha256(first.content).digest()
+    assert [c for c in s3.calls if c == ("put", f"runs/{RUN}/report.pdf")] == [("put", f"runs/{RUN}/report.pdf")]
+
+
+def test_two_first_requests_with_different_renderers_get_the_same_document(process, client, s3, monkeypatch):
+    a_run(process)
+    rendered = []
+
+    def racing(record):                     # while this one renders, another process publishes its own rendering
+        if not rendered:
+            s3.objects[f"runs/{RUN}/report.pdf"] = (b"%PDF-the other process was first", '"etag-other"')
+        rendered.append(1)
+        return b"%PDF-this process's rendering"
+    monkeypatch.setattr(routes, "generate_report", racing)
+    assert client.get(f"/reports/{RUN}").content == b"%PDF-the other process was first"   # the stored one, never its own
+
+
+@pytest.mark.parametrize("how", ["AccessDenied", "SlowDown", "timeout"])
+@pytest.mark.parametrize("what", ["record.json", "images/", "report.pdf"])
+def test_storage_that_cannot_be_asked_is_never_answered_as_absence(process, client, s3, how, what):
+    a_run(process)
+    paths = [f"/reports/{RUN}"] if what == "report.pdf" else [f"/reports/{RUN}", f"/evidence/{RUN}", f"/evidence/{RUN}/screenshots/1/before"]
+    for path in paths:
+        process()
+        s3.faults.clear()
+        s3.fault("get", how, what)
+        r = client.get(path)
+        assert r.status_code == 500 and r.headers["Retry-After"] == "60", (path, r.status_code, r.text)
+        assert r.json() == {"error": routes.UNAVAILABLE, "retry_after_s": 60}
+    assert f"runs/{RUN}/report.pdf" not in s3.objects                   # and nothing was published from a failed read
+
+
+def test_a_picture_that_is_gone_is_shown_as_missing_and_no_report_is_made_from_what_is_left(process, client, s3):
+    a_run(process)
+    gone = [k for k in s3.objects if "/images/" in k][0]
+    del s3.objects[gone]
+    shown = client.get(f"/evidence/{RUN}").json()
+    assert sorted(step["has_before_screenshot"] for step in shown["steps"]) == [False, True]
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 404 and r.json() == {"error": routes.INCOMPLETE}
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_record_that_is_not_final_gives_its_evidence_and_no_report_yet(process, client, s3):
+    a_run(process, final=False)
+    assert len(client.get(f"/evidence/{RUN}").json()["steps"]) == 2
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 202 and r.json()["status"] == "completing" and r.headers["Retry-After"] == "3"
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+@pytest.mark.parametrize("mark, status, said", [
+    ("durable-v1", 404, "NOT_SAVED"),          # meant to be kept, and not there
+    ("", 404, "BEFORE"),                       # a row from before TestRobin kept evidence (clause 9)
+    (None, 404, None),                         # nobody knows this run: the answers these routes always gave
+])
+def test_a_run_with_nothing_stored_is_told_apart_by_its_row(process, client, s3, monkeypatch, mark, status, said):
+    monkeypatch.setattr(reading, "mark_of", lambda run_id: mark)
+    report, json_view, shot = (client.get(f"/reports/{OTHER}"), client.get(f"/evidence/{OTHER}"),
+                               client.get(f"/evidence/{OTHER}/screenshots/1/before"))
+    if said is None:
+        assert report.status_code == 404 and report.json() == {"error": f"No evidence record for run: {OTHER}"}
+        assert json_view.status_code == 200 and json_view.json() == {"error": f"No evidence for run: {OTHER}"}
+        assert shot.json() == {"error": "No evidence"}
+    else:
+        message = getattr(routes, said)
+        assert report.status_code == status and report.json() == {"error": message}
+        assert json_view.status_code == 404 and json_view.json() == {"error": message}
+        assert shot.status_code == 404 and shot.json() == {"error": message}
+    assert routes.NOT_SAVED != routes.BEFORE and "before TestRobin kept reports" in routes.BEFORE
+
+
+def test_a_database_that_cannot_be_asked_decides_nothing(process, client, monkeypatch):
+    def down(run_id):
+        raise RuntimeError("connection refused, sentinel-text")
+    monkeypatch.setattr(reading, "mark_of", down)
+    for path in (f"/reports/{OTHER}", f"/evidence/{OTHER}"):
+        r = client.get(path)
+        assert r.status_code == 500 and r.json()["error"] == routes.UNAVAILABLE and "sentinel-text" not in r.text
+
+
+def test_the_rows_mark_is_read_from_the_database_and_the_session_is_closed(monkeypatch):
+    import backend.db as db
+    closed, asked = [], []
+
+    class Query:
+        def filter(self, *a):
+            asked.append(a)
+            return self
+
+        def first(self):
+            return rows.pop(0)
+
+    class Session:
+        def query(self, column):
+            return Query()
+
+        def close(self):
+            closed.append(1)
+
+    rows = [("durable-v1",), (None,), None]
+    monkeypatch.setattr(db, "use_db", lambda: True)
+    monkeypatch.setattr(db, "get_db", lambda: iter([Session()]))
+    assert [reading.mark_of(RUN), reading.mark_of(RUN), reading.mark_of(RUN)] == ["durable-v1", "", None]
+    assert len(closed) == 3 and len(asked) == 3
+    monkeypatch.setattr(db, "use_db", lambda: False)
+    assert reading.mark_of(RUN) is None
+
+
+def test_a_process_that_keeps_nothing_and_an_id_that_is_no_runs_never_ask_the_store(process, client, s3):
+    for path, answer in ((f"/reports/not-a-uuid", {"error": "No evidence record for run: not-a-uuid"}),
+                         (f"/evidence/not-a-uuid", {"error": "No evidence for run: not-a-uuid"}),
+                         ("/evidence/../../etc/screenshots/1/before", None)):
+        r = client.get(path)
+        if answer is not None:
+            assert r.json() == answer
+    assert s3.calls == []
+    process(store=None)                                                # no bucket named: as before REQ-481
+    assert client.get(f"/reports/{RUN}").json() == {"error": f"No evidence record for run: {RUN}"}
+    assert client.get(f"/evidence/{RUN}").json() == {"error": f"No evidence for run: {RUN}"}
+    assert s3.calls == []
+
+
+def test_a_store_that_could_not_be_made_reads_unavailable_never_absent(process, client):
+    process(store=persist.Down())
+    for path in (f"/reports/{RUN}", f"/evidence/{RUN}", f"/evidence/{RUN}/screenshots/1/before"):
+        r = client.get(path)
+        assert r.status_code == 500 and r.json()["error"] == routes.UNAVAILABLE
+
+
+def test_a_report_that_cannot_be_stored_is_not_served_and_is_served_once_it_is(process, client, s3):
+    a_run(process)
+    s3.fault("put", "AccessDenied", "report.pdf")
+    s3.fault("get", "AccessDenied", "report.pdf")                       # nor can it be told what is stored: first the read
+    assert client.get(f"/reports/{RUN}").status_code == 500
+    s3.faults.clear()
+    for _ in range(es.ATTEMPTS):                                        # the store tries again; refuse every try
+        s3.fault("put", "SlowDown", "report.pdf")
+    held = client.get(f"/reports/{RUN}")                                # rendered, each write refused, read back: absent
+    assert held.status_code == 202 and held.json()["status"] == "saving" and held.headers["Retry-After"] == "60"
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+    s3.faults.clear()
+    served = client.get(f"/reports/{RUN}")
+    assert served.status_code == 200 and served.content == s3.objects[f"runs/{RUN}/report.pdf"][0]
+
+
+def test_a_renderer_that_fails_answers_as_for_a_live_run(process, client, monkeypatch, s3):
+    a_run(process)
+
+    def broken(record):
+        raise RuntimeError("no font")
+    monkeypatch.setattr(routes, "generate_report", broken)
+    r = client.get(f"/reports/{RUN}")
+    assert r.status_code == 500 and r.json() == {"error": "PDF generation failed: no font"}
+    assert f"runs/{RUN}/report.pdf" not in s3.objects
+
+
+def test_a_final_record_is_rebuilt_once_and_a_record_in_progress_every_time(process, client, s3):
+    a_run(process)
+    client.get(f"/evidence/{RUN}")
+    reads = len(s3.calls)
+    client.get(f"/evidence/{RUN}")
+    client.get(f"/evidence/{RUN}/screenshots/1/before")
+    assert len(s3.calls) == reads                                       # kept: no second read of record or pictures
+    a_run(process, run_id=OTHER, final=False)
+    client.get(f"/evidence/{OTHER}")
+    reads = len(s3.calls)
+    client.get(f"/evidence/{OTHER}")
+    assert len(s3.calls) > reads                                        # not final: it may have moved on
+
+
+def test_at_most_two_rebuilt_records_are_kept(process, client, s3):
+    ids = [RUN, OTHER, "11111111-2222-4333-8444-555555555555"]
+    worker = persist.shared()
+    for run_id in ids:
+        record = EvidenceRecord(run_id, "A run", "api")
+        worker.begin(run_id, record, durable=True)
+        record.finalize()
+        worker.final(run_id)
+    assert worker.drain(5) == 0
+    process()
+    for run_id in ids:
+        assert client.get(f"/evidence/{run_id}").json()["run_id"] == run_id
+    assert list(reading._kept) == ids[1:] and reading.KEEP == 2
+
+
+def test_a_live_run_is_still_answered_from_memory_and_the_store_is_not_asked(process, client, s3):
+    record = EvidenceRecord(RUN, "Live", "api")
+    evidence.active_evidence[RUN] = record
+    assert client.get(f"/evidence/{RUN}").json()["title"] == "Live"
+    assert client.get(f"/reports/{RUN}").status_code == 202
+    assert s3.calls == []

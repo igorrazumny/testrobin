@@ -66,6 +66,17 @@ class Down:
     def write_record(self, run_id, stored):
         raise evidence_store.Unavailable("the evidence store could not be made when the process started")
 
+    def publish_report(self, run_id, pdf):
+        raise evidence_store.Unavailable("the evidence store could not be made when the process started")
+
+    def read_record(self, run_id):      # a reader gets "unavailable", never "absent" (backend/evidence_read.py)
+        return evidence_store.Read("unavailable", cause="the evidence store could not be made when the process started")
+
+    read_report = read_record
+
+    def read_image(self, run_id, sha256):
+        return self.read_record(run_id)
+
 
 _shared = None
 _shared_lock = threading.Lock()
