@@ -286,6 +286,9 @@ def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
     assert len(unmarked) == 1 and "pick the transport" in app_jsx[max(0, unmarked[0] - 400):unmarked[0]]
     folders = (ROOT / "dashboard" / "folders.jsx").read_text()
     assert 'json("/folder-runs/" + run.id, { headers: { "X-TestRobin-Background": "1" } })' in folders
+    # REQ-481 clause 8: reading a test case's newest stored run, and reading it again while it runs, is not use
+    assert 'json("/runs/" + id, { headers: { "X-TestRobin-Background": "1" } })' in folders
+    assert len(re.findall(r'json\("/runs/"', folders)) == 1
 
 
 # --- the deploy ---------------------------------------------------------------------------------------------
@@ -445,6 +448,8 @@ def test_the_runs_own_follow_up_and_the_reports_retries_are_marked_as_background
 
 TIMERS = {  # every timer in the dashboard, and what it does; a new one must be added here, classified
     "dashboard/folders.jsx": {"setInterval(() => poll(), 500)": "background poll (marked)",
+                              "if (status === \"running\") setTimeout(() => { if (current()) readStored(tc, asked); }, 5000)":
+                                  "REQ-481 clause 8: a stored run that still reads running is read again, marked",
                               "setTimeout(() => URL.revokeObjectURL(url), 0)": "no request"},
     "dashboard/app.jsx": {"if (++misses < 120) setTimeout(tick, 1000)": "followCaseRun, marked",
                           "if (status === \"running\") setTimeout(tick, 1000)": "followCaseRun, marked",

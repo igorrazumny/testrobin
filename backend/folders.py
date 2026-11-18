@@ -125,6 +125,21 @@ def case_data(db, org_id, case):
     }
 
 
+def latest_runs(db, org_id, case_ids, may_see):
+    """REQ-481 clause 8: {test case id: the id of its newest run}, newest by the time the run was created (never by
+    when it ended or was last heard of), among the organization's runs that `may_see(run id)` allows."""
+    from backend.db.models import Run
+    latest = {}
+    if not case_ids:
+        return latest
+    rows = db.query(Run.test_case_id, Run.id).filter(Run.org_id == org_id, Run.test_case_id.in_(list(case_ids))).order_by(
+        Run.created_at.desc(), Run.id.desc()).all()
+    for case_id, run_id in rows:
+        if case_id not in latest and may_see(run_id):
+            latest[case_id] = run_id
+    return latest
+
+
 def snapshot(db, org_id, folder_id):
     assign_missing(db, org_id)
     ids = subtree(db, org_id, folder_id)
