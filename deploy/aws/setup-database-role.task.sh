@@ -9,7 +9,9 @@
 #   ROLE_WRITER          the writer's own name, as the server itself must give it
 #   ROLE_TRIES, ROLE_PAUSE  how often the first connection is tried while the cluster resumes, and the pause
 #   ROLE_CALL_S          the longest one call of the client may take, whatever the server does (150)
-#   ROLE_DEADLINE        the longest the whole program runs (480): it ends by itself, with or without an operator
+#   ROLE_DEADLINE        when the program ends itself (480), with or without an operator. The longest a run can
+#                        take is this, plus the call that is running then, plus one more call when the program
+#                        has to take its own grant away: 480 + 150 + 150 s
 # The application's credential never reaches the server as text: the client hashes it before any statement names it
 # (psql's \password), so no statement log can hold it, and it is on no command line.
 # Every session carries a statement and a lock bound, every call of the client a bound of its own, and the program a
@@ -23,9 +25,13 @@ d=$(mktemp -d) || { echo "ROLE done rc=1"; exit 1; }
 say() { echo "ROLE $*"; }
 granted=0
 deadline=${ROLE_DEADLINE:-480}
-( sleep "$deadline"; kill -TERM $$ ) >/dev/null 2>&1 &     # the program's own end, whoever started it
+main=$$
+# The program's own end, whoever started it. The watcher takes its sleep with it when the program ends first, so
+# nothing of a finished run stays behind on the machine that ran it.
+( nap=; trap 'kill "$nap" 2>/dev/null; exit 0' TERM; sleep "$deadline" & nap=$!; wait "$nap" && kill -TERM "$main" ) >/dev/null 2>&1 &
 watch=$!
-trap 'kill "$watch" 2>/dev/null; rm -rf "$d"' EXIT
+# At every end: the watcher's sleep first (by its parent, where the system can), then the watcher.
+trap 'pkill -TERM -P "$watch" 2>/dev/null; kill "$watch" 2>/dev/null; rm -rf "$d"' EXIT
 stop() { say "STOPPED: $*"; say "done rc=1"; exit 1; }
 clean() { sed -E 's/"[^" ]*\.amazonaws\.com"/"(the database)"/g; s/\(([0-9]{1,3}\.){3}[0-9]{1,3}\)/(address)/g; s#postgres(ql)?(\+[a-z0-9]+)?://[^ ]*#(address)#g' "$1" | head -n 5 | tr '\n' ' '; }
 
