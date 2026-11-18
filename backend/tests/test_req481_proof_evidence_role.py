@@ -83,6 +83,14 @@ if IN_TASK:   # the calls the container makes with the role
     if cmd == "ssm get-parameter":
         if not wide: fail("AccessDeniedException", "GetParameter")
         out({"Parameter": {"Value": "x"}})
+    if cmd == "ecs describe-tasks":   # as ECS: its own cluster's tasks only; one that does not exist is MISSING, no error
+        if env("FAKE_NO_ECS") or (arg("--cluster") != "testrobin" and not wide): fail("AccessDeniedException", "DescribeTasks")
+        if arg("--cluster") != "testrobin": fail("ClusterNotFoundException", "DescribeTasks", "Cluster not found.")
+        if "failures" in arg("--query"): out("None" if arg("--tasks").endswith("/the-app") else env("FAKE_GONE_SAYS") or "MISSING")
+        out("RUNNING" if arg("--tasks").endswith("/the-app") else "None")
+    if cmd == "ecs list-tasks":
+        if not wide: fail("AccessDeniedException", "ListTasks")
+        out("")
     sys.exit(97)
 
 if cmd in env("FAKE_READ_FAIL").split(","): fail("AccessDenied", "Some", "denied")
@@ -121,6 +129,9 @@ if cmd == "logs delete-log-group": s["logs"] = False; save(); sys.exit(0)
 if cmd == "logs get-log-events":
     path = os.path.join(D, "task.log")
     out([l for l in open(path).read().splitlines()] if os.path.exists(path) else [])
+if cmd == "ecs list-tasks" and "--service-name" in a:   # the app's own running task, for the role to ask about
+    assert arg("--service-name") == "testrobin", a
+    out("None" if env("FAKE_NO_APP") else f"arn:aws:ecs:us-east-2:{ACCT}:task/testrobin/the-app")
 if cmd == "ecs list-tasks":
     assert arg("--desired-status") in ("RUNNING", "STOPPED"), a
     out("\t".join(k for k, t in s["tasks"].items() if t["desired"] == arg("--desired-status")))
@@ -454,3 +465,32 @@ def test_the_conditional_writes_stay_under_the_proofs_own_prefix_and_every_versi
     deleted = [c[c.index("--key") + 1] for c in calls(fake) if c[:2] == ["s3api", "delete-object"]]
     assert sum(k.endswith("/once") for k in deleted) == 2   # both versions of the replaced object
     assert nothing_left(fake)
+
+
+# --- since 2026-11-18: of ECS the role may ask about its own cluster's tasks, and nothing else ------------------------
+def test_the_role_may_ask_ecs_about_its_own_clusters_tasks_and_a_task_that_never_existed_reads_missing(fake):
+    r = run(fake)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "CASE ecs-own rc=0 RUNNING" in r.stdout and "CASE ecs-missing rc=0 MISSING" in r.stdout
+    assert "CASE ecs-other-cluster rc=254" in r.stdout and "CASE ecs-list rc=254" in r.stdout
+    asked = [c for c in calls(fake, "task-calls.jsonl") if c[0] == "ecs"]
+    assert {c[1] for c in asked} == {"describe-tasks", "list-tasks"}          # it reads; it is never asked to change a task
+    assert "the app's task asked about: arn:aws:ecs:us-east-2:123456789012:task/testrobin/the-app" in r.stdout
+
+
+@pytest.mark.parametrize("fault, named", [
+    ({"FAKE_NO_ECS": "1"}, ["ecs-own: wanted ('rc=0', ''), got ('rc=254', 'AccessDeniedException')", "ecs-missing: wanted"]),
+    ({"FAKE_WIDE": "1"}, ["ecs-list: wanted ('rc=254', 'AccessDeniedException')", "ecs-other-cluster: wanted"]),
+    ({"FAKE_GONE_SAYS": "None"}, ["ecs-missing: wanted the answer MISSING, got 'None'"]),   # an answer that says nothing is not "gone"
+])
+def test_a_role_that_answers_ecs_otherwise_fails_the_proof_and_says_where(fake, fault, named):
+    r = run(fake, **fault)
+    assert r.returncode == 1 and "FAIL: see the lines above" in r.stdout
+    for name in named:
+        assert "NOT AS EXPECTED " + name in r.stdout, r.stdout
+
+
+def test_with_no_app_task_running_that_question_is_said_not_tried_and_not_judged(fake):
+    r = run(fake, FAKE_NO_APP="1")
+    assert r.returncode == 0 and "the app's task asked about: none is running, that case is not tried" in r.stdout
+    assert "CASE ecs-own" not in r.stdout and "CASE ecs-missing rc=0 MISSING" in r.stdout
