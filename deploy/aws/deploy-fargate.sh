@@ -191,6 +191,85 @@ EVIDENCE_ENV=",
 STOP_TIMEOUT=90
 # --- end evidence storage ---
 
+# --- the cutover's record (REQ-481 clause 6; the plan, revision 6 and its note) ---
+# Rows of runs from before run ownership name no owner; `make end-legacy-runs` ends them once, after it has proved
+# that every task from before has stopped. For that proof every deploy, until that step has finished, writes down
+# the tasks it is about to replace: one parameter per task under /testrobin/cutover/old-tasks/, created and never
+# overwritten, so that no writer reads a list and replaces it. Finished is the step's own marker,
+# /testrobin/cutover/finished. Whether it exists is read here, before anything changes; a read that fails stops the
+# deploy, since a deploy that wrote nothing down could hide an old task for good.
+CUTOVER="/${PROJECT}/cutover"
+TASK_ARN_FORM="^arn:aws:ecs:${REGION}:${ACCOUNT}:task/${PROJECT}/[0-9a-f]{32}\$"
+CUTOVER_SEEN=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=${CUTOVER}/finished" \
+  --region "$REGION" --query 'Parameters[].Name' --output text) \
+  || die "could not read whether the cutover of REQ-481 is finished (${CUTOVER}/finished); nothing was changed"
+case "$CUTOVER_SEEN" in
+  "${CUTOVER}/finished") CUTOVER_OPEN=0; echo "cutover: finished (${CUTOVER}/finished); no task is written down" ;;
+  ""|None) CUTOVER_OPEN=1; echo "cutover: not finished; the tasks this deploy replaces are written down before the service changes" ;;
+  *) die "the read of ${CUTOVER}/finished answered '${CUTOVER_SEEN}', which is neither that parameter nor nothing; nothing was changed" ;;
+esac
+# The image's commit, as a second tag in the registry: commit-<the full commit id>, or with -dirty when the working
+# tree had changes (untracked files too: the build takes them). The step accepts only the first form.
+commit_tag() {  # $1 the repository's root; prints the tag; fails when the commit or the tree's state cannot be read
+  local full state
+  full=$(git -C "$1" rev-parse --verify 'HEAD^{commit}') || return 1
+  [[ "$full" =~ ^[0-9a-f]{40}$ ]] || return 1
+  state=$(git -C "$1" status --porcelain) || return 1
+  if [ -z "$state" ]; then echo "commit-${full}"; else echo "commit-${full}-dirty"; fi
+}
+# Every task of the cluster that is not positively stopped, whatever its last status, in both desired states: each
+# gets its parameter. A listing or description that fails, an ARN that is not a task of this cluster, a write that
+# is neither made nor "already there", or a task missing from the read-back stops the deploy before the service
+# changes.
+record_old_tasks() {
+  local desired out arn all="" stopped="" chunk=() made=0 kept=0 id err seen
+  for desired in RUNNING STOPPED; do
+    out=$(aws ecs list-tasks --cluster "$PROJECT" --desired-status "$desired" --region "$REGION" \
+            --query 'taskArns[]' --output text) || { echo "the cluster's tasks (desired ${desired}) could not be listed" >&2; return 1; }
+    all="${all} ${out}"
+  done
+  local arns=()
+  for arn in $all; do
+    [ "$arn" = None ] && continue
+    [[ "$arn" =~ $TASK_ARN_FORM ]] || { echo "the listing named '${arn}', which is not a task of this cluster" >&2; return 1; }
+    case " ${arns[*]-} " in *" ${arn} "*) ;; *) arns+=("$arn") ;; esac
+  done
+  if [ "${#arns[@]}" -eq 0 ]; then echo "cutover: the cluster has no task to write down"; return 0; fi
+  local i=0
+  while [ "$i" -lt "${#arns[@]}" ]; do
+    chunk=("${arns[@]:$i:100}"); i=$((i + 100))
+    # shellcheck disable=SC2016  # the backticks are JMESPath literals
+    out=$(aws ecs describe-tasks --cluster "$PROJECT" --tasks "${chunk[@]}" --region "$REGION" \
+            --query 'tasks[?lastStatus==`STOPPED`].taskArn' --output text) || { echo "the cluster's tasks could not be described" >&2; return 1; }
+    stopped="${stopped} ${out}"
+  done
+  err=$(mktemp) || return 1
+  local open=()
+  for arn in "${arns[@]}"; do
+    case " $(printf '%s' "$stopped" | tr '\t\n' '  ') " in *" ${arn} "*) continue ;; esac
+    open+=("$arn"); id=${arn##*/}
+    if aws ssm put-parameter --name "${CUTOVER}/old-tasks/${id}" --type String --value "$arn" --no-overwrite \
+         --description "REQ-481: a task from before the cutover; make end-legacy-runs proves it stopped" \
+         --region "$REGION" >/dev/null 2>"$err"; then
+      made=$((made + 1))
+    elif error_code_is "$err" ParameterAlreadyExists PutParameter; then
+      kept=$((kept + 1))
+    else
+      echo "a task could not be written down ($(grep -m 1 '[^[:space:]]' "$err" | head -c 300))" >&2; rm -f "$err"; return 1
+    fi
+  done
+  rm -f "$err"
+  if [ "${#open[@]}" -eq 0 ]; then echo "cutover: every task of the cluster is stopped; none to write down"; return 0; fi
+  seen=$(aws ssm get-parameters-by-path --path "${CUTOVER}/old-tasks" --region "$REGION" \
+           --query 'Parameters[].Value' --output text) || { echo "the written tasks could not be read back" >&2; return 1; }
+  seen=" $(printf '%s' "$seen" | tr '\t\n' '  ') "
+  for arn in "${open[@]}"; do
+    case "$seen" in *" ${arn} "*) ;; *) echo "a task that was written down is not in the read-back" >&2; return 1 ;; esac
+  done
+  echo "cutover: ${#open[@]} task(s) not stopped are written down under ${CUTOVER}/old-tasks/ (${made} new, ${kept} there already); read back"
+}
+# --- end cutover's record ---
+
 # --- the deploy guard (REQ-594; the protection on plan, revision 2, section 7) ---
 # Before anything changes (the build, the push, the log group and cluster, the task definition, the service): this
 # deploy replaces the running task, which ends any run on it while task protection stays off (until step 6). The
@@ -209,10 +288,15 @@ if [ "$BUILD" = "1" ]; then
   # REQ-573 (amended 2026-11-07): the image carries the version the evidence report names,
   # <UTC date>.<short sha of the commit built>, in place of the repository file's stale number.
   SHA="$(git -C "$ROOT" rev-parse --short=7 HEAD)" || die "cannot read the commit for the version stamp"
+  COMMIT_TAG=$(commit_tag "$ROOT") || die "cannot read the commit or the working tree's state for the image's commit tag"
   STAMP="$(date -u +%Y.%m.%d).${SHA}"
   echo "version stamp ${STAMP}"
   docker build --platform linux/arm64 --build-arg "TESTROBIN_VERSION=${STAMP}" -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT" || die "docker build failed"
   docker push "$IMAGE" || die "docker push failed"
+  # REQ-481: the commit this image was built from, where the cutover's step reads it (the state before the build)
+  docker tag "$IMAGE" "${ECR}:${COMMIT_TAG}" || die "could not tag the image with its commit; the service was not changed"
+  docker push "${ECR}:${COMMIT_TAG}" || die "could not push the image's commit tag; the service was not changed"
+  echo "image tagged ${COMMIT_TAG}"
 else
   echo "### reusing existing image $IMAGE (pass --build to rebuild) ###"
 fi
@@ -352,6 +436,13 @@ need "$TG_ARN" "target group (run setup-aws.sh)"
 ALB_DNS=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$REGION" --query 'LoadBalancers[0].DNSName' --output text)
 need "$ALB_DNS" "ALB (run setup-aws.sh)"
 
+if [ "$CUTOVER_OPEN" = 1 ]; then
+  echo "### the cutover's record of old tasks (REQ-481) ###"
+  record_old_tasks || die "the tasks this deploy replaces could not all be written down; the service was not changed. Run the deploy again"
+  CUTOVER_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
+    --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
+fi
+
 echo "### create or update ECS service ###"
 if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region "$REGION" --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
   # reassert --network-configuration on update too (not just create): keeps assignPublicIp +
@@ -385,3 +476,14 @@ echo " Health: http://${ALB_DNS}/health"
 echo " Logs:   aws logs tail /ecs/${PROJECT} --region ${REGION} --follow"
 echo " (first start pulls the image + seeds the DB; give it ~2-3 min)"
 echo "============================================================"
+if [ "$CUTOVER_OPEN" = 1 ]; then
+  echo ""
+  echo " The cutover of REQ-481 is not finished: rows of runs from before run ownership still read \"running\"."
+  if [[ "$CUTOVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo " Once this deployment has completed and the image is one built from main:"
+    echo "   make end-legacy-runs ARGS=${CUTOVER_DIGEST}"
+  else
+    echo " The image's digest could not be read here; read it from the registry (the tag ${IMAGE_TAG}) and run:"
+    echo "   make end-legacy-runs ARGS=<the digest>"
+  fi
+fi
