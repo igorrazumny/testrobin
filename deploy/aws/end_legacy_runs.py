@@ -1,0 +1,491 @@
+"""REQ-481 clause 6, build plan revision 6 (the plan): make end-legacy-runs, the
+operator's step after the cutover deploy. Rows of runs from before run ownership read "running" and name no owner;
+nobody can judge their owner, so this step ends them once. It is part of the cutover's acceptance: until it has
+ended with DONE the cutover is not finished, and it is safe to run again.
+
+  end_legacy_runs.py sha256:<digest>          the step, for the image the cutover deployed (the deploy prints it)
+  end_legacy_runs.py --check sha256:<digest>  the barrier and one read-only task: nothing is stored or changed
+  end_legacy_runs.py --prove-role             a rehearsal of the capture role's rights with real calls, on a proof
+                                              parameter under the same policy; removes what it made
+  end_legacy_runs.py --status                 only reads: the marker, the record, whether a scope and the role exist
+  end_legacy_runs.py --cleanup                removes what interrupted runs left in ECS and the logs
+
+The step, in its order (each from the thing itself; whatever cannot be read stops it with no row touched):
+1. The marker /testrobin/cutover/finished: when it exists there is nothing to do.
+2. The barrier (cutover_barrier.py): the release by its image digest and commit, serving, every old task ended.
+3. The scope, fixed once. When /testrobin/cutover/legacy-runs does not exist, the capture role is made (it may
+   create that one parameter, never overwrite it, never read it; set, read back, proved with IAM's simulator) and one
+   task of the cutover's own image stores the rows' ids itself. The ids never pass through a log, a console, a task
+   definition or this script's output. A stored scope is used as it is, never replaced; one of another image stops
+   the step.
+4. The write: a second task gets the stored scope injected by the execution role, checks that it is on the database
+   the scope names, ends the listed rows conditionally and reads them back (end_legacy_runs_task.py).
+5. The marker is created, the capture role removed, and what the tasks made in ECS and the logs is removed.
+Standard library only; it calls the aws and git commands. Its tasks' program is end_legacy_runs_task.py.
+"""
+import datetime
+import importlib.util
+import json
+import os
+import random
+import re
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, HERE / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+barrier = load("cutover_barrier")
+program = load("end_legacy_runs_task")
+Refused = barrier.Refused
+REGION, PROJECT = barrier.REGION, barrier.PROJECT
+SCOPE = f"/{PROJECT}/cutover/legacy-runs"
+MARKER = f"/{PROJECT}/cutover/finished"
+ROLE = f"{PROJECT}-cutover-capture"
+PROOF_ROLE = f"{PROJECT}-cutover-proof"
+PREFIX = f"{PROJECT}-legacy"                 # every run's task definition family and log begin with this
+# The AWS CLI's own image, for the rehearsal only: the index's digest as read on 2026-11-20 (arm64 and amd64)
+CLI_IMAGE = "public.ecr.aws/aws-cli/aws-cli@sha256:7a77ccb39e3272191adbf905c50db8c127db88fd79454911a41a6b1c0e419e9b"
+PAUSE = float(os.environ.get("LEGACY_PAUSE", "10"))    # seconds between looks at a task, its log, or IAM
+LIMIT = int(os.environ.get("LEGACY_LIMIT", "60"))      # looks per wait: 10 minutes, twice the program's deadline
+TRUST = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ecs-tasks.amazonaws.com"},
+                                                 "Action": "sts:AssumeRole"}]}
+
+
+def say(text):
+    print(f"{datetime.datetime.now(datetime.timezone.utc):%H:%M:%SZ} {text}", flush=True)
+
+
+def aws(*args):
+    return barrier.aws(*args)
+
+
+def must(what, *args):
+    """One call that has to succeed; its text answer."""
+    rc, out, err = aws(*args)
+    if rc != 0:
+        raise Refused(f"{what} failed ({barrier.first_line(err)})")
+    return out.strip()
+
+
+def param_arn(account, name):
+    return f"arn:aws:ssm:{REGION}:{account}:parameter{name}"
+
+
+def param_type(name):
+    """The parameter's type, or None when it does not exist. Never its value. A failed read is a refusal."""
+    answer = barrier.asked(f"whether {name} exists", "ssm", "describe-parameters", "--parameter-filters",
+                           f"Key=Name,Option=Equals,Values={name}")
+    found = answer.get("Parameters")
+    if not isinstance(found, list) or len(found) > 1 or (found and found[0].get("Name") != name):
+        raise Refused(f"the read of whether {name} exists gave another answer")
+    return found[0].get("Type") if found else None
+
+
+# --- the capture role ---------------------------------------------------------------------------------------------------------
+def policy(scope_arn):
+    """What the role may do: create that one parameter. Overwriting is denied by name; reading, deleting and every
+    other parameter are simply not allowed. An advanced SecureString is encrypted under a data key, asked for
+    through SSM with the parameter's ARN as the encryption context."""
+    return {"Version": "2012-10-17", "Statement": [
+        {"Sid": "CreateTheScope", "Effect": "Allow", "Action": "ssm:PutParameter", "Resource": scope_arn},
+        {"Sid": "NeverOverwrite", "Effect": "Deny", "Action": "ssm:PutParameter", "Resource": "*",
+         "Condition": {"StringEquals": {"ssm:Overwrite": "true"}}},
+        {"Sid": "ItsDataKey", "Effect": "Allow", "Action": "kms:GenerateDataKey", "Resource": "*",
+         "Condition": {"StringEquals": {"kms:ViaService": f"ssm.{REGION}.amazonaws.com",
+                                        "kms:EncryptionContext:PARAMETER_ARN": scope_arn}}}]}
+
+
+def decision(role_arn, action, resource, context):
+    args = ["iam", "simulate-principal-policy", "--policy-source-arn", role_arn, "--action-names", action,
+            "--resource-arns", resource, "--query", "EvaluationResults[0].EvalDecision", "--output", "text"]
+    if context:
+        args += ["--context-entries"] + [f"ContextKeyName={key},ContextKeyValues={value},ContextKeyType=string"
+                                         for key, value in context.items()]
+    rc, out, _ = aws(*args)
+    return out.strip() if rc == 0 and out.strip() in ("allowed", "implicitDeny", "explicitDeny") else None
+
+
+def proofs(account, scope_arn):
+    """[(wanted decision, action, resource, context)]: what IAM's simulator must say of the role."""
+    via = {"kms:ViaService": f"ssm.{REGION}.amazonaws.com"}
+    other = param_arn(account, f"/{PROJECT}/DATABASE_URL")
+    return [
+        ("allowed", "ssm:PutParameter", scope_arn, {"ssm:Overwrite": "false"}),
+        ("explicitDeny", "ssm:PutParameter", scope_arn, {"ssm:Overwrite": "true"}),
+        ("denied", "ssm:PutParameter", other, {"ssm:Overwrite": "false"}),
+        ("denied", "ssm:PutParameter", param_arn(account, MARKER), {"ssm:Overwrite": "false"}),
+        ("denied", "ssm:GetParameter", scope_arn, {}), ("denied", "ssm:GetParameters", scope_arn, {}),
+        ("denied", "ssm:GetParametersByPath", scope_arn, {}), ("denied", "ssm:DeleteParameter", scope_arn, {}),
+        ("denied", "ssm:GetParameter", other, {}),
+        ("allowed", "kms:GenerateDataKey", "*", {**via, "kms:EncryptionContext:PARAMETER_ARN": scope_arn}),
+        ("denied", "kms:GenerateDataKey", "*", {**via, "kms:EncryptionContext:PARAMETER_ARN": other}),
+        ("denied", "kms:GenerateDataKey", "*", {"kms:EncryptionContext:PARAMETER_ARN": scope_arn}),
+        ("denied", "kms:Decrypt", "*", {**via, "kms:EncryptionContext:PARAMETER_ARN": scope_arn}),
+        ("denied", "ecs:DescribeTasks", "*", {}),
+    ]
+
+
+def ensure_role(account, name, scope_arn, pause=time.sleep):
+    """The role as it must be, or Refused: only ECS tasks may take it; it carries this one policy and nothing else;
+    and IAM's own simulator gives every decision of proofs()."""
+    rc, out, err = aws("iam", "get-role", "--role-name", name, "--output", "json")
+    if rc != 0:
+        if barrier.code_of(err, "GetRole") != "NoSuchEntity":
+            raise Refused(f"whether the role {name} exists could not be read ({barrier.first_line(err)})")
+        must(f"creating the role {name}", "iam", "create-role", "--role-name", name, "--assume-role-policy-document",
+             json.dumps(TRUST), "--description", "REQ-481: creates the cutover's scope parameter once; removed when the step is done")
+        say(f"the role {name}: created")
+    else:
+        say(f"the role {name}: present")
+    role = barrier.asked(f"the role {name}", "iam", "get-role", "--role-name", name).get("Role") or {}
+    if role.get("AssumeRolePolicyDocument") != TRUST or role.get("Arn") != f"arn:aws:iam::{account}:role/{name}":
+        raise Refused(f"the role {name} may be taken by someone else than ECS tasks alone, or is not this account's; it was given nothing")
+    attached = barrier.asked("the role's attached policies", "iam", "list-attached-role-policies", "--role-name", name)
+    inline = barrier.asked("the role's own policies", "iam", "list-role-policies", "--role-name", name)
+    if attached.get("AttachedPolicies") != [] or not set(inline.get("PolicyNames", ["?"])) <= {"capture"} \
+            or attached.get("IsTruncated") or inline.get("IsTruncated"):
+        raise Refused(f"the role {name} carries another policy; it was given nothing")
+    wanted = policy(scope_arn)
+    must("setting the role's policy", "iam", "put-role-policy", "--role-name", name, "--policy-name", "capture",
+         "--policy-document", json.dumps(wanted))
+    stored = barrier.asked("the role's policy", "iam", "get-role-policy", "--role-name", name, "--policy-name", "capture")
+    if stored.get("PolicyDocument") != wanted:
+        raise Refused("the role's policy does not read back as it was set")
+    arn, wrong = role["Arn"], ["nothing was asked"]
+    for _ in range(LIMIT):       # IAM takes a few seconds before it simulates a new role or policy
+        wrong = []
+        for want, action, resource, context in proofs(account, scope_arn):
+            got = decision(arn, action, resource, context)
+            if not (got == want or (want == "denied" and got in ("implicitDeny", "explicitDeny"))):
+                wrong.append(f"{action} on {resource.rsplit('parameter', 1)[-1] or resource} with {context or 'no context'}: {got}, not {want}")
+        if not wrong:
+            say(f"the role {name} may create {scope_arn.rsplit('parameter', 1)[-1]} and nothing else: proved with IAM's simulator "
+                f"({len(proofs(account, scope_arn))} decisions)")
+            return arn
+        pause(PAUSE)
+    raise Refused("the role is not proved limited: " + "; ".join(wrong[:3]))
+
+
+def remove_role(name):
+    """The role and its policy, gone; "it does not exist" is the same end. True when IAM then says it is not there."""
+    for call in (("delete-role-policy", "--role-name", name, "--policy-name", "capture"), ("delete-role", "--role-name", name)):
+        rc, _, err = aws("iam", *call)
+        if rc != 0 and barrier.code_of(err, {"delete-role-policy": "DeleteRolePolicy", "delete-role": "DeleteRole"}[call[0]]) != "NoSuchEntity":
+            say(f"the role {name} could not be removed ({barrier.first_line(err)})")
+            return False
+    rc, _, err = aws("iam", "get-role", "--role-name", name)
+    return rc != 0 and barrier.code_of(err, "GetRole") == "NoSuchEntity"
+
+
+# --- one disposable task ----------------------------------------------------------------------------------------------------------
+def left_of(family):
+    """What of a run ECS and the logs still hold, one line each; a read that fails is named, never taken for absence."""
+    left = []
+    try:
+        arns = [a for desired in ("RUNNING", "STOPPED") for a in barrier.asked(
+            "its tasks", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family, "--desired-status", desired).get("taskArns", [])]
+        tasks, failures = barrier.described(arns) if arns else ({}, {})
+        open_ = [f"{a.rsplit('/', 1)[1]} {t['lastStatus']}" for a, t in tasks.items() if t["lastStatus"] != "STOPPED"] + list(failures)
+        if open_:
+            left.append(f"tasks not stopped: {', '.join(open_)}")
+    except Refused:
+        left.append("tasks (unreadable)")
+    for status in ("ACTIVE", "INACTIVE"):
+        try:   # ECS matches the WHOLE family name here
+            found = barrier.asked("its task definitions", "ecs", "list-task-definitions", "--family-prefix", family,
+                                  "--status", status).get("taskDefinitionArns", [])
+            if found:
+                left.append(f"task definitions {status}: {len(found)}")
+        except Refused:
+            left.append(f"task definitions {status} (unreadable)")
+    try:
+        groups = barrier.asked("its log", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{family}").get("logGroups", [])
+        if groups:
+            left.append(f"log group: {len(groups)}")
+    except Refused:
+        left.append("log group (unreadable)")
+    return left
+
+
+def remove(family, stop, pause=time.sleep):
+    """A run's task definition and log, removed once its tasks are seen stopped (stopped first when it is this run's own)."""
+    for _ in range(LIMIT):
+        try:
+            arns = [a for desired in ("RUNNING", "STOPPED") for a in barrier.asked(
+                "its tasks", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family, "--desired-status", desired).get("taskArns", [])]
+            tasks, failures = barrier.described(arns) if arns else ({}, {})
+        except Refused:
+            return False
+        open_ = [a for a, t in tasks.items() if t["lastStatus"] != "STOPPED"] + list(failures)
+        if not open_:
+            break
+        if not stop:
+            return False
+        for arn in open_:
+            aws("ecs", "stop-task", "--cluster", PROJECT, "--task", arn, "--reason", "end-legacy-runs cleanup")
+        pause(PAUSE)
+    else:
+        return False
+    for status in ("ACTIVE", "INACTIVE"):
+        rc, out, _ = aws("ecs", "list-task-definitions", "--family-prefix", family, "--status", status, "--output", "json")
+        for td in (json.loads(out).get("taskDefinitionArns", []) if rc == 0 else []):
+            if status == "ACTIVE":
+                aws("ecs", "deregister-task-definition", "--task-definition", td)
+            aws("ecs", "delete-task-definitions", "--task-definitions", td)
+    aws("logs", "delete-log-group", "--log-group-name", f"/ecs/{family}")
+    return True
+
+
+def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=time.sleep):
+    """One task from start to its removal: (the container's exit code, its log's lines). The definition holds the
+    program's text, plain settings and the names of parameters; never a value of one."""
+    family = f"{PREFIX}-{kind}-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{os.getpid()}-{random.randrange(10**6)}"
+    exec_arn = must("reading the execution role", "iam", "get-role", "--role-name", f"{PROJECT}-exec-role", "--query", "Role.Arn", "--output", "text")
+    subnets = must("reading the subnets", "elbv2", "describe-load-balancers", "--names", f"{PROJECT}-alb", "--query",
+                   "LoadBalancers[0].AvailabilityZones[].SubnetId", "--output", "text").split()
+    group = must("reading the task security group", "ec2", "describe-security-groups", "--filters",
+                 f"Name=group-name,Values={PROJECT}-task-sg", "--query", "SecurityGroups[0].GroupId", "--output", "text")
+    if not exec_arn.startswith("arn:aws:iam::") or not subnets or not group.startswith("sg-"):
+        raise Refused("the execution role, the subnets or the task security group did not read as such")
+    definition = {"family": family, "requiresCompatibilities": ["FARGATE"], "networkMode": "awsvpc", "cpu": "256", "memory": "1024",
+                  "runtimePlatform": {"cpuArchitecture": "ARM64", "operatingSystemFamily": "LINUX"}, "executionRoleArn": exec_arn,
+                  "containerDefinitions": [{
+                      "name": "legacy", "image": image, "essential": True, "entryPoint": entry, "command": [text],
+                      "environment": [{"name": key, "value": value} for key, value in sorted(env.items())],
+                      "secrets": [{"name": key, "valueFrom": param_arn(account, name)} for key, name in sorted(secrets.items())],
+                      "logConfiguration": {"logDriver": "awslogs", "options": {
+                          "awslogs-group": f"/ecs/{family}", "awslogs-region": REGION, "awslogs-stream-prefix": "legacy"}}}]}
+    if role_arn:
+        definition["taskRoleArn"] = role_arn
+    say(f"### the task {family} ###")
+    try:
+        must("making the task's log", "logs", "create-log-group", "--log-group-name", f"/ecs/{family}")
+        td = must("registering the task definition", "ecs", "register-task-definition", "--cli-input-json", json.dumps(definition),
+                  "--query", "taskDefinition.taskDefinitionArn", "--output", "text")
+        task = must("starting the task", "ecs", "run-task", "--cluster", PROJECT, "--task-definition", td, "--count", "1",
+                    "--capacity-provider-strategy", "capacityProvider=FARGATE,weight=1", "--network-configuration",
+                    f"awsvpcConfiguration={{subnets=[{','.join(subnets)}],securityGroups=[{group}],assignPublicIp=ENABLED}}",
+                    "--query", "tasks[0].taskArn", "--output", "text")
+        if not barrier.task_form(account).fullmatch(task):
+            raise Refused("the task did not start")
+        status, found = "unread", {}
+        for _ in range(LIMIT):
+            try:
+                found = barrier.described([task])[0].get(task, {})
+                status = found.get("lastStatus", "unread")
+            except Refused:
+                status = "unreadable"
+            if status == "STOPPED":
+                break
+            pause(PAUSE)
+        if status != "STOPPED":
+            raise Refused(f"the task did not stop in time (last status: {status}); what it did is unknown")
+        code = (found.get("containers") or [{}])[0].get("exitCode")
+        lines = []
+        for _ in range(LIMIT):   # the log can arrive a few seconds after the task stops
+            rc, out, _ = aws("logs", "get-log-events", "--log-group-name", f"/ecs/{family}", "--log-stream-name",
+                             f"legacy/legacy/{task.rsplit('/', 1)[1]}", "--start-from-head", "--output", "json")
+            lines = [e.get("message", "") for e in json.loads(out).get("events", [])] if rc == 0 and out.strip() else []
+            if any(re.match(r"(LEGACY|PROOF) done ", line) for line in lines):
+                break
+            pause(PAUSE)
+        say(f"the task stopped; the container's exit code: {code}")
+        for line in lines:
+            print("  " + line, flush=True)
+        return code, lines
+    finally:
+        remove(family, stop=True, pause=pause)
+        left = left_of(family)
+        say(f"LEFT BEHIND by {family}: {'; '.join(left)}; remove it with: make end-legacy-runs ARGS=--cleanup" if left
+            else "removed what the task made in ECS and the logs (checked)")
+
+
+def app_image(account, digest):
+    return f"{account}.dkr.ecr.{REGION}.amazonaws.com/{PROJECT}@{digest}"
+
+
+def program_text():
+    return (HERE / "end_legacy_runs_task.py").read_text(encoding="utf-8")
+
+
+def done(code, lines, *needed):
+    return code == 0 and "LEGACY done rc=0" in lines and all(any(line.startswith(need) for line in lines) for need in needed)
+
+
+# --- the step ---------------------------------------------------------------------------------------------------------------------
+def stored_scope(digest):
+    """The stored scope, read with the operator's credentials and checked as the task checks it. Its ids stay here."""
+    answer = barrier.asked("the stored scope", "ssm", "get-parameter", "--name", SCOPE, "--with-decryption").get("Parameter") or {}
+    if answer.get("Type") != "SecureString" or answer.get("Name") != SCOPE:
+        raise Refused(f"{SCOPE} is not a SecureString; no row was changed")
+    try:
+        return program.read_scope(answer.get("Value"), digest)
+    except program.Stop as stop:
+        raise Refused(f"{stop}. A stored scope is never replaced by this step: read why it is there before anything is done by hand") from None
+
+
+def step(digest, check, root, pause=time.sleep):
+    account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    if not re.fullmatch(r"\d{12}", account):
+        raise Refused("the account did not read as one")
+    if not check and param_type(MARKER) is not None:
+        say(f"DONE before: the cutover is finished ({MARKER} exists); nothing to do")
+        return 0
+    say("### the barrier (nothing is changed) ###")
+    barrier.prove(account, digest, root, say=say, sleep=pause)
+    proved_at = f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    say(f"the barrier is proved at {proved_at}")
+    if check:
+        code, lines = run_task(account, "check", app_image(account, digest), ["python", "-u", "-c"], program_text(),
+                               {"LEGACY_MODE": "check"}, {"DATABASE_URL": f"/{PROJECT}/DATABASE_URL"}, None, pause)
+        if not done(code, lines, "LEGACY check: "):
+            raise Refused("the check's task did not end as it should; see its lines above")
+        say("CHECKED: the barrier is proved and the rows were counted; nothing was stored and nothing changed")
+        return 0
+    say(f"### the scope {SCOPE} ###")
+    if param_type(SCOPE) is None:
+        role_arn = ensure_role(account, ROLE, param_arn(account, SCOPE), pause)
+        code, lines = run_task(account, "capture", app_image(account, digest), ["python", "-u", "-c"], program_text(),
+                               {"LEGACY_MODE": "capture", "LEGACY_IMAGE": digest, "LEGACY_PROVED_AT": proved_at,
+                                "LEGACY_PARAM": SCOPE, "LEGACY_REGION": REGION},
+                               {"DATABASE_URL": f"/{PROJECT}/DATABASE_URL"}, role_arn, pause)
+        if not done(code, lines, "LEGACY capture: "):    # a lost answer, a refusal, a task that failed: what is stored decides
+            say("the capture's task did not confirm its write; the stored scope decides")
+    else:
+        say("a scope is stored: it is used as it is, never replaced")
+    if param_type(SCOPE) is None:
+        raise Refused("no scope is stored; no row was changed. Run this again")
+    scope = stored_scope(digest)
+    say(f"the stored scope: {len(scope['runs'])} row(s), of this image, read on the database {scope['database']}, "
+        f"its barrier proved at {scope.get('proved_at')}")
+    code, lines = run_task(account, "write", app_image(account, digest), ["python", "-u", "-c"], program_text(),
+                           {"LEGACY_MODE": "write", "LEGACY_IMAGE": digest},
+                           {"DATABASE_URL": f"/{PROJECT}/DATABASE_URL", "LEGACY_SCOPE": SCOPE}, None, pause)
+    if not done(code, lines, "LEGACY read back: ", "LEGACY ended: no listed row reads running with no owner"):
+        raise Refused("the rows were not all ended and read back; see the task's lines above. The cutover is NOT finished: run this again")
+    read_back = next(line for line in lines if line.startswith("LEGACY read back: "))[len("LEGACY read back: "):]
+    rc, _, err = aws("ssm", "put-parameter", "--name", MARKER, "--type", "String", "--no-overwrite", "--value",
+                     json.dumps({"image": digest, "finished_at": f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}",
+                                 "rows": len(scope["runs"]), "read_back": read_back}, sort_keys=True),
+                     "--description", "REQ-481: make end-legacy-runs ended the rows from before the cutover; deploys stop writing old tasks down")
+    if rc != 0 and barrier.code_of(err, "PutParameter") != "ParameterAlreadyExists":
+        say(f"the marker's write did not confirm ({barrier.first_line(err)})")
+    if param_type(MARKER) != "String":
+        raise Refused(f"the rows are ended and read back, and the marker {MARKER} could not be written: run this again (it ends nothing twice)")
+    say(f"the role {ROLE}: removed" if remove_role(ROLE) else f"the role {ROLE} is still there: remove it with make end-legacy-runs ARGS=--cleanup")
+    say(f"DONE: {read_back}. The cutover of REQ-481 is finished ({MARKER}); deploys no longer write tasks down.")
+    return 0
+
+
+# --- the rehearsal of the capture role ---------------------------------------------------------------------------------------------
+PROOF = r'''set -u
+code() { sed -n 's/.*An error occurred (\([A-Za-z0-9.]*\)) when calling the \([A-Za-z]*\) operation.*/\1/p' "$1" | head -n 1; }
+try() { what=$1; shift; if "$@" >/dev/null 2>/tmp/err; then echo "PROOF $what: allowed"; else echo "PROOF $what: $(code /tmp/err)"; fi; }
+try "create" aws ssm put-parameter --name "$P" --type SecureString --tier Advanced --value proof --no-overwrite
+try "create again" aws ssm put-parameter --name "$P" --type SecureString --tier Advanced --value proof --no-overwrite
+try "overwrite" aws ssm put-parameter --name "$P" --type SecureString --tier Advanced --value other --overwrite
+try "another name" aws ssm put-parameter --name "$P-other" --type SecureString --tier Advanced --value proof --no-overwrite
+try "read" aws ssm get-parameter --name "$P" --with-decryption
+try "delete" aws ssm delete-parameter --name "$P"
+echo "PROOF done rc=0"
+'''
+PROVED = {"create": "allowed", "create again": "ParameterAlreadyExists", "overwrite": "AccessDeniedException",
+          "another name": "AccessDeniedException", "read": "AccessDeniedException", "delete": "AccessDeniedException"}
+
+
+def prove_role(pause=time.sleep):
+    """The capture role's policy, on a proof parameter, with real calls from a task that has taken the role."""
+    account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    name = f"/{PROJECT}/cutover/proof-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{random.randrange(10**6)}"
+    say(f"### the rehearsal: a role of the capture role's policy, for {name} ###")
+    try:
+        role_arn = ensure_role(account, PROOF_ROLE, param_arn(account, name), pause)
+        code, lines = run_task(account, "proof", CLI_IMAGE, ["sh", "-c"], PROOF, {"P": name, "AWS_DEFAULT_REGION": REGION}, {}, role_arn, pause)
+        got = dict(line[len("PROOF "):].split(": ", 1) for line in lines if line.startswith("PROOF ") and ": " in line)
+        kind = param_type(name)
+    finally:
+        for one in (name, name + "-other"):
+            aws("ssm", "delete-parameter", "--name", one)
+        gone = remove_role(PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
+        say("removed the proof's parameter and role (checked)" if gone else
+            f"LEFT BEHIND: the proof's parameter {name} or the role {PROOF_ROLE}; remove them with make end-legacy-runs ARGS=--cleanup")
+    if code != 0 or got != PROVED or kind != "SecureString":
+        raise Refused(f"the role is NOT proved by real calls: wanted {PROVED}, got {got} (the parameter's type: {kind})")
+    say("PROVED: with the role, a task created the advanced SecureString once; a second create, an overwrite, another name, "
+        "a read and a delete were refused as they must be")
+    return 0 if gone else 1
+
+
+# --- status and cleanup ---------------------------------------------------------------------------------------------------------------
+def status():
+    account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    for what, read in (("marker " + MARKER, lambda: param_type(MARKER) or "missing"),
+                       ("scope " + SCOPE, lambda: param_type(SCOPE) or "missing"),
+                       ("old tasks written down", lambda: str(len(barrier.record(account))))):
+        try:
+            print(f"{what}: {read()}")
+        except Refused as refused:
+            print(f"{what}: unreadable ({refused})")
+    for name in (ROLE, PROOF_ROLE):
+        rc, _, err = aws("iam", "get-role", "--role-name", name)
+        print(f"role {name}: " + ("present" if rc == 0 else "missing" if barrier.code_of(err, "GetRole") == "NoSuchEntity"
+                                  else f"unreadable ({barrier.first_line(err)})"))
+    return 0
+
+
+def cleanup(pause=time.sleep):
+    families = barrier.asked("the runs' task definitions", "ecs", "list-task-definition-families", "--family-prefix",
+                             f"{PREFIX}-", "--status", "ALL").get("families", [])
+    logs = [g.get("logGroupName", "")[len("/ecs/"):] for g in barrier.asked(
+        "the runs' logs", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{PREFIX}-").get("logGroups", [])]
+    bad = 0
+    for family in sorted(set(families) | set(logs)):
+        if not left_of(family):
+            continue
+        remove(family, stop=False, pause=pause)
+        left = left_of(family)
+        say(f"LEFT BEHIND by {family}: {'; '.join(left)}" if left else f"{family}: removed (checked)")
+        bad += bool(left)
+    for name in (ROLE, PROOF_ROLE):
+        if not remove_role(name):
+            bad += 1
+    proofs_left = [p.get("Name") for p in barrier.asked("the proof parameters", "ssm", "describe-parameters", "--parameter-filters",
+                                                        f"Key=Name,Option=BeginsWith,Values=/{PROJECT}/cutover/proof-").get("Parameters", [])]
+    for name in proofs_left:
+        aws("ssm", "delete-parameter", "--name", name)
+        bad += param_type(name) is not None
+    say("nothing of a run is left; the roles are gone" if not bad else "something is left: a task that has not stopped ends by itself; run this again afterwards")
+    return 1 if bad else 0
+
+
+def main(argv):
+    usage = "usage: end_legacy_runs.py sha256:<digest> | --check sha256:<digest> | --prove-role | --status | --cleanup"
+    try:
+        if argv == ["--status"]:
+            return status()
+        if argv == ["--cleanup"]:
+            return cleanup()
+        if argv == ["--prove-role"]:
+            return prove_role()
+        if len(argv) == 2 and argv[0] == "--check":
+            return step(argv[1], True, HERE.parents[1])
+        if len(argv) == 1 and not argv[0].startswith("-"):
+            return step(argv[0], False, HERE.parents[1])
+    except Refused as refused:
+        say(f"NOT DONE: {refused}")
+        return 1
+    print(usage, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
