@@ -1,0 +1,496 @@
+"""REQ-481 clause 6, build plan revision 6: make end-legacy-runs, the operator's step (deploy/aws/end_legacy_runs.py).
+
+The script is loaded as it is. Its door to AWS is replaced by a world that keeps roles, policies, parameters, task
+definitions, tasks and logs, evaluates a role's policy as IAM does for these cases (allow, explicit deny, resources by
+pattern, StringEquals conditions; a missing context key matches nothing), and runs a started task for real: the
+step's own program (deploy/aws/end_legacy_runs_task.py) against the app's tables in SQLite, with an SSM that asks
+the task role's policy before every call. So the whole step is run, from the barrier to the marker.
+"""
+import contextlib
+import fnmatch
+import importlib.util
+import io
+import json
+import re
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+
+from backend.tests.test_req481_cutover_barrier import ACCOUNT, NEW, OLD, World, arn, said
+from backend.tests.test_req481_end_legacy_runs_task import IDENT, Db
+
+ROOT = Path(__file__).resolve().parents[2]
+SCOPE, MARKER = "/testrobin/cutover/legacy-runs", "/testrobin/cutover/finished"
+SCOPE_ARN = f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{SCOPE}"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("end_legacy_runs", ROOT / "deploy" / "aws" / "end_legacy_runs.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+script = load()
+
+
+def allowed(statements, action, resource, context):
+    """IAM's decision for one request: an explicit deny wins, then an allow, else nothing allows it."""
+    def matches(statement):
+        actions = statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
+        return (action in actions and fnmatch.fnmatchcase(resource, statement["Resource"])
+                and all(context.get(key) == value for key, value in statement.get("Condition", {}).get("StringEquals", {}).items()))
+    hits = [s["Effect"] for s in statements if matches(s)]
+    return "explicitDeny" if "Deny" in hits else "allowed" if "Allow" in hits else "implicitDeny"
+
+
+class Denied(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+class RoleSsm:
+    """SSM as a task that has taken a role sees it."""
+
+    def __init__(self, cloud, role):
+        self.cloud, self.role = cloud, role
+
+    def put_parameter(self, Name, Value, Type, Tier, Overwrite, **_):
+        arn_ = f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{Name}"
+        key = {"kms:ViaService": "ssm.us-east-2.amazonaws.com", "kms:EncryptionContext:PARAMETER_ARN": arn_}
+        if (self.cloud.may(self.role, "ssm:PutParameter", arn_, {"ssm:Overwrite": "true" if Overwrite else "false"}) != "allowed"
+                or self.cloud.may(self.role, "kms:GenerateDataKey", "*", key) != "allowed"):
+            raise Denied("AccessDeniedException")
+        self.cloud.before_put()
+        if Name in self.cloud.params and not Overwrite:
+            raise Denied("ParameterAlreadyExists")
+        self.cloud.params[Name] = {"Value": Value, "Type": Type, "Tier": Tier}
+        if self.cloud.lose_put:
+            raise TimeoutError("the answer never arrived")
+
+
+class Cloud(World):
+    """The barrier's world, proved, plus IAM, the parameters' other calls, and ECS tasks that really run."""
+
+    def __init__(self, db):
+        super().__init__()
+        self.db, self.roles, self.definitions, self.logs, self.ran = db, {}, {}, {}, []
+        self.before_put, self.lose_put, self.after_task, self.never_stops, self.sim = (lambda: None), False, (lambda kind: None), False, {}
+
+    def may(self, role, action, resource, context):
+        return allowed(self.roles[role]["policies"].get("capture", {"Statement": []})["Statement"], action, resource, context)
+
+    def aws(self, *args):
+        args = list(args)
+        cmd = " ".join(args[:2])
+        after = lambda flag: args[args.index(flag) + 1]   # noqa: E731
+        if cmd in self.fail:
+            self.calls.append(args)
+            return self.fail[cmd]
+        if cmd == "sts get-caller-identity":
+            return 0, ACCOUNT, ""
+        if cmd == "ssm describe-parameters":
+            option, value = re.search(r"Option=(\w+),Values=(.*)", after("--parameter-filters")).groups()
+            names = [n for n in self.params if (n == value if option == "Equals" else n.startswith(value))]
+            return 0, json.dumps({"Parameters": [{"Name": n, "Type": self.params[n]["Type"]} for n in names]}), ""
+        if cmd == "ssm get-parameter":
+            name = after("--name")
+            return 0, json.dumps({"Parameter": {"Name": name, **{k: self.params[name][k] for k in ("Type", "Value")}}}), ""
+        if cmd == "ssm delete-parameter":
+            return (0, "", "") if self.params.pop(after("--name"), None) else said("ParameterNotFound", "DeleteParameter")
+        if cmd == "ssm put-parameter" and after("--name") == MARKER:
+            self.calls.append(args)
+            if MARKER in self.params:
+                return said("ParameterAlreadyExists", "PutParameter")
+            self.params[MARKER] = {"Value": after("--value"), "Type": after("--type")}
+            return 0, "{}", ""
+        if cmd.startswith("iam "):
+            return self.iam(args, after)
+        if cmd in ("elbv2 describe-load-balancers", "ec2 describe-security-groups"):
+            return 0, "subnet-a\tsubnet-b" if cmd.startswith("elbv2") else "sg-task", ""
+        if cmd in ("logs create-log-group", "logs delete-log-group"):
+            (self.logs.setdefault if "create" in cmd else self.logs.pop)(after("--log-group-name"), {} if "create" in cmd else None)
+            return 0, "", ""
+        if cmd == "logs describe-log-groups":
+            return 0, json.dumps({"logGroups": [{"logGroupName": g} for g in self.logs if g.startswith(after("--log-group-name-prefix"))]}), ""
+        if cmd == "logs get-log-events":
+            lines = self.logs.get(after("--log-group-name"), {}).get(after("--log-stream-name"), [])
+            return 0, json.dumps({"events": [{"message": line} for line in lines]}), ""
+        if cmd == "ecs register-task-definition":
+            definition = json.loads(after("--cli-input-json"))
+            self.definitions[definition["family"]] = {"definition": definition, "status": "ACTIVE"}
+            return 0, f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{definition['family']}:1", ""
+        if cmd == "ecs run-task":
+            self.calls.append(args)
+            return 0, self.start(after("--task-definition").split("/")[1].split(":")[0]), ""
+        if cmd == "ecs stop-task":
+            self.calls.append(args)
+            return 0, "", ""
+        if cmd in ("ecs list-task-definitions", "ecs list-task-definition-families"):
+            status, prefix = after("--status"), after("--family-prefix")
+            found = [f for f, d in self.definitions.items() if (status == "ALL" or d["status"] == status)
+                     and (f == prefix if "definitions" in cmd else f.startswith(prefix))]
+            key = "taskDefinitionArns" if "definitions" in cmd else "families"
+            return 0, json.dumps({key: [f"td/{f}:1" if "definitions" in cmd else f for f in found]}), ""
+        if cmd in ("ecs deregister-task-definition", "ecs delete-task-definitions"):
+            family = args[3].split("/")[1].split(":")[0]
+            if "delete" in cmd:
+                self.definitions.pop(family, None)
+            else:
+                self.definitions[family]["status"] = "INACTIVE"
+            return 0, "", ""
+        if cmd == "ecs list-tasks" and "--family" in args:
+            listed = [a for a, t in self.tasks.items() if t and t.get("family") == after("--family") and t["desired"] == after("--desired-status")]
+            return 0, json.dumps({"taskArns": listed}), ""
+        return super().aws(*args)
+
+    def iam(self, args, after):
+        cmd, name = args[1], after("--role-name") if "--role-name" in args else None
+        if cmd == "simulate-principal-policy":
+            role = after("--policy-source-arn").rsplit("/", 1)[1]
+            context = dict(re.match(r"ContextKeyName=(.*),ContextKeyValues=(.*),ContextKeyType=string", e).groups()
+                           for e in (args[args.index("--context-entries") + 1:] if "--context-entries" in args else []))
+            action = after("--action-names")
+            return 0, self.sim.get(action, self.may(role, action, after("--resource-arns"), context)), ""
+        if name == "testrobin-exec-role" and cmd == "get-role":      # the app's execution role is there, as in the account
+            return 0, f"arn:aws:iam::{ACCOUNT}:role/{name}", ""
+        if name not in self.roles and cmd != "create-role":
+            return said("NoSuchEntity", {"get-role": "GetRole", "delete-role": "DeleteRole", "delete-role-policy": "DeleteRolePolicy"}.get(cmd, "X"))
+        if cmd == "get-role" and "--query" in args:
+            return 0, f"arn:aws:iam::{ACCOUNT}:role/{name}", ""
+        if cmd == "get-role":
+            return 0, json.dumps({"Role": {"Arn": f"arn:aws:iam::{ACCOUNT}:role/{name}", "AssumeRolePolicyDocument": self.roles[name]["trust"]}}), ""
+        if cmd == "create-role":
+            self.roles[name] = {"trust": json.loads(after("--assume-role-policy-document")), "policies": {}, "attached": []}
+        elif cmd == "list-attached-role-policies":
+            return 0, json.dumps({"AttachedPolicies": self.roles[name]["attached"]}), ""
+        elif cmd == "list-role-policies":
+            return 0, json.dumps({"PolicyNames": sorted(self.roles[name]["policies"])}), ""
+        elif cmd == "put-role-policy":
+            self.roles[name]["policies"][after("--policy-name")] = json.loads(after("--policy-document"))
+        elif cmd == "get-role-policy":
+            return 0, json.dumps({"PolicyDocument": self.roles[name]["policies"][after("--policy-name")]}), ""
+        elif cmd == "delete-role-policy":
+            self.roles[name]["policies"].pop(after("--policy-name"), None)
+        elif cmd == "delete-role":
+            del self.roles[name]
+        return 0, "{}", ""
+
+    def start(self, family):
+        """A started task runs at once and has stopped by the first look; its lines are its log."""
+        definition = self.definitions[family]["definition"]
+        container = definition["containerDefinitions"][0]
+        env = {e["name"]: e["value"] for e in container["environment"]}
+        role = definition["taskRoleArn"].rsplit("/", 1)[1] if "taskRoleArn" in definition else None
+        kind = family.split("-")[2]
+        self.ran.append(kind)
+        out = io.StringIO()
+        if kind == "proof":
+            lines, code, p = [], 0, env["P"]
+            ssm = RoleSsm(self, role)
+            for what, do in (("create", lambda: ssm.put_parameter(p, "proof", "SecureString", "Advanced", False)),
+                             ("create again", lambda: ssm.put_parameter(p, "proof", "SecureString", "Advanced", False)),
+                             ("overwrite", lambda: ssm.put_parameter(p, "other", "SecureString", "Advanced", True)),
+                             ("another name", lambda: ssm.put_parameter(p + "-other", "proof", "SecureString", "Advanced", False)),
+                             ("read", lambda: (_ for _ in ()).throw(Denied("AccessDeniedException"))
+                              if self.may(role, "ssm:GetParameter", f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{p}", {}) != "allowed" else None),
+                             ("delete", lambda: (_ for _ in ()).throw(Denied("AccessDeniedException"))
+                              if self.may(role, "ssm:DeleteParameter", f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter{p}", {}) != "allowed" else self.params.pop(p))):
+                try:
+                    do()
+                    lines.append(f"PROOF {what}: allowed")
+                except Denied as denied:
+                    lines.append(f"PROOF {what}: {denied.response['Error']['Code']}")
+            lines.append("PROOF done rc=0")
+        else:
+            for key, source in ((s["name"], s["valueFrom"]) for s in container["secrets"]):
+                env[key] = self.params.get(source.split(":parameter", 1)[1], {}).get("Value", "postgresql://never:used@127.0.0.1:1/never")
+            with contextlib.redirect_stdout(out):
+                code = script.program.main(env, engine=self.db.engine, ssm=RoleSsm(self, role) if role else None,
+                                           ident=lambda conn: IDENT, pause=lambda s: None)
+            lines = out.getvalue().splitlines()
+        one = arn(1000 + len(self.ran))
+        self.tasks[one] = {"desired": "STOPPED", "last": "RUNNING" if self.never_stops else "STOPPED", "group": f"family:{family}",
+                           "family": family, "digests": [container["image"].split("@")[-1] if "@sha256" in container["image"] and "aws-cli" not in container["image"] else NEW],
+                           "exit": code}
+        self.logs.setdefault(f"/ecs/{family}", {})[f"legacy/legacy/{one.rsplit('/', 1)[1]}"] = lines
+        self.after_task(kind)
+        return one
+
+
+@pytest.fixture
+def cloud(tmp_path, monkeypatch):
+    c = Cloud(Db(create_engine(f"sqlite:///{tmp_path}/app.db")))
+    real = c.aws
+
+    def describing(*args):   # the exit code a described task carries
+        rc, out, err = real(*args)
+        if rc == 0 and args[:2] == ("ecs", "describe-tasks"):
+            answer = json.loads(out)
+            for task in answer["tasks"]:
+                task["containers"][0]["exitCode"] = c.tasks[task["taskArn"]].get("exit")
+            out = json.dumps(answer)
+        return rc, out, err
+    monkeypatch.setattr(script.barrier, "aws", describing)
+    monkeypatch.setattr(script.barrier, "git", c.git)
+    monkeypatch.setattr(script, "PAUSE", 0)
+    monkeypatch.setattr(script, "LIMIT", 3)
+    return c
+
+
+def go(capsys, cloud, *argv):
+    code = script.main(list(argv)) if argv[0].startswith("--") and argv[0] != "--check" else None
+    if code is None:
+        check = argv[0] == "--check"
+        try:
+            code = script.step(argv[-1], check, ROOT, pause=cloud.sleep)
+        except script.Refused as refused:
+            script.say(f"NOT DONE: {refused}")
+            code = 1
+    return code, capsys.readouterr().out
+
+
+def rows(cloud, *ids):
+    return [cloud.db.row(one)[:2] for one in ids]
+
+
+def everything_said(cloud, out):
+    """Every argument of every call, every task definition and the script's whole output, as one text."""
+    return out + json.dumps(cloud.calls) + json.dumps([d["definition"] for d in cloud.definitions.values()])
+
+
+# --- the whole step -------------------------------------------------------------------------------------------------------------
+def test_the_step_ends_the_rows_without_an_owner_and_finishes_the_cutover(capsys, cloud):
+    plain, counted = cloud.db.add(), cloud.db.add(summary={"passed": 2})
+    owned, ended = cloud.db.add(owner="a-task#1"), cloud.db.add(status="completed")
+    seen = []
+    real_start = cloud.start
+    cloud.start = lambda family: seen.append(json.loads(json.dumps(cloud.definitions[family]["definition"]))) or real_start(family)
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and cloud.ran == ["capture", "write"], out
+    assert rows(cloud, plain, counted, owned, ended) == [("failed", None), ("failed", None), ("running", "a-task#1"), ("completed", None)]
+    assert cloud.db.row(counted)[2] == {"passed": 2, "status_message": "TestRobin stopped during the run", "interrupted": True}
+    marker = json.loads(cloud.params[MARKER]["Value"])
+    assert cloud.params[MARKER]["Type"] == "String" and marker["image"] == NEW and marker["rows"] == 2
+    assert marker["read_back"].startswith("2 interrupted, 0 ended otherwise")
+    assert "DONE: 2 interrupted" in out and "the barrier is proved at" in out and "the stored scope: 2 row(s), of this image" in out
+    scope = cloud.params[SCOPE]
+    assert scope["Type"] == "SecureString" and scope["Tier"] == "Advanced" and json.loads(scope["Value"])["runs"] == sorted([plain, counted])
+    capture, write = seen
+    image = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/testrobin@{NEW}"
+    assert capture["taskRoleArn"].endswith(":role/testrobin-cutover-capture") and "taskRoleArn" not in write
+    for definition in seen:
+        box = definition["containerDefinitions"][0]
+        assert box["image"] == image and box["entryPoint"] == ["python", "-u", "-c"] and box["command"] == [script.program_text()]
+        assert box["logConfiguration"]["options"]["awslogs-group"] == f"/ecs/{definition['family']}"
+    only = [{"name": "DATABASE_URL", "valueFrom": f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/DATABASE_URL"}]
+    assert only == capture["containerDefinitions"][0]["secrets"]          # the capture gets the database's address and nothing else
+    assert {"name": "LEGACY_SCOPE", "valueFrom": SCOPE_ARN} in write["containerDefinitions"][0]["secrets"]   # injected, never passed
+    assert {e["name"] for e in write["containerDefinitions"][0]["environment"]} == {"LEGACY_MODE", "LEGACY_IMAGE"}
+    # no id anywhere outside the scope: not in the output, in an argument of a call, or in a task definition
+    said_ = everything_said(cloud, out) + json.dumps(seen)
+    assert not [one for one in (plain, counted, owned, ended) if one in said_]
+    # what the run made is gone again: the role, the task definitions, the logs
+    assert cloud.roles == {} and cloud.definitions == {} and cloud.logs == {} and "the role testrobin-cutover-capture: removed" in out
+    assert out.count("removed what the task made in ECS and the logs (checked)") == 2
+
+
+def test_run_again_after_it_is_done_there_is_nothing_to_do(capsys, cloud):
+    one = cloud.db.add()
+    assert go(capsys, cloud, NEW)[0] == 0
+    cloud.ran.clear()
+    later = cloud.db.add()                                # a row of today's app would have an owner; whatever it is, it is not touched
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "DONE before: the cutover is finished" in out and cloud.ran == []
+    assert rows(cloud, one, later) == [("failed", None), ("running", None)]
+
+
+def test_check_proves_the_barrier_counts_and_changes_nothing(capsys, cloud):
+    one = cloud.db.add()
+    code, out = go(capsys, cloud, "--check", NEW)
+    assert code == 0 and cloud.ran == ["check"] and "CHECKED: the barrier is proved and the rows were counted" in out
+    assert "LEGACY check: the server names itself (postgresql) and its database; 1 row(s)" in out
+    assert rows(cloud, one) == [("running", None)] and SCOPE not in cloud.params and MARKER not in cloud.params and cloud.roles == {}
+
+
+def test_without_the_barrier_no_role_is_made_no_task_runs_and_no_row_changes(capsys, cloud):
+    one = cloud.db.add()
+    cloud.tasks[arn(3)] = cloud.task("STOPPED", "STOPPING", OLD)
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "NOT DONE: " in out and "runs another image and is STOPPING" in out
+    assert cloud.ran == [] and cloud.roles == {} and cloud.definitions == {} and SCOPE not in cloud.params and rows(cloud, one) == [("running", None)]
+
+
+# --- the scope, fixed once ---------------------------------------------------------------------------------------------------------
+def scope_text(*ids, image=NEW):
+    return json.dumps({"v": 1, "image": image, "proved_at": "2026-11-20T10:00:00Z", "server": IDENT[0], "database": IDENT[1], "runs": sorted(ids)})
+
+
+def test_a_stored_scope_is_used_as_it_is_and_never_replaced(capsys, cloud):
+    listed, later = cloud.db.add(), cloud.db.add()
+    cloud.params[SCOPE] = {"Value": scope_text(listed), "Type": "SecureString", "Tier": "Advanced"}
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and cloud.ran == ["write"] and "a scope is stored: it is used as it is, never replaced" in out
+    assert rows(cloud, listed, later) == [("failed", None), ("running", None)]
+    assert json.loads(cloud.params[SCOPE]["Value"])["runs"] == [listed]
+    assert "the role testrobin-cutover-capture: created" not in out and "proved with IAM's simulator" not in out   # no role is needed
+
+
+@pytest.mark.parametrize("stored, why", [
+    ({"Value": scope_text("a-row", image=OLD), "Type": "SecureString"}, "names another image than this cutover's"),
+    ({"Value": "not this step's", "Type": "SecureString"}, "cannot be read as this step's scope"),
+    ({"Value": scope_text("a-row"), "Type": "String"}, "is not a SecureString"),
+])
+def test_a_scope_that_is_not_this_cutovers_stops_the_step_with_no_row_changed(capsys, cloud, stored, why):
+    one = cloud.db.add()
+    cloud.params[SCOPE] = dict(stored)
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and why in out and cloud.ran == [] and rows(cloud, one) == [("running", None)]
+    assert cloud.params[SCOPE] == stored and MARKER not in cloud.params
+
+
+def test_a_create_that_loses_to_another_creator_uses_the_stored_scope_not_its_own_list(capsys, cloud):
+    listed, mine = cloud.db.add(), cloud.db.add()
+    cloud.before_put = lambda: cloud.params.setdefault(SCOPE, {"Value": scope_text(listed), "Type": "SecureString", "Tier": "Advanced"})
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "the scope's parameter: already there" in out and "the stored scope: 1 row(s)" in out
+    assert rows(cloud, listed, mine) == [("failed", None), ("running", None)]
+
+
+def test_a_create_whose_answer_is_lost_is_followed_by_a_read_of_what_is_stored(capsys, cloud):
+    one = cloud.db.add()
+    cloud.lose_put = True
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "the scope's parameter: not confirmed (TimeoutError)" in out
+    assert "the capture's task did not confirm its write; the stored scope decides" in out and rows(cloud, one) == [("failed", None)]
+
+
+def test_a_capture_that_stored_nothing_changes_no_row(capsys, cloud, monkeypatch):
+    one = cloud.db.add()
+    monkeypatch.setattr(script, "policy", lambda scope_arn: {"Version": "2012-10-17", "Statement": []})   # a role that may do nothing
+    monkeypatch.setattr(script, "proofs", lambda account, scope_arn: [])
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "not confirmed (Denied: AccessDeniedException)" in out and "no scope is stored; no row was changed" in out
+    assert cloud.ran == ["capture"] and rows(cloud, one) == [("running", None)] and MARKER not in cloud.params
+
+
+def test_a_row_that_ends_while_the_step_runs_is_left_alone(capsys, cloud):
+    one, two = cloud.db.add(), cloud.db.add()
+    cloud.after_task = lambda kind: kind == "capture" and cloud.db.set(one, status="completed")
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "write: 1 ended, 1 already ended" in out and rows(cloud, one, two) == [("completed", None), ("failed", None)]
+
+
+# --- an unfinished cutover says so and can be run again ---------------------------------------------------------------------------
+def test_a_write_that_did_not_end_every_row_leaves_the_cutover_open_and_the_next_run_finishes_it(capsys, cloud, monkeypatch):
+    one = cloud.db.add()
+    real = script.program.end_rows
+    monkeypatch.setattr(script.program, "end_rows", lambda *a: (_ for _ in ()).throw(RuntimeError("a lock")))
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "The cutover is NOT finished: run this again" in out and MARKER not in cloud.params
+    assert rows(cloud, one) == [("running", None)] and cloud.definitions == {} and cloud.logs == {}
+    monkeypatch.setattr(script.program, "end_rows", real)
+    cloud.ran.clear()
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and cloud.ran == ["write"] and rows(cloud, one) == [("failed", None)] and MARKER in cloud.params
+
+
+def test_a_marker_that_cannot_be_written_is_said_and_the_next_run_writes_it_without_ending_anything_twice(capsys, cloud):
+    one = cloud.db.add()
+    cloud.fail["ssm put-parameter"] = said("AccessDeniedException", "PutParameter", "user/ParameterAlreadyExists")
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "the rows are ended and read back, and the marker" in out and rows(cloud, one) == [("failed", None)]
+    first = cloud.db.row(one)
+    cloud.fail.clear()
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "write: 0 ended, 1 already ended" in out and cloud.db.row(one) == first and MARKER in cloud.params
+
+
+def test_a_task_that_does_not_stop_is_unknown_and_what_it_left_is_named(capsys, cloud):
+    one = cloud.db.add()
+    cloud.never_stops = True
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "the task did not stop in time (last status: RUNNING); what it did is unknown" in out
+    assert "LEFT BEHIND by testrobin-legacy-capture-" in out and "make end-legacy-runs ARGS=--cleanup" in out
+    assert [c for c in cloud.calls if c[:2] == ["ecs", "stop-task"]] and MARKER not in cloud.params
+
+
+# --- the capture role ----------------------------------------------------------------------------------------------------------------
+def test_the_role_may_create_the_scope_and_nothing_else(cloud):
+    assert script.ensure_role(ACCOUNT, script.ROLE, SCOPE_ARN, pause=cloud.sleep) == f"arn:aws:iam::{ACCOUNT}:role/{script.ROLE}"
+    may = lambda action, resource, **context: cloud.may(script.ROLE, action, resource, context)   # noqa: E731
+    key = {"kms:ViaService": "ssm.us-east-2.amazonaws.com", "kms:EncryptionContext:PARAMETER_ARN": SCOPE_ARN}
+    assert may("ssm:PutParameter", SCOPE_ARN, **{"ssm:Overwrite": "false"}) == "allowed" and may("kms:GenerateDataKey", "*", **key) == "allowed"
+    assert may("ssm:PutParameter", SCOPE_ARN, **{"ssm:Overwrite": "true"}) == "explicitDeny"
+    for action in ("ssm:GetParameter", "ssm:GetParameters", "ssm:DeleteParameter", "kms:Decrypt"):
+        assert may(action, SCOPE_ARN, **key) == "implicitDeny"
+    assert may("ssm:PutParameter", SCOPE_ARN + "-2") == "implicitDeny" and may("ssm:PutParameter", SCOPE_ARN.replace("legacy-runs", "finished")) == "implicitDeny"
+    assert cloud.roles[script.ROLE]["trust"] == script.TRUST
+
+
+@pytest.mark.parametrize("bend, why", [
+    (lambda c, m: c.roles.update({script.ROLE: {"trust": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "*"}, "Action": "sts:AssumeRole"}]}, "policies": {}, "attached": []}}), "may be taken by someone else than ECS tasks alone"),
+    (lambda c, m: c.roles.update({script.ROLE: {"trust": script.TRUST, "policies": {}, "attached": [{"PolicyName": "AdministratorAccess"}]}}), "carries another policy"),
+    (lambda c, m: c.roles.update({script.ROLE: {"trust": script.TRUST, "policies": {"more": {"Statement": []}}, "attached": []}}), "carries another policy"),
+    (lambda c, m: c.sim.update({"ssm:GetParameter": "allowed"}), "the role is not proved limited: ssm:GetParameter"),
+    (lambda c, m: c.sim.update({"kms:GenerateDataKey": "implicitDeny"}), "the role is not proved limited: kms:GenerateDataKey"),
+    (lambda c, m: c.sim.update({"ssm:DeleteParameter": "maybe"}), "the role is not proved limited: ssm:DeleteParameter"),
+    (lambda c, m: m.setattr(script, "policy", lambda a: {"Version": "2012-10-17", "Statement": [s for s in script_policy(a)["Statement"] if s["Sid"] != "NeverOverwrite"]}), "ssm:PutParameter on /testrobin/cutover/legacy-runs with {'ssm:Overwrite': 'true'}: allowed, not explicitDeny"),
+    (lambda c, m: m.setattr(script, "policy", lambda a: {"Version": "2012-10-17", "Statement": [dict(s, Resource="*") for s in script_policy(a)["Statement"]]}), "ssm:PutParameter on /testrobin/DATABASE_URL"),
+    (lambda c, m: c.fail.update({"iam get-role": said("AccessDenied", "GetRole", "user/NoSuchEntity")}), "whether the role testrobin-cutover-capture exists could not be read"),
+])
+def test_a_role_that_is_not_proved_limited_is_given_no_task(capsys, cloud, monkeypatch, bend, why):
+    one = cloud.db.add()
+    bend(cloud, monkeypatch)
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and why in out, out
+    assert cloud.ran == [] and SCOPE not in cloud.params and rows(cloud, one) == [("running", None)]
+
+
+script_policy = script.policy
+
+
+def test_the_rehearsal_proves_the_roles_policy_with_real_calls_and_removes_what_it_made(capsys, cloud):
+    code, out = go(capsys, cloud, "--prove-role")
+    assert code == 0 and "PROVED: with the role, a task created the advanced SecureString once" in out, out
+    for line in ("PROOF create: allowed", "PROOF create again: ParameterAlreadyExists", "PROOF overwrite: AccessDeniedException",
+                 "PROOF another name: AccessDeniedException", "PROOF read: AccessDeniedException", "PROOF delete: AccessDeniedException"):
+        assert line in out
+    assert "removed the proof's parameter and role (checked)" in out
+    assert cloud.roles == {} and cloud.definitions == {} and not [n for n in cloud.params if "proof" in n]
+    assert re.fullmatch(r"public\.ecr\.aws/aws-cli/aws-cli@sha256:[0-9a-f]{64}", script.CLI_IMAGE)   # pinned by digest, not by a tag
+
+
+def test_the_rehearsal_fails_when_a_real_call_is_not_refused(capsys, cloud, monkeypatch):
+    monkeypatch.setattr(script, "policy", lambda a: {"Version": "2012-10-17", "Statement": [s for s in script_policy(a)["Statement"] if s["Sid"] != "NeverOverwrite"]})
+    monkeypatch.setattr(script, "proofs", lambda account, scope_arn: [])       # the simulator is not asked: the real calls must tell
+    code, out = go(capsys, cloud, "--prove-role")
+    assert code == 1 and "the role is NOT proved by real calls" in out and "'overwrite': 'allowed'" in out
+    assert cloud.roles == {} and not [n for n in cloud.params if "proof" in n]
+
+
+# --- status, cleanup, usage ------------------------------------------------------------------------------------------------------
+def test_status_only_reads(capsys, cloud):
+    cloud.params[SCOPE] = {"Value": scope_text("a-row"), "Type": "SecureString"}
+    before = json.dumps([cloud.params, cloud.roles])
+    code, out = go(capsys, cloud, "--status")
+    assert code == 0 and f"marker {MARKER}: missing" in out and f"scope {SCOPE}: SecureString" in out
+    assert "old tasks written down: 1" in out and "role testrobin-cutover-capture: missing" in out and "a-row" not in out
+    assert json.dumps([cloud.params, cloud.roles]) == before
+
+
+def test_cleanup_removes_what_an_interrupted_run_left(capsys, cloud):
+    cloud.definitions["testrobin-legacy-capture-x"] = {"definition": {}, "status": "ACTIVE"}
+    cloud.logs["/ecs/testrobin-legacy-capture-x"] = {}
+    cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {"capture": {"Statement": []}}, "attached": []}
+    cloud.params["/testrobin/cutover/proof-20261120T000000Z-1"] = {"Value": "proof", "Type": "SecureString"}
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 0 and "testrobin-legacy-capture-x: removed (checked)" in out and "nothing of a run is left; the roles are gone" in out
+    assert cloud.definitions == {} and cloud.logs == {} and cloud.roles == {} and len(cloud.params) == 1   # the record's entry stays
+
+
+@pytest.mark.parametrize("argv", [[], ["--check"], ["--prove-role", "x"], [NEW, NEW], ["--force", NEW]])
+def test_anything_else_is_a_usage_error(capsys, cloud, argv):
+    assert script.main(argv) == 1 and "usage: end_legacy_runs.py" in capsys.readouterr().err and cloud.calls == []
