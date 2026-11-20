@@ -39,10 +39,25 @@ P = os.path.join(D, "state.json")
 state = json.load(open(P)) if os.path.exists(P) else {}
 def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
-def gone(what): sys.stderr.write(what + "\n"); sys.exit(254)
+def gone(what):
+    # As the AWS CLI writes a failed call: a blank line, then the service's code and the operation that was asked. A bare
+    # code is given that form here, for the call at hand; the scripts read the code from its place and for the operation.
+    if " " not in what and ":" not in what:
+        what = "aws: [ERROR]: An error occurred (%s) when calling the %s operation: refused" % (
+            what, "".join(word.capitalize() for word in cmd.split()[1].split("-")))
+    sys.stderr.write("\n" + what + "\n"); sys.exit(254)
+def denied():
+    # A refusal as AWS words one: the code is at its place, and the text after it names a caller and a resource that
+    # hold every word for "not there". A script that looks for such a word anywhere takes this for absence.
+    gone("aws: [ERROR]: An error occurred (AccessDeniedException) when calling the %s operation: User: "
+         "arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource "
+         "ResourceNotFoundException-ParameterNotFound-WAFNonexistentItemException"
+         % "".join(word.capitalize() for word in cmd.split()[1].split("-")))
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+if cmd in os.environ.get("FAKE_OTHER_OPERATION", "").split(","):   # "not found", said of another operation than the one asked
+    gone("aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the AssumeRole operation: not this call's answer")
 if cmd in os.environ.get("FAKE_READ_FAIL", "").split(","):   # a read denied or unreachable, never "not found"
-    gone("An error occurred (AccessDeniedException) when calling the operation: denied")
+    denied()
 if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "cloudfront list-distributions": print("None" if os.environ.get("FAKE_NO_DIST") else os.environ["FAKE_DIST"])
 elif cmd == "dynamodb describe-table":
@@ -87,7 +102,7 @@ elif cmd == "lambda get-account-settings": print("10\t10")
 elif cmd == "lambda put-function-concurrency":
     if os.environ.get("FAKE_NO_CONCURRENCY"): gone("InvalidParameterValueException: unreserved below 100")
 elif cmd == "lambda get-function-url-config":
-    if os.environ.get("FAKE_URL_FAIL"): gone("AccessDeniedException")
+    if os.environ.get("FAKE_URL_FAIL"): denied()
     if not state.get("url"): gone("ResourceNotFoundException")
     q = arg("--query")
     print(state["url"] if q == "AuthType" else f"https://abc123.lambda-url.us-east-2.on.aws/\t{state['url']}")
@@ -425,3 +440,12 @@ def test_a_first_run_that_cannot_be_invoked_stops_with_the_scripts_own_message(f
     r = run(fake, FAKE_INVOKE_FAIL="1")
     assert r.returncode != 0 and "the function's first run could not be invoked" in r.stderr, r.stderr
     assert "No such file or directory" not in r.stderr
+
+
+def test_not_found_said_of_another_operation_is_not_this_reads_answer(fake):
+    """REQ-594: the code counts for the operation that was asked (the rule of setup-cert.sh)."""
+    r = run(fake, FAKE_OTHER_OPERATION="iam get-role")
+    assert r.returncode != 0 and "could not read the role" in r.stderr and "iam create-role" not in names(calls(fake))
+    assert run(fake).returncode == 0
+    r = run(fake, "--status", FAKE_OTHER_OPERATION="lambda get-function-url-config,lambda get-policy")
+    assert "url:         unreadable" in r.stdout and "permissions: unreadable" in r.stdout and "missing" not in r.stdout
