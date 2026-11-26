@@ -531,7 +531,9 @@ def test_a_failed_read_of_the_origin_secret_creates_nothing(tmp_path, env, said,
     d = _world(tmp_path)
     s = _state(d); s["origin_value"] = stored; (d / "state.json").write_text(json.dumps(s))
     r = _run(d, **env)
-    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr
+    # the message claims only what holds: the certificate's request comes before this read and may have been made
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" not in r.stderr
+    assert "the origin value, the firewall and the distribution were not changed" in r.stderr
     calls = _calls(d)
     assert not [c for c in calls if c[1:3] == ["ssm", "put-parameter"]] and not [c for c in calls if c[1] in ("wafv2", "cloudfront") and c[2].split("-")[0] in ("create", "update", "put", "tag", "delete")]
     assert _state(d)["origin_value"] == stored and _state(d)["acl"] is None and _state(d)["dist"] is None

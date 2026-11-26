@@ -203,7 +203,8 @@ certificate() {
 
 origin_secret() {  # leaves the stored secret in $WORK/secret (mode 600), creating it in SSM the first time
   # Only "there is no such parameter", read from the error's code at its place, is a reason to create one: a refusal,
-  # throttling or a failed decryption is a read that failed, and the script stops with nothing changed. A created
+  # throttling or a failed decryption is a read that failed, and the script stops with the origin value, the firewall
+  # and the distribution unchanged (the certificate's request comes before this and may have been made). A created
   # value is never taken from the local file: the parameter is created without overwriting and then read back, so
   # when another creator was first, theirs is the one used.
   (umask 077
@@ -213,17 +214,17 @@ origin_secret() {  # leaves the stored secret in $WORK/secret (mode 600), creati
    }
    if ! read_secret; then
      error_code_is "$WORK/secret.err" ParameterNotFound GetParameter \
-       || die "the origin secret could not be read ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); nothing was changed"
+       || die "the origin secret could not be read ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); the origin value, the firewall and the distribution were not changed"
      openssl rand -hex 32 > "$WORK/secret.new"
      aws ssm put-parameter --name "$SECRET_PARAM" --region "$REGION" --type SecureString --no-overwrite \
        --value "file://$WORK/secret.new" >/dev/null 2> "$WORK/secret.err" \
        || error_code_is "$WORK/secret.err" ParameterAlreadyExists PutParameter \
        || die "the origin secret could not be created ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text'))"
      rm -f "$WORK/secret.new"
-     read_secret || die "the origin secret was created but could not be read back ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); run this again"
+     read_secret || die "the stored origin value could not be read back after its create ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); the firewall and the distribution were not changed. Run this again"
    fi
    # a read that answers nothing, or the CLI's word for no value, is not a value
-   { grep -q '[^[:space:]]' "$WORK/secret" && ! grep -qx None "$WORK/secret"; } || die "the origin value read from SSM is empty; nothing was changed")
+   { grep -q '[^[:space:]]' "$WORK/secret" && ! grep -qx None "$WORK/secret"; } || die "the origin value read from SSM is empty; the firewall and the distribution were not changed")
 }
 
 web_acl() {  # $1 = count or block; leaves ACL_ARN
