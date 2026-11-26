@@ -43,6 +43,14 @@ PAUSE="${EDGE_PAUSE:-15}"   # seconds between polls
 PY=(python3 -I "$(cd "$(dirname "$0")" && pwd)/setup-edge.py")
 
 die() { echo "FATAL: $*" >&2; exit 1; }
+# The service's own code for a failed call, read from the start of the first line with text and for the operation
+# that was asked, never looked for anywhere else in a message: a denial can name a caller, or quote an error, that
+# holds the word for "not found".
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" 2>/dev/null || true; }
 
@@ -145,7 +153,7 @@ if [ "$MODE" = status ]; then
   # A read that fails is unreadable, never "none".
   if SEEN=$(aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --query Parameter.Name --output text 2>"$WORK/status.err"); then
     echo "origin secret: in SSM"
-  elif grep -q ParameterNotFound "$WORK/status.err"; then echo "origin secret: none"
+  elif error_code_is "$WORK/status.err" ParameterNotFound GetParameter; then echo "origin secret: none"
   else echo "origin secret: unreadable ($(grep -m 1 '[^[:space:]]' "$WORK/status.err"))"; fi
   if SEEN=$(acl 2>"$WORK/status.err") && [ -n "$SEEN" ]; then
     read -r A_ID A_ARN _ <<< "$SEEN"
@@ -251,7 +259,7 @@ wake_lookup() {  # sets WAKE_HOST: the wake function's URL host, or empty when t
     WAKE_HOST=${url#https://}; WAKE_HOST=${WAKE_HOST%/}
     need "$WAKE_HOST" "the wake function's URL"
     echo "the wake function's URL found: the /_wake* route is in"
-  elif grep -q ResourceNotFoundException "$WORK/wake.err"; then
+  elif error_code_is "$WORK/wake.err" ResourceNotFoundException GetFunctionUrlConfig; then
     echo "no wake function: the /_wake* route is out"
   else
     cat "$WORK/wake.err" >&2
@@ -446,9 +454,9 @@ allow() {  # $1 = world443, world80 or pl443: authorized and checked; only "alre
   [ "$(sg_has "$1")" = yes ] || die "${1} is not allowed after authorizing it; nothing was removed"
 }
 disallow() {  # $1 = world443, world80 or pl443: revoked; only "not there" may fail
-  local err
-  if ! err=$(sg_rule revoke "$1" 2>&1 >/dev/null); then
-    grep -q 'InvalidPermission.NotFound' <<< "$err" || die "could not remove ${1} (${err}); check the security group"
+  if ! sg_rule revoke "$1" >/dev/null 2>"$WORK/revoke.err"; then
+    error_code_is "$WORK/revoke.err" 'InvalidPermission\.NotFound' RevokeSecurityGroupIngress \
+      || die "could not remove ${1} ($(grep -m 1 '[^[:space:]]' "$WORK/revoke.err" | head -c 300)); check the security group"
   fi
 }
 
