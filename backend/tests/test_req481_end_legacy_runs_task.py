@@ -11,14 +11,17 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
+import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 
 from backend import run_sweep
 from backend.db.models import Base, Organization, Run, RunStep
@@ -307,60 +310,143 @@ def test_rows_that_cannot_be_read_back_are_unknown_not_ended(capsys, db, monkeyp
     silent(out, one)
 
 
-def test_the_update_itself_is_conditional_and_a_row_it_did_not_match_is_not_counted_as_ended():
-    """The lock makes the look and the update one; the update still carries the condition itself, so a database
-    that gives no such lock ends nothing that changed in between."""
+def test_the_update_itself_is_conditional_and_a_row_it_did_not_match_is_not_counted_as_ended(capsys, db):
+    """The lock makes the look and the update one; the update still carries the condition itself, so on a database
+    that gives no such lock a row that changed in between is not ended. Here the row gains an owner on the same
+    connection just before the program's update runs."""
+    one = db.add()
+    scope = captured(capsys, db)
     statements = []
 
-    class Result:
-        rowcount = 0
+    @event.listens_for(db.engine, "before_cursor_execute")
+    def meanwhile(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+        if statement.startswith("UPDATE runs SET"):
+            cursor.execute("update runs set owner = 'a-task#7' where id = ?", (one,))
+    try:
+        code, out, _ = go(capsys, db, "write", LEGACY_SCOPE=scope)
+    finally:
+        event.remove(db.engine, "before_cursor_execute", meanwhile)
+    assert code == 0 and "write: 0 ended, 0 already ended, 0 under an owner, 0 no longer there, 1 changed meanwhile" in out
+    assert db.row(one)[:3] == ("running", "a-task#7", None) and "read back: 0 interrupted, 0 ended otherwise, 1 running under an owner" in out
+    change = next(text_ for text_ in statements if text_.startswith("UPDATE runs SET"))
+    assert "runs.status = ?" in change and "runs.owner IS NULL" in change
+    assert not [text_ for text_ in statements if one in text_]          # rule 1: no statement's text holds an id
 
-        def first(self):
-            return ("running", None, None)
 
-    class Conn:
-        def __enter__(self):
-            return self
+# --- rule 4: which database a connection is on is asked on that connection, every time ---------------
+class Switching:
+    """An engine whose connections go to database "a" or "b" in a given order; each names itself from a table of its own."""
 
-        def __exit__(self, *a):
-            return False
+    def __init__(self, tmp_path, order):
+        self.dbs = {name: Db(create_engine(f"sqlite:///{tmp_path}/{name}.db")) for name in "ab"}
+        for name, one in self.dbs.items():
+            with one.engine.begin() as conn:
+                conn.execute(text("create table whoami (name text)"))
+                conn.execute(text("insert into whoami values (:n)"), {"n": name})
+        self.order, self.used = list(order), []
 
-        def begin(self):
-            return self
+    def connect(self):
+        name = self.order.pop(0)
+        self.used.append(name)
+        return self.dbs[name].engine.connect()
 
-        def execute(self, statement):
-            statements.append(str(statement))
-            return Result()
+    @staticmethod
+    def ident(conn):
+        return ("postgresql:" + conn.execute(text("select name from whoami")).scalar(), "testrobin")
 
-    class Engine:
-        def connect(self):
-            return Conn()
-    seen = task.end_rows(Engine(), task.runs_table(), ["a-row"], datetime.now(timezone.utc))
-    assert seen == {"ended": 0, "already ended": 0, "under an owner": 0, "no longer there": 0, "changed meanwhile": 1}
-    look, change = statements
-    assert look.startswith("SELECT") and "FOR UPDATE" in look
-    assert change.startswith("UPDATE runs SET") and change.endswith(
-        "WHERE runs.id = :id_1 AND runs.status = :status_1 AND runs.owner IS NULL")
+    def copy_of(self, run_id, status):
+        """The same id in "b", as a copied database would hold it."""
+        with self.dbs["b"].engine.begin() as conn:
+            conn.execute(text("insert into runs (id, org_id, status) values (:i, 'org', :s)"), {"i": run_id, "s": status})
+
+
+def switched(capsys, world, mode, **env):
+    code = task.main({**BASE, "LEGACY_MODE": mode, **env}, engine=world, ssm=env.pop("ssm", None) or Ssm(), ident=world.ident,
+                     pause=lambda s: None)
+    return code, capsys.readouterr().out
+
+
+def test_the_scope_names_the_database_its_rows_were_read_on(capsys, tmp_path):
+    world = Switching(tmp_path, "b")
+    in_a, in_b = world.dbs["a"].add(), world.dbs["b"].add()
+    ssm = Ssm()
+    code = task.main({**BASE, "LEGACY_MODE": "capture"}, engine=world, ssm=ssm, ident=world.ident)
+    capsys.readouterr()
+    scope = json.loads(ssm.calls[0]["Value"])
+    assert code == 0 and world.used == ["b"]                           # one connection: the name and the rows together
+    assert scope["server"] == "postgresql:b" and scope["runs"] == [in_b] and in_a not in scope["runs"]
+
+
+def scope_for(world, name, *ids):
+    return json.dumps({"v": 1, "image": IMAGE_ID, "proved_at": "2026-11-20T10:00:00Z", "server": f"postgresql:{name}",
+                       "database": "testrobin", "runs": sorted(ids)})
+
+
+def test_a_write_connection_on_another_database_writes_nothing_there(capsys, tmp_path):
+    world = Switching(tmp_path, "abaaa")                               # the first check on a, the write's connection on b
+    one = world.dbs["a"].add()
+    world.copy_of(one, "running")
+    code, out = switched(capsys, world, "write", LEGACY_SCOPE=scope_for(world, "a", one))
+    assert code == 1 and "the connection for the write was on another database than the scope names; nothing was written on it" in out
+    assert world.dbs["b"].row(one)[:2] == ("running", None) and world.dbs["a"].row(one)[:2] == ("running", None)
+    assert "1 listed row(s) still read running with no owner: run the step again" in out and world.used[:3] == ["a", "b", "a"]
+
+
+def test_a_read_back_from_another_database_is_not_taken(capsys, tmp_path, monkeypatch):
+    world = Switching(tmp_path, "aabbb")                               # checked and written on a; every read-back on b
+    one = world.dbs["a"].add()
+    world.copy_of(one, "completed")                                    # b would say: ended
+    monkeypatch.setattr(task, "end_rows", lambda *a: (_ for _ in ()).throw(RuntimeError("the write failed")))
+    world.order = list("abbb")
+    code, out = switched(capsys, world, "write", LEGACY_SCOPE=scope_for(world, "a", one))
+    assert code == 1 and out.count("was on another database than the scope names; its answer is not taken") == 3
+    assert "could not be read back; what they read is unknown: run the step again" in out and "LEGACY ended:" not in out
+    assert world.dbs["a"].row(one)[:2] == ("running", None)
+
+
+def test_a_read_back_that_reaches_the_right_database_after_a_wrong_one_decides(capsys, tmp_path):
+    world = Switching(tmp_path, "aaba")                                # check, write, a read-back on b, then one on a
+    one = world.dbs["a"].add()
+    world.copy_of(one, "running")
+    code, out = switched(capsys, world, "write", LEGACY_SCOPE=scope_for(world, "a", one))
+    assert code == 0 and "read back: try 1 was on another database" in out and "read back: 1 interrupted" in out
+    assert world.dbs["a"].row(one)[0] == "failed" and world.dbs["b"].row(one)[:2] == ("running", None)
 
 
 # --- its bounds and its words ---------------------------------------------------------------------------------------------
-def test_the_deadline_ends_the_program(capsys, db):
-    db.add()
+def test_the_deadline_ends_a_program_whose_database_call_never_returns():
+    """The database driver waits in native code, where a signal handler does not run. The program
+    itself, as a process, against a server that accepts the connection and never answers."""
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    held = []
+    threading.Thread(target=lambda: held.append(server.accept()), daemon=True).start()
+    env = {**BASE, "LEGACY_MODE": "check", "LEGACY_DEADLINE": "1", "PATH": os.environ.get("PATH", ""),
+           "DATABASE_URL": f"postgresql://user:phrase@127.0.0.1:{server.getsockname()[1]}/never"}
     began = time.monotonic()
-    code, out, ssm = go(capsys, db, "capture", ident=lambda conn: time.sleep(5) or IDENT, LEGACY_DEADLINE="1")
-    assert code == 1 and "STOPPED: the task's own deadline was reached" in out and ssm.calls == []
-    assert time.monotonic() - began < 4
+    try:
+        done = subprocess.run([sys.executable, str(PROGRAM)], env=env, capture_output=True, text=True, timeout=15)
+    finally:
+        server.close()
+    assert time.monotonic() - began < 8 and held, "the program outlived its deadline, or never reached the server"
+    assert done.returncode == 1 and done.stdout.splitlines()[-2:] == [
+        "LEGACY STOPPED: the task's own deadline was reached; what was not read back is unknown: run the step again",
+        "LEGACY done rc=1"]
+    assert "phrase" not in done.stdout + done.stderr
 
 
-def test_the_deadline_inside_a_call_is_not_taken_for_that_calls_failure(capsys, db):
-    db.add()
-
-    class Slow(Ssm):
-        def put_parameter(self, **given):
-            self.calls.append(given)
-            time.sleep(5)
-    code, out, _ = go(capsys, db, "capture", ssm=Slow(), LEGACY_DEADLINE="1")
-    assert code == 1 and "STOPPED: the task's own deadline was reached" in out and "not confirmed" not in out
+def test_the_deadline_is_a_thread_that_ends_the_process_and_is_cancelled_when_the_program_ends_first(capsys, db):
+    left = []
+    code = task.main({**BASE, "LEGACY_MODE": "check", "LEGACY_DEADLINE": "1"}, leave=left.append, engine=db.engine,
+                     ident=lambda conn: time.sleep(2.5) or IDENT)
+    out = capsys.readouterr().out
+    assert left == [1] and "LEGACY STOPPED: the task's own deadline was reached" in out   # said while the call was still waiting
+    left.clear()
+    assert task.main({**BASE, "LEGACY_MODE": "check", "LEGACY_DEADLINE": "1"}, leave=left.append, engine=db.engine, ident=lambda conn: IDENT) == 0
+    time.sleep(1.5)
+    assert left == [] and code == 0                                    # (with a real exit the first run would have ended at the deadline)
 
 
 def test_an_error_is_named_by_its_type_and_never_by_its_text(capsys, db):
@@ -369,7 +455,7 @@ def test_an_error_is_named_by_its_type_and_never_by_its_text(capsys, db):
     def broken(conn):
         raise ValueError(f"row {one} at postgresql://user:phrase@host/db")
     code, out, _ = go(capsys, db, "check", ident=broken)
-    assert code == 1 and "STOPPED: the server could not be asked which one it is (ValueError)" in out
+    assert code == 1 and "STOPPED: the server could not be asked which one it is, or its rows could not be read (ValueError)" in out
     assert "phrase" not in out and "postgresql://" not in out
     silent(out, one)
     code, out, _ = go(capsys, db, "check", ident=lambda conn: ("", "testrobin"))
@@ -391,6 +477,7 @@ def test_every_session_is_bounded_and_read_only_when_asked(monkeypatch):
     ro, rw = (kw["connect_args"] for kw in seen)
     for args in (ro, rw):
         assert "statement_timeout=120000" in args["options"] and "lock_timeout=5000" in args["options"] and args["connect_timeout"] == 20
+        assert args["keepalives"] == 1 and args["keepalives_idle"] + args["keepalives_interval"] * args["keepalives_count"] <= 60
     assert "default_transaction_read_only=on" in ro["options"] and "read_only" not in rw["options"]
     assert all(kw["poolclass"].__name__ == "NullPool" for kw in seen)
 
@@ -427,6 +514,7 @@ def pg():
             time.sleep(1)
         sql = lambda text_, base="postgres": docker("exec", "-i", tag, "psql", "-U", "postgres", "-d", base, "-v", "ON_ERROR_STOP=1", "-q", "-A", "-t", input=text_)  # noqa: E731
         made = sql("create role runrobin login nosuperuser password 'appPhrase';\ncreate database testrobin owner runrobin;\n")
+        sql.log = lambda: (lambda r: r.stdout + r.stderr)(docker("logs", tag))
         assert made.returncode == 0, made.stderr
         port = docker("port", tag, "5432/tcp").stdout.strip().rsplit(":", 1)[1]
         url = f"postgresql://runrobin:appPhrase@127.0.0.1:{port}/testrobin"
@@ -496,6 +584,8 @@ def test_real_server_a_row_locked_by_another_session_is_not_ended_and_the_next_r
     code, out, _ = real(capsys, "write", url, LEGACY_SCOPE=ssm.calls[0]["Value"])
     assert code == 1 and "the write did not confirm" in out and "still read running with no owner: run the step again" in out, out
     assert 4 < time.monotonic() - began < 30                        # the lock bound, not a wait without end
+    log = sql.log()                                                 # The server writes the failing statement down
+    assert "canceling statement due to lock timeout" in log and "FOR UPDATE" in log and one not in log
     held.rollback()
     holder.close()
     code, out, _ = real(capsys, "write", url, LEGACY_SCOPE=ssm.calls[0]["Value"])

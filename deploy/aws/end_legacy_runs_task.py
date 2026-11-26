@@ -29,17 +29,24 @@ write    given the stored scope: refuses a scope of another image or another dat
 Its rules:
 1. No id leaves this program except into the scope. Every line it prints is this file's own words with counts: a
    failure is one of a fixed list of causes with the error's type name (and AWS's error code), never an error's
-   message, a statement, a row or a connection string.
+   message, a statement, a row or a connection string. No statement's text holds an id either, because the server
+   writes a failing statement into its own log: the write and the read-back put the scope's ids into a temporary
+   table of their connection (by COPY on PostgreSQL) and name each row by its number.
 2. Whatever cannot be read decides nothing: the program ends with a failure and the rows are as they were.
-3. It is bounded: every session carries a statement and a lock bound, a connection and every AWS call a timeout,
-   and the program a deadline of its own, acted on once the running call has returned.
+3. It is bounded: every session carries a statement and a lock bound, every connection a timeout and keepalives,
+   every AWS call a timeout, and the program a deadline that holds whatever the main thread is waiting in: a second
+   thread says so and ends the process, so a database call that never returns cannot keep the task. What was
+   not read back by then is unknown.
+4. Which database a connection is on is asked on that connection, in the transaction that reads or writes, every
+   time: the rows are captured, ended and read back only on a connection that has just named the right database. An
+   answer from an earlier connection is no guarantee for the next one.
 Every line begins with "LEGACY "; the last one is "LEGACY done rc=<n>".
 """
 import json
 import os
 import re
-import signal
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -61,8 +68,8 @@ class Stop(Exception):
     """An end with a cause in this file's own words (rule 1)."""
 
 
-class Late(BaseException):
-    """The program's deadline. Not an Exception: no handler that turns a failed call into "unknown" may take it."""
+class Elsewhere(Exception):
+    """This connection is on another database than the one expected (rule 4): nothing is read or written on it."""
 
 
 def say(text):
@@ -94,6 +101,7 @@ def engine_for(url, read_only):
     try:
         return create_engine(url, poolclass=NullPool, connect_args={
             "connect_timeout": 20, "application_name": "testrobin-end-legacy-runs",
+            "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3,
             "options": BOUNDS + (READ_ONLY if read_only else "")})
     except Exception as exc:  # noqa: BLE001 - rule 1: the address is in the error, so only its type is said
         raise Stop(f"the database's address could not be used ({kind(exc)})") from None
@@ -113,29 +121,53 @@ def identity(conn):
     return f"{form}:{name}", str(database)
 
 
-def named(engine, ident):
-    """The identity read on a connection of its own, any failure as a refusal (rule 2)."""
-    try:
-        with engine.connect() as conn:
-            got = ident(conn)
-    except Stop:
-        raise
-    except Exception as exc:  # noqa: BLE001
-        raise Stop(f"the server could not be asked which one it is ({kind(exc)})") from None
-    if (not isinstance(got, tuple) or len(got) != 2 or not all(isinstance(part, str) and part for part in got)):
+def on_connection(conn, ident, wanted=None):
+    """Rule 4: the identity of the database THIS connection is on; Elsewhere when it is not the one wanted."""
+    got = ident(conn)
+    if not isinstance(got, tuple) or len(got) != 2 or not all(isinstance(part, str) and part for part in got):
         raise Stop("this server does not name itself or its database")
+    if wanted is not None and got != tuple(wanted):
+        raise Elsewhere()
     return got
 
 
-def candidates(engine, runs):
-    """The ids of the rows that read running with no owner, sorted."""
+def look(engine, runs, ident):
+    """(the database's identity, the ids of the rows that read running with no owner, sorted), both read on one
+    connection in one transaction (rule 4)."""
     from sqlalchemy import select
     try:
         with engine.connect() as conn:
-            return sorted(row[0] for row in conn.execute(
-                select(runs.c.id).where(runs.c.status == RUNNING, runs.c.owner.is_(None))))
+            with conn.begin():
+                got = on_connection(conn, ident)
+                ids = sorted(row[0] for row in conn.execute(
+                    select(runs.c.id).where(runs.c.status == RUNNING, runs.c.owner.is_(None))))
+    except Stop:
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise Stop(f"the rows could not be read ({kind(exc)})") from None
+        raise Stop(f"the server could not be asked which one it is, or its rows could not be read ({kind(exc)})") from None
+    return got, ids
+
+
+def scope_on(conn, ids):
+    """The scope's ids where a statement can name them by number (rule 1): a temporary table of this connection,
+    gone with its transaction, filled by COPY on PostgreSQL, whose data is in no statement."""
+    from sqlalchemy import Column, Integer, MetaData, String, Table
+    scope = Table("legacy_scope", MetaData(), Column("n", Integer, primary_key=True), Column("id", String(64), nullable=False),
+                  prefixes=["TEMPORARY"], postgresql_on_commit="DROP")
+    scope.create(conn, checkfirst=True)
+    conn.execute(scope.delete())
+    if not ids:
+        return scope
+    if conn.dialect.name == "postgresql":
+        import io
+        cursor = conn.connection.cursor()
+        try:
+            cursor.copy_from(io.StringIO("".join(f"{n}\t{one}\n" for n, one in enumerate(ids))), "legacy_scope", columns=("n", "id"))
+        finally:
+            cursor.close()
+    else:
+        conn.execute(scope.insert(), [{"n": n, "id": one} for n, one in enumerate(ids)])
+    return scope
 
 
 def scope_text(image, proved_at, server, database, ids):
@@ -198,17 +230,20 @@ def kept(old):
     return new
 
 
-def end_rows(engine, runs, ids, now):
-    """One transaction: each listed row is locked and looked at, and ended only while it reads running with no
-    owner. Returns the counts of what was done; the commit is this function's end, and an error from it says
-    nothing about whether the rows were ended."""
+def end_rows(engine, runs, ids, now, ident, wanted):
+    """One transaction on a connection that has just named the right database (rule 4): each listed row is locked
+    and looked at, and ended only while it reads running with no owner. Returns the counts of what was done; the
+    commit is this function's end, and an error from it says nothing about whether the rows were ended."""
     from sqlalchemy import select, update
     seen = {"ended": 0, "already ended": 0, "under an owner": 0, "no longer there": 0, "changed meanwhile": 0}
     with engine.connect() as conn:
         with conn.begin():
-            for one in ids:
+            on_connection(conn, ident, wanted)
+            scope = scope_on(conn, ids)
+            for n in range(len(ids)):
+                one = select(scope.c.id).where(scope.c.n == n).scalar_subquery()
                 row = conn.execute(select(runs.c.status, runs.c.owner, runs.c.result_summary)
-                                   .where(runs.c.id == one).with_for_update()).first()
+                                   .where(runs.c.id == one).with_for_update(of=runs)).first()
                 if row is None:
                     seen["no longer there"] += 1
                 elif row[0] != RUNNING:
@@ -223,24 +258,28 @@ def end_rows(engine, runs, ids, now):
     return seen
 
 
-def read_back(engine, runs, ids):
-    """What the listed rows read now, on a connection of its own."""
+def read_back(engine, runs, ids, ident, wanted):
+    """What the listed rows read now, on a connection of its own that has just named the right database."""
     from sqlalchemy import select
     seen = {"interrupted": 0, "ended otherwise": 0, "running under an owner": 0, "running with no owner": 0,
             "no longer there": 0}
     with engine.connect() as conn:
-        for one in ids:
-            row = conn.execute(select(runs.c.status, runs.c.owner, runs.c.result_summary)
-                               .where(runs.c.id == one)).first()
-            if row is None:
-                seen["no longer there"] += 1
-            elif row[0] == RUNNING:
-                seen["running with no owner" if row[1] is None else "running under an owner"] += 1
-            elif (row[0] == INTERRUPTED and isinstance(row[2], dict) and row[2].get("interrupted") is True
-                  and row[2].get("status_message") == MESSAGE):
-                seen["interrupted"] += 1
-            else:
-                seen["ended otherwise"] += 1
+        with conn.begin():
+            on_connection(conn, ident, wanted)
+            scope = scope_on(conn, ids)
+            for n in range(len(ids)):
+                one = select(scope.c.id).where(scope.c.n == n).scalar_subquery()
+                row = conn.execute(select(runs.c.status, runs.c.owner, runs.c.result_summary)
+                                   .where(runs.c.id == one)).first()
+                if row is None:
+                    seen["no longer there"] += 1
+                elif row[0] == RUNNING:
+                    seen["running with no owner" if row[1] is None else "running under an owner"] += 1
+                elif (row[0] == INTERRUPTED and isinstance(row[2], dict) and row[2].get("interrupted") is True
+                      and row[2].get("status_message") == MESSAGE):
+                    seen["interrupted"] += 1
+                else:
+                    seen["ended otherwise"] += 1
     return seen
 
 
@@ -272,23 +311,34 @@ def run(env, engine=None, ssm=None, ident=identity, now=None, pause=time.sleep):
         image = need(env, "LEGACY_IMAGE", DIGEST, "the cutover's image digest")
         scope = read_scope(env.get("LEGACY_SCOPE"), image)
         engine = engine or engine_for(url, read_only=False)
-        if named(engine, ident) != (scope["server"], scope["database"]):
-            raise Stop("the stored scope names another database than the one this task is on; no row was changed")
-        ids = scope["runs"]
+        wanted, ids = (scope["server"], scope["database"]), scope["runs"]
+        try:
+            with engine.connect() as conn:
+                on_connection(conn, ident, wanted)
+        except Elsewhere:
+            raise Stop("the stored scope names another database than the one this task is on; no row was changed") from None
+        except Stop:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise Stop(f"the server could not be asked which one it is ({kind(exc)}); no row was changed") from None
         say(f"write: on the database the scope names; {len(ids)} row(s) listed")
         try:
-            done = end_rows(engine, runs, ids, now or datetime.now(timezone.utc))
+            done = end_rows(engine, runs, ids, now or datetime.now(timezone.utc), ident, wanted)
             say(f"write: {listed(done)}; committed")
+        except Elsewhere:
+            say("write: the connection for the write was on another database than the scope names; nothing was written on it; the read-back decides")
         except Exception as exc:  # noqa: BLE001 - a failed write and a lost answer look the same from here
             say(f"write: the write did not confirm ({kind(exc)}); the read-back decides")
         after = None
         for attempt in range(3):
             try:
-                after = read_back(engine, runs, ids)
+                after = read_back(engine, runs, ids, ident, wanted)
                 break
+            except Elsewhere:
+                say(f"read back: try {attempt + 1} was on another database than the scope names; its answer is not taken")
             except Exception as exc:  # noqa: BLE001
                 say(f"read back: try {attempt + 1} failed ({kind(exc)})")
-                pause(5)
+            pause(5)
         if after is None:
             raise Stop("the listed rows could not be read back; what they read is unknown: run the step again")
         say(f"read back: {listed(after)}")
@@ -301,8 +351,7 @@ def run(env, engine=None, ssm=None, ident=identity, now=None, pause=time.sleep):
         image = need(env, "LEGACY_IMAGE", DIGEST, "the cutover's image digest")
         proved_at = need(env, "LEGACY_PROVED_AT", MOMENT, "the time the barrier was proved")
         name = need(env, "LEGACY_PARAM", PARAM, "the scope's parameter")
-    server, database = named(engine, ident)
-    ids = candidates(engine, runs)
+    (server, database), ids = look(engine, runs, ident)
     if mode == "check":
         say(f"check: the server names itself ({server.split(':', 1)[0]}) and its database; {len(ids)} row(s) read "
             "running with no owner; nothing was stored and nothing changed")
@@ -313,33 +362,33 @@ def run(env, engine=None, ssm=None, ident=identity, now=None, pause=time.sleep):
     return 0 if outcome in ("created", "already there") else 1
 
 
-def main(env=None, **given):
+def main(env=None, leave=os._exit, **given):
     if env is None:                      # the task itself: nothing started from here inherits the two values
         env = dict(os.environ)
         os.environ.pop("DATABASE_URL", None)
         os.environ.pop("LEGACY_SCOPE", None)
 
-    def late(*_):
-        raise Late()
-    before = None
+    def late():   # rule 3: on a thread of its own, so it holds while the main thread waits in a call that never returns
+        say("STOPPED: the task's own deadline was reached; what was not read back is unknown: run the step again")
+        say("done rc=1")
+        leave(1)
     try:
-        deadline = int(env.get("LEGACY_DEADLINE") or 300)
-        before = signal.signal(signal.SIGALRM, late)
-        signal.alarm(max(1, deadline))
+        deadline = max(1, int(env.get("LEGACY_DEADLINE") or 300))
+    except ValueError:
+        deadline = 300
+    watch = threading.Timer(deadline, late)
+    watch.daemon = True
+    watch.start()
+    try:
         code = run(env, **given)
     except Stop as stop:
         say(f"STOPPED: {stop}")
-        code = 1
-    except Late:
-        say("STOPPED: the task's own deadline was reached; what was not read back is unknown: run the step again")
         code = 1
     except Exception as exc:  # noqa: BLE001 - rule 1: no traceback, no message
         say(f"STOPPED: an error this program does not name ({kind(exc)})")
         code = 1
     finally:
-        signal.alarm(0)
-        if before is not None:
-            signal.signal(signal.SIGALRM, before)
+        watch.cancel()
     say(f"done rc={code}")
     return code
 
