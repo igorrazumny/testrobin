@@ -64,6 +64,9 @@ elif cmd == "ssm put-parameter":
     # create-only, as SSM does it. FAKE_PUT: "denied" = refused, by a caller whose name holds the word for "exists";
     # "lost" = stored, and the answer never arrives; "dropped" = answered as stored, and nothing is
     name, params, mode = arg("--name"), stored(), os.environ.get("FAKE_PUT", "")
+    if "/snapshots/" in name:   # the note that the snapshot was taken; FAKE_NOTE=denied refuses it
+        if os.environ.get("FAKE_NOTE") == "denied": refuse("AccessDeniedException", "PutParameter")
+        mode = ""
     if mode == "denied":
         refuse("AccessDeniedException", "PutParameter", "User: arn:aws:iam::123456789012:user/ParameterAlreadyExists is "
                "not authorized; An error occurred (ParameterAlreadyExists) when calling the PutParameter operation")
@@ -74,8 +77,9 @@ elif cmd == "ssm put-parameter":
     if mode == "lost": sys.exit(254)
 elif cmd == "ssm get-parameters-by-path":
     if os.environ.get("FAKE_READBACK_FAIL"): refuse("ThrottlingException", "GetParametersByPath")
-    # as the CLI prints rows of [Name, Type, Value] in text: one line each, the fields parted by tabs
-    print("\n".join("\t".join((n, v["Type"], v["Value"])) for n, v in stored().items() if n.startswith(arg("--path") + "/")))
+    assert arg("--output") == "json", a   # text output does not keep a value's boundaries: the deploy reads JSON
+    print(json.dumps({"Parameters": [{"Name": n, "Type": v["Type"], "Value": v["Value"]} for n, v in stored().items()
+                                     if n.startswith(arg("--path") + "/")]}))
 elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or ""):   # REQ-481: the digest the deploy prints
     print(os.environ.get("FAKE_DIGEST", "None"))
 elif cmd == "ecr get-login-password": print("a-registry-token")

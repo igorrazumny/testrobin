@@ -265,12 +265,24 @@ record_old_tasks() {
   # The read-back is each task's own record, whole: its name, the type String and exactly its ARN as the value. An
   # entry already there that holds anything else is not this task's record; it stops the deploy and is not repaired
   # by overwriting.
-  seen=$(aws ssm get-parameters-by-path --path "${CUTOVER}/old-tasks" --region "$REGION" \
-           --query 'Parameters[].[Name,Type,Value]' --output text) || { echo "the written tasks could not be read back" >&2; return 1; }
-  for arn in "${open[@]}"; do
-    printf '%s\n' "$seen" | grep -q -F -x "$(printf '%s\tString\t%s' "${CUTOVER}/old-tasks/${arn##*/}" "$arn")" \
-      || { echo "a task that was written down is not in the read-back as its own record (task ${arn##*/})" >&2; return 1; }
-  done
+  # It is read as JSON and compared field by field: text output does not keep a value's boundaries (a value of
+  # several lines can hold a whole made-up row), and a reader that stops at its first match breaks the pipe of a
+  # long record.
+  seen=$(mktemp) || return 1
+  if ! aws ssm get-parameters-by-path --path "${CUTOVER}/old-tasks" --region "$REGION" --output json >"$seen" 2>/dev/null; then
+    rm -f "$seen"; echo "the written tasks could not be read back" >&2; return 1
+  fi
+  if ! python3 -I -c 'import json, sys
+answer = json.load(open(sys.argv[1], encoding="utf-8"))
+entries = answer["Parameters"]
+if not isinstance(entries, list) or answer.get("NextToken"):
+    sys.exit(1)
+have = {(e.get("Name"), e.get("Type"), e.get("Value")) for e in entries if isinstance(e, dict)}
+sys.exit(1 if [a for a in sys.argv[3:] if (sys.argv[2] + "/" + a.rsplit("/", 1)[1], "String", a) not in have] else 0)' \
+      "$seen" "${CUTOVER}/old-tasks" "${open[@]}" 2>/dev/null; then
+    rm -f "$seen"; echo "a task that was written down is not in the read-back as its own record" >&2; return 1
+  fi
+  rm -f "$seen"
   echo "cutover: ${#open[@]} task(s) not stopped are written down under ${CUTOVER}/old-tasks/ (${made} new, ${kept} there already); read back"
 }
 # --- end cutover's record ---
@@ -444,6 +456,11 @@ need "$ALB_DNS" "ALB (run setup-aws.sh)"
 if [ "$CUTOVER_OPEN" = 1 ]; then
   echo "### the cutover's record of old tasks (REQ-481) ###"
   record_old_tasks || die "the tasks this deploy replaces could not all be written down; the service was not changed. Run the deploy again"
+  # The note that this snapshot was taken, also when it found no task: the step tells an empty record from none by it.
+  aws ssm put-parameter --name "${CUTOVER}/snapshots/$(date -u +%Y%m%dT%H%M%SZ)-$$" --type String --no-overwrite \
+    --value "the deploy looked at the cluster's tasks before it changed the service" \
+    --description "REQ-481: a deploy took its snapshot of the tasks it replaces" --region "$REGION" >/dev/null \
+    || die "the note that the snapshot was taken could not be written; the service was not changed. Run the deploy again"
   CUTOVER_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
     --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
 fi

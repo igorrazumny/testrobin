@@ -30,9 +30,18 @@ def deploy(fake, *args, tasks=None, **env):
     return run(fake, DEPLOY, *args, ssm=BASE, **env)
 
 
-def params(fake):
+def everything(fake):
     path = fake / "params.json"
     return json.loads(path.read_text()) if path.exists() else {}
+
+
+def params(fake):
+    """The old-task entries (the snapshot notes are looked at by notes())."""
+    return {k: v for k, v in everything(fake).items() if "/snapshots/" not in k}
+
+
+def notes(fake):
+    return [k for k in everything(fake) if k.startswith("/testrobin/cutover/snapshots/")]
 
 
 def order(fake):
@@ -63,8 +72,10 @@ def test_every_task_not_positively_stopped_is_written_down_before_the_service_ch
                     for one in ALIVE}             # also the one being started, the ones stopping, the one ECS cannot describe
     assert "cutover: 5 task(s) not stopped are written down under /testrobin/cutover/old-tasks/ (5 new, 0 there already); read back" in r.stdout
     seen = order(fake)
-    last_write = max(i for i, c in enumerate(seen) if c == "ssm put-parameter")
-    assert last_write < seen.index("ssm get-parameters-by-path") < seen.index("ecs update-service")
+    writes = [i for i, c in enumerate(calls(fake)) if c[:2] == ["ssm", "put-parameter"] and "/old-tasks/" in c[c.index("--name") + 1]]
+    note = next(i for i, c in enumerate(calls(fake)) if c[:2] == ["ssm", "put-parameter"] and "/snapshots/" in c[c.index("--name") + 1])
+    assert max(writes) < seen.index("ssm get-parameters-by-path") < note < seen.index("ecs update-service")
+    assert len(notes(fake)) == 1 and everything(fake)[notes(fake)[0]]["create_only"] is True
     listed = [c[c.index("--desired-status") + 1] for c in calls(fake) if c[:2] == ["ecs", "list-tasks"]]
     assert listed == ["RUNNING", "STOPPED"]            # both: a task told to stop is not in the default listing
     assert f"make end-legacy-runs ARGS={DIGEST}" in r.stdout and "is not finished" in r.stdout
@@ -96,6 +107,7 @@ def test_without_a_readable_digest_the_note_says_where_to_read_it(fake):
 def test_a_cluster_with_nothing_alive_writes_nothing_and_goes_on(fake, tasks, said):
     r = deploy(fake, tasks=tasks, FAKE_CUTOVER="open")
     assert r.returncode == 0 and said in r.stdout and params(fake) == {} and service_changed(fake)
+    assert len(notes(fake)) == 1                         # the note that it looked, although it found nothing to write down
 
 
 @pytest.mark.parametrize("fault, said", [
@@ -135,6 +147,8 @@ def key(n):
     {key(1): {"Value": arn(2), "Type": "String"}, key(2): {"Value": arn(1), "Type": "String"}},          # the ARN at another task's key
     {key(1): {"Value": arn(1), "Type": "SecureString"}},                                                 # another type
     {key(1): {"Value": arn(1) + "\textra", "Type": "String"}},
+    # A value of several lines that holds the whole expected row
+    {key(1): {"Value": f"corrupt-prefix\n{key(1)}\tString\t{arn(1)}\ncorrupt-suffix", "Type": "String"}},
 ])
 def test_an_entry_already_there_that_is_not_the_tasks_own_record_stops_the_deploy_and_is_not_repaired(fake, there):
     """The read-back is the record itself, its name, its type and exactly its ARN."""
@@ -143,6 +157,21 @@ def test_an_entry_already_there_that_is_not_the_tasks_own_record_stops_the_deplo
     assert r.returncode == 1 and "is not in the read-back as its own record" in r.stderr, r.stdout + r.stderr
     assert "the service was not changed" in r.stderr and not service_changed(fake)
     assert {k: v for k, v in params(fake).items() if k in there} == there                                # left as found
+
+
+def test_a_long_record_is_read_whole(fake):
+    """Thousands of entries, the wanted one first."""
+    there = {key(1): {"Value": arn(1), "Type": "String"}}
+    there.update({key(n): {"Value": arn(n), "Type": "String"} for n in range(10, 5010)})
+    (fake / "params.json").write_text(json.dumps(there))
+    r = deploy(fake, tasks={arn(1): ["RUNNING", "RUNNING"]}, FAKE_CUTOVER="open")
+    assert r.returncode == 0 and "(0 new, 1 there already); read back" in r.stdout and "Broken pipe" not in r.stderr, r.stderr[-400:]
+
+
+def test_without_the_note_that_the_snapshot_was_taken_the_service_is_not_changed(fake):
+    r = deploy(fake, tasks={}, FAKE_CUTOVER="open", FAKE_NOTE="denied")
+    assert r.returncode == 1 and "the note that the snapshot was taken could not be written; the service was not changed" in r.stderr
+    assert not service_changed(fake) and notes(fake) == []
 
 
 @pytest.mark.parametrize("stray", ["arn:aws:ecs:us-east-2:123456789012:task/another/" + "0" * 32,
