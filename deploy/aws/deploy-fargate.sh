@@ -214,7 +214,9 @@ commit_tag() {  # $1 the repository's root; prints the tag; fails when the commi
   local full state
   full=$(git -C "$1" rev-parse --verify 'HEAD^{commit}') || return 1
   [[ "$full" =~ ^[0-9a-f]{40}$ ]] || return 1
-  state=$(git -C "$1" status --porcelain) || return 1
+  # every untracked file is asked for by name: a user's or a repository's status.showUntrackedFiles=no would hide
+  # them, and the build takes them all the same
+  state=$(git -C "$1" status --porcelain --untracked-files=all) || return 1
   if [ -z "$state" ]; then echo "commit-${full}"; else echo "commit-${full}-dirty"; fi
 }
 # Every task of the cluster that is not positively stopped, whatever its last status, in both desired states: each
@@ -260,11 +262,14 @@ record_old_tasks() {
   done
   rm -f "$err"
   if [ "${#open[@]}" -eq 0 ]; then echo "cutover: every task of the cluster is stopped; none to write down"; return 0; fi
+  # The read-back is each task's own record, whole: its name, the type String and exactly its ARN as the value. An
+  # entry already there that holds anything else is not this task's record; it stops the deploy and is not repaired
+  # by overwriting.
   seen=$(aws ssm get-parameters-by-path --path "${CUTOVER}/old-tasks" --region "$REGION" \
-           --query 'Parameters[].Value' --output text) || { echo "the written tasks could not be read back" >&2; return 1; }
-  seen=" $(printf '%s' "$seen" | tr '\t\n' '  ') "
+           --query 'Parameters[].[Name,Type,Value]' --output text) || { echo "the written tasks could not be read back" >&2; return 1; }
   for arn in "${open[@]}"; do
-    case "$seen" in *" ${arn} "*) ;; *) echo "a task that was written down is not in the read-back" >&2; return 1 ;; esac
+    printf '%s\n' "$seen" | grep -q -F -x "$(printf '%s\tString\t%s' "${CUTOVER}/old-tasks/${arn##*/}" "$arn")" \
+      || { echo "a task that was written down is not in the read-back as its own record (task ${arn##*/})" >&2; return 1; }
   done
   echo "cutover: ${#open[@]} task(s) not stopped are written down under ${CUTOVER}/old-tasks/ (${made} new, ${kept} there already); read back"
 }

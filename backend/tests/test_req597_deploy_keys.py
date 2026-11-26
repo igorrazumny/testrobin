@@ -74,7 +74,8 @@ elif cmd == "ssm put-parameter":
     if mode == "lost": sys.exit(254)
 elif cmd == "ssm get-parameters-by-path":
     if os.environ.get("FAKE_READBACK_FAIL"): refuse("ThrottlingException", "GetParametersByPath")
-    print("\t".join(v["Value"] for n, v in stored().items() if n.startswith(arg("--path") + "/")))
+    # as the CLI prints rows of [Name, Type, Value] in text: one line each, the fields parted by tabs
+    print("\n".join("\t".join((n, v["Type"], v["Value"])) for n, v in stored().items() if n.startswith(arg("--path") + "/")))
 elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or ""):   # REQ-481: the digest the deploy prints
     print(os.environ.get("FAKE_DIGEST", "None"))
 elif cmd == "ecr get-login-password": print("a-registry-token")

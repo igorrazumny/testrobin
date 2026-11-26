@@ -126,6 +126,25 @@ def test_after_a_lost_answer_the_next_deploy_finds_the_entry_and_goes_on(fake):
     assert r.returncode == 0 and "(4 new, 1 there already)" in r.stdout and len(params(fake)) == 5
 
 
+def key(n):
+    return f"/testrobin/cutover/old-tasks/{arn(n).rsplit('/', 1)[1]}"
+
+
+@pytest.mark.parametrize("there", [
+    {key(1): {"Value": f"corrupt-prefix {arn(1)} corrupt-suffix", "Type": "String"}},                    # the ARN only somewhere in the value
+    {key(1): {"Value": arn(2), "Type": "String"}, key(2): {"Value": arn(1), "Type": "String"}},          # the ARN at another task's key
+    {key(1): {"Value": arn(1), "Type": "SecureString"}},                                                 # another type
+    {key(1): {"Value": arn(1) + "\textra", "Type": "String"}},
+])
+def test_an_entry_already_there_that_is_not_the_tasks_own_record_stops_the_deploy_and_is_not_repaired(fake, there):
+    """The read-back is the record itself, its name, its type and exactly its ARN."""
+    (fake / "params.json").write_text(json.dumps(there))
+    r = deploy(fake, tasks={arn(1): ["RUNNING", "RUNNING"], arn(2): ["STOPPED", "STOPPING"]}, FAKE_CUTOVER="open")
+    assert r.returncode == 1 and "is not in the read-back as its own record" in r.stderr, r.stdout + r.stderr
+    assert "the service was not changed" in r.stderr and not service_changed(fake)
+    assert {k: v for k, v in params(fake).items() if k in there} == there                                # left as found
+
+
 @pytest.mark.parametrize("stray", ["arn:aws:ecs:us-east-2:123456789012:task/another/" + "0" * 32,
                                    "arn:aws:ecs:us-east-2:999999999999:task/testrobin/" + "0" * 32, CLUSTER + "short", "garbage"])
 def test_a_listing_that_names_something_else_than_a_task_of_this_cluster_stops_the_deploy(fake, stray):
@@ -178,6 +197,11 @@ def test_the_commit_tag_says_the_commit_and_whether_the_tree_was_as_committed(tm
     git("checkout", "-q", "a.txt")
     (tmp_path / "new.txt").write_text("the build would take this file\n")
     assert commit_tag_in(tmp_path).stdout.strip() == f"commit-{full}-dirty"      # an untracked file
+    assert git("config", "status.showUntrackedFiles", "no").returncode == 0     # a display setting that hides them
+    assert git("status", "--porcelain").stdout == ""                             # (it does: plain status shows nothing)
+    assert commit_tag_in(tmp_path).stdout.strip() == f"commit-{full}-dirty"
+    (tmp_path / "new.txt").unlink()
+    assert commit_tag_in(tmp_path).stdout.strip() == f"commit-{full}"
 
 
 def builders(fake, status="", fail=""):
