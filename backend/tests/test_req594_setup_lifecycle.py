@@ -49,17 +49,33 @@ P = os.path.join(D, "state.json")
 state = json.load(open(P)) if os.path.exists(P) else {}
 def save(): json.dump(state, open(P, "w"))
 def arg(flag): return a[a.index(flag) + 1] if flag in a else None
-def gone(what): sys.stderr.write("\n" + what + "\n"); sys.exit(254)   # as the AWS CLI writes it: a blank line first
+def gone(what):
+    # As the AWS CLI writes a failed call: a blank line, then the service's code and the operation that was asked. A bare
+    # code is given that form here, for the call at hand; the scripts read the code from its place and for the operation.
+    if " " not in what and ":" not in what:
+        what = "aws: [ERROR]: An error occurred (%s) when calling the %s operation: refused" % (
+            what, "".join(word.capitalize() for word in cmd.split()[1].split("-")))
+    sys.stderr.write("\n" + what + "\n"); sys.exit(254)
+def denied():
+    # A refusal as AWS words one: the code is at its place, and the text after it names a caller and a resource that
+    # hold every word for "not there". A script that looks for such a word anywhere takes this for absence.
+    gone("aws: [ERROR]: An error occurred (AccessDeniedException) when calling the %s operation: User: "
+         "arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource "
+         "ResourceNotFoundException-ParameterNotFound-WAFNonexistentItemException"
+         % "".join(word.capitalize() for word in cmd.split()[1].split("-")))
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+if cmd in os.environ.get("FAKE_OTHER_OPERATION", "").split(","):   # "not found", said of another operation than the one asked
+    gone("aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the AssumeRole operation: not this call's answer")
+if cmd in os.environ.get("FAKE_READ_FAIL", "").split(","): denied()   # a read refused, never "not found"
 REDACTING = "authorization\tcookie\treferer" + ("" if os.environ.get("FAKE_UNREDACTED") else "\tx-testrobin-control")
 if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "wafv2 list-web-acls": print(f"arn:aws:wafv2:us-east-1:{ACCT}:global/webacl/testrobin-app-edge/abc\tabc")
 elif cmd == "wafv2 get-logging-configuration":
-    if os.environ.get("FAKE_NO_WAF_LOG"): gone("An error occurred (WAFNonexistentItemException)")
+    if os.environ.get("FAKE_NO_WAF_LOG"): gone("WAFNonexistentItemException")
     print(REDACTING)
 elif cmd == "wafv2 get-web-acl":                 # the whole data protection, as the AWS CLI prints it
     assert arg("--query") == "WebACL.DataProtectionConfig" and arg("--output") == "json"
-    if os.environ.get("FAKE_ACL_FAIL"): gone("AccessDeniedException")
+    if os.environ.get("FAKE_ACL_FAIL"): denied()
     print(os.environ["FAKE_PROTECTION"])
 elif cmd == "ssm get-parameter":
     if not state.get("credential"): gone("ParameterNotFound")
@@ -72,7 +88,7 @@ elif cmd == "dynamodb describe-table":
     print("ACTIVE")
 elif cmd == "dynamodb create-table": state["table"] = True; save()
 elif cmd == "dynamodb describe-time-to-live":   # FAKE_TTL: the answer before this setup turns it on
-    if os.environ.get("FAKE_TTL_FAIL"): gone("AccessDeniedException")
+    if os.environ.get("FAKE_TTL_FAIL"): denied()
     print(state.get("ttl") or os.environ.get("FAKE_TTL", "DISABLED\tNone"))
 elif cmd == "dynamodb update-time-to-live":
     assert arg("--time-to-live-specification") == "Enabled=true,AttributeName=expires", a
@@ -452,3 +468,47 @@ def test_status_before_the_reconcilers_first_run_says_no_record_yet(fake):
     (fake / "state.json").write_text(json.dumps(state))
     r = run(fake, "--status")
     assert r.returncode == 0 and "(no dry run recorded yet)" in r.stdout, r.stdout + r.stderr
+
+
+# --- a refusal is never taken for "not there": the code is read from its place, for the operation asked ------------------
+# (REQ-594; the rule of setup-cert.sh. The stand-in's refusal names a caller and a resource that hold every such word.)
+REFUSED = "unreadable (aws: [ERROR]: An error occurred (AccessDeniedException)"
+
+
+@pytest.mark.parametrize("read, never", [("ssm get-parameter", "ssm put-parameter"), ("dynamodb describe-table", "dynamodb create-table"),
+                                         ("iam get-role", "iam create-role"), ("lambda get-function", "lambda create-function")])
+def test_a_refused_read_whose_text_names_not_found_stops_the_setup_before_it_creates(fake, read, never):
+    r = run(fake, FAKE_READ_FAIL=read)
+    assert r.returncode != 0 and f"could not read whether it exists: {REFUSED}" in r.stderr, r.stdout + r.stderr
+    assert "nothing more was changed" in r.stderr and never not in names(calls(fake))
+
+
+@pytest.mark.parametrize("read, line", [("dynamodb describe-table", "table:"), ("dynamodb describe-time-to-live", "time to live:"),
+                                        ("lambda get-function-configuration", "function:"), ("events describe-rule", "schedule:"),
+                                        ("ssm get-parameter", "credential:"), ("dynamodb get-item", "  unreadable")])
+def test_status_says_unreadable_for_a_refused_read_whose_text_names_not_found(fake, read, line):
+    assert run(fake).returncode == 0
+    r = run(fake, "--status", FAKE_READ_FAIL=read)
+    said = next(text for text in r.stdout.splitlines() if text.startswith(line))
+    assert r.returncode == 0 and REFUSED in said and "missing" not in said and "(no table)" not in r.stdout
+
+
+@pytest.mark.parametrize("read, kept", [("events describe-rule", {"events delete-rule", "lambda delete-function", "iam delete-role"}),
+                                        ("lambda get-function", {"lambda delete-function", "iam delete-role"}),
+                                        ("iam get-role", {"iam delete-role"})])
+def test_a_refused_read_during_removal_removes_nothing_from_there_on(fake, read, kept):
+    assert run(fake).returncode == 0
+    before = len(calls(fake))
+    r = run(fake, "--remove", FAKE_READ_FAIL=read)
+    assert r.returncode != 0 and f"could not read whether it exists: {REFUSED}" in r.stderr
+    assert not kept & set(names(calls(fake)[before:]))
+
+
+def test_a_refused_read_of_the_firewalls_log_is_not_taken_for_no_log(fake):
+    r = run(fake, FAKE_READ_FAIL="wafv2 get-logging-configuration")
+    assert r.returncode != 0 and "could not read the firewall's log configuration" in r.stderr and "it keeps no log" not in r.stdout
+
+
+def test_not_found_said_of_another_operation_is_not_this_reads_answer(fake):
+    r = run(fake, FAKE_OTHER_OPERATION="iam get-role")
+    assert r.returncode != 0 and "could not read whether it exists: unreadable" in r.stderr and "iam create-role" not in names(calls(fake))

@@ -53,11 +53,19 @@ LOG_GROUP="/aws/lambda/${NAME}"
 
 # Whether a resource exists: only the service's explicit not-found answer means absent; any other failure of the read
 # (denied, throttled, unreachable) is unknown and never taken for absence.
-present() {  # $1 = what it is, then the read: 0 present, 1 absent, 2 unknown (the error is printed)
-  local what=$1
-  shift
+# The service's own code for a failed call, read from the start of the first line with text and for the operation
+# that was asked, never looked for anywhere else in a message: a denial can name a caller, or quote an error, that
+# holds the word for "not found".
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
+present() {  # $1 = what it is, $2 = the operation, then the read: 0 present, 1 absent, 2 unknown (the error is printed)
+  local what=$1 op=$2
+  shift 2
   if "$@" >/dev/null 2>"$WORK/read.err"; then return 0; fi
-  if grep -q -e ResourceNotFoundException -e NoSuchEntity "$WORK/read.err"; then return 1; fi
+  if error_code_is "$WORK/read.err" 'ResourceNotFoundException|NoSuchEntity' "$op"; then return 1; fi
   echo "could not tell whether ${what} exists: $(head -c 300 "$WORK/read.err" | tr '\n' ' ')" >&2
   return 2
 }
@@ -73,7 +81,7 @@ dist_arn() {
 }
 
 if [ "$ACTION" = status ]; then
-  rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+  rc=0; present "the function" GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
   if [ "$rc" = 0 ]; then
     echo "function:    $(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" \
       --query '[State,Environment.Variables.WAKE_MODE]' --output text)"
@@ -81,7 +89,7 @@ if [ "$ACTION" = status ]; then
     if URL_LINE=$(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" \
         --query '[FunctionUrl,AuthType]' --output text 2>"$WORK/url.err"); then
       echo "url:         ${URL_LINE}"
-    elif grep -q ResourceNotFoundException "$WORK/url.err"; then
+    elif error_code_is "$WORK/url.err" ResourceNotFoundException GetFunctionUrlConfig; then
       echo "url:         missing"
     else
       echo "url:         unreadable ($(head -c 200 "$WORK/url.err" | tr '\n' ' '))"
@@ -90,7 +98,7 @@ if [ "$ACTION" = status ]; then
         2>"$WORK/policy.err"); then
       echo "permissions: $(printf '%s' "$POLICY" | python3 -I -c 'import json, sys
 print(" ".join(sorted(s["Sid"] for s in json.load(sys.stdin)["Statement"])))' 2>/dev/null || echo unreadable)"
-    elif grep -q ResourceNotFoundException "$WORK/policy.err"; then
+    elif error_code_is "$WORK/policy.err" ResourceNotFoundException GetPolicy; then
       echo "permissions: none"
     else
       echo "permissions: unreadable ($(head -c 200 "$WORK/policy.err" | tr '\n' ' '))"
@@ -125,19 +133,19 @@ if [ "$ACTION" = remove ]; then
   # In order: the URL, the function, its role. The first part whose read fails stops the removal, and it and every
   # part after it are kept: an unread function may still need its role.
   incomplete() { die "removal incomplete: could not tell whether $1 still exists; it and the parts after it were kept: run it again"; }
-  rc=0; present "the function's URL" aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" || rc=$?
+  rc=0; present "the function's URL" GetFunctionUrlConfig aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" || rc=$?
   case "$rc" in
     0) aws lambda delete-function-url-config --function-name "$NAME" --region "$REGION"; echo "url removed" ;;
     1) echo "url: none" ;;
     *) incomplete "the URL" ;;
   esac
-  rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+  rc=0; present "the function" GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
   case "$rc" in
     0) aws lambda delete-function --function-name "$NAME" --region "$REGION"; echo "function removed" ;;
     1) echo "function: none" ;;
     *) incomplete "the function" ;;
   esac
-  rc=0; present "the role" aws iam get-role --role-name "$NAME" || rc=$?
+  rc=0; present "the role" GetRole aws iam get-role --role-name "$NAME" || rc=$?
   case "$rc" in
     0) aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
        aws iam delete-role --role-name "$NAME"; echo "role removed" ;;
@@ -151,7 +159,7 @@ fi
 echo "### what the function needs ###"
 DIST_ARN=$(dist_arn) || die "could not read the CloudFront distributions"
 need "$DIST_ARN" "the distribution for ${DOMAIN} (make setup-edge first)"
-rc=0; present "the lifecycle table" aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" || rc=$?
+rc=0; present "the lifecycle table" DescribeTable aws dynamodb describe-table --table-name "$TABLE" --region "$REGION" || rc=$?
 [ "$rc" != 1 ] || die "the lifecycle table ${TABLE} is missing (make setup-lifecycle first)"
 [ "$rc" = 0 ] || die "could not read the lifecycle table ${TABLE}"
 echo "distribution ${DIST_ARN##*/}, table ${TABLE}"
@@ -169,7 +177,7 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
-rc=0; present "the role" aws iam get-role --role-name "$NAME" || rc=$?
+rc=0; present "the role" GetRole aws iam get-role --role-name "$NAME" || rc=$?
 [ "$rc" != 2 ] || die "could not read the role ${NAME}; nothing was changed"
 if [ "$rc" = 0 ]; then
   echo "present"
@@ -234,7 +242,7 @@ aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/de
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
 SETTINGS=(--runtime python3.13 --handler wake.handler --role "$ROLE_ARN" --timeout "$TIMEOUT" --memory-size 128
           --environment "file://${WORK}/env.json")
-rc=0; present "the function" aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
+rc=0; present "the function" GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION" || rc=$?
 [ "$rc" != 2 ] || die "could not read the function ${NAME}"
 if [ "$rc" = 0 ]; then
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/wake.zip" --region "$REGION" >/dev/null
@@ -275,7 +283,7 @@ if AUTH=$(aws lambda get-function-url-config --function-name "$NAME" --region "$
     --output text 2>"$WORK/url.err"); then
   [ "$AUTH" = AWS_IAM ] || aws lambda update-function-url-config --function-name "$NAME" --auth-type AWS_IAM \
     --region "$REGION" >/dev/null
-elif grep -q ResourceNotFoundException "$WORK/url.err"; then
+elif error_code_is "$WORK/url.err" ResourceNotFoundException GetFunctionUrlConfig; then
   aws lambda create-function-url-config --function-name "$NAME" --auth-type AWS_IAM --region "$REGION" >/dev/null
 else
   cat "$WORK/url.err" >&2; die "could not read the function's URL"

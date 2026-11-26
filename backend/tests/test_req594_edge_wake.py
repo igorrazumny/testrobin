@@ -407,3 +407,12 @@ def test_status_says_unreadable_for_a_denied_secret_or_web_acl_read(tmp_path, en
     r = _run(d, "--status", **env)
     assert r.returncode == 0 and said in r.stdout, r.stdout
     assert "origin secret: none" not in r.stdout and "web ACL: none" not in r.stdout
+
+
+def test_not_found_said_of_another_operation_does_not_take_the_wake_route_out(tmp_path):
+    """REQ-594: the code counts for the operation that was asked (the rule of setup-cert.sh)."""
+    d = with_wake(tmp_path)
+    assert _run(d).returncode == 0
+    r = _run(d, FAKE_WAKE="other")
+    assert r.returncode != 0 and "could not tell whether the wake function's URL exists; nothing was changed" in r.stderr
+    assert "no wake function" not in r.stdout
