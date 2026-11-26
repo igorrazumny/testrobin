@@ -207,7 +207,9 @@ def world(tmp_path):
     d = tmp_path / "fake"
     (d / "bin").mkdir(parents=True)
     for name, body in (("aws", _WRAP), ("aws597", FAKE_597), ("docker", _DOCKER), ("sleep", "#!/bin/sh\nexit 0\n"),
-                       ("git", "#!/bin/sh\necho abc1234\n")):   # the version stamp's commit; /usr/bin/git may be blocked
+                       # the version stamp's commit, the full one for the image's commit tag (REQ-481), and a
+                       # tree as committed; /usr/bin/git may be blocked
+                       ("git", '#!/bin/sh\ncase "$*" in *--short*) echo abc1234 ;; *rev-parse*) echo ' + "ab" * 20 + ' ;; esac\n')):
         (d / "bin" / name).write_text(body)
         (d / "bin" / name).chmod(0o755)
     return d
