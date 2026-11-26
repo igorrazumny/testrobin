@@ -34,7 +34,55 @@ def args_after(flag):
     while i < len(a) and not a[i].startswith("--"): out.append(a[i]); i += 1
     return out
 ssm = set(filter(None, os.environ.get("FAKE_SSM", "").split(",")))
+def refuse(code, operation, text="refused"):   # as the CLI says a failed call: a blank line, the error, 254
+    print(f"\naws: [ERROR]: An error occurred ({code}) when calling the {operation} operation: {text}", file=sys.stderr)
+    sys.exit(254)
+def stored(new=None):   # REQ-481: the parameters the deploy's cutover record made (or a test put there beforehand)
+    path = os.path.join(D, "params.json")
+    if new is not None:
+        with open(path + ".new", "w") as f: json.dump(new, f)
+        os.replace(path + ".new", path)
+    return json.load(open(path)) if os.path.exists(path) else {}
 if cmd == "sts get-caller-identity": print("123456789012")
+elif cmd == "ssm describe-parameters":
+    # REQ-481: whether the cutover is finished. FAKE_CUTOVER: unset = finished (the marker exists, nothing is written
+    # down); "open" = no marker; "unreadable" = the read fails; anything else is printed as the answer
+    mode = os.environ.get("FAKE_CUTOVER", "finished")
+    if mode == "unreadable": refuse("AccessDeniedException", "DescribeParameters")
+    print({"finished": "/testrobin/cutover/finished", "open": ""}.get(mode, mode))
+elif cmd == "ecs list-tasks":
+    # FAKE_TASKS: {"<arn>": ["<desired status>", "<last status>" or null when ECS cannot describe it]}
+    if os.environ.get("FAKE_LIST_FAIL") == arg("--desired-status"): refuse("ServerException", "ListTasks")
+    print("\t".join(t for t, (desired, _) in json.loads(os.environ.get("FAKE_TASKS", "{}")).items()
+                    if desired == arg("--desired-status")))
+elif cmd == "ecs describe-tasks":   # the deploy asks which of these are STOPPED
+    if os.environ.get("FAKE_DESCRIBE_FAIL"): refuse("ServerException", "DescribeTasks")
+    known = json.loads(os.environ.get("FAKE_TASKS", "{}"))
+    asked = args_after("--tasks"); assert 0 < len(asked) <= 100, len(asked)
+    print("\t".join(t for t in asked if known.get(t, [None, None])[1] == "STOPPED"))
+elif cmd == "ssm put-parameter":
+    # create-only, as SSM does it. FAKE_PUT: "denied" = refused, by a caller whose name holds the word for "exists";
+    # "lost" = stored, and the answer never arrives; "dropped" = answered as stored, and nothing is
+    name, params, mode = arg("--name"), stored(), os.environ.get("FAKE_PUT", "")
+    if "/snapshots/" in name:   # the note that the snapshot was taken; FAKE_NOTE=denied refuses it
+        if os.environ.get("FAKE_NOTE") == "denied": refuse("AccessDeniedException", "PutParameter")
+        mode = ""
+    if mode == "denied":
+        refuse("AccessDeniedException", "PutParameter", "User: arn:aws:iam::123456789012:user/ParameterAlreadyExists is "
+               "not authorized; An error occurred (ParameterAlreadyExists) when calling the PutParameter operation")
+    if name in params and "--no-overwrite" in a: refuse("ParameterAlreadyExists", "PutParameter", "The parameter already exists.")
+    if mode != "dropped":
+        params[name] = {"Value": arg("--value"), "Type": arg("--type"), "create_only": "--no-overwrite" in a}
+        stored(params)
+    if mode == "lost": sys.exit(254)
+elif cmd == "ssm get-parameters-by-path":
+    if os.environ.get("FAKE_READBACK_FAIL"): refuse("ThrottlingException", "GetParametersByPath")
+    assert arg("--output") == "json", a   # text output does not keep a value's boundaries: the deploy reads JSON
+    print(json.dumps({"Parameters": [{"Name": n, "Type": v["Type"], "Value": v["Value"]} for n, v in stored().items()
+                                     if n.startswith(arg("--path") + "/")]}))
+elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or ""):   # REQ-481: the digest the deploy prints
+    print(os.environ.get("FAKE_DIGEST", "None"))
+elif cmd == "ecr get-login-password": print("a-registry-token")
 elif cmd in ("ecr describe-repositories", "ecr describe-images", "logs create-log-group", "ecs create-cluster",
              "ecs update-service"): pass
 elif cmd == "ssm get-parameter":
