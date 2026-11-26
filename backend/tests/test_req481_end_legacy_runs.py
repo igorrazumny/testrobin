@@ -162,6 +162,8 @@ class Cloud(World):
                            for e in (args[args.index("--context-entries") + 1:] if "--context-entries" in args else []))
             action = after("--action-names")
             return 0, self.sim.get(action, self.may(role, action, after("--resource-arns"), context)), ""
+        if cmd == "list-roles":
+            return 0, json.dumps({"Roles": [{"RoleName": n} for n in sorted(self.roles)] + [{"RoleName": "testrobin-exec-role"}]}), ""
         if name == "testrobin-exec-role" and cmd == "get-role":      # the app's execution role is there, as in the account
             return 0, f"arn:aws:iam::{ACCOUNT}:role/{name}", ""
         if name not in self.roles and cmd != "create-role":
@@ -472,7 +474,7 @@ def test_the_rehearsal_keeps_its_role_and_parameter_when_its_tasks_start_was_not
     cloud.lose_start, cloud.never_stops, cloud.unlisted = True, True, True
     code, out = go(capsys, cloud, "--prove-role")
     assert code == 1 and "the proof's task is not known ended" in out and "are KEPT" in out
-    assert script.PROOF_ROLE in cloud.roles and kept(cloud, "proof")[1:] == ("ACTIVE", True)
+    assert len(proof_roles(cloud)) == 1 and kept(cloud, "proof")[1:] == ("ACTIVE", True)
     assert not [c for c in cloud.calls if c[:2] == ["iam", "delete-role"]] and "removed the proof's parameter and role" not in out
 
 
@@ -547,18 +549,48 @@ def test_the_cleanup_remembers_a_task_only_its_look_at_what_is_left_has_seen(cap
     {"trust": None, "policies": {}, "attached": [{"PolicyName": "AdministratorAccess"}]},
 ])
 def test_a_role_the_step_did_not_make_is_never_removed(capsys, cloud, role):
-    """A role of the proof's name that the rehearsal's own check rejects is left as it
-    is, by the rehearsal and by the cleanup, for either name."""
+    """A role of the step's names that does not read as one the step makes is left as
+    it is by the cleanup, the capture role's name and a rehearsal's alike; and a rehearsal touches no role but its own."""
     role = {**role, "trust": role["trust"] or script.TRUST}
-    for name in (script.PROOF_ROLE, script.ROLE):
+    foreign = script.PROOF_ROLES + "20261126T000000Z-1"
+    for name in (foreign, script.ROLE):
         cloud.roles[name] = json.loads(json.dumps(role))
     before = json.dumps(cloud.roles, sort_keys=True)
     code, out = go(capsys, cloud, "--prove-role")
-    assert code == 1 and "it was given nothing" in out and cloud.ran == []
-    assert f"the role {script.PROOF_ROLE} does not read as one this step made" in out
+    assert code == 0 and "PROVED" in out and json.dumps(cloud.roles, sort_keys=True) == before
     code, out = go(capsys, cloud, "--cleanup")
     assert code == 1 and f"the role {script.ROLE} does not read as one this step made" in out
+    assert f"the role {foreign} does not read as one this step made" in out
     assert json.dumps(cloud.roles, sort_keys=True) == before
+
+
+def proof_roles(cloud):
+    return sorted(n for n in cloud.roles if n.startswith(script.PROOF_ROLES))
+
+
+@pytest.mark.parametrize("second", ["passes", "fails IAM's simulator before any task"])
+def test_a_later_rehearsal_leaves_an_earlier_rehearsals_role_and_policy_alone(capsys, cloud, second):
+    """A rehearsal returns after a lost start while its task runs; the next
+    rehearsal, run after it, must neither change that task's role nor remove it, whether it passes or fails early.
+    Each rehearsal has a role of its own."""
+    cloud.lose_start, cloud.never_stops, cloud.unlisted = True, True, True
+    assert go(capsys, cloud, "--prove-role")[0] == 1
+    first, = proof_roles(cloud)
+    kept_role = json.dumps(cloud.roles[first], sort_keys=True)
+    family = kept(cloud, "proof")[0]
+    assert cloud.definitions[family]["definition"]["taskRoleArn"].endswith(":role/" + first)
+    cloud.lose_start, cloud.never_stops, cloud.unlisted = False, False, False
+    script.random.seed(7)                                   # another number than the first rehearsal's, also within one second
+    if second == "passes":
+        code, out = go(capsys, cloud, "--prove-role")
+        assert code == 0 and "PROVED" in out and "removed the proof's parameter and role (checked)" in out
+    else:
+        cloud.sim["ssm:GetParameter"] = "allowed"
+        code, out = go(capsys, cloud, "--prove-role")
+        assert code == 1 and "the role is not proved limited" in out and len(cloud.ran) == 1    # no second task
+    assert proof_roles(cloud) == [first] and json.dumps(cloud.roles[first], sort_keys=True) == kept_role
+    assert not [c for c in cloud.calls if c[:2] == ["iam", "delete-role"] and first in c]
+    assert kept(cloud, "proof")[1:] == ("ACTIVE", True)
 
 
 def test_the_step_removes_the_capture_role_only_when_it_made_it_and_saw_its_task_end(capsys, cloud):

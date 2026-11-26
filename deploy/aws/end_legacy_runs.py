@@ -54,7 +54,7 @@ REGION, PROJECT = barrier.REGION, barrier.PROJECT
 SCOPE = f"/{PROJECT}/cutover/legacy-runs"
 MARKER = f"/{PROJECT}/cutover/finished"
 ROLE = f"{PROJECT}-cutover-capture"
-PROOF_ROLE = f"{PROJECT}-cutover-proof"
+PROOF_ROLES = f"{PROJECT}-cutover-proof-"     # each rehearsal has a role of its own: this prefix, its time and a number
 PREFIX = f"{PROJECT}-legacy"                 # every run's task definition family and log begin with this
 # The AWS CLI's own image, for the rehearsal only: the index's digest as read on 2026-11-20 (arm64 and amd64)
 CLI_IMAGE = "public.ecr.aws/aws-cli/aws-cli@sha256:7a77ccb39e3272191adbf905c50db8c127db88fd79454911a41a6b1c0e419e9b"
@@ -491,25 +491,32 @@ PROVED = {"create": "allowed", "create again": "ParameterAlreadyExists", "overwr
 
 
 def prove_role(pause=time.sleep):
-    """The capture role's policy, on a proof parameter, with real calls from a task that has taken the role."""
+    """The capture role's policy, on a proof parameter, with real calls from a task that has taken the role. Every
+    rehearsal has a role and a parameter of its own name, and alters and removes nothing else: an earlier rehearsal
+    whose task may still run keeps its role and that role's policy whatever a later one does.
+    Its own role goes only when this rehearsal made it and its task, if one was asked for, is known ended."""
     account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
-    name = f"/{PROJECT}/cutover/proof-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{random.randrange(10**6)}"
-    say(f"### the rehearsal: a role of the capture role's policy, for {name} ###")
-    state, gone = {"settled": True}, False   # until a task is asked for, there is none that could still use the role
+    mark = f"{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{random.randrange(10**6)}"
+    name, role = f"/{PROJECT}/cutover/proof-{mark}", PROOF_ROLES + mark
+    say(f"### the rehearsal: the role {role}, of the capture role's policy, for {name} ###")
+    rc, _, err = aws("iam", "get-role", "--role-name", role)
+    if rc == 0 or barrier.code_of(err, "GetRole") != "NoSuchEntity":
+        raise Refused(f"a role named {role} exists already, or whether it does could not be read; nothing was made or changed. Run this again")
+    state, made, gone = {"settled": True}, {}, False   # until a task is asked for, there is none that could use the role
     try:
-        role_arn = ensure_role(account, PROOF_ROLE, param_arn(account, name), pause)
+        role_arn = ensure_role(account, role, param_arn(account, name), pause, made)
         code, lines = run_task(account, "proof", CLI_IMAGE, ["sh", "-c"], PROOF, {"P": name, "AWS_DEFAULT_REGION": REGION}, {}, role_arn, pause, state)
         got = dict(line[len("PROOF "):].split(": ", 1) for line in lines if line.startswith("PROOF ") and ": " in line)
         kind = param_type(name)
     finally:
-        if state["settled"]:
+        if state["settled"] and made.get("created"):
             for one in (name, name + "-other"):
                 aws("ssm", "delete-parameter", "--name", one)
-            gone = remove_role(account, PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
+            gone = remove_role(account, role) and param_type(name) is None and param_type(name + "-other") is None
             say("removed the proof's parameter and role (checked)" if gone else
-                f"LEFT BEHIND: the proof's parameter {name} or the role {PROOF_ROLE}; remove them with make end-legacy-runs ARGS=--cleanup")
-        else:   # its task is not known ended: the role and the parameter it may be using stay
-            say(f"the proof's task is not known ended, so its parameter {name} and the role {PROOF_ROLE} are KEPT; "
+                f"LEFT BEHIND: the proof's parameter {name} or the role {role}; remove them with make end-legacy-runs ARGS=--cleanup")
+        elif made.get("created"):   # its task is not known ended: the role and the parameter it may be using stay
+            say(f"the proof's task is not known ended, so its parameter {name} and the role {role} are KEPT; "
                 "once it has ended: make end-legacy-runs ARGS=--cleanup")
     if code != 0 or got != PROVED or kind != "SecureString":
         raise Refused(f"the role is NOT proved by real calls: wanted {PROVED}, got {got} (the parameter's type: {kind})")
@@ -545,6 +552,15 @@ def resolve(arns):
     return 0
 
 
+def proof_roles():
+    """The names of the rehearsals' roles that exist."""
+    answer = barrier.asked("the account's roles", "iam", "list-roles")
+    roles = answer.get("Roles")
+    if not isinstance(roles, list) or answer.get("IsTruncated") or not all(isinstance(r, dict) and isinstance(r.get("RoleName"), str) for r in roles):
+        raise Refused("the account's roles: the answer does not list them whole")
+    return sorted(r["RoleName"] for r in roles if r["RoleName"].startswith(PROOF_ROLES))
+
+
 # --- status and cleanup ---------------------------------------------------------------------------------------------------------------
 def status():
     account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
@@ -556,10 +572,13 @@ def status():
             print(f"{what}: {read()}")
         except Refused as refused:
             print(f"{what}: unreadable ({refused})")
-    for name in (ROLE, PROOF_ROLE):
-        rc, _, err = aws("iam", "get-role", "--role-name", name)
-        print(f"role {name}: " + ("present" if rc == 0 else "missing" if barrier.code_of(err, "GetRole") == "NoSuchEntity"
-                                  else f"unreadable ({barrier.first_line(err)})"))
+    rc, _, err = aws("iam", "get-role", "--role-name", ROLE)
+    print(f"role {ROLE}: " + ("present" if rc == 0 else "missing" if barrier.code_of(err, "GetRole") == "NoSuchEntity"
+                              else f"unreadable ({barrier.first_line(err)})"))
+    try:
+        print(f"rehearsals' roles ({PROOF_ROLES}*): {', '.join(proof_roles()) or 'none'}")
+    except Refused as refused:
+        print(f"rehearsals' roles: unreadable ({refused})")
     return 0
 
 
@@ -607,7 +626,7 @@ def cleanup(pause=time.sleep):
         say(f"{len(alive)} task(s) of the step's runs are not seen stopped, or cannot be described "
             f"({', '.join(arn.rsplit('/', 1)[1] for arn in alive)}), so the roles and the proof's parameters are KEPT; run this again afterwards")
         return 1
-    for name in (ROLE, PROOF_ROLE):
+    for name in [ROLE] + proof_roles():
         if not remove_role(account, name):
             bad += 1
     proofs_left = [p.get("Name") for p in barrier.asked("the proof parameters", "ssm", "describe-parameters", "--parameter-filters",
