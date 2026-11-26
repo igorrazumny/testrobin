@@ -78,6 +78,8 @@ class Cloud(World):
         super().__init__()
         self.db, self.roles, self.definitions, self.logs, self.ran = db, {}, {}, {}, []
         self.before_put, self.lose_put, self.after_task, self.never_stops, self.sim = (lambda: None), False, (lambda kind: None), False, {}
+        self.unlisted = False      # ECS lists a started task only some time after it has started it
+        self.lose_start = False    # the task starts, and the answer to RunTask never arrives
 
     def may(self, role, action, resource, context):
         return allowed(self.roles[role]["policies"].get("capture", {"Statement": []})["Statement"], action, resource, context)
@@ -124,7 +126,8 @@ class Cloud(World):
             return 0, f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{definition['family']}:1", ""
         if cmd == "ecs run-task":
             self.calls.append(args)
-            return 0, self.start(after("--task-definition").split("/")[1].split(":")[0]), ""
+            started = self.start(after("--task-definition").split("/")[1].split(":")[0])
+            return said("ServerException", "RunTask", "no answer") if self.lose_start else (0, started, "")
         if cmd == "ecs stop-task":
             self.calls.append(args)
             return 0, "", ""
@@ -142,7 +145,8 @@ class Cloud(World):
                 self.definitions[family]["status"] = "INACTIVE"
             return 0, "", ""
         if cmd == "ecs list-tasks" and "--family" in args:
-            listed = [a for a, t in self.tasks.items() if t and t.get("family") == after("--family") and t["desired"] == after("--desired-status")]
+            listed = [] if self.unlisted else [a for a, t in self.tasks.items()
+                                               if t and t.get("family") == after("--family") and t["desired"] == after("--desired-status")]
             return 0, json.dumps({"taskArns": listed}), ""
         return super().aws(*args)
 
@@ -241,6 +245,13 @@ def cloud(tmp_path, monkeypatch):
 
 
 def go(capsys, cloud, *argv):
+    if argv == ("--cleanup",):
+        try:
+            code = script.cleanup(pause=cloud.sleep)
+        except script.Refused as refused:
+            script.say(f"NOT DONE: {refused}")
+            code = 1
+        return code, capsys.readouterr().out
     code = script.main(list(argv)) if argv[0].startswith("--") and argv[0] != "--check" else None
     if code is None:
         check = argv[0] == "--check"
@@ -417,6 +428,58 @@ def test_a_task_that_does_not_stop_is_unknown_and_what_it_left_is_named(capsys, 
     assert [c for c in cloud.calls if c[:2] == ["ecs", "stop-task"]] and MARKER not in cloud.params
 
 
+# --- what a task made is removed only when the task is seen stopped ---------------------------
+def kept(cloud, kind):
+    family = next(f for f in cloud.definitions if f.startswith(f"testrobin-legacy-{kind}-"))
+    return family, cloud.definitions[family]["status"], f"/ecs/{family}" in cloud.logs
+
+
+def test_a_running_task_that_no_listing_shows_keeps_its_definition_and_log(capsys, cloud):
+    cloud.db.add()
+    cloud.never_stops, cloud.unlisted = True, True
+    code, out = go(capsys, cloud, NEW)
+    family, status, log = kept(cloud, "capture")
+    assert code == 1 and (status, log) == ("ACTIVE", True) and "removed what the task made" not in out
+    assert f"LEFT BEHIND by {family}: tasks not seen stopped: " in out and " RUNNING" in out
+    assert not [c for c in cloud.calls if c[:2] in (["ecs", "deregister-task-definition"], ["ecs", "delete-task-definitions"], ["logs", "delete-log-group"])]
+
+
+def test_a_start_whose_answer_is_lost_keeps_everything_for_the_cleanup(capsys, cloud):
+    one = cloud.db.add()
+    cloud.lose_start, cloud.never_stops, cloud.unlisted = True, True, True
+    code, out = go(capsys, cloud, NEW)
+    family, status, log = kept(cloud, "capture")
+    assert code == 1 and (status, log) == ("ACTIVE", True)
+    assert f"the start of {family}'s task was not confirmed: it may be running. Its task definition and log are KEPT" in out
+    assert "removed what the task made" not in out and cloud.roles and rows(cloud, one) == [("running", None)]
+    # the cleanup, while that task runs and is listed again: nothing of it goes, and neither does the role it uses
+    cloud.unlisted = False
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and f"LEFT BEHIND by {family}: tasks not seen stopped" in out and "the roles and the proof's parameters are KEPT" in out
+    assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and script.ROLE in cloud.roles
+    # once it has stopped, the cleanup removes all of it
+    next(t for t in cloud.tasks.values() if t and t.get("family") == family)["last"] = "STOPPED"
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 0 and f"{family}: removed (checked)" in out and cloud.definitions == {} and cloud.logs == {} and cloud.roles == {}
+
+
+def test_the_cleanup_does_not_take_a_listing_without_its_list_for_no_task(capsys, cloud):
+    cloud.definitions["testrobin-legacy-capture-x"] = {"definition": {}, "status": "ACTIVE"}
+    cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}
+    cloud.fail["ecs list-tasks"] = (0, json.dumps({"somethingElse": []}), "")
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and "tasks (unreadable)" in out and "testrobin-legacy-capture-x" in cloud.definitions and script.ROLE in cloud.roles
+
+
+def test_check_writes_nothing_down_even_when_it_meets_an_old_task(capsys, cloud):
+    """Regression case."""
+    cloud.tasks[arn(3)] = cloud.task("RUNNING", "RUNNING", OLD)
+    before = json.dumps(cloud.params, sort_keys=True)
+    code, out = go(capsys, cloud, "--check", NEW)
+    assert code == 1 and "NOT written down (this run only reads): task" in out and "runs another image and is RUNNING" in out
+    assert json.dumps(cloud.params, sort_keys=True) == before and cloud.ran == []
+
+
 # --- the capture role ----------------------------------------------------------------------------------------------------------------
 def test_the_role_may_create_the_scope_and_nothing_else(cloud):
     assert script.ensure_role(ACCOUNT, script.ROLE, SCOPE_ARN, pause=cloud.sleep) == f"arn:aws:iam::{ACCOUNT}:role/{script.ROLE}"
@@ -488,6 +551,7 @@ def test_cleanup_removes_what_an_interrupted_run_left(capsys, cloud):
     cloud.params["/testrobin/cutover/proof-20261120T000000Z-1"] = {"Value": "proof", "Type": "SecureString"}
     code, out = go(capsys, cloud, "--cleanup")
     assert code == 0 and "testrobin-legacy-capture-x: removed (checked)" in out and "nothing of a run is left; the roles are gone" in out
+    assert cloud.slept == [90.0, 90.0]            # a run that shows no task is asked about three times over three minutes first
     assert cloud.definitions == {} and cloud.logs == {} and cloud.roles == {} and len(cloud.params) == 1   # the record's entry stays
 
 

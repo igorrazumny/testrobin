@@ -4,7 +4,8 @@ nobody can judge their owner, so this step ends them once. It is part of the cut
 ended with DONE the cutover is not finished, and it is safe to run again.
 
   end_legacy_runs.py sha256:<digest>          the step, for the image the cutover deployed (the deploy prints it)
-  end_legacy_runs.py --check sha256:<digest>  the barrier and one read-only task: nothing is stored or changed
+  end_legacy_runs.py --check sha256:<digest>  the barrier and one read-only task: nothing is stored, written down or
+                                              changed (so a later run does not know what this one saw)
   end_legacy_runs.py --prove-role             a rehearsal of the capture role's rights with real calls, on a proof
                                               parameter under the same policy; removes what it made
   end_legacy_runs.py --status                 only reads: the marker, the record, whether a scope and the role exist
@@ -187,28 +188,56 @@ def remove_role(name):
 
 
 # --- one disposable task ----------------------------------------------------------------------------------------------------------
-def left_of(family):
+def listing(what, key, *args):
+    """A list ECS or the logs give, as strings. An answer without it is a failed read, never an empty list."""
+    found = barrier.asked(what, *args).get(key)
+    if not isinstance(found, list) or not all(isinstance(one, str) for one in found):
+        raise Refused(f"{what}: the answer does not list them")
+    return found
+
+
+def family_tasks(account, family, known=()):
+    """({arn: task}, {arn: reason}) for a run's tasks: the ones a listing shows in either desired state, and the ones
+    this run started and knows by name. A listing that shows nothing takes no known task away
+    (ECS lists a started task only some time after it has started it)."""
+    form, arns = barrier.task_form(account), list(known)
+    for desired in ("RUNNING", "STOPPED"):
+        for arn in listing("the run's tasks", "taskArns", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family,
+                           "--desired-status", desired):
+            if not form.fullmatch(arn):
+                raise Refused("the listing named something that is not a task of this cluster")
+            if arn not in arns:
+                arns.append(arn)
+    return barrier.described(arns) if arns else ({}, {})
+
+
+def unsettled(tasks, failures):
+    """The tasks that are not seen stopped: still in some other state, or ones ECS cannot describe (unknown, not gone)."""
+    return ([f"{arn.rsplit('/', 1)[1]} {task['lastStatus']}" for arn, task in sorted(tasks.items()) if task["lastStatus"] != "STOPPED"]
+            + [f"{arn.rsplit('/', 1)[1]} not described ({reason})" for arn, reason in sorted(failures.items())])
+
+
+def left_of(account, family, known=()):
     """What of a run ECS and the logs still hold, one line each; a read that fails is named, never taken for absence."""
     left = []
     try:
-        arns = [a for desired in ("RUNNING", "STOPPED") for a in barrier.asked(
-            "its tasks", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family, "--desired-status", desired).get("taskArns", [])]
-        tasks, failures = barrier.described(arns) if arns else ({}, {})
-        open_ = [f"{a.rsplit('/', 1)[1]} {t['lastStatus']}" for a, t in tasks.items() if t["lastStatus"] != "STOPPED"] + list(failures)
+        open_ = unsettled(*family_tasks(account, family, known))
         if open_:
-            left.append(f"tasks not stopped: {', '.join(open_)}")
+            left.append(f"tasks not seen stopped: {', '.join(open_)}")
     except Refused:
         left.append("tasks (unreadable)")
     for status in ("ACTIVE", "INACTIVE"):
         try:   # ECS matches the WHOLE family name here
-            found = barrier.asked("its task definitions", "ecs", "list-task-definitions", "--family-prefix", family,
-                                  "--status", status).get("taskDefinitionArns", [])
+            found = listing("its task definitions", "taskDefinitionArns", "ecs", "list-task-definitions", "--family-prefix",
+                            family, "--status", status)
             if found:
                 left.append(f"task definitions {status}: {len(found)}")
         except Refused:
             left.append(f"task definitions {status} (unreadable)")
     try:
-        groups = barrier.asked("its log", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{family}").get("logGroups", [])
+        groups = barrier.asked("its log", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{family}").get("logGroups")
+        if not isinstance(groups, list):
+            raise Refused("its log: the answer does not list them")
         if groups:
             left.append(f"log group: {len(groups)}")
     except Refused:
@@ -216,38 +245,51 @@ def left_of(family):
     return left
 
 
-def remove(family, stop, pause=time.sleep):
-    """A run's task definition and log, removed once its tasks are seen stopped (stopped first when it is this run's own)."""
+def remove(account, family, stop, known=(), pause=time.sleep, settle=False):
+    """A run's task definition and log, removed only once every task of it is seen STOPPED: the listed ones and the
+    known ones, each described. `stop` stops them first (this run's own). `settle`: a run of which no task is known
+    and none is listed is given the time of the rule for a task ECS does not show (three askings over
+    MISSING_SPAN_S) before that counts as no task. True only when it was removed."""
+    asked_empty = 0
     for _ in range(LIMIT):
         try:
-            arns = [a for desired in ("RUNNING", "STOPPED") for a in barrier.asked(
-                "its tasks", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family, "--desired-status", desired).get("taskArns", [])]
-            tasks, failures = barrier.described(arns) if arns else ({}, {})
+            tasks, failures = family_tasks(account, family, known)
         except Refused:
             return False
-        open_ = [a for a, t in tasks.items() if t["lastStatus"] != "STOPPED"] + list(failures)
+        if settle and not tasks and not failures:
+            asked_empty += 1
+            if asked_empty < barrier.MISSING_CHECKS:
+                pause(barrier.MISSING_SPAN_S / (barrier.MISSING_CHECKS - 1))
+                continue
+        open_ = unsettled(tasks, failures)
         if not open_:
             break
         if not stop:
             return False
-        for arn in open_:
-            aws("ecs", "stop-task", "--cluster", PROJECT, "--task", arn, "--reason", "end-legacy-runs cleanup")
+        for arn, task in tasks.items():
+            if task["lastStatus"] != "STOPPED":
+                aws("ecs", "stop-task", "--cluster", PROJECT, "--task", arn, "--reason", "end-legacy-runs cleanup")
         pause(PAUSE)
     else:
         return False
-    for status in ("ACTIVE", "INACTIVE"):
-        rc, out, _ = aws("ecs", "list-task-definitions", "--family-prefix", family, "--status", status, "--output", "json")
-        for td in (json.loads(out).get("taskDefinitionArns", []) if rc == 0 else []):
-            if status == "ACTIVE":
-                aws("ecs", "deregister-task-definition", "--task-definition", td)
-            aws("ecs", "delete-task-definitions", "--task-definitions", td)
+    try:
+        for status in ("ACTIVE", "INACTIVE"):
+            for td in listing("its task definitions", "taskDefinitionArns", "ecs", "list-task-definitions",
+                              "--family-prefix", family, "--status", status):
+                if status == "ACTIVE":
+                    aws("ecs", "deregister-task-definition", "--task-definition", td)
+                aws("ecs", "delete-task-definitions", "--task-definitions", td)
+    except Refused:
+        return False
     aws("logs", "delete-log-group", "--log-group-name", f"/ecs/{family}")
     return True
 
 
 def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=time.sleep):
     """One task from start to its removal: (the container's exit code, its log's lines). The definition holds the
-    program's text, plain settings and the names of parameters; never a value of one."""
+    program's text, plain settings and the names of parameters; never a value of one. What the run made is removed
+    only after its task, known by its own ARN, is seen STOPPED; when the start's answer was lost, the task may be
+    running, and everything is kept for --cleanup."""
     family = f"{PREFIX}-{kind}-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{os.getpid()}-{random.randrange(10**6)}"
     exec_arn = must("reading the execution role", "iam", "get-role", "--role-name", f"{PROJECT}-exec-role", "--query", "Role.Arn", "--output", "text")
     subnets = must("reading the subnets", "elbv2", "describe-load-balancers", "--names", f"{PROJECT}-alb", "--query",
@@ -267,16 +309,19 @@ def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=ti
     if role_arn:
         definition["taskRoleArn"] = role_arn
     say(f"### the task {family} ###")
+    asked_to_start, started = False, None
     try:
         must("making the task's log", "logs", "create-log-group", "--log-group-name", f"/ecs/{family}")
         td = must("registering the task definition", "ecs", "register-task-definition", "--cli-input-json", json.dumps(definition),
                   "--query", "taskDefinition.taskDefinitionArn", "--output", "text")
+        asked_to_start = True
         task = must("starting the task", "ecs", "run-task", "--cluster", PROJECT, "--task-definition", td, "--count", "1",
                     "--capacity-provider-strategy", "capacityProvider=FARGATE,weight=1", "--network-configuration",
                     f"awsvpcConfiguration={{subnets=[{','.join(subnets)}],securityGroups=[{group}],assignPublicIp=ENABLED}}",
                     "--query", "tasks[0].taskArn", "--output", "text")
         if not barrier.task_form(account).fullmatch(task):
-            raise Refused("the task did not start")
+            raise Refused("the task's start was not confirmed")
+        started = task
         status, found = "unread", {}
         for _ in range(LIMIT):
             try:
@@ -303,10 +348,15 @@ def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=ti
             print("  " + line, flush=True)
         return code, lines
     finally:
-        remove(family, stop=True, pause=pause)
-        left = left_of(family)
-        say(f"LEFT BEHIND by {family}: {'; '.join(left)}; remove it with: make end-legacy-runs ARGS=--cleanup" if left
-            else "removed what the task made in ECS and the logs (checked)")
+        if asked_to_start and started is None:
+            say(f"the start of {family}'s task was not confirmed: it may be running. Its task definition and log are KEPT; "
+                "once it has ended: make end-legacy-runs ARGS=--cleanup")
+        else:
+            known = [started] if started else []
+            remove(account, family, stop=True, known=known, pause=pause)
+            left = left_of(account, family, known)
+            say(f"LEFT BEHIND by {family}: {'; '.join(left)}; remove it with: make end-legacy-runs ARGS=--cleanup" if left
+                else "removed what the task made in ECS and the logs (checked): its task stopped, no log, no task definition left")
 
 
 def app_image(account, digest):
@@ -341,7 +391,7 @@ def step(digest, check, root, pause=time.sleep):
         say(f"DONE before: the cutover is finished ({MARKER} exists); nothing to do")
         return 0
     say("### the barrier (nothing is changed) ###")
-    barrier.prove(account, digest, root, say=say, sleep=pause)
+    barrier.prove(account, digest, root, say=say, sleep=pause, write=not check)
     proved_at = f"{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
     say(f"the barrier is proved at {proved_at}")
     if check:
@@ -443,18 +493,28 @@ def status():
 
 
 def cleanup(pause=time.sleep):
-    families = barrier.asked("the runs' task definitions", "ecs", "list-task-definition-families", "--family-prefix",
-                             f"{PREFIX}-", "--status", "ALL").get("families", [])
-    logs = [g.get("logGroupName", "")[len("/ecs/"):] for g in barrier.asked(
-        "the runs' logs", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{PREFIX}-").get("logGroups", [])]
+    """What interrupted runs left. A run's definition and log go only when its tasks are seen stopped (a run that
+    shows no task at all is given the time of the rule first); the roles and the proof's parameters go only when no
+    run is left that could still be using them."""
+    account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    families = listing("the runs' task definitions", "families", "ecs", "list-task-definition-families", "--family-prefix",
+                       f"{PREFIX}-", "--status", "ALL")
+    groups = barrier.asked("the runs' logs", "logs", "describe-log-groups", "--log-group-name-prefix", f"/ecs/{PREFIX}-").get("logGroups")
+    if not isinstance(groups, list):
+        raise Refused("the runs' logs: the answer does not list them")
+    logs = [g.get("logGroupName", "")[len("/ecs/"):] for g in groups if isinstance(g, dict)]
     bad = 0
     for family in sorted(set(families) | set(logs)):
-        if not left_of(family):
+        if not left_of(account, family):
             continue
-        remove(family, stop=False, pause=pause)
-        left = left_of(family)
+        remove(account, family, stop=False, pause=pause, settle=True)
+        left = left_of(account, family)
         say(f"LEFT BEHIND by {family}: {'; '.join(left)}" if left else f"{family}: removed (checked)")
         bad += bool(left)
+    if bad:
+        say("something of a run is left, so the roles and the proof's parameters are KEPT: a task that has not stopped ends by "
+            "itself; run this again afterwards")
+        return 1
     for name in (ROLE, PROOF_ROLE):
         if not remove_role(name):
             bad += 1
@@ -463,7 +523,7 @@ def cleanup(pause=time.sleep):
     for name in proofs_left:
         aws("ssm", "delete-parameter", "--name", name)
         bad += param_type(name) is not None
-    say("nothing of a run is left; the roles are gone" if not bad else "something is left: a task that has not stopped ends by itself; run this again afterwards")
+    say("nothing of a run is left; the roles are gone" if not bad else "a role or a proof parameter could not be removed; run this again")
     return 1 if bad else 0
 
 
