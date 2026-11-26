@@ -40,6 +40,8 @@ PROJECT = "testrobin"
 RECORD = f"/{PROJECT}/cutover/old-tasks"
 SEEN = f"/{PROJECT}/cutover/seen-tasks"       # tasks that could not be judged when they were seen
 SNAPSHOTS = f"/{PROJECT}/cutover/snapshots"   # the deploy's notes that it looked, also when it found no task
+NOTE = "the deploy looked at the cluster's tasks before it changed the service"   # deploy-fargate.sh's own words
+NOTE_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9]+")                                 # its time and its process
 CLAUSE_6A = "ed7c58ecba726d0f5045c8db812c7861a12c4189"   # the merge of #505: main holds clause 6a from here on
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_TAG = re.compile(r"commit-([0-9a-f]{40})")
@@ -235,14 +237,18 @@ def record(account, path=RECORD):
 
 
 def snapshots():
-    """How many notes the deploy left that it took its snapshot of the cluster's tasks: Strings under that path."""
+    """How many notes the deploy left that it took its snapshot of the cluster's tasks. A note is what the deploy
+    writes and nothing else: a String named by its time and process under that path, holding the deploy's sentence.
+    Anything else under the path is not a note, and the notes are then not trusted at all."""
     answer = asked("the deploy's snapshot notes", "ssm", "get-parameters-by-path", "--path", SNAPSHOTS)
     entries = answer.get("Parameters")
     if not isinstance(entries, list) or answer.get("NextToken"):
         raise Refused("the deploy's snapshot notes are not whole")
-    if not all(isinstance(e, dict) and e.get("Type") == "String" and str(e.get("Name", "")).startswith(SNAPSHOTS + "/")
-               and isinstance(e.get("Value"), str) and e["Value"] for e in entries):
-        raise Refused("the deploy's snapshot notes hold an entry that is not such a note")
+    for e in entries:
+        name = e.get("Name") if isinstance(e, dict) else None
+        if not (isinstance(name, str) and name.startswith(SNAPSHOTS + "/") and NOTE_NAME.fullmatch(name[len(SNAPSHOTS) + 1:])
+                and e.get("Type") == "String" and e.get("Value") == NOTE):
+            raise Refused("the deploy's snapshot notes hold an entry that is not such a note")
     return len(entries)
 
 

@@ -306,9 +306,25 @@ def test_no_old_task_is_a_pass_only_with_the_deploys_note_that_it_found_none(wor
     world.params.clear()
     world.tasks.pop(arn(1))
     assert "the deploy that replaced the old release left no snapshot" in world.refused()
-    world.params["/testrobin/cutover/snapshots/20261126T120000Z-1"] = {"Value": "0 tasks not stopped", "Type": "String"}
+    world.params["/testrobin/cutover/snapshots/20261126T120000Z-1"] = {"Value": barrier.NOTE, "Type": "String"}
     assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 0, "gone": 0, "on_release": 1}
-    world.params["/testrobin/cutover/snapshots/odd"] = {"Value": "", "Type": "String"}
+
+
+@pytest.mark.parametrize("name, entry", [
+    ("20261126T120100Z-2", {"Value": "0 tasks not stopped", "Type": "String"}),          # not the deploy's sentence
+    ("20261126T120100Z-2", {"Value": "", "Type": "String"}),
+    ("20261126T120100Z-2", {"Value": "x\n" + barrier.NOTE, "Type": "String"}),            # the sentence inside another value
+    ("20261126T120100Z-2", {"Value": barrier.NOTE, "Type": "SecureString"}),
+    ("odd", {"Value": barrier.NOTE, "Type": "String"}),                                   # not named by a time and a process
+])
+def test_only_the_deploys_own_note_is_a_snapshot_note(world, name, entry):
+    """The note is recognised by its name, type and whole
+    value, not counted as any entry under the path; one entry that is not such a note and no note is trusted."""
+    world.params.clear()
+    world.tasks.pop(arn(1))
+    world.params["/testrobin/cutover/snapshots/20261126T120000Z-1"] = {"Value": barrier.NOTE, "Type": "String"}
+    world.prove()
+    world.params[f"/testrobin/cutover/snapshots/{name}"] = entry
     assert "hold an entry that is not such a note" in world.refused()
 
 

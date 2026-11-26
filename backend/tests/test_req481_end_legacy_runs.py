@@ -495,6 +495,27 @@ def test_the_cleanup_remembers_a_running_task_it_has_seen_when_later_listings_om
     assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and script.ROLE in cloud.roles and len(looks) > 2
 
 
+def test_a_removal_keeps_a_task_one_of_its_own_polls_has_seen(capsys, cloud):
+    """The rule: within one removal, a task a poll has shown stays known in every later
+    poll, also when the removal was given no task by name and the listings then show nothing."""
+    cloud.db.add()
+    cloud.never_stops = True
+    assert go(capsys, cloud, NEW)[0] == 1
+    family = kept(cloud, "capture")[0]
+    real, looks = cloud.aws, []
+
+    def then_empty(*args):
+        if args[:2] == ("ecs", "list-tasks") and "--family" in args:
+            looks.append(args)
+            if len(looks) > 2:
+                return 0, json.dumps({"taskArns": []}), ""
+        return real(*args)
+    cloud.aws = then_empty
+    script.barrier.aws = lambda *a: then_empty(*a)
+    assert script.remove(ACCOUNT, family, stop=True, known=(), pause=cloud.sleep) is False
+    assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and len(looks) > 2
+
+
 def test_the_cleanup_does_not_take_a_listing_without_its_list_for_no_task(capsys, cloud):
     cloud.definitions["testrobin-legacy-capture-x"] = {"definition": {}, "status": "ACTIVE"}
     cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}
