@@ -150,19 +150,23 @@ def look(engine, runs, ident):
 
 def scope_on(conn, ids):
     """The scope's ids where a statement can name them by number (rule 1): a temporary table of this connection,
-    gone with its transaction, filled by COPY on PostgreSQL, whose data is in no statement."""
+    gone with its transaction, filled by COPY on PostgreSQL, whose data is in no statement. It is made and named in
+    the connection's own temporary schema, always: a table of that name that the database happens to hold is never
+    looked at, emptied or filled."""
     from sqlalchemy import Column, Integer, MetaData, String, Table
+    own = "pg_temp" if conn.dialect.name == "postgresql" else "temp"
     scope = Table("legacy_scope", MetaData(), Column("n", Integer, primary_key=True), Column("id", String(64), nullable=False),
-                  prefixes=["TEMPORARY"], postgresql_on_commit="DROP")
-    scope.create(conn, checkfirst=True)
-    conn.execute(scope.delete())
+                  schema=own, prefixes=["TEMPORARY"], postgresql_on_commit="DROP")
+    conn.exec_driver_sql(f"drop table if exists {own}.legacy_scope")   # one left by this connection's earlier transaction
+    scope.create(conn, checkfirst=False)
     if not ids:
         return scope
     if conn.dialect.name == "postgresql":
         import io
         cursor = conn.connection.cursor()
         try:
-            cursor.copy_from(io.StringIO("".join(f"{n}\t{one}\n" for n, one in enumerate(ids))), "legacy_scope", columns=("n", "id"))
+            cursor.copy_expert("copy pg_temp.legacy_scope (n, id) from stdin",
+                               io.StringIO("".join(f"{n}\t{one}\n" for n, one in enumerate(ids))))
         finally:
             cursor.close()
     else:

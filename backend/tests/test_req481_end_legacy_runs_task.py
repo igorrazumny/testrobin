@@ -334,6 +334,23 @@ def test_the_update_itself_is_conditional_and_a_row_it_did_not_match_is_not_coun
     assert not [text_ for text_ in statements if one in text_]          # rule 1: no statement's text holds an id
 
 
+PERMANENT = "create table legacy_scope (n integer primary key, id varchar(64) not null)"
+
+
+def test_a_table_of_the_scopes_name_that_the_database_holds_is_never_touched(capsys, db):
+    """The ids go into the connection's own temporary table, whatever else is called so."""
+    one = db.add()
+    with db.engine.begin() as conn:
+        conn.execute(text(PERMANENT))
+        conn.execute(text("insert into legacy_scope values (7, 'someone-elses-row')"))
+    scope = captured(capsys, db)
+    for _ in range(2):                                              # and again on the same connection: the repeated path
+        assert go(capsys, db, "write", LEGACY_SCOPE=scope)[0] == 0
+    with db.engine.connect() as conn:
+        assert [tuple(r) for r in conn.execute(text("select n, id from main.legacy_scope"))] == [(7, "someone-elses-row")]
+    assert db.row(one)[0] == "failed"
+
+
 # --- rule 4: which database a connection is on is asked on that connection, every time ---------------
 class Switching:
     """An engine whose connections go to database "a" or "b" in a given order; each names itself from a table of its own."""
@@ -550,6 +567,20 @@ def test_real_server_the_whole_cycle_as_a_plain_role(capsys, pg):
     code, out, _ = real(capsys, "write", url, LEGACY_SCOPE=ssm.calls[0]["Value"])
     assert code == 0 and "write: 0 ended, 2 already ended" in out
     silent(out, plain, counted, owned)
+
+
+@needs_docker
+def test_real_server_a_permanent_table_of_the_scopes_name_is_never_touched(capsys, pg):
+    db, url, sql = pg
+    one = db.add()
+    made = sql(PERMANENT + ";\ninsert into legacy_scope values (7, 'someone-elses-row');\ngrant all on legacy_scope to runrobin;\n", "testrobin")
+    assert made.returncode == 0, made.stderr
+    code, out, ssm = real(capsys, "capture", url)
+    for wanted in ("write: 1 ended", "write: 0 ended, 1 already ended"):
+        code, out, _ = real(capsys, "write", url, LEGACY_SCOPE=ssm.calls[0]["Value"])
+        assert code == 0 and wanted in out, out
+    assert sql("select n || '|' || id from public.legacy_scope", "testrobin").stdout.split() == ["7|someone-elses-row"]
+    assert db.row(one)[0] == "failed" and one not in sql("select id from public.legacy_scope", "testrobin").stdout
 
 
 @needs_docker
