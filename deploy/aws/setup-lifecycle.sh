@@ -32,19 +32,27 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
-# probe CMD...: prints the answer, or "missing" only when AWS says the thing does not exist; any other failed read
-# is "unreadable (<cause>)" and returns 1, never absence (the rule of setup-wake).
+# The service's own code for a failed call, read from the start of the first line with text and for the operation
+# that was asked, never looked for anywhere else in a message: a denial can name a caller, or quote an error, that
+# holds the word for "not found".
+error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular expression), $3 the operation
+  local first
+  first=$(grep -m 1 '[^[:space:]]' "$1") || return 1
+  [[ "$first" =~ ^(aws:\ \[ERROR\]:\ )?An\ error\ occurred\ \(($2)\)\ when\ calling\ the\ $3\ operation ]]
+}
+# probe OPERATION CMD...: prints the answer, or "missing" only when AWS says, for that operation, that the thing does
+# not exist; any other failed read is "unreadable (<cause>)" and returns 1, never absence (the rule of
+# setup-wake).
 probe() {
-  local out err
+  local op=$1 out err
+  shift
   if out=$("$@" 2>"$WORK/probe.err"); then echo "${out:-present}"; return 0; fi
+  if error_code_is "$WORK/probe.err" 'ResourceNotFoundException|NoSuchEntity|ParameterNotFound' "$op"; then echo missing; return 0; fi
   # The AWS CLI writes a blank line before its error: the first line with text.
   err=$(grep -m 1 '[^[:space:]]' "$WORK/probe.err" || true)
-  case "$err" in
-    *ResourceNotFoundException*|*NoSuchEntity*|*ParameterNotFound*) echo missing ;;
-    *) echo "unreadable (${err:-no answer})"; return 1 ;;
-  esac
+  echo "unreadable (${err:-no answer})"; return 1
 }
-# present CMD...: 0 when it exists, 1 when AWS says it does not; stops the script when it cannot be read.
+# present OPERATION CMD...: 0 when it exists, 1 when AWS says it does not; stops the script when it cannot be read.
 present() {
   local seen
   seen=$(probe "$@") || die "could not read whether it exists: $seen; nothing more was changed"
@@ -93,15 +101,15 @@ latest() {
 }
 
 if [ "$MODE" = status ]; then
-  echo "table:      $(probe aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text)"
-  echo "time to live: $(probe ttl | tr '\t' ' ')"
-  echo "function:   $(probe aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text)"
-  echo "schedule:   $(probe aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text)"
-  seen=$(probe aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" --query Parameter.Name --output text) \
+  echo "table:      $(probe DescribeTable aws dynamodb describe-table --table-name "$NAME" --region "$REGION" --query 'Table.TableStatus' --output text)"
+  echo "time to live: $(probe DescribeTimeToLive ttl | tr '\t' ' ')"
+  echo "function:   $(probe GetFunctionConfiguration aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query State --output text)"
+  echo "schedule:   $(probe DescribeRule aws events describe-rule --name "$NAME" --region "$REGION" --query State --output text)"
+  seen=$(probe GetParameter aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION" --query Parameter.Name --output text) \
     && [ "$seen" != missing ] && seen=present   # never the value: only that it exists
   echo "credential: $seen"
   echo "latest dry run:"
-  seen=$(probe latest) || { echo "  $seen"; exit 0; }
+  seen=$(probe GetItem latest) || { echo "  $seen"; exit 0; }
   case "$seen" in   # an empty answer (probe's "present") is no app item yet: the CLI prints nothing
     missing) echo "  (no table)" ;;
     present) echo "  (no dry run recorded yet)" ;;
@@ -111,16 +119,16 @@ if [ "$MODE" = status ]; then
 fi
 
 if [ "$MODE" = remove ]; then
-  if present aws events describe-rule --name "$NAME" --region "$REGION"; then
+  if present DescribeRule aws events describe-rule --name "$NAME" --region "$REGION"; then
     aws events remove-targets --rule "$NAME" --ids 1 --region "$REGION" >/dev/null
     aws events delete-rule --name "$NAME" --region "$REGION"
     echo "schedule removed"
   fi
-  if present aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+  if present GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION"; then
     aws lambda delete-function --function-name "$NAME" --region "$REGION"
     echo "function removed"
   fi
-  if present aws iam get-role --role-name "$NAME"; then
+  if present GetRole aws iam get-role --role-name "$NAME"; then
     aws iam delete-role-policy --role-name "$NAME" --policy-name "$NAME" 2>/dev/null || true
     aws iam delete-role --role-name "$NAME"
     echo "role removed"
@@ -141,7 +149,7 @@ if aws wafv2 get-logging-configuration --resource-arn "$ACL_ARN" --region "$EDGE
   tr '\t' '\n' < "$WORK/redacted.txt" | grep -qx x-testrobin-control \
     || die "the firewall's log does not redact x-testrobin-control: apply make setup-edge first"
   echo "its log redacts the header"
-elif grep -q WAFNonexistentItemException "$WORK/redacted.err"; then
+elif error_code_is "$WORK/redacted.err" WAFNonexistentItemException GetLoggingConfiguration; then
   echo "it keeps no log"
 else
   cat "$WORK/redacted.err" >&2
@@ -165,7 +173,7 @@ sys.exit(0 if header and whole == header else 1)' "$WORK/protection.json" 2>/dev
 echo "its data protection replaces the header in every detail"
 
 echo "### the controller's credential (${CREDENTIAL_PARAM}) ###"
-if present aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
+if present GetParameter aws ssm get-parameter --name "$CREDENTIAL_PARAM" --region "$REGION"; then
   echo "present, kept (the app holds it)"
 else  # put-parameter without --overwrite: an existing value is never replaced
   openssl rand -hex 32 | tr -d '\n' > "$WORK/credential"
@@ -176,7 +184,7 @@ else  # put-parameter without --overwrite: an existing value is never replaced
 fi
 
 echo "### the lifecycle table (${NAME}) ###"
-if present aws dynamodb describe-table --table-name "$NAME" --region "$REGION"; then
+if present DescribeTable aws dynamodb describe-table --table-name "$NAME" --region "$REGION"; then
   echo "present"
 else
   aws dynamodb create-table --table-name "$NAME" --billing-mode PAY_PER_REQUEST \
@@ -234,7 +242,7 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
-if present aws iam get-role --role-name "$NAME"; then
+if present GetRole aws iam get-role --role-name "$NAME"; then
   echo "present"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
@@ -306,7 +314,7 @@ aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/de
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
 SETTINGS=(--runtime python3.13 --handler reconciler.handler --role "$ROLE_ARN" --timeout 30 --memory-size 128
           --environment "file://${WORK}/env.json")
-if present aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+if present GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION"; then
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/reconciler.zip" \
     --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"

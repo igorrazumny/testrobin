@@ -64,8 +64,9 @@ elif cmd == "route53 change-resource-record-sets":
 elif cmd == "route53 wait": pass
 elif cmd == "route53 list-resource-record-sets": out(S["dns"] + ".")
 elif cmd == "ssm get-parameter":
-    if os.environ.get("FAKE_SSM_DENIED"): fail("An error occurred (AccessDeniedException) when calling the GetParameter operation")
-    if not S["origin_value"]: fail("ParameterNotFound")
+    # a refusal whose text names every word for "not there": only the code at its place counts (REQ-594)
+    if os.environ.get("FAKE_SSM_DENIED"): fail("An error occurred (AccessDeniedException) when calling the GetParameter operation: User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource ResourceNotFoundException-ParameterNotFound-InvalidPermission.NotFound")
+    if not S["origin_value"]: fail("aws: [ERROR]: An error occurred (ParameterNotFound) when calling the GetParameter operation: ")
     out(S["origin_value"] if "Value" in q else "/testrobin/EDGE_ORIGIN_SECRET")
 elif cmd == "ssm put-parameter":
     S["origin_value"] = open(arg("--value")[len("file://"):]).read().strip(); save()
@@ -114,7 +115,9 @@ elif cmd == "cloudfront get-distribution-config":
                   if b["PathPattern"] == "/_wake*"), None))
     else: out(S["dist"]["ref"] if "CallerReference" in q else S["dist"].get("etag", "E-TAG"))
 elif cmd == "lambda get-function-url-config":   # the wake function (REQ-594 step 3): not there unless a test sets it
-    if os.environ.get("FAKE_WAKE") == "fail": fail("An error occurred (AccessDeniedException) when calling the GetFunctionUrlConfig operation")
+    if os.environ.get("FAKE_WAKE") == "other":   # "not found", said of another operation than the one asked
+        fail("aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the AssumeRole operation: not this call's answer")
+    if os.environ.get("FAKE_WAKE") == "fail": fail("An error occurred (AccessDeniedException) when calling the GetFunctionUrlConfig operation: User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource ResourceNotFoundException-ParameterNotFound-InvalidPermission.NotFound")
     if not S.get("wake_url"): fail("An error occurred (ResourceNotFoundException) when calling the GetFunctionUrlConfig operation")
     out(S["wake_url"], S.get("wake_auth", "AWS_IAM")) if "AuthType" in q else out(S["wake_url"])
 elif cmd == "cloudfront list-origin-access-controls": out(S["oac"]["id"] if S.get("oac") else None)
@@ -167,8 +170,10 @@ elif cmd in ("ec2 authorize-security-group-ingress", "ec2 revoke-security-group-
     which = "pl443" if "--ip-permissions" in a else "world" + arg("--port")
     if on and os.environ.get("FAKE_FAIL") in ("authorize-" + which, "authorize-" + which.rstrip("0123456789")):
         fail("An error occurred (RulesPerSecurityGroupLimitExceeded) when calling the AuthorizeSecurityGroupIngress operation")
-    if on and S["sg"][which]: fail("An error occurred (InvalidPermission.Duplicate): the rule already exists")
-    if not on and not S["sg"][which]: fail("An error occurred (InvalidPermission.NotFound): the rule does not exist")
+    if not on and os.environ.get("FAKE_FAIL") == "revoke-" + which:
+        fail("aws: [ERROR]: An error occurred (UnauthorizedOperation) when calling the RevokeSecurityGroupIngress operation: User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource ResourceNotFoundException-ParameterNotFound-InvalidPermission.NotFound")
+    if on and S["sg"][which]: fail("aws: [ERROR]: An error occurred (InvalidPermission.Duplicate) when calling the AuthorizeSecurityGroupIngress operation: the rule already exists")
+    if not on and not S["sg"][which]: fail("aws: [ERROR]: An error occurred (InvalidPermission.NotFound) when calling the RevokeSecurityGroupIngress operation: The specified rule does not exist in this security group.")
     S["sg"][which] = on; save()
 elif cmd == "pricing-plan-manager list-subscriptions":
     p = S["plan"]
@@ -494,3 +499,14 @@ def test_the_way_back_waits_for_the_listener_change_too(tmp_path):
     assert r.returncode == 0, r.stderr
     s = _state(d)
     assert s["dns"] == ALB and s["default"] == "forward" and s["sg"]["world443"]
+
+
+@pytest.mark.parametrize("flow, refused, said", [(("--switch",), "revoke-world443", "could not remove world443"),
+                                                 (("--switch",), "revoke-world80", "could not remove world80")])
+def test_a_refused_removal_whose_text_names_not_found_is_not_taken_for_already_gone(tmp_path, flow, refused, said):
+    """REQ-594: only EC2's own code for "the rule is not there", read from its place for that operation, lets a removal
+    go on. The stand-in's refusal names a caller and a resource that hold that word."""
+    d = _world(tmp_path)
+    r = _run(d, *flow, FAKE_FAIL=refused)
+    assert r.returncode != 0 and said in r.stderr and "An error occurred (UnauthorizedOperation)" in r.stderr, r.stdout + r.stderr
+    assert _state(d)["sg"][refused[len("revoke-"):]] is True          # the rule is still there, and the script said so
