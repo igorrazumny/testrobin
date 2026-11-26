@@ -328,6 +328,16 @@ def test_only_the_deploys_own_note_is_a_snapshot_note(world, name, entry):
     assert "hold an entry that is not such a note" in world.refused()
 
 
+def test_the_barriers_note_is_the_one_the_deploy_writes():
+    """The producer and the consumer of the snapshot note hold the same sentence and the same form of name: the
+    deploy script's own put-parameter is read for both."""
+    deploy = (ROOT / "deploy/aws/deploy-fargate.sh").read_text()
+    assert deploy.count(f'--value "{barrier.NOTE}"') == 1
+    assert deploy.count('--name "${CUTOVER}/snapshots/$(date -u +%Y%m%dT%H%M%SZ)-$$" --type String --no-overwrite') == 1
+    assert 'CUTOVER="/${PROJECT}/cutover"' in deploy and barrier.SNAPSHOTS == f"/{barrier.PROJECT}/cutover/snapshots"
+    assert barrier.NOTE_NAME.fullmatch("20261126T142500Z-4711") and not barrier.NOTE_NAME.fullmatch("20261126T142500Z-")
+
+
 def test_a_task_with_one_container_on_another_image_is_an_old_task(world):
     world.tasks[arn(3)] = {"desired": "RUNNING", "last": "RUNNING", "group": "service:testrobin", "digests": [NEW, OLD]}
     assert "runs another image and is RUNNING" in world.refused() and f"/testrobin/cutover/old-tasks/{3:032x}" in world.params
