@@ -157,6 +157,14 @@ setup-database:
 setup-database-role:
 	bash deploy/aws/setup-database-role.sh $(ARGS)
 
+# REQ-481 clause 6 (build plan revision 6): the operator's step after the cutover deploy, part of its acceptance.
+# Rows of runs from before run ownership are ended once, after the barrier is proved (the release by its image
+# digest and commit, serving, every task from before stopped). ARGS=<the image's digest> (the deploy prints it);
+# ARGS="--check <digest>" proves the barrier and counts, changing nothing; ARGS=--prove-role rehearses the capture
+# role's rights with real calls, before the cutover; ARGS=--status only reads; ARGS=--cleanup after an interrupted run.
+end-legacy-runs:
+	python3 -I deploy/aws/end_legacy_runs.py $(ARGS)
+
 # REQ-594 phase 2 step 5 (the database plan, step 1): reads what is in TestRobin's database and around it, in one
 # disposable task with read-only sessions; writes nothing, removes what it made. ARGS=--cleanup after an interrupted run.
 db-inventory:
