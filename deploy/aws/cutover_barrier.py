@@ -10,14 +10,20 @@ Three things, each from the thing itself, in this order:
 2. It is serving. The service is active with exactly one deployment, its rollout completed, nothing pending, and at
    least one task of the service RUNNING that reports that digest for every container (read from the task, not from
    its definition). No running task is not a pass.
-3. Every old writer is known and ended. Every task of the cluster, in both desired states, is described. One that
-   is not stopped and reports another image is an old task: it is added to the record (one create-only parameter
-   per task under /testrobin/cutover/old-tasks/, which the deploy also writes) and the barrier is not proved. One
-   whose image cannot be read yet, or that ECS lists and cannot describe, is unknown: the barrier is not proved, and
-   nothing is added for it. Then every entry of the record needs STOPPED from ECS, or the sweep's rule for a task
-   ECS no longer knows (backend/run_owner.py: missing on MISSING_CHECKS askings over at least MISSING_SPAN_S
-   seconds). One absence is never an end. An empty record is not a pass either: the deploy that made the cutover
-   writes down what it replaced.
+3. Every old writer is known and ended. Every task of the cluster, in both desired states, is described, and so is
+   every task this step or the deploy ever wrote down, whether a listing still shows it or not: what was seen once
+   is never forgotten. There are two records, each one create-only parameter per
+   task. A task that is not stopped and reports another image is an old task: /testrobin/cutover/old-tasks/, which
+   the deploy also writes. A task whose image cannot be read yet, or that ECS lists and cannot describe, could be
+   one: /testrobin/cutover/seen-tasks/. Either refuses the barrier now. On a later run every old task needs STOPPED
+   from ECS, and every seen task needs to be stopped or to report the release's image for every container; a task
+   of either record that ECS no longer knows needs the sweep's rule (backend/run_owner.py: missing on
+   MISSING_CHECKS askings over at least MISSING_SPAN_S seconds). One absence is never an end.
+   The tasks of the service that run the release must be as many as the service says are running: one of them is
+   no proof about the others. And the deploy must have taken its snapshot: an old task written down, or its
+   note that it found none to write down (/testrobin/cutover/snapshots/); neither is no pass.
+With write=False (the step's --check) nothing is written down: such a run says what it would have recorded and
+proves nothing for a later one.
 Anything denied, partial, conflicting or unreadable raises Refused with what could not be proved; nothing here
 touches a row. Standard library only; it calls the aws and git commands, for which the tests put stand-ins.
 """
@@ -29,6 +35,8 @@ import time
 REGION = "us-east-2"
 PROJECT = "testrobin"
 RECORD = f"/{PROJECT}/cutover/old-tasks"
+SEEN = f"/{PROJECT}/cutover/seen-tasks"       # tasks that could not be judged when they were seen
+SNAPSHOTS = f"/{PROJECT}/cutover/snapshots"   # the deploy's notes that it looked, also when it found no task
 CLAUSE_6A = "ed7c58ecba726d0f5045c8db812c7861a12c4189"   # the merge of #505: main holds clause 6a from here on
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 COMMIT_TAG = re.compile(r"commit-([0-9a-f]{40})")
@@ -190,11 +198,10 @@ def judge(tasks, failures, digest):
         last = task["lastStatus"]
         if last == "STOPPED":
             continue
-        containers = task.get("containers")
-        digests = [c.get("imageDigest") if isinstance(c, dict) else None for c in containers] if isinstance(containers, list) else []
-        if not digests or not all(isinstance(d, str) and DIGEST.fullmatch(d) for d in digests):
+        ours = on_release(task, digest)
+        if ours is None:
             unknown.append((arn, f"its image cannot be read yet (last status {last})"))
-        elif all(d == digest for d in digests):
+        elif ours:
             serving += 1 if task.get("group") == f"service:{PROJECT}" and last == "RUNNING" else 0
         else:
             old.append((arn, last))
@@ -203,35 +210,54 @@ def judge(tasks, failures, digest):
 
 
 # --- the record of old tasks ---------------------------------------------------------------------------------------------------
-def record(account):
-    """The ARNs written down, each checked: a String whose value is a task of this cluster and whose name is that
-    task's id."""
-    answer = asked("the record of old tasks", "ssm", "get-parameters-by-path", "--path", RECORD)
+def record(account, path=RECORD):
+    """The ARNs written down under one path, each checked: a String whose value is a task of this cluster and whose
+    name is that task's id."""
+    answer = asked(f"the record {path}", "ssm", "get-parameters-by-path", "--path", path)
     entries = answer.get("Parameters")
     if not isinstance(entries, list) or answer.get("NextToken"):
-        raise Refused("the record of old tasks is not whole")
+        raise Refused(f"the record {path} is not whole")
     form, arns = task_form(account), []
     for entry in entries:
         value = entry.get("Value") if isinstance(entry, dict) else None
         found = form.fullmatch(value) if isinstance(value, str) else None
-        if not found or entry.get("Type") != "String" or entry.get("Name") != f"{RECORD}/{found.group(1)}":
-            raise Refused("the record of old tasks holds an entry that is not a task of this cluster under its own id")
+        if not found or entry.get("Type") != "String" or entry.get("Name") != f"{path}/{found.group(1)}":
+            raise Refused(f"the record {path} holds an entry that is not a task of this cluster under its own id")
         arns.append(value)
     return sorted(set(arns))
 
 
-def write_down(arn):
+def snapshots():
+    """How many notes the deploy left that it took its snapshot of the cluster's tasks."""
+    answer = asked("the deploy's snapshot notes", "ssm", "get-parameters-by-path", "--path", SNAPSHOTS)
+    entries = answer.get("Parameters")
+    if not isinstance(entries, list) or answer.get("NextToken"):
+        raise Refused("the deploy's snapshot notes are not whole")
+    return len(entries)
+
+
+def write_down(arn, path=RECORD):
     """One create, never a replacement; an entry already there is the same entry."""
-    rc, _, err = aws("ssm", "put-parameter", "--name", f"{RECORD}/{arn.rsplit('/', 1)[1]}", "--type", "String",
+    rc, _, err = aws("ssm", "put-parameter", "--name", f"{path}/{arn.rsplit('/', 1)[1]}", "--type", "String",
                      "--value", arn, "--no-overwrite", "--description",
-                     "REQ-481: a task from before the cutover; make end-legacy-runs proves it stopped")
+                     "REQ-481: a task seen at the cutover; make end-legacy-runs proves it stopped or on the release")
     if rc != 0 and code_of(err, "PutParameter") != "ParameterAlreadyExists":
-        raise Refused(f"an old task could not be written down ({first_line(err)})")
+        raise Refused(f"a task could not be written down ({first_line(err)})")
 
 
-def ended(arns, sleep=time.sleep, clock=time.monotonic):
-    """(how many ECS says are STOPPED, how many it no longer knows by the rule) for the written tasks, or Refused."""
-    pending, missing, stopped, gone = list(arns), {}, 0, 0
+def on_release(task, digest):
+    """True when every container of a described task reports the release's image; None when that cannot be read."""
+    containers = task.get("containers")
+    digests = [c.get("imageDigest") if isinstance(c, dict) else None for c in containers] if isinstance(containers, list) else []
+    if not digests or not all(isinstance(d, str) and DIGEST.fullmatch(d) for d in digests):
+        return None
+    return all(d == digest for d in digests)
+
+
+def ended(arns, sleep=time.sleep, clock=time.monotonic, seen=(), digest=None):
+    """(how many ECS says are STOPPED, how many it no longer knows by the rule, how many run the release) for the
+    written tasks, or Refused. Only a task of `seen` may count by running the release; an old task must have ended."""
+    pending, missing, stopped, gone, ours = list(arns), {}, 0, 0, 0
     for check in range(MISSING_CHECKS):
         if check:
             sleep(MISSING_SPAN_S / (MISSING_CHECKS - 1))
@@ -240,36 +266,52 @@ def ended(arns, sleep=time.sleep, clock=time.monotonic):
         for arn in list(pending):
             name = arn.rsplit("/", 1)[1]
             if arn in tasks:
-                if tasks[arn]["lastStatus"] != "STOPPED":
-                    raise Refused(f"an old task has not stopped (task {name}, last status {tasks[arn]['lastStatus']})")
-                stopped += 1
+                last = tasks[arn]["lastStatus"]
+                if last == "STOPPED":
+                    stopped += 1
+                elif arn in seen and on_release(tasks[arn], digest):
+                    ours += 1
+                elif arn in seen:
+                    raise Refused(f"a task seen earlier is neither stopped nor shown to run the release (task {name}, last status {last})")
+                else:
+                    raise Refused(f"an old task has not stopped (task {name}, last status {last})")
                 pending.remove(arn)
             elif failures[arn] != "MISSING":
-                raise Refused(f"ECS could not say whether an old task has stopped (task {name}: {failures[arn]})")
+                raise Refused(f"ECS could not say whether a written task has stopped (task {name}: {failures[arn]})")
             else:
-                seen = missing.setdefault(arn, [])
-                seen.append(now)
-                if len(seen) >= MISSING_CHECKS and seen[-1] - seen[0] >= MISSING_SPAN_S:
+                times = missing.setdefault(arn, [])
+                times.append(now)
+                if len(times) >= MISSING_CHECKS and times[-1] - times[0] >= MISSING_SPAN_S:
                     gone += 1
                     pending.remove(arn)
         if not pending:
-            return stopped, gone
-    raise Refused(f"{len(pending)} old task(s) ECS no longer knows were not confirmed gone over {MISSING_SPAN_S} s")
+            return stopped, gone, ours
+    raise Refused(f"{len(pending)} written task(s) ECS no longer knows were not confirmed gone over {MISSING_SPAN_S} s")
 
 
 # --- the whole barrier -----------------------------------------------------------------------------------------------------------
-def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monotonic):
+def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monotonic, write=True):
     """The barrier, in its order. Returns what was proved; raises Refused with what could not be."""
     commit = release(digest, root)
     say(f"the release: the image was built from commit {commit[:12]}, which holds clause 6a")
-    service()
+    running = service()["runningCount"]
     tasks, failures = cluster_tasks(account)
+    known, seen = record(account, RECORD), record(account, SEEN)
+    # what was written down is asked about by name, whether a listing still shows it or not
+    more, _ = described([arn for arn in known + seen if arn not in tasks and arn not in failures])
+    tasks.update(more)
     serving, old, unknown = judge(tasks, failures, digest)
-    known = record(account)
+    noted = "written down" if write else "NOT written down (this run only reads)"
     for arn, _ in old:
         if arn not in known:
-            write_down(arn)
-            say(f"written down: task {arn.rsplit('/', 1)[1]} runs another image and was not in the record")
+            if write:
+                write_down(arn, RECORD)
+            say(f"{noted}: task {arn.rsplit('/', 1)[1]} runs another image and was not in the record")
+    for arn, _ in unknown:
+        if arn not in seen and arn not in known:
+            if write:
+                write_down(arn, SEEN)
+            say(f"{noted}: task {arn.rsplit('/', 1)[1]} could not be judged; a later run asks about it by name")
     if old:
         raise Refused("; ".join(f"task {arn.rsplit('/', 1)[1]} runs another image and is {status}" for arn, status in old)
                       + ": every task from before the cutover must have stopped")
@@ -277,11 +319,15 @@ def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monoton
         raise Refused("; ".join(f"task {arn.rsplit('/', 1)[1]}: {why}" for arn, why in unknown) + ": run this again")
     if serving < 1:
         raise Refused("no task of the service is running the image")
-    say(f"it is serving: one completed deployment, {serving} task(s) of the service running the image, read from the tasks")
-    if not known:
-        raise Refused("no task from before the cutover was written down: the deploy that replaced the old release "
-                      f"writes them under {RECORD}/, and without them nothing proves that every old task has stopped")
-    stopped, gone = ended(known, sleep, clock)
-    say(f"every old task has ended: {stopped} stopped as ECS says, {gone} no longer known to ECS on {MISSING_CHECKS} "
-        f"askings over {MISSING_SPAN_S} s")
-    return {"commit": commit, "serving": serving, "stopped": stopped, "gone": gone}
+    if serving != running:
+        raise Refused(f"the service says {running} task(s) are running, and {serving} of its tasks were found running "
+                      "the image: the others are not accounted for; run this again")
+    say(f"it is serving: one completed deployment, all {serving} running task(s) of the service on the image, read from the tasks")
+    if not known and not snapshots():
+        raise Refused("the deploy that replaced the old release left no snapshot: no task written down under "
+                      f"{RECORD}/ and no note under {SNAPSHOTS}/ that it found none; without it nothing proves that every "
+                      "old task has stopped")
+    stopped, gone, ours = ended(known + [arn for arn in seen if arn not in known], sleep, clock, seen=set(seen) - set(known), digest=digest)
+    say(f"every written task is accounted for: {stopped} stopped as ECS says, {gone} no longer known to ECS on "
+        f"{MISSING_CHECKS} askings over {MISSING_SPAN_S} s, {ours} seen earlier and now running the release")
+    return {"commit": commit, "serving": serving, "stopped": stopped, "gone": gone, "on_release": ours}

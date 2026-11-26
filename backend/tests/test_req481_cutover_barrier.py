@@ -107,14 +107,17 @@ class World:
         self.slept.append(seconds)
         self.now += seconds
 
-    def prove(self, digest=NEW):
+    def prove(self, digest=NEW, **more):
         lines = []
-        return barrier.prove(ACCOUNT, digest, ROOT, say=lines.append, sleep=self.sleep, clock=lambda: self.now), lines
+        return barrier.prove(ACCOUNT, digest, ROOT, say=lines.append, sleep=self.sleep, clock=lambda: self.now, **more), lines
 
-    def refused(self, digest=NEW):
+    def refused(self, digest=NEW, **more):
         with pytest.raises(barrier.Refused) as refused:
-            self.prove(digest)
+            self.prove(digest, **more)
         return str(refused.value)
+
+    def seen(self):
+        return sorted(n for n in self.params if n.startswith("/testrobin/cutover/seen-tasks/"))
 
 
 @pytest.fixture
@@ -127,10 +130,11 @@ def world(monkeypatch):
 
 def test_the_barrier_is_proved_from_the_registry_the_tasks_and_the_record(world):
     proved, lines = world.prove()
-    assert proved == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0} and world.slept == []
+    assert proved == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 0} and world.slept == []
     assert lines[0] == f"the release: the image was built from commit {GOOD_COMMIT[:12]}, which holds clause 6a"
-    assert "it is serving: one completed deployment, 1 task(s) of the service running the image, read from the tasks" in lines
-    assert "every old task has ended: 1 stopped as ECS says, 0 no longer known to ECS on 3 askings over 180 s" in lines
+    assert "it is serving: one completed deployment, all 1 running task(s) of the service on the image, read from the tasks" in lines
+    assert ("every written task is accounted for: 1 stopped as ECS says, 0 no longer known to ECS on 3 askings over 180 s, "
+            "0 seen earlier and now running the release") in lines
     order = [" ".join(c[:2]) for c in world.calls]
     assert order[0] == "ecr describe-images" and "ssm put-parameter" not in order
     assert [c[c.index("--desired-status") + 1] for c in world.calls if c[:2] == ["ecs", "list-tasks"]] == ["RUNNING", "STOPPED"]
@@ -204,9 +208,80 @@ def test_a_task_on_another_image_that_is_not_stopped_is_written_down_and_refuses
     ({"desired": "RUNNING", "last": "RUNNING", "group": "x", "digests": [NEW, None]}, "its image cannot be read yet"),
     ({"desired": "RUNNING", "last": None, "reason": "MISSING"}, "ECS lists it and cannot describe it (MISSING)"),
 ])
-def test_a_task_that_cannot_be_judged_refuses_and_is_not_written_down(world, task, why):
+def test_a_task_that_cannot_be_judged_refuses_and_is_remembered_apart_from_the_old_tasks(world, task, why):
     world.tasks[arn(3)] = task
-    assert why in world.refused() and len(world.params) == 1 and "run this again" in world.refused()
+    assert why in world.refused() and "run this again" in world.refused()
+    assert world.seen() == [f"/testrobin/cutover/seen-tasks/{3:032x}"]            # not among the old tasks: it may be the release's
+    assert f"/testrobin/cutover/old-tasks/{3:032x}" not in world.params
+
+
+def test_a_task_seen_once_is_asked_about_by_name_when_no_listing_shows_it_any_more(world):
+    """Seen being started, refused; then running the old image and in no listing."""
+    world.tasks[arn(3)] = {"desired": "RUNNING", "last": "PROVISIONING", "group": "service:testrobin", "digests": [None]}
+    assert "its image cannot be read yet" in world.refused()
+    world.tasks[arn(3)] = {"desired": "in no listing", "last": "RUNNING", "group": "service:testrobin", "digests": [OLD]}
+    why = world.refused()
+    assert f"task {3:032x} runs another image and is RUNNING" in why
+    assert f"/testrobin/cutover/old-tasks/{3:032x}" in world.params               # now known as an old task, for good
+    world.tasks[arn(3)]["last"] = "STOPPED"
+    assert world.prove()[0]["stopped"] == 2
+
+
+@pytest.mark.parametrize("later, counts", [
+    ({"desired": "RUNNING", "last": "RUNNING", "group": "family:something", "digests": [NEW]}, {"stopped": 1, "gone": 0, "on_release": 1}),
+    ({"desired": "STOPPED", "last": "STOPPED", "group": "x", "digests": [None]}, {"stopped": 2, "gone": 0, "on_release": 0}),
+    (None, {"stopped": 1, "gone": 1, "on_release": 0}),
+])
+def test_a_seen_task_is_settled_by_the_releases_image_by_stopped_or_by_the_rule_for_a_task_ecs_forgot(world, later, counts):
+    world.tasks[arn(3)] = {"desired": "RUNNING", "last": "PENDING", "group": "x", "digests": []}
+    world.refused()
+    world.tasks[arn(3)] = later
+    proved = world.prove()[0]
+    assert {k: proved[k] for k in counts} == counts and world.seen() == [f"/testrobin/cutover/seen-tasks/{3:032x}"]
+
+
+def test_a_seen_task_counts_only_by_what_it_reports_when_it_is_asked_again(world):
+    world.tasks[arn(3)] = {"desired": "RUNNING", "last": "PENDING", "group": "x", "digests": []}
+    world.refused()
+    world.tasks[arn(3)] = {"desired": "RUNNING", "last": "RUNNING", "group": "x", "digests": [NEW]}
+    world.later = {world.describes + 2: {arn(3): {"desired": "RUNNING", "last": "RUNNING", "group": "x", "digests": [OLD]}}}   # another image by the last asking
+    assert f"a task seen earlier is neither stopped nor shown to run the release (task {3:032x}, last status RUNNING)" in world.refused()
+
+
+def test_a_seen_task_that_still_cannot_be_judged_keeps_refusing(world):
+    world.tasks[arn(3)] = {"desired": "RUNNING", "last": "PENDING", "group": "x", "digests": []}
+    world.refused()
+    world.tasks[arn(3)] = {"desired": "in no listing", "last": "ACTIVATING", "group": "x", "digests": [None]}
+    assert "its image cannot be read yet (last status ACTIVATING)" in world.refused()
+
+
+def test_one_task_on_the_image_is_no_proof_about_the_others_the_service_says_are_running(world):
+    """Regression case."""
+    world.service.update(desiredCount=2, runningCount=2)
+    assert "the service says 2 task(s) are running, and 1 of its tasks were found running the image" in world.refused()
+    world.tasks[arn(5)] = world.task("RUNNING", "RUNNING", NEW)
+    assert world.prove()[0]["serving"] == 2
+
+
+def test_a_run_that_only_reads_writes_nothing_down_and_says_so(world):
+    """The step's --check."""
+    world.tasks[arn(3)] = world.task("RUNNING", "RUNNING", OLD)
+    world.tasks[arn(4)] = {"desired": "RUNNING", "last": "PENDING", "group": "x", "digests": []}
+    before = dict(world.params)
+    with pytest.raises(barrier.Refused):
+        lines = []
+        barrier.prove(ACCOUNT, NEW, ROOT, say=lines.append, sleep=world.sleep, clock=lambda: world.now, write=False)
+    assert world.params == before and not [c for c in world.calls if c[:2] == ["ssm", "put-parameter"]]
+    assert len([line for line in lines if line.startswith("NOT written down (this run only reads): task")]) == 2
+
+
+def test_no_old_task_is_a_pass_only_with_the_deploys_note_that_it_found_none(world):
+    """An empty snapshot is told from no snapshot."""
+    world.params.clear()
+    world.tasks.pop(arn(1))
+    assert "the deploy that replaced the old release left no snapshot" in world.refused()
+    world.params["/testrobin/cutover/snapshots/20261126T120000Z-1"] = {"Value": "0 tasks not stopped", "Type": "String"}
+    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 0, "gone": 0, "on_release": 0}
 
 
 def test_a_task_with_one_container_on_another_image_is_an_old_task(world):
@@ -220,9 +295,9 @@ def test_a_task_with_one_container_on_another_image_is_an_old_task(world):
     (lambda w: w.fail.update({"ecs list-tasks": (0, json.dumps({"taskArns": [arn(2).replace("testrobin/", "other/")]}), "")}), "not a task of this cluster"),
     (lambda w: w.fail.update({"ecs describe-tasks": said("AccessDeniedException", "DescribeTasks")}), "the tasks could not be read"),
     (lambda w: w.tasks.update({arn(3): {"desired": "RUNNING", "last": None, "reason": "SILENT"}}), "gave no clear answer about 1 task(s)"),
-    (lambda w: w.fail.update({"ssm get-parameters-by-path": said("AccessDeniedException", "GetParametersByPath")}), "the record of old tasks could not be read"),
-    (lambda w: w.fail.update({"ssm get-parameters-by-path": (0, json.dumps({"Parameters": [], "NextToken": "more"}), "")}), "the record of old tasks is not whole"),
-    (lambda w: w.params.clear(), "no task from before the cutover was written down"),
+    (lambda w: w.fail.update({"ssm get-parameters-by-path": said("AccessDeniedException", "GetParametersByPath")}), "the record /testrobin/cutover/old-tasks could not be read"),
+    (lambda w: w.fail.update({"ssm get-parameters-by-path": (0, json.dumps({"Parameters": [], "NextToken": "more"}), "")}), "the record /testrobin/cutover/old-tasks is not whole"),
+    (lambda w: w.params.clear(), "the deploy that replaced the old release left no snapshot"),
     (lambda w: w.write(arn(1), Type="SecureString"), "holds an entry that is not a task of this cluster under its own id"),
     (lambda w: w.params.update({"/testrobin/cutover/old-tasks/elsewhere": {"Value": arn(1), "Type": "String"}}), "holds an entry that is not a task"),
     (lambda w: w.params.update({f"/testrobin/cutover/old-tasks/{9:032x}": {"Value": "arn:aws:ecs:us-east-2:999999999999:task/testrobin/" + f"{9:032x}", "Type": "String"}}), "holds an entry that is not a task"),
@@ -235,7 +310,7 @@ def test_what_is_denied_partial_or_unreadable_proves_nothing(world, bend, why):
 def test_an_old_task_that_cannot_be_written_down_is_said_and_a_denial_is_not_taken_for_already_there(world):
     world.tasks[arn(3)] = world.task("RUNNING", "RUNNING", OLD)
     world.fail["ssm put-parameter"] = said("AccessDeniedException", "PutParameter", "user/ParameterAlreadyExists; An error occurred (ParameterAlreadyExists) when calling the PutParameter operation")
-    assert "an old task could not be written down (aws: [ERROR]: An error occurred (AccessDeniedException)" in world.refused()
+    assert "a task could not be written down (aws: [ERROR]: An error occurred (AccessDeniedException)" in world.refused()
     world.fail.clear()
     world.write(arn(3))                                   # already there: the same entry, no second write
     assert "runs another image and is RUNNING" in world.refused()
@@ -251,31 +326,31 @@ def test_a_task_ecs_no_longer_knows_is_gone_only_after_three_askings_over_three_
     world.tasks[arn(1)] = None
     proved, lines = world.prove()
     assert proved["stopped"] == 0 and proved["gone"] == 1 and world.slept == [90.0, 90.0]
-    assert "every old task has ended: 0 stopped as ECS says, 1 no longer known to ECS on 3 askings over 180 s" in lines
+    assert "0 stopped as ECS says, 1 no longer known to ECS on 3 askings over 180 s" in " ".join(lines)
 
 
 def test_one_absence_is_never_an_end(world):
     world.tasks[arn(1)] = None
-    world.later = {3: {arn(1): world.task("STOPPED", "RUNNING", OLD)}}   # it drops out of an answer while it lives
+    world.later = {4: {arn(1): world.task("STOPPED", "RUNNING", OLD)}}   # it drops out of two answers while it lives
     assert f"an old task has not stopped (task {1:032x}, last status RUNNING)" in world.refused()
 
 
 def test_a_task_missing_once_and_then_stopped_is_stopped(world):
     world.tasks[arn(1)] = None
-    world.later = {3: {arn(1): world.task("STOPPED", "STOPPED", OLD)}}
-    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0} and world.slept == [90.0]
+    world.later = {4: {arn(1): world.task("STOPPED", "STOPPED", OLD)}}   # missing by name and on the first asking, then stopped
+    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 0} and world.slept == [90.0]
 
 
 def test_askings_that_do_not_span_the_time_confirm_nothing(world):
     world.tasks[arn(1)] = None
     world.sleep = lambda seconds: world.slept.append(seconds)             # a clock that does not move
-    assert "1 old task(s) ECS no longer knows were not confirmed gone over 180 s" in world.refused()
+    assert "1 written task(s) ECS no longer knows were not confirmed gone over 180 s" in world.refused()
     assert world.slept == [90.0, 90.0]
 
 
 def test_a_failure_other_than_missing_is_unknown(world):
     world.tasks[arn(1)] = {"desired": "no listing shows it", "last": None, "reason": "ACCESS_DENIED"}
-    assert f"ECS could not say whether an old task has stopped (task {1:032x}: ACCESS_DENIED)" in world.refused()
+    assert f"ECS could not say whether a written task has stopped (task {1:032x}: ACCESS_DENIED)" in world.refused()
 
 
 def test_an_errors_code_is_read_from_its_place_and_for_the_operation_asked():
