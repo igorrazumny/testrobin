@@ -66,9 +66,14 @@ elif cmd == "route53 list-resource-record-sets": out(S["dns"] + ".")
 elif cmd == "ssm get-parameter":
     # a refusal whose text names every word for "not there": only the code at its place counts (REQ-594)
     if os.environ.get("FAKE_SSM_DENIED"): fail("An error occurred (AccessDeniedException) when calling the GetParameter operation: User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource ResourceNotFoundException-ParameterNotFound-InvalidPermission.NotFound")
+    if os.environ.get("FAKE_SSM_UNDECRYPTABLE"): fail("An error occurred (InvalidKeyId) when calling the GetParameter operation: the key for ParameterNotFound is disabled")
     if not S["origin_value"]: fail("aws: [ERROR]: An error occurred (ParameterNotFound) when calling the GetParameter operation: ")
     out(S["origin_value"] if "Value" in q else "/testrobin/EDGE_ORIGIN_SECRET")
 elif cmd == "ssm put-parameter":
+    if os.environ.get("FAKE_SSM_PUT_DENIED"): fail("An error occurred (AccessDeniedException) when calling the PutParameter operation: ParameterAlreadyExists is not for you")
+    if os.environ.get("FAKE_SSM_RACE"): S["origin_value"] = "a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75"; save()   # someone else created it meanwhile
+    if S["origin_value"] and "--overwrite" not in a:   # SSM replaces a parameter only when asked to
+        fail("An error occurred (ParameterAlreadyExists) when calling the PutParameter operation: The parameter already exists. To overwrite this value, set the overwrite option in the request to true.")
     S["origin_value"] = open(arg("--value")[len("file://"):]).read().strip(); save()
 elif cmd == "wafv2 list-web-acls":
     acl = S["acl"]; out(acl["id"], acl["arn"], acl["token"]) if acl else out(None)
@@ -510,3 +515,48 @@ def test_a_refused_removal_whose_text_names_not_found_is_not_taken_for_already_g
     r = _run(d, *flow, FAKE_FAIL=refused)
     assert r.returncode != 0 and said in r.stderr and "An error occurred (UnauthorizedOperation)" in r.stderr, r.stdout + r.stderr
     assert _state(d)["sg"][refused[len("revoke-"):]] is True          # the rule is still there, and the script said so
+
+
+# --- REQ-594: the origin secret is created only when SSM says there is none ---------------
+
+@pytest.mark.parametrize("env, said", [
+    (dict(FAKE_SSM_DENIED="1"), "the origin secret could not be read (An error occurred (AccessDeniedException)"),
+    (dict(FAKE_FAIL_ONCE="ssm get-parameter"), "the origin secret could not be read (An error occurred (ThrottlingException)"),
+    (dict(FAKE_SSM_UNDECRYPTABLE="1"), "the origin secret could not be read (An error occurred (InvalidKeyId)"),
+])
+@pytest.mark.parametrize("stored", [None, "the-value-already-stored"])
+def test_a_failed_read_of_the_origin_secret_creates_nothing(tmp_path, env, said, stored):
+    """A refusal, throttling or a failed decryption is not "there is none": no value is made, no create is tried and
+    nothing after it is built, whether a value is stored or not."""
+    d = _world(tmp_path)
+    s = _state(d); s["origin_value"] = stored; (d / "state.json").write_text(json.dumps(s))
+    r = _run(d, **env)
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr
+    calls = _calls(d)
+    assert not [c for c in calls if c[1:3] == ["ssm", "put-parameter"]] and not [c for c in calls if c[1] in ("wafv2", "cloudfront") and c[2].split("-")[0] in ("create", "update", "put", "tag", "delete")]
+    assert _state(d)["origin_value"] == stored and _state(d)["acl"] is None and _state(d)["dist"] is None
+
+
+def test_the_origin_secret_is_created_without_overwriting_and_read_back(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    puts = [c for c in _calls(d) if c[1:3] == ["ssm", "put-parameter"]]
+    assert len(puts) == 1 and "--no-overwrite" in puts[0] and "--overwrite" not in puts[0]
+    reads = [c for c in _calls(d) if c[1:3] == ["ssm", "get-parameter"] and "--with-decryption" in c]
+    assert len(reads) == 2 and _state(d)["origin_value"] == SECRET
+
+
+def test_another_creators_origin_secret_is_the_one_used(tmp_path):
+    """The create loses to another creator: the stored value is used everywhere, never the one made here."""
+    d = _world(tmp_path)
+    r = _run(d, FAKE_SSM_RACE="1")
+    s = _state(d)
+    assert r.returncode == 0 and s["origin_value"] == "a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75"
+    assert SECRET not in json.dumps(s) and "a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75a0077e75" in json.dumps(s["dist"])
+
+
+def test_a_refused_create_of_the_origin_secret_stops_the_setup(tmp_path):
+    d = _world(tmp_path)
+    r = _run(d, FAKE_SSM_PUT_DENIED="1")
+    assert r.returncode != 0 and "the origin secret could not be created (An error occurred (AccessDeniedException)" in r.stderr
+    assert _state(d)["origin_value"] is None and _state(d)["acl"] is None and _state(d)["dist"] is None
