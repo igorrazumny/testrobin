@@ -104,6 +104,8 @@ class Cloud(World):
             return (0, "", "") if self.params.pop(after("--name"), None) else said("ParameterNotFound", "DeleteParameter")
         if cmd == "ssm put-parameter" and after("--name") == MARKER:
             self.calls.append(args)
+            if "the marker's write" in self.fail:
+                return self.fail["the marker's write"]
             if MARKER in self.params:
                 return said("ParameterAlreadyExists", "PutParameter")
             self.params[MARKER] = {"Value": after("--value"), "Type": after("--type")}
@@ -410,7 +412,7 @@ def test_a_write_that_did_not_end_every_row_leaves_the_cutover_open_and_the_next
 
 def test_a_marker_that_cannot_be_written_is_said_and_the_next_run_writes_it_without_ending_anything_twice(capsys, cloud):
     one = cloud.db.add()
-    cloud.fail["ssm put-parameter"] = said("AccessDeniedException", "PutParameter", "user/ParameterAlreadyExists")
+    cloud.fail["the marker's write"] = said("AccessDeniedException", "PutParameter", "user/ParameterAlreadyExists")
     code, out = go(capsys, cloud, NEW)
     assert code == 1 and "the rows are ended and read back, and the marker" in out and rows(cloud, one) == [("failed", None)]
     first = cloud.db.row(one)
@@ -463,12 +465,43 @@ def test_a_start_whose_answer_is_lost_keeps_everything_for_the_cleanup(capsys, c
     assert code == 0 and f"{family}: removed (checked)" in out and cloud.definitions == {} and cloud.logs == {} and cloud.roles == {}
 
 
+def test_the_rehearsal_keeps_its_role_and_parameter_when_its_tasks_start_was_not_confirmed(capsys, cloud):
+    """Regression case."""
+    cloud.lose_start, cloud.never_stops, cloud.unlisted = True, True, True
+    code, out = go(capsys, cloud, "--prove-role")
+    assert code == 1 and "the proof's task is not known ended" in out and "are KEPT" in out
+    assert script.PROOF_ROLE in cloud.roles and kept(cloud, "proof")[1:] == ("ACTIVE", True)
+    assert not [c for c in cloud.calls if c[:2] == ["iam", "delete-role"]] and "removed the proof's parameter and role" not in out
+
+
+def test_the_cleanup_remembers_a_running_task_it_has_seen_when_later_listings_omit_it(capsys, cloud):
+    """Seen running by the first look, then empty listings."""
+    cloud.db.add()
+    cloud.never_stops = True
+    assert go(capsys, cloud, NEW)[0] == 1                      # leaves a running capture task, its definition, log and role
+    family = kept(cloud, "capture")[0]
+    real, looks = cloud.aws, []
+
+    def then_empty(*args):                                      # the family's listings show the task once per state, then nothing
+        if args[:2] == ("ecs", "list-tasks") and "--family" in args:
+            looks.append(args)
+            if len(looks) > 2:
+                return 0, json.dumps({"taskArns": []}), ""
+        return real(*args)
+    cloud.aws = then_empty
+    script.barrier.aws = lambda *a: then_empty(*a)
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and f"LEFT BEHIND by {family}: tasks not seen stopped" in out and "are KEPT" in out
+    assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and script.ROLE in cloud.roles and len(looks) > 2
+
+
 def test_the_cleanup_does_not_take_a_listing_without_its_list_for_no_task(capsys, cloud):
     cloud.definitions["testrobin-legacy-capture-x"] = {"definition": {}, "status": "ACTIVE"}
     cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}
     cloud.fail["ecs list-tasks"] = (0, json.dumps({"somethingElse": []}), "")
     code, out = go(capsys, cloud, "--cleanup")
-    assert code == 1 and "tasks (unreadable)" in out and "testrobin-legacy-capture-x" in cloud.definitions and script.ROLE in cloud.roles
+    assert code == 1 and "LEFT BEHIND by testrobin-legacy-capture-x: its tasks could not be read" in out
+    assert "testrobin-legacy-capture-x" in cloud.definitions and script.ROLE in cloud.roles
 
 
 def test_check_writes_nothing_down_even_when_it_meets_an_old_task(capsys, cloud):

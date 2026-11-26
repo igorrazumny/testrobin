@@ -130,14 +130,18 @@ def world(monkeypatch):
 
 def test_the_barrier_is_proved_from_the_registry_the_tasks_and_the_record(world):
     proved, lines = world.prove()
-    assert proved == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 0} and world.slept == []
+    assert proved == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 1} and world.slept == []
     assert lines[0] == f"the release: the image was built from commit {GOOD_COMMIT[:12]}, which holds clause 6a"
     assert "it is serving: one completed deployment, all 1 running task(s) of the service on the image, read from the tasks" in lines
     assert ("every written task is accounted for: 1 stopped as ECS says, 0 no longer known to ECS on 3 askings over 180 s, "
-            "0 seen earlier and now running the release") in lines
+            "1 seen earlier and now running the release") in lines
     order = [" ".join(c[:2]) for c in world.calls]
-    assert order[0] == "ecr describe-images" and "ssm put-parameter" not in order
-    assert [c[c.index("--desired-status") + 1] for c in world.calls if c[:2] == ["ecs", "list-tasks"]] == ["RUNNING", "STOPPED"]
+    assert order[0] == "ecr describe-images"
+    # the one task the listings showed that was in no record is written down as seen, before it is described
+    written = [c[c.index("--name") + 1] for c in world.calls if c[:2] == ["ssm", "put-parameter"]]
+    assert written == [f"/testrobin/cutover/seen-tasks/{2:032x}"] and order.index("ssm put-parameter") < order.index("ecs describe-tasks")
+    assert world.prove()[0]["on_release"] == 1 and len([c for c in world.calls if c[:2] == ["ssm", "put-parameter"]]) == 1   # once
+    assert [c[c.index("--desired-status") + 1] for c in world.calls if c[:2] == ["ecs", "list-tasks"]][:2] == ["RUNNING", "STOPPED"]
 
 
 def test_the_rule_for_a_task_ecs_no_longer_knows_is_the_sweeps():
@@ -197,7 +201,8 @@ def test_a_task_on_another_image_that_is_not_stopped_is_written_down_and_refuses
     why = world.refused()
     assert f"task {3:032x} runs another image and is RUNNING" in why and f"task {4:032x} runs another image and is DEACTIVATING" in why
     assert world.params[f"/testrobin/cutover/old-tasks/{3:032x}"] == {"Value": arn(3), "Type": "String"}
-    assert f"/testrobin/cutover/old-tasks/{4:032x}" in world.params and len(world.params) == 3
+    assert f"/testrobin/cutover/old-tasks/{4:032x}" in world.params
+    assert len([n for n in world.params if "/old-tasks/" in n]) == 3
     world.tasks[arn(3)]["last"] = world.tasks[arn(4)]["last"] = "STOPPED"     # they stop: the next run proves all three
     assert world.prove()[0]["stopped"] == 3
 
@@ -211,7 +216,7 @@ def test_a_task_on_another_image_that_is_not_stopped_is_written_down_and_refuses
 def test_a_task_that_cannot_be_judged_refuses_and_is_remembered_apart_from_the_old_tasks(world, task, why):
     world.tasks[arn(3)] = task
     assert why in world.refused() and "run this again" in world.refused()
-    assert world.seen() == [f"/testrobin/cutover/seen-tasks/{3:032x}"]            # not among the old tasks: it may be the release's
+    assert f"/testrobin/cutover/seen-tasks/{3:032x}" in world.seen()              # not among the old tasks: it may be the release's
     assert f"/testrobin/cutover/old-tasks/{3:032x}" not in world.params
 
 
@@ -228,16 +233,36 @@ def test_a_task_seen_once_is_asked_about_by_name_when_no_listing_shows_it_any_mo
 
 
 @pytest.mark.parametrize("later, counts", [
-    ({"desired": "RUNNING", "last": "RUNNING", "group": "family:something", "digests": [NEW]}, {"stopped": 1, "gone": 0, "on_release": 1}),
-    ({"desired": "STOPPED", "last": "STOPPED", "group": "x", "digests": [None]}, {"stopped": 2, "gone": 0, "on_release": 0}),
-    (None, {"stopped": 1, "gone": 1, "on_release": 0}),
+    ({"desired": "RUNNING", "last": "RUNNING", "group": "family:something", "digests": [NEW]}, {"stopped": 1, "gone": 0, "on_release": 2}),
+    ({"desired": "STOPPED", "last": "STOPPED", "group": "x", "digests": [None]}, {"stopped": 2, "gone": 0, "on_release": 1}),
+    (None, {"stopped": 1, "gone": 1, "on_release": 1}),      # (the service's own task is the one on the release in each case)
 ])
 def test_a_seen_task_is_settled_by_the_releases_image_by_stopped_or_by_the_rule_for_a_task_ecs_forgot(world, later, counts):
     world.tasks[arn(3)] = {"desired": "RUNNING", "last": "PENDING", "group": "x", "digests": []}
     world.refused()
     world.tasks[arn(3)] = later
     proved = world.prove()[0]
-    assert {k: proved[k] for k in counts} == counts and world.seen() == [f"/testrobin/cutover/seen-tasks/{3:032x}"]
+    assert {k: proved[k] for k in counts} == counts and f"/testrobin/cutover/seen-tasks/{3:032x}" in world.seen()
+
+
+@pytest.mark.parametrize("failing", ["ecs describe-tasks", "the STOPPED listing"])
+def test_a_task_a_listing_showed_is_written_down_although_a_later_read_fails(world, failing):
+    """Listed, then the next read fails; on the retry no listing shows it."""
+    world.tasks[arn(3)] = world.task("RUNNING", "RUNNING", OLD)
+    if failing == "ecs describe-tasks":
+        world.fail[failing] = said("ServerException", "DescribeTasks")
+    else:
+        real = world.aws
+        world.aws = lambda *a: said("ServerException", "ListTasks") if a[:2] == ("ecs", "list-tasks") and "STOPPED" in a else real(*a)
+        barrier.aws = world.aws
+    assert "could not be read" in world.refused()
+    assert f"/testrobin/cutover/seen-tasks/{3:032x}" in world.seen()          # known before the read that failed
+    world.fail.clear()
+    if failing != "ecs describe-tasks":
+        barrier.aws = real
+        world.aws = real
+    world.tasks[arn(3)] = {"desired": "in no listing", "last": "RUNNING", "group": "x", "digests": [OLD]}
+    assert f"task {3:032x} runs another image and is RUNNING" in world.refused()
 
 
 def test_a_seen_task_counts_only_by_what_it_reports_when_it_is_asked_again(world):
@@ -272,7 +297,8 @@ def test_a_run_that_only_reads_writes_nothing_down_and_says_so(world):
         lines = []
         barrier.prove(ACCOUNT, NEW, ROOT, say=lines.append, sleep=world.sleep, clock=lambda: world.now, write=False)
     assert world.params == before and not [c for c in world.calls if c[:2] == ["ssm", "put-parameter"]]
-    assert len([line for line in lines if line.startswith("NOT written down (this run only reads): task")]) == 2
+    said = [line for line in lines if line.startswith("NOT written down (this run only reads): task")]
+    assert len(said) == 4 and len([line for line in said if "was listed and is in no record yet" in line]) == 3
 
 
 def test_no_old_task_is_a_pass_only_with_the_deploys_note_that_it_found_none(world):
@@ -281,12 +307,14 @@ def test_no_old_task_is_a_pass_only_with_the_deploys_note_that_it_found_none(wor
     world.tasks.pop(arn(1))
     assert "the deploy that replaced the old release left no snapshot" in world.refused()
     world.params["/testrobin/cutover/snapshots/20261126T120000Z-1"] = {"Value": "0 tasks not stopped", "Type": "String"}
-    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 0, "gone": 0, "on_release": 0}
+    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 0, "gone": 0, "on_release": 1}
+    world.params["/testrobin/cutover/snapshots/odd"] = {"Value": "", "Type": "String"}
+    assert "hold an entry that is not such a note" in world.refused()
 
 
 def test_a_task_with_one_container_on_another_image_is_an_old_task(world):
     world.tasks[arn(3)] = {"desired": "RUNNING", "last": "RUNNING", "group": "service:testrobin", "digests": [NEW, OLD]}
-    assert "runs another image and is RUNNING" in world.refused() and len(world.params) == 2
+    assert "runs another image and is RUNNING" in world.refused() and f"/testrobin/cutover/old-tasks/{3:032x}" in world.params
 
 
 @pytest.mark.parametrize("bend, why", [
@@ -338,7 +366,7 @@ def test_one_absence_is_never_an_end(world):
 def test_a_task_missing_once_and_then_stopped_is_stopped(world):
     world.tasks[arn(1)] = None
     world.later = {4: {arn(1): world.task("STOPPED", "STOPPED", OLD)}}   # missing by name and on the first asking, then stopped
-    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 0} and world.slept == [90.0]
+    assert world.prove()[0] == {"commit": GOOD_COMMIT, "serving": 1, "stopped": 1, "gone": 0, "on_release": 1} and world.slept == [90.0]
 
 
 def test_askings_that_do_not_span_the_time_confirm_nothing(world):

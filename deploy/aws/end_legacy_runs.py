@@ -250,12 +250,13 @@ def remove(account, family, stop, known=(), pause=time.sleep, settle=False):
     known ones, each described. `stop` stops them first (this run's own). `settle`: a run of which no task is known
     and none is listed is given the time of the rule for a task ECS does not show (three askings over
     MISSING_SPAN_S) before that counts as no task. True only when it was removed."""
-    asked_empty = 0
+    asked_empty, known = 0, list(known)
     for _ in range(LIMIT):
         try:
             tasks, failures = family_tasks(account, family, known)
         except Refused:
             return False
+        known = sorted(set(known) | set(tasks) | set(failures))   # a task seen in any poll stays known in the next
         if settle and not tasks and not failures:
             asked_empty += 1
             if asked_empty < barrier.MISSING_CHECKS:
@@ -285,7 +286,7 @@ def remove(account, family, stop, known=(), pause=time.sleep, settle=False):
     return True
 
 
-def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=time.sleep):
+def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=time.sleep, state=None):
     """One task from start to its removal: (the container's exit code, its log's lines). The definition holds the
     program's text, plain settings and the names of parameters; never a value of one. What the run made is removed
     only after its task, known by its own ARN, is seen STOPPED; when the start's answer was lost, the task may be
@@ -310,6 +311,8 @@ def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=ti
         definition["taskRoleArn"] = role_arn
     say(f"### the task {family} ###")
     asked_to_start, started = False, None
+    state = {} if state is None else state
+    state["settled"] = False   # true only once this run's task is known ended and what it made is removed
     try:
         must("making the task's log", "logs", "create-log-group", "--log-group-name", f"/ecs/{family}")
         td = must("registering the task definition", "ecs", "register-task-definition", "--cli-input-json", json.dumps(definition),
@@ -355,6 +358,7 @@ def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=ti
             known = [started] if started else []
             remove(account, family, stop=True, known=known, pause=pause)
             left = left_of(account, family, known)
+            state["settled"] = not left
             say(f"LEFT BEHIND by {family}: {'; '.join(left)}; remove it with: make end-legacy-runs ARGS=--cleanup" if left
                 else "removed what the task made in ECS and the logs (checked): its task stopped, no log, no task definition left")
 
@@ -457,17 +461,22 @@ def prove_role(pause=time.sleep):
     account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
     name = f"/{PROJECT}/cutover/proof-{datetime.datetime.now(datetime.timezone.utc):%Y%m%dT%H%M%SZ}-{random.randrange(10**6)}"
     say(f"### the rehearsal: a role of the capture role's policy, for {name} ###")
+    state, gone = {"settled": True}, False   # until a task is asked for, there is none that could still use the role
     try:
         role_arn = ensure_role(account, PROOF_ROLE, param_arn(account, name), pause)
-        code, lines = run_task(account, "proof", CLI_IMAGE, ["sh", "-c"], PROOF, {"P": name, "AWS_DEFAULT_REGION": REGION}, {}, role_arn, pause)
+        code, lines = run_task(account, "proof", CLI_IMAGE, ["sh", "-c"], PROOF, {"P": name, "AWS_DEFAULT_REGION": REGION}, {}, role_arn, pause, state)
         got = dict(line[len("PROOF "):].split(": ", 1) for line in lines if line.startswith("PROOF ") and ": " in line)
         kind = param_type(name)
     finally:
-        for one in (name, name + "-other"):
-            aws("ssm", "delete-parameter", "--name", one)
-        gone = remove_role(PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
-        say("removed the proof's parameter and role (checked)" if gone else
-            f"LEFT BEHIND: the proof's parameter {name} or the role {PROOF_ROLE}; remove them with make end-legacy-runs ARGS=--cleanup")
+        if state["settled"]:
+            for one in (name, name + "-other"):
+                aws("ssm", "delete-parameter", "--name", one)
+            gone = remove_role(PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
+            say("removed the proof's parameter and role (checked)" if gone else
+                f"LEFT BEHIND: the proof's parameter {name} or the role {PROOF_ROLE}; remove them with make end-legacy-runs ARGS=--cleanup")
+        else:   # its task is not known ended: the role and the parameter it may be using stay
+            say(f"the proof's task is not known ended, so its parameter {name} and the role {PROOF_ROLE} are KEPT; "
+                "once it has ended: make end-legacy-runs ARGS=--cleanup")
     if code != 0 or got != PROVED or kind != "SecureString":
         raise Refused(f"the role is NOT proved by real calls: wanted {PROVED}, got {got} (the parameter's type: {kind})")
     say("PROVED: with the role, a task created the advanced SecureString once; a second create, an overwrite, another name, "
@@ -505,10 +514,17 @@ def cleanup(pause=time.sleep):
     logs = [g.get("logGroupName", "")[len("/ecs/"):] for g in groups if isinstance(g, dict)]
     bad = 0
     for family in sorted(set(families) | set(logs)):
-        if not left_of(account, family):
+        try:   # the tasks this first look shows stay known through the whole removal, whatever later listings show
+            tasks, failures = family_tasks(account, family)
+            known = sorted(set(tasks) | set(failures))
+        except Refused:
+            say(f"LEFT BEHIND by {family}: its tasks could not be read")
+            bad += 1
             continue
-        remove(account, family, stop=False, pause=pause, settle=True)
-        left = left_of(account, family)
+        if not left_of(account, family, known):
+            continue
+        remove(account, family, stop=False, known=known, pause=pause, settle=not known)
+        left = left_of(account, family, known)
         say(f"LEFT BEHIND by {family}: {'; '.join(left)}" if left else f"{family}: removed (checked)")
         bad += bool(left)
     if bad:

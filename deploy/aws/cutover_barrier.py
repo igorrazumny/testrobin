@@ -14,8 +14,11 @@ Three things, each from the thing itself, in this order:
    every task this step or the deploy ever wrote down, whether a listing still shows it or not: what was seen once
    is never forgotten. There are two records, each one create-only parameter per
    task. A task that is not stopped and reports another image is an old task: /testrobin/cutover/old-tasks/, which
-   the deploy also writes. A task whose image cannot be read yet, or that ECS lists and cannot describe, could be
-   one: /testrobin/cutover/seen-tasks/. Either refuses the barrier now. On a later run every old task needs STOPPED
+   the deploy also writes. Every other task a listing shows is written into /testrobin/cutover/seen-tasks/ as soon
+   as that listing has been read, before it is described or anything else is read: one whose image cannot be read
+   yet, or that ECS cannot describe, could be an old task, and a later read that fails must not make the step
+   forget it. A task that is old, or cannot be judged, refuses the barrier now. On a
+   later run every old task needs STOPPED
    from ECS, and every seen task needs to be stopped or to report the release's image for every container; a task
    of either record that ECS no longer knows needs the sweep's rule (backend/run_owner.py: missing on
    MISSING_CHECKS askings over at least MISSING_SPAN_S seconds). One absence is never an end.
@@ -173,8 +176,10 @@ def described(arns):
     return tasks, failures
 
 
-def cluster_tasks(account):
-    """Every task of the cluster ECS lists, in both desired states, described."""
+def cluster_tasks(account, note=None):
+    """Every task of the cluster ECS lists, in both desired states, described. `note(arn)` is called for each task
+    as soon as its listing has been read and checked, before any further read that could fail: what a listing
+    showed once must not depend on the reads after it."""
     form, arns = task_form(account), []
     for desired in ("RUNNING", "STOPPED"):   # a task told to stop is gone from the default listing while it may still run
         answer = asked(f"the cluster's tasks (desired {desired})", "ecs", "list-tasks", "--cluster", PROJECT,
@@ -182,11 +187,13 @@ def cluster_tasks(account):
         listed = answer.get("taskArns")
         if not isinstance(listed, list) or answer.get("nextToken"):
             raise Refused(f"the listing of the cluster's tasks (desired {desired}) is not whole")
+        if not all(isinstance(arn, str) and form.fullmatch(arn) for arn in listed):
+            raise Refused("the listing named something that is not a task of this cluster")
         for arn in listed:
-            if not isinstance(arn, str) or not form.fullmatch(arn):
-                raise Refused("the listing named something that is not a task of this cluster")
             if arn not in arns:
                 arns.append(arn)
+                if note is not None:
+                    note(arn)
     return described(arns)
 
 
@@ -228,11 +235,14 @@ def record(account, path=RECORD):
 
 
 def snapshots():
-    """How many notes the deploy left that it took its snapshot of the cluster's tasks."""
+    """How many notes the deploy left that it took its snapshot of the cluster's tasks: Strings under that path."""
     answer = asked("the deploy's snapshot notes", "ssm", "get-parameters-by-path", "--path", SNAPSHOTS)
     entries = answer.get("Parameters")
     if not isinstance(entries, list) or answer.get("NextToken"):
         raise Refused("the deploy's snapshot notes are not whole")
+    if not all(isinstance(e, dict) and e.get("Type") == "String" and str(e.get("Name", "")).startswith(SNAPSHOTS + "/")
+               and isinstance(e.get("Value"), str) and e["Value"] for e in entries):
+        raise Refused("the deploy's snapshot notes hold an entry that is not such a note")
     return len(entries)
 
 
@@ -295,23 +305,25 @@ def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monoton
     commit = release(digest, root)
     say(f"the release: the image was built from commit {commit[:12]}, which holds clause 6a")
     running = service()["runningCount"]
-    tasks, failures = cluster_tasks(account)
     known, seen = record(account, RECORD), record(account, SEEN)
+    noted = "written down" if write else "NOT written down (this run only reads)"
+
+    def note(arn):   # every task a listing shows is in a record before anything else is read
+        if arn not in known and arn not in seen:
+            if write:
+                write_down(arn, SEEN)
+                seen.append(arn)
+            say(f"{noted}: task {arn.rsplit('/', 1)[1]} was listed and is in no record yet")
+    tasks, failures = cluster_tasks(account, note)
     # what was written down is asked about by name, whether a listing still shows it or not
     more, _ = described([arn for arn in known + seen if arn not in tasks and arn not in failures])
     tasks.update(more)
     serving, old, unknown = judge(tasks, failures, digest)
-    noted = "written down" if write else "NOT written down (this run only reads)"
     for arn, _ in old:
         if arn not in known:
             if write:
                 write_down(arn, RECORD)
             say(f"{noted}: task {arn.rsplit('/', 1)[1]} runs another image and was not in the record")
-    for arn, _ in unknown:
-        if arn not in seen and arn not in known:
-            if write:
-                write_down(arn, SEEN)
-            say(f"{noted}: task {arn.rsplit('/', 1)[1]} could not be judged; a later run asks about it by name")
     if old:
         raise Refused("; ".join(f"task {arn.rsplit('/', 1)[1]} runs another image and is {status}" for arn, status in old)
                       + ": every task from before the cutover must have stopped")
