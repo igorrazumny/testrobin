@@ -201,14 +201,29 @@ certificate() {
   die "the certificate for ${DOMAIN} in ${EDGE_REGION} was not issued in time"
 }
 
-origin_secret() {  # leaves the secret in $WORK/secret (mode 600), creating it in SSM the first time
+origin_secret() {  # leaves the stored secret in $WORK/secret (mode 600), creating it in SSM the first time
+  # Only "there is no such parameter", read from the error's code at its place, is a reason to create one: a refusal,
+  # throttling or a failed decryption is a read that failed, and the script stops with nothing changed. A created
+  # value is never taken from the local file: the parameter is created without overwriting and then read back, so
+  # when another creator was first, theirs is the one used.
   (umask 077
-   if ! aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --with-decryption \
-       --query Parameter.Value --output text > "$WORK/secret" 2>/dev/null; then
-     openssl rand -hex 32 > "$WORK/secret"
-     aws ssm put-parameter --name "$SECRET_PARAM" --region "$REGION" --type SecureString \
-       --value "file://$WORK/secret" >/dev/null
-   fi)
+   read_secret() {
+     aws ssm get-parameter --name "$SECRET_PARAM" --region "$REGION" --with-decryption \
+       --query Parameter.Value --output text > "$WORK/secret" 2> "$WORK/secret.err"
+   }
+   if ! read_secret; then
+     error_code_is "$WORK/secret.err" ParameterNotFound GetParameter \
+       || die "the origin secret could not be read ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); nothing was changed"
+     openssl rand -hex 32 > "$WORK/secret.new"
+     aws ssm put-parameter --name "$SECRET_PARAM" --region "$REGION" --type SecureString --no-overwrite \
+       --value "file://$WORK/secret.new" >/dev/null 2> "$WORK/secret.err" \
+       || error_code_is "$WORK/secret.err" ParameterAlreadyExists PutParameter \
+       || die "the origin secret could not be created ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text'))"
+     rm -f "$WORK/secret.new"
+     read_secret || die "the origin secret was created but could not be read back ($(grep -m 1 '[^[:space:]]' "$WORK/secret.err" || echo 'no error text')); run this again"
+   fi
+   # a read that answers nothing, or the CLI's word for no value, is not a value
+   { grep -q '[^[:space:]]' "$WORK/secret" && ! grep -qx None "$WORK/secret"; } || die "the origin value read from SSM is empty; nothing was changed")
 }
 
 web_acl() {  # $1 = count or block; leaves ACL_ARN
