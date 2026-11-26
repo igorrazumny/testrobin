@@ -11,7 +11,8 @@ ended with DONE the cutover is not finished, and it is safe to run again.
   end_legacy_runs.py --status                 only reads: the marker, the record, whether a scope and the role exist
   end_legacy_runs.py --cleanup                removes what interrupted runs left in ECS and the logs
   end_legacy_runs.py --resolve [<task ARN> ...]  after a run that left its fence raised (it saw a task it could not
-                                              write down, or was cut off): writes the named tasks down, then lowers it
+                                              write down, or was cut off): writes the named tasks down, then lowers
+                                              the fences; OPERATIONS says what must be established first
 
 The step, in its order (each from the thing itself; whatever cannot be read stops it with no row touched):
 1. The marker /testrobin/cutover/finished: when it exists there is nothing to do.
@@ -137,15 +138,17 @@ def proofs(account, scope_arn):
     ]
 
 
-def ensure_role(account, name, scope_arn, pause=time.sleep):
+def ensure_role(account, name, scope_arn, pause=time.sleep, made=None):
     """The role as it must be, or Refused: only ECS tasks may take it; it carries this one policy and nothing else;
-    and IAM's own simulator gives every decision of proofs()."""
+    and IAM's own simulator gives every decision of proofs(). `made["created"]` is set when this call created it."""
     rc, out, err = aws("iam", "get-role", "--role-name", name, "--output", "json")
     if rc != 0:
         if barrier.code_of(err, "GetRole") != "NoSuchEntity":
             raise Refused(f"whether the role {name} exists could not be read ({barrier.first_line(err)})")
         must(f"creating the role {name}", "iam", "create-role", "--role-name", name, "--assume-role-policy-document",
              json.dumps(TRUST), "--description", "REQ-481: creates the cutover's scope parameter once; removed when the step is done")
+        if made is not None:
+            made["created"] = True
         say(f"the role {name}: created")
     else:
         say(f"the role {name}: present")
@@ -428,9 +431,9 @@ def step(digest, check, root, pause=time.sleep):
         say("CHECKED: the barrier is proved and the rows were counted; nothing was stored and nothing changed")
         return 0
     say(f"### the scope {SCOPE} ###")
-    capture = {"settled": True}   # until a capture task is asked for here, this run has none that could use the role
+    capture, made = {"settled": False}, {}
     if param_type(SCOPE) is None:
-        role_arn = ensure_role(account, ROLE, param_arn(account, SCOPE), pause)
+        role_arn = ensure_role(account, ROLE, param_arn(account, SCOPE), pause, made)
         code, lines = run_task(account, "capture", app_image(account, digest), ["python", "-u", "-c"], program_text(),
                                {"LEGACY_MODE": "capture", "LEGACY_IMAGE": digest, "LEGACY_PROVED_AT": proved_at,
                                 "LEGACY_PARAM": SCOPE, "LEGACY_REGION": REGION},
@@ -458,20 +461,15 @@ def step(digest, check, root, pause=time.sleep):
         say(f"the marker's write did not confirm ({barrier.first_line(err)})")
     if param_type(MARKER) != "String":
         raise Refused(f"the rows are ended and read back, and the marker {MARKER} could not be written: run this again (it ends nothing twice)")
-    # The role goes only when no capture task can still be using it: this run's is known ended, and no capture run of
-    # an earlier, interrupted attempt is left (a run's log is the last thing its removal deletes).
-    try:
-        groups = barrier.asked("the capture runs' logs", "logs", "describe-log-groups", "--log-group-name-prefix",
-                               f"/ecs/{PREFIX}-capture-").get("logGroups")
-        earlier = groups != []
-    except Refused:
-        earlier = True
-    if capture["settled"] and not earlier:
+    # The role goes here only when this run knows every task that ever had it: this run created the role, started its
+    # one capture task and saw that task ended. A role that was there before may serve a capture task of an earlier
+    # attempt, and no listing proves there is none: it is kept for --cleanup.
+    if made.get("created") and capture["settled"]:
         say(f"the role {ROLE}: removed" if remove_role(account, ROLE)
             else f"the role {ROLE} is still there: remove it with make end-legacy-runs ARGS=--cleanup")
     else:
-        say(f"the role {ROLE} is KEPT: a capture task is not known ended, or a capture run is left; once it has ended: "
-            "make end-legacy-runs ARGS=--cleanup")
+        say(f"the role {ROLE} is KEPT: this run did not make it, or its capture task is not known ended, so a capture task "
+            "may still hold it; when none runs any more: make end-legacy-runs ARGS=--cleanup")
     say(f"DONE: {read_back}. The cutover of REQ-481 is finished ({MARKER}); deploys no longer write tasks down.")
     return 0
 
@@ -522,25 +520,28 @@ def prove_role(pause=time.sleep):
 
 # --- a fence an earlier run left raised --------------------------------------------------------------------------------------------
 def resolve(arns):
-    """The operator's explicit word about a run that left its fence raised (cutover_barrier.py): these are the tasks
-    that run named as seen and not written down. They are written down now, read back, and only then is the fence
-    lowered. With no task named, the operator says that run named none."""
+    """The operator's explicit word about attempts that left their fences raised (cutover_barrier.py): these are the
+    tasks those attempts saw and did not write down. They are written down now, read back, and only then are the
+    fences that stood when this began lowered, each by its own name. What the operator must have established before
+    saying so is in OPERATIONS; a current listing is not it."""
     account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
-    since = barrier.fence()
-    if since is None:
+    raised = barrier.fences()
+    if not raised:
         say("no fence is raised; nothing to resolve, and nothing was written")
         return 0
     form = barrier.task_form(account)
     if not all(form.fullmatch(arn) for arn in arns):
-        raise Refused("one of these is not the ARN of a task of this cluster; nothing was written and the fence stays raised")
+        raise Refused("one of these is not the ARN of a task of this cluster; nothing was written and the fences stay raised")
     for arn in arns:
         barrier.write_down(arn, barrier.SEEN)
     stored = barrier.record(account, barrier.RECORD) + barrier.record(account, barrier.SEEN)
     if not all(arn in stored for arn in arns):
-        raise Refused("a named task does not read back from the records; the fence stays raised")
-    barrier.lower_fence()
-    say(f"RESOLVED: the fence raised at {since} is lowered; {len(arns)} task(s) named and written down "
-        f"({', '.join(arn.rsplit('/', 1)[1] for arn in arns) or 'none named'}). The step asks about each of them by name from now on")
+        raise Refused("a named task does not read back from the records; the fences stay raised")
+    for name in sorted(raised):
+        barrier.lower_fence(name)
+    say(f"RESOLVED: {len(raised)} fence(s) lowered ({', '.join(f'{name.rsplit(chr(47), 1)[1]} raised at {since}' for name, since in sorted(raised.items()))}); "
+        f"{len(arns)} task(s) named and written down ({', '.join(arn.rsplit('/', 1)[1] for arn in arns) or 'none named'}). "
+        "The step asks about each of them by name from now on")
     return 0
 
 
@@ -550,7 +551,7 @@ def status():
     for what, read in (("marker " + MARKER, lambda: param_type(MARKER) or "missing"),
                        ("scope " + SCOPE, lambda: param_type(SCOPE) or "missing"),
                        ("old tasks written down", lambda: str(len(barrier.record(account)))),
-                       ("a run's fence " + barrier.FENCE, lambda: (lambda since: f"RAISED at {since} (see --resolve)" if since else "not raised")(barrier.fence()))):
+                       ("attempts' fences raised under " + barrier.FENCES, lambda: (lambda n: f"{n} (see --resolve)" if n else "none")(len(barrier.fences())))):
         try:
             print(f"{what}: {read()}")
         except Refused as refused:
@@ -591,6 +592,20 @@ def cleanup(pause=time.sleep):
     if bad:
         say("something of a run is left, so the roles and the proof's parameters are KEPT: a task that has not stopped ends by "
             "itself; run this again afterwards")
+        return 1
+    # The roles' consumers are asked for once more across the whole cluster, by what each task itself reports: no run's
+    # definition or log being left is not proof that no task of such a run is.
+    try:
+        tasks, failures = barrier.cluster_tasks(account)
+        alive = sorted(arn for arn, task in tasks.items() if task["lastStatus"] != "STOPPED"
+                       and (not isinstance(task.get("taskDefinitionArn"), str) or f":task-definition/{PREFIX}-" in task["taskDefinitionArn"]))
+        alive += sorted(failures)
+    except Refused as refused:
+        say(f"the cluster's tasks could not be read ({refused}), so the roles and the proof's parameters are KEPT; run this again")
+        return 1
+    if alive:
+        say(f"{len(alive)} task(s) of the step's runs are not seen stopped, or cannot be described "
+            f"({', '.join(arn.rsplit('/', 1)[1] for arn in alive)}), so the roles and the proof's parameters are KEPT; run this again afterwards")
         return 1
     for name in (ROLE, PROOF_ROLE):
         if not remove_role(account, name):

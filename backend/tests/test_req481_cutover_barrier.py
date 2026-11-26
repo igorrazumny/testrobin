@@ -6,6 +6,7 @@ the parameters of the record. Each test bends one thing of a world in which the 
 """
 import importlib.util
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -66,7 +67,7 @@ class World:
         if cmd in self.fail:
             return self.fail[cmd]
         for (one, prefix), answer in self.fail_named.items():   # a failure of one command for names under one path only
-            if cmd == one and after("--name").startswith(prefix):
+            if cmd == one and after("--name" if "--name" in args else "--path").startswith(prefix):
                 return answer
         if cmd == "ecr describe-images":
             digest = after("--image-ids").split("=", 1)[1]
@@ -83,6 +84,7 @@ class World:
             want = args[args.index("--tasks") + 1:]
             want = want[:next((i for i, a in enumerate(want) if a.startswith("--")), len(want))]
             tasks = [{"taskArn": a, "lastStatus": t["last"], "group": t["group"],
+                      "taskDefinitionArn": f"arn:aws:ecs:us-east-2:{ACCOUNT}:task-definition/{t.get('family', 'testrobin')}:1",
                       "containers": [{"name": "c"} if d is None else {"name": "c", "imageDigest": d} for d in t["digests"]]}
                      for a in want for t in [self.tasks.get(a)] if t and t.get("last")]
             failures = [{"arn": a, "reason": (self.tasks.get(a) or {}).get("reason", "MISSING")} for a in want
@@ -127,6 +129,9 @@ class World:
             self.prove(digest, **more)
         return str(refused.value)
 
+    def fences(self):
+        return sorted(n for n in self.params if n.startswith(barrier.FENCES + "/"))
+
     def seen(self):
         return sorted(n for n in self.params if n.startswith("/testrobin/cutover/seen-tasks/"))
 
@@ -151,9 +156,13 @@ def test_the_barrier_is_proved_from_the_registry_the_tasks_and_the_record(world)
     # the one task the listings showed that was in no record is written down as seen, before it is described
     written = [c[c.index("--name") + 1] for c in world.calls if c[:2] == ["ssm", "put-parameter"]]
     # the fence first, before any listing; then the seen task, before it is described; the fence is lowered again
-    assert written == [barrier.FENCE, f"/testrobin/cutover/seen-tasks/{2:032x}"] and barrier.FENCE not in world.params
-    assert order.index("ssm put-parameter") < order.index("ecs list-tasks") < order.index("ecs describe-tasks")
-    assert [" ".join(c[:2]) for c in world.calls if c[0] == "ssm" and barrier.FENCE in c] == ["ssm get-parameter", "ssm put-parameter", "ssm delete-parameter"]
+    assert len(written) == 2 and written[0].startswith(barrier.FENCES + "/") and written[1] == f"/testrobin/cutover/seen-tasks/{2:032x}"
+    assert world.fences() == [] and order.index("ssm put-parameter") < order.index("ecs list-tasks") < order.index("ecs describe-tasks")
+    # its own fence, by its own name: raised, then the fences and only then the records read, then that name deleted
+    ssm = [(" ".join(c[:2]), c[c.index("--name") + 1] if "--name" in c else c[c.index("--path") + 1]) for c in world.calls if c[0] == "ssm"]
+    assert ssm[:4] == [("ssm put-parameter", written[0]), ("ssm get-parameters-by-path", barrier.FENCES),
+                       ("ssm get-parameters-by-path", barrier.RECORD), ("ssm get-parameters-by-path", barrier.SEEN)]
+    assert ("ssm delete-parameter", written[0]) in ssm and re.fullmatch(r"\d{8}T\d{6}Z-\d+-[0-9a-f]{12}", written[0].rsplit("/", 1)[1])
     assert world.prove()[0]["on_release"] == 1    # the seen task is written once: the second run writes only its fence
     assert [c[c.index("--name") + 1] for c in world.calls if c[:2] == ["ssm", "put-parameter"]].count(f"/testrobin/cutover/seen-tasks/{2:032x}") == 1
     assert [c[c.index("--desired-status") + 1] for c in world.calls if c[:2] == ["ecs", "list-tasks"]][:2] == ["RUNNING", "STOPPED"]
@@ -364,8 +373,10 @@ def test_a_task_with_one_container_on_another_image_is_an_old_task(world):
     (lambda w: w.fail.update({"ecs list-tasks": (0, json.dumps({"taskArns": [arn(2).replace("testrobin/", "other/")]}), "")}), "not a task of this cluster"),
     (lambda w: w.fail.update({"ecs describe-tasks": said("AccessDeniedException", "DescribeTasks")}), "the tasks could not be read"),
     (lambda w: w.tasks.update({arn(3): {"desired": "RUNNING", "last": None, "reason": "SILENT"}}), "gave no clear answer about 1 task(s)"),
-    (lambda w: w.fail.update({"ssm get-parameters-by-path": said("AccessDeniedException", "GetParametersByPath")}), "the record /testrobin/cutover/old-tasks could not be read"),
-    (lambda w: w.fail.update({"ssm get-parameters-by-path": (0, json.dumps({"Parameters": [], "NextToken": "more"}), "")}), "the record /testrobin/cutover/old-tasks is not whole"),
+    (lambda w: w.fail_named.update({("ssm get-parameters-by-path", barrier.RECORD): said("AccessDeniedException", "GetParametersByPath")}), "the record /testrobin/cutover/old-tasks could not be read"),
+    (lambda w: w.fail_named.update({("ssm get-parameters-by-path", barrier.RECORD): (0, json.dumps({"Parameters": [], "NextToken": "more"}), "")}), "the record /testrobin/cutover/old-tasks is not whole"),
+    (lambda w: w.fail_named.update({("ssm get-parameters-by-path", barrier.FENCES): (0, json.dumps({"Parameters": [], "NextToken": "more"}), "")}), "the attempts' fences are not whole"),
+    (lambda w: w.fail_named.update({("ssm get-parameters-by-path", barrier.FENCES): (0, json.dumps({"Parameters": [{"Name": "/elsewhere", "Value": "x"}]}), "")}), "the attempts' fences hold an entry that cannot be read"),
     (lambda w: w.params.clear(), "the deploy that replaced the old release left no snapshot"),
     (lambda w: w.write(arn(1), Type="SecureString"), "holds an entry that is not a task of this cluster under its own id"),
     (lambda w: w.params.update({"/testrobin/cutover/old-tasks/elsewhere": {"Value": arn(1), "Type": "String"}}), "holds an entry that is not a task"),
@@ -380,14 +391,17 @@ def test_an_old_task_that_cannot_be_written_down_is_said_and_a_denial_is_not_tak
     world.tasks[arn(3)] = world.task("RUNNING", "RUNNING", OLD)
     world.fail_named[("ssm put-parameter", barrier.RECORD)] = said("AccessDeniedException", "PutParameter", "user/ParameterAlreadyExists; An error occurred (ParameterAlreadyExists) when calling the PutParameter operation")
     assert "a task could not be written down (aws: [ERROR]: An error occurred (AccessDeniedException)" in world.refused()
-    assert f"/testrobin/cutover/seen-tasks/{3:032x}" in world.params and barrier.FENCE not in world.params   # seen, so not lost
+    assert f"/testrobin/cutover/seen-tasks/{3:032x}" in world.params and world.fences() == []   # seen, so not lost
     world.fail_named.clear()
     world.write(arn(3))                                   # already there: the same entry, no second write
     assert "runs another image and is RUNNING" in world.refused()
     assert not [c for c in world.calls if c[:2] == ["ssm", "put-parameter"] and c[c.index("--value") + 1] == arn(3)][2:]
 
 
-# --- the fence: a failed write loses nothing either ---------------------------------------------
+# --- the fence: a failed write loses nothing either, and it belongs to one attempt (210d840) -----
+OTHERS = "another attempt's fence is raised"
+
+
 def test_a_task_that_could_not_be_written_down_fences_every_later_run(world):
     """Its reproduction: RUNNING lists task 3 on the old image; its seen-tasks record is throttled; the next run has
     healthy writes and listings that omit task 3, which still runs the old image."""
@@ -395,38 +409,38 @@ def test_a_task_that_could_not_be_written_down_fences_every_later_run(world):
     world.fail_named[("ssm put-parameter", barrier.SEEN)] = said("ThrottlingException", "PutParameter")
     with pytest.raises(barrier.NotNoted) as first:
         world.prove()
-    assert arn(3) in str(first.value) and "--resolve" in str(first.value) and barrier.FENCE in world.params
+    left = world.fences()
+    assert arn(3) in str(first.value) and "--resolve" in str(first.value) and len(left) == 1 and left[0] in str(first.value)
     assert world.seen() == []
     world.fail_named.clear()
     world.tasks[arn(3)]["desired"] = "HIDDEN"              # no listing shows it any more; it still runs
     looked = len([c for c in world.calls if c[:2] in (["ecs", "list-tasks"], ["ecs", "describe-tasks"])])
     for more in ({}, {"write": False}):
         said_ = world.refused(**more)
-        assert "an earlier run raised its fence at" in said_ and "nothing is proved until that is resolved" in said_
+        assert OTHERS in said_ and "nothing is proved until that is resolved" in said_
     assert len([c for c in world.calls if c[:2] in (["ecs", "list-tasks"], ["ecs", "describe-tasks"])]) == looked   # no look at all
-    assert barrier.FENCE in world.params
-    # resolved by the operator's word (end_legacy_runs.py --resolve): the task named, written down, the fence lowered
+    assert world.fences() == left                          # the refused runs lowered their own fences and no other
+    # resolved by the operator's word (end_legacy_runs.py --resolve): the task named, written down, that fence lowered
     barrier.write_down(arn(3), barrier.SEEN)
-    barrier.lower_fence()
+    barrier.lower_fence(left[0])
     assert "runs another image and is RUNNING" in world.refused()      # asked about by name, in no listing
 
 
 def test_a_fence_that_cannot_be_raised_stops_the_run_before_it_looks(world):
-    world.fail_named[("ssm put-parameter", barrier.FENCE)] = said("AccessDeniedException", "PutParameter")
+    world.fail_named[("ssm put-parameter", barrier.FENCES)] = said("AccessDeniedException", "PutParameter")
     assert "the run's fence could not be raised" in world.refused()
     assert not [c for c in world.calls if c[:2] == ["ecs", "list-tasks"]]
     world.fail_named.clear()
-    world.params[barrier.FENCE] = {"Value": "2026-11-26T14:00:00Z", "Type": "String"}     # another run's
-    assert "an earlier run raised its fence at 2026-11-26T14:00:00Z" in world.refused()
-    world.fail["ssm get-parameter"] = said("AccessDeniedException", "GetParameter", "ParameterNotFound is in this text")
-    assert "whether an earlier run left its fence raised could not be read" in world.refused()
+    world.fail["ssm get-parameters-by-path"] = said("AccessDeniedException", "GetParametersByPath")
+    assert "the attempts' fences could not be read" in world.refused()
+    assert world.fences() == [] and not [c for c in world.calls if c[:2] == ["ecs", "list-tasks"]]   # its own is lowered again
 
 
 @pytest.mark.parametrize("failing", ["ecs list-tasks", "ecs describe-tasks"])
 def test_a_refusal_with_everything_written_down_lowers_the_fence(world, failing):
     world.fail[failing] = said("ServerException", "ListTasks")
     world.refused()
-    assert barrier.FENCE not in world.params
+    assert world.fences() == []
     world.fail.clear()
     assert world.prove()[0]["on_release"] == 1
 
@@ -435,10 +449,10 @@ def test_a_fence_that_cannot_be_lowered_stays_and_says_how_it_is_lowered(world):
     world.fail["ssm delete-parameter"] = said("ThrottlingException", "DeleteParameter")
     with pytest.raises(barrier.NotNoted) as left:
         world.prove()
-    assert "could not be lowered" in str(left.value) and "--resolve" in str(left.value) and barrier.FENCE in world.params
+    assert "could not be lowered" in str(left.value) and "--resolve" in str(left.value) and len(world.fences()) == 1
     assert len([c for c in world.calls if c[:2] == ["ssm", "delete-parameter"]]) == 3
     world.fail.clear()
-    assert "an earlier run raised its fence" in world.refused()
+    assert OTHERS in world.refused()
 
 
 def test_a_run_that_is_cut_off_leaves_its_fence_raised(world, monkeypatch):
@@ -450,7 +464,7 @@ def test_a_run_that_is_cut_off_leaves_its_fence_raised(world, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         world.prove()
     monkeypatch.setattr(barrier, "aws", world.aws)
-    assert barrier.FENCE in world.params and "an earlier run raised its fence" in world.refused()
+    assert len(world.fences()) == 1 and OTHERS in world.refused()
 
 
 def test_the_tasks_of_an_answer_that_is_then_refused_are_written_down_first(world):
@@ -460,7 +474,53 @@ def test_the_tasks_of_an_answer_that_is_then_refused_are_written_down_first(worl
     assert "is not whole" in world.refused() and world.seen() == [f"/testrobin/cutover/seen-tasks/{3:032x}"]
     world.fail["ecs list-tasks"] = (0, json.dumps({"taskArns": [arn(4), "not-a-task"]}), "")
     assert "not a task of this cluster" in world.refused() and f"/testrobin/cutover/seen-tasks/{4:032x}" in world.seen()
-    assert barrier.FENCE not in world.params
+    assert world.fences() == []
+
+
+def test_the_records_are_read_under_the_fence_never_from_before_another_attempt(world, monkeypatch):
+    """B reads the history, A then runs, writes task 3 down as old and refuses, and B
+    goes on with its earlier view while its listings omit task 3. Here another attempt's whole run is put between
+    B's fence and whatever B reads next: B must judge by what that attempt wrote down."""
+    world.tasks[arn(3)] = world.task("RUNNING", "RUNNING", OLD)
+    state = {"done": False}
+
+    def with_a_run_in_between(*args):
+        if args[:2] == ("ssm", "put-parameter") and args[args.index("--name") + 1].startswith(barrier.FENCES) and not state["done"]:
+            state["done"] = True
+            monkeypatch.setattr(barrier, "aws", world.aws)
+            assert "runs another image and is RUNNING" in world.refused()     # attempt A: sees task 3, writes it down, ends
+            world.tasks[arn(3)]["desired"] = "HIDDEN"                           # from now on no listing shows it
+            monkeypatch.setattr(barrier, "aws", with_a_run_in_between)
+        return world.aws(*args)
+    monkeypatch.setattr(barrier, "aws", with_a_run_in_between)
+    assert "runs another image and is RUNNING" in world.refused() and state["done"] and world.fences() == []
+
+
+def test_a_repeated_delete_cannot_lower_another_attempts_fence(world, monkeypatch):
+    """A's delete succeeds and its answer is lost; B raises its fence and leaves it raised; A's
+    repeated delete must not meet B's fence. Each attempt's fence has a name of its own."""
+    answers = {"lost": False, "b": None}
+
+    def lose_the_first_delete(*args):
+        if args[:2] == ("ssm", "delete-parameter") and not answers["lost"]:
+            answers["lost"] = True
+            world.aws(*args)                                                   # deleted, and the answer never arrives
+            answers["b"] = barrier.raise_fence()                               # attempt B, later, which then stays raised
+            return 1, "", "TimeoutExpired"
+        return world.aws(*args)
+    monkeypatch.setattr(barrier, "aws", lose_the_first_delete)
+    assert world.prove()[0]["on_release"] == 1
+    assert world.fences() == [answers["b"]]
+    monkeypatch.setattr(barrier, "aws", world.aws)
+    assert OTHERS in world.refused()
+
+
+def test_two_attempts_at_once_both_stand_back(world, monkeypatch):
+    """Each raises its own fence first and looks for others after: neither goes on, and each lowers only its own."""
+    theirs = f"{barrier.FENCES}/20261126T150000Z-1-aaaaaaaaaaaa"
+    world.params[theirs] = {"Value": "20261126T150000Z", "Type": "String"}
+    assert OTHERS in world.refused() and world.fences() == [theirs]
+    assert not [c for c in world.calls if c[:2] == ["ecs", "list-tasks"]]
 
 
 def test_an_old_task_still_stopping_is_not_ended(world):

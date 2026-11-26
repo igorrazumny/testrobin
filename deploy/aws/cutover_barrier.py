@@ -26,17 +26,22 @@ Three things, each from the thing itself, in this order:
    no proof about the others. And the deploy must have taken its snapshot: an old task written down, or its
    note that it found none to write down (/testrobin/cutover/snapshots/); neither is no pass.
 A failed write must not lose what a failed read no longer can: before a run looks at the cluster
-it raises a fence (one create-only parameter, /testrobin/cutover/attempt-open) and lowers it only when everything it
-saw is written down. A run that could not write a task down, could not lower its fence, or was cut off, leaves the
-fence raised; every later run then refuses, whatever the listings show, until an operator resolves it with the
-tasks that run named (make end-legacy-runs ARGS=--resolve). Whatever of a listing's answer names a task is noted
-before that answer is refused for anything else.
+it raises a fence and lowers it only when everything it saw is written down. A run that could not write a task
+down, could not lower its fence, or was cut off, leaves its fence raised; every later run then refuses, whatever
+the listings show, until it is resolved (make end-legacy-runs ARGS=--resolve; OPERATIONS says what that requires).
+Whatever of a listing's answer names a task is noted before that answer is refused for anything else.
+A fence belongs to one attempt (the class named on 210d840: ownership and freshness across attempts). Each run
+creates a parameter of its own name under /testrobin/cutover/attempts/ and only ever deletes that name, so a
+delete that is repeated, by this program or inside the AWS CLI, can never remove another attempt's fence. A run
+goes on only when no fence but its own is raised, and it reads the records only then, under its fence: what an
+attempt that ended before it wrote down is in the history it judges by.
 With write=False (the step's --check) nothing is written down and no fence is raised: such a run says what it
 would have recorded, refuses while a fence is raised, and proves nothing for a later one.
 Anything denied, partial, conflicting or unreadable raises Refused with what could not be proved; nothing here
 touches a row. Standard library only; it calls the aws and git commands, for which the tests put stand-ins.
 """
 import json
+import os
 import re
 import subprocess
 import time
@@ -45,7 +50,7 @@ REGION = "us-east-2"
 PROJECT = "testrobin"
 RECORD = f"/{PROJECT}/cutover/old-tasks"
 SEEN = f"/{PROJECT}/cutover/seen-tasks"       # tasks that could not be judged when they were seen
-FENCE = f"/{PROJECT}/cutover/attempt-open"   # raised before a run looks at the cluster, lowered when all it saw is written
+FENCES = f"/{PROJECT}/cutover/attempts"   # one parameter per attempt: raised before it looks, lowered when all it saw is written
 SNAPSHOTS = f"/{PROJECT}/cutover/snapshots"   # the deploy's notes that it looked, also when it found no task
 NOTE = "the deploy looked at the cluster's tasks before it changed the service"   # deploy-fargate.sh's own words
 NOTE_NAME = re.compile(r"[0-9]{8}T[0-9]{6}Z-[0-9]+")                                 # its time and its process
@@ -266,40 +271,43 @@ def snapshots():
     return len(entries)
 
 
-def fence():
-    """Since when a run's fence is raised (its own words), or None when none is."""
-    rc, out, err = aws("ssm", "get-parameter", "--name", FENCE, "--output", "json")
-    if rc != 0:
-        if code_of(err, "GetParameter") == "ParameterNotFound":
-            return None
-        raise Refused(f"whether an earlier run left its fence raised could not be read ({first_line(err)})")
-    try:
-        found = json.loads(out).get("Parameter")
-    except (ValueError, AttributeError):
-        found = None
-    if not isinstance(found, dict) or found.get("Name") != FENCE or not isinstance(found.get("Value"), str) or not found["Value"]:
-        raise Refused("whether an earlier run left its fence raised could not be read (the answer is not that parameter)")
-    return found["Value"]
+def fences():
+    """{name: since when} of every attempt's fence that is raised."""
+    answer = asked("the attempts' fences", "ssm", "get-parameters-by-path", "--path", FENCES)
+    entries = answer.get("Parameters")
+    if not isinstance(entries, list) or answer.get("NextToken"):
+        raise Refused("the attempts' fences are not whole")
+    found = {}
+    for entry in entries:
+        name = entry.get("Name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not name.startswith(FENCES + "/") or not isinstance(entry.get("Value"), str):
+            raise Refused("the attempts' fences hold an entry that cannot be read")
+        found[name] = entry["Value"]
+    return found
 
 
 def raise_fence(clock=time.time):
-    """Before a run looks at the cluster: from here on, whatever it sees and cannot write down is not lost silently."""
-    rc, _, err = aws("ssm", "put-parameter", "--name", FENCE, "--type", "String", "--no-overwrite", "--value",
-                     time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(clock())), "--description",
+    """Before a run looks at the cluster: its own fence, under a name no other attempt has or will have. Returns
+    the name. When the create's answer is lost the fence may stand: it then stops later runs until it is resolved."""
+    now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(clock()))
+    name = f"{FENCES}/{now}-{os.getpid()}-{os.urandom(6).hex()}"
+    rc, _, err = aws("ssm", "put-parameter", "--name", name, "--type", "String", "--no-overwrite", "--value", now, "--description",
                      "REQ-481: a run of make end-legacy-runs is looking at the cluster's tasks; it removes this when all it saw is written down")
     if rc != 0:
-        raise Refused(f"the run's fence could not be raised ({first_line(err)}); the cluster was not looked at. Another run "
-                      "may be at work: run this again when it has ended")
+        raise Refused(f"the run's fence could not be raised ({first_line(err)}); the cluster was not looked at. If its "
+                      "create was stored all the same, the next run says so")
+    return name
 
 
-def lower_fence():
-    """Only when everything the run saw is written down. A fence that cannot be lowered stays, and says so."""
+def lower_fence(name):
+    """This attempt's own fence, by its own name, and only when everything the attempt saw is written down. The
+    name is never used again, so a repeated delete cannot meet another attempt's fence."""
     err = ""
     for _ in range(3):
-        rc, _, err = aws("ssm", "delete-parameter", "--name", FENCE)
+        rc, _, err = aws("ssm", "delete-parameter", "--name", name)
         if rc == 0 or code_of(err, "DeleteParameter") == "ParameterNotFound":
             return
-    raise NotNoted(f"everything this run saw is written down, and its fence {FENCE} could not be lowered ({first_line(err)}): "
+    raise NotNoted(f"everything this run saw is written down, and its fence {name} could not be lowered ({first_line(err)}): "
                    "make end-legacy-runs ARGS=--resolve lowers it")
 
 
@@ -362,14 +370,8 @@ def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monoton
     commit = release(digest, root)
     say(f"the release: the image was built from commit {commit[:12]}, which holds clause 6a")
     running = service()["runningCount"]
-    known, seen = record(account, RECORD), record(account, SEEN)
     noted = "written down" if write else "NOT written down (this run only reads)"
-    since = fence()
-    if since is not None:
-        raise Refused(f"an earlier run raised its fence at {since} and did not lower it: it may have seen a task that is "
-                      "written down nowhere, so nothing is proved until that is resolved. With every task ARN that run named "
-                      "as not written down: make end-legacy-runs ARGS='--resolve <task ARN> ...' (see OPERATIONS)")
-    lost, problem = [], None
+    known, seen, lost, problem = [], [], [], None
 
     def note(arn):   # every task a listing shows is in a record before anything else is read
         if arn not in known and arn not in seen:
@@ -382,17 +384,23 @@ def prove(account, digest, root, say=print, sleep=time.sleep, clock=time.monoton
                     return
                 seen.append(arn)
             say(f"{noted}: task {arn.rsplit('/', 1)[1]} was listed and is in no record yet")
-    if write:
-        raise_fence()
+    own = raise_fence() if write else None
     try:   # an interruption that is not a refusal (a kill, a key) leaves the fence raised: what was seen then is not known
+        others = sorted(name for name in fences() if name != own)
+        if others:
+            raise Refused(f"another attempt's fence is raised ({', '.join(name.rsplit('/', 1)[1] for name in others)}): a run is at "
+                          "work, or one ended without writing down all it saw, so nothing is proved until that is resolved "
+                          "(OPERATIONS: make end-legacy-runs ARGS=--resolve says what it requires)")
+        # the records are read under the fence, after every earlier attempt has ended: never a view from before it
+        known[:], seen[:] = record(account, RECORD), record(account, SEEN)
         tasks, failures = cluster_tasks(account, note)
     except Refused as refused:
         problem = refused
     if lost:
-        raise NotNoted(f"{len(lost)} task(s) were seen and could not be written down, so the fence {FENCE} stays raised and "
-                       f"nothing is proved until they are: make end-legacy-runs ARGS='--resolve {' '.join(lost)}'")
-    if write:
-        lower_fence()
+        raise NotNoted(f"{len(lost)} task(s) were seen and could not be written down, so this run's fence {own} stays raised "
+                       f"and nothing is proved until they are: make end-legacy-runs ARGS='--resolve {' '.join(lost)}'")
+    if own:
+        lower_fence(own)
     if problem is not None:
         raise problem
     # what was written down is asked about by name, whether a listing still shows it or not

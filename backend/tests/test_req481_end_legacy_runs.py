@@ -561,31 +561,57 @@ def test_a_role_the_step_did_not_make_is_never_removed(capsys, cloud, role):
     assert json.dumps(cloud.roles, sort_keys=True) == before
 
 
-def test_the_step_keeps_the_capture_role_while_an_earlier_capture_run_is_left(capsys, cloud):
-    """Nothing a task may be using is removed before that task is seen stopped: a capture run an interrupted attempt
-    left (its log is still there) keeps the role, also when this run's own tasks all ended."""
+def test_the_step_removes_the_capture_role_only_when_it_made_it_and_saw_its_task_end(capsys, cloud):
+    """A role that was there before this run may serve an earlier attempt's capture
+    task, and an empty listing of logs is no proof that it does not. Only a role this run created, whose one capture
+    task this run saw ended, goes at the end of the step."""
     cloud.db.add()
+    cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}      # from an earlier attempt; nothing lists its task
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "DONE: " in out and f"the role {script.ROLE} is KEPT: this run did not make it" in out
+    assert script.ROLE in cloud.roles
+
+
+def test_the_step_keeps_the_role_it_made_when_its_capture_run_is_not_settled(capsys, cloud):
+    """The role this run made stays as long as what its capture task left is not removed and checked."""
+    cloud.db.add()
+    cloud.fail["logs delete-log-group"] = said("ServerException", "DeleteLogGroup")
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "the role testrobin-cutover-capture: created" in out and "LEFT BEHIND by testrobin-legacy-capture-" in out
+    assert f"the role {script.ROLE} is KEPT" in out and script.ROLE in cloud.roles
+    cloud.fail.clear()
+    cloud.db.add()
+    assert go(capsys, cloud, "--cleanup")[0] == 0 and script.ROLE not in cloud.roles
+
+
+def test_the_cleanup_keeps_the_roles_while_a_task_of_a_run_is_alive_whose_definition_and_log_are_gone(capsys, cloud):
+    """No run's definition or log being left is not proof that no task of such a run is: the cluster's tasks are
+    asked, each by what it reports of itself."""
     cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}
-    cloud.logs["/ecs/testrobin-legacy-capture-20261126T140000Z-1-1"] = {}
-    code, out = go(capsys, cloud, NEW)
-    assert code == 0 and "DONE: " in out and f"the role {script.ROLE} is KEPT" in out and script.ROLE in cloud.roles
+    cloud.tasks[arn(8)] = {**cloud.task("RUNNING", "RUNNING", NEW, group="family:testrobin-legacy-capture-x"), "family": "testrobin-legacy-capture-x"}
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and "1 task(s) of the step's runs are not seen stopped" in out and script.ROLE in cloud.roles
+    cloud.tasks[arn(8)]["last"] = "STOPPED"
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 0 and script.ROLE not in cloud.roles
 
 
-def test_resolve_writes_the_named_tasks_down_and_only_then_lowers_the_fence(capsys, cloud):
+def test_resolve_writes_the_named_tasks_down_and_only_then_lowers_the_fences(capsys, cloud):
     assert go(capsys, cloud, "--resolve")[1].count("no fence is raised; nothing to resolve") == 1
-    cloud.params[script.barrier.FENCE] = {"Value": "2026-11-26T14:00:00Z", "Type": "String"}
+    fence = f"{script.barrier.FENCES}/20261126T140000Z-4711-0123456789ab"
+    cloud.params[fence] = {"Value": "20261126T140000Z", "Type": "String"}
     code, out = go(capsys, cloud, NEW)
-    assert code == 1 and "an earlier run raised its fence at 2026-11-26T14:00:00Z" in out and cloud.ran == []
-    assert "fence /testrobin/cutover/attempt-open: RAISED at 2026-11-26T14:00:00Z" in go(capsys, cloud, "--status")[1]
+    assert code == 1 and "another attempt's fence is raised (20261126T140000Z-4711-0123456789ab)" in out and cloud.ran == []
+    assert "attempts' fences raised under /testrobin/cutover/attempts: 1 (see --resolve)" in go(capsys, cloud, "--status")[1]
     code, out = go(capsys, cloud, "--resolve", "arn:aws:ecs:us-east-2:999999999999:task/other/" + "0" * 32)
-    assert code == 1 and "not the ARN of a task of this cluster" in out and script.barrier.FENCE in cloud.params
+    assert code == 1 and "not the ARN of a task of this cluster" in out and cloud.fences() == [fence]
     cloud.fail_named[("ssm put-parameter", script.barrier.SEEN)] = said("ThrottlingException", "PutParameter")
-    assert go(capsys, cloud, "--resolve", arn(7))[0] == 1 and script.barrier.FENCE in cloud.params and cloud.seen() == []
+    assert go(capsys, cloud, "--resolve", arn(7))[0] == 1 and cloud.fences() == [fence] and cloud.seen() == []
     cloud.fail_named.clear()
     cloud.tasks[arn(7)] = {**cloud.task("RUNNING", "RUNNING", OLD), "desired": "HIDDEN"}       # runs the old image, in no listing
     code, out = go(capsys, cloud, "--resolve", arn(7))
-    assert code == 0 and "RESOLVED: the fence raised at 2026-11-26T14:00:00Z is lowered; 1 task(s) named" in out
-    assert script.barrier.FENCE not in cloud.params and cloud.seen() == [f"/testrobin/cutover/seen-tasks/{7:032x}"]
+    assert code == 0 and "RESOLVED: 1 fence(s) lowered (20261126T140000Z-4711-0123456789ab raised at 20261126T140000Z); 1 task(s) named" in out
+    assert cloud.fences() == [] and cloud.seen() == [f"/testrobin/cutover/seen-tasks/{7:032x}"]
     code, out = go(capsys, cloud, NEW)
     assert code == 1 and "runs another image and is RUNNING" in out and cloud.ran == []
 
