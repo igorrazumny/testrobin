@@ -10,6 +10,8 @@ ended with DONE the cutover is not finished, and it is safe to run again.
                                               parameter under the same policy; removes what it made
   end_legacy_runs.py --status                 only reads: the marker, the record, whether a scope and the role exist
   end_legacy_runs.py --cleanup                removes what interrupted runs left in ECS and the logs
+  end_legacy_runs.py --resolve [<task ARN> ...]  after a run that left its fence raised (it saw a task it could not
+                                              write down, or was cut off): writes the named tasks down, then lowers it
 
 The step, in its order (each from the thing itself; whatever cannot be read stops it with no row touched):
 1. The marker /testrobin/cutover/finished: when it exists there is nothing to do.
@@ -176,8 +178,29 @@ def ensure_role(account, name, scope_arn, pause=time.sleep):
     raise Refused("the role is not proved limited: " + "; ".join(wrong[:3]))
 
 
-def remove_role(name):
-    """The role and its policy, gone; "it does not exist" is the same end. True when IAM then says it is not there."""
+def remove_role(account, name):
+    """The role and its policy, gone; "it does not exist" is the same end. True when IAM then says it is not there.
+    Only a role that reads as one this step makes is removed (only ECS tasks may take it, this account's, nothing
+    attached, no policy but its one): a role of that name that anyone else made, or that cannot be read, is left
+    as it is (a role the step's own check rejected was deleted afterwards)."""
+    rc, out, err = aws("iam", "get-role", "--role-name", name, "--output", "json")
+    if rc != 0:
+        if barrier.code_of(err, "GetRole") == "NoSuchEntity":
+            return True
+        say(f"the role {name} could not be read ({barrier.first_line(err)}); it is left as it is")
+        return False
+    try:
+        role = json.loads(out).get("Role") or {}
+        attached = barrier.asked("the role's attached policies", "iam", "list-attached-role-policies", "--role-name", name)
+        inline = barrier.asked("the role's own policies", "iam", "list-role-policies", "--role-name", name)
+    except (ValueError, AttributeError, Refused):
+        say(f"the role {name} could not be read; it is left as it is")
+        return False
+    if role.get("AssumeRolePolicyDocument") != TRUST or role.get("Arn") != f"arn:aws:iam::{account}:role/{name}" \
+            or attached.get("AttachedPolicies") != [] or not set(inline.get("PolicyNames", ["?"])) <= {"capture"} \
+            or attached.get("IsTruncated") or inline.get("IsTruncated"):
+        say(f"the role {name} does not read as one this step made (its trust or its policies are others); it is left as it is")
+        return False
     for call in (("delete-role-policy", "--role-name", name, "--policy-name", "capture"), ("delete-role", "--role-name", name)):
         rc, _, err = aws("iam", *call)
         if rc != 0 and barrier.code_of(err, {"delete-role-policy": "DeleteRolePolicy", "delete-role": "DeleteRole"}[call[0]]) != "NoSuchEntity":
@@ -196,19 +219,19 @@ def listing(what, key, *args):
     return found
 
 
-def family_tasks(account, family, known=()):
-    """({arn: task}, {arn: reason}) for a run's tasks: the ones a listing shows in either desired state, and the ones
-    this run started and knows by name. A listing that shows nothing takes no known task away
-    (ECS lists a started task only some time after it has started it)."""
-    form, arns = barrier.task_form(account), list(known)
+def family_tasks(account, family, known):
+    """({arn: task}, {arn: reason}) for a run's tasks. `known` is the one set of that run's tasks ever seen in this
+    invocation: every reader adds what its listings show to it, before anything is described, and asks about all of
+    it by name. A listing that shows nothing takes no known task away (ECS lists a
+    started task only some time after it has started it), and no reader keeps a view of its own."""
+    form = barrier.task_form(account)
     for desired in ("RUNNING", "STOPPED"):
-        for arn in listing("the run's tasks", "taskArns", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family,
-                           "--desired-status", desired):
-            if not form.fullmatch(arn):
-                raise Refused("the listing named something that is not a task of this cluster")
-            if arn not in arns:
-                arns.append(arn)
-    return barrier.described(arns) if arns else ({}, {})
+        listed = listing("the run's tasks", "taskArns", "ecs", "list-tasks", "--cluster", PROJECT, "--family", family,
+                         "--desired-status", desired)
+        known.update(arn for arn in listed if form.fullmatch(arn))
+        if not all(form.fullmatch(arn) for arn in listed):
+            raise Refused("the listing named something that is not a task of this cluster")
+    return barrier.described(sorted(known)) if known else ({}, {})
 
 
 def unsettled(tasks, failures):
@@ -217,7 +240,7 @@ def unsettled(tasks, failures):
             + [f"{arn.rsplit('/', 1)[1]} not described ({reason})" for arn, reason in sorted(failures.items())])
 
 
-def left_of(account, family, known=()):
+def left_of(account, family, known):
     """What of a run ECS and the logs still hold, one line each; a read that fails is named, never taken for absence."""
     left = []
     try:
@@ -245,19 +268,18 @@ def left_of(account, family, known=()):
     return left
 
 
-def remove(account, family, stop, known=(), pause=time.sleep, settle=False):
+def remove(account, family, stop, known, pause=time.sleep, settle=False):
     """A run's task definition and log, removed only once every task of it is seen STOPPED: the listed ones and the
-    known ones, each described. `stop` stops them first (this run's own). `settle`: a run of which no task is known
-    and none is listed is given the time of the rule for a task ECS does not show (three askings over
-    MISSING_SPAN_S) before that counts as no task. True only when it was removed."""
-    asked_empty, known = 0, list(known)
+    known ones (the run's one set, which this adds to), each described. `stop` stops them first (this run's own).
+    `settle`: a run of which no task is known and none is listed is given the time of the rule for a task ECS does
+    not show (three askings over MISSING_SPAN_S) before that counts as no task. True only when it was removed."""
+    asked_empty = 0
     for _ in range(LIMIT):
         try:
             tasks, failures = family_tasks(account, family, known)
         except Refused:
             return False
-        known = sorted(set(known) | set(tasks) | set(failures))   # a task seen in any poll stays known in the next
-        if settle and not tasks and not failures:
+        if settle and not known:
             asked_empty += 1
             if asked_empty < barrier.MISSING_CHECKS:
                 pause(barrier.MISSING_SPAN_S / (barrier.MISSING_CHECKS - 1))
@@ -355,7 +377,7 @@ def run_task(account, kind, image, entry, text, env, secrets, role_arn, pause=ti
             say(f"the start of {family}'s task was not confirmed: it may be running. Its task definition and log are KEPT; "
                 "once it has ended: make end-legacy-runs ARGS=--cleanup")
         else:
-            known = [started] if started else []
+            known = {started} if started else set()
             remove(account, family, stop=True, known=known, pause=pause)
             left = left_of(account, family, known)
             state["settled"] = not left
@@ -406,12 +428,13 @@ def step(digest, check, root, pause=time.sleep):
         say("CHECKED: the barrier is proved and the rows were counted; nothing was stored and nothing changed")
         return 0
     say(f"### the scope {SCOPE} ###")
+    capture = {"settled": True}   # until a capture task is asked for here, this run has none that could use the role
     if param_type(SCOPE) is None:
         role_arn = ensure_role(account, ROLE, param_arn(account, SCOPE), pause)
         code, lines = run_task(account, "capture", app_image(account, digest), ["python", "-u", "-c"], program_text(),
                                {"LEGACY_MODE": "capture", "LEGACY_IMAGE": digest, "LEGACY_PROVED_AT": proved_at,
                                 "LEGACY_PARAM": SCOPE, "LEGACY_REGION": REGION},
-                               {"DATABASE_URL": f"/{PROJECT}/DATABASE_URL"}, role_arn, pause)
+                               {"DATABASE_URL": f"/{PROJECT}/DATABASE_URL"}, role_arn, pause, capture)
         if not done(code, lines, "LEGACY capture: "):    # a lost answer, a refusal, a task that failed: what is stored decides
             say("the capture's task did not confirm its write; the stored scope decides")
     else:
@@ -435,7 +458,20 @@ def step(digest, check, root, pause=time.sleep):
         say(f"the marker's write did not confirm ({barrier.first_line(err)})")
     if param_type(MARKER) != "String":
         raise Refused(f"the rows are ended and read back, and the marker {MARKER} could not be written: run this again (it ends nothing twice)")
-    say(f"the role {ROLE}: removed" if remove_role(ROLE) else f"the role {ROLE} is still there: remove it with make end-legacy-runs ARGS=--cleanup")
+    # The role goes only when no capture task can still be using it: this run's is known ended, and no capture run of
+    # an earlier, interrupted attempt is left (a run's log is the last thing its removal deletes).
+    try:
+        groups = barrier.asked("the capture runs' logs", "logs", "describe-log-groups", "--log-group-name-prefix",
+                               f"/ecs/{PREFIX}-capture-").get("logGroups")
+        earlier = groups != []
+    except Refused:
+        earlier = True
+    if capture["settled"] and not earlier:
+        say(f"the role {ROLE}: removed" if remove_role(account, ROLE)
+            else f"the role {ROLE} is still there: remove it with make end-legacy-runs ARGS=--cleanup")
+    else:
+        say(f"the role {ROLE} is KEPT: a capture task is not known ended, or a capture run is left; once it has ended: "
+            "make end-legacy-runs ARGS=--cleanup")
     say(f"DONE: {read_back}. The cutover of REQ-481 is finished ({MARKER}); deploys no longer write tasks down.")
     return 0
 
@@ -471,7 +507,7 @@ def prove_role(pause=time.sleep):
         if state["settled"]:
             for one in (name, name + "-other"):
                 aws("ssm", "delete-parameter", "--name", one)
-            gone = remove_role(PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
+            gone = remove_role(account, PROOF_ROLE) and param_type(name) is None and param_type(name + "-other") is None
             say("removed the proof's parameter and role (checked)" if gone else
                 f"LEFT BEHIND: the proof's parameter {name} or the role {PROOF_ROLE}; remove them with make end-legacy-runs ARGS=--cleanup")
         else:   # its task is not known ended: the role and the parameter it may be using stay
@@ -484,12 +520,37 @@ def prove_role(pause=time.sleep):
     return 0 if gone else 1
 
 
+# --- a fence an earlier run left raised --------------------------------------------------------------------------------------------
+def resolve(arns):
+    """The operator's explicit word about a run that left its fence raised (cutover_barrier.py): these are the tasks
+    that run named as seen and not written down. They are written down now, read back, and only then is the fence
+    lowered. With no task named, the operator says that run named none."""
+    account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
+    since = barrier.fence()
+    if since is None:
+        say("no fence is raised; nothing to resolve, and nothing was written")
+        return 0
+    form = barrier.task_form(account)
+    if not all(form.fullmatch(arn) for arn in arns):
+        raise Refused("one of these is not the ARN of a task of this cluster; nothing was written and the fence stays raised")
+    for arn in arns:
+        barrier.write_down(arn, barrier.SEEN)
+    stored = barrier.record(account, barrier.RECORD) + barrier.record(account, barrier.SEEN)
+    if not all(arn in stored for arn in arns):
+        raise Refused("a named task does not read back from the records; the fence stays raised")
+    barrier.lower_fence()
+    say(f"RESOLVED: the fence raised at {since} is lowered; {len(arns)} task(s) named and written down "
+        f"({', '.join(arn.rsplit('/', 1)[1] for arn in arns) or 'none named'}). The step asks about each of them by name from now on")
+    return 0
+
+
 # --- status and cleanup ---------------------------------------------------------------------------------------------------------------
 def status():
     account = must("reading the account", "sts", "get-caller-identity", "--query", "Account", "--output", "text")
     for what, read in (("marker " + MARKER, lambda: param_type(MARKER) or "missing"),
                        ("scope " + SCOPE, lambda: param_type(SCOPE) or "missing"),
-                       ("old tasks written down", lambda: str(len(barrier.record(account))))):
+                       ("old tasks written down", lambda: str(len(barrier.record(account)))),
+                       ("a run's fence " + barrier.FENCE, lambda: (lambda since: f"RAISED at {since} (see --resolve)" if since else "not raised")(barrier.fence()))):
         try:
             print(f"{what}: {read()}")
         except Refused as refused:
@@ -514,16 +575,16 @@ def cleanup(pause=time.sleep):
     logs = [g.get("logGroupName", "")[len("/ecs/"):] for g in groups if isinstance(g, dict)]
     bad = 0
     for family in sorted(set(families) | set(logs)):
-        try:   # the tasks this first look shows stay known through the whole removal, whatever later listings show
-            tasks, failures = family_tasks(account, family)
-            known = sorted(set(tasks) | set(failures))
+        known = set()   # the run's one set: this look, the look at what is left and the removal's polls all add to it
+        try:
+            family_tasks(account, family, known)
         except Refused:
             say(f"LEFT BEHIND by {family}: its tasks could not be read")
             bad += 1
             continue
         if not left_of(account, family, known):
             continue
-        remove(account, family, stop=False, known=known, pause=pause, settle=not known)
+        remove(account, family, stop=False, known=known, pause=pause, settle=True)
         left = left_of(account, family, known)
         say(f"LEFT BEHIND by {family}: {'; '.join(left)}" if left else f"{family}: removed (checked)")
         bad += bool(left)
@@ -532,7 +593,7 @@ def cleanup(pause=time.sleep):
             "itself; run this again afterwards")
         return 1
     for name in (ROLE, PROOF_ROLE):
-        if not remove_role(name):
+        if not remove_role(account, name):
             bad += 1
     proofs_left = [p.get("Name") for p in barrier.asked("the proof parameters", "ssm", "describe-parameters", "--parameter-filters",
                                                         f"Key=Name,Option=BeginsWith,Values=/{PROJECT}/cutover/proof-").get("Parameters", [])]
@@ -544,7 +605,8 @@ def cleanup(pause=time.sleep):
 
 
 def main(argv):
-    usage = "usage: end_legacy_runs.py sha256:<digest> | --check sha256:<digest> | --prove-role | --status | --cleanup"
+    usage = ("usage: end_legacy_runs.py sha256:<digest> | --check sha256:<digest> | --prove-role | --status | --cleanup"
+             " | --resolve [<task ARN> ...]")
     try:
         if argv == ["--status"]:
             return status()
@@ -552,6 +614,8 @@ def main(argv):
             return cleanup()
         if argv == ["--prove-role"]:
             return prove_role()
+        if argv[:1] == ["--resolve"] and not any(a.startswith("-") for a in argv[1:]):
+            return resolve(argv[1:])
         if len(argv) == 2 and argv[0] == "--check":
             return step(argv[1], True, HERE.parents[1])
         if len(argv) == 1 and not argv[0].startswith("-"):

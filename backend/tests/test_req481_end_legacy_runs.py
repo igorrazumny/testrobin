@@ -99,6 +99,8 @@ class Cloud(World):
             return 0, json.dumps({"Parameters": [{"Name": n, "Type": self.params[n]["Type"]} for n in names]}), ""
         if cmd == "ssm get-parameter":
             name = after("--name")
+            if name not in self.params:
+                return said("ParameterNotFound", "GetParameter")
             return 0, json.dumps({"Parameter": {"Name": name, **{k: self.params[name][k] for k in ("Type", "Value")}}}), ""
         if cmd == "ssm delete-parameter":
             return (0, "", "") if self.params.pop(after("--name"), None) else said("ParameterNotFound", "DeleteParameter")
@@ -512,8 +514,80 @@ def test_a_removal_keeps_a_task_one_of_its_own_polls_has_seen(capsys, cloud):
         return real(*args)
     cloud.aws = then_empty
     script.barrier.aws = lambda *a: then_empty(*a)
-    assert script.remove(ACCOUNT, family, stop=True, known=(), pause=cloud.sleep) is False
+    assert script.remove(ACCOUNT, family, stop=True, known=set(), pause=cloud.sleep) is False
     assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and len(looks) > 2
+
+
+def test_the_cleanup_remembers_a_task_only_its_look_at_what_is_left_has_seen(capsys, cloud):
+    """The first listings show nothing, the look at what is left shows the running
+    task, and the listings after it show nothing again. Every reader adds to the run's one set of known tasks."""
+    cloud.db.add()
+    cloud.never_stops = True
+    assert go(capsys, cloud, NEW)[0] == 1
+    family = kept(cloud, "capture")[0]
+    real, looks = cloud.aws, []
+
+    def shown_once(*args):                                      # looks 1 and 2: nothing; 3 and 4: the task; then nothing
+        if args[:2] == ("ecs", "list-tasks") and "--family" in args:
+            looks.append(args)
+            if len(looks) not in (3, 4):
+                return 0, json.dumps({"taskArns": []}), ""
+        return real(*args)
+    cloud.aws = shown_once
+    script.barrier.aws = lambda *a: shown_once(*a)
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and f"LEFT BEHIND by {family}: tasks not seen stopped" in out and "are KEPT" in out
+    assert kept(cloud, "capture")[1:] == ("ACTIVE", True) and script.ROLE in cloud.roles and len(looks) > 4
+
+
+@pytest.mark.parametrize("role", [
+    {"trust": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::999999999999:root"}, "Action": "sts:AssumeRole"}]},
+     "policies": {"capture": {"Statement": []}}, "attached": []},
+    {"trust": None, "policies": {"capture": {"Statement": []}, "another": {"Statement": []}}, "attached": []},
+    {"trust": None, "policies": {}, "attached": [{"PolicyName": "AdministratorAccess"}]},
+])
+def test_a_role_the_step_did_not_make_is_never_removed(capsys, cloud, role):
+    """A role of the proof's name that the rehearsal's own check rejects is left as it
+    is, by the rehearsal and by the cleanup, for either name."""
+    role = {**role, "trust": role["trust"] or script.TRUST}
+    for name in (script.PROOF_ROLE, script.ROLE):
+        cloud.roles[name] = json.loads(json.dumps(role))
+    before = json.dumps(cloud.roles, sort_keys=True)
+    code, out = go(capsys, cloud, "--prove-role")
+    assert code == 1 and "it was given nothing" in out and cloud.ran == []
+    assert f"the role {script.PROOF_ROLE} does not read as one this step made" in out
+    code, out = go(capsys, cloud, "--cleanup")
+    assert code == 1 and f"the role {script.ROLE} does not read as one this step made" in out
+    assert json.dumps(cloud.roles, sort_keys=True) == before
+
+
+def test_the_step_keeps_the_capture_role_while_an_earlier_capture_run_is_left(capsys, cloud):
+    """Nothing a task may be using is removed before that task is seen stopped: a capture run an interrupted attempt
+    left (its log is still there) keeps the role, also when this run's own tasks all ended."""
+    cloud.db.add()
+    cloud.roles[script.ROLE] = {"trust": script.TRUST, "policies": {}, "attached": []}
+    cloud.logs["/ecs/testrobin-legacy-capture-20261126T140000Z-1-1"] = {}
+    code, out = go(capsys, cloud, NEW)
+    assert code == 0 and "DONE: " in out and f"the role {script.ROLE} is KEPT" in out and script.ROLE in cloud.roles
+
+
+def test_resolve_writes_the_named_tasks_down_and_only_then_lowers_the_fence(capsys, cloud):
+    assert go(capsys, cloud, "--resolve")[1].count("no fence is raised; nothing to resolve") == 1
+    cloud.params[script.barrier.FENCE] = {"Value": "2026-11-26T14:00:00Z", "Type": "String"}
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "an earlier run raised its fence at 2026-11-26T14:00:00Z" in out and cloud.ran == []
+    assert "fence /testrobin/cutover/attempt-open: RAISED at 2026-11-26T14:00:00Z" in go(capsys, cloud, "--status")[1]
+    code, out = go(capsys, cloud, "--resolve", "arn:aws:ecs:us-east-2:999999999999:task/other/" + "0" * 32)
+    assert code == 1 and "not the ARN of a task of this cluster" in out and script.barrier.FENCE in cloud.params
+    cloud.fail_named[("ssm put-parameter", script.barrier.SEEN)] = said("ThrottlingException", "PutParameter")
+    assert go(capsys, cloud, "--resolve", arn(7))[0] == 1 and script.barrier.FENCE in cloud.params and cloud.seen() == []
+    cloud.fail_named.clear()
+    cloud.tasks[arn(7)] = {**cloud.task("RUNNING", "RUNNING", OLD), "desired": "HIDDEN"}       # runs the old image, in no listing
+    code, out = go(capsys, cloud, "--resolve", arn(7))
+    assert code == 0 and "RESOLVED: the fence raised at 2026-11-26T14:00:00Z is lowered; 1 task(s) named" in out
+    assert script.barrier.FENCE not in cloud.params and cloud.seen() == [f"/testrobin/cutover/seen-tasks/{7:032x}"]
+    code, out = go(capsys, cloud, NEW)
+    assert code == 1 and "runs another image and is RUNNING" in out and cloud.ran == []
 
 
 def test_the_cleanup_does_not_take_a_listing_without_its_list_for_no_task(capsys, cloud):
