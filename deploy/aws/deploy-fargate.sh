@@ -381,6 +381,27 @@ else
   echo "control: off (no /${PROJECT}/CONTROL_SECRET in SSM)"
 fi
 # --- end controller's credential ---
+# --- the origin's TLS pair (REQ-594 clause 6; the step 2 cert plan section 5) ---
+# Given to the app when SSM holds it; without it the app has no TLS listener, as before. Whether SSM holds it is
+# read, never guessed: a read that fails stops the deploy here, before the service is touched. And the pair is
+# proved first: one task of this very image gets it injected and loads it as the app does; only then does the
+# service's task definition carry it. The deploy never reads the pair's value.
+TLS_JSON=""
+FOUND_TLS=$(aws ssm get-parameters --names "/${PROJECT}/ORIGIN_TLS_PAIR" --region "$REGION" \
+  --query 'Parameters[].Name' --output text) || die "could not read whether SSM holds the TLS pair; the service was not changed"
+if [ "$FOUND_TLS" = "/${PROJECT}/ORIGIN_TLS_PAIR" ]; then
+  echo "### the TLS pair: proved in a task of its own before the service gets it (REQ-594) ###"
+  python3 -I "$(cd "$(dirname "$0")" && pwd)/prove_tls_pair.py" "$IMAGE" \
+    || die "the TLS pair was not proved in a task of this image; the service was not changed. Read the lines above; make setup-cert ARGS=--status shows the stored pair"
+  TLS_JSON=",
+      {\"name\": \"ORIGIN_TLS_PAIR\", \"valueFrom\": \"${P}/ORIGIN_TLS_PAIR\"}"
+  echo "TLS: on (/${PROJECT}/ORIGIN_TLS_PAIR, proved)"
+elif [ -z "$FOUND_TLS" ] || [ "$FOUND_TLS" = "None" ]; then
+  echo "TLS: off (no /${PROJECT}/ORIGIN_TLS_PAIR in SSM)"
+else
+  die "SSM's answer about the TLS pair was not understood (${FOUND_TLS}); the service was not changed"
+fi
+# --- end TLS pair ---
 # REQ-594 phase 2 step 2: the load balancer's health checks come from inside the VPC and carry no origin
 # header; the app exempts exactly those (GET /health on 8080 from these ranges), so it is given the VPC's ranges.
 VPC=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true --region "$REGION" --query 'Vpcs[0].VpcId' --output text)
@@ -427,7 +448,7 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
       {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}${EVIDENCE_ENV}
     ],
-    "secrets": [${SECRETS_JSON}${CONTROL_JSON}${AGENT_SECRETS}
+    "secrets": [${SECRETS_JSON}${CONTROL_JSON}${TLS_JSON}${AGENT_SECRETS}
     ],
     "logConfiguration": {
       "logDriver": "awslogs",

@@ -43,6 +43,42 @@ def stored(new=None):   # REQ-481: the parameters the deploy's cutover record ma
         with open(path + ".new", "w") as f: json.dump(new, f)
         os.replace(path + ".new", path)
     return json.load(open(path)) if os.path.exists(path) else {}
+# REQ-594: the TLS pair's proof task (deploy/aws/prove_tls_pair.py, run by the deploy when SSM holds the pair). Its
+# calls ask for JSON, as end_legacy_runs.py's runner does. FAKE_TLS_PROOF: unset = the task loads the pair; "bad" =
+# it does not; "lost" = the task starts and RunTask's answer never arrives.
+PROOF = os.path.join(D, "proof.json")
+def proof(new=None):
+    if new is not None: json.dump(new, open(PROOF, "w"))
+    return json.load(open(PROOF)) if os.path.exists(PROOF) else {}
+TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "ab" * 16
+tls = os.environ.get("FAKE_TLS_PROOF", "ok")
+if cmd == "ecs register-task-definition" and not arg("--cli-input-json").startswith("file://"):
+    d = json.loads(arg("--cli-input-json"))
+    proof({"definition": d, "family": d["family"], "status": "ACTIVE", "log": True, "started": False})
+    print("arn:aws:ecs:us-east-2:123456789012:task-definition/%s:1" % d["family"]); sys.exit(0)
+if proof():
+    p = proof()
+    if cmd == "ecs run-task":
+        p["started"] = True; proof(p)
+        if tls == "lost": refuse("ServerException", "RunTask", "no answer")
+        print(TASK); sys.exit(0)
+    if cmd == "ecs list-tasks" and "--family" in a:
+        print(json.dumps({"taskArns": [TASK] if p["started"] and tls != "lost" and arg("--desired-status") == "STOPPED" else []})); sys.exit(0)
+    if cmd == "ecs describe-tasks" and TASK in a:
+        print(json.dumps({"tasks": [{"taskArn": TASK, "lastStatus": "STOPPED", "containers": [{"exitCode": 1 if tls == "bad" else 0}]}],
+                          "failures": []})); sys.exit(0)
+    if cmd == "logs get-log-events":
+        lines = (["PROOF pair: does not load (ORIGIN_TLS_PAIR does not load as a key followed by its certificate chain (SSLError); TestRobin does not start (REQ-594).)", "PROOF done rc=1"]
+                 if tls == "bad" else ["PROOF pair: loaded as the app loads it", "PROOF done rc=0"])
+        print(json.dumps({"events": [{"message": line} for line in lines]})); sys.exit(0)
+    if cmd == "ecs list-task-definitions":
+        print(json.dumps({"taskDefinitionArns": ["td/%s:1" % p["family"]] if p["status"] == arg("--status") else []})); sys.exit(0)
+    if cmd in ("ecs deregister-task-definition", "ecs delete-task-definitions"):
+        p["status"] = "INACTIVE" if "deregister" in cmd else "GONE"; proof(p); sys.exit(0)
+    if cmd == "logs delete-log-group": p["log"] = False; proof(p); sys.exit(0)
+    if cmd == "logs describe-log-groups":
+        print(json.dumps({"logGroups": [{"logGroupName": "/ecs/" + p["family"]}] if p["log"] else []})); sys.exit(0)
+    if cmd == "ecs stop-task": sys.exit(0)
 if cmd == "sts get-caller-identity": print("123456789012")
 elif cmd == "ssm describe-parameters":
     # REQ-481: whether the cutover is finished. FAKE_CUTOVER: unset = finished (the marker exists, nothing is written
@@ -88,6 +124,8 @@ elif cmd in ("ecr describe-repositories", "ecr describe-images", "logs create-lo
 elif cmd == "ssm get-parameter":
     if arg("--name").split("/")[-1] not in ssm: sys.exit(254)
 elif cmd == "ssm get-parameters":
+    if os.environ.get("FAKE_TLS_READ_FAIL") and any(n.endswith("/ORIGIN_TLS_PAIR") for n in args_after("--names")):
+        refuse("ThrottlingException", "GetParameters", "ParameterNotFound is only a word in this text")
     print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
 elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
 elif cmd == "iam get-role" and arg("--role-name") == "testrobin-task-role":
