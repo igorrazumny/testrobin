@@ -80,6 +80,26 @@ if proof():
         print(json.dumps({"logGroups": [{"logGroupName": "/ecs/" + p["family"]}] if p["log"] else []})); sys.exit(0)
     if cmd == "ecs stop-task": sys.exit(0)
 if cmd == "sts get-caller-identity": print("123456789012")
+elif cmd == "ssm describe-parameters" and "ORIGIN_TLS_PAIR" in (arg("--parameter-filters") or ""):
+    # REQ-594: the TLS pair's metadata, asked as JSON before the proof (look 1) and before the service's change
+    # (look 2). In FAKE_SSM = it is stored. FAKE_TLS_META: "<look>:<what>" bends that look: fail (refused), partial
+    # (a NextToken), changed (a newer version), touched (the same version, another time), gone, appears, string
+    # (a parameter that is no SecureString), noversion.
+    looks = os.path.join(D, "tls-looks"); n = (int(open(looks).read()) if os.path.exists(looks) else 0) + 1
+    open(looks, "w").write(str(n))
+    bend = dict(b.split(":") for b in filter(None, os.environ.get("FAKE_TLS_META", "").split(","))).get(str(n))
+    one = {"Name": "/testrobin/ORIGIN_TLS_PAIR", "Type": "SecureString", "Version": 3, "LastModifiedDate": "2026-11-20T13:51:07.123000+00:00"}
+    there = "ORIGIN_TLS_PAIR" in ssm
+    if bend == "fail": refuse("ThrottlingException", "DescribeParameters", "ParameterNotFound is only a word in this text")
+    if bend == "changed": one["Version"] = 4
+    if bend == "touched": one["LastModifiedDate"] = "2026-11-20T13:51:07.124000+00:00"
+    if bend == "string": one["Type"] = "String"
+    if bend == "noversion": del one["Version"]
+    if bend == "gone": there = False
+    if bend == "appears": there = True
+    answer = {"Parameters": [one] if there else []}
+    if bend == "partial": answer["NextToken"] = "more"
+    print(json.dumps(answer))
 elif cmd == "ssm describe-parameters":
     # REQ-481: whether the cutover is finished. FAKE_CUTOVER: unset = finished (the marker exists, nothing is written
     # down); "open" = no marker; "unreadable" = the read fails; anything else is printed as the answer
@@ -124,8 +144,6 @@ elif cmd in ("ecr describe-repositories", "ecr describe-images", "logs create-lo
 elif cmd == "ssm get-parameter":
     if arg("--name").split("/")[-1] not in ssm: sys.exit(254)
 elif cmd == "ssm get-parameters":
-    if os.environ.get("FAKE_TLS_READ_FAIL") and any(n.endswith("/ORIGIN_TLS_PAIR") for n in args_after("--names")):
-        refuse("ThrottlingException", "GetParameters", "ParameterNotFound is only a word in this text")
     print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
 elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
 elif cmd == "iam get-role" and arg("--role-name") == "testrobin-task-role":

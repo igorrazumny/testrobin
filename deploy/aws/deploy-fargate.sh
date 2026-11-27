@@ -382,24 +382,55 @@ else
 fi
 # --- end controller's credential ---
 # --- the origin's TLS pair (REQ-594 clause 6; the step 2 cert plan section 5) ---
-# Given to the app when SSM holds it; without it the app has no TLS listener, as before. Whether SSM holds it is
-# read, never guessed: a read that fails stops the deploy here, before the service is touched. And the pair is
-# proved first: one task of this very image gets it injected and loads it as the app does; only then does the
-# service's task definition carry it. The deploy never reads the pair's value.
+# Given to the app when SSM holds it; without it the app has no TLS listener, as before. The rule:
+#   The disposable task must load the injected pair successfully. The deploy observes the pair's metadata before the
+#   proof and again immediately before creating or updating the service. It proceeds only when both observations are
+#   complete, readable and unchanged. This detects an observed change during the deploy; it does not lock the
+#   parameter or bind a future task's injected value. Each service task reads the current stored pair when it starts.
+#   A later replacement may therefore be unproved by this deploy. If that value does not load, the app refuses to
+#   start; there is no fallback to serving without the configured TLS.
+# The deploy never reads the pair's value.
+tls_pair_meta() {  # prints "absent", or "version N, modified T" for the one parameter of that exact name; fails on anything else
+  local answer
+  answer=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=/${PROJECT}/ORIGIN_TLS_PAIR" \
+    --region "$REGION" --output json) || return 1
+  printf '%s' "$answer" | python3 -I -c '
+import json, sys
+try:
+    answer = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+found = answer.get("Parameters") if isinstance(answer, dict) else None
+if not isinstance(found, list) or answer.get("NextToken"):
+    sys.exit(1)                                   # not a whole answer: unknown, never "absent"
+if not found:
+    print("absent"); sys.exit(0)
+one = found[0] if len(found) == 1 and isinstance(found[0], dict) else {}
+version, modified = one.get("Version"), one.get("LastModifiedDate")
+if (one.get("Name") != sys.argv[1] or one.get("Type") != "SecureString" or isinstance(version, bool)
+        or not isinstance(version, int) or version < 1 or isinstance(modified, bool)
+        or not isinstance(modified, (str, int, float)) or modified in ("", 0)):
+    sys.exit(1)
+print("version %d, modified %s" % (version, json.dumps(modified)))' "/${PROJECT}/ORIGIN_TLS_PAIR"
+}
 TLS_JSON=""
-FOUND_TLS=$(aws ssm get-parameters --names "/${PROJECT}/ORIGIN_TLS_PAIR" --region "$REGION" \
-  --query 'Parameters[].Name' --output text) || die "could not read whether SSM holds the TLS pair; the service was not changed"
-if [ "$FOUND_TLS" = "/${PROJECT}/ORIGIN_TLS_PAIR" ]; then
+TASK_IMAGE="$IMAGE"
+TLS_BEFORE=$(tls_pair_meta) || die "could not read whether SSM holds the TLS pair, or its metadata is not whole; the service was not changed"
+if [ "$TLS_BEFORE" != absent ]; then
   echo "### the TLS pair: proved in a task of its own before the service gets it (REQ-594) ###"
-  python3 -I "$(cd "$(dirname "$0")" && pwd)/prove_tls_pair.py" "$IMAGE" \
+  # The proof and the service must run the same image: the tag is resolved to its digest once, here, and both name
+  # the image by that digest. A tag can be pushed again between two task starts; a digest cannot change.
+  TLS_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
+    --query 'imageDetails[0].imageDigest' --output text) || die "could not read the image's digest from the registry; the service was not changed"
+  [[ "$TLS_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "the registry's answer for the image's digest was not a digest (${TLS_DIGEST}); the service was not changed"
+  TASK_IMAGE="${ECR}@${TLS_DIGEST}"
+  python3 -I "$(cd "$(dirname "$0")" && pwd)/prove_tls_pair.py" "$TASK_IMAGE" \
     || die "the TLS pair was not proved in a task of this image; the service was not changed. Read the lines above; make setup-cert ARGS=--status shows the stored pair"
   TLS_JSON=",
       {\"name\": \"ORIGIN_TLS_PAIR\", \"valueFrom\": \"${P}/ORIGIN_TLS_PAIR\"}"
-  echo "TLS: on (/${PROJECT}/ORIGIN_TLS_PAIR, proved)"
-elif [ -z "$FOUND_TLS" ] || [ "$FOUND_TLS" = "None" ]; then
-  echo "TLS: off (no /${PROJECT}/ORIGIN_TLS_PAIR in SSM)"
+  echo "TLS: on (/${PROJECT}/ORIGIN_TLS_PAIR; a task of this image loaded it; metadata observed before the proof: ${TLS_BEFORE})"
 else
-  die "SSM's answer about the TLS pair was not understood (${FOUND_TLS}); the service was not changed"
+  echo "TLS: off (no /${PROJECT}/ORIGIN_TLS_PAIR in SSM)"
 fi
 # --- end TLS pair ---
 # REQ-594 phase 2 step 2: the load balancer's health checks come from inside the VPC and carry no origin
@@ -429,7 +460,7 @@ cat > "$TASKDEF_JSON" <<JSON
   "executionRoleArn": "${EXEC_ARN}",${TASK_ROLE_JSON}
   "containerDefinitions": [{
     "name": "${PROJECT}",
-    "image": "${IMAGE}",
+    "image": "${TASK_IMAGE}",
     "essential": true,
     "stopTimeout": ${STOP_TIMEOUT},
     "portMappings": [{"containerPort": 8080, "protocol": "tcp"}],
@@ -486,6 +517,13 @@ if [ "$CUTOVER_OPEN" = 1 ]; then
     --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
 fi
 
+# REQ-594: the pair's metadata once more, immediately before the service is created or updated (the rule above).
+TLS_AFTER=$(tls_pair_meta) || die "the TLS pair's metadata could not be read again before the service's change; the service was not changed. Run the deploy again"
+[ "$TLS_AFTER" = "$TLS_BEFORE" ] \
+  || die "the stored TLS pair changed during the deploy (before the proof: ${TLS_BEFORE}; now: ${TLS_AFTER}); the service was not changed. Run the deploy again"
+if [ "$TLS_BEFORE" != absent ]; then
+  echo "TLS pair: metadata observed before and after the proof: ${TLS_BEFORE}. Each task reads the stored pair when it starts; one stored later is not proved by this deploy"
+fi
 echo "### create or update ECS service ###"
 if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region "$REGION" --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
   # reassert --network-configuration on update too (not just create): keeps assignPublicIp +
