@@ -87,7 +87,7 @@ elif cmd == "ssm describe-parameters" and "ORIGIN_TLS_PAIR" in (arg("--parameter
     # (a parameter that is no SecureString), noversion.
     looks = os.path.join(D, "tls-looks"); n = (int(open(looks).read()) if os.path.exists(looks) else 0) + 1
     open(looks, "w").write(str(n))
-    bend = dict(b.split(":") for b in filter(None, os.environ.get("FAKE_TLS_META", "").split(","))).get(str(n))
+    bend = dict(b.split(":", 1) for b in filter(None, os.environ.get("FAKE_TLS_META", "").split(";"))).get(str(n))
     one = {"Name": "/testrobin/ORIGIN_TLS_PAIR", "Type": "SecureString", "Version": 3, "LastModifiedDate": "2026-11-20T13:51:07.123000+00:00"}
     there = "ORIGIN_TLS_PAIR" in ssm
     if bend == "fail": refuse("ThrottlingException", "DescribeParameters", "ParameterNotFound is only a word in this text")
@@ -95,11 +95,12 @@ elif cmd == "ssm describe-parameters" and "ORIGIN_TLS_PAIR" in (arg("--parameter
     if bend == "touched": one["LastModifiedDate"] = "2026-11-20T13:51:07.124000+00:00"
     if bend == "string": one["Type"] = "String"
     if bend == "noversion": del one["Version"]
+    if bend and bend.startswith("time="): one["LastModifiedDate"] = json.loads(bend[5:])   # another value for the time
     if bend == "gone": there = False
     if bend == "appears": there = True
     answer = {"Parameters": [one] if there else []}
     if bend == "partial": answer["NextToken"] = "more"
-    print(json.dumps(answer))
+    print(json.dumps(answer))   # NaN and Infinity print as Python writes them, which the script's reader also takes
 elif cmd == "ssm describe-parameters":
     # REQ-481: whether the cutover is finished. FAKE_CUTOVER: unset = finished (the marker exists, nothing is written
     # down); "open" = no marker; "unreadable" = the read fails; anything else is printed as the answer
@@ -136,6 +137,11 @@ elif cmd == "ssm get-parameters-by-path":
     assert arg("--output") == "json", a   # text output does not keep a value's boundaries: the deploy reads JSON
     print(json.dumps({"Parameters": [{"Name": n, "Type": v["Type"], "Value": v["Value"]} for n, v in stored().items()
                                      if n.startswith(arg("--path") + "/")]}))
+elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or "") and os.environ.get("FAKE_DIGEST_THEN"):
+    # REQ-594: the tag is pushed again during the deploy: the first asking answers FAKE_DIGEST, later ones this
+    asked_ = os.path.join(D, "digest-asked"); n = (int(open(asked_).read()) if os.path.exists(asked_) else 0) + 1
+    open(asked_, "w").write(str(n))
+    print(os.environ["FAKE_DIGEST"] if n == 1 else os.environ["FAKE_DIGEST_THEN"])
 elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or ""):   # REQ-481: the digest the deploy prints
     print(os.environ.get("FAKE_DIGEST", "None"))
 elif cmd == "ecr get-login-password": print("a-registry-token")

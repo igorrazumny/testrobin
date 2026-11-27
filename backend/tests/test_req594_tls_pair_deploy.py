@@ -109,6 +109,34 @@ def test_a_pair_that_changed_or_cannot_be_read_again_after_the_proof_stops_the_d
     assert unchanged(fake) and "ecs run-task" in cmds(fake) and len(looks(fake)) == 2
 
 
+@pytest.mark.parametrize("look", [1, 2])
+@pytest.mark.parametrize("time", ['"not-a-timestamp"', '" "', '"2026-11-20"', '"2026-13-45T99:00:00+00:00"', "NaN", "Infinity", "-5", "0", "true", "null", "[1]"])
+def test_a_modification_time_that_does_not_read_as_a_time_is_unknown_metadata(fake, look, time):
+    """Two equal answers with a time that is no time passed as unchanged. Whatever does
+    not read as a timestamp (ISO text, or finite seconds) makes the look unreadable, at either look."""
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_META=f"1:time={time};2:time={time}" if look == 1 else f"2:time={time}", **QUICK)
+    assert r.returncode != 0 and unchanged(fake)
+    assert ("could not read whether SSM holds the TLS pair, or its metadata is not whole" if look == 1
+            else "could not be read again before the service's change") in r.stderr
+    assert ("ecs run-task" in cmds(fake)) == (look == 2)
+
+
+@pytest.mark.parametrize("time", ['"2026-11-20T13:51:07Z"', '"2026-11-20T13:51:07.123+01:00"', "1795182667.123", "1795182667"])
+def test_both_forms_of_a_real_time_are_read(fake, time):
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_META=f"1:time={time};2:time={time}", **QUICK)
+    assert r.returncode == 0 and f"metadata observed before and after the proof: version 3, modified {time}" in r.stdout
+
+
+def test_the_cutovers_command_names_the_digest_the_service_runs(fake):
+    """With the cutover open, the tag was asked a second time for the printed command;
+    a tag pushed again in between made it name another image than the service's definition."""
+    other = "sha256:" + "6b" * 32
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_CUTOVER="open", FAKE_DIGEST_THEN=other, **QUICK)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"make end-legacy-runs ARGS={DIGEST}" in r.stdout and other not in r.stdout
+    assert json.loads((fake / "taskdef.json").read_text())["containerDefinitions"][0]["image"] == IMAGE
+
+
 def test_a_pair_that_appears_during_a_deploy_without_one_stops_the_deploy(fake):
     """It was absent before, so nothing was proved: the deploy does not call that the original state."""
     r = run(fake, DEPLOY, ssm=BASE, FAKE_TLS_META="2:appears", **QUICK)

@@ -395,11 +395,23 @@ tls_pair_meta() {  # prints "absent", or "version N, modified T" for the one par
   answer=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=/${PROJECT}/ORIGIN_TLS_PAIR" \
     --region "$REGION" --output json) || return 1
   printf '%s' "$answer" | python3 -I -c '
-import json, sys
+import datetime, json, math, sys
 try:
     answer = json.load(sys.stdin)
 except ValueError:
     sys.exit(1)
+def a_time(value):   # the two forms the CLI gives a timestamp: ISO 8601 text, or seconds since 1970 as a finite number
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value > 0
+    if not isinstance(value, str) or value != value.strip() or "T" not in value:
+        return False
+    try:
+        datetime.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return True
 found = answer.get("Parameters") if isinstance(answer, dict) else None
 if not isinstance(found, list) or answer.get("NextToken"):
     sys.exit(1)                                   # not a whole answer: unknown, never "absent"
@@ -408,9 +420,8 @@ if not found:
 one = found[0] if len(found) == 1 and isinstance(found[0], dict) else {}
 version, modified = one.get("Version"), one.get("LastModifiedDate")
 if (one.get("Name") != sys.argv[1] or one.get("Type") != "SecureString" or isinstance(version, bool)
-        or not isinstance(version, int) or version < 1 or isinstance(modified, bool)
-        or not isinstance(modified, (str, int, float)) or modified in ("", 0)):
-    sys.exit(1)
+        or not isinstance(version, int) or version < 1 or not a_time(modified)):
+    sys.exit(1)                                   # a time that does not read as one is unknown metadata, as the rest
 print("version %d, modified %s" % (version, json.dumps(modified)))' "/${PROJECT}/ORIGIN_TLS_PAIR"
 }
 TLS_JSON=""
@@ -513,8 +524,12 @@ if [ "$CUTOVER_OPEN" = 1 ]; then
     --value "the deploy looked at the cluster's tasks before it changed the service" \
     --description "REQ-481: a deploy took its snapshot of the tasks it replaces" --region "$REGION" >/dev/null \
     || die "the note that the snapshot was taken could not be written; the service was not changed. Run the deploy again"
-  CUTOVER_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
-    --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
+  if [ -n "${TLS_DIGEST:-}" ]; then
+    CUTOVER_DIGEST="$TLS_DIGEST"   # the digest the service's definition names: the tag is not asked a second time
+  else
+    CUTOVER_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
+      --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
+  fi
 fi
 
 # REQ-594: the pair's metadata once more, immediately before the service is created or updated (the rule above).
