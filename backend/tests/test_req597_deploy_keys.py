@@ -43,7 +43,64 @@ def stored(new=None):   # REQ-481: the parameters the deploy's cutover record ma
         with open(path + ".new", "w") as f: json.dump(new, f)
         os.replace(path + ".new", path)
     return json.load(open(path)) if os.path.exists(path) else {}
+# REQ-594: the TLS pair's proof task (deploy/aws/prove_tls_pair.py, run by the deploy when SSM holds the pair). Its
+# calls ask for JSON, as end_legacy_runs.py's runner does. FAKE_TLS_PROOF: unset = the task loads the pair; "bad" =
+# it does not; "lost" = the task starts and RunTask's answer never arrives.
+PROOF = os.path.join(D, "proof.json")
+def proof(new=None):
+    if new is not None: json.dump(new, open(PROOF, "w"))
+    return json.load(open(PROOF)) if os.path.exists(PROOF) else {}
+TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "ab" * 16
+tls = os.environ.get("FAKE_TLS_PROOF", "ok")
+if cmd == "ecs register-task-definition" and not arg("--cli-input-json").startswith("file://"):
+    d = json.loads(arg("--cli-input-json"))
+    proof({"definition": d, "family": d["family"], "status": "ACTIVE", "log": True, "started": False})
+    print("arn:aws:ecs:us-east-2:123456789012:task-definition/%s:1" % d["family"]); sys.exit(0)
+if proof():
+    p = proof()
+    if cmd == "ecs run-task":
+        p["started"] = True; proof(p)
+        if tls == "lost": refuse("ServerException", "RunTask", "no answer")
+        print(TASK); sys.exit(0)
+    if cmd == "ecs list-tasks" and "--family" in a:
+        print(json.dumps({"taskArns": [TASK] if p["started"] and tls != "lost" and arg("--desired-status") == "STOPPED" else []})); sys.exit(0)
+    if cmd == "ecs describe-tasks" and TASK in a:
+        print(json.dumps({"tasks": [{"taskArn": TASK, "lastStatus": "STOPPED", "containers": [{"exitCode": 1 if tls == "bad" else 0}]}],
+                          "failures": []})); sys.exit(0)
+    if cmd == "logs get-log-events":
+        lines = (["PROOF pair: does not load (ORIGIN_TLS_PAIR does not load as a key followed by its certificate chain (SSLError); TestRobin does not start (REQ-594).)", "PROOF done rc=1"]
+                 if tls == "bad" else ["PROOF pair: loaded as the app loads it", "PROOF done rc=0"])
+        print(json.dumps({"events": [{"message": line} for line in lines]})); sys.exit(0)
+    if cmd == "ecs list-task-definitions":
+        print(json.dumps({"taskDefinitionArns": ["td/%s:1" % p["family"]] if p["status"] == arg("--status") else []})); sys.exit(0)
+    if cmd in ("ecs deregister-task-definition", "ecs delete-task-definitions"):
+        p["status"] = "INACTIVE" if "deregister" in cmd else "GONE"; proof(p); sys.exit(0)
+    if cmd == "logs delete-log-group": p["log"] = False; proof(p); sys.exit(0)
+    if cmd == "logs describe-log-groups":
+        print(json.dumps({"logGroups": [{"logGroupName": "/ecs/" + p["family"]}] if p["log"] else []})); sys.exit(0)
+    if cmd == "ecs stop-task": sys.exit(0)
 if cmd == "sts get-caller-identity": print("123456789012")
+elif cmd == "ssm describe-parameters" and "ORIGIN_TLS_PAIR" in (arg("--parameter-filters") or ""):
+    # REQ-594: the TLS pair's metadata, asked as JSON before the proof (look 1) and before the service's change
+    # (look 2). In FAKE_SSM = it is stored. FAKE_TLS_META: "<look>:<what>" bends that look: fail (refused), partial
+    # (a NextToken), changed (a newer version), touched (the same version, another time), gone, appears, string
+    # (a parameter that is no SecureString), noversion.
+    looks = os.path.join(D, "tls-looks"); n = (int(open(looks).read()) if os.path.exists(looks) else 0) + 1
+    open(looks, "w").write(str(n))
+    bend = dict(b.split(":", 1) for b in filter(None, os.environ.get("FAKE_TLS_META", "").split(";"))).get(str(n))
+    one = {"Name": "/testrobin/ORIGIN_TLS_PAIR", "Type": "SecureString", "Version": 3, "LastModifiedDate": "2026-11-20T13:51:07.123000+00:00"}
+    there = "ORIGIN_TLS_PAIR" in ssm
+    if bend == "fail": refuse("ThrottlingException", "DescribeParameters", "ParameterNotFound is only a word in this text")
+    if bend == "changed": one["Version"] = 4
+    if bend == "touched": one["LastModifiedDate"] = "2026-11-20T13:51:07.124000+00:00"
+    if bend == "string": one["Type"] = "String"
+    if bend == "noversion": del one["Version"]
+    if bend and bend.startswith("time="): one["LastModifiedDate"] = json.loads(bend[5:])   # another value for the time
+    if bend == "gone": there = False
+    if bend == "appears": there = True
+    answer = {"Parameters": [one] if there else []}
+    if bend == "partial": answer["NextToken"] = "more"
+    print(json.dumps(answer))   # NaN and Infinity print as Python writes them, which the script's reader also takes
 elif cmd == "ssm describe-parameters":
     # REQ-481: whether the cutover is finished. FAKE_CUTOVER: unset = finished (the marker exists, nothing is written
     # down); "open" = no marker; "unreadable" = the read fails; anything else is printed as the answer
@@ -80,6 +137,11 @@ elif cmd == "ssm get-parameters-by-path":
     assert arg("--output") == "json", a   # text output does not keep a value's boundaries: the deploy reads JSON
     print(json.dumps({"Parameters": [{"Name": n, "Type": v["Type"], "Value": v["Value"]} for n, v in stored().items()
                                      if n.startswith(arg("--path") + "/")]}))
+elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or "") and os.environ.get("FAKE_DIGEST_THEN"):
+    # REQ-594: the tag is pushed again during the deploy: the first asking answers FAKE_DIGEST, later ones this
+    asked_ = os.path.join(D, "digest-asked"); n = (int(open(asked_).read()) if os.path.exists(asked_) else 0) + 1
+    open(asked_, "w").write(str(n))
+    print(os.environ["FAKE_DIGEST"] if n == 1 else os.environ["FAKE_DIGEST_THEN"])
 elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or ""):   # REQ-481: the digest the deploy prints
     print(os.environ.get("FAKE_DIGEST", "None"))
 elif cmd == "ecr get-login-password": print("a-registry-token")
