@@ -296,7 +296,7 @@ def test_production_after_staging_updates_the_function_and_names_the_mode(aws):
 @pytest.mark.parametrize("args", [[], ["prod"], ["staging", "production"], ["--mode"]])
 def test_a_mode_is_always_named_and_nothing_is_picked(aws, args):
     r = aws.run(*args)
-    assert r.returncode == 1 and "usage: setup-cert.sh staging|production|--status|--remove" in r.stderr and aws.calls() == []
+    assert r.returncode == 1 and "usage: setup-cert.sh staging|production|--status|--check-served|--remove" in r.stderr and aws.calls() == []
 
 
 @pytest.mark.parametrize("more, words", [
