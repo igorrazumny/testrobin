@@ -16,12 +16,15 @@ The rules it keeps:
   (The certificate function can store a new pair and fail to write its record.)
 - A rule for the port that is not this check's stops it before anything changes.
 - What was seen or made is never forgotten: every rule id the check saw with its mark or got from its own
-  create stays known to the end and is revoked by id, whatever later listings show, and each revoke's own answer is
-  read. A create whose answer was lost or gave no id leaves a rule that may exist without a known id: it is revoked
-  by its address and port, and only AWS's answer that it removed a rule settles it. A listing that shows nothing
-  proves nothing by itself. Whatever stays unsettled after the bounded tries ends with STILL OPEN, every id and
+  create stays known to the end and is revoked by id, whatever later listings show, until AWS's answer names the rule
+  as removed: an exit status of 0 is not that, and neither is "no such rule" for a rule seen or made a moment ago. A
+  create that was not positively refused before anything could be made (a lost answer, no id, a duplicate) leaves a
+  rule that may exist without a known id: it is revoked by its address and port, and only an answer that names a
+  removed rule settles it. A listing that shows nothing proves nothing by itself. Whatever stays unsettled after the bounded tries ends with STILL OPEN, every id and
   command, and a failure.
-- The connection has one deadline (CONNECT_SECONDS) for all its tries; the removal has its own bounded tries.
+- The connection has one deadline (CONNECT_SECONDS) for all its tries and for every step inside a try: connecting,
+  the handshake, the request and each read get only what is left of it, and an answer that arrives after it is not
+  taken. The removal has its own bounded looks.
 - The app refuses every request without the origin header, so the open time exposes nothing new; the check shows
   that too (the 403, read as a whole status line), and fails when the answer is anything else.
 Standard library only; it calls the aws command, for which the tests put a stand-in.
@@ -52,6 +55,10 @@ PAIR = f"/{PROJECT}/ORIGIN_TLS_PAIR"
 MARK = "REQ-594 make setup-cert --check-served: this machine, during the check"
 CONNECT_SECONDS, PAUSE = 60.0, 5.0                  # one deadline for every try to connect; a new rule takes a few seconds
 RECONCILE, RECONCILE_PAUSE = 4, 5.0                 # looks at the group's rules while the removal is settled
+# A create that failed with one of these was refused before anything could be made. Any other failure (a duplicate,
+# a limit on requests, an internal error, no answer at all) leaves it open whether a rule exists.
+REFUSED_BEFORE = ("UnauthorizedOperation", "AuthFailure", "InvalidGroup.NotFound", "InvalidGroupId.Malformed",
+                  "InvalidParameterValue", "MissingParameter", "RulesPerSecurityGroupLimitExceeded")
 LEAF = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
 
 
@@ -162,37 +169,68 @@ def status_line(read):
     return parts[1] if b"\r\n" in got and line.startswith("HTTP/") and len(parts) >= 2 else f"no status line ({line[:20]!r})"
 
 
-def served(address, seconds=10.0):
+def served(address, left):
     """(SHA-256 of the served certificate's DER, its end, the status of a request without the origin header) from the
-    task itself. The handshake verifies the chain, the name and the dates; a failure of it is raised."""
+    task itself. The handshake verifies the chain, the name and the dates; a failure of it is raised. `left()` is the
+    time that remains of the check's one deadline: every blocking step (connect, handshake, send, each read) gets no
+    more than that, and a step that would start with none left raises TimeoutError."""
+    def budget():
+        seconds = left()
+        if seconds <= 0:
+            raise TimeoutError("the check's deadline has passed")
+        return min(10.0, seconds)
+
     context = ssl.create_default_context()
-    with socket.create_connection((address, PORT), timeout=seconds) as raw, context.wrap_socket(raw, server_hostname=NAME) as tls:
-        der, cert = tls.getpeercert(binary_form=True), tls.getpeercert()
-        tls.sendall(f"GET /health HTTP/1.1\r\nHost: {NAME}\r\nConnection: close\r\n\r\n".encode("ascii"))
-        status = status_line(tls.recv)
+    with socket.create_connection((address, PORT), timeout=budget()) as raw:
+        raw.settimeout(budget())
+        with context.wrap_socket(raw, server_hostname=NAME) as tls:
+            der, cert = tls.getpeercert(binary_form=True), tls.getpeercert()
+            tls.settimeout(budget())
+            tls.sendall(f"GET /health HTTP/1.1\r\nHost: {NAME}\r\nConnection: close\r\n\r\n".encode("ascii"))
+
+            def read(n):
+                tls.settimeout(budget())
+                return tls.recv(n)
+            status = status_line(read)
     end = datetime.datetime.fromtimestamp(ssl.cert_time_to_seconds(cert["notAfter"]), datetime.timezone.utc)
     return hashlib.sha256(der).hexdigest(), end, status
 
 
 def revoke(group, *spec):
-    """One removal, by its own answer: "removed", "absent" (AWS says there is no such rule) or the failure's line."""
-    rc, _, err = aws_.aws("ec2", "revoke-security-group-ingress", "--group-id", group, *spec)
-    if rc == 0:
-        return "removed"
-    code = aws_.code_of(err, "RevokeSecurityGroupIngress")
-    return "absent" if code in ("InvalidPermission.NotFound", "InvalidSecurityGroupRuleId.NotFound") else aws_.first_line(err)
+    """One removal, by what AWS's answer says was done, not by the call's exit status: "removed" only when the answer
+    names a rule it revoked and no permission it did not know; otherwise why not. In a default VPC a revoke of a rule
+    that is not there exits 0 and lists it as unknown."""
+    rc, out, err = aws_.aws("ec2", "revoke-security-group-ingress", "--group-id", group, *spec, "--output", "json")
+    if rc != 0:
+        code = aws_.code_of(err, "RevokeSecurityGroupIngress")
+        return ("AWS says there is no such rule" if code in ("InvalidPermission.NotFound", "InvalidSecurityGroupRuleId.NotFound")
+                else aws_.first_line(err))
+    try:
+        answer = json.loads(out)
+        revoked = [r.get("SecurityGroupRuleId") for r in answer.get("RevokedSecurityGroupRules") or [] if isinstance(r, dict)]
+        unknown = answer.get("UnknownIpPermissions") or []
+    except (ValueError, AttributeError, TypeError):
+        return "AWS's answer to the removal could not be read"
+    if answer.get("Return") is not True or unknown or not revoked or not all(isinstance(r, str) and r.startswith("sgr-") for r in revoked):
+        return "AWS answered without naming a rule it removed"
+    return "removed"
 
 
-def close(group, known, cidr, pause=time.sleep):
+def close(group, known, cidr, pause=time.sleep, removed=None):
     """Settle the check's rules; {what is not settled: why}, empty when all is. `known` is the set of rule ids the
-    check saw with its mark or made: it only grows, and every id in it is revoked by id until its own revoke says
-    removed or absent. `cidr` is the address of a rule that may exist without a known id (a create that was not
-    confirmed), or None: only a revoke by address that answers "removed", or a marked rule for it found and revoked
-    by id, settles that. Listings are looked at to find more of the check's rules, never to prove there are none."""
-    answers, uncertain, listed = {}, cidr is not None, None
+    check saw with its mark or made: it only grows, and every id in it is revoked by id, at every look, until its own
+    revoke answers "removed". Nothing else settles an id: "no such rule" for a rule the check saw or made a moment
+    ago can be EC2 not showing it yet. `cidr` is the address of a rule that may exist without a
+    known id (a create that was not positively refused), or None: only a revoke by address that answers "removed",
+    or a marked rule from that address found and removed by id, settles that. Listings are looked at to find more
+    of the check's rules, never to prove there are none. `removed` is the set of ids a revoke has already answered
+    "removed" for, kept by the caller across calls: a confirmed removal is not asked for again, and stays apart from
+    a rule that is new or uncertain."""
+    removed = set() if removed is None else removed
+    answers, uncertain, listed = {rid: "removed" for rid in known & removed}, cidr is not None, None
     for look in range(RECONCILE):
         for rid in sorted(known):
-            if answers.get(rid) not in ("removed", "absent"):
+            if answers.get(rid) != "removed":
                 answers[rid] = revoke(group, "--security-group-rule-ids", rid)
         try:
             listed = port_rules(group)
@@ -202,17 +240,18 @@ def close(group, known, cidr, pause=time.sleep):
             if description == MARK and rid not in known:
                 known.add(rid)
                 answers[rid] = revoke(group, "--security-group-rule-ids", rid)
-                if source == cidr and answers[rid] == "removed":
-                    uncertain = False
+            if description == MARK and source == cidr and answers.get(rid) == "removed":
+                uncertain = False
         if uncertain and revoke(group, "--protocol", "tcp", "--port", str(PORT), "--cidr", cidr) == "removed":
             uncertain = False
-        if look < RECONCILE - 1 and (uncertain or listed is None or listed or any(a not in ("removed", "absent") for a in answers.values())):
-            pause(RECONCILE_PAUSE)
-        elif not (uncertain or listed is None or listed):
+        if not (uncertain or listed is None or listed or any(a != "removed" for a in answers.values())):
             break
-    open_ = {rid: answer for rid, answer in answers.items() if answer not in ("removed", "absent")}
+        if look < RECONCILE - 1:
+            pause(RECONCILE_PAUSE)
+    removed.update(rid for rid, answer in answers.items() if answer == "removed")
+    open_ = {rid: answer for rid, answer in answers.items() if answer != "removed"}
     if uncertain:
-        open_[cidr] = "its making was not confirmed, and no removal of it was confirmed either"
+        open_[cidr] = "its making was not ruled out, and no removal of it was confirmed"
     if listed is None:
         open_["the group's rules"] = "could not be read after the removal"
     elif listed:
@@ -245,9 +284,10 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     except Exception:
         raise Refused("this machine's public address could not be read as one; nothing was changed") from None
     known = {rid for rid, _, _ in before}             # every rule of this check ever seen or made; it only grows
+    removed = set()                                   # the ids AWS has answered "removed" for
     if known:
         say(f"a rule of an earlier, interrupted check is there ({', '.join(sorted(known))}); it is removed first")
-        left = close(group, known, None, pause)
+        left = close(group, known, None, pause, removed)
         if left:
             raise Refused(still_open(group, me, left) + ". Nothing else was changed")
     paths = ssl.get_default_verify_paths()
@@ -261,15 +301,19 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         try:
             known.add(json.loads(out)["SecurityGroupRules"][0]["SecurityGroupRuleId"])
         except (ValueError, KeyError, IndexError, TypeError):
-            # no id: unless AWS itself refused the create by a code of its own, a rule may exist that is known only by its address
-            cidr = None if rc != 0 and aws_.code_of(err, "AuthorizeSecurityGroupIngress") else f"{me}/32"
+            # no id: unless AWS refused the create before it could make anything, a rule may exist that is known only by
+            # its address. A duplicate says a matching rule IS there.
+            cidr = None if rc != 0 and aws_.code_of(err, "AuthorizeSecurityGroupIngress") in REFUSED_BEFORE else f"{me}/32"
         if rc != 0:
             raise Refused(f"the rule for this machine could not be made, or its making was not confirmed ({aws_.first_line(err)})")
         say(f"admitted {me}/32 on {PORT} for this check")
         last, deadline = None, clock() + CONNECT_SECONDS
         while result is None and clock() < deadline:
             try:
-                result = connect(address, max(1.0, min(10.0, deadline - clock())))
+                answer = connect(address, lambda: deadline - clock())
+                if clock() > deadline:                # an answer that arrived after the deadline is not taken
+                    raise TimeoutError("the answer arrived after the check's deadline")
+                result = answer
             except ssl.SSLError as refused:           # the certificate itself: no retry makes it better
                 raise Refused(f"the served certificate does not verify for {NAME} against this machine's trust store ({type(refused).__name__}: {getattr(refused, 'verify_message', None) or getattr(refused, 'reason', None) or refused})") from None
             except OSError as slow:
@@ -280,7 +324,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     except Refused as refused:
         problem = refused
     finally:
-        left = close(group, known, cidr, pause)
+        left = close(group, known, cidr, pause, removed)
         say("the rule is removed again (each removal answered by AWS; no rule for the port is listed)" if not left else still_open(group, me, left))
     if problem is not None:
         raise problem

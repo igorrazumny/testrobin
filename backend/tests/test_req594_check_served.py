@@ -57,7 +57,9 @@ class World:
         self.tasks, self.last, self.public = [TASK], "RUNNING", TASK_IP
         self.pair, self.version = KEY + pem("leaf-A") + pem("intermediate"), 1
         self.authorize = "ok"          # ok | lost (made, the answer never arrives) | noid (made, no id in the answer) | refused
+        #                                | duplicate (an earlier try made it; this one is told it exists) | limited (made, then throttled)
         self.revoke_by_id = self.revoke_by_cidr = "ok"   # ok | denied
+        self.unknown_yet = {}          # rule id -> how many more revokes by id EC2 answers "no such rule" although it exists
         self.connects, self.answer, self.now = 0, (sha("leaf-A"), END, "403"), 0.0
         self.during = lambda: None     # what happens while the check is connected
 
@@ -107,23 +109,33 @@ class World:
             rid = self.rule(perm["IpRanges"][0]["Description"], perm["IpRanges"][0]["CidrIp"], perm["FromPort"], perm["ToPort"])
             if self.authorize == "lost":
                 return 1, "", "TimeoutExpired"
+            if self.authorize in ("duplicate", "limited"):
+                return said({"duplicate": "InvalidPermission.Duplicate", "limited": "RequestLimitExceeded"}[self.authorize], "AuthorizeSecurityGroupIngress")
             return 0, json.dumps({"Return": True, "SecurityGroupRules": [{"SecurityGroupRuleId": rid}] if self.authorize == "ok" else []}), ""
         if cmd == "ec2 revoke-security-group-ingress":
+            done = lambda ids: (0, json.dumps({"Return": True, "RevokedSecurityGroupRules": [{"SecurityGroupRuleId": i} for i in ids]}), "")   # noqa: E731
             if "--security-group-rule-ids" in args:
+                rid = after("--security-group-rule-ids")
                 if self.revoke_by_id == "denied":
                     return said("UnauthorizedOperation", "RevokeSecurityGroupIngress")
-                gone = self.rules.pop(after("--security-group-rule-ids"), None)
-                return (0, json.dumps({"Return": True}), "") if gone else said("InvalidSecurityGroupRuleId.NotFound", "RevokeSecurityGroupIngress")
+                if self.unknown_yet.get(rid, 0) > 0:
+                    self.unknown_yet[rid] -= 1
+                    return said("InvalidSecurityGroupRuleId.NotFound", "RevokeSecurityGroupIngress")
+                return done([rid]) if self.rules.pop(rid, None) else said("InvalidSecurityGroupRuleId.NotFound", "RevokeSecurityGroupIngress")
             if self.revoke_by_cidr == "denied":
                 return said("UnauthorizedOperation", "RevokeSecurityGroupIngress")
-            match = [rid for rid, r in self.rules.items() if r["CidrIpv4"] == after("--cidr") and r["FromPort"] == int(after("--port")) == r["ToPort"]]
+            match = [rid for rid, r in self.rules.items() if r["CidrIpv4"] == after("--cidr") and r["FromPort"] == int(after("--port")) == r["ToPort"]
+                     and self.revoke_by_cidr != "unknown"]
             for rid in match:
                 del self.rules[rid]
-            return (0, json.dumps({"Return": True}), "") if match else said("InvalidPermission.NotFound", "RevokeSecurityGroupIngress")
+            # the task's group is in the default VPC: a tuple that matches no rule is answered with exit 0 and listed as unknown
+            return done(match) if match else (0, json.dumps({"Return": True, "UnknownIpPermissions": [
+                {"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": after("--cidr")}]}]}), "")
         raise AssertionError(f"unexpected call: {args}")
 
-    def connect(self, address, seconds):
+    def connect(self, address, left):
         self.connects += 1
+        seconds = min(10.0, left())
         assert address == TASK_IP and 0 < seconds <= 10
         assert any(r["CidrIpv4"] == f"{ME}/32" and r["Description"] == served.MARK for r in self.rules.values())
         self.during()
@@ -268,7 +280,7 @@ def test_a_create_whose_answer_was_lost_and_whose_removal_is_not_confirmed_stays
     world.rule = lambda *a, **k: world.hidden.add(rid := real(*a, **k)) or rid
     code, out = world.go(capsys)
     assert code == 1 and len(world.rules) == 1 and REMOVED not in out
-    assert f"STILL OPEN or not shown closed in sg-0task: {ME}/32 (its making was not confirmed, and no removal of it was confirmed either)" in out
+    assert f"STILL OPEN or not shown closed in sg-0task: {ME}/32 (its making was not ruled out, and no removal of it was confirmed)" in out
     assert f"--protocol tcp --port 8443 --cidr {ME}/32" in out
 
 
@@ -283,6 +295,54 @@ def test_a_create_aws_itself_refused_leaves_nothing_to_remove(world, capsys):
     code, out = world.go(capsys)
     assert code == 1 and "could not be made, or its making was not confirmed" in out and world.rules == {} and "STILL OPEN" not in out
     assert not [c for c in world.changes() if "--cidr" in c]
+
+
+def hide_what_is_made(world):
+    real = world.rule
+    world.rule = lambda *a, **k: world.hidden.add(rid := real(*a, **k)) or rid
+
+
+def test_a_removal_by_address_that_exits_0_without_removing_anything_settles_nothing(world, capsys):
+    """Its residual (a) on 90351f7: in a default VPC a revoke of a tuple that matches nothing exits 0 and lists the
+    permission as unknown. The create's answer was lost, the rule is there and no listing shows it."""
+    world.authorize, world.revoke_by_cidr = "lost", "unknown"
+    hide_what_is_made(world)
+    code, out = world.go(capsys)
+    assert code == 1 and len(world.rules) == 1 and REMOVED not in out
+    assert f"STILL OPEN or not shown closed in sg-0task: {ME}/32 (its making was not ruled out, and no removal of it was confirmed)" in out
+
+
+@pytest.mark.parametrize("times, settled", [(1, True), (2, True), (99, False)])
+def test_no_such_rule_for_a_rule_just_made_is_not_a_removal(world, capsys, times, settled):
+    """Its residual (b): the id is known from the create, EC2 answers "no such rule" for it and the listings show
+    nothing. The id is asked again at every look; only an answer that names it as removed settles it."""
+    real = world.rule
+
+    def made_and_not_known_yet(*a, **k):
+        rid = real(*a, **k)
+        world.hidden.add(rid)
+        world.unknown_yet[rid] = times
+        return rid
+    world.rule = made_and_not_known_yet
+    code, out = world.go(capsys)
+    if settled:
+        assert code == 0 and world.rules == {} and REMOVED in out
+    else:
+        rid = next(iter(world.rules))
+        assert code == 1 and "Z CHECKED:" not in out and f"{rid} (AWS says there is no such rule)" in out and "STILL OPEN" in out
+
+
+@pytest.mark.parametrize("how", ["duplicate", "limited"])
+def test_a_create_that_failed_after_it_may_have_been_applied_stays_uncertain(world, capsys, how):
+    """Its residual (c): a duplicate says a matching rule IS there; a throttled answer says nothing. Neither rules a
+    rule out, so it is removed by its address, and only that removal's own answer settles it."""
+    world.authorize = how
+    hide_what_is_made(world)
+    code, out = world.go(capsys)
+    assert code == 1 and "could not be made, or its making was not confirmed" in out and world.rules == {} and REMOVED in out
+    world.authorize, world.revoke_by_cidr = how, "unknown"
+    code, out = world.go(capsys)
+    assert code == 1 and len(world.rules) == 1 and "STILL OPEN" in out
 
 
 def test_a_revoke_that_is_denied_is_not_called_removed_when_listings_are_empty(world, capsys):
@@ -326,6 +386,42 @@ def test_the_rule_is_removed_when_the_check_is_cut_off(world, capsys):
     with pytest.raises(KeyboardInterrupt):
         served.check(connect=world.connect, mine=lambda: ME, pause=world.sleep, clock=lambda: world.now)
     assert world.rules == {} and REMOVED in capsys.readouterr().out
+
+
+def test_an_answer_that_arrives_after_the_deadline_is_not_taken(world, capsys):
+    """The connection's work is inside the deadline, not only its start."""
+    world.during = lambda: setattr(world, "now", world.now + served.CONNECT_SECONDS + 1)
+    code, out = world.go(capsys)
+    assert code == 1 and "did not answer within 60 s (TimeoutError)" in out and "Z CHECKED:" not in out and world.rules == {}
+
+
+def test_every_blocking_step_of_the_connection_gets_only_what_is_left(monkeypatch):
+    """The real served(): connect, handshake, send and each read are given the remaining time, never more than 10 s,
+    and a read that would start with none left raises instead of waiting. Bytes that keep trickling in do not extend it."""
+    clock, given = {"left": 7.0}, []
+
+    class Tls:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def settimeout(self, seconds): given.append(seconds)
+        def getpeercert(self, binary_form=False): return b"der" * 30 if binary_form else {"notAfter": "Feb 18 12:52:36 2027 GMT"}
+        def sendall(self, data): pass
+
+        def recv(self, n):                 # one byte per read, each costing two seconds
+            clock["left"] -= 2.0
+            return b"H"
+
+    class Context:
+        def wrap_socket(self, raw, server_hostname): return Tls()
+
+    def create_connection(where, timeout):
+        given.append(timeout)
+        return Tls()
+    monkeypatch.setattr(served.socket, "create_connection", create_connection)
+    monkeypatch.setattr(served.ssl, "create_default_context", lambda: Context())
+    with pytest.raises(TimeoutError):
+        served.served(TASK_IP, lambda: clock["left"])
+    assert given and max(given) <= 7.0 and given[-1] <= 1.0 and len(given) <= 8
 
 
 # --- the answer's first line ----------------------------------------------------------------------------------------
