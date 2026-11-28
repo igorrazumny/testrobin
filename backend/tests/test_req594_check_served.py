@@ -163,6 +163,7 @@ class World:
 def world(monkeypatch):
     w = World()
     monkeypatch.setattr(served.aws_, "aws", w.aws)
+    monkeypatch.setattr(served, "authorize_once", w.aws)
     return w
 
 
@@ -343,6 +344,45 @@ def test_a_create_that_failed_after_it_may_have_been_applied_stays_uncertain(wor
     world.authorize, world.revoke_by_cidr = how, "unknown"
     code, out = world.go(capsys)
     assert code == 1 and len(world.rules) == 1 and "STILL OPEN" in out
+
+
+@pytest.mark.parametrize("how, code", [("lost", 1), ("noid", 1)])
+def test_an_earlier_removal_at_the_same_address_does_not_settle_a_new_create(world, capsys, how, code):
+    """Its residual (a) on d39399a: a leftover rule A of this machine is removed first; the new rule B is made, its
+    answer lost or without an id, and no listing shows B; the next listing is stale and shows A again. A's removal
+    predates B: B stays uncertain, and with the removal by address not answering, the check ends STILL OPEN."""
+    old = world.rule(served.MARK, f"{ME}/32")
+    stale = dict(world.rules[old])
+    world.authorize, world.revoke_by_cidr = how, "unknown"
+    hide_what_is_made(world)
+    real, state = world.aws, {"made": False, "shown": False}
+
+    def stale_once(*args):
+        if args[:2] == ("ec2", "authorize-security-group-ingress"):
+            state["made"] = True
+        if args[:2] == ("ec2", "describe-security-group-rules") and state["made"] and not state["shown"]:
+            state["shown"] = True
+            real(*args)
+            return 0, json.dumps({"SecurityGroupRules": [stale]}), ""
+        return real(*args)
+    served.aws_.aws = served.authorize_once = stale_once
+    out_code, out = world.go(capsys)
+    assert out_code == code and "Z CHECKED:" not in out and len(world.rules) == 1 and old not in world.rules
+    assert f"{ME}/32 (its making was not ruled out, and no removal of it was confirmed)" in out and REMOVED not in out and "STILL OPEN" in out
+
+
+def test_the_create_is_one_request_so_its_answer_is_about_that_request(monkeypatch):
+    """Its residual (b): the CLI retries by itself and shows its last attempt. The create is run with one attempt."""
+    seen = {}
+
+    def run(argv, **more):
+        seen.update(argv=argv, env=more["env"])
+        return type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
+    monkeypatch.setattr(served.subprocess, "run", run)
+    assert served.authorize_once("ec2", "authorize-security-group-ingress") == (0, "{}", "")
+    assert seen["env"]["AWS_MAX_ATTEMPTS"] == "1" and seen["argv"][:3] == ["aws", "ec2", "authorize-security-group-ingress"]
+    check_source = (ROOT / "deploy/aws/check_served_cert.py").read_text()
+    assert check_source.count('authorize_once("ec2", "authorize-security-group-ingress"') == 1 and 'aws_.aws("ec2", "authorize-security-group-ingress"' not in check_source
 
 
 def test_a_revoke_that_is_denied_is_not_called_removed_when_listings_are_empty(world, capsys):

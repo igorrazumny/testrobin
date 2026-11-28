@@ -34,9 +34,11 @@ import importlib.util
 import ipaddress
 import hashlib
 import json
+import os
 import re
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.request
@@ -55,11 +57,23 @@ PAIR = f"/{PROJECT}/ORIGIN_TLS_PAIR"
 MARK = "REQ-594 make setup-cert --check-served: this machine, during the check"
 CONNECT_SECONDS, PAUSE = 60.0, 5.0                  # one deadline for every try to connect; a new rule takes a few seconds
 RECONCILE, RECONCILE_PAUSE = 4, 5.0                 # looks at the group's rules while the removal is settled
-# A create that failed with one of these was refused before anything could be made. Any other failure (a duplicate,
-# a limit on requests, an internal error, no answer at all) leaves it open whether a rule exists.
+# The create is one request (authorize_once). When that one request failed with one of these, it was refused before
+# anything could be made. Any other failure (a duplicate, a limit on requests, an internal error, no answer at all)
+# leaves it open whether a rule exists.
 REFUSED_BEFORE = ("UnauthorizedOperation", "AuthFailure", "InvalidGroup.NotFound", "InvalidGroupId.Malformed",
                   "InvalidParameterValue", "MissingParameter", "RulesPerSecurityGroupLimitExceeded")
 LEAF = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re.S)
+
+
+def authorize_once(*args):
+    """The create, as exactly one request: (exit status, out, err). The AWS CLI retries a failed request by itself and
+    shows only its last attempt, so a refusal could follow an attempt that had made the rule. With one attempt, what the call answers is what happened to that one request."""
+    env = {**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_RETRY_MODE": "standard"}
+    try:
+        r = subprocess.run(["aws", *args, "--region", REGION], capture_output=True, text=True, timeout=60, env=env)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", type(exc).__name__
+    return r.returncode, r.stdout, r.stderr
 
 
 def say(text):
@@ -222,11 +236,14 @@ def close(group, known, cidr, pause=time.sleep, removed=None):
     revoke answers "removed". Nothing else settles an id: "no such rule" for a rule the check saw or made a moment
     ago can be EC2 not showing it yet. `cidr` is the address of a rule that may exist without a
     known id (a create that was not positively refused), or None: only a revoke by address that answers "removed",
-    or a marked rule from that address found and removed by id, settles that. Listings are looked at to find more
+    or a marked rule from that address found and removed by id in this very call, settles that. A removal confirmed
+    before the create (an earlier pass's leftover, which a stale listing may still show) does not: it is another rule
+. Listings are looked at to find more
     of the check's rules, never to prove there are none. `removed` is the set of ids a revoke has already answered
     "removed" for, kept by the caller across calls: a confirmed removal is not asked for again, and stays apart from
     a rule that is new or uncertain."""
     removed = set() if removed is None else removed
+    earlier = set(removed)                            # removals from before this call: they say nothing about `cidr`
     answers, uncertain, listed = {rid: "removed" for rid in known & removed}, cidr is not None, None
     for look in range(RECONCILE):
         for rid in sorted(known):
@@ -240,8 +257,8 @@ def close(group, known, cidr, pause=time.sleep, removed=None):
             if description == MARK and rid not in known:
                 known.add(rid)
                 answers[rid] = revoke(group, "--security-group-rule-ids", rid)
-            if description == MARK and source == cidr and answers.get(rid) == "removed":
-                uncertain = False
+            if description == MARK and source == cidr and answers.get(rid) == "removed" and rid not in earlier:
+                uncertain = False                     # removed now, after the create: not a rule an earlier pass removed
         if uncertain and revoke(group, "--protocol", "tcp", "--port", str(PORT), "--cidr", cidr) == "removed":
             uncertain = False
         if not (uncertain or listed is None or listed or any(a != "removed" for a in answers.values())):
@@ -295,7 +312,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         f"SHA-256 ends in ...{leaf[-12:]}; trust store: {paths.cafile or paths.capath or 'the interpreter default'}")
     cidr, problem, result = None, None, None
     try:
-        rc, out, err = aws_.aws("ec2", "authorize-security-group-ingress", "--group-id", group, "--ip-permissions", json.dumps([{
+        rc, out, err = authorize_once("ec2", "authorize-security-group-ingress", "--group-id", group, "--ip-permissions", json.dumps([{
             "IpProtocol": "tcp", "FromPort": PORT, "ToPort": PORT, "IpRanges": [{"CidrIp": f"{me}/32", "Description": MARK}]}]),
             "--output", "json")
         try:
