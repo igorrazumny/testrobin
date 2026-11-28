@@ -61,11 +61,14 @@ present() {  # OPERATION CMD...: 0 when it exists, 1 when AWS says it does not; 
   [ "$seen" != missing ]
 }
 
-usage="usage: setup-cert.sh staging|production|--status|--remove"
+usage="usage: setup-cert.sh staging|production|--status|--check-served|--remove"
 [ $# -eq 1 ] || die "one argument is needed ($usage)"
 case "$1" in
   staging|production) ACTION=setup; MODE=$1 ;;
   --status) ACTION=status ;;
+  --check-served)   # reads the certificate the app's task really serves on 8443 (check_served_cert.py says how)
+    command -v python3 >/dev/null || die "python3 is needed"
+    exec python3 -I "$(cd "$(dirname "$0")" && pwd)/check_served_cert.py" ;;
   --remove) ACTION=remove ;;
   *) die "unknown argument: $1 ($usage)" ;;
 esac
