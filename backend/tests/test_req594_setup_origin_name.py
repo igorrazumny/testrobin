@@ -1,0 +1,381 @@
+"""REQ-594 clause 6 (the origin name plan, sections 2, 3 and 5): make setup-origin-name.
+
+deploy/aws/setup_origin_name.py is loaded as it is. The aws command is a zone that answers as Route 53 does (read
+live, read-only, on 2026-11-30): a listing that starts at a name gives that name's record sets and then the next names
+in the zone's order, with IsTruncated and NextRecordName; a CREATE over an existing set and a DELETE that does not
+match are refused with InvalidChangeBatch; a change is PENDING before it is INSYNC. The zone's name servers are a
+function given to the script.
+"""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+ZONE_ID = "Z0123456789EXAMPLE001"
+NAME = "origin.app.testrobin.ai."
+SERVERS = ["ns-170.awsdns-21.com", "ns-1027.awsdns-00.org"]
+LEASE = "ab" * 16
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("setup_origin_name", ROOT / "deploy" / "aws" / "setup_origin_name.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+origin = load()
+OURS = {"Name": NAME, "Type": "TXT", "TTL": 60, "ResourceRecords": [{"Value": '"v=1 rev=0 owner=setup target=parked"'}]}
+AFTER = [{"Name": "architecture.testrobin.ai.", "Type": "CNAME", "TTL": 500, "ResourceRecords": [{"Value": "d1.cloudfront.net"}]},
+         {"Name": "www.testrobin.ai.", "Type": "CNAME", "TTL": 500, "ResourceRecords": [{"Value": "d2.cloudfront.net"}]}]
+
+
+def said(code, operation, text="refused"):
+    return 254, "", f"\naws: [ERROR]: An error occurred ({code}) when calling the {operation} operation: {text}\n"
+
+
+def rrset(kind, value, ttl=60, **more):
+    return {"Name": NAME, "Type": kind, "TTL": ttl, "ResourceRecords": [{"Value": value}], **more}
+
+
+class Zone:
+    def __init__(self, *sets):
+        self.sets, self.calls, self.fail = list(sets), [], {}
+        self.zones = [{"Id": f"/hostedzone/{ZONE_ID}", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}]
+        self.change = "ok"      # ok | lost-made | lost | retried (made, then told it exists) | denied | raced
+        self.pending, self.truncated_key = 1, True
+        self.servers = SERVERS
+
+    def changes(self):
+        return [c for c in self.calls if c[:2] == ["route53", "change-resource-record-sets"]]
+
+    def apply(self, batch):
+        (one,) = batch["Changes"]
+        wanted, key = one["ResourceRecordSet"], lambda s: (s["Name"], s["Type"])   # noqa: E731
+        same = [s for s in self.sets if key(s) == key(wanted)]
+        if one["Action"] == "CREATE":
+            if same:
+                return said("InvalidChangeBatch", "ChangeResourceRecordSets", "[Tried to create resource record set but it already exists]")
+            self.sets.append(wanted)
+        elif one["Action"] == "DELETE":
+            if same != [wanted]:
+                return said("InvalidChangeBatch", "ChangeResourceRecordSets", "[Tried to delete resource record set but the values provided do not match the current values]")
+            self.sets.remove(wanted)
+        else:
+            raise AssertionError(f"an action the script must never send: {one['Action']}")
+        return 0, json.dumps({"ChangeInfo": {"Id": "/change/C0123456789ABC", "Status": "PENDING"}}), ""
+
+    def aws(self, *args):
+        args = [a for a in args if a not in ("--output", "json")]
+        cmd, self.calls = " ".join(args[:2]), self.calls + [list(args)]
+        after = lambda flag: args[args.index(flag) + 1]   # noqa: E731
+        if cmd in self.fail:
+            return self.fail[cmd]
+        if cmd == "route53 list-hosted-zones":
+            return 0, json.dumps({"HostedZones": self.zones}), ""
+        if cmd == "route53 get-hosted-zone":
+            assert after("--id") == ZONE_ID
+            return 0, json.dumps({"HostedZone": {"Id": f"/hostedzone/{ZONE_ID}"}, "DelegationSet": {"NameServers": self.servers}}), ""
+        if cmd == "route53 list-resource-record-sets":
+            assert after("--hosted-zone-id") == ZONE_ID and after("--start-record-name") == NAME
+            here = sorted((s for s in self.sets if s["Name"] == NAME), key=lambda s: s["Type"])
+            if "--start-record-type" in args:
+                here = [s for s in here if s["Type"] >= after("--start-record-type")]
+            rest, n = here + AFTER, int(after("--max-items"))
+            answer = {"ResourceRecordSets": rest[:n], "MaxItems": str(n)}
+            if self.truncated_key:
+                answer["IsTruncated"] = len(rest) > n
+            if len(rest) > n:
+                answer.update(NextRecordName=rest[n]["Name"], NextRecordType=rest[n]["Type"])
+            return 0, json.dumps(answer), ""
+        if cmd == "route53 change-resource-record-sets":
+            assert after("--hosted-zone-id") == ZONE_ID
+            batch = json.loads(after("--change-batch"))
+            if self.change == "denied":
+                return said("AccessDenied", "ChangeResourceRecordSets")
+            if self.change == "lost":
+                return 1, "", "TimeoutExpired"
+            if self.change == "raced":
+                self.sets.append(rrset("A", "203.0.113.7"))
+                self.sets.append(rrset("TXT", f'"v=1 rev=1 owner={LEASE} target=203.0.113.7"'))
+            answer = self.apply(batch)
+            if self.change == "lost-made":
+                return 1, "", "TimeoutExpired"
+            if self.change == "retried":
+                return self.apply(batch)
+            return answer
+        if cmd == "route53 get-change":
+            assert after("--id") == "/change/C0123456789ABC"
+            self.pending -= 1
+            return 0, json.dumps({"ChangeInfo": {"Id": after("--id"), "Status": "PENDING" if self.pending >= 0 else "INSYNC"}}), ""
+        raise AssertionError(f"a call the stand-in does not know: {cmd}")
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0.0
+
+    def pause(self, seconds):
+        self.now += seconds
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.fixture
+def world(monkeypatch):
+    def make(*sets):
+        zone = Zone(*sets)
+        monkeypatch.setattr(origin.aws_, "aws", zone.aws)
+        zone.clock = Clock()
+        zone.ask = lambda server: [s["ResourceRecords"][0]["Value"] for s in zone.sets if s["Name"] == NAME and s["Type"] == "TXT"]
+        zone.setup = lambda: origin.setup(zone.clock.pause, zone.clock, lambda server: zone.ask(server))
+        zone.remove = lambda: origin.remove(zone.clock.pause, zone.clock)
+        return zone
+    return make
+
+
+def test_nothing_at_the_name_one_create_of_the_exact_record_then_read_back_and_served(world, capsys):
+    zone = world()
+    zone.setup()
+    (call,) = zone.changes()
+    batch = json.loads(call[call.index("--change-batch") + 1])
+    assert batch["Changes"] == [{"Action": "CREATE", "ResourceRecordSet": OURS}]
+    assert zone.sets == [OURS]
+    out = capsys.readouterr().out
+    assert "CREATED and read back" in out and "DONE: the origin name has its routing record (revision 0, parked) and no address" in out
+    assert zone.clock.now > 0, "it waited while the change was pending"
+    assert [c[:2] for c in zone.calls].index(["route53", "get-change"]) < len(zone.calls) - 2, "in sync is asked before the read-back"
+
+
+def test_a_second_run_changes_nothing(world, capsys):
+    zone = world(dict(OURS))
+    zone.setup()
+    assert zone.changes() == [] and "already there, exactly as intended; nothing to do" in capsys.readouterr().out
+
+
+OTHERS = {
+    "an address": [rrset("A", "203.0.113.7")],
+    "an address beside the record": [rrset("A", "203.0.113.7"), dict(OURS)],
+    "another value": [rrset("TXT", '"v=1 rev=0 owner=setup target=203.0.113.7"')],
+    "a higher revision": [rrset("TXT", f'"v=1 rev=3 owner={LEASE} target=parked"')],
+    "another TTL": [rrset("TXT", '"v=1 rev=0 owner=setup target=parked"', ttl=300)],
+    "the value without its quotes": [rrset("TXT", "v=1 rev=0 owner=setup target=parked")],
+    "two values": [{**OURS, "ResourceRecords": [OURS["ResourceRecords"][0], {"Value": '"x"'}]}],
+    "a weighted set": [rrset("TXT", '"v=1 rev=0 owner=setup target=parked"', SetIdentifier="a", Weight=1)],
+    "an alias": [{"Name": NAME, "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net.", "HostedZoneId": "Z2", "EvaluateTargetHealth": False}}],
+    "another type": [rrset("CNAME", "example.org.")],
+}
+
+
+@pytest.mark.parametrize("what", sorted(OTHERS))
+def test_anything_else_at_the_name_is_refused_and_nothing_is_changed(world, what):
+    zone = world(*OTHERS[what])
+    before = json.dumps(zone.sets)
+    with pytest.raises(origin.Refused, match="something else is at origin.app.testrobin.ai., so nothing was changed"):
+        zone.setup()
+    with pytest.raises(origin.Refused, match="not the setup's record alone, so nothing was removed"):
+        zone.remove()
+    assert zone.changes() == [] and json.dumps(zone.sets) == before
+
+
+def test_a_lost_answer_is_settled_by_reading_made_or_not(world, capsys):
+    made = world()
+    made.change = "lost-made"
+    made.setup()
+    assert made.sets == [OURS] and "the batch's answer settles nothing" in capsys.readouterr().out
+    lost = world()
+    lost.change = "lost"
+    with pytest.raises(origin.Refused, match="after the CREATE the origin name reads as:\n  nothing"):
+        lost.setup()
+    assert len(lost.changes()) == 1, "it does not try again by itself"
+    assert len([c for c in lost.calls if c[:2] == ["route53", "list-resource-record-sets"]]) == 1 + origin.SETTLE
+
+
+def test_a_refusal_after_a_retried_attempt_that_made_the_record_is_read_as_made(world):
+    zone = world()
+    zone.change = "retried"     # the CLI's own second attempt is told the record exists
+    zone.setup()
+    assert zone.sets == [OURS]
+
+
+def test_a_denied_create_and_a_lost_race_are_refused_with_what_is_there(world):
+    denied = world()
+    denied.change = "denied"
+    with pytest.raises(origin.Refused, match="reads as:\n  nothing"):
+        denied.setup()
+    raced = world()
+    raced.change = "raced"      # between this run's reading and its batch another owner wrote the name
+    with pytest.raises(origin.Refused, match=r"routing revision 1, owner abab"):
+        raced.setup()
+    assert not any(s == OURS for s in raced.sets), "Route 53 refused the CREATE over the other owner's record"
+
+
+@pytest.mark.parametrize("zones,why", [
+    ([], "0 hosted zones are named"),
+    ([{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}},
+      {"Id": "/hostedzone/ZB", "Name": "testrobin.ai.", "Config": {"PrivateZone": True}}], "2 hosted zones are named"),
+    ([{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": True}}], "did not read as a public zone"),
+    ([{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {}}], "did not read as a public zone"),
+    ([{"Id": "ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}], "did not read as a public zone"),
+    ([{"Id": "/hostedzone/ZA", "Name": "app.testrobin.ai.", "Config": {"PrivateZone": False}}], "0 hosted zones are named"),
+])
+def test_the_zone_must_be_the_one_public_zone_of_that_name(world, zones, why):
+    zone = world()
+    zone.zones = zones
+    for run in (zone.setup, zone.remove, lambda: origin.status(zone.ask)):
+        with pytest.raises(origin.Refused, match=why):
+            run()
+    assert zone.changes() == []
+
+
+@pytest.mark.parametrize("cmd,answer,why", [
+    ("route53 list-hosted-zones", said("AccessDenied", "ListHostedZones"), "the hosted zones could not be read"),
+    ("route53 list-hosted-zones", (0, json.dumps({"HostedZones": [], "IsTruncated": True}), ""), "one whole list"),
+    ("route53 list-hosted-zones", (0, "not json", ""), "not a JSON object"),
+    ("route53 list-resource-record-sets", said("Throttling", "ListResourceRecordSets"), "the record sets at the origin name could not be read"),
+    ("route53 list-resource-record-sets", (0, json.dumps({"ResourceRecordSets": None, "IsTruncated": False}), ""), "did not read as a list"),
+    ("route53 list-resource-record-sets", (0, json.dumps({"ResourceRecordSets": [AFTER[0], OURS], "IsTruncated": False}), ""), "out of order"),
+])
+def test_a_read_that_fails_is_unreadable_never_absent(world, cmd, answer, why):
+    zone = world()
+    zone.fail[cmd] = answer
+    for run in (zone.setup, zone.remove, lambda: origin.status(zone.ask)):
+        with pytest.raises(origin.Refused, match=why):
+            run()
+    assert zone.changes() == []
+
+
+def test_a_listing_that_does_not_say_whether_it_is_whole_is_refused(world):
+    zone = world()
+    zone.truncated_key = False
+    with pytest.raises(origin.Refused, match="does not say whether it is whole"):
+        zone.setup()
+    assert zone.changes() == []
+
+
+def test_the_next_names_of_the_zone_are_not_taken_for_the_origin_name(world):
+    zone = world()
+    assert origin.at_name(ZONE_ID) == [] and origin.state([]) == "nothing"
+    answer = json.loads(zone.aws("route53", "list-resource-record-sets", "--hosted-zone-id", ZONE_ID,
+                                 "--start-record-name", NAME, "--max-items", "1")[1])
+    assert answer["ResourceRecordSets"][0]["Name"] == "architecture.testrobin.ai." and answer["IsTruncated"] is True
+
+
+def test_a_listing_that_pages_inside_the_name_is_read_to_its_end(world, monkeypatch):
+    monkeypatch.setattr(origin, "PAGE", 1)
+    zone = world(dict(OURS), rrset("A", "203.0.113.7"), rrset("AAAA", "2001:db8::7"))
+    assert [s["Type"] for s in origin.at_name(ZONE_ID)] == ["A", "AAAA", "TXT"]
+    with pytest.raises(origin.Refused, match="something else"):
+        zone.setup()
+    monkeypatch.setattr(origin, "PAGES", 2)
+    with pytest.raises(origin.Refused, match="more than 2 record sets"):
+        origin.at_name(ZONE_ID)
+
+
+def test_a_change_that_never_reads_in_sync_is_still_settled_by_the_reading(world, capsys):
+    zone = world()
+    zone.pending = 10 ** 6
+    zone.setup()
+    assert "did not say INSYNC within 180 s" in capsys.readouterr().out and zone.sets == [OURS]
+    assert zone.clock.now >= origin.SYNC_SECONDS
+
+
+def test_the_name_servers_must_give_the_record(world, capsys):
+    wrong = world()
+    wrong.ask = lambda server: [] if server == SERVERS[1] else ['"v=1 rev=0 owner=setup target=parked"']
+    with pytest.raises(origin.Refused, match="the record is in the zone, and not every name server"):
+        wrong.setup()
+    assert wrong.sets == [OURS] and f"{SERVERS[1]}: no TXT record" in capsys.readouterr().out
+    silent = world()
+    silent.ask = lambda server: None
+    with pytest.raises(origin.Refused, match="or none could"):
+        silent.setup()
+    one = world()
+    one.ask = lambda server: None if server == SERVERS[0] else ['"v=1 rev=0 owner=setup target=parked"']
+    one.setup()
+    assert f"{SERVERS[0]}: could not be asked" in capsys.readouterr().out
+    odd = world()
+    odd.servers = ["ns-1.example.org; rm"]
+    with pytest.raises(origin.Refused, match="name servers could not be read"):
+        odd.setup()
+
+
+@pytest.mark.parametrize("sets,line", [
+    ([], "nothing is at origin.app.testrobin.ai."),
+    ([dict(OURS)], "the setup's routing record is at origin.app.testrobin.ai., exactly as created"),
+    ([rrset("A", "203.0.113.7"), rrset("TXT", f'"v=1 rev=7 owner={LEASE} target=203.0.113.7"')],
+     f"[routing revision 7, owner {LEASE}, target 203.0.113.7]"),
+])
+def test_status_only_reads(world, capsys, sets, line):
+    zone = world(*sets)
+    origin.status(zone.ask)
+    assert line in capsys.readouterr().out
+    assert {tuple(c[:2]) for c in zone.calls} == {("route53", "list-hosted-zones"), ("route53", "list-resource-record-sets"),
+                                                  ("route53", "get-hosted-zone")}
+
+
+def test_remove_deletes_the_exact_record_and_reads_that_it_is_gone(world, capsys):
+    zone = world(dict(OURS))
+    zone.remove()
+    (call,) = zone.changes()
+    assert json.loads(call[call.index("--change-batch") + 1])["Changes"] == [{"Action": "DELETE", "ResourceRecordSet": OURS}]
+    assert zone.sets == [] and "REMOVED: nothing is at origin.app.testrobin.ai. any more" in capsys.readouterr().out
+    zone.remove()
+    assert len(zone.changes()) == 1 and "nothing to remove" in capsys.readouterr().out
+
+
+def test_a_removal_is_settled_by_reading_too(world):
+    made = world(dict(OURS))
+    made.change = "lost-made"
+    made.remove()
+    assert made.sets == []
+    denied = world(dict(OURS))
+    denied.change = "denied"
+    with pytest.raises(origin.Refused, match="after the DELETE the origin name reads as:\n  TXT TTL 60"):
+        denied.remove()
+    assert denied.sets == [OURS]
+
+
+def test_main_knows_three_modes_and_says_a_refusal(world, monkeypatch, capsys):
+    assert origin.main(["--upsert"]) == 2 and "usage: setup_origin_name.py [--status|--remove]" in capsys.readouterr().err
+    zone = world(rrset("A", "203.0.113.7"))
+    assert origin.main([]) == 1 and "REFUSED: something else is at" in capsys.readouterr().err
+    assert origin.main(["--remove"]) == 1 and zone.changes() == []
+
+
+def test_dig_reads_one_servers_own_answer(monkeypatch):
+    seen = {}
+
+    class Done:
+        returncode, stdout = 0, '"v=1 rev=0 owner=setup target=parked"\n'
+
+    def run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        return Done
+
+    monkeypatch.setattr(origin.subprocess, "run", run)
+    assert origin.dig("ns-170.awsdns-21.com") == ['"v=1 rev=0 owner=setup target=parked"']
+    assert seen["cmd"][:2] == ["dig", "+norecurse"] and seen["cmd"][-3:] == ["TXT", NAME, "@ns-170.awsdns-21.com"]
+    Done.stdout = ""
+    assert origin.dig("x") == [], "that server's own 'no such record'"
+    Done.stdout = ";; connection timed out; no servers could be reached\n"
+    assert origin.dig("x") is None
+    Done.stdout, Done.returncode = "", 9
+    assert origin.dig("x") is None
+    monkeypatch.setattr(origin.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no dig")))
+    assert origin.dig("x") is None
+
+
+def test_the_script_and_the_make_target_say_the_same():
+    source = (ROOT / "deploy" / "aws" / "setup_origin_name.py").read_text()
+    assert origin.OURS == OURS and origin.FORM.fullmatch(origin.QUOTED)
+    assert "UPSERT" not in source.replace("never UPSERT", ""), "the script never sends an UPSERT"
+    assert source.count('"change-resource-record-sets"') == 1
+    makefile = (ROOT / "Makefile").read_text()
+    assert "\nsetup-origin-name:\n\tpython3 -I deploy/aws/setup_origin_name.py $(ARGS)\n" in makefile
+    for bad in ('"v=1 rev=01 owner=setup target=parked"', '"v=1 rev=0 owner=Setup target=parked"', '"v=1 rev=0 owner=setup target=parked" ',
+                '"v=2 rev=0 owner=setup target=parked"', '"v=1 rev=-1 owner=setup target=parked"', 'v=1 rev=0 owner=setup target=parked'):
+        assert not origin.FORM.fullmatch(bad)
