@@ -49,7 +49,9 @@ stay apart across commands: sent with an unknown outcome, read as applied, known
  - A delete of the delegation whose change id was lost counts only when every name server of the production zone
    itself answers that the name is not delegated.
 """
+import contextlib
 import datetime
+import fcntl
 import getpass
 import importlib.util
 import json
@@ -110,6 +112,24 @@ def pilot_part():
         spec.loader.exec_module(module)
         _PILOT = module
     return _PILOT
+
+
+@contextlib.contextmanager
+def locked():
+    """The one lock every changing command holds for its whole run (plan section 13): held by the operating system on
+    a file beside the state, so it ends with the process whatever happens, and a second command is refused, not queued.
+    A removal can therefore never overlap a running trial."""
+    path = state_path().with_name(state_path().name + ".lock")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise Refused(f"another measure-parked command is running (the lock {path} is held); nothing was changed")
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def state_path():
@@ -239,7 +259,7 @@ def operations(state):
     z = state["zone"]
     found = [z.get("create"), z.get("delete")] + list(state.get("child_deletes") or [])
     for entry in (state.get("sets") or {}).values():
-        found += list(entry["creates"]) + [entry["delete"]]
+        found += list(entry["creates"]) + [entry["delete"]] + list(entry.get("deletes") or [])
     return [op for op in found if op]
 
 
@@ -273,35 +293,59 @@ def settle_pending(state, pause=time.sleep, clock=time.monotonic):
     return dict(state["pending"])
 
 
-def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=time.monotonic):
+def name_holds(sets, action, wanted_set, beside=None):
+    """Whether the name reads as it must after that change. Without `beside`: after a CREATE that set alone, after a
+    DELETE no set of that type. With `beside` (the other record sets that belong at the name, such as the routing
+    record beside an address): after a CREATE exactly those and the new set, after a DELETE exactly those; the order of
+    a listing means nothing, anything more or less is not it."""
+    if beside is None:
+        return sets == [wanted_set] if action == "CREATE" else not any(s.get("Type") == wanted_set["Type"] for s in sets)
+    wanted = list(beside) + ([wanted_set] if action == "CREATE" else [])
+    return len(sets) == len(wanted) and all(w in sets for w in wanted)
+
+
+def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=time.monotonic, beside=None, settle=True):
     """One batch with one CREATE or DELETE of exactly that record set. `op` is the operation's own entry in the state:
     it was saved as sent before this call; the change's id is saved into it and into `pending` as soon as Route 53
-    gives one, and leaves `pending` only when Route 53 says INSYNC. Then the reading of the name that decides: after a
-    CREATE the name must hold that set alone, after a DELETE no set of that type. Raises Refused otherwise."""
+    gives one, and leaves `pending` only when Route 53 says INSYNC. Then, unless `settle` is off, the reading of the
+    name that decides (name_holds); Refused when it does not hold. With `settle` off the request is only sent and
+    journalled, for a trial that observes while the change takes effect, and settle_change() is called later."""
     name = wanted_set["Name"]
-
-    def holds(sets):
-        return sets == [wanted_set] if action == "CREATE" else not any(s.get("Type") == wanted_set["Type"] for s in sets)
     batch = json.dumps({"Comment": op["marker"], "Changes": [{"Action": action, "ResourceRecordSet": wanted_set}]})
     rc, out, err = aws_once("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch,
                             "--output", "json")
     accepted = keep_change(state, op, out if rc == 0 else "", f"{action} {wanted_set['Type']} at {name}")
-    if accepted:
-        settle_pending(state, pause, clock)
-    else:
+    if not accepted:
+        save(state)
         say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
             f"{name} is read to see what holds")
+    if not settle:
+        return accepted
+    if accepted:
+        settle_pending(state, pause, clock)
     sets = origin.at_name(zone, name)
     for _ in range(origin.SETTLE - 1):
-        if holds(sets) or accepted:
+        if name_holds(sets, action, wanted_set, beside) or accepted:
             break
         pause(origin.SETTLE_PAUSE)
         sets = origin.at_name(zone, name)
-    if not holds(sets):
+    if not name_holds(sets, action, wanted_set, beside):
         raise Refused(f"after the {action}, {name} reads as:\n{origin.described(sets) or '  nothing'}\nwhether the request "
                       "still takes effect is not known; nothing was repaired or removed; run --status before anything else")
     op["seen"] = True
     save(state)
+    return accepted
+
+
+def settle_change(state, op, zone, action, wanted_set, beside=None):
+    """After a change that was only sent: one reading of the name. It marks the operation seen when the name holds
+    as the change wants, and returns whether the name holds NOW: an earlier reading that held stays written down as
+    seen, and is no answer about the name as it is. It waits for nothing."""
+    holds = name_holds(origin.at_name(zone, wanted_set["Name"]), action, wanted_set, beside)
+    if holds and not op.get("seen"):
+        op["seen"] = True
+        save(state)
+    return holds
 
 
 def open_create(entry):
@@ -309,6 +353,22 @@ def open_create(entry):
     waiting = [a for a in entry["creates"] if not a.get("seen") and not a.get("synced") and not a.get("attested")]
     if len(waiting) > 1:
         raise Refused("the state holds more than one unresolved create of one record; nothing was changed")
+    return waiting[0] if waiting else None
+
+
+def open_op(entry):
+    """The one change of that record whose outcome is not known, a create or (for a record that is created and
+    deleted many times) a delete; None when there is none."""
+    def settled(a):
+        # A change whose propagation matters to what comes next (the trials' address) is settled only when it is
+        # confirmed: INSYNC for its own change id, or every name server of the run's zone giving the state it wants.
+        # Having read as applied in Route 53's listing, which shows pending changes too, is not that.
+        if a.get("attested"):
+            return True
+        return bool(a.get("confirmed")) if a.get("propagation") else bool(a.get("seen") or a.get("synced"))
+    waiting = [a for a in list(entry["creates"]) + list(entry.get("deletes") or []) if not settled(a)]
+    if len(waiting) > 1:
+        raise Refused("the state holds more than one unresolved change of one record; nothing was changed")
     return waiting[0] if waiting else None
 
 
@@ -495,7 +555,7 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
     save(state)
     z, left = state["zone"], []
     settle_pending(state, pause, clock)
-    if not pilot_part().remove_pilot(state, left, pause, clock, wall):
+    if not pilot_part().remove_pilot(state, left, pause, clock, wall, ask):
         # The distribution and the bucket go first (plan section 12): the run's DNS stays while either may still use it.
         raise Refused("STILL THERE OR NOT CONFIRMED:\n" + "\n".join(left) + "\nThe run's DNS was not touched. Run "
                       "make measure-parked ARGS=--remove again; it repeats nothing that is done")
@@ -604,7 +664,7 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
     if state is None:
         raise Refused(f"no run: no state file at {state_path()}")
     entry = state.get("bucket") if key == "bucket" else (state.get("sets") or {}).get(key)
-    waiting = open_create(entry) if entry else None
+    waiting = open_op(entry) if entry else None
     at = datetime.datetime.fromtimestamp(wall(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     event = {"at": at, "by": who or getpass.getuser(), "record": key, "attempt": waiting.get("marker") if waiting else None,
              "given": {"change": change} if change is not None else {"reason": reason, "evidence": evidence}}
@@ -638,12 +698,14 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
         return
     if waiting.get("change"):
         journal(f"Route 53 is known to have accepted this attempt as {waiting['change']}; GetChange decides it, not a word")
-    if waiting.get("accepted"):
-        journal("the service already answered that it made this; an attestation that the request cannot take effect is not taken")
+    if waiting.get("accepted") or waiting.get("seen"):
+        journal("this change was accepted or has read as applied; an attestation that the request cannot take effect is not taken. "
+                "If its change id is missing, recover it and give it with --resolve, or wait until the name servers confirm it")
     if not (isinstance(reason, str) and reason.strip() and isinstance(evidence, str) and evidence.strip()):
         journal("an attestation needs a reason and a reference to its evidence")
     waiting["attested"] = {"by": event["by"], "at": at, "reason": reason.strip(), "evidence": evidence.strip(),
-                           "that": "this one request cannot take effect", "action": "CREATE",
+                           "that": "this one request cannot take effect",
+                           "action": "DELETE" if waiting in (entry.get("deletes") or []) else "CREATE",
                            **({"bucket": entry["name"], "region": entry["region"]} if key == "bucket"
                               else {"zone": entry["zone"], "set": entry["set"]})}
     journal("attested by the operator", refuse=False)
@@ -655,17 +717,21 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
 def main(argv):
     modes = {("--dns",): dns, ("--status",): status, ("--remove",): remove, ("--pilot",): lambda: pilot_part().pilot()}
     run = modes.get(tuple(argv))
-    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("bucket",):
+    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("address", "bucket"):
         if len(argv) == 3 and argv[2] != "--attest":
             run = lambda: resolve_create(argv[1], change=argv[2])   # noqa: E731
         elif len(argv) == 5 and argv[2] == "--attest":
             run = lambda: resolve_create(argv[1], reason=argv[3], evidence=argv[4])   # noqa: E731
     if run is None:
-        print("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|bucket (<change id> | --attest <reason> <evidence>)",
-              file=sys.stderr)
+        print("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|address|bucket "
+              "(<change id> | --attest <reason> <evidence>)", file=sys.stderr)
         return 2
     try:
-        run()
+        if argv == ["--status"]:
+            run()
+        else:
+            with locked():
+                run()
     except Refused as exc:
         print(f"REFUSED: {exc}", file=sys.stderr)
         return 1
