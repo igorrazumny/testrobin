@@ -583,3 +583,174 @@ def test_the_intent_names_every_optional_feature_cloudfront_returns_in_its_inact
     assert pilot.drift({**config, "Enabled": "false"}, config, None) == ["config.Enabled"], "in a removal Enabled may be either, as a truth value"
     assert pilot.drift({**config, "Enabled": False}, config, None) == [] and pilot.drift({**config, "Enabled": False}, config, True) == ["config.Enabled"]
 
+
+# --- the lock, and the address of the trials (plan section 13) -----------------------------------------------------------
+
+def test_one_changing_command_at_a_time_and_status_reads_all_the_same(world, capsys):
+    import fcntl
+    world.dns()
+    lock = world.path.with_name(world.path.name + ".lock")
+    with open(lock, "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)                             # another command is running
+        calls = len(world.calls)
+        for argv in (["--dns"], ["--pilot"], ["--remove"], ["--resolve", "bucket", "--attest", "r", "e"]):
+            assert mp.main(argv) == 1 and "another measure-parked command is running" in capsys.readouterr().err
+        assert world.calls[calls:] == [] and "removing" not in world.state()
+        monkey = mp.status
+        mp.status = lambda: monkey(lambda *a: world.ask(*a), lambda *a: world.look(*a))
+        try:
+            assert mp.main(["--status"]) == 0
+        finally:
+            mp.status = monkey
+    assert mp.main(["--resolve", "bucket", "--attest", "r", "e"]) == 1 and "no create of the bucket record is unresolved" in capsys.readouterr().err
+
+
+def ready(world):
+    world.dns()
+    world.pilot()
+    return world.state()
+
+
+def reload(world):
+    return mp.load()
+
+
+def test_the_address_is_sent_and_journalled_first_and_settled_later(world):
+    ready(world)
+    state, seen = reload(world), {}
+    world.before = lambda cmd, args: seen.setdefault("at_send", world.state()) if cmd == "route53 change-resource-record-sets" else None
+    world.insync = False
+    op = pilot.send_address(state, "CREATE", "t-wake-1", lambda: world.wall)
+    entry = seen["at_send"]["sets"]["address"]
+    name, address = state["routing"]["name"], "3.5.128.222"
+    assert entry["set"] == dns_suite.rr(name, "A", [address]) and entry["deletes"] == [] and len(entry["creates"]) == 1
+    sent = entry["creates"][0]
+    assert sent["trial"] == "t-wake-1" and sent["seen"] is False and sent["change"] is None and "create address" in sent["marker"]
+    assert op["change"] in world.state()["pending"] and op["seen"] is False, "sent, accepted, not waited for"
+    assert pilot.address_state(state) == "present"
+    clock = dns_suite.Clock()
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is False, "it reads as applied and is still pending"
+    world.insync = True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    saved = world.state()["sets"]["address"]["creates"][0]
+    assert saved["seen"] is True and saved["synced"] is True and world.state()["pending"] == {}
+    (change,) = [c for c in world.changes(state["zone"]["id"]) if '"A"' in c[c.index("--change-batch") + 1]]
+    batch = json.loads(change[change.index("--change-batch") + 1])
+    assert batch["Comment"] == saved["marker"] and batch["Changes"][0]["Action"] == "CREATE"
+
+
+def test_every_create_and_delete_of_the_address_is_kept_for_good(world):
+    ready(world)
+    state, clock = reload(world), dns_suite.Clock()
+    for n, action in enumerate(("CREATE", "DELETE", "CREATE", "DELETE")):
+        op = pilot.send_address(state, action, f"t{n}", lambda: world.wall)
+        assert pilot.settle_address(state, op, action, clock.pause, clock) is True
+    entry = world.state()["sets"]["address"]
+    assert [a["trial"] for a in entry["creates"]] == ["t0", "t2"] and [a["trial"] for a in entry["deletes"]] == ["t1", "t3"]
+    assert len({a["marker"] for a in entry["creates"] + entry["deletes"]}) == 4 and pilot.address_state(state) == "absent"
+
+
+def test_no_change_of_the_address_from_the_wrong_state_or_over_an_unknown_one(world):
+    ready(world)
+    state, clock = reload(world), dns_suite.Clock()
+    with pytest.raises(mp.Refused, match="the address is not present, so a DELETE of it is not sent"):
+        pilot.send_address(state, "DELETE", "t", lambda: world.wall)
+    world.change = "lost"                                            # the create's answer never comes and nothing is applied yet
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    world.change = "ok"
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is False
+    for action in ("CREATE", "DELETE"):
+        with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* does not read as applied; no other change of it is sent"):
+            pilot.send_address(state, action, "t2", lambda: world.wall)
+    assert len([c for c in world.changes(state["zone"]["id"]) if '"A"' in c[c.index("--change-batch") + 1]]) == 1
+    mp.resolve_create("address", reason="the debug log shows nothing was written", evidence="scratch/debug.log", who="igor",
+                      wall=lambda: world.wall)
+    attested = world.state()["sets"]["address"]["creates"][0]["attested"]
+    assert attested["action"] == "CREATE" and attested["set"]["Type"] == "A"
+    state = reload(world)
+    op = pilot.send_address(state, "CREATE", "t3", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    with pytest.raises(mp.Refused, match="the address is not absent, so a CREATE of it is not sent"):
+        pilot.send_address(state, "CREATE", "t4", lambda: world.wall)
+    world.insync = False
+    op = pilot.send_address(state, "DELETE", "t5", lambda: world.wall)
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address"):       # sent, and not yet read as applied
+        pilot.send_address(state, "CREATE", "t6", lambda: world.wall)
+    assert pilot.settle_address(state, op, "DELETE", clock.pause, clock) is False     # it reads as applied; Route 53 has not said INSYNC
+    with pytest.raises(mp.Refused, match="a change of this run is still pending"):
+        pilot.send_address(state, "CREATE", "t6", lambda: world.wall)
+
+
+@pytest.mark.parametrize("extra", [dns_suite.rr("x", "AAAA", ["2001:db8::7"]), dns_suite.rr("x", "A", ["203.0.113.7"]),
+                                   {"Name": "x", "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net."}}])
+def test_anything_else_at_the_measurement_name_is_neither_absent_nor_present(world, extra):
+    ready(world)
+    state = reload(world)
+    world.zones[state["zone"]["id"]]["sets"].append({**extra, "Name": state["routing"]["name"]})
+    with pytest.raises(mp.Refused, match="does not hold exactly its routing record, with or without the recorded address"):
+        pilot.address_state(state)
+    with pytest.raises(mp.Refused, match="does not hold exactly"):
+        pilot.send_address(state, "CREATE", "t", lambda: world.wall)
+    assert not any('"203.0.113' not in c[c.index("--change-batch") + 1] and '"A"' in c[c.index("--change-batch") + 1]
+                   for c in world.changes(state["zone"]["id"]))
+
+
+def test_removal_takes_the_address_as_its_own_stage_between_the_distribution_and_the_bucket(world):
+    ready(world)
+    state, clock = reload(world), dns_suite.Clock()
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    world.remove()
+    kinds = []
+    for c in world.calls:
+        if c[1] == "delete-distribution":
+            kinds.append("distribution")
+        elif c[1] == "delete-bucket":
+            kinds.append("bucket")
+        elif c[1] == "delete-hosted-zone":
+            kinds.append("zone")
+        elif c[:2] == ["route53", "change-resource-record-sets"] and '"DELETE"' in c[c.index("--change-batch") + 1]:
+            kinds.append(json.loads(c[c.index("--change-batch") + 1])["Changes"][0]["ResourceRecordSet"]["Type"])
+    assert kinds == ["distribution", "A", "bucket", "TXT", "NS", "zone"], kinds
+    entry = world.state()["sets"]["address"]
+    assert entry["deletes"][0]["trial"] == "removal" and entry["deletes"][0]["seen"] is True and world.state()["removed"]
+
+
+def test_the_bucket_and_the_dns_stay_while_a_change_of_the_address_is_unknown_or_pending(world):
+    ready(world)
+    state = reload(world)
+    world.change = "lost"
+    pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    world.change = "ok"
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* the bucket and the run's DNS are kept(.|\n)*The run's DNS was not touched"):
+        world.remove()
+    assert world.dists == {} and world.buckets and world.child() is not None and "removed" not in world.state()
+    world.apply(*world.delayed)                                      # the lost create takes effect after all
+    world.insync = False
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the address's delete does not read as applied and INSYNC yet"):
+        world.remove()
+    assert world.buckets and world.child() is not None
+    assert world.state()["sets"]["address"]["creates"][0]["seen"] is True, "the reading settled the one outstanding create"
+    world.insync = True
+    world.remove()
+    assert world.buckets == {} and world.child() is None and world.state()["removed"]
+    assert len(world.state()["sets"]["address"]["deletes"]) == 1, "the delete was sent once"
+
+
+def test_an_address_this_run_has_no_applied_create_for_is_not_deleted(world):
+    ready(world)
+    state = reload(world)
+    pilot.address_entry(state)
+    world.zones[state["zone"]["id"]]["sets"].append(dns_suite.rr(state["routing"]["name"], "A", ["3.5.128.222"]))
+    with pytest.raises(mp.Refused, match="the address is at the name and this run's state holds no create of it that applied; it is not deleted"):
+        world.remove()
+    assert world.buckets and world.child() is not None and "removed" not in world.state()
+
+
+def test_a_refused_distribution_says_what_stands(world):
+    ready(world)
+    dist = world.state()["distribution"]["id"]
+    world.dists[dist]["config"]["Logging"]["Enabled"] = True
+    with pytest.raises(mp.Refused, match="nothing further was changed: what this run already made stands, see --status"):
+        world.pilot()
+

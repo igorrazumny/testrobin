@@ -274,7 +274,7 @@ def as_intended(dist, config, wanted, enabled):
     found = drift(config, wanted, enabled)
     if found:
         raise Refused(f"the distribution {dist} is not configured as this run wrote down (differs at: {', '.join(found[:8])}); "
-                      "nothing was changed")
+                      "nothing further was changed: what this run already made stands, see --status")
 
 
 def find_distribution(wanted):
@@ -373,6 +373,98 @@ def pilot(pause=time.sleep, clock=time.monotonic, wall=time.time, find=lookup, g
     say(f"DONE: the pilot's bucket and distribution are there. Nothing reaches the origin yet: {state['routing']['name']} has no address")
 
 
+# --- the address of the trials -------------------------------------------------------------------------------------------------
+def routing_set(state):
+    r = state["routing"]
+    return mp.rrset(r["name"], "TXT", [r["value"]])
+
+
+def address_set(state):
+    return mp.rrset(state["routing"]["name"], "A", [state["endpoint"]["address"]])
+
+
+def address_entry(state):
+    """The address record's entry in the state: created and deleted many times, so every create and every delete is
+    kept for good, each with its marker and its trial."""
+    entry = state["sets"].get("address")
+    if entry is None:
+        entry = state["sets"]["address"] = {"zone": state["zone"]["id"], "set": address_set(state), "creates": [], "delete": None, "deletes": []}
+        mp.save(state)
+    if (entry["zone"], entry["set"]) != (state["zone"]["id"], address_set(state)):
+        raise Refused("the address this run wrote down is another than the one it would use now; nothing was changed")
+    return entry
+
+
+def address_state(state):
+    """'absent' when the measurement name holds exactly its routing record, 'present' when exactly that and the
+    recorded address. Anything else at the name (another address, an AAAA, an alias, a weighted set, a changed routing
+    record) is a refusal: complete record sets are compared, and the order of a listing means nothing."""
+    sets = mp.origin.at_name(state["zone"]["id"], state["routing"]["name"])
+    for action, said in (("DELETE", "absent"), ("CREATE", "present")):
+        if mp.name_holds(sets, action, address_set(state), [routing_set(state)]):
+            return said
+    raise Refused(f"the measurement name does not hold exactly its routing record, with or without the recorded address:\n"
+                  f"{mp.origin.described(sets) or '  nothing'}\nnothing was changed")
+
+
+def send_address(state, action, trial, wall):
+    """One CREATE or DELETE of the address, sent and journalled and not waited for: the trial observes while it takes
+    effect, and settle_address() reads what holds. Refused while an earlier change of the address is unresolved or any
+    change of this run is still pending, and when the name is not in the state the change starts from."""
+    entry = address_entry(state)
+    waiting = mp.open_op(entry)
+    if waiting:
+        raise Refused(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and does not read "
+                      "as applied; no other change of it is sent. See OPERATIONS (make measure-parked, UNRESOLVED)")
+    if state.get("pending"):
+        raise Refused(f"a change of this run is still pending ({', '.join(sorted(state['pending']))}); no change of the address is sent")
+    start = {"CREATE": "absent", "DELETE": "present"}[action]
+    if address_state(state) != start:
+        raise Refused(f"the address is not {start}, so a {action} of it is not sent")
+    if action == "DELETE" and not any(a.get("seen") or a.get("synced") for a in entry["creates"]):
+        raise Refused("the address is at the name and this run's state holds no create of it that applied; it is not deleted")
+    op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial}
+    entry["creates" if action == "CREATE" else "deletes"].append(op)     # sent, outcome unknown: on disk before the request
+    mp.save(state)
+    mp.change_exact(state, op, entry["zone"], action, entry["set"], beside=[routing_set(state)], settle=False)
+    return op
+
+
+def settle_address(state, op, action, pause, clock):
+    """After the observation: Route 53 asked for the change's INSYNC, the name read; True when the change reads as
+    applied and nothing of the run is pending."""
+    entry = address_entry(state)
+    mp.settle_pending(state, pause, clock)
+    seen = mp.settle_change(state, op, entry["zone"], action, entry["set"], [routing_set(state)])
+    return seen and not state.get("pending")
+
+
+def remove_address(state, left, pause, clock, wall):
+    """The address's own stage of the removal, after the distribution and before the bucket: True when the name holds
+    no address and no change of it is unresolved or pending."""
+    entry = (state.get("sets") or {}).get("address")
+    if not entry:
+        return True
+    waiting = mp.open_op(entry)
+    if waiting and mp.settle_change(state, waiting, entry["zone"], "CREATE" if waiting in entry["creates"] else "DELETE",
+                                    entry["set"], [routing_set(state)]):
+        waiting = None                          # it reads as applied now: the one outstanding change is settled
+    if waiting:
+        left.append(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and does not read as "
+                    "applied; the bucket and the run's DNS are kept. See OPERATIONS (make measure-parked, UNRESOLVED)")
+        return False
+    if mp.settle_pending(state, pause, clock):
+        left.append("PENDING: a change of this run has not read INSYNC; the address's stage waits for it")
+        return False
+    if address_state(state) == "present":
+        say(f"removing the address from {state['routing']['name']}")
+        op = send_address(state, "DELETE", "removal", wall)
+        if not settle_address(state, op, "DELETE", pause, clock):
+            left.append("NOT CONFIRMED: the address's delete does not read as applied and INSYNC yet; again: make measure-parked ARGS=--remove")
+            return False
+    return True
+
+
 # --- status and removal -------------------------------------------------------------------------------------------------------
 def status_lines(state):
     lines = []
@@ -390,6 +482,14 @@ def status_lines(state):
             config, _ = read_config(d["id"])
             found = f"{d['id']} at {d.get('domain')}: " + ("not there" if config is None else f"there, Enabled {config.get('Enabled')}")
         lines.append(f"the distribution: {found}")
+    entry = (state.get("sets") or {}).get("address")
+    if entry:
+        try:
+            now = address_state(state)
+        except Refused as exc:
+            now = str(exc).splitlines()[0]
+        lines.append(f"the address {entry['set']['ResourceRecords'][0]['Value']}: {now} ({len(entry['creates'])} create(s) and "
+                     f"{len(entry['deletes'])} delete(s) sent)")
     return lines
 
 
@@ -439,6 +539,8 @@ def remove_pilot(state, left, pause, clock, wall):
             left.append(f"the distribution {d['id']} is still there; again: make measure-parked ARGS=--remove")
             return False
         say(f"the distribution {d['id']} answers NoSuchDistribution")
+    if not remove_address(state, left, pause, clock, wall):
+        return False
     if b:
         seen = bucket_state(b["name"], b["owner"])
         if seen == "ours" and not b["creates"]:
