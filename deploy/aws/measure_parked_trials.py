@@ -636,6 +636,32 @@ def cache(run, before):
             "this_is": "an observed comparison, not a measured caching time; the address stays present"}
 
 
+def status_lines(state, wall=time.time):
+    """For --status, from the state alone: every trial and how far it came, an open change of the address, the last
+    probe, a segment of the record that was left with a cut tail, and what is left of the two hours."""
+    lines = []
+    for t in state.get("trials") or []:
+        how = t["ended"] or ("began and has no end written: interrupted, incomplete" if t["started"] else "reserved; it did not begin")
+        lines.append(f"trial {t['id']}: {how}" + (f" ({t['why']})" if t.get("why") else ""))
+    entry = (state.get("sets") or {}).get("address")
+    if entry:
+        try:
+            waiting = mp.open_op(entry)
+        except mp.Refused as exc:
+            waiting, lines = None, lines + [f"the address: {exc}"]
+        if waiting:
+            how = "read as applied, and its propagation is not confirmed" if waiting.get("seen") else "does not read as applied"
+            lines.append(f"an open change of the address ({waiting['marker']}, {'DELETE' if waiting in entry['deletes'] else 'CREATE'}) {how}; "
+                         "no trial starts and the bucket stays until it is settled (--resolve address)")
+    for closed in (state.get("stream") or {}).get("closed") or []:
+        lines.append(f"the record's segment {closed['segment']} was left with a line that is not whole ({closed['bytes']} bytes kept as they are)")
+    if state.get("probing"):
+        lines.append(f"this run's last probe started {max(0, int(wall() - state['probing']['last_start']))} s ago")
+    if state.get("distribution"):
+        lines.append(f"{budget_left(state, wall):.0f} s of the run's two hours are left for trials (--remove is always allowed)")
+    return lines
+
+
 RUNS = {"steady": steady, "wake": wake, "sleep": sleep, "cache": cache}
 STARTS = {"steady": "absent", "wake": "absent", "cache": "absent", "sleep": "present"}
 ENDS = {"steady": "absent", "wake": "present", "cache": "present", "sleep": "absent"}

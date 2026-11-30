@@ -527,7 +527,7 @@ def status(ask=None, look=None):
     say(f"run {state['run']}, begun {state['began']}{', REMOVED' if state.get('removed') else ''}; state file {state_path()}")
     for change, what in sorted((state.get("pending") or {}).items()):
         say(f"a change this run knows as not yet INSYNC: {change} ({what})")
-    for line in pilot_part().status_lines(state):
+    for line in pilot_part().status_lines(state) + trials_part().status_lines(state):
         say(line)
     for key, entry in sorted((state.get("sets") or {}).items()):
         for n, attempt in enumerate(entry["creates"], 1):

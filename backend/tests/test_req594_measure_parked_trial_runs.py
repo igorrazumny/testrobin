@@ -479,6 +479,32 @@ def test_an_interrupt_ends_the_trial_with_its_own_end_line_and_a_later_command_r
     assert sim.t - waited >= 9.0 and world.state()["trials"][0]["ended"] == "incomplete" and "found by a later command" in world.state()["trials"][0]["why"]
 
 
+def test_status_names_every_trial_an_open_change_a_cut_segment_and_what_is_left_of_the_budget(sim, world, capsys):
+    low_soa(world)
+    sim.trial("steady")
+    world.change = "lost"
+    with pytest.raises(mp.Refused, match="INCOMPLETE"):
+        sim.trial("wake")
+    world.change = "ok"
+    state = mp.load()
+    part.reserve_trial(state, "sleep", lambda: BASE)                 # reserved, and the command died before its start line
+    state["trials"].append({"id": "wake-4-0badc0de", "kind": "wake", "reserved_at": BASE, "started": True, "ended": None})
+    state["stream"]["closed"].append({"segment": 1, "bytes": 4711, "whole": False})
+    mp.save(state)
+    calls = len(world.calls)
+    lines = part.status_lines(mp.load(), lambda: BASE + sim.t + 30.0)
+    assert world.calls[calls:] == [], "from the state alone"
+    assert lines[0].startswith("trial steady-1-") and lines[0].endswith(": valid")
+    assert "trial wake-2-" in lines[1] and "incomplete (the change is not confirmed" in lines[1]
+    assert lines[2].endswith("reserved; it did not begin") and lines[3] == "trial wake-4-0badc0de: began and has no end written: interrupted, incomplete"
+    assert "an open change of the address (REQ-594 measure-parked" in lines[4] and "CREATE) does not read as applied; no trial starts" in lines[4]
+    assert lines[5] == "the record's segment 1 was left with a line that is not whole (4711 bytes kept as they are)"
+    assert lines[6].startswith("this run's last probe started 3") and " s of the run's two hours are left for trials" in lines[7]
+    capsys.readouterr()
+    mp.status(lambda *a: world.ask(*a), lambda *a: world.look(*a))
+    assert "trial steady-1-" in capsys.readouterr().out, "--status prints them"
+
+
 def test_main_runs_a_trial_under_the_lock(sim, world, monkeypatch, capsys):
     called = []
     monkeypatch.setattr(part, "trial", lambda kind, unprimed=False: called.append((kind, unprimed)))
