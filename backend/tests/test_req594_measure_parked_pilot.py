@@ -523,7 +523,7 @@ def test_a_create_s3_said_it_made_is_kept_and_cannot_be_attested_away(world):
     mp.aws_.aws = real
     attempt = world.state()["bucket"]["creates"][0]
     assert attempt["accepted"] is True and attempt["seen"] is False
-    with pytest.raises(mp.Refused, match="the service already answered that it made this; an attestation that the request cannot take effect is not taken"):
+    with pytest.raises(mp.Refused, match="this change was accepted or has read as applied; an attestation that the request cannot take effect is not taken"):
         mp.resolve_create("bucket", reason="a reason", evidence="its evidence", who="igor")
     assert "attested" not in world.state()["bucket"]["creates"][0]
     world.pilot()
@@ -629,9 +629,9 @@ def test_the_address_is_sent_and_journalled_first_and_settled_later(world):
     assert op["change"] in world.state()["pending"] and op["seen"] is False, "sent, accepted, not waited for"
     assert pilot.address_state(state) == "present"
     clock = dns_suite.Clock()
-    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is False, "it reads as applied and is still pending"
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is False, "it reads as applied and is still pending"
     world.insync = True
-    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is True
     saved = world.state()["sets"]["address"]["creates"][0]
     assert saved["seen"] is True and saved["synced"] is True and world.state()["pending"] == {}
     (change,) = [c for c in world.changes(state["zone"]["id"]) if '"A"' in c[c.index("--change-batch") + 1]]
@@ -644,7 +644,7 @@ def test_every_create_and_delete_of_the_address_is_kept_for_good(world):
     state, clock = reload(world), dns_suite.Clock()
     for n, action in enumerate(("CREATE", "DELETE", "CREATE", "DELETE")):
         op = pilot.send_address(state, action, f"t{n}", lambda: world.wall)
-        assert pilot.settle_address(state, op, action, clock.pause, clock) is True
+        assert pilot.settle_address(state, op, action, clock.pause, clock, lambda *a: world.ask(*a)) is True
     entry = world.state()["sets"]["address"]
     assert [a["trial"] for a in entry["creates"]] == ["t0", "t2"] and [a["trial"] for a in entry["deletes"]] == ["t1", "t3"]
     assert len({a["marker"] for a in entry["creates"] + entry["deletes"]}) == 4 and pilot.address_state(state) == "absent"
@@ -658,7 +658,7 @@ def test_no_change_of_the_address_from_the_wrong_state_or_over_an_unknown_one(wo
     world.change = "lost"                                            # the create's answer never comes and nothing is applied yet
     op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
     world.change = "ok"
-    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is False
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is False
     for action in ("CREATE", "DELETE"):
         with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* does not read as applied; no other change of it is sent"):
             pilot.send_address(state, action, "t2", lambda: world.wall)
@@ -669,15 +669,20 @@ def test_no_change_of_the_address_from_the_wrong_state_or_over_an_unknown_one(wo
     assert attested["action"] == "CREATE" and attested["set"]["Type"] == "A"
     state = reload(world)
     op = pilot.send_address(state, "CREATE", "t3", lambda: world.wall)
-    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is True
     with pytest.raises(mp.Refused, match="the address is not absent, so a CREATE of it is not sent"):
         pilot.send_address(state, "CREATE", "t4", lambda: world.wall)
     world.insync = False
     op = pilot.send_address(state, "DELETE", "t5", lambda: world.wall)
     with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address"):       # sent, and not yet read as applied
         pilot.send_address(state, "CREATE", "t6", lambda: world.wall)
-    assert pilot.settle_address(state, op, "DELETE", clock.pause, clock) is False     # it reads as applied; Route 53 has not said INSYNC
-    with pytest.raises(mp.Refused, match="a change of this run is still pending"):
+    assert pilot.settle_address(state, op, "DELETE", clock.pause, clock, lambda *a: world.ask(*a)) is False     # it reads as applied; Route 53 has not said INSYNC
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* read as applied, and its propagation is not confirmed; no other change"):
+        pilot.send_address(state, "CREATE", "t6", lambda: world.wall)
+    world.insync = True
+    assert pilot.settle_address(state, op, "DELETE", clock.pause, clock, lambda *a: world.ask(*a)) is True
+    state["pending"]["/change/C0OTHER"] = "another change of this run"
+    with pytest.raises(mp.Refused, match="a change of this run is still pending \\(/change/C0OTHER\\); no change of the address is sent"):
         pilot.send_address(state, "CREATE", "t6", lambda: world.wall)
 
 
@@ -699,7 +704,7 @@ def test_removal_takes_the_address_as_its_own_stage_between_the_distribution_and
     ready(world)
     state, clock = reload(world), dns_suite.Clock()
     op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
-    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock) is True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is True
     world.remove()
     kinds = []
     for c in world.calls:
@@ -727,7 +732,7 @@ def test_the_bucket_and_the_dns_stay_while_a_change_of_the_address_is_unknown_or
     assert world.dists == {} and world.buckets and world.child() is not None and "removed" not in world.state()
     world.apply(*world.delayed)                                      # the lost create takes effect after all
     world.insync = False
-    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the address's delete does not read as applied and INSYNC yet"):
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the address's delete is not confirmed"):
         world.remove()
     assert world.buckets and world.child() is not None
     assert world.state()["sets"]["address"]["creates"][0]["seen"] is True, "the reading settled the one outstanding create"
@@ -745,6 +750,166 @@ def test_an_address_this_run_has_no_applied_create_for_is_not_deleted(world):
     with pytest.raises(mp.Refused, match="the address is at the name and this run's state holds no create of it that applied; it is not deleted"):
         world.remove()
     assert world.buckets and world.child() is not None and "removed" not in world.state()
+
+
+# --- applied is not propagated ------------------------------------------------------
+
+def lagging(world, a_answer):
+    """The run's name servers still give `a_answer` for the address, whatever Route 53's listing shows; returns the
+    switch that ends the lag."""
+    real, lag = world.ask, {"on": True}
+    world.ask = lambda server, name, kind: a_answer if lag["on"] and kind == "A" and server in dns_suite.CHILD_SERVERS else real(server, name, kind)
+    return lag
+
+
+def address_changes(world, state):
+    return [c for c in world.changes(state["zone"]["id"]) if '"A"' in c[c.index("--change-batch") + 1]]
+
+
+def test_a_create_whose_answer_was_lost_stays_open_until_every_name_server_gives_the_address(world):
+    """The listing shows the address, no change id is known, and the name servers do not give it yet."""
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    lag = lagging(world, [])
+    world.change = "lost-made"
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    world.change = "ok"
+    assert op["change"] is None and pilot.address_state(state) == "present"
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False
+    saved = world.state()["sets"]["address"]["creates"][0]
+    assert saved["seen"] is True and saved["confirmed"] is False and "confirmed_by" not in saved
+    state = reload(world)                                            # the next command: the change is still the open one
+    for action in ("DELETE", "CREATE"):
+        with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* read as applied, and its propagation is not confirmed"):
+            pilot.send_address(state, action, "t2", lambda: world.wall)
+    assert len(address_changes(world, state)) == 1
+    with pytest.raises(mp.Refused, match="this change was accepted or has read as applied; an attestation that the request cannot take effect is not taken"):
+        mp.resolve_create("address", reason="a reason", evidence="its evidence", who="igor", wall=lambda: world.wall)
+    state = reload(world)
+    op = state["sets"]["address"]["creates"][0]
+    assert "attested" not in op
+    lag["on"] = False
+    real = world.ask
+    world.ask = lambda server, name, kind: None if server == dns_suite.CHILD_SERVERS[2] else real(server, name, kind)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False, "a server that does not answer is not agreement"
+    world.ask = real
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is True
+    saved = world.state()["sets"]["address"]["creates"][0]
+    assert saved["confirmed"] is True and saved["confirmed_by"] == "every name server of the run's zone" and saved["change"] is None
+    op = pilot.send_address(state, "DELETE", "t3", lambda: world.wall)      # confirmed: the next change may go
+    assert pilot.settle_address(state, op, "DELETE", clock.pause, clock, ask) is True
+
+
+def test_a_recovered_change_id_binds_to_a_change_that_read_as_applied_and_insync_confirms_it(world):
+    """Recovering the id stays possible for a change that is seen and not confirmed; a known id that is still
+    PENDING is not outvoted by the name servers."""
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    lag = lagging(world, [])
+    world.change = "lost-made"
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    world.change = "ok"
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False
+    (found,) = [i for i, comment in world.comments.items() if comment == op["marker"]]
+    world.insync = False
+    mp.resolve_create("address", change=found, who="igor", wall=lambda: world.wall)
+    state = reload(world)
+    op = state["sets"]["address"]["creates"][0]
+    assert op["change"] == found and found in state["pending"] and state["journal"][-1]["outcome"].startswith("bound to the attempt by its marker")
+    lag["on"] = False                                                # every name server gives it; Route 53 says PENDING
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False
+    assert world.state()["sets"]["address"]["creates"][0]["confirmed"] is False
+    world.insync = True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is True
+    saved = world.state()["sets"]["address"]["creates"][0]
+    assert saved["confirmed_by"] == "INSYNC" and saved["synced"] is True and world.state()["pending"] == {}
+
+
+def test_the_bucket_stays_while_a_delete_whose_answer_was_lost_is_not_given_as_gone_by_the_name_servers(world):
+    """The removal: the listing has lost the address, the delete's answer was lost, the name servers still give it."""
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is True
+    address = state["endpoint"]["address"]
+    lag = lagging(world, [address])
+    lost = {"n": 0}
+
+    def change(zone, action):
+        lost["n"] += action == "DELETE"
+        return "lost-made" if action == "DELETE" and lost["n"] == 1 else "ok"
+    world.change = change
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the address's delete is not confirmed(.|\n)*The run's DNS was not touched"):
+        world.remove()
+    assert world.buckets and world.by("s3api delete-bucket") == [] and world.child() is not None
+    assert pilot.address_state(reload(world)) == "absent", "Route 53's listing no longer shows it"
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address .* read as applied, and its propagation is not confirmed; "
+                                         "the bucket and the run's DNS are kept"):
+        world.remove()
+    assert world.buckets and world.by("s3api delete-bucket") == [] and "removed" not in world.state()
+    lag["on"] = False
+    world.remove()
+    entry = world.state()["sets"]["address"]
+    assert world.buckets == {} and world.child() is None and world.state()["removed"]
+    assert len(entry["deletes"]) == 1 and entry["deletes"][0]["confirmed_by"] == "every name server of the run's zone"
+    assert len(address_changes(world, state)) == 2, "one create and one delete, each sent once"
+
+
+def test_an_earlier_reading_that_held_is_no_answer_about_the_name_now(world):
+    """Seen at the first settlement, an AAAA beside it at the second, and INSYNC in between."""
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    world.insync = False
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False
+    assert world.state()["sets"]["address"]["creates"][0]["seen"] is True
+    extra = dns_suite.rr(state["routing"]["name"], "AAAA", ["2001:db8::7"])
+    world.zones[state["zone"]["id"]]["sets"].append(extra)
+    world.insync = True
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is False, "INSYNC, and the name does not hold now"
+    saved = world.state()["sets"]["address"]["creates"][0]
+    assert saved["seen"] is True and saved["synced"] is True and saved["confirmed"] is False, "what was seen stays written down"
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a change of the address"):
+        pilot.send_address(state, "DELETE", "t2", lambda: world.wall)
+    world.zones[state["zone"]["id"]]["sets"].remove(extra)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is True
+    assert world.state()["sets"]["address"]["creates"][0]["confirmed_by"] == "INSYNC"
+
+
+def test_no_address_entry_is_no_proof_that_no_address_is_at_the_name(world):
+    """A finished pilot that never sent an address change, and an A record at the measurement name."""
+    ready(world)
+    state = reload(world)
+    assert "address" not in state["sets"]
+    world.zones[state["zone"]["id"]]["sets"].append(dns_suite.rr(state["routing"]["name"], "A", [state["endpoint"]["address"]]))
+    for _ in range(2):
+        with pytest.raises(mp.Refused, match="holds more than its routing record and this run sent no change of an address, so it was left "
+                                             "and the bucket is kept(.|\n)*The run's DNS was not touched"):
+            world.remove()
+        assert world.buckets and world.by("s3api delete-bucket") == [] and world.child() is not None
+        assert "address_removed" not in world.state() and "address" not in world.state()["sets"] and "removed" not in world.state()
+    assert address_changes(world, state) == [], "it was neither adopted nor deleted"
+
+
+def test_the_address_stage_is_written_down_once_passed_and_a_dns_only_run_still_removes(world):
+    ready(world)
+    state, clock = reload(world), dns_suite.Clock()
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is True
+    world.remove()
+    assert world.state()["address_removed"] is True and world.child() is None
+    calls = len(world.calls)
+    world.remove()                                                   # again: the deleted zone's records are not asked for
+    assert not any(c[:2] == ["route53", "list-resource-record-sets"] and state["zone"]["id"] in c for c in world.calls[calls:])
+    assert world.state()["removed"]
+
+
+def test_a_run_with_dns_only_is_removed_without_reading_for_an_address(world):
+    world.dns()
+    zone = world.state()["zone"]["id"]
+    world.remove()
+    assert world.state()["address_removed"] is True and world.state()["removed"] and world.child() is None
+    assert "bucket" not in world.state() and zone not in world.zones
 
 
 def test_a_refused_distribution_says_what_stands(world):
