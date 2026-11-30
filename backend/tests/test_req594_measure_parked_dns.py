@@ -834,7 +834,7 @@ def test_a_resolvers_answer_is_read_by_its_header(monkeypatch):
 def test_main_and_the_make_target(world, capsys):
     assert mp.main([]) == 2 and mp.main(["--run"]) == 2 and mp.main(["--resolve", "zone"]) == 2 and mp.main(["--resolve"]) == 2
     assert mp.main(["--resolve", "delegation"]) == 2 and mp.main(["--resolve", "delegation", "--attest", "only a reason"]) == 2
-    assert ("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve delegation|routing|address|bucket (<change id> | --attest "
+    assert ("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve delegation|routing|address|bucket|soa (<change id> | --attest "
             "<reason> <evidence>)") in capsys.readouterr().err
     assert mp.main(["--resolve", "delegation", "/change/C1"]) == 1 and "REFUSED: no run" in capsys.readouterr().err
     assert mp.main(["--resolve", "routing", "--attest", "a reason", "its evidence"]) == 1 and "REFUSED: no run" in capsys.readouterr().err
