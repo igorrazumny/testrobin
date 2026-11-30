@@ -4,11 +4,17 @@ plan section 7): make setup-origin-name. The origin name's routing record, and n
 
   (no argument)  creates the TXT record at origin.app.testrobin.ai when nothing of any type is at that name: one batch
                  with one CREATE, which Route 53 refuses over an existing record set. Then it waits until Route 53 says
-                 the change is in sync, reads the name back and asks the zone's own name servers. Safe to repeat: the
-                 exact record already there is nothing to do. Anything else at the name is refused and nothing is
-                 changed, because once the reconciler owns the name this script must never write it.
-  --status       only reads: the zone, what is at the name, and what the zone's name servers answer.
-  --remove       deletes the exact record this script creates (value and TTL), and only when nothing else is at the name.
+                 the change is in sync, reads the name back and asks the zone's own name servers. Safe to repeat: a
+                 setup record already there, alone, is nothing to do. Anything else at the name is refused and nothing
+                 is changed, because once the reconciler owns the name this script must never write it.
+  --status       only reads: the hand-over mark, the zone, what is at the name, what the zone's name servers answer.
+  --remove       deletes the setup record it read (value and TTL), and only when nothing else is at the name.
+
+Before the hand-over only. The cutover writes the mark /testrobin/origin/handed-over before the reconciler's first DNS
+change (plan section 3a). With the mark there, or unreadable, this script creates and removes nothing: a name that is
+missing after the hand-over is an incident, never a fresh install, and the routing revision is never reset to 0.
+Every created record carries a token of its own (owner=setup-<16 hex>), so a record made again after a removal is
+another value, and a batch prepared against the earlier one is refused by Route 53.
 
 What an answer of AWS settles: nothing by itself. The AWS CLI retries a failed request and shows its last attempt, so
 a refused CREATE can follow an attempt that made the record, and a lost answer says nothing either. After every change
@@ -18,6 +24,7 @@ depends on this record: CloudFront keeps the load balancer as its origin until t
 import importlib.util
 import json
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -32,10 +39,11 @@ Refused = aws_.Refused
 ZONE = "testrobin.ai."                              # the public zone that holds app.testrobin.ai
 NAME = "origin.app.testrobin.ai."                   # as Route 53 writes a name: lower case, with the final dot
 TTL = 60
-VALUE = "v=1 rev=0 owner=setup target=parked"       # plan section 2; Route 53 keeps a TXT value inside double quotes
-QUOTED = f'"{VALUE}"'
-OURS = {"Name": NAME, "Type": "TXT", "TTL": TTL, "ResourceRecords": [{"Value": QUOTED}]}
-FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup|[0-9a-f]{32,}) target=(parked|[0-9]{1,3}(?:\.[0-9]{1,3}){3})"')
+MARK = "/testrobin/origin/handed-over"              # written by the cutover; its presence ends this script's writing
+# Plan section 2: one canonical string, the fields in this order, inside the double quotes Route 53 keeps a TXT value in.
+BOOT = re.compile(r'"v=1 rev=0 owner=setup-[0-9a-f]{16} mode=parked target=none"')     # what this script creates
+FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup-[0-9a-f]{16}|[0-9a-f]{32,}) '
+                  r'mode=(?:(parked) target=(none|[0-9]{1,3}(?:\.[0-9]{1,3}){3})|(live) target=([0-9]{1,3}(?:\.[0-9]{1,3}){3}))"')
 PAGE, PAGES = 100, 5                                # record sets asked for at once, and how often at most
 SYNC_SECONDS, SYNC_PAUSE = 180.0, 5.0               # Route 53 says a change reaches its servers within 60 seconds
 SETTLE, SETTLE_PAUSE = 4, 3.0                       # readings of the name after a change call whose answer settles nothing
@@ -91,11 +99,39 @@ def at_name(zone):
     raise Refused(f"more than {PAGE * PAGES} record sets are at the origin name")
 
 
+def record(value):
+    return {"Name": NAME, "Type": "TXT", "TTL": TTL, "ResourceRecords": [{"Value": value}]}
+
+
+def new_value():
+    return f'"v=1 rev=0 owner=setup-{secrets.token_hex(8)} mode=parked target=none"'
+
+
 def state(sets):
-    """'nothing', 'ours' (exactly the record of plan section 2 and nothing else) or 'other'."""
+    """'nothing', 'ours' (one setup record of plan section 2, whole and alone at the name) or 'other'."""
     if not sets:
         return "nothing"
-    return "ours" if sets == [OURS] else "other"
+    if len(sets) != 1 or not isinstance(sets[0].get("ResourceRecords"), list) or len(sets[0]["ResourceRecords"]) != 1:
+        return "other"
+    value = sets[0]["ResourceRecords"][0].get("Value") if isinstance(sets[0]["ResourceRecords"][0], dict) else None
+    return "ours" if isinstance(value, str) and BOOT.fullmatch(value) and sets == [record(value)] else "other"
+
+
+def handed_over():
+    """Whether the cutover's mark is there. Only SSM's own ParameterNotFound for this read means it is not; a read
+    that fails any other way is a refusal, never 'not handed over'."""
+    rc, _, err = aws_.aws("ssm", "get-parameter", "--name", MARK, "--query", "Parameter.Name", "--output", "json")
+    if rc == 0:
+        return True
+    if aws_.code_of(err, "GetParameter") == "ParameterNotFound":
+        return False
+    raise Refused(f"the hand-over mark {MARK} could not be read ({aws_.first_line(err)}), so nothing was changed")
+
+
+def before_handover(doing):
+    if handed_over():
+        raise Refused(f"the origin name was handed over to the reconciler ({MARK} is there), so this script {doing} "
+                      "nothing: a name that is missing or wrong now is an incident, not a fresh install")
 
 
 def described(sets):
@@ -108,15 +144,15 @@ def described(sets):
         if extra:
             line += f" (also: {', '.join(extra)})"
         if s.get("Type") == "TXT" and len(values) == 1 and isinstance(values[0], str) and FORM.fullmatch(values[0]):
-            rev, owner, target = FORM.fullmatch(values[0]).groups()
-            line += f"  [routing revision {rev}, owner {owner}, target {target}]"
+            rev, owner, parked, where, live, address = FORM.fullmatch(values[0]).groups()
+            line += f"  [routing revision {rev}, owner {owner}, {parked or live}, target {where or address}]"
         lines.append(line)
     return "\n".join(lines)
 
 
-def batch(action):
+def batch(action, value):
     return json.dumps({"Comment": f"REQ-594 make setup-origin-name: {action} the origin name's routing record",
-                       "Changes": [{"Action": action, "ResourceRecordSet": OURS}]})
+                       "Changes": [{"Action": action, "ResourceRecordSet": record(value)}]})
 
 
 def in_sync(change, pause=time.sleep, clock=time.monotonic):
@@ -135,12 +171,14 @@ def in_sync(change, pause=time.sleep, clock=time.monotonic):
         pause(SYNC_PAUSE)
 
 
-def change(zone, action, wanted, pause=time.sleep, clock=time.monotonic):
-    """One batch with one change, then the reading that decides. Returns the sets read last; raises Refused when the
-    name does not read as `wanted` ('ours' after a CREATE, 'nothing' after a DELETE)."""
+def change(zone, action, value, pause=time.sleep, clock=time.monotonic):
+    """One batch with one change of the record with `value`, then the reading that decides. Returns the sets read last;
+    raises Refused when the name does not read as wanted: that record alone after a CREATE, nothing after a DELETE.
+    A record another writer added beside it meanwhile is reported and left alone."""
+    wanted = [record(value)] if action == "CREATE" else []
     operation = "ChangeResourceRecordSets"
     rc, out, err = aws_.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone,
-                            "--change-batch", batch(action), "--output", "json")
+                            "--change-batch", batch(action, value), "--output", "json")
     accepted = None
     if rc == 0:
         try:
@@ -158,14 +196,17 @@ def change(zone, action, wanted, pause=time.sleep, clock=time.monotonic):
         say(f"the batch's answer settles nothing ({why}); the name is read to see what holds")
     sets = at_name(zone)
     for _ in range(SETTLE - 1):
-        if state(sets) == wanted:
+        if sets == wanted:
             break
         if accepted:        # accepted and in sync, or timed out: one reading after the wait is what holds
             break
         pause(SETTLE_PAUSE)
         sets = at_name(zone)
-    if state(sets) != wanted:
-        raise Refused(f"after the {action} the origin name reads as:\n{described(sets) or '  nothing'}")
+    if sets != wanted:
+        known = f"Route 53 accepted the batch as {accepted}" if accepted else \
+            "whether the batch was applied is not known: a request without an answer can still take effect"
+        raise Refused(f"after the {action} the origin name reads as:\n{described(sets) or '  nothing'}\n{known}; "
+                      "nothing was repaired or removed; run --status before anything else")
     return sets
 
 
@@ -205,6 +246,7 @@ def served(zone, wanted, ask=dig):
 
 
 def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
+    before_handover("creates")
     zone = zone_id()
     sets = at_name(zone)
     now = state(sets)
@@ -212,12 +254,12 @@ def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
     if now == "other":
         raise Refused(f"something else is at {NAME}, so nothing was changed:\n{described(sets)}")
     if now == "ours":
-        say(f"the routing record is already there, exactly as intended; nothing to do:\n{described(sets)}")
+        say(f"a setup record is already there, alone; nothing to do:\n{described(sets)}")
     else:
         say(f"nothing is at {NAME}; creating the routing record")
-        sets = change(zone, "CREATE", "ours", pause, clock)
+        sets = change(zone, "CREATE", new_value(), pause, clock)
         say(f"CREATED and read back:\n{described(sets)}")
-    ok, lines = served(zone, [QUOTED], ask)
+    ok, lines = served(zone, [sets[0]["ResourceRecords"][0]["Value"]], ask)
     say("the zone's name servers answer:\n" + "\n".join(lines))
     if not ok:
         raise Refused("the record is in the zone, and not every name server that could be asked gives it (or none could "
@@ -226,6 +268,7 @@ def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
 
 
 def status(ask=dig):
+    say(f"the hand-over mark {MARK} is {'THERE: the reconciler owns the name' if handed_over() else 'not there'}")
     zone = zone_id()
     sets = at_name(zone)
     say(f"the zone {ZONE} is {zone}")
@@ -233,14 +276,15 @@ def status(ask=dig):
     if now == "nothing":
         say(f"nothing is at {NAME}")
     elif now == "ours":
-        say(f"the setup's routing record is at {NAME}, exactly as created:\n{described(sets)}")
+        say(f"a setup record is at {NAME}, alone:\n{described(sets)}")
     else:
-        say(f"at {NAME}, not the setup's record alone:\n{described(sets)}")
-    _, lines = served(zone, [QUOTED], ask)
+        say(f"at {NAME}, not a setup record alone:\n{described(sets)}")
+    _, lines = served(zone, [], ask)
     say("the zone's name servers answer:\n" + "\n".join(lines))
 
 
 def remove(pause=time.sleep, clock=time.monotonic):
+    before_handover("removes")
     zone = zone_id()
     sets = at_name(zone)
     now = state(sets)
@@ -248,8 +292,8 @@ def remove(pause=time.sleep, clock=time.monotonic):
         say(f"nothing is at {NAME}; nothing to remove")
         return
     if now == "other":
-        raise Refused(f"what is at {NAME} is not the setup's record alone, so nothing was removed:\n{described(sets)}")
-    change(zone, "DELETE", "nothing", pause, clock)
+        raise Refused(f"what is at {NAME} is not a setup record alone, so nothing was removed:\n{described(sets)}")
+    change(zone, "DELETE", sets[0]["ResourceRecords"][0]["Value"], pause, clock)
     say(f"REMOVED: nothing is at {NAME} any more")
 
 

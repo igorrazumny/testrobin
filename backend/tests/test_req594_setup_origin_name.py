@@ -27,7 +27,9 @@ def load():
 
 
 origin = load()
-OURS = {"Name": NAME, "Type": "TXT", "TTL": 60, "ResourceRecords": [{"Value": '"v=1 rev=0 owner=setup target=parked"'}]}
+VALUE = '"v=1 rev=0 owner=setup-0123456789abcdef mode=parked target=none"'
+OURS = {"Name": NAME, "Type": "TXT", "TTL": 60, "ResourceRecords": [{"Value": VALUE}]}
+MARK = "/testrobin/origin/handed-over"
 AFTER = [{"Name": "architecture.testrobin.ai.", "Type": "CNAME", "TTL": 500, "ResourceRecords": [{"Value": "d1.cloudfront.net"}]},
          {"Name": "www.testrobin.ai.", "Type": "CNAME", "TTL": 500, "ResourceRecords": [{"Value": "d2.cloudfront.net"}]}]
 
@@ -44,7 +46,8 @@ class Zone:
     def __init__(self, *sets):
         self.sets, self.calls, self.fail = list(sets), [], {}
         self.zones = [{"Id": f"/hostedzone/{ZONE_ID}", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}]
-        self.change = "ok"      # ok | lost-made | lost | retried (made, then told it exists) | denied | raced
+        self.change = "ok"      # ok | lost-made | lost | retried (made, then told it exists) | denied | raced | beside
+        self.mark = False       # the cutover's hand-over mark: False | True | an answer of a failed read
         self.pending, self.truncated_key = 1, True
         self.servers = SERVERS
 
@@ -73,6 +76,11 @@ class Zone:
         after = lambda flag: args[args.index(flag) + 1]   # noqa: E731
         if cmd in self.fail:
             return self.fail[cmd]
+        if cmd == "ssm get-parameter":
+            assert after("--name") == MARK
+            if self.mark is True:
+                return 0, json.dumps(MARK), ""
+            return said("ParameterNotFound", "GetParameter") if self.mark is False else self.mark
         if cmd == "route53 list-hosted-zones":
             return 0, json.dumps({"HostedZones": self.zones}), ""
         if cmd == "route53 get-hosted-zone":
@@ -99,7 +107,9 @@ class Zone:
                 return 1, "", "TimeoutExpired"
             if self.change == "raced":
                 self.sets.append(rrset("A", "203.0.113.7"))
-                self.sets.append(rrset("TXT", f'"v=1 rev=1 owner={LEASE} target=203.0.113.7"'))
+                self.sets.append(rrset("TXT", f'"v=1 rev=1 owner={LEASE} mode=live target=203.0.113.7"'))
+            if self.change == "beside":     # another writer adds an address while this run's CREATE goes through
+                self.sets.append(rrset("A", "203.0.113.7"))
             answer = self.apply(batch)
             if self.change == "lost-made":
                 return 1, "", "TimeoutExpired"
@@ -129,6 +139,7 @@ def world(monkeypatch):
     def make(*sets):
         zone = Zone(*sets)
         monkeypatch.setattr(origin.aws_, "aws", zone.aws)
+        monkeypatch.setattr(origin, "new_value", lambda: VALUE)
         zone.clock = Clock()
         zone.ask = lambda server: [s["ResourceRecords"][0]["Value"] for s in zone.sets if s["Name"] == NAME and s["Type"] == "TXT"]
         zone.setup = lambda: origin.setup(zone.clock.pause, zone.clock, lambda server: zone.ask(server))
@@ -146,6 +157,7 @@ def test_nothing_at_the_name_one_create_of_the_exact_record_then_read_back_and_s
     assert zone.sets == [OURS]
     out = capsys.readouterr().out
     assert "CREATED and read back" in out and "DONE: the origin name has its routing record (revision 0, parked) and no address" in out
+    assert "[routing revision 0, owner setup-0123456789abcdef, parked, target none]" in out
     assert zone.clock.now > 0, "it waited while the change was pending"
     assert [c[:2] for c in zone.calls].index(["route53", "get-change"]) < len(zone.calls) - 2, "in sync is asked before the read-back"
 
@@ -153,18 +165,21 @@ def test_nothing_at_the_name_one_create_of_the_exact_record_then_read_back_and_s
 def test_a_second_run_changes_nothing(world, capsys):
     zone = world(dict(OURS))
     zone.setup()
-    assert zone.changes() == [] and "already there, exactly as intended; nothing to do" in capsys.readouterr().out
+    assert zone.changes() == [] and "a setup record is already there, alone; nothing to do" in capsys.readouterr().out
 
 
 OTHERS = {
     "an address": [rrset("A", "203.0.113.7")],
     "an address beside the record": [rrset("A", "203.0.113.7"), dict(OURS)],
-    "another value": [rrset("TXT", '"v=1 rev=0 owner=setup target=203.0.113.7"')],
-    "a higher revision": [rrset("TXT", f'"v=1 rev=3 owner={LEASE} target=parked"')],
-    "another TTL": [rrset("TXT", '"v=1 rev=0 owner=setup target=parked"', ttl=300)],
-    "the value without its quotes": [rrset("TXT", "v=1 rev=0 owner=setup target=parked")],
+    "a setup record that names an address": [rrset("TXT", '"v=1 rev=0 owner=setup-0123456789abcdef mode=parked target=203.0.113.7"')],
+    "the first plan's form": [rrset("TXT", '"v=1 rev=0 owner=setup target=parked"')],
+    "a higher revision": [rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=parked target=none"')],
+    "a setup owner at a higher revision": [rrset("TXT", '"v=1 rev=1 owner=setup-0123456789abcdef mode=parked target=none"')],
+    "another TTL": [rrset("TXT", VALUE, ttl=300)],
+    "the value without its quotes": [rrset("TXT", VALUE.strip('"'))],
     "two values": [{**OURS, "ResourceRecords": [OURS["ResourceRecords"][0], {"Value": '"x"'}]}],
-    "a weighted set": [rrset("TXT", '"v=1 rev=0 owner=setup target=parked"', SetIdentifier="a", Weight=1)],
+    "no values": [{**OURS, "ResourceRecords": []}],
+    "a weighted set": [rrset("TXT", VALUE, SetIdentifier="a", Weight=1)],
     "an alias": [{"Name": NAME, "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net.", "HostedZoneId": "Z2", "EvaluateTargetHealth": False}}],
     "another type": [rrset("CNAME", "example.org.")],
 }
@@ -176,7 +191,7 @@ def test_anything_else_at_the_name_is_refused_and_nothing_is_changed(world, what
     before = json.dumps(zone.sets)
     with pytest.raises(origin.Refused, match="something else is at origin.app.testrobin.ai., so nothing was changed"):
         zone.setup()
-    with pytest.raises(origin.Refused, match="not the setup's record alone, so nothing was removed"):
+    with pytest.raises(origin.Refused, match="not a setup record alone, so nothing was removed"):
         zone.remove()
     assert zone.changes() == [] and json.dumps(zone.sets) == before
 
@@ -188,7 +203,8 @@ def test_a_lost_answer_is_settled_by_reading_made_or_not(world, capsys):
     assert made.sets == [OURS] and "the batch's answer settles nothing" in capsys.readouterr().out
     lost = world()
     lost.change = "lost"
-    with pytest.raises(origin.Refused, match="after the CREATE the origin name reads as:\n  nothing"):
+    with pytest.raises(origin.Refused, match="after the CREATE the origin name reads as:\n  nothing\nwhether the batch was "
+                                             "applied is not known: a request without an answer can still take effect"):
         lost.setup()
     assert len(lost.changes()) == 1, "it does not try again by itself"
     assert len([c for c in lost.calls if c[:2] == ["route53", "list-resource-record-sets"]]) == 1 + origin.SETTLE
@@ -211,6 +227,46 @@ def test_a_denied_create_and_a_lost_race_are_refused_with_what_is_there(world):
     with pytest.raises(origin.Refused, match=r"routing revision 1, owner abab"):
         raced.setup()
     assert not any(s == OURS for s in raced.sets), "Route 53 refused the CREATE over the other owner's record"
+
+
+def test_an_address_added_beside_the_record_meanwhile_is_reported_and_left_alone(world):
+    zone = world()
+    zone.change = "beside"      # a CREATE of the TXT set does not exclude another type at the name
+    with pytest.raises(origin.Refused, match=r"A TTL 60: 203.0.113.7\n(.|\n)*Route 53 accepted the batch as /change/C0123456789ABC; "
+                                             r"nothing was repaired or removed"):
+        zone.setup()
+    assert len(zone.changes()) == 1 and sorted(s["Type"] for s in zone.sets) == ["A", "TXT"]
+
+
+def test_after_the_handover_nothing_is_created_or_removed(world, capsys):
+    for sets in ([], [dict(OURS)], [rrset("TXT", f'"v=1 rev=4 owner={LEASE} mode=parked target=none"')]):
+        zone = world(*sets)
+        zone.mark = True
+        for run, word in ((zone.setup, "creates"), (zone.remove, "removes")):
+            with pytest.raises(origin.Refused, match=f"handed over to the reconciler .* so this script {word} nothing: a name "
+                                                     "that is missing or wrong now is an incident, not a fresh install"):
+                run()
+        assert [c[:2] for c in zone.calls] == [["ssm", "get-parameter"]] * 2, "nothing of Route 53 was even read"
+        origin.status(zone.ask)
+        assert f"the hand-over mark {MARK} is THERE: the reconciler owns the name" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("answer", [said("AccessDeniedException", "GetParameter"), said("ParameterNotFound", "GetParameters"),
+                                    (254, "", "\naws: [ERROR]: An error occurred (AccessDenied) when calling the GetParameter operation: "
+                                               "user ParameterNotFound is not allowed\n"), (1, "", "TimeoutExpired")])
+def test_a_mark_that_cannot_be_read_is_not_taken_for_no_mark(world, answer):
+    zone = world()
+    zone.mark = answer
+    for run in (zone.setup, zone.remove, lambda: origin.status(zone.ask)):
+        with pytest.raises(origin.Refused, match="the hand-over mark /testrobin/origin/handed-over could not be read"):
+            run()
+    assert zone.changes() == []
+
+
+def test_every_created_record_carries_a_token_of_its_own(monkeypatch):
+    monkeypatch.undo()
+    first, second = origin.new_value(), origin.new_value()
+    assert first != second and origin.BOOT.fullmatch(first) and origin.BOOT.fullmatch(second) and origin.FORM.fullmatch(first)
 
 
 @pytest.mark.parametrize("zones,why", [
@@ -285,7 +341,7 @@ def test_a_change_that_never_reads_in_sync_is_still_settled_by_the_reading(world
 
 def test_the_name_servers_must_give_the_record(world, capsys):
     wrong = world()
-    wrong.ask = lambda server: [] if server == SERVERS[1] else ['"v=1 rev=0 owner=setup target=parked"']
+    wrong.ask = lambda server: [] if server == SERVERS[1] else [VALUE]
     with pytest.raises(origin.Refused, match="the record is in the zone, and not every name server"):
         wrong.setup()
     assert wrong.sets == [OURS] and f"{SERVERS[1]}: no TXT record" in capsys.readouterr().out
@@ -294,7 +350,7 @@ def test_the_name_servers_must_give_the_record(world, capsys):
     with pytest.raises(origin.Refused, match="or none could"):
         silent.setup()
     one = world()
-    one.ask = lambda server: None if server == SERVERS[0] else ['"v=1 rev=0 owner=setup target=parked"']
+    one.ask = lambda server: None if server == SERVERS[0] else [VALUE]
     one.setup()
     assert f"{SERVERS[0]}: could not be asked" in capsys.readouterr().out
     odd = world()
@@ -305,16 +361,16 @@ def test_the_name_servers_must_give_the_record(world, capsys):
 
 @pytest.mark.parametrize("sets,line", [
     ([], "nothing is at origin.app.testrobin.ai."),
-    ([dict(OURS)], "the setup's routing record is at origin.app.testrobin.ai., exactly as created"),
-    ([rrset("A", "203.0.113.7"), rrset("TXT", f'"v=1 rev=7 owner={LEASE} target=203.0.113.7"')],
-     f"[routing revision 7, owner {LEASE}, target 203.0.113.7]"),
+    ([dict(OURS)], "a setup record is at origin.app.testrobin.ai., alone"),
+    ([rrset("A", "203.0.113.7"), rrset("TXT", f'"v=1 rev=7 owner={LEASE} mode=live target=203.0.113.7"')],
+     f"[routing revision 7, owner {LEASE}, live, target 203.0.113.7]"),
 ])
 def test_status_only_reads(world, capsys, sets, line):
     zone = world(*sets)
     origin.status(zone.ask)
     assert line in capsys.readouterr().out
-    assert {tuple(c[:2]) for c in zone.calls} == {("route53", "list-hosted-zones"), ("route53", "list-resource-record-sets"),
-                                                  ("route53", "get-hosted-zone")}
+    assert {tuple(c[:2]) for c in zone.calls} == {("ssm", "get-parameter"), ("route53", "list-hosted-zones"),
+                                                  ("route53", "list-resource-record-sets"), ("route53", "get-hosted-zone")}
 
 
 def test_remove_deletes_the_exact_record_and_reads_that_it_is_gone(world, capsys):
@@ -350,14 +406,14 @@ def test_dig_reads_one_servers_own_answer(monkeypatch):
     seen = {}
 
     class Done:
-        returncode, stdout = 0, '"v=1 rev=0 owner=setup target=parked"\n'
+        returncode, stdout = 0, VALUE + "\n"
 
     def run(cmd, **kwargs):
         seen["cmd"] = cmd
         return Done
 
     monkeypatch.setattr(origin.subprocess, "run", run)
-    assert origin.dig("ns-170.awsdns-21.com") == ['"v=1 rev=0 owner=setup target=parked"']
+    assert origin.dig("ns-170.awsdns-21.com") == [VALUE]
     assert seen["cmd"][:2] == ["dig", "+norecurse"] and seen["cmd"][-3:] == ["TXT", NAME, "@ns-170.awsdns-21.com"]
     Done.stdout = ""
     assert origin.dig("x") == [], "that server's own 'no such record'"
@@ -371,11 +427,16 @@ def test_dig_reads_one_servers_own_answer(monkeypatch):
 
 def test_the_script_and_the_make_target_say_the_same():
     source = (ROOT / "deploy" / "aws" / "setup_origin_name.py").read_text()
-    assert origin.OURS == OURS and origin.FORM.fullmatch(origin.QUOTED)
+    assert origin.BOOT.fullmatch(VALUE) and origin.FORM.fullmatch(VALUE) and origin.record(VALUE) == OURS
     assert "UPSERT" not in source.replace("never UPSERT", ""), "the script never sends an UPSERT"
     assert source.count('"change-resource-record-sets"') == 1
     makefile = (ROOT / "Makefile").read_text()
     assert "\nsetup-origin-name:\n\tpython3 -I deploy/aws/setup_origin_name.py $(ARGS)\n" in makefile
-    for bad in ('"v=1 rev=01 owner=setup target=parked"', '"v=1 rev=0 owner=Setup target=parked"', '"v=1 rev=0 owner=setup target=parked" ',
-                '"v=2 rev=0 owner=setup target=parked"', '"v=1 rev=-1 owner=setup target=parked"', 'v=1 rev=0 owner=setup target=parked'):
-        assert not origin.FORM.fullmatch(bad)
+    good = [f'"v=1 rev=12 owner={LEASE} mode=live target=203.0.113.7"', f'"v=1 rev=12 owner={LEASE} mode=parked target=none"',
+            f'"v=1 rev=12 owner={LEASE} mode=parked target=203.0.113.7"']
+    assert all(origin.FORM.fullmatch(v) and not origin.BOOT.fullmatch(v) for v in good)
+    bad = [VALUE.replace("rev=0", "rev=01"), VALUE.replace("setup-", "Setup-"), VALUE + " ", VALUE.replace("v=1", "v=2"),
+           VALUE.replace("rev=0", "rev=-1"), VALUE.strip('"'), VALUE.replace(" mode=parked", ""), VALUE.replace("abcdef", "abcde"),
+           f'"v=1 rev=12 owner={LEASE} mode=live target=none"', f'"v=1 rev=12 owner={LEASE} target=none mode=parked"',
+           VALUE.replace('none"', 'none extra=1"'), '"v=1 rev=0 owner=setup mode=parked target=none"']
+    assert not any(origin.FORM.fullmatch(v) for v in bad)
