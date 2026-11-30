@@ -338,12 +338,14 @@ def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=ti
 
 
 def settle_change(state, op, zone, action, wanted_set, beside=None):
-    """After a change that was only sent: one reading of the name; marks the operation seen when it holds, and says
-    whether it does. It waits for nothing and raises nothing about the name."""
-    if name_holds(origin.at_name(zone, wanted_set["Name"]), action, wanted_set, beside):
+    """After a change that was only sent: one reading of the name. It marks the operation seen when the name holds
+    as the change wants, and returns whether the name holds NOW: an earlier reading that held stays written down as
+    seen, and is no answer about the name as it is. It waits for nothing."""
+    holds = name_holds(origin.at_name(zone, wanted_set["Name"]), action, wanted_set, beside)
+    if holds and not op.get("seen"):
         op["seen"] = True
         save(state)
-    return bool(op.get("seen"))
+    return holds
 
 
 def open_create(entry):
@@ -357,8 +359,14 @@ def open_create(entry):
 def open_op(entry):
     """The one change of that record whose outcome is not known, a create or (for a record that is created and
     deleted many times) a delete; None when there is none."""
-    waiting = [a for a in list(entry["creates"]) + list(entry.get("deletes") or [])
-               if not a.get("seen") and not a.get("synced") and not a.get("attested")]
+    def settled(a):
+        # A change whose propagation matters to what comes next (the trials' address) is settled only when it is
+        # confirmed: INSYNC for its own change id, or every name server of the run's zone giving the state it wants.
+        # Having read as applied in Route 53's listing, which shows pending changes too, is not that.
+        if a.get("attested"):
+            return True
+        return bool(a.get("confirmed")) if a.get("propagation") else bool(a.get("seen") or a.get("synced"))
+    waiting = [a for a in list(entry["creates"]) + list(entry.get("deletes") or []) if not settled(a)]
     if len(waiting) > 1:
         raise Refused("the state holds more than one unresolved change of one record; nothing was changed")
     return waiting[0] if waiting else None
@@ -547,7 +555,7 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
     save(state)
     z, left = state["zone"], []
     settle_pending(state, pause, clock)
-    if not pilot_part().remove_pilot(state, left, pause, clock, wall):
+    if not pilot_part().remove_pilot(state, left, pause, clock, wall, ask):
         # The distribution and the bucket go first (plan section 12): the run's DNS stays while either may still use it.
         raise Refused("STILL THERE OR NOT CONFIRMED:\n" + "\n".join(left) + "\nThe run's DNS was not touched. Run "
                       "make measure-parked ARGS=--remove again; it repeats nothing that is done")
@@ -690,8 +698,9 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
         return
     if waiting.get("change"):
         journal(f"Route 53 is known to have accepted this attempt as {waiting['change']}; GetChange decides it, not a word")
-    if waiting.get("accepted"):
-        journal("the service already answered that it made this; an attestation that the request cannot take effect is not taken")
+    if waiting.get("accepted") or waiting.get("seen"):
+        journal("this change was accepted or has read as applied; an attestation that the request cannot take effect is not taken. "
+                "If its change id is missing, recover it and give it with --resolve, or wait until the name servers confirm it")
     if not (isinstance(reason, str) and reason.strip() and isinstance(evidence, str) and evidence.strip()):
         journal("an attestation needs a reason and a reference to its evidence")
     waiting["attested"] = {"by": event["by"], "at": at, "reason": reason.strip(), "evidence": evidence.strip(),

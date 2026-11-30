@@ -414,44 +414,79 @@ def send_address(state, action, trial, wall):
     entry = address_entry(state)
     waiting = mp.open_op(entry)
     if waiting:
-        raise Refused(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and does not read "
-                      "as applied; no other change of it is sent. See OPERATIONS (make measure-parked, UNRESOLVED)")
+        how = "read as applied, and its propagation is not confirmed" if waiting.get("seen") else "does not read as applied"
+        raise Refused(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and {how}; "
+                      "no other change of it is sent. See OPERATIONS (make measure-parked, UNRESOLVED)")
     if state.get("pending"):
         raise Refused(f"a change of this run is still pending ({', '.join(sorted(state['pending']))}); no change of the address is sent")
     start = {"CREATE": "absent", "DELETE": "present"}[action]
     if address_state(state) != start:
         raise Refused(f"the address is not {start}, so a {action} of it is not sent")
-    if action == "DELETE" and not any(a.get("seen") or a.get("synced") for a in entry["creates"]):
+    if action == "DELETE" and not any(a.get("seen") or a.get("synced") for a in entry["creates"]):   # a receipt that it applied
         raise Refused("the address is at the name and this run's state holds no create of it that applied; it is not deleted")
-    op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial}
+    op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial, "propagation": True, "confirmed": False}
     entry["creates" if action == "CREATE" else "deletes"].append(op)     # sent, outcome unknown: on disk before the request
     mp.save(state)
     mp.change_exact(state, op, entry["zone"], action, entry["set"], beside=[routing_set(state)], settle=False)
     return op
 
 
-def settle_address(state, op, action, pause, clock):
-    """After the observation: Route 53 asked for the change's INSYNC, the name read; True when the change reads as
-    applied and nothing of the run is pending."""
+def authorities_hold(state, action, ask):
+    """Whether every name server of the run's zone itself gives the state the change wants: the routing record, and
+    the recorded address after a CREATE or no address after a DELETE. A server that gave no authoritative answer, or
+    another answer, makes it no."""
+    name, address, routing = state["routing"]["name"], state["endpoint"]["address"], state["routing"]["value"]
+    wanted = [address] if action == "CREATE" else []
+    return all(ask(server, name, "A") == wanted and ask(server, name, "TXT") == [routing] for server in state["zone"]["servers"])
+
+
+def settle_address(state, op, action, pause, clock, ask=None):
+    """After the observation. Three things, kept apart: `seen`, the change read
+    as applied in Route 53's listing at some reading; whether the name holds NOW; and `confirmed`, the propagation:
+    Route 53's INSYNC for this change's own id, or, when the id was lost, every name server of the run's zone giving
+    the wanted state. True only when the name holds now, the change is confirmed and nothing of the run is pending.
+    Until then the change stays the address's open change: nothing else is sent for it and no later stage goes on."""
+    ask = ask or mp.origin.dig
     entry = address_entry(state)
     mp.settle_pending(state, pause, clock)
-    seen = mp.settle_change(state, op, entry["zone"], action, entry["set"], [routing_set(state)])
-    return seen and not state.get("pending")
+    holds = mp.settle_change(state, op, entry["zone"], action, entry["set"], [routing_set(state)])
+    if holds and not op.get("confirmed"):
+        if op.get("synced"):
+            op["confirmed"], op["confirmed_by"] = True, "INSYNC"
+        elif not op.get("change") and authorities_hold(state, action, ask):
+            op["confirmed"], op["confirmed_by"] = True, "every name server of the run's zone"
+        mp.save(state)
+    return holds and bool(op.get("confirmed")) and not state.get("pending")
 
 
-def remove_address(state, left, pause, clock, wall):
+def remove_address(state, left, pause, clock, wall, ask=None):
     """The address's own stage of the removal, after the distribution and before the bucket: True when the name holds
-    no address and no change of it is unresolved or pending."""
+    no address, confirmed, and no change of it is open. Once it has passed, it is written down and not read again
+    (the run's zone goes after it)."""
+    if state.get("address_removed") or not (state.get("zone") or {}).get("id") or not state.get("routing"):
+        return True
     entry = (state.get("sets") or {}).get("address")
     if not entry:
+        # No address was ever sent by this run. That is no proof that none is there: with the pilot's bucket in
+        # play the name is read, and a record beside the routing record keeps the bucket and is said.
+        if state.get("bucket"):
+            sets = mp.origin.at_name(state["zone"]["id"], state["routing"]["name"])
+            if sets and sets != [routing_set(state)]:
+                left.append(f"the measurement name holds more than its routing record and this run sent no change of an address, so "
+                            f"it was left and the bucket is kept:\n{mp.origin.described(sets)}")
+                return False
+        state["address_removed"] = True
+        mp.save(state)
         return True
     waiting = mp.open_op(entry)
-    if waiting and mp.settle_change(state, waiting, entry["zone"], "CREATE" if waiting in entry["creates"] else "DELETE",
-                                    entry["set"], [routing_set(state)]):
-        waiting = None                          # it reads as applied now: the one outstanding change is settled
     if waiting:
-        left.append(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and does not read as "
-                    "applied; the bucket and the run's DNS are kept. See OPERATIONS (make measure-parked, UNRESOLVED)")
+        action = "CREATE" if waiting in entry["creates"] else "DELETE"
+        if settle_address(state, waiting, action, pause, clock, ask):
+            waiting = None                      # it holds, and is confirmed: the one open change is settled
+    if waiting:
+        how = "read as applied, and its propagation is not confirmed" if waiting.get("seen") else "does not read as applied"
+        left.append(f"UNRESOLVED: a change of the address ({waiting['marker']}) was {mp.sent_ago(waiting, wall)} and {how}; "
+                    "the bucket and the run's DNS are kept. See OPERATIONS (make measure-parked, UNRESOLVED)")
         return False
     if mp.settle_pending(state, pause, clock):
         left.append("PENDING: a change of this run has not read INSYNC; the address's stage waits for it")
@@ -459,9 +494,12 @@ def remove_address(state, left, pause, clock, wall):
     if address_state(state) == "present":
         say(f"removing the address from {state['routing']['name']}")
         op = send_address(state, "DELETE", "removal", wall)
-        if not settle_address(state, op, "DELETE", pause, clock):
-            left.append("NOT CONFIRMED: the address's delete does not read as applied and INSYNC yet; again: make measure-parked ARGS=--remove")
+        if not settle_address(state, op, "DELETE", pause, clock, ask):
+            left.append("NOT CONFIRMED: the address's delete is not confirmed (it must read as applied and be INSYNC, or, without its "
+                        "change id, be given as gone by every name server of the run's zone); again: make measure-parked ARGS=--remove")
             return False
+    state["address_removed"] = True
+    mp.save(state)
     return True
 
 
@@ -493,7 +531,7 @@ def status_lines(state):
     return lines
 
 
-def remove_pilot(state, left, pause, clock, wall):
+def remove_pilot(state, left, pause, clock, wall, ask=None):
     """The pilot's removal, before the run's DNS goes: the distribution, then the bucket. Appends to `left` whatever is
     unresolved, pending or still there, and returns True only when both are confirmed gone (or were never sent)."""
     before = len(left)
@@ -539,7 +577,7 @@ def remove_pilot(state, left, pause, clock, wall):
             left.append(f"the distribution {d['id']} is still there; again: make measure-parked ARGS=--remove")
             return False
         say(f"the distribution {d['id']} answers NoSuchDistribution")
-    if not remove_address(state, left, pause, clock, wall):
+    if not remove_address(state, left, pause, clock, wall, ask):
         return False
     if b:
         seen = bucket_state(b["name"], b["owner"])
