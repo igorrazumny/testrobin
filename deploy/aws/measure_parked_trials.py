@@ -775,6 +775,21 @@ def longest(kind, negative):
             "cache": CACHE_PRIME + MAX_TIME + negative + MARGIN}[kind] + ANSWER_WAIT + LOOK_LIMIT
 
 
+def settle_address_open(state, tools):
+    """At a trial's admission, of any kind: an earlier trial left its change of the address open (not confirmed in
+    time, or interrupted). It is settled here by reading only: the name must hold now and the
+    change be confirmed, by INSYNC for its own id or, without an id, by every name server. Nothing is sent again, and
+    the trial it belonged to stays as it ended. What is still unknown or pending stays open, and the check after this
+    refuses."""
+    held = (state.get("sets") or {}).get("address")
+    waiting = mp.open_op(held) if held else None
+    if waiting:
+        action = "DELETE" if waiting in held["deletes"] else "CREATE"
+        if mp.pilot_part().settle_address(state, waiting, action, tools.pause, tools.clock, lambda s, n, k: values(tools.observe(s, n, k))):
+            mp.say(f"an earlier change of the address ({waiting['marker']}) is settled now: the name holds and it is confirmed by "
+                   f"{waiting['confirmed_by']}. The trial it belonged to stays as it ended")
+
+
 def trial(kind, unprimed=False, tools=None):
     tools = tools or Tools()
     state = mp.load()
@@ -801,16 +816,7 @@ def trial(kind, unprimed=False, tools=None):
         old["ended"], old["why"] = "incomplete", "no end was written; found by a later command"
     mp.save(state)
     mp.settle_pending(state, tools.pause, tools.clock)
-    held = (state.get("sets") or {}).get("address")
-    waiting = mp.open_op(held) if held else None
-    if waiting:
-        # An earlier trial left its change open (not confirmed in time, or interrupted). It is settled here by reading
-        # only: the name must hold now and the change be confirmed, by INSYNC for its own id
-        # or, without an id, by every name server. Nothing is sent again, and the trial it belonged to stays as it ended.
-        action = "DELETE" if waiting in held["deletes"] else "CREATE"
-        if mp.pilot_part().settle_address(state, waiting, action, tools.pause, tools.clock, lambda s, n, k: values(tools.observe(s, n, k))):
-            mp.say(f"an earlier change of the address ({waiting['marker']}) is settled now: the name holds and it is confirmed by "
-                   f"{waiting['confirmed_by']}. The trial it belonged to stays as it ended")
+    settle_address_open(state, tools)
     before = snapshot(state, tools, STARTS[kind])
     mp.soa_part().gate(state, kind, tools, before["soa"])      # no open SOA change, the SOA the history expects, and the washout
     need, left = longest(kind, before["negative_time"]), remaining()        # asked again: the waits and the reading took time
@@ -853,6 +859,7 @@ def trial(kind, unprimed=False, tools=None):
     if outcome is None:
         try:
             observed["after"] = snapshot(state, tools, ENDS[kind])
+            mp.soa_part().as_expected(state, observed["after"]["soa"])      # the SOA the history expects, at this reading too
         except mp.Refused as exc:
             outcome, why = "void", f"after the trial: {exc}"
     if outcome is None:

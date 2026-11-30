@@ -307,21 +307,103 @@ def test_a_gap_in_the_history_gets_a_kept_conservative_wait_from_when_it_was_fou
     with pytest.raises(mp.Refused, match="960 s of the washout are left \\(a conservative wait: the changes \\[1\\] have no propagation event"):
         soa.trial("wake")
     e = entry(world)
-    assert e["gap"]["changes_without_an_event"] == [1] and found_at <= e["gap"]["found_at"] < found_at + 1.0 and len(e["events"]) == 1, "no event is made up"
+    (gap,) = e["gaps"]
+    assert gap["changes_without_an_event"] == [1] and found_at <= gap["found_at"] < found_at + 1.0 and len(e["events"]) == 1, "no event is made up"
     kept = e["barrier"]["clean_after"]
     assert found_at + 960.0 <= kept < found_at + 961.0
     soa.pause(300.0)
     with pytest.raises(mp.Refused, match="6[0-9][0-9] s of the washout are left"):
         soa.trial("wake")
-    assert entry(world)["barrier"]["clean_after"] == kept and entry(world)["gap"] == e["gap"], "neither restarted nor shortened"
+    assert entry(world)["barrier"]["clean_after"] == kept and entry(world)["gaps"] == [gap], "neither restarted nor shortened"
+    st = mp.load()
+    st["soa"]["barrier"] = {"clean_after": 0.0, "reason": "a number that lost the gap's wait"}
+    mp.save(st)
+    with pytest.raises(mp.Refused, match="6[0-9][0-9] s of the washout are left"):
+        soa.trial("wake")                                            # the gap's own barrier is a retained fact too
+    # a later gap is not excused by the first: another change is confirmed, and its event and barrier are lost
+    soa.soa("soa-low")
+    st = mp.load()
+    assert [ev["seq"] for ev in st["soa"]["events"]] == [2, 3]
+    third = st["soa"]["events"][1]["observed_at"]
+    st["soa"]["events"] = st["soa"]["events"][:1]
+    st["soa"]["barrier"] = {"clean_after": kept, "reason": "as before the third change"}
+    mp.save(st)
+    soa.t = kept - BASE + 5.0                                        # the first gap's wait is over; the third change's own (900 s before it) is not
+    assert BASE + soa.t < third + 900 + 60
+    found_again = BASE + soa.t
+    with pytest.raises(mp.Refused, match="960 s of the washout are left \\(a conservative wait: the changes \\[3\\] have no propagation event"):
+        soa.trial("wake")
+    e = entry(world)
+    assert [g["changes_without_an_event"] for g in e["gaps"]] == [[1], [3]] and e["gaps"][0] == gap and e["gaps"][1]["clean_after"] >= found_again + 960.0
+    assert "address" not in world.state()["sets"], "no change was sent while a wait was outstanding"
     # a gap whose current SOA cannot be confirmed starts nothing
     st = mp.load()
-    st["soa"]["gap"], st["soa"]["events"] = None, []
+    st["soa"]["gaps"], st["soa"]["events"] = [], []
     mp.save(st)
     world.servers_say = {"ns-2.awsdns-02.co.uk": {"unknown": "timeout"}}
     with pytest.raises(mp.Refused, match="the SOA's history has a gap and the SOA it expects now cannot be confirmed at every name server"):
         soa.trial("wake")
-    assert entry(world)["gap"] is None
+    assert entry(world)["gaps"] == []
+
+
+@pytest.mark.parametrize("barrier", [None, {}, {"clean_after": "soon"}, {"clean_after": 0.0}])
+def test_with_a_confirmed_history_a_barrier_that_is_missing_or_too_early_never_means_no_wait(soa, world, barrier):
+    """The number kept in the state is not the only fact; the events are."""
+    soa.soa("soa-low")
+    st = mp.load()
+    st["soa"]["barrier"] = barrier
+    mp.save(st)
+    said = ("9[0-9][0-9] s of the washout are left" if barrier == {"clean_after": 0.0}
+            else "the SOA's washout time in the state does not read although the SOA was changed")
+    for _ in range(2):
+        with pytest.raises(mp.Refused, match=said):
+            soa.trial("wake")
+    assert "address" not in world.state()["sets"] and entry(world)["barrier"] == barrier, "nothing was sent and nothing was repaired silently"
+    soa.trial("steady")                                              # which needs no clean caches
+
+
+def test_an_soa_that_changes_while_a_trial_runs_makes_it_no_result_and_keeps_what_happened(soa, world):
+    """The check after the trial read the SOA and did not compare it."""
+    original = dict(zone_soa(world))
+    soa.rule = lambda url, n: runs.low_soa(world) if n == 30 else None      # somebody else lowers the SOA during the probes
+    with pytest.raises(mp.Refused, match="VOID: the trial steady-1-.*after the trial: the run's zone's SOA is not the one its history expects"):
+        soa.trial("steady")
+    assert entry(world)["original"] == original and soa_part.expected(entry(world)) == original, "the reading replaces nothing"
+    assert world.state()["trials"][0]["ended"] == "void" and len(soa.probes) == 60
+
+
+def test_an_soa_trial_whose_soa_is_changed_back_before_its_end_is_no_result_and_its_change_stays_confirmed(soa, world):
+    original = dict(zone_soa(world))
+    real, seen = world.before, {"listings": 0}
+
+    def before(cmd, args):
+        real(cmd, args)
+        if world.batches and cmd == "route53 list-resource-record-sets" and "--start-record-name" in args:
+            seen["listings"] += 1                                    # the check after the trial reads the name: by then somebody
+            sets = world.zones[world.child()]["sets"]                # else has put the original SOA back
+            sets[sets.index(zone_soa(world))] = original
+    world.before = before
+    with pytest.raises(mp.Refused, match="VOID: the trial soa-low-1-.*after the trial: the run's zone's SOA is not the one its history expects"):
+        soa.soa("soa-low")
+    e = entry(world)
+    assert seen["listings"] >= 1 and e["ops"][0]["confirmed_by"] == "INSYNC" and len(e["events"]) == 1 and e["barrier"], "what happened stays"
+    assert soa_part.expected(e) == e["low"] and e["original"] == original and world.state()["trials"][0]["ended"] == "void"
+
+
+def test_an_soa_trial_settles_an_earlier_address_change_by_reading_as_a_probing_trial_does(soa, world):
+    """A sleep whose delete was PENDING when it ended, then INSYNC."""
+    runs.present(world, soa)
+    world.insync = False
+    with pytest.raises(mp.Refused, match="INCOMPLETE: .*the change is not confirmed"):
+        soa.trial("sleep")
+    with pytest.raises(mp.Refused, match="a change of this run is still pending"):
+        soa.soa("soa-low")                                           # still PENDING: nothing is admitted and nothing sent
+    assert world.batches == []
+    world.insync = True
+    soa.soa("soa-low")
+    state = world.state()
+    assert state["sets"]["address"]["deletes"][0]["confirmed_by"] == "INSYNC" and entry(world)["ops"][0]["confirmed"] is True
+    assert [t["ended"] for t in state["trials"]] == ["incomplete", "valid"], "the sleep stays as it ended"
 
 
 def test_an_soa_that_differs_without_a_change_that_explains_it_authorises_nothing(soa, world):

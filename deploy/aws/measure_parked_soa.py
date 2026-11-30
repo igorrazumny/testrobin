@@ -43,7 +43,7 @@ def begin(state, soa_now):
     no later read replaces."""
     z = state["zone"]
     state["soa"] = {"zone": {"id": z["id"], "name": z["name"], "reference": z["reference"]}, "original": soa_now, "low": lowered(soa_now),
-                    "ops": [], "refused": None, "events": [], "barrier": None, "gap": None}
+                    "ops": [], "refused": None, "events": [], "barrier": None, "gaps": []}
     mp.save(state)
     return state["soa"]
 
@@ -124,31 +124,52 @@ def settle_open(state, tools):
 
 def washout_left(state, tools):
     """Seconds until caches that held a "no such record" from before an SOA change can be taken as clean; 0 when no
-    change was ever confirmed. A confirmed change without its event is a gap in the history: the SOA expected NOW is
-    confirmed again (never an old value), the gap is written down, and a conservative barrier is set from now with the
-    largest negative time involved; it is kept, so that a later command neither shortens nor restarts it."""
+    change was ever confirmed. Taken from the retained facts, not from one number alone: the latest of every event's
+    own barrier, every recorded gap's conservative barrier and the barrier kept in the state. With a confirmed history
+    a barrier that is missing or does not read is a refusal, never "no wait".
+    A confirmed change without its event is a gap in the history. For every gap not yet covered: the SOA expected NOW
+    is confirmed again (never an old value), the gap is written down with the changes it covers, and a conservative
+    barrier is set from then with the largest negative time involved. A gap that is covered is not started again; a
+    new one is not excused by an older one."""
     entry = state.get("soa")
     if not entry:
         return 0.0
-    missing = [op["seq"] for op in entry["ops"] if op.get("confirmed") and not any(e["seq"] == op["seq"] for e in entry["events"])]
-    if missing and not entry.get("gap"):
+    margin = trials().MARGIN
+    try:
+        covered = {seq for gap in entry["gaps"] for seq in gap["changes_without_an_event"]}
+        missing = [op["seq"] for op in entry["ops"] if op.get("confirmed") and op["seq"] not in covered
+                   and not any(e["seq"] == op["seq"] for e in entry["events"])]
+    except (KeyError, TypeError):
+        raise mp.Refused("the SOA's history in the state does not read; no trial that needs clean caches starts")
+    if missing:
         want = expected(entry)
         soa_now, _ = trials().negative_time(state)
         if soa_now != want or not apex_holds(state, want, tools):
             raise mp.Refused("the SOA's history has a gap and the SOA it expects now cannot be confirmed at every name server; no trial that needs clean caches starts")
         largest = max(negative(s) for op in entry["ops"] for s in (op["from"], op["to"]))
-        until = tools.wall() + largest + trials().MARGIN
-        entry["gap"] = {"found_at": tools.wall(), "changes_without_an_event": missing, "confirmed_now": "every name server of the run's zone"}
+        until = tools.wall() + largest + margin
+        reason = (f"a conservative wait: the changes {missing} have no propagation event; counted from when that was found, with the largest "
+                  f"negative time involved ({largest} s)")
+        entry["gaps"].append({"found_at": tools.wall(), "changes_without_an_event": missing, "confirmed_now": "every name server of the run's zone",
+                              "clean_after": until, "reason": reason})
         if not entry["barrier"] or until > entry["barrier"]["clean_after"]:
-            entry["barrier"] = {"clean_after": until, "reason": f"a conservative wait: the changes {missing} have no propagation event; counted from when "
-                                                              f"that was found, with the largest negative time involved ({largest} s)"}
+            entry["barrier"] = {"clean_after": until, "reason": reason}
         mp.save(state)
-    if not entry["barrier"]:
-        return 0.0
     try:
-        return max(0.0, float(entry["barrier"]["clean_after"]) - tools.wall())
+        required = [float(e["observed_at"]) + float(e["negative_before"]) + margin for e in entry["events"]] + [float(g["clean_after"]) for g in entry["gaps"]]
+        if not required:
+            return 0.0                              # no change was ever confirmed: nothing to wait for
+        return max(0.0, max(required + [float(entry["barrier"]["clean_after"])]) - tools.wall())
     except (KeyError, TypeError, ValueError):
-        raise mp.Refused("the SOA's washout time in the state does not read; nothing is concluded from it")
+        raise mp.Refused("the SOA's washout time in the state does not read although the SOA was changed; no trial that needs clean caches starts")
+
+
+def as_expected(state, soa_now):
+    """Refused when the SOA just read is not the one the run's history expects. Asked before a trial and after it: an
+    SOA that changed while a trial ran, without a change of this run that explains it, makes the trial no result. The
+    original and the history are never replaced by the reading."""
+    if soa_now != expected(state["soa"]):
+        raise mp.Refused("the run's zone's SOA is not the one its history expects, and no change of this run explains it")
 
 
 def gate(state, kind, tools, soa_now):
@@ -157,13 +178,16 @@ def gate(state, kind, tools, soa_now):
     entry = state.get("soa") or begin(state, soa_now)
     if settle_open(state, tools):
         raise mp.Refused("a change of the SOA is unresolved or still pending; no trial starts (see --status, --resolve soa)")
-    if soa_now != expected(entry):
-        raise mp.Refused("the run's zone's SOA is not the one its history expects, and no change of this run explains it; no trial starts")
+    try:
+        as_expected(state, soa_now)
+    except mp.Refused as exc:
+        raise mp.Refused(f"{exc}; no trial starts")
     if kind in ("wake", "cache"):
         left = washout_left(state, tools)
         if left > 0:
+            why = (state["soa"].get("barrier") or {}).get("reason") or "from the propagation events the state holds"
             raise mp.Refused(f"the SOA was changed and caches may still hold an older answer: {left:.0f} s of the washout are left "
-                             f"({state['soa']['barrier']['reason']}); a {kind} trial does not start before")
+                             f"({why}); a {kind} trial does not start before")
 
 
 def dns_side(state, tools):
@@ -205,6 +229,8 @@ def trial(kind, tools=None):
         old["ended"], old["why"] = "incomplete", "no end was written; found by a later command"
     mp.save(state)
     mp.settle_pending(state, tools.pause, tools.clock)
+    if state.get("endpoint"):                   # a run with the pilot can have an address change of an earlier trial open
+        t.settle_address_open(state, tools)
     soa_now, _ = dns_side(state, tools)
     entry = state.get("soa") or begin(state, soa_now)
     if entry["refused"]:
@@ -213,8 +239,10 @@ def trial(kind, tools=None):
     if settle_open(state, tools):
         raise mp.Refused("a change of the SOA is unresolved or still pending; nothing is sent (see --status, --resolve soa)")
     soa_now, _ = t.negative_time(state)
-    if soa_now != expected(entry):
-        raise mp.Refused("the run's zone's SOA is not the one its history expects, and no change of this run explains it; nothing is sent")
+    try:
+        as_expected(state, soa_now)
+    except mp.Refused as exc:
+        raise mp.Refused(f"{exc}; nothing is sent")
     start, to = (entry["original"], entry["low"]) if KINDS[kind] == "low" else (entry["low"], entry["original"])
     if soa_now == to:
         mp.say(f"the SOA is already at the requested setting (record TTL {to['TTL']} s, negative time {negative(to)} s); nothing was sent")
@@ -271,6 +299,7 @@ def trial(kind, tools=None):
     if outcome is None:
         try:
             after, _ = dns_side(state, tools)
+            as_expected(state, after)               # what this trial confirmed must be what the zone holds at its end
         except mp.Refused as exc:
             outcome, why = "void", f"after the trial: {exc}"
     if outcome is None:
@@ -301,11 +330,15 @@ def status_lines(state, wall=time.time):
                + ("; it reads as applied and its propagation is not confirmed" if op.get("seen") else "; it does not read as applied")
                + ". No trial starts and the zone is kept until it is settled (--resolve soa)")
         lines.append(f"SOA change {op['seq']} ({op['direction']}, {op['marker']}): {how}")
-    if entry.get("gap"):
-        lines.append(f"the SOA's history has a gap (changes {entry['gap']['changes_without_an_event']} without an event); a conservative wait was set")
-    if entry["barrier"]:
-        left = max(0.0, entry["barrier"]["clean_after"] - wall())
-        lines.append(f"the washout for wake and cache: {left:.0f} s left ({entry['barrier']['reason']})" if left else "the washout for wake and cache is over")
+    for gap in entry["gaps"]:
+        lines.append(f"the SOA's history has a gap (changes {gap['changes_without_an_event']} without an event); a conservative wait was set")
+    if entry["events"] or entry["gaps"]:
+        try:
+            left = washout_left(state, trials().Tools(wall=wall))
+            lines.append(f"the washout for wake and cache: {left:.0f} s left ({(entry.get('barrier') or {}).get('reason') or 'from the propagation events'})"
+                         if left else "the washout for wake and cache is over")
+        except mp.Refused as exc:
+            lines.append(f"the washout for wake and cache: {exc}")
     return lines
 
 
