@@ -29,7 +29,17 @@ NOW = 1_731_250_000.0
 TD = "arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:56"
 TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/abc"
 CFG = {"table": "testrobin-lifecycle", "cluster": "testrobin", "service": "testrobin",
-       "app_url": "https://app.testrobin.ai", "credential_param": "/testrobin/CONTROL_SECRET"}
+       "app_url": "https://app.testrobin.ai", "credential_param": "/testrobin/CONTROL_SECRET",
+       "origin_zone": "Z0123456789EXAMPLE001", "origin_name": "origin.app.testrobin.ai."}
+ORIGIN = "origin.app.testrobin.ai."
+PARKED = '"v=1 rev=0 owner=setup-0123456789abcdef mode=parked target=none"'
+
+
+def rrset(kind, value, ttl=60, name=ORIGIN, **more):
+    return {"Name": name, "Type": kind, "TTL": ttl, "ResourceRecords": [{"Value": value}], **more}
+
+
+NEXT_NAMES = [rrset("CNAME", "d1.cloudfront.net", 500, "architecture.testrobin.ai."), rrset("CNAME", "d2.cloudfront.net", 500, "www.testrobin.ai.")]
 IDLE = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
 
 
@@ -184,9 +194,27 @@ def operator(kind, seq=1, at=NOW - 30, force=False, until=None, hold_until=None,
     return item
 
 
-def world(item=None, ecs=None, ssm=None, app=None, intents=None):
+class Route53(Strict):
+    """The zone's listing as Route 53 gives it: the name's record sets, then the next names in the zone's order
+    (read live, read-only, on 2026-11-30). The default is the setup's record, alone. Any other call fails the test."""
+    def __init__(self, sets=None, fail=None, answer=None):
+        super().__init__("route53")
+        self.sets, self.fail, self.answer = [rrset("TXT", PARKED)] if sets is None else sets, fail, answer
+
+    def list_resource_record_sets(self, **kw):
+        assert kw == {"HostedZoneId": "Z0123456789EXAMPLE001", "StartRecordName": ORIGIN, "MaxItems": "100"}, kw
+        self.calls.append(kw)
+        if self.fail:
+            raise self.fail
+        if self.answer is not None:
+            return self.answer
+        rest = self.sets + NEXT_NAMES
+        return {"ResourceRecordSets": rest[:100], "IsTruncated": len(rest) > 100, "MaxItems": "100"}
+
+
+def world(item=None, ecs=None, ssm=None, app=None, intents=None, origin=None):
     db = item if isinstance(item, Dynamo) else Dynamo(item, intents=intents)
-    clients = {"dynamodb": db, "ecs": ecs or ECS(), "ssm": ssm or SSM()}
+    clients = {"dynamodb": db, "ecs": ecs or ECS(), "ssm": ssm or SSM(), "route53": origin or Route53()}
     return clients, (app or App()), CFG
 
 
@@ -225,7 +253,8 @@ def test_the_source_has_no_call_that_changes_anything():
 def test_the_credential_never_reaches_the_record_or_the_log(monkeypatch, capsys):
     clients, app, _ = world()
     env = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_CLUSTER": "testrobin", "ECS_SERVICE": "testrobin",
-           "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET"}
+           "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
+           "ORIGIN_ZONE_ID": "Z0123456789EXAMPLE001", "ORIGIN_NAME": ORIGIN}
     for k, v in env.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=lambda name, config: clients[name]))
@@ -452,11 +481,16 @@ def test_no_time_left_means_no_question():
 
 # --- the proof of awake (clause 12) and the settings ------------------------------------------------------
 
-def test_awake_is_not_proven_before_the_origin_name_exists():
+def test_awake_is_not_proven_before_the_cutover_whatever_the_origin_name_reads():
     clients, app, cfg = world()
     assert once(clients, app, cfg)["awake"] == {
         "identity": True, "routing": None, "public_ready": True, "proven": False,
-        "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
+        "why": "the origin name reads parked at routing revision 0, target none; CloudFront does not use it before the "
+               "cutover (step 6), so the routing cannot be proven yet"}
+    live = [rrset("TXT", f'"v=1 rev=9 owner={"ab" * 16} mode=live target=203.0.113.7"'), rrset("A", "203.0.113.7")]
+    clients, app, cfg = world(origin=Route53(live))      # consistent and live in the listing: still no proof of routing
+    awake = once(clients, app, cfg)["awake"]
+    assert awake["routing"] is None and awake["proven"] is False and "reads live at routing revision 9" in awake["why"]
     clients, app, cfg = world(ecs=ECS(tasks=[task(td=TD[:-2] + "55")]))   # another revision: not attributable (R1)
     assert once(clients, app, cfg)["awake"]["identity"] is None
     clients, app, cfg = world(app=App(ready=False))
@@ -470,9 +504,12 @@ def test_awake_is_not_proven_before_the_origin_name_exists():
 
 def test_the_settings_are_required_and_the_app_address_is_https():
     env = {"LIFECYCLE_TABLE": "t", "ECS_CLUSTER": "c", "ECS_SERVICE": "s", "APP_URL": "https://app.testrobin.ai/",
-           "CONTROL_CREDENTIAL_PARAM": "/p"}
+           "CONTROL_CREDENTIAL_PARAM": "/p", "ORIGIN_ZONE_ID": "Z0123456789EXAMPLE001", "ORIGIN_NAME": ORIGIN}
     assert rec.config(env)["app_url"] == "https://app.testrobin.ai"
-    for broken in ({k: v for k, v in env.items() if k != "ECS_SERVICE"}, dict(env, APP_URL="http://app.testrobin.ai")):
+    for broken in ({k: v for k, v in env.items() if k != "ECS_SERVICE"}, dict(env, APP_URL="http://app.testrobin.ai"),
+                   {k: v for k, v in env.items() if k != "ORIGIN_ZONE_ID"}, {k: v for k, v in env.items() if k != "ORIGIN_NAME"},
+                   dict(env, ORIGIN_ZONE_ID="/hostedzone/Z0123456789EXAMPLE001"), dict(env, ORIGIN_NAME="origin.app.testrobin.ai"),
+                   dict(env, ORIGIN_NAME="Origin.app.testrobin.ai.")):
         with pytest.raises(RuntimeError):
             rec.config(broken)
 
@@ -504,3 +541,226 @@ def test_the_record_keeps_the_apps_protection_block_only_as_a_mapping():
         assert stored == {k: v for k, v in record.items() if k != "stored"}, given
     clients, app, cfg = world(app=App(status=404))                       # the control path does not answer
     assert once(clients, app, cfg)["observed"]["app"]["protection"] is None
+
+
+# --- the origin name's routing record (the origin name plan, section 4) --------------------
+
+LEASE = "ab" * 16
+
+
+def test_the_setups_record_reads_parked_at_revision_0_and_changes_no_decision():
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300))
+    record = once(clients, app, cfg)
+    assert record["would"] == "sleep"
+    assert record["observed"]["origin"] == {"read": "present", "types": ["TXT"], "a": [], "consistent": True, "why": None, "revision": 0,
+                                            "owner": "setup-0123456789abcdef", "mode": "parked", "target": "none"}
+    assert len(clients["route53"].calls) == 1
+    stored = rec.plain(clients["dynamodb"].writes[-1]["ExpressionAttributeValues"][":d"])
+    assert stored["observed"]["origin"] == record["observed"]["origin"]
+
+
+ORIGIN_UNKNOWN = {
+    "nothing at the name": (Route53([]), "nothing is at the origin name"),
+    "a failed read": (Route53(fail=TimeoutError()), "the origin name could not be read (TimeoutError)"),
+    "a denied read": (Route53(fail=PermissionError("AccessDenied")), "could not be read (PermissionError)"),
+    "an address beside a record that names none": (Route53([rrset("A", "203.0.113.7"), rrset("TXT", PARKED)]),
+                                                   "contradicts itself (the record names no address and the name holds A)"),
+    "an address that is not the record's": (Route53([rrset("A", "203.0.113.8"), rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')]),
+                                            "does not hold exactly that plain A record"),
+    "a live record without its address": (Route53([rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')]),
+                                          "does not hold exactly that plain A record"),
+    "an address alone": (Route53([rrset("A", "203.0.113.7")]), "no single plain TXT record in the routing record's form"),
+    "the first plan's form": (Route53([rrset("TXT", '"v=1 rev=0 owner=setup target=parked"')]), "no single plain TXT record"),
+    "another TTL": (Route53([rrset("TXT", PARKED, ttl=300)]), "no single plain TXT record"),
+    "a weighted record": (Route53([rrset("TXT", PARKED, SetIdentifier="a", Weight=1)]), "no single plain TXT record"),
+    "two values": (Route53([{**rrset("TXT", PARKED), "ResourceRecords": [{"Value": PARKED}, {"Value": '"x"'}]}]), "no single plain TXT record"),
+    "another type beside it": (Route53([rrset("AAAA", "2001:db8::7"), rrset("TXT", PARKED)]), "the name holds AAAA"),
+    "an alias for the address": (Route53([{"Name": ORIGIN, "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net."}},
+                                          rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')]), "does not hold exactly that plain A record"),
+    "no statement of wholeness": (Route53(answer={"ResourceRecordSets": [rrset("TXT", PARKED)]}), "Unknown: the listing did not read"),
+    "sets out of order": (Route53(answer={"ResourceRecordSets": [NEXT_NAMES[0], rrset("TXT", PARKED)], "IsTruncated": False}), "out of order"),
+    "more than one answer gives": (Route53(answer={"ResourceRecordSets": [rrset("TXT", PARKED)] * 100, "IsTruncated": True}), "more record sets than one answer gives"),
+    "no list": (Route53(answer={"ResourceRecordSets": None, "IsTruncated": False}), "Unknown: the listing did not read"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(ORIGIN_UNKNOWN))
+def test_an_origin_name_that_is_absent_unreadable_or_contradicts_itself_decides_nothing(what):
+    """Design section 6 and the plan's section 4: the run decides nothing,
+    says the actual reason, resolves no operator intent, and still records everything else it read."""
+    origin, why = ORIGIN_UNKNOWN[what]
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300), intents=operator("sleep", force=True), origin=origin)
+    record = once(clients, app, cfg)
+    assert record["would"] == "nothing" and why in record["why"] and record["why"].endswith(", so nothing is decided"), record["why"]
+    assert record["pending"] is None and record["resolved"] == [] and record["marks"] == {"op_handled": 0}
+    assert record["observed"]["app"]["quiescent"] is True and record["observed"]["service"]["desired"] == 1
+    assert record["awake"]["proven"] is False and why in record["awake"]["why"]
+    assert record["stored"] is True and len(clients["dynamodb"].writes) == 1
+
+
+def test_a_consistent_live_pair_and_a_parked_address_read_as_consistent():
+    for sets, mode, target in (([rrset("A", "203.0.113.7"), rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')], "live", "203.0.113.7"),
+                               ([rrset("A", "203.0.113.9"), rrset("TXT", f'"v=1 rev=4 owner={LEASE} mode=parked target=203.0.113.9"')], "parked", "203.0.113.9")):
+        clients, app, cfg = world(app=App(quiescent=True, idle=7300), origin=Route53(sets))
+        record = once(clients, app, cfg)
+        seen = record["observed"]["origin"]
+        assert record["would"] == "sleep" and seen["consistent"] is True and (seen["mode"], seen["target"]) == (mode, target)
+        assert seen["types"] == ["A", "TXT"] and seen["owner"] == LEASE
+        assert seen["a"] == [{"values": [target], "ttl": 60, "also": []}]
+
+
+def test_the_address_records_are_kept_as_they_were_read_also_when_they_contradict():
+    """The record must show which address and TTL caused a refusal."""
+    txt = rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')
+    cases = [([rrset("A", "203.0.113.99", ttl=61), txt], [{"values": ["203.0.113.99"], "ttl": 61, "also": []}]),
+             ([rrset("A", "203.0.113.7", ttl=300), txt], [{"values": ["203.0.113.7"], "ttl": 300, "also": []}]),
+             ([{**rrset("A", "203.0.113.7"), "ResourceRecords": [{"Value": "203.0.113.7"}, {"Value": "203.0.113.8"}]}, txt],
+              [{"values": ["203.0.113.7", "203.0.113.8"], "ttl": 60, "also": []}]),
+             ([{"Name": ORIGIN, "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net."}}, txt], [{"values": [], "ttl": None, "also": ["AliasTarget"]}]),
+             ([rrset("A", "203.0.113.7", SetIdentifier="a", Weight=1), rrset("A", "203.0.113.8", SetIdentifier="b", Weight=1), txt],
+              [{"values": ["203.0.113.7"], "ttl": 60, "also": ["SetIdentifier", "Weight"]}, {"values": ["203.0.113.8"], "ttl": 60, "also": ["SetIdentifier", "Weight"]}]),
+             ([rrset("A", "203.0.113.5")], [{"values": ["203.0.113.5"], "ttl": 60, "also": []}])]      # no routing record at all
+    for sets, kept in cases:
+        clients, app, cfg = world(origin=Route53(sets))
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and record["observed"]["origin"]["consistent"] is False
+        assert record["observed"]["origin"]["a"] == kept
+        stored = rec.plain(clients["dynamodb"].writes[-1]["ExpressionAttributeValues"][":d"])
+        assert stored["observed"]["origin"]["a"] == kept, "it is in the stored record, not only in the returned one"
+
+
+def test_the_origin_names_read_never_begins_without_its_whole_allowance_before_the_deadline(monkeypatch):
+    """The time the deadline keeps for writing the record is not spent on this read."""
+    for budget in (0, 4.9):
+        clients, app, cfg = world(app=App(quiescent=True, idle=7300))
+        record = once(clients, app, cfg, budget=budget)
+        assert clients["route53"].calls == [] and record["would"] == "nothing"
+        assert "no time left in this run for the origin name's read" in record["why"] and record["stored"] is True
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300))
+    assert once(clients, app, cfg, budget=5.5)["would"] == "sleep" and len(clients["route53"].calls) == 1
+    clock = {"now": 100.0}
+    monkeypatch.setattr(rec.time, "monotonic", lambda: clock["now"])
+    late = Route53()
+    answer = late.list_resource_record_sets
+
+    def slow(**kw):
+        clock["now"] += 30.0                                    # the answer arrives after the deadline
+        return answer(**kw)
+    late.list_resource_record_sets = slow
+    assert rec.read_origin(late, CFG, 110.0) == {"error": "Unknown: the origin name's read answered after the run's deadline"}
+
+
+def test_an_answer_that_keeps_arriving_gives_control_back_at_the_allowance(monkeypatch):
+    """The SDK's limits bound a connect and each wait for bytes, not the request; an
+    answer delivered in small pieces held the run past its recording reserve. The run waits on its own clock."""
+    import threading
+    release, started = threading.Event(), threading.Event()
+    slow = Route53()
+    answer = slow.list_resource_record_sets
+
+    def dripping(**kw):
+        started.set()
+        release.wait(30)                                        # as a body that never stops arriving
+        return answer(**kw)
+    slow.list_resource_record_sets = dripping
+    monkeypatch.setattr(rec, "ORIGIN_CONNECT_SECONDS", 0.1)
+    monkeypatch.setattr(rec, "ORIGIN_READ_SECONDS", 0.1)
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300), intents=operator("sleep", force=True), origin=slow)
+    began = rec.time.monotonic()
+    try:
+        record = once(clients, app, cfg, budget=20.0)
+        took = rec.time.monotonic() - began
+    finally:
+        release.set()
+    assert started.is_set() and 0.2 <= took < 2.0, took
+    assert record["would"] == "nothing" and "the origin name's read did not answer within 0.2 s" in record["why"]
+    assert record["stored"] is True and record["pending"] is None and record["resolved"] == []
+    assert record["observed"]["origin"] == {"error": "Unknown: the origin name's read did not answer within 0.2 s"}
+
+
+def test_the_real_sdk_against_a_dripping_answer_returns_at_the_allowance(monkeypatch):
+    """The same with the real SDK and the handler's own client settings, against a responder on this machine that sends
+    a valid Route 53 answer in small pieces, each well inside the read limit (no other machine is asked)."""
+    boto3 = pytest.importorskip("boto3")
+    from botocore.config import Config
+    import socket
+    import threading
+    body = (b'<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/">'
+            b"<ResourceRecordSets></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>"
+            b"</ListResourceRecordSetsResponse>")
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    stop = threading.Event()
+
+    def serve():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n" % len(body))
+        for i in range(0, len(body), 8):                        # 8 bytes every 0.4 s: about 12 s in all
+            if stop.wait(0.4):
+                break
+            try:
+                conn.sendall(body[i:i + 8])
+            except OSError:
+                break
+        conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):      # made-up values: the responder checks nothing
+        monkeypatch.setenv(name, "test")
+    client = boto3.client("route53", endpoint_url=f"http://127.0.0.1:{server.getsockname()[1]}", region_name="us-east-1",
+                          config=Config(connect_timeout=rec.ORIGIN_CONNECT_SECONDS, read_timeout=rec.ORIGIN_READ_SECONDS,
+                                        retries={"total_max_attempts": 1}))
+    began = rec.time.monotonic()
+    try:
+        seen = rec.read_origin(client, CFG, began + 20)
+        took = rec.time.monotonic() - began
+    finally:
+        stop.set()
+        server.close()
+    assert seen == {"error": "Unknown: the origin name's read did not answer within 5 s"}
+    assert 4.9 <= took < 6.5, took
+
+
+def test_a_failure_of_the_read_in_its_thread_is_the_failure_the_record_names():
+    assert rec.read_origin(Route53(fail=TimeoutError()), CFG, rec.time.monotonic() + 20) == {"error": "TimeoutError"}
+    with pytest.raises(KeyError):
+        rec._answer_within(1, lambda: {}["x"])
+    assert rec._answer_within(1, lambda: 7) == 7
+
+
+def test_the_route53_client_is_one_attempt_within_the_reads_allowance(monkeypatch):
+    built = {}
+    clients, app, _ = world()
+
+    def client(name, config):
+        built[name] = config
+        return clients[name]
+    for k, v in {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_CLUSTER": "testrobin", "ECS_SERVICE": "testrobin",
+                 "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
+                 "ORIGIN_ZONE_ID": "Z0123456789EXAMPLE001", "ORIGIN_NAME": ORIGIN}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
+    monkeypatch.setitem(sys.modules, "botocore.config", types.SimpleNamespace(Config=lambda **kw: kw))
+    monkeypatch.setattr(rec, "OPENER", types.SimpleNamespace(open=app))
+    rec.handler({}, types.SimpleNamespace(get_remaining_time_in_millis=lambda: 30_000))
+    assert built["route53"] == {"connect_timeout": 2, "read_timeout": 3, "retries": {"total_max_attempts": 1}}
+    assert built["route53"]["connect_timeout"] + built["route53"]["read_timeout"] == rec.ORIGIN_CONNECT_SECONDS + rec.ORIGIN_READ_SECONDS
+
+
+def test_the_next_names_of_the_zone_are_not_read_as_the_origin_name():
+    assert rec.read_origin(Route53([]), CFG, rec.time.monotonic() + 20) == {"read": "absent"}
+    full = Route53(answer={"ResourceRecordSets": [rrset("TXT", PARKED)] + NEXT_NAMES * 49 + [NEXT_NAMES[0]], "IsTruncated": True})
+    assert rec.read_origin(full, CFG, rec.time.monotonic() + 20)["consistent"] is True, "a full answer that went past the name is whole for the name"
+
+
+def test_the_reconciler_and_the_setup_step_hold_the_same_form_and_the_dry_run_never_changes_dns():
+    spec = importlib.util.spec_from_file_location("setup_origin_name", ROOT / "deploy" / "aws" / "setup_origin_name.py")
+    setup = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(setup)
+    assert rec.ORIGIN_FORM.pattern == setup.FORM.pattern and rec.ORIGIN_TTL == setup.TTL
+    assert CFG["origin_name"] == setup.NAME and rec.ORIGIN_FORM.fullmatch(setup.new_value())
+    source = (ROOT / "deploy" / "aws" / "lifecycle" / "reconciler.py").read_text()
+    assert "change_resource_record_sets" not in source and source.count("list_resource_record_sets(") == 1
+

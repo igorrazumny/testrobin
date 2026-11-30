@@ -115,6 +115,10 @@ elif cmd == "iam simulate-principal-policy":
         f.write(json.dumps([arg("--action-names"), arg("--resource-arns"), ctx]) + "\n")
     print("allowed" if any(grants(s, arg("--action-names"), arg("--resource-arns"), ctx) for s in doc["Statement"])
           else "implicitDeny")
+elif cmd == "route53 list-hosted-zones":
+    print(os.environ.get("FAKE_ZONES") or json.dumps({"HostedZones": [
+        {"Id": "/hostedzone/Z0ORIGIN0ZONE", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}},
+        {"Id": "/hostedzone/Z0OTHER", "Name": "example.org.", "Config": {"PrivateZone": False}}]}))
 elif cmd == "iam delete-role": state.pop("role", None); save()
 elif cmd == "logs create-log-group":
     if state.get("log"): gone("ResourceAlreadyExistsException")
@@ -227,7 +231,9 @@ def test_the_role_may_read_and_write_only_its_own_item(fake):
     actions = sorted(a for s in statements.values() for a in ([s["Action"]] if isinstance(s["Action"], str) else s["Action"]))
     assert actions == sorted(["dynamodb:GetItem", "dynamodb:UpdateItem", "ecs:DescribeServices", "ecs:ListTasks",
                               "ecs:DescribeTasks", "ecs:GetTaskProtection", "ssm:GetParameter", "kms:Decrypt",
-                              "logs:CreateLogStream", "logs:PutLogEvents"])
+                              "logs:CreateLogStream", "logs:PutLogEvents", "route53:ListResourceRecordSets"])
+    assert statements["ReadOriginName"] == {"Sid": "ReadOriginName", "Effect": "Allow", "Action": "route53:ListResourceRecordSets",
+                                            "Resource": "arn:aws:route53:::hostedzone/Z0ORIGIN0ZONE"}   # one zone, read only
     assert all(s["Effect"] == "Allow" for s in statements.values())
     table = f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
     assert statements["ReadOwnItem"]["Resource"] == statements["WriteOwnRecord"]["Resource"] == table
@@ -512,3 +518,42 @@ def test_a_refused_read_of_the_firewalls_log_is_not_taken_for_no_log(fake):
 def test_not_found_said_of_another_operation_is_not_this_reads_answer(fake):
     r = run(fake, FAKE_OTHER_OPERATION="iam get-role")
     assert r.returncode != 0 and "could not read whether it exists: unreadable" in r.stderr and "iam create-role" not in names(calls(fake))
+
+
+# --- the origin name (the origin name plan, section 4) -----------------------------------
+
+def test_the_function_is_told_the_origin_names_zone_and_may_only_list_it(fake):
+    assert run(fake).returncode == 0
+    env = json.loads((fake / "env.json").read_text())["Variables"]
+    assert env["ORIGIN_ZONE_ID"] == "Z0ORIGIN0ZONE" and env["ORIGIN_NAME"] == "origin.app.testrobin.ai."
+    asked = [json.loads(line) for line in (fake / "simulated.jsonl").read_text().splitlines()]
+    zone = "arn:aws:route53:::hostedzone/Z0ORIGIN0ZONE"
+    assert ["route53:ListResourceRecordSets", zone, {}] in asked and ["route53:ChangeResourceRecordSets", zone, {}] in asked
+    assert ["route53:ListResourceRecordSets", "arn:aws:route53:::hostedzone/ZOTHERZONE000", {}] in asked
+    source = (ROOT / "deploy" / "aws" / "setup-lifecycle.sh").read_text()
+    assert "change-resource-record-sets" not in source and "ChangeResourceRecordSets\"" not in source.replace(
+        'denies route53:ChangeResourceRecordSets "$ORIGIN_ZONE_ARN"', "")
+
+
+@pytest.mark.parametrize("zones,why", [
+    ({"HostedZones": []}, "0 hosted zones are named testrobin.ai."),
+    ({"HostedZones": [{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}},
+                      {"Id": "/hostedzone/ZB", "Name": "testrobin.ai.", "Config": {"PrivateZone": True}}]}, "2 hosted zones are named"),
+    ({"HostedZones": [{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": True}}]}, "did not read as a public zone"),
+    ({"HostedZones": [{"Id": "ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}]}, "did not read as a public zone"),
+    ({"HostedZones": [{"Id": "/hostedzone/ZA", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}], "IsTruncated": True}, "one whole list"),
+])
+def test_a_zone_that_cannot_be_told_stops_the_setup_before_anything_is_made(fake, zones, why):
+    done = run(fake, FAKE_ZONES=json.dumps(zones))
+    assert done.returncode != 0 and why in done.stderr and "the origin name's zone could not be told; nothing was changed" in done.stderr
+    calls = [json.loads(line) for line in (fake / "calls.jsonl").read_text().splitlines()]
+    assert not any(c[:2] in (["iam", "create-role"], ["iam", "put-role-policy"], ["lambda", "create-function"], ["dynamodb", "create-table"],
+                             ["ssm", "put-parameter"]) for c in calls)
+
+
+def test_a_refused_listing_of_the_zones_stops_the_setup_before_anything_is_made(fake):
+    done = run(fake, FAKE_DENY="route53 list-hosted-zones")
+    assert done.returncode != 0 and "the hosted zones could not be read; nothing was changed" in done.stderr
+    calls = [json.loads(line) for line in (fake / "calls.jsonl").read_text().splitlines()]
+    assert not any(c[0] in ("iam", "lambda", "dynamodb") and c[1].startswith(("create", "put", "update")) for c in calls)
+

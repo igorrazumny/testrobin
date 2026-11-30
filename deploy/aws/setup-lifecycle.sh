@@ -24,6 +24,8 @@ CLUSTER=testrobin
 SERVICE=testrobin
 APP_URL=https://app.testrobin.ai
 CREDENTIAL_PARAM=/testrobin/CONTROL_SECRET
+ORIGIN_ZONE=testrobin.ai.              # the public zone that holds the origin name (make setup-origin-name)
+ORIGIN_NAME=origin.app.testrobin.ai.   # as Route 53 writes it; the reconciler reads its routing record and never changes it
 TTL_ATTRIBUTE=expires        # the table's time to live: a receipt holds its end here (operator plan, section 3)
 RETENTION=14                 # days of the function's log
 TRIES="${LIFECYCLE_TRIES:-12}"   # a new role takes a few seconds before Lambda may assume it
@@ -89,7 +91,8 @@ if "dry_run" not in item:
 d = plain(item["dry_run"])
 print("  at:", datetime.datetime.fromtimestamp(d["at"], datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"))
 for key in ("would", "why", "email_igor", "awake", "pending", "marks"):
-    print(f"  {key}:", json.dumps(d.get(key)) if key in ("awake", "pending", "marks") else d.get(key))' "$HERE/lifecycle"
+    print(f"  {key}:", json.dumps(d.get(key)) if key in ("awake", "pending", "marks") else d.get(key))
+print("  origin name:", json.dumps((d.get("observed") or {}).get("origin")))' "$HERE/lifecycle"
 }
 ttl() {  # "<status> <attribute>" of the table's time to live
   aws dynamodb describe-time-to-live --table-name "$NAME" --region "$REGION" \
@@ -136,6 +139,25 @@ if [ "$MODE" = remove ]; then
   echo "kept: the table ${NAME} and ${CREDENTIAL_PARAM}"
   exit 0
 fi
+
+echo "### the origin name's zone (${ORIGIN_ZONE}) ###"
+# Exactly one zone of that name, and public: two zones can carry one name, and a listing's order is no choice.
+aws route53 list-hosted-zones --output json > "$WORK/zones.json" || die "the hosted zones could not be read; nothing was changed"
+ORIGIN_ZONE_ID=$(python3 -I -c 'import json, re, sys
+answer = json.load(sys.stdin)
+zones = answer.get("HostedZones")
+if not isinstance(zones, list) or answer.get("IsTruncated") or answer.get("NextToken") or answer.get("NextMarker"):
+    sys.exit("the hosted zones did not read as one whole list")
+named = [z for z in zones if isinstance(z, dict) and z.get("Name") == sys.argv[1]]
+if len(named) != 1:
+    sys.exit(f"{len(named)} hosted zones are named {sys.argv[1]}; exactly one is expected")
+found = re.fullmatch(r"/hostedzone/(Z[A-Z0-9]+)", str(named[0].get("Id", "")))
+if not found or (named[0].get("Config") or {}).get("PrivateZone") is not False:
+    sys.exit("the zone did not read as a public zone with an id")
+print(found.group(1))' "$ORIGIN_ZONE" < "$WORK/zones.json") || die "the origin name's zone could not be told; nothing was changed"
+need "$ORIGIN_ZONE_ID" "the origin name's zone id"
+ORIGIN_ZONE_ARN="arn:aws:route53:::hostedzone/${ORIGIN_ZONE_ID}"
+echo "the one public zone named ${ORIGIN_ZONE} is ${ORIGIN_ZONE_ID}"
 
 # The reconciler sends the credential through app.testrobin.ai, so a request of it that a firewall rule counts or
 # blocks must not write it to a log: setup-edge.py redacts x-testrobin-control in the
@@ -239,6 +261,7 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "DecryptCredential", "Effect": "Allow", "Action": "kms:Decrypt", "Resource": "*",
    "Condition": {"StringEquals": {"kms:ViaService": "ssm.${REGION}.amazonaws.com",
                                   "kms:EncryptionContext:PARAMETER_ARN": "${PARAM_ARN}"}}},
+  {"Sid": "ReadOriginName", "Effect": "Allow", "Action": "route53:ListResourceRecordSets", "Resource": "${ORIGIN_ZONE_ARN}"},
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
@@ -296,19 +319,23 @@ for _ in $(seq 1 "$TRIES"); do
      && denies ssm:GetParameter "arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/testrobin/DATABASE_URL" \
      && allows kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=${PARAM_ARN}" \
      && denies kms:Decrypt '*' "$VIA" "kms:EncryptionContext:PARAMETER_ARN=arn:aws:ssm:${REGION}:${ACCOUNT}:parameter/testrobin/DATABASE_URL" \
+     && allows route53:ListResourceRecordSets "$ORIGIN_ZONE_ARN" \
+     && denies route53:ChangeResourceRecordSets "$ORIGIN_ZONE_ARN" \
+     && denies route53:ListResourceRecordSets "arn:aws:route53:::hostedzone/ZOTHERZONE000" \
      && denies ecs:UpdateService "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${CLUSTER}/${SERVICE}"; then
     proved=yes; break
   fi
   sleep "$PAUSE"
 done
-[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own item, record and credential"
-echo "the role reads its own item and the operators' dry-run item, writes only its dry_run record, reads only its credential: proved with IAM's simulator"
+[ "$proved" = yes ] || die "IAM's simulator does not show the role limited to its own item, record, credential and the reading of the origin name's zone"
+echo "the role reads its own item and the operators' dry-run item, writes only its dry_run record, reads only its credential, lists the origin name's zone and changes no record: proved with IAM's simulator"
 
 echo "### the function (${NAME}) ###"
 python3 -I -m zipfile -c "$WORK/reconciler.zip" "$HERE/lifecycle/reconciler.py"
 cat > "$WORK/env.json" <<JSON
 {"Variables": {"LIFECYCLE_TABLE": "${NAME}", "ECS_CLUSTER": "${CLUSTER}", "ECS_SERVICE": "${SERVICE}",
-               "APP_URL": "${APP_URL}", "CONTROL_CREDENTIAL_PARAM": "${CREDENTIAL_PARAM}"}}
+               "APP_URL": "${APP_URL}", "CONTROL_CREDENTIAL_PARAM": "${CREDENTIAL_PARAM}",
+               "ORIGIN_ZONE_ID": "${ORIGIN_ZONE_ID}", "ORIGIN_NAME": "${ORIGIN_NAME}"}}
 JSON
 aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 2>/dev/null || true  # it may exist
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
