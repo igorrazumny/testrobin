@@ -528,6 +528,37 @@ def test_status_names_the_soas_changes_a_refusal_and_the_washout(soa, world, cap
     assert "SOA change 2 (back," in capsys.readouterr().out, "the whole --status prints them"
 
 
+def test_status_writes_nothing_also_with_a_gap_nobody_covered_and_cannot_undo_another_commands_work(soa, world, capsys):
+    """--status runs without the lock; a repair in it saved an old snapshot over a newer state."""
+    soa.soa("soa-low")
+    soa.soa("soa-back")
+    st = mp.load()
+    st["soa"]["events"] = st["soa"]["events"][1:]                     # the earlier event is missing; no command has covered the gap
+    mp.save(st)
+    before = world.path.read_bytes()
+    real_save, saves = mp.save, []
+    mp.save = lambda state: saves.append(1) or real_save(state)
+    try:
+        capsys.readouterr()
+        mp.status(lambda *x: world.ask(*x), lambda *x: world.look(*x))
+        said = capsys.readouterr().out
+        lines = soa_part.status_lines(mp.load(), lambda: BASE + soa.t)
+    finally:
+        mp.save = real_save
+    assert saves == [] and world.path.read_bytes() == before, "the whole --status leaves the state file as it was"
+    assert "the SOA's history has a gap that no command has covered yet (changes [1] without an event)" in said
+    assert any(line.startswith("the washout for wake and cache") for line in lines) and mp.load()["soa"]["gaps"] == []
+    # the interleaving: status has loaded its snapshot; another command, under the lock, journals and sends a change; status goes on
+    snapshot = mp.load()
+    other = mp.load()
+    op = pilot.send_address(other, "CREATE", "t-other", lambda: BASE + soa.t)
+    assert op["change"] in world.state()["pending"]
+    soa_part.status_lines(snapshot, lambda: BASE + soa.t)            # with the old snapshot in hand
+    after = world.state()
+    assert after["sets"]["address"]["creates"][0]["marker"] == op["marker"] and op["change"] in after["pending"], "the other command's entry is still there"
+    assert after["soa"]["gaps"] == [], "and the gap is left for a command that holds the lock"
+
+
 def test_an_soa_trial_needs_only_the_runs_dns(world, monkeypatch):
     world.dns()                                                      # no pilot: no bucket, no distribution
     state = mp.load()
