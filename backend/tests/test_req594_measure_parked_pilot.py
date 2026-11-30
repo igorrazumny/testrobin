@@ -1,0 +1,585 @@
+"""REQ-594 clause 6 (the parked measurement plan, revision 4, section 12): the pilot's
+bucket and distribution, make measure-parked ARGS=--pilot, and their removal before the run's DNS.
+
+deploy/aws/measure_parked.py is loaded as it is and loads measure_parked_pilot.py itself. The aws command is the DNS
+suite's account with S3 buckets and CloudFront distributions added, answering as the services do (shapes read live,
+read-only, on 2026-11-30: head-bucket's 404; list-distributions without a caller reference in its items;
+get-distribution-config with its ETag; NoSuchDistribution). The website endpoint's answer and its address are functions.
+"""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+ME, OTHER = "123456789012", "111122223333"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+dns_suite = load("dns_suite", ROOT / "backend" / "tests" / "test_req594_measure_parked_dns.py")
+mp = load("measure_parked", ROOT / "deploy" / "aws" / "measure_parked.py")
+pilot = mp.pilot_part()
+said, PARENT_ID = dns_suite.said, dns_suite.PARENT_ID
+
+
+class Cloud(dns_suite.Account):
+    def __init__(self):
+        super().__init__()
+        self.buckets, self.dists, self.next_dist = {}, {}, 1
+        self.create_bucket = self.create_dist = self.delete_bucket = "ok"     # ok | lost-made | lost | denied
+        self.deploying = 0          # how many more reads a changed distribution says InProgress
+
+    def aws(self, *args):
+        args = [a for a in args if a not in ("--output", "json")]
+        cmd = " ".join(args[:2])
+        after = lambda flag: args[args.index(flag) + 1]   # noqa: E731
+        if not cmd.startswith(("s3api", "cloudfront", "sts")):
+            return super().aws(*args)
+        self.calls.append(list(args))
+        self.before(cmd, args)
+        if cmd in self.fail:
+            return self.fail[cmd]
+        if cmd == "sts get-caller-identity":
+            return 0, json.dumps({"Account": ME}), ""
+        if cmd.startswith("s3api"):
+            name, b = after("--bucket"), self.buckets.get(after("--bucket"))
+            op = "".join(w.capitalize() for w in args[1].split("-"))
+            if cmd == "s3api create-bucket":
+                assert after("--region") == "us-east-2" and after("--create-bucket-configuration") == "LocationConstraint=us-east-2"
+                assert after("--object-ownership") == "BucketOwnerEnforced"
+                if self.create_bucket == "denied":
+                    return said("AccessDenied", op)
+                if self.create_bucket == "lost":
+                    return 1, "", "TimeoutExpired"
+                if b:
+                    return said("BucketAlreadyOwnedByYou", op)
+                self.buckets[name] = {"owner": ME, "block": None}
+                return (1, "", "TimeoutExpired") if self.create_bucket == "lost-made" else (0, json.dumps({"Location": f"http://{name}.s3.amazonaws.com/"}), "")
+            assert after("--expected-bucket-owner") == ME
+            if b is None:
+                return said("404" if cmd == "s3api head-bucket" else "NoSuchBucket", op, "Not Found")
+            if b["owner"] != ME:
+                return said("403" if cmd == "s3api head-bucket" else "AccessDenied", op, "Forbidden")
+            if cmd == "s3api head-bucket":
+                return 0, json.dumps({"BucketRegion": "us-east-2"}), ""
+            if cmd == "s3api put-public-access-block":
+                b["block"] = {k: v == "true" for k, v in (p.split("=") for p in after("--public-access-block-configuration").split(","))}
+                return 0, "", ""
+            if cmd == "s3api get-public-access-block":
+                return 0, json.dumps({"PublicAccessBlockConfiguration": b["block"]}), ""
+            if cmd == "s3api get-bucket-location":
+                return 0, json.dumps({"LocationConstraint": "us-east-2"}), ""
+            if cmd == "s3api delete-bucket":
+                if self.delete_bucket == "denied":
+                    return said("AccessDenied", op)
+                del self.buckets[name]
+                return (1, "", "TimeoutExpired") if self.delete_bucket == "lost-made" else (0, "", "")
+        if cmd == "cloudfront list-distributions":
+            items = [{"Id": i, "Comment": d["config"]["Comment"], "DomainName": d["domain"], "Status": "Deployed", "Enabled": d["config"]["Enabled"]}
+                     for i, d in self.dists.items()]
+            return 0, json.dumps({"DistributionList": {"Items": items} if items else {}}), ""
+        if cmd == "cloudfront create-distribution":
+            config = json.loads(after("--distribution-config"))
+            if self.create_dist == "lost":
+                return 1, "", "TimeoutExpired"
+            if any(d["config"]["CallerReference"] == config["CallerReference"] for d in self.dists.values()):
+                return said("DistributionAlreadyExists", "CreateDistribution")
+            dist = f"E{self.next_dist:013d}"
+            self.next_dist += 1
+            self.dists[dist] = {"config": config, "etag": "E1", "domain": f"d{dist.lower()}.cloudfront.net", "left": self.deploying}
+            return (1, "", "TimeoutExpired") if self.create_dist == "lost-made" else (0, json.dumps({"Distribution": {"Id": dist}, "ETag": "E1"}), "")
+        d = self.dists.get(after("--id"))
+        op = "".join(w.capitalize() for w in args[1].split("-"))
+        if d is None:
+            return said("NoSuchDistribution", op)
+        if cmd == "cloudfront get-distribution-config":
+            return 0, json.dumps({"ETag": d["etag"], "DistributionConfig": d["config"]}), ""
+        if cmd == "cloudfront get-distribution":
+            d["left"] -= 1
+            return 0, json.dumps({"ETag": d["etag"], "Distribution": {"Id": after("--id"), "Status": "InProgress" if d["left"] >= 0 else "Deployed",
+                                                                      "DistributionConfig": d["config"]}}), ""
+        if after("--if-match") != d["etag"]:
+            return said("PreconditionFailed", op)
+        if cmd == "cloudfront update-distribution":
+            d["config"], d["etag"], d["left"] = json.loads(after("--distribution-config")), d["etag"] + "x", self.deploying
+            return 0, json.dumps({"ETag": d["etag"]}), ""
+        if cmd == "cloudfront delete-distribution":
+            if getattr(self, "delete_dist", "ok") == "denied":
+                return said("AccessDenied", op)
+            if d["config"]["Enabled"] or d["left"] >= 0:
+                return said("DistributionNotDisabled", op)
+            del self.dists[after("--id")]
+            return 0, "", ""
+        raise AssertionError(f"a call the stand-in does not know: {cmd}")
+
+    def fetch(self, address, host, path):
+        """S3's website endpoint: it answers by the Host it is given."""
+        code = "NoSuchWebsiteConfiguration" if host in self.buckets else "NoSuchBucket"
+        return 404, "AmazonS3", f"<html><ul>\n<li>Code: {code}</li>\n<li>BucketName: {host}</li>\n<li>RequestId: X</li></ul></html>"
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    cloud, clock = Cloud(), dns_suite.Clock()
+    monkeypatch.setattr(mp.aws_, "aws", cloud.aws)
+    monkeypatch.setattr(mp, "aws_once", cloud.aws)
+    monkeypatch.setenv("MEASURE_PARKED_STATE", str(tmp_path / "run.json"))
+    cloud.path, cloud.wall, cloud.addresses = tmp_path / "run.json", 1_800_000_000.0, ["3.5.133.114", "3.5.128.222"]
+    cloud.state = lambda: json.loads(cloud.path.read_text())
+    cloud.dns = lambda: mp.dns(clock.pause, clock, lambda *a: cloud.ask(*a), lambda *a: cloud.look(*a), lambda: cloud.wall)
+    cloud.pilot = lambda: pilot.pilot(clock.pause, clock, lambda: cloud.wall, lambda name: list(cloud.addresses), lambda *a: cloud.fetch(*a))
+    cloud.remove = lambda: mp.remove(clock.pause, clock, lambda *a: cloud.ask(*a), lambda: cloud.wall)
+    cloud.name = lambda: cloud.state()["routing"]["name"].rstrip(".")
+    return cloud
+
+
+def test_the_pilot_needs_the_runs_dns_first(world):
+    with pytest.raises(mp.Refused, match="the run's DNS is not there yet: make measure-parked ARGS=--dns first"):
+        world.pilot()
+    assert world.calls == []
+
+
+def test_the_pilot_makes_the_bucket_and_the_distribution_each_after_its_receipt(world, capsys):
+    world.dns()
+    seen = {}
+
+    def before(cmd, args):
+        if cmd in ("s3api create-bucket", "cloudfront create-distribution"):
+            seen[cmd] = world.state()
+    world.before = before
+    world.pilot()
+    state, name = world.state(), world.name()
+    assert name == f"origin.m{state['run']}.testrobin.ai" and list(world.buckets) == [name]
+    assert seen["s3api create-bucket"]["bucket"] == {"name": name, "region": "us-east-2", "owner": ME, "delete": None,
+                                                    "creates": [{"sent_at": world.wall, "change": None, "synced": False, "seen": False}]}
+    assert state["bucket"]["creates"][0]["seen"] is True and world.buckets[name]["block"] == pilot.PUBLIC_BLOCK
+    assert state["endpoint"] == {"name": "s3-website.us-east-2.amazonaws.com", "address": "3.5.128.222"}
+    assert state["bucket"]["answer"] == {"status": 404, "code": "NoSuchWebsiteConfiguration", "server": "AmazonS3", "bucket": name}
+    frozen = seen["cloudfront create-distribution"]["distribution"]
+    assert frozen["create"] == {"sent_at": world.wall, "change": None, "synced": False} and "id" not in frozen
+    (dist,) = world.dists
+    config = world.dists[dist]["config"]
+    assert config == frozen["config"] == state["distribution"]["config"], "what was sent is what was written down first"
+    assert config["CallerReference"] == f"testrobin-measure-parked-{state['run']}" and config["Aliases"] == {"Quantity": 0}
+    (origin_,) = config["Origins"]["Items"]
+    assert origin_["DomainName"] == name and origin_["CustomOriginConfig"]["OriginProtocolPolicy"] == "http-only"
+    assert origin_["CustomOriginConfig"]["HTTPPort"] == 80 and (origin_["ConnectionAttempts"], origin_["ConnectionTimeout"]) == (1, 2)
+    assert config["DefaultCacheBehavior"]["CachePolicyId"] == pilot.CACHING_DISABLED and config["Logging"]["Enabled"] is False
+    assert [(e["ErrorCode"], e["ErrorCachingMinTTL"], e["ResponsePagePath"]) for e in config["CustomErrorResponses"]["Items"]] == [
+        (404, 10, ""), (502, 10, ""), (503, 10, ""), (504, 10, "")]
+    assert state["distribution"]["id"] == dist and "DONE: the pilot's bucket and distribution are there" in capsys.readouterr().out
+    calls = len(world.calls)
+    world.addresses = ["198.51.100.1"]                              # the endpoint resolves elsewhere later: the run keeps its address
+    world.pilot()
+    assert world.state()["endpoint"]["address"] == "3.5.128.222"
+    assert not any(c[1] in ("create-bucket", "create-distribution", "update-distribution") for c in world.calls[calls:])
+
+
+def test_a_bucket_create_with_an_unknown_outcome_is_not_sent_again_and_needs_an_attestation(world):
+    world.dns()
+    world.create_bucket = "lost-made"
+    world.pilot()
+    assert world.state()["bucket"]["creates"][0]["seen"] is True and len(world.by("s3api create-bucket")) == 1
+    again = Cloud()
+    world.zones, world.buckets, world.dists, world.calls = again.zones, {}, {}, []
+    world.path.unlink()
+    world.dns()
+    world.create_bucket = "lost"
+    with pytest.raises(mp.Refused, match="after the create the bucket .* is not there; whether the request still takes effect is not known"):
+        world.pilot()
+    world.create_bucket, world.wall = "ok", world.wall + 30 * 24 * 3600
+    with pytest.raises(mp.Refused, match="UNRESOLVED: a create of the bucket .* was sent 2592000 s ago and the bucket is not there"):
+        world.pilot()
+    assert len(world.by("s3api create-bucket")) == 1 and world.dists == {}
+    with pytest.raises(mp.Refused, match="a bucket's create has no change id"):
+        mp.resolve_create("bucket", "/change/C1", who="igor")
+    mp.resolve_create("bucket", reason="the client's debug log shows the request was never written", evidence="scratch/debug.log", who="igor",
+                      wall=lambda: world.wall)
+    attested = world.state()["bucket"]["creates"][0]["attested"]
+    assert attested["bucket"] == world.name() and attested["region"] == "us-east-2" and attested["by"] == "igor"
+    world.pilot()
+    assert len(world.by("s3api create-bucket")) == 2 and len(world.state()["bucket"]["creates"]) == 2
+
+
+def test_a_bucket_this_run_sent_no_create_for_is_neither_adopted_nor_deleted(world):
+    world.dns()
+    world.buckets[world.name()] = {"owner": ME, "block": None}
+    with pytest.raises(mp.Refused, match="is this account's and this run's state holds no create for it; it is not adopted"):
+        world.pilot()
+    assert world.by("s3api create-bucket") == [] and world.dists == {}
+    with pytest.raises(mp.Refused, match="this run sent no create for it, so it was left(.|\n)*The run's DNS was not touched"):
+        world.remove()
+    assert world.name() in world.buckets and world.by("s3api delete-bucket") == [] and world.child() is not None
+
+
+def test_a_bucket_of_another_account_or_an_unreadable_one_is_neither_ours_nor_absent(world):
+    world.dns()
+    world.buckets[world.name()] = {"owner": OTHER, "block": None}
+    with pytest.raises(mp.Refused, match="could not be read as this account's or as absent \\(403\\); what the state holds about it stands"):
+        world.pilot()
+    del world.buckets[world.name()]
+    world.fail["s3api head-bucket"] = (1, "", "TimeoutExpired")
+    with pytest.raises(mp.Refused, match="could not be read as this account's or as absent"):
+        world.pilot()
+    assert world.by("s3api create-bucket") == []
+
+
+def test_an_endpoint_that_does_not_give_the_expected_answer_stops_before_the_distribution(world):
+    world.dns()
+    world.fetch = lambda address, host, path: (404, "AmazonS3", "<li>Code: NoSuchBucket</li><li>BucketName: %s</li>" % host)
+    with pytest.raises(mp.Refused, match="the endpoint does not give the answer the plan expects for this bucket"):
+        world.pilot()
+    world.fetch = lambda address, host, path: (None, None, "TimeoutError")
+    with pytest.raises(mp.Refused, match="does not give the answer"):
+        world.pilot()
+    world.fetch = lambda address, host, path: (200, "nginx", "hello")
+    with pytest.raises(mp.Refused, match="does not give the answer"):
+        world.pilot()
+    assert world.dists == {} and "answer" not in world.state()["bucket"]
+    world.addresses = []
+    del world.fetch
+    state = world.state()
+    del state["endpoint"]
+    world.path.write_text(json.dumps(state))
+    with pytest.raises(mp.Refused, match="did not resolve to an address"):
+        world.pilot()
+
+
+def test_the_distribution_is_recovered_by_its_reference_and_never_made_twice(world):
+    world.dns()
+    world.create_dist = "lost-made"
+    world.pilot()
+    assert len(world.dists) == 1 and world.state()["distribution"]["id"] in world.dists
+    again = Cloud()
+    world.zones, world.buckets, world.dists, world.calls = again.zones, {}, {}, []
+    world.path.unlink()
+    world.dns()
+    world.create_dist = "lost"
+    with pytest.raises(mp.Refused, match="the distribution is not there after the create"):
+        world.pilot()
+    first = world.state()["distribution"]["create"]
+    world.create_dist, world.wall = "ok", world.wall + 60
+    world.pilot()                                                    # the same reference again
+    sent = [json.loads(c[c.index("--distribution-config") + 1])["CallerReference"] for c in world.by("cloudfront create-distribution")]
+    assert len(sent) == 2 and len(set(sent)) == 1 and len(world.dists) == 1
+    create = world.state()["distribution"]["create"]
+    assert create["sent_at"] == first["sent_at"] and create["sent_again_at"] == [first["sent_at"] + 60]
+
+
+def test_a_distribution_with_the_runs_comment_and_another_reference_stops_the_run(world):
+    world.dns()
+    config = pilot.distribution_config(world.state())
+    world.dists["E0000000000099"] = {"config": {**config, "CallerReference": "somebody-else"}, "etag": "E1", "domain": "dx.cloudfront.net", "left": -1}
+    with pytest.raises(mp.Refused, match="carries this run's comment and not its reference and origin; nothing was changed"):
+        world.pilot()
+    assert world.by("cloudfront create-distribution") == []
+
+
+def test_a_distribution_that_is_not_deployed_yet_is_not_confirmed(world, capsys):
+    world.dns()
+    capsys.readouterr()
+    world.deploying = 10 ** 6
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the distribution E0000000000001 does not read Deployed yet"):
+        world.pilot()
+    assert "DONE" not in capsys.readouterr().out
+    world.dists["E0000000000001"]["left"] = -1
+    world.pilot()
+    assert len(world.by("cloudfront create-distribution")) == 1
+
+
+def test_removal_takes_the_distribution_then_the_bucket_then_the_dns(world, capsys):
+    world.dns()
+    world.pilot()
+    name, dist = world.name(), world.state()["distribution"]["id"]
+    world.deploying = 2
+    world.remove()
+    assert world.dists == {} and world.buckets == {} and world.child() is None and world.state()["removed"]
+    order = [" ".join(c[:2]) for c in world.calls if c[1] in ("update-distribution", "delete-distribution", "delete-bucket", "delete-hosted-zone")]
+    assert order == ["cloudfront update-distribution", "cloudfront delete-distribution", "s3api delete-bucket", "route53 delete-hosted-zone"]
+    update, delete = world.by("cloudfront update-distribution")[0], world.by("cloudfront delete-distribution")[0]
+    assert json.loads(update[update.index("--distribution-config") + 1])["Enabled"] is False and update[update.index("--if-match") + 1] == "E1"
+    assert delete[delete.index("--if-match") + 1] == "E1x", "the delete carries the ETag of the disabled configuration"
+    deletes = [i for i, c in enumerate(world.calls) if c[:2] == ["route53", "change-resource-record-sets"] and '"DELETE"' in c[c.index("--change-batch") + 1]]
+    assert deletes and min(deletes) > world.calls.index(world.by("s3api delete-bucket")[0]), "no DNS of the run goes before the bucket"
+    out = capsys.readouterr().out
+    assert f"the distribution {dist} answers NoSuchDistribution" in out and f"deleting the bucket {name}" in out
+    state = world.state()
+    assert state["bucket"]["delete"]["acknowledged"] is True and state["distribution"]["delete"] and state["distribution"]["disable"]
+
+
+def test_the_dns_stays_while_the_distribution_is_not_confirmed_disabled_and_gone(world):
+    world.dns()
+    world.pilot()
+    world.deploying = 10 ** 6
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the distribution E0000000000001 does not read disabled and Deployed yet(.|\n)*"
+                                         "The run's DNS was not touched"):
+        world.remove()
+    assert world.child() is not None and world.by("s3api delete-bucket") == [] and world.by("cloudfront delete-distribution") == []
+    assert not any('"DELETE"' in c[c.index("--change-batch") + 1] for c in world.changes()) and "removed" not in world.state()
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED"):
+        world.remove()
+    assert len(world.by("cloudfront update-distribution")) == 1, "it is already disabled: no second update"
+    with pytest.raises(mp.Refused, match="is removed or being removed"):
+        world.pilot()
+    world.dists["E0000000000001"]["left"] = -1
+    world.remove()
+    assert world.dists == {} and world.buckets == {} and world.state()["removed"]
+
+
+def test_a_distribution_that_could_not_be_deleted_keeps_the_bucket_and_the_dns(world):
+    world.dns()
+    world.pilot()
+    world.delete_dist = "denied"
+    with pytest.raises(mp.Refused, match="the distribution E0000000000001 is still there; again: make measure-parked ARGS=--remove(.|\n)*"
+                                         "The run's DNS was not touched"):
+        world.remove()
+    assert list(world.dists) == ["E0000000000001"] and world.by("s3api delete-bucket") == [] and world.child() is not None
+    assert "removed" not in world.state()
+    world.delete_dist = "ok"
+    world.remove()
+    assert world.dists == {} and world.buckets == {} and world.state()["removed"]
+
+
+def test_a_bucket_that_could_not_be_deleted_keeps_the_dns(world):
+    world.dns()
+    world.pilot()
+    world.delete_bucket = "denied"
+    with pytest.raises(mp.Refused, match="the bucket .*'s delete is not acknowledged \\(AccessDenied\\)(.|\n)*The run's DNS was not touched"):
+        world.remove()
+    assert world.dists == {} and world.child() is not None and "removed" not in world.state()
+    world.delete_bucket = "ok"
+    world.remove()
+    assert world.buckets == {} and world.state()["removed"]
+
+
+def test_removal_settles_an_unknown_distribution_create_by_its_reference(world):
+    world.dns()
+    world.create_dist = "lost"
+    with pytest.raises(mp.Refused):
+        world.pilot()
+    with pytest.raises(mp.Refused, match="UNRESOLVED: the distribution's create was sent and no distribution is there, also after sending the "
+                                         "same reference again"):
+        world.remove()
+    world.create_dist = "ok"
+    world.remove()
+    sent = {json.loads(c[c.index("--distribution-config") + 1])["CallerReference"] for c in world.by("cloudfront create-distribution")}
+    assert len(sent) == 1 and world.dists == {} and world.buckets == {} and world.state()["removed"]
+
+
+def test_status_names_the_pilots_things_and_only_reads(world, capsys):
+    world.dns()
+    world.pilot()
+    calls = len(world.calls)
+    mp.status(lambda *a: world.ask(*a), lambda *a: world.look(*a))
+    out = capsys.readouterr().out
+    assert f"the bucket {world.name()}: ours (1 create(s) sent)" in out and "the origin's recorded answer: 404 NoSuchWebsiteConfiguration at 3.5.128.222" in out
+    assert "the distribution: E0000000000001 at de0000000000001.cloudfront.net: there, Enabled True" in out
+    assert {c[1] for c in world.calls[calls:]} <= {"list-hosted-zones", "list-hosted-zones-by-name", "list-resource-record-sets", "get-hosted-zone",
+                                                   "head-bucket", "get-distribution-config"}
+
+
+def test_the_pilot_file_sends_each_kind_of_change_from_one_place():
+    source = (ROOT / "deploy" / "aws" / "measure_parked_pilot.py").read_text()
+    assert source.count('mp.aws_once("s3api", "create-bucket"') == 1 and 'aws_.aws("s3api", "create-bucket"' not in source
+    for call in ('"cloudfront", "create-distribution"', '"cloudfront", "update-distribution"', '"cloudfront", "delete-distribution"',
+                 '"s3api", "delete-bucket"'):
+        assert source.count(call) == 1, call
+    assert "put-bucket-policy" not in source and "put-object" not in source and "website" not in source.replace("s3-website", "").replace(
+        "website endpoint", "").replace("no website", "").replace("NoSuchWebsiteConfiguration", "")
+
+
+# --- more cases ----------------------------------------------------------------------------------
+
+DRIFTS = {
+    "another error-caching time": lambda c: c["CustomErrorResponses"]["Items"][1].update(ErrorCachingMinTTL=600),
+    "https to the origin": lambda c: c["Origins"]["Items"][0]["CustomOriginConfig"].update(OriginProtocolPolicy="https-only"),
+    "good answers cached": lambda c: c["DefaultCacheBehavior"].update(CachePolicyId="658327ea-f89d-4fab-a63d-7e88639e58f6"),
+    "an alternate name": lambda c: c.update(Aliases={"Quantity": 1, "Items": ["app.testrobin.ai"]}),
+    "one error code fewer": lambda c: c["CustomErrorResponses"].update(Quantity=3, Items=c["CustomErrorResponses"]["Items"][:3]),
+    "logging on": lambda c: c["Logging"].update(Enabled=True, Bucket="x.s3.amazonaws.com"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(DRIFTS))
+def test_the_actual_configuration_is_compared_with_the_frozen_intent_at_every_boundary(world, what):
+    """A repeated --pilot said DONE over a distribution whose configuration was no longer the one written down."""
+    world.dns()
+    world.pilot()
+    dist = world.state()["distribution"]["id"]
+    DRIFTS[what](world.dists[dist]["config"])
+    with pytest.raises(mp.Refused, match=f"the distribution {dist} is not configured as this run wrote down \\(differs at: config\\."):
+        world.pilot()
+    with pytest.raises(mp.Refused, match="is not configured as this run wrote down"):
+        world.remove()
+    assert world.by("cloudfront update-distribution") == [] and world.by("cloudfront delete-distribution") == []
+    assert world.buckets and world.child() is not None and "removed" not in world.state()
+
+
+def test_only_named_harmless_additions_are_no_difference_and_enabled_changes_only_in_removal(world):
+    world.dns()
+    world.pilot()
+    dist = world.state()["distribution"]["id"]
+    config = world.dists[dist]["config"]
+    config["Aliases"]["Items"] = []                                  # an empty list beside a Quantity of 0
+    config["CacheBehaviors"]["Items"] = []
+    config["ViewerCertificate"].update(CertificateSource="cloudfront", SSLSupportMethod="vip", MinimumProtocolVersion="TLSv1")
+    world.pilot()                                                    # still the intent
+    config["Enabled"] = False                                        # somebody disabled it: not what a pilot that is DONE has
+    with pytest.raises(mp.Refused, match="does not read Deployed yet|is not configured as this run wrote down"):
+        world.pilot()
+    assert pilot.drift({"Enabled": 1, "Comment": "x"}, {"Enabled": True, "Comment": "x"}, True) == ["config.Enabled"], "1 is not True"
+    world.remove()                                                   # removal accepts it disabled and goes on
+    assert world.dists == {} and world.state()["removed"]
+
+
+ACTIVE = {
+    "an origin request policy attached": (lambda c: c["DefaultCacheBehavior"].update(OriginRequestPolicyId="216adef6-5c7f-47e4-b989-5492eafa07d3"),
+                                          "config.DefaultCacheBehavior.OriginRequestPolicyId \\(not in the intent\\)"),
+    "Origin Shield switched on": (lambda c: c["Origins"]["Items"][0].update(OriginShield={"Enabled": True, "OriginShieldRegion": "us-east-2"}),
+                                  "config.Origins.Items\\[0\\].OriginShield"),
+    "a second cache behaviour": (lambda c: c.update(CacheBehaviors={"Quantity": 1, "Items": [{"PathPattern": "/probe/*", "TargetOriginId": "measure",
+                                                                                              "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6"}]}),
+                                 "config.CacheBehaviors"),
+    "a function on the default behaviour": (lambda c: c["DefaultCacheBehavior"].update(FunctionAssociations={"Quantity": 1, "Items": [{"EventType": "viewer-request"}]}),
+                                            "config.DefaultCacheBehavior.FunctionAssociations"),
+    "a response headers policy": (lambda c: c["DefaultCacheBehavior"].update(ResponseHeadersPolicyId="67f7725c-6f97-4210-82d7-5512b31e9d03"),
+                                  "ResponseHeadersPolicyId \\(not in the intent\\)"),
+    "a key nobody has heard of yet": (lambda c: c.update(SomeFutureFeature={"Enabled": False}), "config.SomeFutureFeature \\(not in the intent\\)"),
+    "a custom certificate": (lambda c: c["ViewerCertificate"].update(ACMCertificateArn="arn:aws:acm:us-east-1:1:certificate/x"), "ACMCertificateArn"),
+    "a harmless key at another value": (lambda c: c["ViewerCertificate"].update(CertificateSource="acm"), "config.ViewerCertificate.CertificateSource"),
+    "a firewall attached": (lambda c: c.update(WebACLId="arn:aws:wafv2:us-east-1:1:global/webacl/x/y"), "config.WebACLId"),
+    "a non-empty list beside a Quantity of 0": (lambda c: c["Aliases"].update(Items=["app.testrobin.ai"]), "config.Aliases.Items \\(not in the intent\\)"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(ACTIVE))
+def test_a_feature_the_intent_does_not_have_is_a_difference_at_any_value(world, what):
+    """Additions were ignored at any value."""
+    change, where = ACTIVE[what]
+    world.dns()
+    world.pilot()
+    dist = world.state()["distribution"]["id"]
+    change(world.dists[dist]["config"])
+    with pytest.raises(mp.Refused, match=f"is not configured as this run wrote down \\(differs at: .*{where}"):
+        world.pilot()
+    with pytest.raises(mp.Refused, match="is not configured as this run wrote down"):
+        world.remove()
+    assert world.by("cloudfront update-distribution") == [] and world.by("cloudfront delete-distribution") == [] and dist in world.dists
+
+
+def test_the_buckets_delete_needs_its_acknowledgement_on_every_later_command_too(world):
+    """A second --remove took a 404 for gone although no delete had ever been acknowledged."""
+    world.dns()
+    world.pilot()
+    world.delete_bucket = "lost-made"                                # the delete applied; its answer never came
+    with pytest.raises(mp.Refused, match="'s delete is not acknowledged \\(TimeoutExpired\\)(.|\n)*The run's DNS was not touched"):
+        world.remove()
+    assert world.buckets == {} and world.child() is not None and "acknowledged" not in world.state()["bucket"]["delete"]
+    world.delete_bucket = "ok"
+    world.remove()                                                   # the delete again: S3's own NoSuchBucket acknowledges it
+    assert len(world.by("s3api delete-bucket")) == 2 and world.state()["bucket"]["delete"]["acknowledged"] is True
+    assert world.child() is None and world.state()["removed"]
+
+
+def test_a_stale_not_found_after_a_refused_delete_does_not_release_the_dns(world):
+    world.dns()
+    world.pilot()
+    world.delete_bucket = "denied"
+    with pytest.raises(mp.Refused, match="is not acknowledged"):
+        world.remove()
+    world.fail["s3api head-bucket"] = said("404", "HeadBucket", "Not Found")      # a read that says gone while the bucket is there
+    for _ in range(2):
+        with pytest.raises(mp.Refused, match="'s delete is not acknowledged \\(AccessDenied\\)"):
+            world.remove()
+    assert world.buckets and world.child() is not None and "removed" not in world.state()
+    del world.fail["s3api head-bucket"]
+    world.delete_bucket = "ok"
+    world.remove()
+    assert world.buckets == {} and world.state()["removed"]
+
+
+def test_a_create_s3_said_it_made_is_kept_and_cannot_be_attested_away(world):
+    """The positive answer to the create was dropped when the read after it failed."""
+    world.dns()
+    real = world.aws
+    heads = {"n": 0}
+
+    def aws(*args):
+        if args[:2] == ("s3api", "head-bucket"):
+            heads["n"] += 1
+            if heads["n"] == 2:                                      # the read right after the create
+                return 1, "", "TimeoutExpired"
+        return real(*args)
+    mp.aws_.aws = aws
+    with pytest.raises(mp.Refused, match="could not be read as this account's or as absent \\(TimeoutExpired\\); what the state holds about it stands"):
+        world.pilot()
+    mp.aws_.aws = real
+    attempt = world.state()["bucket"]["creates"][0]
+    assert attempt["accepted"] is True and attempt["seen"] is False
+    with pytest.raises(mp.Refused, match="the service already answered that it made this; an attestation that the request cannot take effect is not taken"):
+        mp.resolve_create("bucket", reason="a reason", evidence="its evidence", who="igor")
+    assert "attested" not in world.state()["bucket"]["creates"][0]
+    world.pilot()
+    assert world.state()["bucket"]["creates"][0]["seen"] is True and len(world.by("s3api create-bucket")) == 1
+
+
+def test_a_difference_is_refused_whenever_it_is_read_not_only_at_the_first_look(world):
+    world.dns()
+    world.pilot()
+    dist = world.state()["distribution"]["id"]
+    config = world.dists[dist]["config"]
+    # disabled by somebody and changed: named as a difference at once, not waited for as "not Deployed yet"
+    config["Enabled"] = False
+    DRIFTS["another error-caching time"](config)
+    with pytest.raises(mp.Refused, match="is not configured as this run wrote down \\(differs at: .*config.Enabled"):
+        world.pilot()
+    config["Enabled"] = True
+    config["CustomErrorResponses"]["Items"][1]["ErrorCachingMinTTL"] = 10
+    # a change that appears while the command waits for Deployed
+    world.dists[dist]["left"] = 2
+    world.before = lambda cmd, args: DRIFTS["https to the origin"](config) if cmd == "cloudfront get-distribution" else None
+    with pytest.raises(mp.Refused, match="differs at: config.Origins"):
+        world.pilot()
+    config["Origins"]["Items"][0]["CustomOriginConfig"]["OriginProtocolPolicy"] = "http-only"
+    # a change that appears between the disabled distribution's last check and its delete
+    reads = {"n": 0}
+
+    def before(cmd, args):
+        if cmd == "cloudfront get-distribution-config":
+            reads["n"] += 1
+            if reads["n"] == 3:                                      # the read whose ETag the delete would carry
+                DRIFTS["logging on"](world.dists[dist]["config"])
+    world.before = before
+    with pytest.raises(mp.Refused, match="differs at: config.Logging"):
+        world.remove()
+    assert world.by("cloudfront delete-distribution") == [] and dist in world.dists and world.child() is not None
+
+
+def test_the_intent_names_every_optional_feature_cloudfront_returns_in_its_inactive_form(world):
+    """Read from a real distribution's configuration on 2026-11-30: a new distribution comes back with these keys, so
+    the intent must hold them, or the complete comparison would call CloudFront's own defaults differences."""
+    world.dns()
+    config = pilot.distribution_config(world.state())
+    assert (config["CacheBehaviors"], config["OriginGroups"], config["ContinuousDeploymentPolicyId"], config["Staging"]) == (
+        {"Quantity": 0}, {"Quantity": 0}, "", False)
+    (origin_,) = config["Origins"]["Items"]
+    assert origin_["OriginShield"] == {"Enabled": False} and origin_["OriginAccessControlId"] == ""
+    behaviour = config["DefaultCacheBehavior"]
+    assert behaviour["TrustedSigners"] == behaviour["TrustedKeyGroups"] == {"Enabled": False, "Quantity": 0}
+    assert behaviour["LambdaFunctionAssociations"] == behaviour["FunctionAssociations"] == {"Quantity": 0}
+    assert (behaviour["SmoothStreaming"], behaviour["FieldLevelEncryptionId"], behaviour["GrpcConfig"]) == (False, "", {"Enabled": False})
+    assert "OriginRequestPolicyId" not in behaviour and "ResponseHeadersPolicyId" not in behaviour
+    real_keys = {"Aliases", "CacheBehaviors", "CallerReference", "Comment", "ContinuousDeploymentPolicyId", "CustomErrorResponses",
+                 "DefaultCacheBehavior", "DefaultRootObject", "Enabled", "HttpVersion", "IsIPV6Enabled", "Logging", "OriginGroups", "Origins",
+                 "PriceClass", "Restrictions", "Staging", "ViewerCertificate", "WebACLId"}
+    assert set(config) == real_keys, "every top-level key a real configuration has, and no other"
+    assert pilot.drift({**config, "Enabled": "false"}, config, None) == ["config.Enabled"], "in a removal Enabled may be either, as a truth value"
+    assert pilot.drift({**config, "Enabled": False}, config, None) == [] and pilot.drift({**config, "Enabled": False}, config, True) == ["config.Enabled"]
+

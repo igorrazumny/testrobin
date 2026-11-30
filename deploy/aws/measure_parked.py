@@ -90,6 +90,28 @@ def aws_once(*args):
     return r.returncode, r.stdout, r.stderr
 
 
+class _Here:
+    """This module as an object, whether or not it was registered under a name: its attributes are read at each use."""
+    def __getattr__(self, name):
+        return globals()[name]
+
+
+_PILOT = None
+
+
+def pilot_part():
+    """deploy/aws/measure_parked_pilot.py, loaded when it is first needed and handed this module: the bucket and the
+    distribution of plan section 12."""
+    global _PILOT
+    if _PILOT is None:
+        spec = importlib.util.spec_from_file_location("measure_parked_pilot", HERE / "measure_parked_pilot.py")
+        module = importlib.util.module_from_spec(spec)
+        module.mp = _Here()
+        spec.loader.exec_module(module)
+        _PILOT = module
+    return _PILOT
+
+
 def state_path():
     return Path(os.environ.get("MEASURE_PARKED_STATE") or Path.home() / ".testrobin" / "measure-parked.json")
 
@@ -417,6 +439,8 @@ def status(ask=None, look=None):
     say(f"run {state['run']}, begun {state['began']}{', REMOVED' if state.get('removed') else ''}; state file {state_path()}")
     for change, what in sorted((state.get("pending") or {}).items()):
         say(f"a change this run knows as not yet INSYNC: {change} ({what})")
+    for line in pilot_part().status_lines(state):
+        say(line)
     for key, entry in sorted((state.get("sets") or {}).items()):
         for n, attempt in enumerate(entry["creates"], 1):
             if not attempt.get("seen"):
@@ -471,6 +495,10 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
     save(state)
     z, left = state["zone"], []
     settle_pending(state, pause, clock)
+    if not pilot_part().remove_pilot(state, left, pause, clock, wall):
+        # The distribution and the bucket go first (plan section 12): the run's DNS stays while either may still use it.
+        raise Refused("STILL THERE OR NOT CONFIRMED:\n" + "\n".join(left) + "\nThe run's DNS was not touched. Run "
+                      "make measure-parked ARGS=--remove again; it repeats nothing that is done")
     held = find_zone(z["name"], z["reference"])      # by name and this run's reference; None when it is not there
     if not held and not z.get("id") and z.get("create"):
         # A create of the zone was sent and no zone is there. The same reference again makes the outcome definite:
@@ -575,10 +603,10 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
     state = load()
     if state is None:
         raise Refused(f"no run: no state file at {state_path()}")
-    entry = (state.get("sets") or {}).get(key)
+    entry = state.get("bucket") if key == "bucket" else (state.get("sets") or {}).get(key)
     waiting = open_create(entry) if entry else None
     at = datetime.datetime.fromtimestamp(wall(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    event = {"at": at, "by": who or getpass.getuser(), "record": key, "attempt": waiting["marker"] if waiting else None,
+    event = {"at": at, "by": who or getpass.getuser(), "record": key, "attempt": waiting.get("marker") if waiting else None,
              "given": {"change": change} if change is not None else {"reason": reason, "evidence": evidence}}
 
     def journal(outcome, refuse=True):
@@ -589,6 +617,8 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
     if not waiting:
         journal(f"no create of the {key} record is unresolved")
     if change is not None:
+        if key == "bucket":
+            journal("a bucket's create has no change id; only an attestation with reason and evidence can be written down")
         if not origin.CHANGE_ID.fullmatch(change):
             journal("a change id has the form /change/<letters and digits>")
         if waiting.get("change") and waiting["change"] != change:
@@ -608,26 +638,30 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
         return
     if waiting.get("change"):
         journal(f"Route 53 is known to have accepted this attempt as {waiting['change']}; GetChange decides it, not a word")
+    if waiting.get("accepted"):
+        journal("the service already answered that it made this; an attestation that the request cannot take effect is not taken")
     if not (isinstance(reason, str) and reason.strip() and isinstance(evidence, str) and evidence.strip()):
         journal("an attestation needs a reason and a reference to its evidence")
     waiting["attested"] = {"by": event["by"], "at": at, "reason": reason.strip(), "evidence": evidence.strip(),
-                           "that": "this one request cannot take effect", "zone": entry["zone"], "action": "CREATE", "set": entry["set"]}
+                           "that": "this one request cannot take effect", "action": "CREATE",
+                           **({"bucket": entry["name"], "region": entry["region"]} if key == "bucket"
+                              else {"zone": entry["zone"], "set": entry["set"]})}
     journal("attested by the operator", refuse=False)
-    say(f"written down: {event['by']} attests at {at} that the create of the {key} record ({waiting['marker']}, "
+    say(f"written down: {event['by']} attests at {at} that the create of the {key} ({waiting.get('marker') or entry.get('name')}, "
         f"{sent_ago(waiting, wall)}) cannot take effect. This is an attestation, not a reading: time passed, an empty "
         "listing or a missing CloudTrail event are no reason for it")
 
 
 def main(argv):
-    modes = {("--dns",): dns, ("--status",): status, ("--remove",): remove}
+    modes = {("--dns",): dns, ("--status",): status, ("--remove",): remove, ("--pilot",): lambda: pilot_part().pilot()}
     run = modes.get(tuple(argv))
-    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS:
+    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("bucket",):
         if len(argv) == 3 and argv[2] != "--attest":
             run = lambda: resolve_create(argv[1], change=argv[2])   # noqa: E731
         elif len(argv) == 5 and argv[2] == "--attest":
             run = lambda: resolve_create(argv[1], reason=argv[3], evidence=argv[4])   # noqa: E731
     if run is None:
-        print("usage: measure_parked.py --dns|--status|--remove|--resolve delegation|routing (<change id> | --attest <reason> <evidence>)",
+        print("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|bucket (<change id> | --attest <reason> <evidence>)",
               file=sys.stderr)
         return 2
     try:
