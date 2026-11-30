@@ -176,7 +176,12 @@ def record_answer(state, get=fetch):
 def distribution_config(state):
     name = state["routing"]["name"].rstrip(".")
     errors = [{"ErrorCode": code, "ResponsePagePath": "", "ResponseCode": "", "ErrorCachingMinTTL": ERROR_TTL} for code in ERROR_CODES]
+    nothing, nobody = {"Quantity": 0}, {"Enabled": False, "Quantity": 0}
+    # The whole intent, with every optional feature CloudFront returns named in its inactive form (read from a real
+    # configuration on 2026-11-30), so that the actual configuration is compared completely: a feature that is on, a
+    # policy that was attached or a second behaviour is a difference, not an addition.
     return {
+        "CacheBehaviors": dict(nothing), "OriginGroups": dict(nothing), "ContinuousDeploymentPolicyId": "", "Staging": False,
         "CallerReference": f"testrobin-measure-parked-{state['run']}",
         "Comment": f"REQ-594 measure-parked {state['run']}: disposable", "Enabled": True, "PriceClass": "PriceClass_100",
         "Aliases": {"Quantity": 0}, "DefaultRootObject": "", "HttpVersion": "http2", "IsIPV6Enabled": True, "WebACLId": "",
@@ -185,9 +190,13 @@ def distribution_config(state):
             "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "http-only",
                                    "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]},
                                    "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5},
-            "ConnectionAttempts": CONNECTION_ATTEMPTS, "ConnectionTimeout": CONNECTION_TIMEOUT}]},
+            "ConnectionAttempts": CONNECTION_ATTEMPTS, "ConnectionTimeout": CONNECTION_TIMEOUT,
+            "OriginShield": {"Enabled": False}, "OriginAccessControlId": ""}]},
         "DefaultCacheBehavior": {"TargetOriginId": "measure", "ViewerProtocolPolicy": "allow-all", "Compress": False,
-                                 "CachePolicyId": CACHING_DISABLED,
+                                 "CachePolicyId": CACHING_DISABLED, "SmoothStreaming": False, "FieldLevelEncryptionId": "",
+                                 "TrustedSigners": dict(nobody), "TrustedKeyGroups": dict(nobody),
+                                 "LambdaFunctionAssociations": dict(nothing), "FunctionAssociations": dict(nothing),
+                                 "GrpcConfig": {"Enabled": False},
                                  "AllowedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"],
                                                     "CachedMethods": {"Quantity": 2, "Items": ["GET", "HEAD"]}}},
         "CustomErrorResponses": {"Quantity": len(errors), "Items": errors},
@@ -213,14 +222,29 @@ def read_config(dist):
     return config, etag
 
 
+# The only keys the actual configuration may hold beyond the intent, each with the values that change nothing here:
+# what CloudFront reports about its own default certificate, which this pilot's plain-HTTP origin never meets.
+HARMLESS = {"config.ViewerCertificate.CertificateSource": ("cloudfront",),
+            "config.ViewerCertificate.SSLSupportMethod": ("vip", "sni-only"),
+            "config.ViewerCertificate.MinimumProtocolVersion": ("TLSv1", "TLSv1.2_2021")}
+
+
 def differences(actual, wanted, path="config"):
-    """Where the distribution's actual configuration is not what this run wrote down: every key the intent names must
-    hold the intended value, a list must have the same length and members in the same order; keys CloudFront adds by
-    itself (its defaults) are not differences. A list of paths, empty when it is the intent."""
+    """Where the distribution's actual configuration is not what this run wrote down, as a list of paths (empty: it is
+    the intent). The comparison is complete: every key the intent names must hold the intended value and type, a list
+    the same members in the same order, and a key the intent does not name is a difference too, at any value, unless
+    it is an empty Items list beside a Quantity of 0 or one of HARMLESS at one of its listed values (An attached origin request policy, Origin Shield switched on and a second cache behaviour
+    all passed as additions)."""
     if isinstance(wanted, dict):
         if not isinstance(actual, dict):
             return [path]
-        return [d for key in sorted(wanted) for d in differences(actual.get(key), wanted[key], f"{path}.{key}")]
+        found = [d for key in sorted(wanted) for d in differences(actual.get(key), wanted[key], f"{path}.{key}")]
+        for key in sorted(set(actual) - set(wanted)):
+            where = re.sub(r"\[[0-9]+\]", "[]", f"{path}.{key}")
+            empty_items = key == "Items" and actual[key] == [] and wanted.get("Quantity") == 0
+            if not empty_items and actual[key] not in HARMLESS.get(where, ()):
+                found.append(f"{path}.{key} (not in the intent)")
+        return found
     if isinstance(wanted, list):
         if not isinstance(actual, list) or len(actual) != len(wanted):
             return [path]
@@ -231,8 +255,8 @@ def differences(actual, wanted, path="config"):
 def drift(config, wanted, enabled=None):
     """The differences from the frozen intent, with Enabled as the phase wants it (None: either, during a removal)."""
     intent = dict(wanted)
-    if enabled is None:
-        intent.pop("Enabled")
+    if enabled is None:         # either, as long as it is one of the two
+        intent["Enabled"] = config.get("Enabled") if isinstance(config.get("Enabled"), bool) else True
     else:
         intent["Enabled"] = enabled
     return differences(config, intent)

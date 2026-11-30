@@ -422,14 +422,14 @@ def test_the_actual_configuration_is_compared_with_the_frozen_intent_at_every_bo
     assert world.buckets and world.child() is not None and "removed" not in world.state()
 
 
-def test_what_cloudfront_adds_by_itself_is_no_difference_and_enabled_changes_only_in_removal(world):
+def test_only_named_harmless_additions_are_no_difference_and_enabled_changes_only_in_removal(world):
     world.dns()
     world.pilot()
     dist = world.state()["distribution"]["id"]
     config = world.dists[dist]["config"]
-    config.update(ContinuousDeploymentPolicyId="", Staging=False, OriginGroups={"Quantity": 0}, CacheBehaviors={"Quantity": 0})
-    config["Origins"]["Items"][0].update(OriginShield={"Enabled": False}, OriginAccessControlId="")
-    config["DefaultCacheBehavior"].update(SmoothStreaming=False, FieldLevelEncryptionId="", TrustedSigners={"Enabled": False, "Quantity": 0})
+    config["Aliases"]["Items"] = []                                  # an empty list beside a Quantity of 0
+    config["CacheBehaviors"]["Items"] = []
+    config["ViewerCertificate"].update(CertificateSource="cloudfront", SSLSupportMethod="vip", MinimumProtocolVersion="TLSv1")
     world.pilot()                                                    # still the intent
     config["Enabled"] = False                                        # somebody disabled it: not what a pilot that is DONE has
     with pytest.raises(mp.Refused, match="does not read Deployed yet|is not configured as this run wrote down"):
@@ -437,6 +437,41 @@ def test_what_cloudfront_adds_by_itself_is_no_difference_and_enabled_changes_onl
     assert pilot.drift({"Enabled": 1, "Comment": "x"}, {"Enabled": True, "Comment": "x"}, True) == ["config.Enabled"], "1 is not True"
     world.remove()                                                   # removal accepts it disabled and goes on
     assert world.dists == {} and world.state()["removed"]
+
+
+ACTIVE = {
+    "an origin request policy attached": (lambda c: c["DefaultCacheBehavior"].update(OriginRequestPolicyId="216adef6-5c7f-47e4-b989-5492eafa07d3"),
+                                          "config.DefaultCacheBehavior.OriginRequestPolicyId \\(not in the intent\\)"),
+    "Origin Shield switched on": (lambda c: c["Origins"]["Items"][0].update(OriginShield={"Enabled": True, "OriginShieldRegion": "us-east-2"}),
+                                  "config.Origins.Items\\[0\\].OriginShield"),
+    "a second cache behaviour": (lambda c: c.update(CacheBehaviors={"Quantity": 1, "Items": [{"PathPattern": "/probe/*", "TargetOriginId": "measure",
+                                                                                              "CachePolicyId": "658327ea-f89d-4fab-a63d-7e88639e58f6"}]}),
+                                 "config.CacheBehaviors"),
+    "a function on the default behaviour": (lambda c: c["DefaultCacheBehavior"].update(FunctionAssociations={"Quantity": 1, "Items": [{"EventType": "viewer-request"}]}),
+                                            "config.DefaultCacheBehavior.FunctionAssociations"),
+    "a response headers policy": (lambda c: c["DefaultCacheBehavior"].update(ResponseHeadersPolicyId="67f7725c-6f97-4210-82d7-5512b31e9d03"),
+                                  "ResponseHeadersPolicyId \\(not in the intent\\)"),
+    "a key nobody has heard of yet": (lambda c: c.update(SomeFutureFeature={"Enabled": False}), "config.SomeFutureFeature \\(not in the intent\\)"),
+    "a custom certificate": (lambda c: c["ViewerCertificate"].update(ACMCertificateArn="arn:aws:acm:us-east-1:1:certificate/x"), "ACMCertificateArn"),
+    "a harmless key at another value": (lambda c: c["ViewerCertificate"].update(CertificateSource="acm"), "config.ViewerCertificate.CertificateSource"),
+    "a firewall attached": (lambda c: c.update(WebACLId="arn:aws:wafv2:us-east-1:1:global/webacl/x/y"), "config.WebACLId"),
+    "a non-empty list beside a Quantity of 0": (lambda c: c["Aliases"].update(Items=["app.testrobin.ai"]), "config.Aliases.Items \\(not in the intent\\)"),
+}
+
+
+@pytest.mark.parametrize("what", sorted(ACTIVE))
+def test_a_feature_the_intent_does_not_have_is_a_difference_at_any_value(world, what):
+    """Additions were ignored at any value."""
+    change, where = ACTIVE[what]
+    world.dns()
+    world.pilot()
+    dist = world.state()["distribution"]["id"]
+    change(world.dists[dist]["config"])
+    with pytest.raises(mp.Refused, match=f"is not configured as this run wrote down \\(differs at: .*{where}"):
+        world.pilot()
+    with pytest.raises(mp.Refused, match="is not configured as this run wrote down"):
+        world.remove()
+    assert world.by("cloudfront update-distribution") == [] and world.by("cloudfront delete-distribution") == [] and dist in world.dists
 
 
 def test_the_buckets_delete_needs_its_acknowledgement_on_every_later_command_too(world):
@@ -525,4 +560,26 @@ def test_a_difference_is_refused_whenever_it_is_read_not_only_at_the_first_look(
     with pytest.raises(mp.Refused, match="differs at: config.Logging"):
         world.remove()
     assert world.by("cloudfront delete-distribution") == [] and dist in world.dists and world.child() is not None
+
+
+def test_the_intent_names_every_optional_feature_cloudfront_returns_in_its_inactive_form(world):
+    """Read from a real distribution's configuration on 2026-11-30: a new distribution comes back with these keys, so
+    the intent must hold them, or the complete comparison would call CloudFront's own defaults differences."""
+    world.dns()
+    config = pilot.distribution_config(world.state())
+    assert (config["CacheBehaviors"], config["OriginGroups"], config["ContinuousDeploymentPolicyId"], config["Staging"]) == (
+        {"Quantity": 0}, {"Quantity": 0}, "", False)
+    (origin_,) = config["Origins"]["Items"]
+    assert origin_["OriginShield"] == {"Enabled": False} and origin_["OriginAccessControlId"] == ""
+    behaviour = config["DefaultCacheBehavior"]
+    assert behaviour["TrustedSigners"] == behaviour["TrustedKeyGroups"] == {"Enabled": False, "Quantity": 0}
+    assert behaviour["LambdaFunctionAssociations"] == behaviour["FunctionAssociations"] == {"Quantity": 0}
+    assert (behaviour["SmoothStreaming"], behaviour["FieldLevelEncryptionId"], behaviour["GrpcConfig"]) == (False, "", {"Enabled": False})
+    assert "OriginRequestPolicyId" not in behaviour and "ResponseHeadersPolicyId" not in behaviour
+    real_keys = {"Aliases", "CacheBehaviors", "CallerReference", "Comment", "ContinuousDeploymentPolicyId", "CustomErrorResponses",
+                 "DefaultCacheBehavior", "DefaultRootObject", "Enabled", "HttpVersion", "IsIPV6Enabled", "Logging", "OriginGroups", "Origins",
+                 "PriceClass", "Restrictions", "Staging", "ViewerCertificate", "WebACLId"}
+    assert set(config) == real_keys, "every top-level key a real configuration has, and no other"
+    assert pilot.drift({**config, "Enabled": "false"}, config, None) == ["config.Enabled"], "in a removal Enabled may be either, as a truth value"
+    assert pilot.drift({**config, "Enabled": False}, config, None) == [] and pilot.drift({**config, "Enabled": False}, config, True) == ["config.Enabled"]
 
