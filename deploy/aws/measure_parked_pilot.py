@@ -422,13 +422,18 @@ def send_address(state, action, trial, wall):
     start = {"CREATE": "absent", "DELETE": "present"}[action]
     if address_state(state) != start:
         raise Refused(f"the address is not {start}, so a {action} of it is not sent")
-    applied = [a for a in entry["creates"] if a.get("seen") or a.get("synced")]
-    spent = [a for a in entry["deletes"] if not a.get("attested")]
-    if action == "DELETE" and len(applied) <= len(spent):
-        # The receipt is a create of this run that applied and that no delete of this run has used up. An address that
-        # is there after this run's own delete of it, or after a create that never applied, is not this run's to delete.
-        raise Refused("the address is at the name and this run's state holds no create of it that applied; it is not deleted")
-    op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial, "propagation": True, "confirmed": False}
+    # The receipt for a DELETE is this run's LATEST change of the address, by the order in which they were sent, being a
+    # create that applied. Every earlier create stays in the state as evidence and gives no
+    # right to delete: an address that is there after this run's own delete, after a create that never applied, or after
+    # somebody else removed and remade it, is not this run's. A change attested as never having taken effect is no change.
+    done = sorted((a for a in entry["creates"] + entry["deletes"] if not a.get("attested")), key=lambda a: a["seq"])
+    latest = done[-1] if done else None
+    if action == "DELETE" and not (latest is not None and latest in entry["creates"] and (latest.get("seen") or latest.get("synced"))):
+        raise Refused("the address is at the name and this run's latest change of it is not a create that applied; it is not deleted")
+    op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial, "propagation": True, "confirmed": False,
+          "seq": len(entry["creates"]) + len(entry["deletes"]) + 1}          # nothing is ever taken out, so this only grows
+    if action == "DELETE":
+        op["of"] = latest["marker"]                                          # the one create this delete removes
     entry["creates" if action == "CREATE" else "deletes"].append(op)     # sent, outcome unknown: on disk before the request
     mp.save(state)
     mp.change_exact(state, op, entry["zone"], action, entry["set"], beside=[routing_set(state)], settle=False)

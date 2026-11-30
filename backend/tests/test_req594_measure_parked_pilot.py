@@ -747,7 +747,7 @@ def test_an_address_this_run_has_no_applied_create_for_is_not_deleted(world):
     state = reload(world)
     pilot.address_entry(state)
     world.zones[state["zone"]["id"]]["sets"].append(dns_suite.rr(state["routing"]["name"], "A", ["3.5.128.222"]))
-    with pytest.raises(mp.Refused, match="the address is at the name and this run's state holds no create of it that applied; it is not deleted"):
+    with pytest.raises(mp.Refused, match="this run's latest change of it is not a create that applied; it is not deleted"):
         world.remove()
     assert world.buckets and world.child() is not None and "removed" not in world.state()
 
@@ -922,7 +922,7 @@ def test_the_address_stage_is_read_again_on_every_command_that_may_release_the_b
     extra = dns_suite.rr(state["routing"]["name"], "A", [state["endpoint"]["address"]])
     world.zones[state["zone"]["id"]]["sets"].append(extra)
     deletes = len(world.by("s3api delete-bucket"))
-    wanted = ("this run's state holds no create of it that applied; it is not deleted" if sent
+    wanted = ("this run's latest change of it is not a create that applied; it is not deleted" if sent
               else "holds more than its routing record and this run sent no change of an address")
     for _ in range(2):
         with pytest.raises(mp.Refused, match=wanted):
@@ -932,6 +932,53 @@ def test_the_address_stage_is_read_again_on_every_command_that_may_release_the_b
     world.zones[state["zone"]["id"]]["sets"].remove(extra)
     world.remove()
     assert world.buckets == {} and world.state()["pilot_removed"] is True and world.state()["removed"]
+
+
+def test_an_earlier_create_is_evidence_and_no_right_to_delete_a_later_address(world):
+    """Create, removed by somebody else, create again, delete, and then an address somebody
+    else put there. Two creates applied and one delete was sent; the latest change is the delete."""
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    sets = world.zones[state["zone"]["id"]]["sets"]
+    address = dns_suite.rr(state["routing"]["name"], "A", [state["endpoint"]["address"]])
+
+    def change(action, trial):
+        op = pilot.send_address(state, action, trial, lambda: world.wall)
+        assert pilot.settle_address(state, op, action, clock.pause, clock, ask) is True
+        return op
+    first = change("CREATE", "t1")
+    sets.remove(address)                                             # somebody else deletes it; the journal does not change
+    second = change("CREATE", "t2")
+    gone = change("DELETE", "t3")
+    assert [first["seq"], second["seq"], gone["seq"]] == [1, 2, 3] and gone["of"] == second["marker"]
+    assert len({first["sent_at"], second["sent_at"], gone["sent_at"]}) == 1, "the order is not taken from the wall time"
+    sets.append(address)                                             # somebody else puts an address there
+    changes = len(address_changes(world, state))
+    with pytest.raises(mp.Refused, match="this run's latest change of it is not a create that applied; it is not deleted"):
+        pilot.send_address(state, "DELETE", "t4", lambda: world.wall)
+    for _ in range(2):
+        with pytest.raises(mp.Refused, match="this run's latest change of it is not a create that applied"):
+            world.remove()
+        assert world.buckets and world.by("s3api delete-bucket") == [] and address in sets and "removed" not in world.state()
+    assert len(address_changes(world, state)) == changes, "no delete was sent for it"
+    assert len(world.state()["sets"]["address"]["creates"]) == 2, "every receipt is kept"
+
+
+def test_a_delete_attested_as_never_sent_does_not_use_up_the_create(world):
+    ready(world)
+    state, clock, ask = reload(world), dns_suite.Clock(), lambda *a: world.ask(*a)
+    op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
+    assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, ask) is True
+    world.change = "lost"                                            # the delete's answer never comes and nothing is applied
+    lost = pilot.send_address(state, "DELETE", "t2", lambda: world.wall)
+    world.change = "ok"
+    assert pilot.settle_address(state, lost, "DELETE", clock.pause, clock, ask) is False
+    mp.resolve_create("address", reason="the request never left this machine", evidence="scratch/debug.log", who="igor", wall=lambda: world.wall)
+    assert world.state()["sets"]["address"]["deletes"][0]["attested"]["action"] == "DELETE"
+    world.remove()                                                   # the create is still the latest change: its address is deleted
+    entry = world.state()["sets"]["address"]
+    assert world.buckets == {} and world.state()["removed"] and [d["seq"] for d in entry["deletes"]] == [2, 3]
+    assert entry["deletes"][1]["of"] == entry["creates"][0]["marker"] and entry["deletes"][1]["confirmed"] is True
 
 
 def test_a_run_with_dns_only_is_removed_without_reading_for_an_address(world):
