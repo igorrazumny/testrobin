@@ -407,10 +407,10 @@ def address_state(state):
                   f"{mp.origin.described(sets) or '  nothing'}\nnothing was changed")
 
 
-def send_address(state, action, trial, wall):
-    """One CREATE or DELETE of the address, sent and journalled and not waited for: the trial observes while it takes
-    effect, and settle_address() reads what holds. Refused while an earlier change of the address is unresolved or any
-    change of this run is still pending, and when the name is not in the state the change starts from."""
+def prepare_address(state, action, trial, wall):
+    """The journal entry of one CREATE or DELETE of the address, saved before anything is sent, and returned. Refused
+    while an earlier change of the address is unresolved or any change of this run is still pending, and when the name
+    is not in the state the change starts from."""
     entry = address_entry(state)
     waiting = mp.open_op(entry)
     if waiting:
@@ -424,9 +424,12 @@ def send_address(state, action, trial, wall):
         raise Refused(f"the address is not {start}, so a {action} of it is not sent")
     # The receipt for a DELETE is this run's LATEST change of the address, by the order in which they were sent, being a
     # create that applied. Every earlier create stays in the state as evidence and gives no
-    # right to delete: an address that is there after this run's own delete, after a create that never applied, or after
-    # somebody else removed and remade it, is not this run's. A change attested as never having taken effect is no change.
-    done = sorted((a for a in entry["creates"] + entry["deletes"] if not a.get("attested")), key=lambda a: a["seq"])
+    # right to delete: an address that is there after this run's own delete, or after a create that never applied, is
+    # not this run's. A change attested as never having taken effect is no change. The limit: while
+    # the latest effective change is this run's applied create, an address of exactly the recorded value that somebody
+    # else removed and remade cannot be told from this run's own by these reads, and is deleted. Accepted for the run's
+    # own disposable zone; it is no proof of exclusive ownership.
+    done = sorted((a for a in entry["creates"] + entry["deletes"] if not a.get("attested") and not a.get("never_sent")), key=lambda a: a["seq"])
     latest = done[-1] if done else None
     if action == "DELETE" and not (latest is not None and latest in entry["creates"] and (latest.get("seen") or latest.get("synced"))):
         raise Refused("the address is at the name and this run's latest change of it is not a create that applied; it is not deleted")
@@ -436,6 +439,14 @@ def send_address(state, action, trial, wall):
         op["of"] = latest["marker"]                                          # the one create this delete removes
     entry["creates" if action == "CREATE" else "deletes"].append(op)     # sent, outcome unknown: on disk before the request
     mp.save(state)
+    return op
+
+
+def send_address(state, action, trial, wall):
+    """One CREATE or DELETE of the address, journalled, sent and not waited for; settle_address() reads what holds.
+    (A trial journals with prepare_address() and sends the request itself, to observe while the answer is outstanding.)"""
+    op = prepare_address(state, action, trial, wall)
+    entry = address_entry(state)
     mp.change_exact(state, op, entry["zone"], action, entry["set"], beside=[routing_set(state)], settle=False)
     return op
 
@@ -531,8 +542,10 @@ def status_lines(state):
             now = address_state(state)
         except Refused as exc:
             now = str(exc).splitlines()[0]
-        lines.append(f"the address {entry['set']['ResourceRecords'][0]['Value']}: {now} ({len(entry['creates'])} create(s) and "
-                     f"{len(entry['deletes'])} delete(s) sent)")
+        sent = [len([a for a in entry[k] if not a.get("never_sent")]) for k in ("creates", "deletes")]
+        unsent = len(entry["creates"]) + len(entry["deletes"]) - sum(sent)
+        lines.append(f"the address {entry['set']['ResourceRecords'][0]['Value']}: {now} ({sent[0]} create(s) and {sent[1]} delete(s) sent"
+                     + (f"; {unsent} journalled and never sent" if unsent else "") + ")")
     return lines
 
 

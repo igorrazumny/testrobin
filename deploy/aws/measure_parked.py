@@ -86,7 +86,8 @@ def aws_once(*args):
     whose outcome the state does not hold."""
     env = {**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_RETRY_MODE": "standard"}
     try:
-        r = subprocess.run(["aws", *args, "--region", aws_.REGION], capture_output=True, text=True, timeout=120, env=env)
+        r = subprocess.run(["aws", *args, "--region", aws_.REGION], capture_output=True, text=True, timeout=120, env=env,
+                           pass_fds=lock_fds())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, "", type(exc).__name__
     return r.returncode, r.stdout, r.stderr
@@ -118,18 +119,35 @@ def pilot_part():
 def locked():
     """The one lock every changing command holds for its whole run (plan section 13): held by the operating system on
     a file beside the state, so it ends with the process whatever happens, and a second command is refused, not queued.
-    A removal can therefore never overlap a running trial."""
+    A removal can therefore never overlap a running trial.
+    The lock also goes with every child that could outlive this process (a probe's curl, a change's aws request): they
+    are started holding the same open file (lock_fds()), and the operating system keeps the lock until the last holder
+    has ended. So when this process is killed, the next command is refused for as long as such a child still runs: no
+    time written down beforehand is taken for the child's end (Starting a process has no time
+    bound of its own). For the same reason the lock is never released by hand here, only by closing this process's own
+    handle: an explicit unlock would take it away from a child that still holds it."""
+    global _LOCK_FD
     path = state_path().with_name(state_path().name + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Refused(f"another measure-parked command is running (the lock {path} is held); nothing was changed")
+            raise Refused(f"another measure-parked command is running, or a probe or request of a command that was killed has not "
+                          f"ended yet (the lock {path} is held); nothing was changed")
+        _LOCK_FD = handle.fileno()
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            _LOCK_FD = None
+
+
+_LOCK_FD = None
+
+
+def lock_fds():
+    """The command's lock, as the file descriptors a child is started with; none when no command holds it (the tests)."""
+    return (_LOCK_FD,) if _LOCK_FD is not None else ()
 
 
 def state_path():
@@ -174,6 +192,22 @@ def begin():
              "zone": {"name": f"m{run}.{PARENT}", "reference": f"testrobin-measure-parked-{run}"}}
     save(state)
     return state
+
+
+_TRIALS = None
+
+
+def trials_part():
+    """deploy/aws/measure_parked_trials.py, loaded when it is first needed and handed this module: the trials of plan
+    sections 13 and 14."""
+    global _TRIALS
+    if _TRIALS is None:
+        spec = importlib.util.spec_from_file_location("measure_parked_trials", HERE / "measure_parked_trials.py")
+        module = importlib.util.module_from_spec(spec)
+        module.mp = _Here()
+        spec.loader.exec_module(module)
+        _TRIALS = module
+    return _TRIALS
 
 
 # --- the run's own zone ------------------------------------------------------------------------------------------------
@@ -304,6 +338,25 @@ def name_holds(sets, action, wanted_set, beside=None):
     return len(sets) == len(wanted) and all(w in sets for w in wanted)
 
 
+def batch_args(op, zone, changes):
+    """The one request of a record change, as the arguments of aws_once: one batch of (action, record set) pairs with
+    the operation's marker as its comment."""
+    batch = json.dumps({"Comment": op["marker"], "Changes": [{"Action": a, "ResourceRecordSet": s} for a, s in changes]})
+    return ("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch, "--output", "json")
+
+
+def take_answer(state, op, answer, what, name):
+    """The request's answer into its operation: the change id when Route 53 gave one (kept and pending at once), or
+    the plain statement that the answer settles nothing. Returns the id or None."""
+    rc, out, err = answer
+    accepted = keep_change(state, op, out if rc == 0 else "", what)
+    if not accepted:
+        save(state)
+        say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
+            f"{name} is read to see what holds")
+    return accepted
+
+
 def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=time.monotonic, beside=None, settle=True):
     """One batch with one CREATE or DELETE of exactly that record set. `op` is the operation's own entry in the state:
     it was saved as sent before this call; the change's id is saved into it and into `pending` as soon as Route 53
@@ -311,14 +364,7 @@ def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=ti
     name that decides (name_holds); Refused when it does not hold. With `settle` off the request is only sent and
     journalled, for a trial that observes while the change takes effect, and settle_change() is called later."""
     name = wanted_set["Name"]
-    batch = json.dumps({"Comment": op["marker"], "Changes": [{"Action": action, "ResourceRecordSet": wanted_set}]})
-    rc, out, err = aws_once("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch,
-                            "--output", "json")
-    accepted = keep_change(state, op, out if rc == 0 else "", f"{action} {wanted_set['Type']} at {name}")
-    if not accepted:
-        save(state)
-        say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
-            f"{name} is read to see what holds")
+    accepted = take_answer(state, op, aws_once(*batch_args(op, zone, [(action, wanted_set)])), f"{action} {wanted_set['Type']} at {name}", name)
     if not settle:
         return accepted
     if accepted:
@@ -363,7 +409,7 @@ def open_op(entry):
         # A change whose propagation matters to what comes next (the trials' address) is settled only when it is
         # confirmed: INSYNC for its own change id, or every name server of the run's zone giving the state it wants.
         # Having read as applied in Route 53's listing, which shows pending changes too, is not that.
-        if a.get("attested"):
+        if a.get("attested") or a.get("never_sent"):    # attested by the operator, or never started by the trial that journalled it
             return True
         return bool(a.get("confirmed")) if a.get("propagation") else bool(a.get("seen") or a.get("synced"))
     waiting = [a for a in list(entry["creates"]) + list(entry.get("deletes") or []) if not settled(a)]
@@ -499,11 +545,14 @@ def status(ask=None, look=None):
     say(f"run {state['run']}, begun {state['began']}{', REMOVED' if state.get('removed') else ''}; state file {state_path()}")
     for change, what in sorted((state.get("pending") or {}).items()):
         say(f"a change this run knows as not yet INSYNC: {change} ({what})")
-    for line in pilot_part().status_lines(state):
+    for line in pilot_part().status_lines(state) + trials_part().status_lines(state):
         say(line)
     for key, entry in sorted((state.get("sets") or {}).items()):
         for n, attempt in enumerate(entry["creates"], 1):
-            if not attempt.get("seen"):
+            if attempt.get("never_sent"):
+                say(f"create {n} of the {key} record ({attempt['marker']}) was journalled and never sent: {attempt['never_sent']['why']}; "
+                    "nothing went out and nothing is to resolve")
+            elif not attempt.get("seen"):
                 how = (f"attested unable to take effect by {attempt['attested']['by']} at {attempt['attested']['at']}" if attempt.get("attested")
                        else "accepted by Route 53 and INSYNC" if attempt.get("synced") else "UNRESOLVED")
                 say(f"create {n} of the {key} record ({attempt['marker']}, {sent_ago(attempt, time.time)}) has not been read as applied: {how}")
@@ -553,6 +602,10 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
         return
     state["removing"] = True
     save(state)
+    active = trials_part().still_probing(state, wall)
+    if active:      # a probe of a command that was killed may still be running; the removal begins after its latest end
+        say(f"a probe of an interrupted trial may still be running; waiting {active:.0f} s before anything is removed")
+        pause(active)
     z, left = state["zone"], []
     settle_pending(state, pause, clock)
     if not pilot_part().remove_pilot(state, left, pause, clock, wall, ask):
@@ -717,14 +770,16 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
 def main(argv):
     modes = {("--dns",): dns, ("--status",): status, ("--remove",): remove, ("--pilot",): lambda: pilot_part().pilot()}
     run = modes.get(tuple(argv))
+    if run is None and argv[:1] == ["--trial"] and len(argv) in (2, 3) and argv[2:] in ([], ["--unprimed"]):
+        run = lambda: trials_part().trial(argv[1], unprimed=len(argv) == 3)   # noqa: E731
     if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("address", "bucket"):
         if len(argv) == 3 and argv[2] != "--attest":
             run = lambda: resolve_create(argv[1], change=argv[2])   # noqa: E731
         elif len(argv) == 5 and argv[2] == "--attest":
             run = lambda: resolve_create(argv[1], reason=argv[3], evidence=argv[4])   # noqa: E731
     if run is None:
-        print("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|address|bucket "
-              "(<change id> | --attest <reason> <evidence>)", file=sys.stderr)
+        print("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve "
+              "delegation|routing|address|bucket (<change id> | --attest <reason> <evidence>)", file=sys.stderr)
         return 2
     try:
         if argv == ["--status"]:

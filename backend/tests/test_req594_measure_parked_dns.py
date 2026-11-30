@@ -742,7 +742,8 @@ def test_a_record_change_is_one_request_on_the_wire(monkeypatch):
     assert mp.aws_once("route53", "change-resource-record-sets") == (0, "{}", "")
     assert seen["env"]["AWS_MAX_ATTEMPTS"] == "1" and seen["cmd"][:3] == ["aws", "route53", "change-resource-record-sets"]
     source = (ROOT / "deploy" / "aws" / "measure_parked.py").read_text()
-    assert source.count('aws_once("route53", "change-resource-record-sets"') == 1 and 'aws_.aws("route53", "change-resource-record-sets"' not in source
+    assert source.count('"change-resource-record-sets"') == 1 and source.count("aws_once(*batch_args(") == 1, "one place builds it, one sends it here"
+    assert 'aws_.aws(*batch_args' not in source and 'aws_.aws("route53", "change-resource-record-sets"' not in source
     assert "EXPIRY" not in source, "no passing of time settles an unknown outcome"
 
 
@@ -833,7 +834,7 @@ def test_a_resolvers_answer_is_read_by_its_header(monkeypatch):
 def test_main_and_the_make_target(world, capsys):
     assert mp.main([]) == 2 and mp.main(["--run"]) == 2 and mp.main(["--resolve", "zone"]) == 2 and mp.main(["--resolve"]) == 2
     assert mp.main(["--resolve", "delegation"]) == 2 and mp.main(["--resolve", "delegation", "--attest", "only a reason"]) == 2
-    assert ("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|address|bucket (<change id> | --attest "
+    assert ("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve delegation|routing|address|bucket (<change id> | --attest "
             "<reason> <evidence>)") in capsys.readouterr().err
     assert mp.main(["--resolve", "delegation", "/change/C1"]) == 1 and "REFUSED: no run" in capsys.readouterr().err
     assert mp.main(["--resolve", "routing", "--attest", "a reason", "its evidence"]) == 1 and "REFUSED: no run" in capsys.readouterr().err
