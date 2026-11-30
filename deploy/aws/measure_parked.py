@@ -20,6 +20,18 @@ the exact value about to be sent, and after it with what was made. A lost answer
 that saved reference and comparing it; a repeated create with the same reference answering "already exists" is
 evidence; a new reference is never made because an answer was lost. The state file is the run: one run at a time, and
 a new run begins only when no state file is there.
+
+What an operation's state is. The state file keeps, for every create and delete,
+whether it was sent and when, the change's id when Route 53 gave one, and whether that change read INSYNC. Four things
+stay apart across commands: sent with an unknown outcome, read as applied, known to be still PENDING, and confirmed.
+ - A change whose id is known stays in `pending` until Route 53 says INSYNC, and is asked again by every later command.
+   Nothing is called removed, and the run's zone is not deleted, while a change is pending.
+ - A create that was sent and does not read as applied is unresolved, not absent: its request can still take effect
+   for as long as AWS accepts the signed request: five minutes after its time stamp in most cases by AWS's general
+   reference, fifteen by S3's signing text. The script takes EXPIRY (20 minutes) from the sending, above both; until then --remove says STILL UNRESOLVED and keeps what the create depends on (the run's zone,
+   while the delegation's create is unresolved).
+ - A delete of the delegation whose change id was lost counts only when every name server of the production zone
+   itself answers that the name is not delegated.
 """
 import datetime
 import importlib.util
@@ -45,6 +57,7 @@ ZONE_ID = re.compile(r"/hostedzone/(Z[A-Z0-9]+)")
 RUN = re.compile(r"[0-9a-f]{12}")
 SERVER = re.compile(r"[a-z0-9.-]+")
 KEEP = ("NS", "SOA")                    # what Route 53 itself puts at a zone's apex; never created or deleted here
+EXPIRY = 20 * 60                        # seconds after which a sent request whose outcome is unknown can apply no more
 
 
 def state_path():
@@ -124,12 +137,18 @@ def zone_servers(zone, name, reference):
     return sorted(servers)
 
 
-def ensure_zone(state):
+def stamp(wall):
+    return {"sent_at": wall(), "change": None, "synced": False}
+
+
+def ensure_zone(state, wall=time.time):
     z = state["zone"]
     if not z.get("id"):
         found = find_zone(z["name"], z["reference"])
         if not found:
             say(f"creating the run's zone {z['name']} (reference {z['reference']})")
+            z["create"] = stamp(wall)       # sent, outcome unknown, until the zone is read
+            save(state)
             rc, _, err = aws_.aws("route53", "create-hosted-zone", "--name", z["name"], "--caller-reference", z["reference"],
                                   "--hosted-zone-config", "Comment=REQ-594 make measure-parked: disposable,PrivateZone=false",
                                   "--output", "json")
@@ -152,11 +171,21 @@ def rrset(name, kind, values):
     return {"Name": name, "Type": kind, "TTL": TTL, "ResourceRecords": [{"Value": v} for v in values]}
 
 
-def change_exact(zone, action, wanted_set, pause=time.sleep, clock=time.monotonic):
-    """One batch with one CREATE or DELETE of exactly that record set, then the reading of its name that decides: after
-    a CREATE the name must hold that set alone, after a DELETE no set of that type (a trial's address may stand beside
-    a routing record while one of the two is removed). Returns whether Route 53 said INSYNC (None when the change's id
-    is not known)."""
+def settle_pending(state, pause=time.sleep, clock=time.monotonic):
+    """Every change this run knows as accepted and not yet INSYNC is asked again; what reads INSYNC leaves the list.
+    Returns the changes still pending, as {id: what}."""
+    for change in sorted(state.setdefault("pending", {})):
+        if origin.in_sync(change, pause, clock):
+            del state["pending"][change]
+            save(state)
+    return dict(state["pending"])
+
+
+def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=time.monotonic):
+    """One batch with one CREATE or DELETE of exactly that record set. `op` is the operation's own entry in the state:
+    it was saved as sent before this call; the change's id is saved into it and into `pending` as soon as Route 53
+    gives one, and leaves `pending` only when Route 53 says INSYNC. Then the reading of the name that decides: after a
+    CREATE the name must hold that set alone, after a DELETE no set of that type. Raises Refused otherwise."""
     name = wanted_set["Name"]
 
     def holds(sets):
@@ -164,7 +193,7 @@ def change_exact(zone, action, wanted_set, pause=time.sleep, clock=time.monotoni
     batch = json.dumps({"Comment": "REQ-594 make measure-parked", "Changes": [{"Action": action, "ResourceRecordSet": wanted_set}]})
     rc, out, err = aws_.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch,
                             "--output", "json")
-    accepted, synced = None, None
+    accepted = None
     if rc == 0:
         try:
             accepted = json.loads(out)["ChangeInfo"]["Id"]
@@ -172,7 +201,13 @@ def change_exact(zone, action, wanted_set, pause=time.sleep, clock=time.monotoni
             accepted = None
         accepted = accepted if isinstance(accepted, str) and origin.CHANGE_ID.fullmatch(accepted) else None
     if accepted:
-        synced = origin.in_sync(accepted, pause, clock)
+        op["change"] = accepted
+        state.setdefault("pending", {})[accepted] = f"{action} {wanted_set['Type']} at {name}"
+        save(state)
+        if origin.in_sync(accepted, pause, clock):
+            op["synced"] = True
+            del state["pending"][accepted]
+            save(state)
     else:
         say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
             f"{name} is read to see what holds")
@@ -183,41 +218,53 @@ def change_exact(zone, action, wanted_set, pause=time.sleep, clock=time.monotoni
         pause(origin.SETTLE_PAUSE)
         sets = origin.at_name(zone, name)
     if not holds(sets):
-        raise Refused(f"after the {action}, {name} reads as:\n{origin.described(sets) or '  nothing'}\nnothing was repaired "
-                      "or removed; run --status before anything else")
-    return synced
+        raise Refused(f"after the {action}, {name} reads as:\n{origin.described(sets) or '  nothing'}\nwhether the request "
+                      "still takes effect is not known; nothing was repaired or removed; run --status before anything else")
+    op["seen"] = True
+    save(state)
 
 
-def ensure_set(zone, wanted_set, what, pause, clock):
-    """That record set alone at its name: created when the name is empty, left when it is there, refused otherwise."""
+def ensure_set(state, key, zone, wanted_set, what, pause, clock, wall):
+    """That record set alone at its name, with its entry in the state: created when the name is empty (the same exact
+    create again when an earlier one's outcome is unknown), left when it is there, refused when anything else is."""
+    entry = state.setdefault("sets", {}).get(key)
+    if entry and (entry["zone"], entry["set"]) != (zone, wanted_set):
+        raise Refused(f"{what} this run wrote down is another than the one it would make now; nothing was changed")
     sets = origin.at_name(zone, wanted_set["Name"])
-    if sets == [wanted_set]:
-        say(f"{what} is already there, alone at its name")
-        return None
-    if sets:
+    if sets and sets != [wanted_set]:
         raise Refused(f"something else is at {wanted_set['Name']}, so nothing was changed:\n{origin.described(sets)}")
+    if entry is None:
+        entry = state["sets"][key] = {"zone": zone, "set": wanted_set, "create": None, "delete": None}
+    if entry["delete"]:
+        raise Refused(f"{what} is being removed; finish with --remove")
+    if sets == [wanted_set]:
+        if entry["create"] is None:
+            entry["create"] = {"sent_at": None, "change": None, "synced": False}
+        entry["create"]["seen"] = True
+        save(state)
+        say(f"{what} is already there, alone at its name")
+        return
     say(f"creating {what} at {wanted_set['Name']}")
-    return change_exact(zone, "CREATE", wanted_set, pause, clock)
+    entry["create"] = {**stamp(wall), "seen": False}      # sent, outcome unknown: on disk before the request
+    save(state)
+    change_exact(state, entry["create"], zone, "CREATE", wanted_set, pause, clock)
 
 
-def ensure_delegation(state, parent, pause, clock):
+def ensure_delegation(state, parent, pause, clock, wall):
     """The one change to the production zone: an NS record set at the run's zone name, naming that zone's servers."""
     z = state["zone"]
-    values = [f"{s}." for s in z["servers"]]
-    if state.get("delegation") and state["delegation"]["values"] != values:
-        raise Refused("the run's zone names other servers than the delegation this run wrote down; nothing was changed")
-    state["delegation"] = {"zone": parent, "name": z["name"], "values": values}      # the receipt, before the create
-    save(state)
-    return ensure_set(parent, rrset(z["name"], "NS", values), "the delegation", pause, clock)
+    ensure_set(state, "delegation", parent, rrset(z["name"], "NS", [f"{s}." for s in z["servers"]]), "the delegation",
+               pause, clock, wall)
 
 
-def ensure_routing(state, pause, clock):
+def ensure_routing(state, pause, clock, wall):
     z = state["zone"]
     if not state.get("routing"):
-        state["routing"] = {"name": f"origin.{z['name']}", "value": origin.new_value()}   # the receipt, before the create
+        state["routing"] = {"name": f"origin.{z['name']}", "value": origin.new_value()}   # the value, before any request
         save(state)
     r = state["routing"]
-    return ensure_set(z["id"], rrset(r["name"], "TXT", [r["value"]]), "the measurement name's routing record", pause, clock)
+    ensure_set(state, "routing", z["id"], rrset(r["name"], "TXT", [r["value"]]), "the measurement name's routing record",
+               pause, clock, wall)
 
 
 # --- what the name servers and a resolver say ----------------------------------------------------------------------------
@@ -240,9 +287,9 @@ def resolve(name, kind="TXT", resolver=RESOLVER):
     return [f[4] for f in answers if len(f) == 5 and f[0] == name and f[2:4] == ["IN", kind]]
 
 
-def verified(state, synced, ask=None, look=None):
-    """Refused unless every change read INSYNC where its id was known, each of the run's own name servers gives the
-    routing record as its authoritative answer, and the public resolver finds it through the delegation."""
+def verified(state, ask=None, look=None):
+    """Refused unless no change of this run is still pending, each of the run's own name servers gives the routing
+    record as its authoritative answer, and the public resolver finds it through the delegation."""
     ask, look = ask or origin.dig, look or resolve
     r, lines, ok = state["routing"], [], True
     for server in state["zone"]["servers"]:
@@ -252,27 +299,29 @@ def verified(state, synced, ask=None, look=None):
     seen = look(r["name"], "TXT")
     lines.append(f"  through the delegation ({RESOLVER}): " + ("no answer" if seen is None else ", ".join(seen) or "no TXT record"))
     say("the measurement name is answered:\n" + "\n".join(lines))
-    if False in synced or not ok or seen != [r["value"]]:
+    if state.get("pending") or not ok or seen != [r["value"]]:
         raise Refused("NOT CONFIRMED: the records are in Route 53's listings, but a change did not read INSYNC, or not every "
                       "one of the run's name servers gives the record, or the public resolver does not find it through the "
                       "delegation yet (it may hold an older 'no such name' for up to the parent zone's negative time, 900 s). "
                       "Nothing was undone; run --dns again in a few minutes: it changes nothing and checks again")
 
 
-def dns(pause=time.sleep, clock=time.monotonic, ask=None, look=None):
+def dns(pause=time.sleep, clock=time.monotonic, ask=None, look=None, wall=time.time):
     state = load()
+    parent = origin.zone_id()           # read before a run begins: no state file for a run that cannot start
     if state is None:
-        parent = origin.zone_id()       # read before a run begins: no state file for a run that cannot start
         state = begin()
         say(f"a new run {state['run']} begins; its state file is {state_path()}")
     else:
-        parent = origin.zone_id()
         say(f"the run {state['run']} goes on from its state file {state_path()}")
-    if state.get("removed"):
-        raise Refused(f"the run {state['run']} was removed; move its state file away to begin another")
-    ensure_zone(state)
-    synced = [ensure_delegation(state, parent, pause, clock), ensure_routing(state, pause, clock)]
-    verified(state, synced, ask, look)
+    if state.get("removed") or state.get("removing"):
+        raise Refused(f"the run {state['run']} is removed or being removed; finish with --remove, then move its state file "
+                      "away to begin another")
+    settle_pending(state, pause, clock)
+    ensure_zone(state, wall)
+    ensure_delegation(state, parent, pause, clock, wall)
+    ensure_routing(state, pause, clock, wall)
+    verified(state, ask, look)
     say(f"DONE: the measurement name {state['routing']['name']} exists in the run's own zone, with a routing record and no address")
 
 
@@ -282,6 +331,13 @@ def status(ask=None, look=None):
         say(f"no run: no state file at {state_path()}")
         return
     say(f"run {state['run']}, begun {state['began']}{', REMOVED' if state.get('removed') else ''}; state file {state_path()}")
+    for change, what in sorted((state.get("pending") or {}).items()):
+        say(f"a change this run knows as not yet INSYNC: {change} ({what})")
+    for key, entry in sorted((state.get("sets") or {}).items()):
+        for kind in ("create", "delete"):
+            op = entry.get(kind)
+            if op and not op.get("seen"):
+                say(f"the {kind} of the {key} record was sent and has not been read as applied")
     z = state["zone"]
     held = find_zone(z["name"], z["reference"])
     say(f"the run's zone {z['name']}: {held or 'not there'} (the state file names {z.get('id') or 'no id yet'})")
@@ -294,7 +350,7 @@ def status(ask=None, look=None):
         say(f"the delegation at {d['name']} in {PARENT}\n" + (origin.described(sets) or "  nothing is there"))
     if held and state.get("routing") and not state.get("removed"):
         try:
-            verified(state, [], ask, look)
+            verified(state, ask, look)
         except Refused as exc:
             say(str(exc).split(":")[0])
 
@@ -310,45 +366,104 @@ def whole_zone(zone):
     return sets
 
 
-def remove(pause=time.sleep, clock=time.monotonic):
+def unresolved(op, wall):
+    """Whether a sent request that does not read as applied can still take effect: until EXPIRY after its sending."""
+    return bool(op) and not op.get("seen") and op.get("sent_at") is not None and wall() - op["sent_at"] < EXPIRY
+
+
+def until(op):
+    return datetime.datetime.fromtimestamp(op["sent_at"] + EXPIRY, datetime.timezone.utc).strftime("%H:%M:%SZ")
+
+
+def not_delegated(parent, name, ask):
+    """Whether every name server of the production zone itself says the name is not delegated: its own authoritative
+    'no such name' or 'no such record'. A referral, a failure or no answer is not that."""
+    return all(ask(server, name, "NS") == [] for server in origin.name_servers(parent))
+
+
+def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
+    """The plan's order for this part: the run's records, the delegation, the zone. Each stage goes on only from what
+    is confirmed; whatever is unresolved, pending or still there is listed, and the run is not called removed."""
+    ask = ask or origin.dig
     state = load()
     if state is None:
         say(f"no run: no state file at {state_path()}; nothing to remove")
         return
-    z = state["zone"]
-    held = find_zone(z["name"], z["reference"])      # by name and this run's reference; None when it is gone
-    left = []
+    state["removing"] = True
+    save(state)
+    z, left = state["zone"], []
+    settle_pending(state, pause, clock)
+    held = find_zone(z["name"], z["reference"])      # by name and this run's reference; None when it is not there
+    if not held and not z.get("id") and unresolved({**(z.get("create") or {}), "seen": False}, wall):
+        left.append(f"UNRESOLVED: the create of the run's zone was sent and the zone is not there; the request can still take "
+                    f"effect until {until(z['create'])}. Run --remove again after that")
     if held:
         zone_servers(held, z["name"], z["reference"])                    # it is this run's zone, by name and reference
         for s in whole_zone(held):
             if s["Name"] == z["name"] and s["Type"] in KEEP:
                 continue
             say(f"removing {s['Type']} at {s['Name']} from the run's zone")
-            change_exact(held, "DELETE", s, pause, clock)
-    d = state.get("delegation")
+            op = {**stamp(wall), "seen": False}
+            state.setdefault("child_deletes", []).append(op)
+            save(state)
+            change_exact(state, op, held, "DELETE", s, pause, clock)
+    d = (state.get("sets") or {}).get("delegation")
+    delegation_gone = True
     if d:
-        parent = origin.zone_id()
-        wanted = rrset(d["name"], "NS", d["values"])
-        sets = origin.at_name(parent, d["name"])
+        parent, wanted = d["zone"], d["set"]
+        if origin.zone_id() != parent:
+            raise Refused("the production zone is another than the one this run wrote down; nothing more was changed")
+        sets = origin.at_name(parent, wanted["Name"])
         if sets == [wanted]:
-            say(f"removing the delegation at {d['name']} from {PARENT}")
-            change_exact(parent, "DELETE", wanted, pause, clock)
-        elif sets:
-            left.append(f"what is at {d['name']} in {PARENT} is not the delegation this run made, so it was left:\n{origin.described(sets)}")
+            say(f"removing the delegation at {wanted['Name']} from {PARENT}")
+            if d.get("create"):
+                d["create"]["seen"] = True          # it reads as applied: its create is no longer unresolved
+            d["delete"] = {**stamp(wall), "seen": False}
+            save(state)
+            change_exact(state, d["delete"], parent, "DELETE", wanted, pause, clock)
+            sets = []
+        if sets:
+            delegation_gone = False
+            left.append(f"what is at {wanted['Name']} in {PARENT} is not the delegation this run made, so it was left:\n{origin.described(sets)}")
+        elif unresolved(d.get("create"), wall):
+            delegation_gone = False
+            left.append(f"UNRESOLVED: the delegation's create was sent and {wanted['Name']} reads empty; the request can still "
+                        f"take effect until {until(d['create'])}. The run's zone is kept until then; run --remove again after that")
+        elif d.get("delete") and not d["delete"].get("synced") and not not_delegated(parent, wanted["Name"], ask):
+            delegation_gone = False
+            left.append(f"NOT CONFIRMED: the delegation at {wanted['Name']} reads as deleted in Route 53's listing, but its change "
+                        "did not read INSYNC and not every name server of the production zone says the name is not delegated")
         else:
-            say(f"no delegation is at {d['name']} in {PARENT}")
-    if held:
+            say(f"no delegation is at {wanted['Name']} in {PARENT}")
+    pending = settle_pending(state, pause, clock)
+    if held and delegation_gone and not pending:
         say(f"deleting the run's zone {held}")
-        rc, _, err = aws_.aws("route53", "delete-hosted-zone", "--id", held, "--output", "json")
+        z["delete"] = stamp(wall)
+        save(state)
+        rc, out, err = aws_.aws("route53", "delete-hosted-zone", "--id", held, "--output", "json")
+        try:
+            change = json.loads(out)["ChangeInfo"]["Id"] if rc == 0 else None
+        except (ValueError, KeyError, TypeError):
+            change = None
+        if isinstance(change, str) and origin.CHANGE_ID.fullmatch(change):
+            z["delete"]["change"] = change
+            state["pending"][change] = f"the delete of the run's zone {held}"
+            save(state)
+            pending = settle_pending(state, pause, clock)
         if find_zone(z["name"], z["reference"]) is not None:
             said = (aws_.code_of(err, "DeleteHostedZone") or aws_.first_line(err)) if rc != 0 else "the delete was accepted"
             left.append(f"the run's zone {held} is still there ({said}); again: make measure-parked ARGS=--remove")
+    elif held:
+        left.append(f"the run's zone {held} is kept: " + ("a change is still pending" if pending else "its delegation is not confirmed gone"))
+    for change, what in sorted(pending.items()):
+        left.append(f"PENDING: Route 53 has not said INSYNC for {change} ({what})")
     if left:
-        raise Refused("STILL THERE:\n" + "\n".join(left))
+        raise Refused("STILL THERE OR NOT CONFIRMED:\n" + "\n".join(left) + "\nNothing is called removed. Run "
+                      "make measure-parked ARGS=--remove again; it repeats nothing that is done")
     state["removed"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     save(state)
-    say(f"REMOVED: the run's records, its delegation and its zone read as gone. The state file {state_path()} stays as the "
-        "run's record; move it away before another run")
+    say(f"REMOVED: the run's records, its delegation and its zone read as gone, and no change is pending. The state file "
+        f"{state_path()} stays as the run's record; move it away before another run")
 
 
 def main(argv):

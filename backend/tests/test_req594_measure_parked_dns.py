@@ -43,9 +43,9 @@ class Account:
             {"Name": "app.testrobin.ai.", "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net."}},
             rr("www.testrobin.ai.", "CNAME", ["d2.cloudfront.net"], 500)]}}
         self.create = "ok"          # ok | lost-made | lost | denied
-        self.change = "ok"          # ok | lost-made | denied
+        self.change = "ok"          # ok | lost-made | lost | denied, or a function of (zone id, action) giving one of them
+        self.insync, self.changes_made = True, 0      # whether GetChange says INSYNC; ids are one per change
         self.delete_zone = "ok"     # ok | denied
-        self.pending = 0
         self.before = lambda cmd, args: None      # what a test looks at just before a call is answered
 
     def by(self, cmd):
@@ -84,7 +84,8 @@ class Account:
             sets.remove(wanted)
         else:
             raise AssertionError(f"an action the script must never send: {one['Action']}")
-        return 0, json.dumps({"ChangeInfo": {"Id": "/change/C0123456789ABC", "Status": "PENDING"}}), ""
+        self.changes_made += 1
+        return 0, json.dumps({"ChangeInfo": {"Id": f"/change/C{self.changes_made:012d}", "Status": "PENDING"}}), ""
 
     def aws(self, *args):
         args = [a for a in args if a not in ("--output", "json")]
@@ -124,13 +125,17 @@ class Account:
                 return 0, json.dumps({"ResourceRecordSets": rest[:n], "IsTruncated": len(rest) > n, "MaxItems": str(n)}), ""
             return 0, json.dumps({"ResourceRecordSets": sets, "IsTruncated": False, "MaxItems": "300"}), ""
         if cmd == "route53 change-resource-record-sets":
-            if self.change == "denied":
+            batch = json.loads(after("--change-batch"))
+            mode = self.change(after("--hosted-zone-id"), batch["Changes"][0]["Action"]) if callable(self.change) else self.change
+            if mode == "denied":
                 return said("AccessDenied", "ChangeResourceRecordSets")
-            answer = self.apply(after("--hosted-zone-id"), json.loads(after("--change-batch")))
-            return (1, "", "TimeoutExpired") if self.change == "lost-made" else answer
+            if mode == "lost":
+                self.delayed = (after("--hosted-zone-id"), batch)     # the request that may still take effect
+                return 1, "", "TimeoutExpired"
+            answer = self.apply(after("--hosted-zone-id"), batch)
+            return (1, "", "TimeoutExpired") if mode == "lost-made" else answer
         if cmd == "route53 get-change":
-            self.pending -= 1
-            return 0, json.dumps({"ChangeInfo": {"Id": after("--id"), "Status": "PENDING" if self.pending >= 0 else "INSYNC"}}), ""
+            return 0, json.dumps({"ChangeInfo": {"Id": after("--id"), "Status": "INSYNC" if self.insync else "PENDING"}}), ""
         if cmd == "route53 delete-hosted-zone":
             zid = after("--id")
             if self.delete_zone == "denied":
@@ -144,6 +149,9 @@ class Account:
     # what DNS itself says, from the same zones
     def ask(self, server, name, kind):
         zid = self.child()
+        if server in ("ns-170.awsdns-21.com", "ns-612.awsdns-12.net"):          # the production zone's own servers
+            delegated = any(s["Type"] == "NS" and s["Name"] == name for s in self.zones[PARENT_ID]["sets"])
+            return None if delegated else []                                   # a referral is no answer of their own
         if zid is None or server not in CHILD_SERVERS:
             return None
         return [r["Value"] for s in self.zones[zid]["sets"] if (s["Name"], s["Type"]) == (name, kind) for r in s["ResourceRecords"]]
@@ -172,8 +180,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setenv("MEASURE_PARKED_STATE", str(tmp_path / "state" / "run.json"))
     account.state = lambda: json.loads((tmp_path / "state" / "run.json").read_text())
     account.path = tmp_path / "state" / "run.json"
-    account.dns = lambda: mp.dns(clock.pause, clock, account.ask, account.look)
-    account.remove = lambda: mp.remove(clock.pause, clock)
+    account.wall = 1_800_000_000.0
+    account.dns = lambda: mp.dns(clock.pause, clock, lambda *a: account.ask(*a), lambda *a: account.look(*a), lambda: account.wall)
+    account.remove = lambda: mp.remove(clock.pause, clock, lambda *a: account.ask(*a), lambda: account.wall)
     return account
 
 
@@ -191,28 +200,30 @@ def test_a_new_run_makes_its_zone_its_delegation_and_its_name_each_after_its_rec
     state, child = world.state(), world.child()
     run = state["run"]
     assert mp.RUN.fullmatch(run) and state["zone"] == {"name": f"m{run}.testrobin.ai.", "reference": f"testrobin-measure-parked-{run}",
-                                                       "id": child, "servers": sorted(CHILD_SERVERS)}
-    assert seen["zone"] == {"name": f"m{run}.testrobin.ai.", "reference": f"testrobin-measure-parked-{run}"}
+                                                       "id": child, "servers": sorted(CHILD_SERVERS),
+                                                       "create": {"sent_at": world.wall, "change": None, "synced": False}}
+    assert seen["zone"] == {"name": f"m{run}.testrobin.ai.", "reference": f"testrobin-measure-parked-{run}",
+                            "create": {"sent_at": world.wall, "change": None, "synced": False}}, "sent, on disk, before the create"
     (create,) = world.by("route53 create-hosted-zone")
     assert create[create.index("--caller-reference") + 1] == f"testrobin-measure-parked-{run}"
     # the one change to the production zone: a CREATE of the NS record set at the run's own name
     (to_parent,) = world.changes(PARENT_ID)
     delegation = rr(f"m{run}.testrobin.ai.", "NS", [f"{s}." for s in sorted(CHILD_SERVERS)])
     assert json.loads(to_parent[to_parent.index("--change-batch") + 1])["Changes"] == [{"Action": "CREATE", "ResourceRecordSet": delegation}]
-    assert seen["changes"][0]["delegation"] == {"zone": PARENT_ID, "name": f"m{run}.testrobin.ai.", "values": delegation_values(delegation)}
+    sent = {"sent_at": world.wall, "change": None, "synced": False, "seen": False}
+    assert seen["changes"][0]["sets"]["delegation"] == {"zone": PARENT_ID, "set": delegation, "create": sent, "delete": None}
+    assert state["sets"]["delegation"]["create"] == {"sent_at": world.wall, "change": "/change/C000000000001", "synced": True, "seen": True}
+    assert state["pending"] == {}
     assert world.zones[PARENT_ID]["sets"][:4] == json.loads(parent_before) and world.zones[PARENT_ID]["sets"][4:] == [delegation]
     # the measurement name: a routing record in the origin name's form, and no address
     (to_child,) = world.changes(child)
     routing = json.loads(to_child[to_child.index("--change-batch") + 1])["Changes"][0]["ResourceRecordSet"]
     assert routing == rr(f"origin.m{run}.testrobin.ai.", "TXT", [state["routing"]["value"]]) and mp.origin.BOOT.fullmatch(state["routing"]["value"])
     assert seen["changes"][1]["routing"] == state["routing"], "the value was on disk before it was sent"
+    assert seen["changes"][1]["sets"]["routing"]["create"] == sent
     out = capsys.readouterr().out
     assert f"DONE: the measurement name origin.m{run}.testrobin.ai. exists in the run's own zone" in out
     assert "through the delegation (1.1.1.1)" in out
-
-
-def delegation_values(record_set):
-    return [r["Value"] for r in record_set["ResourceRecords"]]
 
 
 def test_the_same_command_again_changes_nothing(world, capsys):
@@ -285,7 +296,7 @@ def test_a_change_whose_answer_is_lost_is_settled_by_reading_and_a_denied_one_is
     denied = Account()
     world.zones, world.calls, world.change = denied.zones, [], "denied"
     world.path.unlink()
-    with pytest.raises(mp.Refused, match="after the CREATE, m[0-9a-f]{12}.testrobin.ai. reads as:\n  nothing\nnothing was repaired"):
+    with pytest.raises(mp.Refused, match="after the CREATE, m[0-9a-f]{12}.testrobin.ai. reads as:\n  nothing\nwhether the request still takes effect is not known"):
         world.dns()
     assert len(world.zones[PARENT_ID]["sets"]) == 4
 
@@ -302,14 +313,8 @@ def test_not_confirmed_until_the_servers_and_the_resolver_give_the_record(world,
         world.dns()
     assert f"{CHILD_SERVERS[2]}: no authoritative answer" in capsys.readouterr().out
     world.ask = ask
-    world.pending = 10 ** 6                                          # nothing is changed any more, so nothing is pending
     world.dns()
     assert len(world.changes()) == 2 and "DONE" in capsys.readouterr().out
-    pending = Account()
-    world.zones, world.calls, world.pending = pending.zones, [], 10 ** 6
-    world.path.unlink()
-    with pytest.raises(mp.Refused, match="NOT CONFIRMED"):         # a change that never read INSYNC
-        world.dns()
 
 
 def test_remove_takes_away_the_runs_records_its_delegation_and_its_zone_and_nothing_else(world, capsys):
@@ -322,11 +327,11 @@ def test_remove_takes_away_the_runs_records_its_delegation_and_its_zone_and_noth
     deleted = [json.loads(c[c.index("--change-batch") + 1])["Changes"][0] for c in world.changes()[2:]]
     assert [d["Action"] for d in deleted] == ["DELETE"] * 3
     assert [(d["ResourceRecordSet"]["Name"], d["ResourceRecordSet"]["Type"]) for d in deleted][-1] == (state["zone"]["name"], "NS")
-    assert world.state()["removed"] and "REMOVED: the run's records, its delegation and its zone read as gone" in capsys.readouterr().out
+    assert world.state()["removed"] and "REMOVED: the run's records, its delegation and its zone read as gone, and no change is pending" in capsys.readouterr().out
     calls = len(world.calls)
     world.remove()                                                   # again: nothing is left to do
     assert not any(c[1] in ("change-resource-record-sets", "delete-hosted-zone") for c in world.calls[calls:])
-    with pytest.raises(mp.Refused, match="was removed; move its state file away"):
+    with pytest.raises(mp.Refused, match="is removed or being removed"):
         world.dns()
 
 
@@ -335,21 +340,147 @@ def test_a_delegation_somebody_changed_is_left_and_said(world):
     name = world.state()["zone"]["name"]
     ns = next(s for s in world.zones[PARENT_ID]["sets"] if s["Name"] == name)
     ns["ResourceRecords"] = [{"Value": "ns.elsewhere.example."}]
-    with pytest.raises(mp.Refused, match="STILL THERE:\nwhat is at .* is not the delegation this run made, so it was left"):
+    with pytest.raises(mp.Refused, match="STILL THERE OR NOT CONFIRMED:\nwhat is at .* is not the delegation this run made, so it was left"):
         world.remove()
     assert ns in world.zones[PARENT_ID]["sets"] and "removed" not in world.state()
+    assert world.child() is not None, "the run's zone is kept while the name still delegates somewhere"
     assert not any(json.loads(c[c.index("--change-batch") + 1])["Changes"][0]["Action"] == "DELETE" for c in world.changes(PARENT_ID))
 
 
 def test_a_zone_that_could_not_be_deleted_is_reported_as_still_there(world):
     world.dns()
     world.delete_zone = "denied"
-    with pytest.raises(mp.Refused, match="STILL THERE:\nthe run's zone Z0CHILD1 is still there \\(AccessDenied\\); again: make measure-parked ARGS=--remove"):
+    with pytest.raises(mp.Refused, match="STILL THERE OR NOT CONFIRMED:\nthe run's zone Z0CHILD1 is still there \\(AccessDenied\\); again: make measure-parked ARGS=--remove"):
         world.remove()
     assert "removed" not in world.state()
     world.delete_zone = "ok"
     world.remove()
     assert world.state()["removed"] and list(world.zones) == [PARENT_ID]
+
+
+# --- an operation's outcome stays what it is across commands ----------------------
+
+def test_a_change_that_is_still_pending_is_kept_and_asked_again_by_the_next_command(world, capsys):
+    world.insync = False
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED"):
+        world.dns()
+    pending = world.state()["pending"]
+    assert sorted(pending) == ["/change/C000000000001", "/change/C000000000002"] and "CREATE NS at" in pending["/change/C000000000001"]
+    assert world.state()["sets"]["delegation"]["create"]["synced"] is False
+    mp.status(lambda *a: world.ask(*a), lambda *a: world.look(*a))
+    assert "a change this run knows as not yet INSYNC: /change/C000000000001" in capsys.readouterr().out
+    world.insync = True
+    world.dns()
+    assert world.state()["pending"] == {} and len(world.changes()) == 2 and "DONE" in capsys.readouterr().out
+
+
+def test_removal_does_not_go_past_a_delete_that_is_still_pending(world, capsys):
+    world.dns()
+    world.insync = False
+    with pytest.raises(mp.Refused, match="STILL THERE OR NOT CONFIRMED:\n(.|\n)*PENDING: Route 53 has not said INSYNC for /change/C000000000004 "
+                                         "\\(DELETE NS at (.|\n)*Nothing is called removed"):
+        world.remove()
+    state = world.state()
+    assert world.child() is not None and "removed" not in state and world.by("route53 delete-hosted-zone") == []
+    with pytest.raises(mp.Refused, match="the run's zone Z0CHILD1 is kept: a change is still pending"):
+        world.remove()
+    assert len([c for c in world.changes() if '"DELETE"' in c[c.index("--change-batch") + 1]]) == 2, "no delete is sent twice"
+    world.insync = True
+    world.remove()
+    assert world.child() is None and world.state()["removed"] and world.state()["pending"] == {}
+
+
+def test_the_zones_own_delete_is_pending_until_route53_says_in_sync(world):
+    world.dns()
+    real = world.aws
+
+    def aws(*args):
+        if args[:2] == ("route53", "get-change") and "/change/C0DELETE" in args:
+            return 0, json.dumps({"ChangeInfo": {"Id": "/change/C0DELETE", "Status": "PENDING"}}), ""
+        return real(*args)
+    mp.aws_.aws = aws
+    with pytest.raises(mp.Refused, match="PENDING: Route 53 has not said INSYNC for /change/C0DELETE \\(the delete of the run's zone Z0CHILD1\\)"):
+        world.remove()
+    assert "removed" not in world.state() and world.state()["zone"]["delete"]["change"] == "/change/C0DELETE"
+    mp.aws_.aws = real
+    world.remove()
+    assert world.state()["removed"] and len(world.by("route53 delete-hosted-zone")) == 1
+
+
+def test_a_zone_create_with_an_unknown_outcome_is_not_called_gone_while_it_can_still_take_effect(world):
+    world.create = "lost"
+    with pytest.raises(mp.Refused):
+        world.dns()
+    z = world.state()["zone"]
+    with pytest.raises(mp.Refused, match="UNRESOLVED: the create of the run's zone was sent and the zone is not there; the request can "
+                                         "still take effect until"):
+        world.remove()
+    assert "removed" not in world.state()
+    world.make_zone(z["name"], z["reference"])                       # the delayed request takes effect after all
+    world.remove()
+    assert world.child() is None and world.state()["removed"], "found by its reference and deleted"
+    late = Account()
+    world.zones, world.calls, world.create = late.zones, [], "lost"
+    world.path.unlink()
+    with pytest.raises(mp.Refused):
+        world.dns()
+    world.wall += mp.EXPIRY - 1
+    with pytest.raises(mp.Refused, match="UNRESOLVED"):
+        world.remove()
+    world.wall += 2                                                  # past the time AWS accepts the signed request
+    world.remove()
+    assert world.state()["removed"]
+
+
+def test_the_runs_zone_is_kept_while_its_delegations_create_can_still_take_effect(world):
+    world.change = lambda zone, action: "lost" if zone == PARENT_ID and action == "CREATE" else "ok"
+    with pytest.raises(mp.Refused, match="whether the request still takes effect is not known"):
+        world.dns()
+    create = world.state()["sets"]["delegation"]["create"]
+    assert create["seen"] is False and create["sent_at"] == world.wall
+    with pytest.raises(mp.Refused, match="UNRESOLVED: the delegation's create was sent and m[0-9a-f]{12}.testrobin.ai. reads empty; the request can "
+                                         "still take effect until (.|\n)*the run's zone Z0CHILD1 is kept: its delegation is not confirmed gone"):
+        world.remove()
+    assert world.child() is not None and world.by("route53 delete-hosted-zone") == [] and "removed" not in world.state()
+    world.apply(*world.delayed)                                      # the delayed create takes effect
+    world.change = "ok"
+    world.remove()
+    assert world.child() is None and len(world.zones[PARENT_ID]["sets"]) == 4 and world.state()["removed"]
+    assert len(world.changes(PARENT_ID)) == 2, "the lost create, then the delete of what it made"
+
+
+def test_after_the_expiry_an_unresolved_delegation_create_no_longer_keeps_the_zone(world):
+    world.change = lambda zone, action: "lost" if zone == PARENT_ID and action == "CREATE" else "ok"
+    with pytest.raises(mp.Refused):
+        world.dns()
+    world.change, world.wall = "ok", world.wall + mp.EXPIRY + 1
+    world.remove()
+    assert world.child() is None and world.state()["removed"]
+
+
+def test_a_delegations_delete_with_a_lost_answer_counts_only_when_the_production_zones_servers_say_so(world):
+    world.dns()
+    world.change = lambda zone, action: "lost-made" if zone == PARENT_ID and action == "DELETE" else "ok"
+    ask = world.ask
+    world.ask = lambda server, name, kind: None if kind == "NS" else ask(server, name, kind)   # they still refer, or do not answer
+    with pytest.raises(mp.Refused, match="NOT CONFIRMED: the delegation at .* reads as deleted in Route 53's listing, but its change did not read "
+                                         "INSYNC and not every name server of the production zone says the name is not delegated"):
+        world.remove()
+    assert world.child() is not None and "removed" not in world.state()
+    world.ask = ask
+    world.remove()
+    assert world.child() is None and world.state()["removed"]
+
+
+def test_a_run_that_is_being_removed_does_not_create_again(world):
+    world.dns()
+    world.delete_zone = "denied"
+    with pytest.raises(mp.Refused):
+        world.remove()
+    calls = len(world.calls)
+    with pytest.raises(mp.Refused, match="is removed or being removed; finish with --remove"):
+        world.dns()
+    assert not any(c[1] in ("create-hosted-zone", "change-resource-record-sets") for c in world.calls[calls:])
 
 
 def test_the_production_zone_only_ever_sees_the_runs_own_ns_record(world):
