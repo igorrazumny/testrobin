@@ -422,7 +422,11 @@ def send_address(state, action, trial, wall):
     start = {"CREATE": "absent", "DELETE": "present"}[action]
     if address_state(state) != start:
         raise Refused(f"the address is not {start}, so a {action} of it is not sent")
-    if action == "DELETE" and not any(a.get("seen") or a.get("synced") for a in entry["creates"]):   # a receipt that it applied
+    applied = [a for a in entry["creates"] if a.get("seen") or a.get("synced")]
+    spent = [a for a in entry["deletes"] if not a.get("attested")]
+    if action == "DELETE" and len(applied) <= len(spent):
+        # The receipt is a create of this run that applied and that no delete of this run has used up. An address that
+        # is there after this run's own delete of it, or after a create that never applied, is not this run's to delete.
         raise Refused("the address is at the name and this run's state holds no create of it that applied; it is not deleted")
     op = {**mp.stamp(wall, state, f"{action.lower()} address"), "seen": False, "trial": trial, "propagation": True, "confirmed": False}
     entry["creates" if action == "CREATE" else "deletes"].append(op)     # sent, outcome unknown: on disk before the request
@@ -461,9 +465,9 @@ def settle_address(state, op, action, pause, clock, ask=None):
 
 def remove_address(state, left, pause, clock, wall, ask=None):
     """The address's own stage of the removal, after the distribution and before the bucket: True when the name holds
-    no address, confirmed, and no change of it is open. Once it has passed, it is written down and not read again
-    (the run's zone goes after it)."""
-    if state.get("address_removed") or not (state.get("zone") or {}).get("id") or not state.get("routing"):
+    no address, confirmed, and no change of it is open. It is read afresh on every command that may still release the
+    bucket: having passed once is an earlier reading, and no answer about the name now."""
+    if not (state.get("zone") or {}).get("id") or not state.get("routing"):
         return True
     entry = (state.get("sets") or {}).get("address")
     if not entry:
@@ -475,8 +479,6 @@ def remove_address(state, left, pause, clock, wall, ask=None):
                 left.append(f"the measurement name holds more than its routing record and this run sent no change of an address, so "
                             f"it was left and the bucket is kept:\n{mp.origin.described(sets)}")
                 return False
-        state["address_removed"] = True
-        mp.save(state)
         return True
     waiting = mp.open_op(entry)
     if waiting:
@@ -498,8 +500,6 @@ def remove_address(state, left, pause, clock, wall, ask=None):
             left.append("NOT CONFIRMED: the address's delete is not confirmed (it must read as applied and be INSYNC, or, without its "
                         "change id, be given as gone by every name server of the run's zone); again: make measure-parked ARGS=--remove")
             return False
-    state["address_removed"] = True
-    mp.save(state)
     return True
 
 
@@ -533,7 +533,10 @@ def status_lines(state):
 
 def remove_pilot(state, left, pause, clock, wall, ask=None):
     """The pilot's removal, before the run's DNS goes: the distribution, then the bucket. Appends to `left` whatever is
-    unresolved, pending or still there, and returns True only when both are confirmed gone (or were never sent)."""
+    unresolved, pending or still there, and returns True only when both are confirmed gone (or were never sent). That
+    is then written down (`pilot_removed`), and only from then on is the name not read again: the run's zone goes next."""
+    if state.get("pilot_removed"):
+        return True
     before = len(left)
     d, b = state.get("distribution"), state.get("bucket")
     if d and (d.get("id") or d.get("create")):
@@ -605,4 +608,8 @@ def remove_pilot(state, left, pause, clock, wall, ask=None):
             if b["delete"].get("acknowledged") and bucket_state(b["name"], b["owner"]) != "absent":
                 left.append(f"the bucket {b['name']}'s delete was acknowledged and the bucket still reads as there; again: "
                             "make measure-parked ARGS=--remove")
-    return len(left) == before
+    if len(left) != before:
+        return False
+    state["pilot_removed"] = True           # the distribution and the bucket are confirmed gone; nothing here needs the name
+    mp.save(state)
+    return True

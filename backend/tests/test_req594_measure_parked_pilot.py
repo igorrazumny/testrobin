@@ -887,28 +887,58 @@ def test_no_address_entry_is_no_proof_that_no_address_is_at_the_name(world):
                                              "and the bucket is kept(.|\n)*The run's DNS was not touched"):
             world.remove()
         assert world.buckets and world.by("s3api delete-bucket") == [] and world.child() is not None
-        assert "address_removed" not in world.state() and "address" not in world.state()["sets"] and "removed" not in world.state()
+        assert "pilot_removed" not in world.state() and "address" not in world.state()["sets"] and "removed" not in world.state()
     assert address_changes(world, state) == [], "it was neither adopted nor deleted"
 
 
-def test_the_address_stage_is_written_down_once_passed_and_a_dns_only_run_still_removes(world):
+def test_the_pilots_removal_is_written_down_once_the_bucket_is_gone_and_the_deleted_zone_is_not_read_again(world):
     ready(world)
     state, clock = reload(world), dns_suite.Clock()
     op = pilot.send_address(state, "CREATE", "t1", lambda: world.wall)
     assert pilot.settle_address(state, op, "CREATE", clock.pause, clock, lambda *a: world.ask(*a)) is True
     world.remove()
-    assert world.state()["address_removed"] is True and world.child() is None
+    assert world.state()["pilot_removed"] is True and world.child() is None
     calls = len(world.calls)
     world.remove()                                                   # again: the deleted zone's records are not asked for
     assert not any(c[:2] == ["route53", "list-resource-record-sets"] and state["zone"]["id"] in c for c in world.calls[calls:])
     assert world.state()["removed"]
 
 
+@pytest.mark.parametrize("sent", [False, True])
+def test_the_address_stage_is_read_again_on_every_command_that_may_release_the_bucket(world, sent):
+    """The stage passed, the bucket's delete was refused, and an A record is at the name
+    before the next command. Having passed once is an earlier reading."""
+    ready(world)
+    state, clock = reload(world), dns_suite.Clock()
+    if sent:                                                         # with this run's own create and delete, both confirmed
+        for action in ("CREATE", "DELETE"):
+            op = pilot.send_address(state, action, "t", lambda: world.wall)
+            assert pilot.settle_address(state, op, action, clock.pause, clock, lambda *a: world.ask(*a)) is True
+    world.delete_bucket = "denied"
+    with pytest.raises(mp.Refused, match="the bucket .* delete is not acknowledged \\(AccessDenied\\)"):
+        world.remove()
+    assert world.buckets and world.child() is not None and "pilot_removed" not in world.state()
+    world.delete_bucket = "ok"
+    extra = dns_suite.rr(state["routing"]["name"], "A", [state["endpoint"]["address"]])
+    world.zones[state["zone"]["id"]]["sets"].append(extra)
+    deletes = len(world.by("s3api delete-bucket"))
+    wanted = ("this run's state holds no create of it that applied; it is not deleted" if sent
+              else "holds more than its routing record and this run sent no change of an address")
+    for _ in range(2):
+        with pytest.raises(mp.Refused, match=wanted):
+            world.remove()
+        assert world.buckets and len(world.by("s3api delete-bucket")) == deletes and extra in world.zones[state["zone"]["id"]]["sets"]
+        assert "removed" not in world.state() and "pilot_removed" not in world.state()
+    world.zones[state["zone"]["id"]]["sets"].remove(extra)
+    world.remove()
+    assert world.buckets == {} and world.state()["pilot_removed"] is True and world.state()["removed"]
+
+
 def test_a_run_with_dns_only_is_removed_without_reading_for_an_address(world):
     world.dns()
     zone = world.state()["zone"]["id"]
     world.remove()
-    assert world.state()["address_removed"] is True and world.state()["removed"] and world.child() is None
+    assert world.state()["pilot_removed"] is True and world.state()["removed"] and world.child() is None
     assert "bucket" not in world.state() and zone not in world.zones
 
 
