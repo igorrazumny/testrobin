@@ -61,8 +61,8 @@ def bucket_state(name, owner):
         return "ours"
     if aws_.code_of(err, "HeadBucket") == "404":
         return "absent"
-    raise Refused(f"the bucket {name} could not be read as this account's or as absent ({aws_.code_of(err, 'HeadBucket') or aws_.first_line(err)}); "
-                  "nothing was changed")
+    raise Refused(f"the bucket {name} could not be read as this account's or as absent "
+                  f"({aws_.code_of(err, 'HeadBucket') or aws_.first_line(err)}); what the state holds about it stands")
 
 
 def ensure_bucket(state, owner, wall):
@@ -89,7 +89,10 @@ def ensure_bucket(state, owner, wall):
         mp.save(state)
         rc, _, err = mp.aws_once("s3api", "create-bucket", "--bucket", name, "--region", REGION, "--create-bucket-configuration",
                                  f"LocationConstraint={REGION}", "--object-ownership", "BucketOwnerEnforced", "--output", "json")
-        if rc != 0:
+        if rc == 0:
+            waiting["accepted"] = True          # S3 said it made the bucket: kept before any further read can fail
+            mp.save(state)
+        else:
             say(f"the create's answer settles nothing ({aws_.code_of(err, 'CreateBucket') or aws_.first_line(err)}); the bucket is read")
         if bucket_state(name, owner) != "ours":
             raise Refused(f"after the create the bucket {name} is not there; whether the request still takes effect is not known; "
@@ -210,10 +213,44 @@ def read_config(dist):
     return config, etag
 
 
+def differences(actual, wanted, path="config"):
+    """Where the distribution's actual configuration is not what this run wrote down: every key the intent names must
+    hold the intended value, a list must have the same length and members in the same order; keys CloudFront adds by
+    itself (its defaults) are not differences. A list of paths, empty when it is the intent."""
+    if isinstance(wanted, dict):
+        if not isinstance(actual, dict):
+            return [path]
+        return [d for key in sorted(wanted) for d in differences(actual.get(key), wanted[key], f"{path}.{key}")]
+    if isinstance(wanted, list):
+        if not isinstance(actual, list) or len(actual) != len(wanted):
+            return [path]
+        return [d for n, item in enumerate(wanted) for d in differences(actual[n], item, f"{path}[{n}]")]
+    return [] if actual == wanted and type(actual) is type(wanted) else [path]
+
+
+def drift(config, wanted, enabled=None):
+    """The differences from the frozen intent, with Enabled as the phase wants it (None: either, during a removal)."""
+    intent = dict(wanted)
+    if enabled is None:
+        intent.pop("Enabled")
+    else:
+        intent["Enabled"] = enabled
+    return differences(config, intent)
+
+
 def is_ours(config, wanted):
+    """Whether it is this run's distribution at all: its caller reference and its one origin's name."""
     origins = (config.get("Origins") or {}).get("Items") or []
     return (config.get("CallerReference") == wanted["CallerReference"] and len(origins) == 1
             and origins[0].get("DomainName") == wanted["Origins"]["Items"][0]["DomainName"])
+
+
+def as_intended(dist, config, wanted, enabled):
+    """Refused when the actual configuration differs from what this run wrote down, apart from the phase's Enabled."""
+    found = drift(config, wanted, enabled)
+    if found:
+        raise Refused(f"the distribution {dist} is not configured as this run wrote down (differs at: {', '.join(found[:8])}); "
+                      "nothing was changed")
 
 
 def find_distribution(wanted):
@@ -251,13 +288,19 @@ def create_distribution(state, wall):
     return find_distribution(d["config"])
 
 
-def deployed(dist, enabled, pause, clock):
-    """True once that distribution reads Deployed with Enabled as wanted; False when it did not within the time."""
+def deployed(dist, wanted, enabled, pause, clock):
+    """True once that distribution reads Deployed with the intended configuration and Enabled as wanted; False when it
+    did not within the time. A configuration that differs from the intent is refused, not waited for."""
     end = clock() + DEPLOY_SECONDS
     while True:
         answer = aws_.asked("the distribution", "cloudfront", "get-distribution", "--id", dist).get("Distribution") or {}
-        if answer.get("Status") == "Deployed" and (answer.get("DistributionConfig") or {}).get("Enabled") is enabled:
-            return True
+        config = answer.get("DistributionConfig")
+        if not isinstance(config, dict):
+            raise Refused(f"the distribution {dist} did not read with its configuration")
+        if config.get("Enabled") is enabled:
+            as_intended(dist, config, wanted, enabled)
+            if answer.get("Status") == "Deployed":
+                return True
         if clock() >= end:
             return False
         pause(DEPLOY_PAUSE)
@@ -282,7 +325,11 @@ def ensure_distribution(state, wall, pause, clock):
                           "Run the same command again: it uses the same reference, never a new one")
         d["id"], d["domain"] = found
         mp.save(state)
-    if not deployed(d["id"], True, pause, clock):
+    config, _ = read_config(d["id"])
+    if config is None:
+        raise Refused(f"the distribution {d['id']} this run wrote down is not there; nothing was changed")
+    as_intended(d["id"], config, d["config"], True)
+    if not deployed(d["id"], d["config"], True, pause, clock):
         raise Refused(f"NOT CONFIRMED: the distribution {d['id']} does not read Deployed yet; run --pilot again in a few minutes: "
                       "it changes nothing and checks again")
     say(f"the distribution {d['id']} is Deployed at {d['domain']}")
@@ -340,6 +387,8 @@ def remove_pilot(state, left, pause, clock, wall):
         config, etag = read_config(d["id"])
         if config is not None and not is_ours(config, d["config"]):
             raise Refused(f"the distribution {d['id']} does not read as this run's; nothing more was changed")
+        if config is not None:
+            as_intended(d["id"], config, d["config"], None)     # only Enabled may differ, and only this removal changes it
         if config is not None and config.get("Enabled") is not False:
             say(f"disabling the distribution {d['id']}")
             d["disable"] = d["disable"] or mp.stamp(wall)
@@ -350,15 +399,16 @@ def remove_pilot(state, left, pause, clock, wall):
                 say(f"the update's answer settles nothing ({aws_.code_of(err, 'UpdateDistribution') or aws_.first_line(err)}); it is read")
             config, etag = read_config(d["id"])
         if config is not None:
-            if config.get("Enabled") is not False or not deployed(d["id"], False, pause, clock):
+            if config.get("Enabled") is not False or not deployed(d["id"], d["config"], False, pause, clock):
                 left.append(f"NOT CONFIRMED: the distribution {d['id']} does not read disabled and Deployed yet; run --remove again "
                             "in a few minutes")
                 return False
             say(f"deleting the distribution {d['id']}")
             d["delete"] = d["delete"] or mp.stamp(wall)
             mp.save(state)
-            config, etag = read_config(d["id"])     # the ETag of now: a delete with an older one is refused
+            config, etag = read_config(d["id"])     # the configuration and ETag of now: what is deleted is what was read
             if config is not None:
+                as_intended(d["id"], config, d["config"], False)
                 aws_.aws("cloudfront", "delete-distribution", "--id", d["id"], "--if-match", etag, "--output", "json")
             config, _ = read_config(d["id"])
         if config is not None:
@@ -369,20 +419,26 @@ def remove_pilot(state, left, pause, clock, wall):
         seen = bucket_state(b["name"], b["owner"])
         if seen == "ours" and not b["creates"]:
             left.append(f"a bucket named {b['name']} is this account's and this run sent no create for it, so it was left")
-        elif seen == "ours":
-            if mp.open_create(b):
-                mp.open_create(b)["seen"] = True
-            say(f"deleting the bucket {b['name']}")
-            b["delete"] = b["delete"] or mp.stamp(wall)
-            mp.save(state)
-            rc, _, err = aws_.aws("s3api", "delete-bucket", "--bucket", b["name"], "--expected-bucket-owner", b["owner"], "--output", "json")
-            if rc == 0 or aws_.code_of(err, "DeleteBucket") == "NoSuchBucket":
-                b["delete"]["acknowledged"] = True
-                mp.save(state)
-            if bucket_state(b["name"], b["owner"]) != "absent" or not b["delete"].get("acknowledged"):
-                left.append(f"the bucket {b['name']} is not confirmed gone ({aws_.code_of(err, 'DeleteBucket') or aws_.first_line(err) if rc else 'still listed'}); "
-                            "again: make measure-parked ARGS=--remove")
-        elif mp.open_create(b):
+        elif seen == "absent" and mp.open_create(b) and not b["delete"]:
             left.append(f"UNRESOLVED: a create of the bucket {b['name']} was {mp.sent_ago(mp.open_create(b), wall)} and the bucket is "
                         "not there; whether it still takes effect is not known. See OPERATIONS (make measure-parked, UNRESOLVED)")
+        elif b["creates"]:
+            # Gone needs two things on every path into here, not only on the call that first sent the delete: S3's own
+            # acknowledgement of a delete (it deleted it, or DeleteBucket's NoSuchBucket) and its own 404 for the bucket.
+            if seen == "ours" and mp.open_create(b):
+                mp.open_create(b)["seen"] = True
+            if not (b["delete"] or {}).get("acknowledged"):
+                say(f"deleting the bucket {b['name']}")
+                b["delete"] = b["delete"] or mp.stamp(wall)
+                mp.save(state)
+                rc, _, err = aws_.aws("s3api", "delete-bucket", "--bucket", b["name"], "--expected-bucket-owner", b["owner"], "--output", "json")
+                if rc == 0 or aws_.code_of(err, "DeleteBucket") == "NoSuchBucket":
+                    b["delete"]["acknowledged"] = True
+                    mp.save(state)
+                else:
+                    left.append(f"the bucket {b['name']}'s delete is not acknowledged ({aws_.code_of(err, 'DeleteBucket') or aws_.first_line(err)}); "
+                                "again: make measure-parked ARGS=--remove")
+            if b["delete"].get("acknowledged") and bucket_state(b["name"], b["owner"]) != "absent":
+                left.append(f"the bucket {b['name']}'s delete was acknowledged and the bucket still reads as there; again: "
+                            "make measure-parked ARGS=--remove")
     return len(left) == before

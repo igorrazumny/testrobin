@@ -638,6 +638,8 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
         return
     if waiting.get("change"):
         journal(f"Route 53 is known to have accepted this attempt as {waiting['change']}; GetChange decides it, not a word")
+    if waiting.get("accepted"):
+        journal("the service already answered that it made this; an attestation that the request cannot take effect is not taken")
     if not (isinstance(reason, str) and reason.strip() and isinstance(evidence, str) and evidence.strip()):
         journal("an attestation needs a reason and a reference to its evidence")
     waiting["attested"] = {"by": event["by"], "at": at, "reason": reason.strip(), "evidence": evidence.strip(),
