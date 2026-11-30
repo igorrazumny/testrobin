@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -71,9 +72,11 @@ ORIGIN_FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup-[0-9a-f]{16}|[0
                          r'mode=(?:(parked) target=(none|[0-9]{1,3}(?:\.[0-9]{1,3}){3})|(live) target=([0-9]{1,3}(?:\.[0-9]{1,3}){3}))"')
 ORIGIN_TTL = 60
 ORIGIN_PAGE = 100   # record sets in the one answer the name is read from; more at one name is unreadable
-# The one Route 53 request is a single attempt with these limits (the handler builds its client so), and it is only
-# begun while the observation's deadline is at least their sum away: what the deadline keeps for writing the record
-# is never spent on this read.
+# The one Route 53 request is a single attempt with these limits (the handler builds its client so). Those limits bound
+# a connect and each wait for bytes, not the whole request: an answer that keeps arriving in small pieces can last far
+# longer. So the request runs in a thread of its own and the
+# run waits for it at most their sum, on its own clock, and goes on without it; it is only begun while the
+# observation's deadline is at least that far away. The time kept for writing the record is therefore not spent here.
 ORIGIN_CONNECT_SECONDS, ORIGIN_READ_SECONDS = 2, 3
 
 
@@ -266,12 +269,33 @@ def _addresses(here):
     return out
 
 
+def _answer_within(seconds, call):
+    """call()'s answer, waited for at most `seconds` on this thread's own clock. A call that has not returned by then
+    is left behind in its daemon thread, its answer never used, and Unknown is raised: the caller gets control back
+    whatever the call is waiting for. An exception of the call is raised here as it was."""
+    box = {}
+
+    def work():
+        try:
+            box["answer"] = call()
+        except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread, which raises it
+            box["failure"] = exc
+    thread = threading.Thread(target=work, name="origin-read", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive() or not box:
+        raise Unknown(f"the origin name's read did not answer within {seconds:g} s")
+    if "failure" in box:
+        raise box["failure"]
+    return box["answer"]
+
+
 def read_origin(r53, cfg, deadline):
     """The origin name's record sets, from one answer of Route 53's listing (one answer is one view; pages could mix
     two). {"error"} when it could not be read whole or in time; else {"read": "absent"} or {"read": "present",
     "types", "a" (every A set's values and TTL as read), "consistent", "why", and, when the routing record has the
     plan's form, "revision", "owner", "mode", "target"}. A read that could not begin with its whole allowance before
-    the deadline, or that answered after it, is unknown.
+    the deadline, that did not answer within that allowance, or that answered after the deadline, is unknown.
     Consistent means: one plain TXT set in the plan's form, an A set exactly when the target is an address and then
     with that address, and nothing else at the name. The listing shows pending changes too and is no proof of what
     the name servers give, let alone of public routing."""
@@ -279,8 +303,8 @@ def read_origin(r53, cfg, deadline):
     if deadline - time.monotonic() < ORIGIN_CONNECT_SECONDS + ORIGIN_READ_SECONDS:
         return {"error": "Unknown: no time left in this run for the origin name's read"}
     try:
-        answer = r53.list_resource_record_sets(HostedZoneId=cfg["origin_zone"], StartRecordName=name,
-                                               MaxItems=str(ORIGIN_PAGE))
+        answer = _answer_within(ORIGIN_CONNECT_SECONDS + ORIGIN_READ_SECONDS, lambda: r53.list_resource_record_sets(
+            HostedZoneId=cfg["origin_zone"], StartRecordName=name, MaxItems=str(ORIGIN_PAGE)))
         page, truncated = answer.get("ResourceRecordSets"), answer.get("IsTruncated")
         if not isinstance(page, list) or not isinstance(truncated, bool) or \
                 not all(isinstance(s, dict) and isinstance(s.get("Name"), str) and isinstance(s.get("Type"), str) for s in page):

@@ -650,6 +650,85 @@ def test_the_origin_names_read_never_begins_without_its_whole_allowance_before_t
     assert rec.read_origin(late, CFG, 110.0) == {"error": "Unknown: the origin name's read answered after the run's deadline"}
 
 
+def test_an_answer_that_keeps_arriving_gives_control_back_at_the_allowance(monkeypatch):
+    """The SDK's limits bound a connect and each wait for bytes, not the request; an
+    answer delivered in small pieces held the run past its recording reserve. The run waits on its own clock."""
+    import threading
+    release, started = threading.Event(), threading.Event()
+    slow = Route53()
+    answer = slow.list_resource_record_sets
+
+    def dripping(**kw):
+        started.set()
+        release.wait(30)                                        # as a body that never stops arriving
+        return answer(**kw)
+    slow.list_resource_record_sets = dripping
+    monkeypatch.setattr(rec, "ORIGIN_CONNECT_SECONDS", 0.1)
+    monkeypatch.setattr(rec, "ORIGIN_READ_SECONDS", 0.1)
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300), intents=operator("sleep", force=True), origin=slow)
+    began = rec.time.monotonic()
+    try:
+        record = once(clients, app, cfg, budget=20.0)
+        took = rec.time.monotonic() - began
+    finally:
+        release.set()
+    assert started.is_set() and 0.2 <= took < 2.0, took
+    assert record["would"] == "nothing" and "the origin name's read did not answer within 0.2 s" in record["why"]
+    assert record["stored"] is True and record["pending"] is None and record["resolved"] == []
+    assert record["observed"]["origin"] == {"error": "Unknown: the origin name's read did not answer within 0.2 s"}
+
+
+def test_the_real_sdk_against_a_dripping_answer_returns_at_the_allowance(monkeypatch):
+    """The same with the real SDK and the handler's own client settings, against a responder on this machine that sends
+    a valid Route 53 answer in small pieces, each well inside the read limit (no other machine is asked)."""
+    boto3 = pytest.importorskip("boto3")
+    from botocore.config import Config
+    import socket
+    import threading
+    body = (b'<?xml version="1.0"?><ListResourceRecordSetsResponse xmlns="https://route53.amazonaws.com/doc/2013-04-01/">'
+            b"<ResourceRecordSets></ResourceRecordSets><IsTruncated>false</IsTruncated><MaxItems>100</MaxItems>"
+            b"</ListResourceRecordSetsResponse>")
+    server = socket.socket()
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    stop = threading.Event()
+
+    def serve():
+        conn, _ = server.accept()
+        conn.recv(65536)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: %d\r\n\r\n" % len(body))
+        for i in range(0, len(body), 8):                        # 8 bytes every 0.4 s: about 12 s in all
+            if stop.wait(0.4):
+                break
+            try:
+                conn.sendall(body[i:i + 8])
+            except OSError:
+                break
+        conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):      # made-up values: the responder checks nothing
+        monkeypatch.setenv(name, "test")
+    client = boto3.client("route53", endpoint_url=f"http://127.0.0.1:{server.getsockname()[1]}", region_name="us-east-1",
+                          config=Config(connect_timeout=rec.ORIGIN_CONNECT_SECONDS, read_timeout=rec.ORIGIN_READ_SECONDS,
+                                        retries={"total_max_attempts": 1}))
+    began = rec.time.monotonic()
+    try:
+        seen = rec.read_origin(client, CFG, began + 20)
+        took = rec.time.monotonic() - began
+    finally:
+        stop.set()
+        server.close()
+    assert seen == {"error": "Unknown: the origin name's read did not answer within 5 s"}
+    assert 4.9 <= took < 6.5, took
+
+
+def test_a_failure_of_the_read_in_its_thread_is_the_failure_the_record_names():
+    assert rec.read_origin(Route53(fail=TimeoutError()), CFG, rec.time.monotonic() + 20) == {"error": "TimeoutError"}
+    with pytest.raises(KeyError):
+        rec._answer_within(1, lambda: {}["x"])
+    assert rec._answer_within(1, lambda: 7) == 7
+
+
 def test_the_route53_client_is_one_attempt_within_the_reads_allowance(monkeypatch):
     built = {}
     clients, app, _ = world()
