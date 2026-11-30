@@ -111,6 +111,12 @@ setup-lifecycle:
 setup-cert:
 	bash deploy/aws/setup-cert.sh $(ARGS)
 
+# REQ-594 clause 6 (the origin name plan): the origin name's routing record, a TXT record
+# at origin.app.testrobin.ai (revision 0, parked) and no address. It creates only when nothing is at the name and
+# refuses anything else there. ARGS=--status reads only; the way back: ARGS=--remove (the exact record only).
+setup-origin-name:
+	python3 -I deploy/aws/setup_origin_name.py $(ARGS)
+
 # REQ-594 phase 2 step 3: the operator commands, in dry run (deploy/aws/lifecycle.sh; the operator plan's section 4).
 # Each writes the operators' dry-run item intent#dry-run only, then asks the reconciler once and says what it recorded.
 # lifecycle-status only reads. hold: HOURS=n, 1 to 72. sleep: refuses with work or unknown; ARGS=--force asks, typed.

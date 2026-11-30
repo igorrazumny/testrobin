@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""REQ-594 clause 6, phase 2 step 2 (the origin name plan, sections 2 and 3; certificate
+plan section 7): make setup-origin-name. The origin name's routing record, and nothing else.
+
+  (no argument)  creates the TXT record at origin.app.testrobin.ai when nothing of any type is at that name: one batch
+                 with one CREATE, which Route 53 refuses over an existing record set. Then it waits until Route 53 says
+                 the change is in sync, reads the name back and asks the zone's own name servers. Safe to repeat: the
+                 exact record already there is nothing to do. Anything else at the name is refused and nothing is
+                 changed, because once the reconciler owns the name this script must never write it.
+  --status       only reads: the zone, what is at the name, and what the zone's name servers answer.
+  --remove       deletes the exact record this script creates (value and TTL), and only when nothing else is at the name.
+
+What an answer of AWS settles: nothing by itself. The AWS CLI retries a failed request and shows its last attempt, so
+a refused CREATE can follow an attempt that made the record, and a lost answer says nothing either. After every change
+call the name is read back, and only that reading decides. A read that fails is unreadable, never absent. No traffic
+depends on this record: CloudFront keeps the load balancer as its origin until the cutover (build plan, step 6).
+"""
+import importlib.util
+import json
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+_spec = importlib.util.spec_from_file_location("cutover_barrier", HERE / "cutover_barrier.py")
+aws_ = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(aws_)                      # its aws(), asked(), code_of(), first_line()
+Refused = aws_.Refused
+
+ZONE = "testrobin.ai."                              # the public zone that holds app.testrobin.ai
+NAME = "origin.app.testrobin.ai."                   # as Route 53 writes a name: lower case, with the final dot
+TTL = 60
+VALUE = "v=1 rev=0 owner=setup target=parked"       # plan section 2; Route 53 keeps a TXT value inside double quotes
+QUOTED = f'"{VALUE}"'
+OURS = {"Name": NAME, "Type": "TXT", "TTL": TTL, "ResourceRecords": [{"Value": QUOTED}]}
+FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup|[0-9a-f]{32,}) target=(parked|[0-9]{1,3}(?:\.[0-9]{1,3}){3})"')
+PAGE, PAGES = 100, 5                                # record sets asked for at once, and how often at most
+SYNC_SECONDS, SYNC_PAUSE = 180.0, 5.0               # Route 53 says a change reaches its servers within 60 seconds
+SETTLE, SETTLE_PAUSE = 4, 3.0                       # readings of the name after a change call whose answer settles nothing
+ZONE_ID = re.compile(r"/hostedzone/(Z[A-Z0-9]+)")
+CHANGE_ID = re.compile(r"/change/[A-Z0-9]+")
+
+
+def say(text):
+    print(text, flush=True)
+
+
+def zone_id():
+    """The id of the one zone named testrobin.ai, which must be public. Two zones can carry one name (a private one
+    beside the public one), and the listing's order is no choice between them."""
+    answer = aws_.asked("the hosted zones", "route53", "list-hosted-zones")
+    zones = answer.get("HostedZones")
+    if not isinstance(zones, list) or answer.get("IsTruncated") or answer.get("NextToken") or answer.get("NextMarker"):
+        raise Refused("the hosted zones did not read as one whole list")
+    named = [z for z in zones if isinstance(z, dict) and z.get("Name") == ZONE]
+    if len(named) != 1:
+        raise Refused(f"{len(named)} hosted zones are named {ZONE}; exactly one is expected")
+    found = ZONE_ID.fullmatch(str(named[0].get("Id", "")))
+    if not found or (named[0].get("Config") or {}).get("PrivateZone") is not False:
+        raise Refused(f"the zone {ZONE} did not read as a public zone with an id")
+    return found.group(1)
+
+
+def at_name(zone):
+    """Every record set at the origin name, of any type. A listing that starts at a name answers with the next names
+    in Route 53's own order when nothing is there, so each set's name is compared, and the reading is whole only when
+    the listing went past the name or ended."""
+    sets, start = [], ["--start-record-name", NAME]
+    for _ in range(PAGES):
+        answer = aws_.asked("the record sets at the origin name", "route53", "list-resource-record-sets",
+                            "--hosted-zone-id", zone, *start, "--max-items", str(PAGE))
+        page = answer.get("ResourceRecordSets")
+        if not isinstance(page, list) or not all(isinstance(s, dict) and isinstance(s.get("Name"), str) for s in page):
+            raise Refused("the record sets at the origin name did not read as a list of record sets")
+        here = [s for s in page if s["Name"] == NAME]
+        if here != page[:len(here)]:
+            raise Refused("the listing gave the origin name's record sets out of order")
+        sets += here
+        truncated = answer.get("IsTruncated")
+        if not isinstance(truncated, bool):
+            raise Refused("the listing does not say whether it is whole")
+        if len(here) < len(page) or not truncated:
+            return sets
+        if answer.get("NextRecordName") != NAME:
+            return sets
+        start = ["--start-record-name", NAME, "--start-record-type", str(answer.get("NextRecordType"))]
+        if answer.get("NextRecordIdentifier") is not None:
+            start += ["--start-record-identifier", str(answer["NextRecordIdentifier"])]
+    raise Refused(f"more than {PAGE * PAGES} record sets are at the origin name")
+
+
+def state(sets):
+    """'nothing', 'ours' (exactly the record of plan section 2 and nothing else) or 'other'."""
+    if not sets:
+        return "nothing"
+    return "ours" if sets == [OURS] else "other"
+
+
+def described(sets):
+    """What is at the name, for a person: each set's type, TTL and values; a routing value in the plan's form is named."""
+    lines = []
+    for s in sets:
+        values = [r.get("Value") for r in s.get("ResourceRecords") or [] if isinstance(r, dict)]
+        extra = sorted(set(s) - {"Name", "Type", "TTL", "ResourceRecords"})
+        line = f"  {s.get('Type')} TTL {s.get('TTL')}: {', '.join(map(str, values)) or 'no plain values'}"
+        if extra:
+            line += f" (also: {', '.join(extra)})"
+        if s.get("Type") == "TXT" and len(values) == 1 and isinstance(values[0], str) and FORM.fullmatch(values[0]):
+            rev, owner, target = FORM.fullmatch(values[0]).groups()
+            line += f"  [routing revision {rev}, owner {owner}, target {target}]"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def batch(action):
+    return json.dumps({"Comment": f"REQ-594 make setup-origin-name: {action} the origin name's routing record",
+                       "Changes": [{"Action": action, "ResourceRecordSet": OURS}]})
+
+
+def in_sync(change, pause=time.sleep, clock=time.monotonic):
+    """True once Route 53 says the change is INSYNC; False when it did not say so in time or could not be asked."""
+    end = clock() + SYNC_SECONDS
+    while True:
+        rc, out, _ = aws_.aws("route53", "get-change", "--id", change, "--output", "json")
+        try:
+            status = json.loads(out)["ChangeInfo"]["Status"] if rc == 0 else None
+        except (ValueError, KeyError, TypeError):
+            status = None
+        if status == "INSYNC":
+            return True
+        if clock() >= end:
+            return False
+        pause(SYNC_PAUSE)
+
+
+def change(zone, action, wanted, pause=time.sleep, clock=time.monotonic):
+    """One batch with one change, then the reading that decides. Returns the sets read last; raises Refused when the
+    name does not read as `wanted` ('ours' after a CREATE, 'nothing' after a DELETE)."""
+    operation = "ChangeResourceRecordSets"
+    rc, out, err = aws_.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone,
+                            "--change-batch", batch(action), "--output", "json")
+    accepted = None
+    if rc == 0:
+        try:
+            accepted = json.loads(out)["ChangeInfo"]["Id"]
+        except (ValueError, KeyError, TypeError):
+            accepted = None
+        if not isinstance(accepted, str) or not CHANGE_ID.fullmatch(accepted):
+            accepted = None
+    if accepted:
+        say(f"Route 53 accepted the batch ({accepted}); waiting until it says the change is in sync")
+        if not in_sync(accepted, pause, clock):
+            say(f"Route 53 did not say INSYNC within {SYNC_SECONDS:.0f} s; the name is read all the same")
+    else:
+        why = aws_.code_of(err, operation) or aws_.first_line(err) if rc != 0 else "an answer without a change id"
+        say(f"the batch's answer settles nothing ({why}); the name is read to see what holds")
+    sets = at_name(zone)
+    for _ in range(SETTLE - 1):
+        if state(sets) == wanted:
+            break
+        if accepted:        # accepted and in sync, or timed out: one reading after the wait is what holds
+            break
+        pause(SETTLE_PAUSE)
+        sets = at_name(zone)
+    if state(sets) != wanted:
+        raise Refused(f"after the {action} the origin name reads as:\n{described(sets) or '  nothing'}")
+    return sets
+
+
+def name_servers(zone):
+    answer = aws_.asked("the zone", "route53", "get-hosted-zone", "--id", zone)
+    servers = (answer.get("DelegationSet") or {}).get("NameServers")
+    if not isinstance(servers, list) or not servers or not all(isinstance(s, str) and re.fullmatch(r"[a-z0-9.-]+", s) for s in servers):
+        raise Refused("the zone's name servers could not be read")
+    return servers
+
+
+def dig(server):
+    """The TXT values one name server gives for the origin name, without recursion: a list, or None when it could
+    not be asked. An empty list is that server's own 'no such record'."""
+    try:
+        r = subprocess.run(["dig", "+norecurse", "+short", "+time=5", "+tries=2", "TXT", NAME, f"@{server}"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or any(line.startswith(";") for line in r.stdout.splitlines()):
+        return None
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+
+def served(zone, wanted, ask=dig):
+    """Whether the zone's own name servers give `wanted` (a list of values): (all that answered agree, lines)."""
+    lines, right, answered = [], True, 0
+    for server in name_servers(zone):
+        got = ask(server)
+        if got is None:
+            lines.append(f"  {server}: could not be asked")
+            continue
+        answered += 1
+        right = right and got == wanted
+        lines.append(f"  {server}: {', '.join(got) or 'no TXT record'}")
+    return right and answered > 0, lines
+
+
+def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
+    zone = zone_id()
+    sets = at_name(zone)
+    now = state(sets)
+    say(f"the zone {ZONE} is {zone}")
+    if now == "other":
+        raise Refused(f"something else is at {NAME}, so nothing was changed:\n{described(sets)}")
+    if now == "ours":
+        say(f"the routing record is already there, exactly as intended; nothing to do:\n{described(sets)}")
+    else:
+        say(f"nothing is at {NAME}; creating the routing record")
+        sets = change(zone, "CREATE", "ours", pause, clock)
+        say(f"CREATED and read back:\n{described(sets)}")
+    ok, lines = served(zone, [QUOTED], ask)
+    say("the zone's name servers answer:\n" + "\n".join(lines))
+    if not ok:
+        raise Refused("the record is in the zone, and not every name server that could be asked gives it (or none could "
+                      "be asked); run --status again in a minute")
+    say("DONE: the origin name has its routing record (revision 0, parked) and no address")
+
+
+def status(ask=dig):
+    zone = zone_id()
+    sets = at_name(zone)
+    say(f"the zone {ZONE} is {zone}")
+    now = state(sets)
+    if now == "nothing":
+        say(f"nothing is at {NAME}")
+    elif now == "ours":
+        say(f"the setup's routing record is at {NAME}, exactly as created:\n{described(sets)}")
+    else:
+        say(f"at {NAME}, not the setup's record alone:\n{described(sets)}")
+    _, lines = served(zone, [QUOTED], ask)
+    say("the zone's name servers answer:\n" + "\n".join(lines))
+
+
+def remove(pause=time.sleep, clock=time.monotonic):
+    zone = zone_id()
+    sets = at_name(zone)
+    now = state(sets)
+    if now == "nothing":
+        say(f"nothing is at {NAME}; nothing to remove")
+        return
+    if now == "other":
+        raise Refused(f"what is at {NAME} is not the setup's record alone, so nothing was removed:\n{described(sets)}")
+    change(zone, "DELETE", "nothing", pause, clock)
+    say(f"REMOVED: nothing is at {NAME} any more")
+
+
+def main(argv):
+    modes = {(): setup, ("--status",): status, ("--remove",): remove}
+    run = modes.get(tuple(argv))
+    if run is None:
+        print("usage: setup_origin_name.py [--status|--remove]", file=sys.stderr)
+        return 2
+    try:
+        run()
+    except Refused as exc:
+        print(f"REFUSED: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
