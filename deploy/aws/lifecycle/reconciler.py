@@ -71,6 +71,10 @@ ORIGIN_FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup-[0-9a-f]{16}|[0
                          r'mode=(?:(parked) target=(none|[0-9]{1,3}(?:\.[0-9]{1,3}){3})|(live) target=([0-9]{1,3}(?:\.[0-9]{1,3}){3}))"')
 ORIGIN_TTL = 60
 ORIGIN_PAGE = 100   # record sets in the one answer the name is read from; more at one name is unreadable
+# The one Route 53 request is a single attempt with these limits (the handler builds its client so), and it is only
+# begun while the observation's deadline is at least their sum away: what the deadline keeps for writing the record
+# is never spent on this read.
+ORIGIN_CONNECT_SECONDS, ORIGIN_READ_SECONDS = 2, 3
 
 
 def config(env=None):
@@ -249,14 +253,31 @@ def _plain_set(s, kind):
     return value if isinstance(value, str) and set(records[0]) == {"Value"} else None
 
 
-def read_origin(r53, cfg):
+def _addresses(here):
+    """What the name's A record sets hold, as they were read, whether or not they fit the routing record: each set's
+    values and TTL, and what else it carries (an alias, a weight), so the record shows what caused a refusal."""
+    out = []
+    for s in here:
+        if s["Type"] == "A":
+            records = s.get("ResourceRecords")
+            values = [r.get("Value") for r in records if isinstance(r, dict)] if isinstance(records, list) else []
+            out.append({"values": [v for v in values if isinstance(v, str)], "ttl": s.get("TTL") if _whole(s.get("TTL")) else None,
+                        "also": sorted(set(s) - {"Name", "Type", "TTL", "ResourceRecords"})})
+    return out
+
+
+def read_origin(r53, cfg, deadline):
     """The origin name's record sets, from one answer of Route 53's listing (one answer is one view; pages could mix
-    two). {"error"} when it could not be read whole; else {"read": "absent"} or {"read": "present", "types",
-    "consistent", "why", and, when the routing record has the plan's form, "revision", "owner", "mode", "target"}.
+    two). {"error"} when it could not be read whole or in time; else {"read": "absent"} or {"read": "present",
+    "types", "a" (every A set's values and TTL as read), "consistent", "why", and, when the routing record has the
+    plan's form, "revision", "owner", "mode", "target"}. A read that could not begin with its whole allowance before
+    the deadline, or that answered after it, is unknown.
     Consistent means: one plain TXT set in the plan's form, an A set exactly when the target is an address and then
     with that address, and nothing else at the name. The listing shows pending changes too and is no proof of what
     the name servers give, let alone of public routing."""
     name = cfg["origin_name"]
+    if deadline - time.monotonic() < ORIGIN_CONNECT_SECONDS + ORIGIN_READ_SECONDS:
+        return {"error": "Unknown: no time left in this run for the origin name's read"}
     try:
         answer = r53.list_resource_record_sets(HostedZoneId=cfg["origin_zone"], StartRecordName=name,
                                                MaxItems=str(ORIGIN_PAGE))
@@ -273,9 +294,11 @@ def read_origin(r53, cfg):
         return {"error": f"Unknown: {exc}"}
     except Exception as exc:  # noqa: BLE001
         return {"error": type(exc).__name__}
+    if time.monotonic() > deadline:
+        return {"error": "Unknown: the origin name's read answered after the run's deadline"}
     if not here:
         return {"read": "absent"}
-    seen = {"read": "present", "types": sorted(s["Type"] for s in here), "consistent": False}
+    seen = {"read": "present", "types": sorted(s["Type"] for s in here), "a": _addresses(here), "consistent": False}
     texts = [s for s in here if s["Type"] == "TXT"]
     value = _plain_set(texts[0], "TXT") if len(texts) == 1 else None
     form = ORIGIN_FORM.fullmatch(value) if value else None
@@ -349,7 +372,7 @@ def observe(clients, cfg, deadline, http):
     service, tasks = read_ecs(clients["ecs"], cfg)
     return {"item": read_item(clients["dynamodb"], cfg), "intents": read_intents(clients["dynamodb"], cfg),
             "service": service, "tasks": tasks, "app": read_app(clients["ssm"], http, cfg, tasks, deadline),
-            "origin": read_origin(clients["route53"], cfg)}
+            "origin": read_origin(clients["route53"], cfg, deadline)}
 
 
 # --- what it would do ----------------------------------------------------------------------------------
@@ -692,7 +715,9 @@ def handler(event, context):
     import boto3                       # provided by the Lambda runtime
     from botocore.config import Config
     bounded = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2})
-    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "ssm", "route53")}
+    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "ssm")}
+    clients["route53"] = boto3.client("route53", config=Config(   # one attempt, within read_origin's allowance
+        connect_timeout=ORIGIN_CONNECT_SECONDS, read_timeout=ORIGIN_READ_SECONDS, retries={"total_max_attempts": 1}))
     budget = max(1.0, context.get_remaining_time_in_millis() / 1000.0 - 5.0) if context else 20.0
     record = run(clients, config(), budget=budget)
     print(json.dumps({"lifecycle": record["mode"], "would": record["would"], "why": record["why"],

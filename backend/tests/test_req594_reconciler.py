@@ -552,7 +552,7 @@ def test_the_setups_record_reads_parked_at_revision_0_and_changes_no_decision():
     clients, app, cfg = world(app=App(quiescent=True, idle=7300))
     record = once(clients, app, cfg)
     assert record["would"] == "sleep"
-    assert record["observed"]["origin"] == {"read": "present", "types": ["TXT"], "consistent": True, "why": None, "revision": 0,
+    assert record["observed"]["origin"] == {"read": "present", "types": ["TXT"], "a": [], "consistent": True, "why": None, "revision": 0,
                                             "owner": "setup-0123456789abcdef", "mode": "parked", "target": "none"}
     assert len(clients["route53"].calls) == 1
     stored = rec.plain(clients["dynamodb"].writes[-1]["ExpressionAttributeValues"][":d"])
@@ -606,12 +606,74 @@ def test_a_consistent_live_pair_and_a_parked_address_read_as_consistent():
         seen = record["observed"]["origin"]
         assert record["would"] == "sleep" and seen["consistent"] is True and (seen["mode"], seen["target"]) == (mode, target)
         assert seen["types"] == ["A", "TXT"] and seen["owner"] == LEASE
+        assert seen["a"] == [{"values": [target], "ttl": 60, "also": []}]
+
+
+def test_the_address_records_are_kept_as_they_were_read_also_when_they_contradict():
+    """The record must show which address and TTL caused a refusal."""
+    txt = rrset("TXT", f'"v=1 rev=3 owner={LEASE} mode=live target=203.0.113.7"')
+    cases = [([rrset("A", "203.0.113.99", ttl=61), txt], [{"values": ["203.0.113.99"], "ttl": 61, "also": []}]),
+             ([rrset("A", "203.0.113.7", ttl=300), txt], [{"values": ["203.0.113.7"], "ttl": 300, "also": []}]),
+             ([{**rrset("A", "203.0.113.7"), "ResourceRecords": [{"Value": "203.0.113.7"}, {"Value": "203.0.113.8"}]}, txt],
+              [{"values": ["203.0.113.7", "203.0.113.8"], "ttl": 60, "also": []}]),
+             ([{"Name": ORIGIN, "Type": "A", "AliasTarget": {"DNSName": "d1.cloudfront.net."}}, txt], [{"values": [], "ttl": None, "also": ["AliasTarget"]}]),
+             ([rrset("A", "203.0.113.7", SetIdentifier="a", Weight=1), rrset("A", "203.0.113.8", SetIdentifier="b", Weight=1), txt],
+              [{"values": ["203.0.113.7"], "ttl": 60, "also": ["SetIdentifier", "Weight"]}, {"values": ["203.0.113.8"], "ttl": 60, "also": ["SetIdentifier", "Weight"]}]),
+             ([rrset("A", "203.0.113.5")], [{"values": ["203.0.113.5"], "ttl": 60, "also": []}])]      # no routing record at all
+    for sets, kept in cases:
+        clients, app, cfg = world(origin=Route53(sets))
+        record = once(clients, app, cfg)
+        assert record["would"] == "nothing" and record["observed"]["origin"]["consistent"] is False
+        assert record["observed"]["origin"]["a"] == kept
+        stored = rec.plain(clients["dynamodb"].writes[-1]["ExpressionAttributeValues"][":d"])
+        assert stored["observed"]["origin"]["a"] == kept, "it is in the stored record, not only in the returned one"
+
+
+def test_the_origin_names_read_never_begins_without_its_whole_allowance_before_the_deadline(monkeypatch):
+    """The time the deadline keeps for writing the record is not spent on this read."""
+    for budget in (0, 4.9):
+        clients, app, cfg = world(app=App(quiescent=True, idle=7300))
+        record = once(clients, app, cfg, budget=budget)
+        assert clients["route53"].calls == [] and record["would"] == "nothing"
+        assert "no time left in this run for the origin name's read" in record["why"] and record["stored"] is True
+    clients, app, cfg = world(app=App(quiescent=True, idle=7300))
+    assert once(clients, app, cfg, budget=5.5)["would"] == "sleep" and len(clients["route53"].calls) == 1
+    clock = {"now": 100.0}
+    monkeypatch.setattr(rec.time, "monotonic", lambda: clock["now"])
+    late = Route53()
+    answer = late.list_resource_record_sets
+
+    def slow(**kw):
+        clock["now"] += 30.0                                    # the answer arrives after the deadline
+        return answer(**kw)
+    late.list_resource_record_sets = slow
+    assert rec.read_origin(late, CFG, 110.0) == {"error": "Unknown: the origin name's read answered after the run's deadline"}
+
+
+def test_the_route53_client_is_one_attempt_within_the_reads_allowance(monkeypatch):
+    built = {}
+    clients, app, _ = world()
+
+    def client(name, config):
+        built[name] = config
+        return clients[name]
+    for k, v in {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_CLUSTER": "testrobin", "ECS_SERVICE": "testrobin",
+                 "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
+                 "ORIGIN_ZONE_ID": "Z0123456789EXAMPLE001", "ORIGIN_NAME": ORIGIN}.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setitem(sys.modules, "boto3", types.SimpleNamespace(client=client))
+    monkeypatch.setitem(sys.modules, "botocore", types.ModuleType("botocore"))
+    monkeypatch.setitem(sys.modules, "botocore.config", types.SimpleNamespace(Config=lambda **kw: kw))
+    monkeypatch.setattr(rec, "OPENER", types.SimpleNamespace(open=app))
+    rec.handler({}, types.SimpleNamespace(get_remaining_time_in_millis=lambda: 30_000))
+    assert built["route53"] == {"connect_timeout": 2, "read_timeout": 3, "retries": {"total_max_attempts": 1}}
+    assert built["route53"]["connect_timeout"] + built["route53"]["read_timeout"] == rec.ORIGIN_CONNECT_SECONDS + rec.ORIGIN_READ_SECONDS
 
 
 def test_the_next_names_of_the_zone_are_not_read_as_the_origin_name():
-    assert rec.read_origin(Route53([]), CFG) == {"read": "absent"}
+    assert rec.read_origin(Route53([]), CFG, rec.time.monotonic() + 20) == {"read": "absent"}
     full = Route53(answer={"ResourceRecordSets": [rrset("TXT", PARKED)] + NEXT_NAMES * 49 + [NEXT_NAMES[0]], "IsTruncated": True})
-    assert rec.read_origin(full, CFG)["consistent"] is True, "a full answer that went past the name is whole for the name"
+    assert rec.read_origin(full, CFG, rec.time.monotonic() + 20)["consistent"] is True, "a full answer that went past the name is whole for the name"
 
 
 def test_the_reconciler_and_the_setup_step_hold_the_same_form_and_the_dry_run_never_changes_dns():
