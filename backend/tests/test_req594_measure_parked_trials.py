@@ -196,6 +196,28 @@ def test_what_ended_the_process_is_named_as_itself(served, monkeypatch):
     assert seen["ended"] == "no-program" and trials.classify(seen, BUCKET) == ("client", "no-program")
 
 
+def test_the_limits_are_cut_at_the_launch_to_the_moment_the_child_must_have_ended_by(served):
+    held = threading.Event()
+    s = served(lambda path, send: held.wait(20))
+    lines = []
+
+    def record(args, **kw):
+        lines.append((args, kw["timeout"]))
+        return subprocess.run(args, **kw)
+    began = time.monotonic()
+    seen = trials.probe(s.url("/hang"), max_time=8.0, connect=4.0, process=12.0, run=record, ends=time.monotonic() + 3.0)
+    held.set()
+    (args, timeout) = lines[0]
+    limit = float(args[args.index("--max-time") + 1])
+    assert 0.9 < limit <= 1.0 and 1.9 < timeout <= 2.0 and float(args[args.index("--connect-timeout") + 1]) <= limit
+    assert seen["exit"] == 28 and time.monotonic() - began < 2.0, "curl ended itself two seconds before the moment, with nobody ending it"
+    assert abs(seen["limits"]["max_time"] - limit) < 0.001
+    asked = len(s.asked)
+    seen = trials.probe(s.url("/late"), run=record, ends=time.monotonic() + 2.4)
+    assert seen["ended"] == "not-launched" and len(lines) == 1 and len(s.asked) == asked, "too near: no child, no request"
+    assert trials.classify(seen, BUCKET) == ("client", "not-launched")
+
+
 def test_a_write_out_that_does_not_parse_and_a_missing_header_file_are_said(served):
     s = served(lambda path, send: send(answer("404 Not Found", {"Server": "AmazonS3"}, S3_BODY)))
 

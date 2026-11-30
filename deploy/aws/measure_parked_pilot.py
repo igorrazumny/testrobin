@@ -429,7 +429,7 @@ def prepare_address(state, action, trial, wall):
     # the latest effective change is this run's applied create, an address of exactly the recorded value that somebody
     # else removed and remade cannot be told from this run's own by these reads, and is deleted. Accepted for the run's
     # own disposable zone; it is no proof of exclusive ownership.
-    done = sorted((a for a in entry["creates"] + entry["deletes"] if not a.get("attested")), key=lambda a: a["seq"])
+    done = sorted((a for a in entry["creates"] + entry["deletes"] if not a.get("attested") and not a.get("never_sent")), key=lambda a: a["seq"])
     latest = done[-1] if done else None
     if action == "DELETE" and not (latest is not None and latest in entry["creates"] and (latest.get("seen") or latest.get("synced"))):
         raise Refused("the address is at the name and this run's latest change of it is not a create that applied; it is not deleted")

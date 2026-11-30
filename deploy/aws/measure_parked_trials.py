@@ -71,12 +71,27 @@ def kept(path):
         return None
 
 
-def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subprocess.run, clock=time.monotonic, wall=time.time, host=None):
+def launch_limits(ends, clock, max_time, process):
+    """(curl's whole-transfer limit, the process limit) for a child started NOW that must have ended by `ends` on the
+    monotonic clock, or None when that is too near to start one. curl's own limit keeps two seconds' distance, so a
+    child whose parent was killed still ends before `ends`: nobody else would end it."""
+    if ends is None:
+        return max_time, process
+    life = ends - clock()
+    max_time, process = min(max_time, life - 2.0), min(process, life - 1.0)
+    return (max_time, process) if max_time >= 0.5 else None
+
+
+def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subprocess.run, clock=time.monotonic, wall=time.time, host=None,
+          ends=None):
     """One GET as one curl process, and everything it showed. Nothing is retried, no redirect is followed, no
     configuration file and no proxy is used, no compression is asked for, and a completed 404 or 503 is an answer, not
     a failure. `ended` says how the process ended: "exit" (curl's own exit code is in `exit`), "process-timeout" (this
     side ended it; curl said nothing), "no-program", or "output-failure" (its files could not be made or read). The
-    timings are curl's own and cumulative from its start; the wall and monotonic times are this host's."""
+    timings are curl's own and cumulative from its start; the wall and monotonic times are this host's.
+    With `ends` (a moment on the monotonic clock by which the child must have ended, as the state's note of this probe
+    promises) the limits are cut to it at the launch itself, after every preparation here that can take time; when it
+    is too near, nothing is started and `ended` is "not-launched"."""
     seen = {"url": url, "host": host, "limits": {"max_time": max_time, "connect": connect, "process": process}, "ended": "exit", "exit": None,
             "error": None, "timings": None, "remote_ip": None, "http_version": None, "status": None, "headers": {}, "head": None,
             "body": None, "code": None, "bucket": None}
@@ -88,11 +103,16 @@ def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subproce
                 "wall_end": wall(), "mono_end": clock()}
     with work as folder:
         head, body = os.path.join(folder, "head"), os.path.join(folder, "body")
+        seen["wall_start"], seen["mono_start"] = wall(), clock()
+        limits = launch_limits(ends, clock, max_time, process)      # the last thing before the child: nothing blocks after it
+        if limits is None:
+            return {**seen, "ended": "not-launched", "wall_end": wall(), "mono_end": clock()}
+        max_time, process = limits
+        seen["limits"] = {"max_time": max_time, "connect": min(connect, max_time), "process": process}
         args = [CURL, "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", f"={scheme}", "--max-time", f"{max_time:.3f}",
-                "--connect-timeout", f"{connect:.3f}", "--retry", "0", "--max-redirs", "0", "--max-filesize", str(BODY_LIMIT),
+                "--connect-timeout", f"{min(connect, max_time):.3f}", "--retry", "0", "--max-redirs", "0", "--max-filesize", str(BODY_LIMIT),
                 "--user-agent", AGENT, "--output", body, "--dump-header", head, "--write-out", "%{json}"]
         args += (["--header", f"Host: {host}"] if host else []) + [url]
-        seen["wall_start"], seen["mono_start"] = wall(), clock()
         try:
             r = run(args, capture_output=True, text=True, timeout=process)      # on a timeout the child is ended and reaped
         except subprocess.TimeoutExpired:
@@ -127,7 +147,7 @@ def classify(seen, bucket):
       error-observed  502, 503 or 504 from CloudFront
       client          the request did not complete here; the reason names how
       unexpected      anything else, also an S3-shaped answer that is not this run's"""
-    if seen["ended"] != "exit":
+    if seen["ended"] != "exit":                 # also "not-launched": no observation, and never an answer
         return "client", seen["ended"]
     if seen["exit"] != 0:
         return "client", EXITS.get(seen["exit"], f"curl-exit-{seen['exit']}")
@@ -224,12 +244,17 @@ def unfinished(state):
     return [t for t in state.get("trials") or [] if t["started"] and not t["ended"]]
 
 
-def note_probe(state, wall, process=PROCESS):
-    """Written before EVERY probe: when it starts and the latest moment its process can still be running. An
-    interrupted command therefore cannot make the run look quieter than it was."""
-    now = wall()
+def note_probe(state, wall, clock=time.monotonic, process=PROCESS):
+    """Written before EVERY probe: when it is noted and the latest moment its process may still be running. Returned:
+    that same moment on the monotonic clock, read first, so it is never later than the one written down. The probe is
+    then launched with limits cut to it (launch_limits), however long this write or anything after it took: the
+    promise in the state covers the child's whole life, or no child is started. An
+    interrupted command therefore cannot make the run look quieter than it was, and a removal that waits until
+    `active_until` does not begin while a probe of a killed command still runs."""
+    ends, now = clock() + process + 1.0, wall()
     state["probing"] = {"last_start": now, "active_until": now + process + 1.0}
     mp.save(state)
+    return ends
 
 
 def quiet_for(state, wall):
@@ -430,8 +455,10 @@ class Trial:
             raise OutOfBudget()
         if left < 0.5:
             return None
-        note_probe(self.state, self.tools.wall)
-        seen = self.tools.probe(f"https://{self.state['distribution']['domain']}{path}", max_time=left, connect=min(CONNECT, left), process=left + 4.0)
+        lease = note_probe(self.state, self.tools.wall, self.tools.clock)
+        ends = min(lease, self.tools.clock() + self.remaining())    # the child's life; the window's end only shortens the request (left)
+        seen = self.tools.probe(f"https://{self.state['distribution']['domain']}{path}", max_time=left, connect=min(CONNECT, left), process=left + 4.0,
+                                ends=ends)
         kind, reason = classify(seen, self.state["bucket"]["name"])
         first = (seen["timings"] or {}).get("time_starttransfer")
         row = {"n": len(self.rows) + 1, "path": path, "role": role, "class": kind, "reason": reason, "start": self.since(seen["mono_start"]),
@@ -443,15 +470,32 @@ class Trial:
             raise Void(f"an unexpected answer on {path}: {reason}")
         return row
 
-    def send(self, action):
-        """The change: journalled, then its one request started on a thread of its own; the probes go on at once."""
+    def send(self, action, after):
+        """The change: journalled, then its one request started on a thread of its own; the probes go on at once.
+        `after` is what must still fit into the run's two hours once the request is out (the window, the wait for the
+        answer, a look). It is asked before the preparation and again at the launch itself, after everything that can
+        take time (the name's reading, the journal, the record's line): when it no longer fits, the request is not
+        started, and its entry says so itself (`never_sent`), apart from a request that went out with an unknown
+        outcome. Between that last question and the start of the request nothing blocks."""
         pilot = mp.pilot_part()
-        if self.remaining() < 0.5:          # asked again right before the change: nothing is journalled or sent after the two hours
+        if self.remaining() < after:
             raise OutOfBudget()
-        self.op, self.action = pilot.prepare_address(self.state, action, self.entry["id"], self.tools.wall), action
+        op = pilot.prepare_address(self.state, action, self.entry["id"], self.tools.wall)
         entry = pilot.address_entry(self.state)
-        args = mp.batch_args(self.op, entry["zone"], [(action, entry["set"])])
-        self.write("change", phase="journalled", action=action, marker=self.op["marker"], seq=self.op["seq"])
+        args = mp.batch_args(op, entry["zone"], [(action, entry["set"])])
+        try:
+            self.write("change", phase="journalled", action=action, marker=op["marker"], seq=op["seq"])
+            fits = self.remaining() >= after
+        except EvidenceLost:
+            fits = False
+        if not fits:
+            op["never_sent"] = {"at": self.tools.wall(), "why": self.lost or "the run's two hours could no longer hold what must follow the change"}
+            mp.save(self.state)
+            if self.lost:
+                raise EvidenceLost(self.lost)
+            self.write("change", phase="never-sent", marker=op["marker"])
+            raise OutOfBudget()
+        self.op, self.action = op, action
         self.t0 = self.tools.clock()
         self.sender = self.tools.spawn(lambda: mp.aws_once(*args))
         self.write("change", phase="request-started", wall=self.tools.wall())
@@ -586,8 +630,8 @@ def wake(run, before, unprimed=False):
             started = run.tools.clock()
             primed.append(run.probe(*run.fresh()[:1], "prime"))
             run.rest(started)
-    run.send("CREATE")
     stable, window = Stable(), before["negative_time"] + MARGIN
+    run.send("CREATE", window + ANSWER_WAIT + LOOK_LIMIT)
     ended = run.watch(window, iter(run.fresh, None), stable.take)
     after = [r for r in run.rows if r["role"] == "fresh"]
     seen = summary(run, after)
@@ -603,7 +647,7 @@ def wake(run, before, unprimed=False):
 
 
 def sleep(run, before):
-    run.send("DELETE")
+    run.send("DELETE", SLEEP_WINDOW + ANSWER_WAIT + LOOK_LIMIT)
     run.watch(SLEEP_WINDOW, iter(run.fresh, None))
     seen = summary(run, run.rows)
     last = run.rows[-1]["class"] if run.rows else None
@@ -626,7 +670,7 @@ def cache(run, before):
         run.rest(started)
     if baseline is None:
         raise Void(f"no error was observed on the fixed path within {CACHE_PRIME:.0f} s (client failures only establish no baseline); nothing was sent")
-    run.send("CREATE")
+    run.send("CREATE", before["negative_time"] + MARGIN + ANSWER_WAIT + LOOK_LIMIT)
     turn, found = {"n": 0}, {}
 
     def paths():

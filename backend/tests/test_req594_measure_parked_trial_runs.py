@@ -48,7 +48,7 @@ class Sim:
         self.cloud, self.t, self.cost = cloud, 0.0, 0.05
         self.answer_delay, self.look_delay, self.lag = 2.0, 0.0, 20.0     # the change's answer; a look; CloudFront behind Route 53
         self.changes, self.probes, self.spawned, self.noted, self.rule = [], [], [], [], None
-        self.sent_at, self.started_last_look_at = 0.0, 0.0
+        self.sent_at, self.started_last_look_at, self.not_launched = 0.0, 0.0, 0
         real = cloud.before
 
         def before(cmd, args):
@@ -74,13 +74,20 @@ class Sim:
         effective = [action for at, action in self.changes if at + self.lag <= self.t]
         return "origin" if effective and effective[-1] == "CREATE" else "error"
 
-    def probe(self, url, max_time=8.0, connect=4.0, process=12.0, host=None):
+    def probe(self, url, max_time=8.0, connect=4.0, process=12.0, host=None, ends=None):
         start, bucket = self.t, self.cloud.state()["bucket"]["name"]
+        limits = part.launch_limits(ends, lambda: self.t, max_time, process)       # as the real probe does at its launch
+        if limits is None:
+            self.not_launched += 1
+            return {"url": url, "host": host, "ended": "not-launched", "exit": None, "error": None, "timings": None, "remote_ip": None,
+                    "http_version": None, "status": None, "headers": {}, "head": None, "body": None, "code": None, "bucket": None,
+                    "mono_start": start, "mono_end": start, "wall_start": BASE + start, "wall_end": BASE + start}
+        max_time = limits[0]
         if host:
             token = "origin" if host in self.cloud.buckets else "unexpected"
         else:
             self.noted.append(mp.load()["probing"]["last_start"] == BASE + start)
-            self.probes.append({"url": url, "start": start, "max_time": max_time})
+            self.probes.append({"url": url, "start": start, "max_time": max_time, "lease": mp.load()["probing"]["active_until"] - BASE})
             token = (self.rule and self.rule(url, len(self.probes))) or self.through_cloudfront()
         if token == "interrupt":
             raise KeyboardInterrupt()
@@ -569,6 +576,83 @@ def test_the_budget_is_asked_again_after_the_reading_and_right_before_the_change
         part.reserve_trial = real_reserve
     assert sim.probes == [], "nothing was probed"
     assert "address" not in world.state()["sets"], "the change was not journalled or sent after the deadline"
+
+
+def test_a_probe_whose_note_was_written_late_is_not_started_past_the_end_it_promised(sim, world, monkeypatch):
+    """The state's write stalls after the probe's latest end was computed."""
+    real, stall = mp.save, {"at": 7, "n": 0}
+
+    def slow_save(state):
+        real(state)
+        if "probing" in state and not state.get("trials", [{}])[-1].get("ended"):
+            stall["n"] += 1
+            if stall["n"] == stall["at"]:
+                sim.pause(13.5)                                      # the write returned thirteen and a half seconds later
+            elif stall["n"] == 20:
+                sim.pause(9.0)                                       # and once nine seconds later: four are left of the promise
+    monkeypatch.setattr(mp, "save", slow_save)
+    sim.trial("steady")
+    assert sim.not_launched == 1 and len(sim.probes) == 59, "the seventh was not started: its promised end had passed"
+    assert all(p["start"] + p["max_time"] <= p["lease"] - 2.0 + 1e-6 for p in sim.probes), "every child's own limit ends before the end written down"
+    short = [p for p in sim.probes if p["max_time"] < 8.0]
+    assert len(short) == 1 and 1.9 < short[0]["max_time"] < 2.1, "four seconds of the promise left: curl gets two"
+    rows = [x for x in record(world) if x["line"] == "probe"]
+    assert [x["reason"] for x in rows if x["class"] == "client"] == ["not-launched"] and len(rows) == 60
+    assert part.launch_limits(None, lambda: 0.0, 8.0, 12.0) == (8.0, 12.0) and part.launch_limits(100.0, lambda: 97.6, 8.0, 12.0) is None
+    assert part.launch_limits(100.0, lambda: 90.0, 8.0, 12.0) == (8.0, 9.0) and part.launch_limits(100.0, lambda: 97.0, 8.0, 12.0) == (1.0, 2.0)
+    ends = part.note_probe(mp.load(), lambda: 500.0, lambda: 40.0)
+    assert ends == 53.0 and mp.load()["probing"] == {"last_start": 500.0, "active_until": 513.0}, "the same moment on both clocks"
+
+
+def test_a_change_that_no_longer_fits_at_its_launch_is_never_sent_and_says_so_itself(sim, world, monkeypatch):
+    """The preparation takes time after the budget was asked."""
+    low_soa(world)
+    state = mp.load()
+    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE - 7200 + 480))     # 480 s left; an unprimed wake may need 465
+    mp.save(state)
+    real = pilot.prepare_address
+
+    def slow(state_, action, trial, wall):
+        op = real(state_, action, trial, wall)
+        sim.pause(100.0)                                             # the name's reading and the journal took a hundred seconds
+        return op
+    monkeypatch.setattr(pilot, "prepare_address", slow)
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial wake-1-.* is not a result \\(the run's two hours ended while it observed"):
+        sim.trial("wake", unprimed=True)
+    state = world.state()
+    (op,) = state["sets"]["address"]["creates"]
+    assert op["never_sent"]["why"] == "the run's two hours could no longer hold what must follow the change" and op["change"] is None
+    assert dns_suite_changes(world, state) == [] and sim.spawned[-1] == "trial-over" and sim.probes == [], "no request, no probe"
+    assert [x["phase"] for x in record(world) if x["line"] == "change"] == ["journalled", "never-sent"]
+    assert mp.open_op(state["sets"]["address"]) is None and pilot.address_state(state) == "absent", "not an open change: it never went out"
+    assert not any("an open change of the address" in line for line in part.status_lines(state, lambda: BASE + sim.t))
+    monkeypatch.setattr(pilot, "prepare_address", real)
+    # a journal line that cannot be kept: the request is not started either, and the entry says why
+    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE + sim.t - 600))
+    mp.save(state)
+    real_write = part.Record.write
+
+    def no_journal_line(self, line, /, **fields):
+        if line == "change" and fields.get("phase") == "journalled":
+            raise part.EvidenceLost("a change line of the record could not be written (OSError)")
+        return real_write(self, line, **fields)
+    monkeypatch.setattr(part.Record, "write", no_journal_line)
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial wake-2-.*a change line of the record could not be written"):
+        sim.trial("wake", unprimed=True)
+    state = world.state()
+    assert "could not be written" in state["sets"]["address"]["creates"][1]["never_sent"]["why"] and dns_suite_changes(world, state) == []
+    monkeypatch.setattr(part.Record, "write", real_write)
+    sim.trial("wake", unprimed=True)                                 # and the next trial is free to send its own
+    state = world.state()
+    assert [bool(a.get("never_sent")) for a in state["sets"]["address"]["creates"]] == [True, True, False] and state["trials"][-1]["ended"] == "valid"
+    present_op = state["sets"]["address"]["creates"][2]
+    assert present_op["seq"] == 3 and present_op["confirmed"] is True
+    state = mp.load()
+    unsent = pilot.prepare_address(state, "DELETE", "t", lambda: BASE)   # a delete that was journalled and never started
+    unsent["never_sent"] = {"at": BASE, "why": "as a trial marks it"}
+    mp.save(state)
+    gone = pilot.send_address(state, "DELETE", "t", lambda: BASE)
+    assert gone["of"] == present_op["marker"] and gone["seq"] == 5, "an entry that never went out is no change: the create is still the latest"
 
 
 def test_the_end_of_a_trial_starts_no_new_look_and_does_not_leave_one_running(sim, world, monkeypatch):

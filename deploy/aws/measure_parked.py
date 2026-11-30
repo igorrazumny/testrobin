@@ -391,7 +391,7 @@ def open_op(entry):
         # A change whose propagation matters to what comes next (the trials' address) is settled only when it is
         # confirmed: INSYNC for its own change id, or every name server of the run's zone giving the state it wants.
         # Having read as applied in Route 53's listing, which shows pending changes too, is not that.
-        if a.get("attested"):
+        if a.get("attested") or a.get("never_sent"):    # attested by the operator, or never started by the trial that journalled it
             return True
         return bool(a.get("confirmed")) if a.get("propagation") else bool(a.get("seen") or a.get("synced"))
     waiting = [a for a in list(entry["creates"]) + list(entry.get("deletes") or []) if not settled(a)]
