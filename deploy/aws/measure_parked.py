@@ -183,7 +183,10 @@ def ensure_zone(state, wall=time.time):
         found = find_zone(z["name"], z["reference"])
         if not found:
             say(f"creating the run's zone {z['name']} (reference {z['reference']})")
-            z["create"] = stamp(wall)       # sent, outcome unknown, until the zone is read
+            if z.get("create"):             # the same request again: its first sending and every id it got stay
+                z["create"].setdefault("sent_again_at", []).append(wall())
+            else:
+                z["create"] = stamp(wall)   # sent, outcome unknown, until the zone is read
             save(state)
             rc, out, err = aws_.aws("route53", "create-hosted-zone", "--name", z["name"], "--caller-reference", z["reference"],
                                     "--hosted-zone-config", "Comment=REQ-594 make measure-parked: disposable,PrivateZone=false",
@@ -501,28 +504,37 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
         if origin.zone_id() != parent:
             raise Refused("the production zone is another than the one this run wrote down; nothing more was changed")
         sets = origin.at_name(parent, wanted["Name"])
-        if sets == [wanted]:
-            say(f"removing the delegation at {wanted['Name']} from {PARENT}")
-            if open_create(d):
-                open_create(d)["seen"] = True       # it reads as applied: the one outstanding create is settled
-            d["delete"] = {**stamp(wall, state, "delete delegation"), "seen": False}
-            save(state)
-            change_exact(state, d["delete"], parent, "DELETE", wanted, pause, clock)
-            sets = []
-        if sets:
+        if sets == [wanted] and not d["creates"]:
+            # A record of exactly the planned value is there and this run never sent a create for it: a planned value
+            # is no receipt. It is not this run's to delete, and the run's zone stays
+            # while the production zone delegates to it.
             delegation_gone = False
-            left.append(f"what is at {wanted['Name']} in {PARENT} is not the delegation this run made, so it was left:\n{origin.described(sets)}")
-        elif open_create(d):
-            delegation_gone = False
-            left.append(f"UNRESOLVED: a create of the delegation was {sent_ago(open_create(d), wall)} and {wanted['Name']} reads "
-                        "empty; whether it still takes effect is not known. The run's zone is kept. See OPERATIONS (make "
-                        "measure-parked, UNRESOLVED)")
-        elif d.get("delete") and not d["delete"].get("synced") and not not_delegated(parent, wanted["Name"], ask):
-            delegation_gone = False
-            left.append(f"NOT CONFIRMED: the delegation at {wanted['Name']} reads as deleted in Route 53's listing, but its change "
-                        "did not read INSYNC and not every name server of the production zone says the name is not delegated")
+            left.append(f"a delegation is at {wanted['Name']} in {PARENT} and this run sent no create for it, so it was left:\n"
+                        f"{origin.described(sets)}")
         else:
-            say(f"no delegation is at {wanted['Name']} in {PARENT}")
+            if sets == [wanted]:
+                say(f"removing the delegation at {wanted['Name']} from {PARENT}")
+                if open_create(d):
+                    open_create(d)["seen"] = True       # it reads as applied: the one outstanding create is settled
+                d["delete"] = {**stamp(wall, state, "delete delegation"), "seen": False}
+                save(state)
+                change_exact(state, d["delete"], parent, "DELETE", wanted, pause, clock)
+                sets = []
+            if sets:
+                delegation_gone = False
+                left.append(f"what is at {wanted['Name']} in {PARENT} is not the delegation this run made, so it was left:\n"
+                            f"{origin.described(sets)}")
+            elif open_create(d):
+                delegation_gone = False
+                left.append(f"UNRESOLVED: a create of the delegation was {sent_ago(open_create(d), wall)} and {wanted['Name']} reads "
+                            "empty; whether it still takes effect is not known. The run's zone is kept. See OPERATIONS (make "
+                            "measure-parked, UNRESOLVED)")
+            elif d.get("delete") and not d["delete"].get("synced") and not not_delegated(parent, wanted["Name"], ask):
+                delegation_gone = False
+                left.append(f"NOT CONFIRMED: the delegation at {wanted['Name']} reads as deleted in Route 53's listing, but its "
+                            "change did not read INSYNC and not every name server of the production zone says the name is not delegated")
+            else:
+                say(f"no delegation is at {wanted['Name']} in {PARENT}")
     pending = settle_pending(state, pause, clock)
     if held and delegation_gone and not pending:
         say(f"deleting the run's zone {held}")

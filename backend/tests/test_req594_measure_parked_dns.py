@@ -615,6 +615,45 @@ def test_removal_recovers_the_zone_by_the_original_reference_and_keeps_its_known
     assert world.child() is None and world.state()["removed"] and len(world.by("route53 create-hosted-zone")) == 2
 
 
+def test_removal_does_not_delete_a_delegation_this_run_never_sent_a_create_for(world):
+    """A planned exact value is no receipt of a sent creation."""
+    real, state_at = world.aws, {}
+
+    def aws(*args):                                                  # the exact record is there before this run reads the name
+        if args[:2] == ("route53", "get-hosted-zone") and world.child() and not state_at:
+            z = world.state()["zone"]
+            world.zones[PARENT_ID]["sets"].append(rr(z["name"], "NS", [f"{s}." for s in sorted(CHILD_SERVERS)]))
+            state_at["done"] = True
+        return real(*args)
+    mp.aws_.aws = aws
+    with pytest.raises(mp.Refused, match="the delegation is at its name and this run's state holds no request for it"):
+        world.dns()
+    mp.aws_.aws = real
+    assert world.state()["sets"]["delegation"]["creates"] == [] and world.changes(PARENT_ID) == []
+    with pytest.raises(mp.Refused, match="a delegation is at m[0-9a-f]{12}.testrobin.ai. in testrobin.ai. and this run sent no create for it, so it "
+                                         "was left(.|\n)*the run's zone Z0CHILD1 is kept: its delegation is not confirmed gone"):
+        world.remove()
+    assert world.changes(PARENT_ID) == [], "no DELETE in the production zone without a CREATE of this run's"
+    assert len(world.zones[PARENT_ID]["sets"]) == 5 and world.child() is not None and "removed" not in world.state()
+
+
+def test_a_repeated_zone_create_keeps_its_first_entry_and_every_id(world):
+    """The second --dns replaced the zone create's entry with a fresh one."""
+    world.hide_zone, world.insync = 3, False
+    with pytest.raises(mp.Refused, match="is not there after the create"):
+        world.dns()
+    first = world.state()["zone"]["create"]
+    assert first["change"] == "/change/C0ZONECREATE"
+    world.wall += 60
+    with pytest.raises(mp.Refused):
+        world.dns()                                                  # the same reference again; the listing still hides it
+    world.insync = True
+    world.dns()
+    create = world.state()["zone"]["create"]
+    assert create["sent_at"] == first["sent_at"] and create["change"] == "/change/C0ZONECREATE" and create["synced"] is True
+    assert create["sent_again_at"] == [first["sent_at"] + 60] and world.state()["pending"] == {}
+
+
 def test_a_record_the_state_holds_no_request_for_is_not_adopted(world):
     world.dns()
     state = world.state()
