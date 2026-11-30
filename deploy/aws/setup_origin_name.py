@@ -15,6 +15,14 @@ change (plan section 3a). With the mark there, or unreadable, this script create
 missing after the hand-over is an incident, never a fresh install, and the routing revision is never reset to 0.
 Every created record carries a token of its own (owner=setup-<16 hex>), so a record made again after a removal is
 another value, and a batch prepared against the earlier one is refused by Route 53.
+The mark is no lock across two services: it is read first and once more just before a change, and a run already past
+that second reading can still change the name. That window is the cutover's to close (plan section 3a): it publishes
+its own record against the exact value it read, so a setup change in between makes its batch fail, never the reverse.
+
+Three things are kept apart, and DONE needs all of them: the record reads in Route 53's own listing (which shows
+pending changes too); Route 53 said the change is INSYNC, when the change's id is known; and every one of the zone's
+name servers gave the value itself, as an authoritative answer. A server that could not be asked, or answered with
+a failure, is not agreement.
 
 What an answer of AWS settles: nothing by itself. The AWS CLI retries a failed request and shows its last attempt, so
 a refused CREATE can follow an attempt that made the record, and a lost answer says nothing either. After every change
@@ -176,10 +184,11 @@ def change(zone, action, value, pause=time.sleep, clock=time.monotonic):
     raises Refused when the name does not read as wanted: that record alone after a CREATE, nothing after a DELETE.
     A record another writer added beside it meanwhile is reported and left alone."""
     wanted = [record(value)] if action == "CREATE" else []
+    before_handover("creates" if action == "CREATE" else "removes")   # read once more, as late as a reading can be
     operation = "ChangeResourceRecordSets"
     rc, out, err = aws_.aws("route53", "change-resource-record-sets", "--hosted-zone-id", zone,
                             "--change-batch", batch(action, value), "--output", "json")
-    accepted = None
+    accepted, synced = None, None
     if rc == 0:
         try:
             accepted = json.loads(out)["ChangeInfo"]["Id"]
@@ -189,7 +198,8 @@ def change(zone, action, value, pause=time.sleep, clock=time.monotonic):
             accepted = None
     if accepted:
         say(f"Route 53 accepted the batch ({accepted}); waiting until it says the change is in sync")
-        if not in_sync(accepted, pause, clock):
+        synced = in_sync(accepted, pause, clock)
+        if not synced:
             say(f"Route 53 did not say INSYNC within {SYNC_SECONDS:.0f} s; the name is read all the same")
     else:
         why = aws_.code_of(err, operation) or aws_.first_line(err) if rc != 0 else "an answer without a change id"
@@ -207,7 +217,7 @@ def change(zone, action, value, pause=time.sleep, clock=time.monotonic):
             "whether the batch was applied is not known: a request without an answer can still take effect"
         raise Refused(f"after the {action} the origin name reads as:\n{described(sets) or '  nothing'}\n{known}; "
                       "nothing was repaired or removed; run --status before anything else")
-    return sets
+    return sets, synced
 
 
 def name_servers(zone):
@@ -218,31 +228,61 @@ def name_servers(zone):
     return servers
 
 
+HEADER = re.compile(r";; ->>HEADER<<- opcode: QUERY, status: ([A-Z]+), id: [0-9]+")
+FLAGS = re.compile(r";; flags:([a-z ]*); QUERY: 1, ANSWER: ([0-9]+), ")
+
+
 def dig(server):
-    """The TXT values one name server gives for the origin name, without recursion: a list, or None when it could
-    not be asked. An empty list is that server's own 'no such record'."""
+    """The TXT values one name server gives for the origin name, without recursion: a list, or None when that server
+    gave no authoritative answer. Only NOERROR or NXDOMAIN with the authoritative flag is an answer; a failure code
+    (SERVFAIL and REFUSED come with exit status 0 and no answer lines), a referral, a time-out or an answer whose
+    lines do not fit its own count is None. An empty list is that server's own 'no TXT record at this name'."""
     try:
-        r = subprocess.run(["dig", "+norecurse", "+short", "+time=5", "+tries=2", "TXT", NAME, f"@{server}"],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["dig", "+norecurse", "+noall", "+comments", "+answer", "+time=5", "+tries=2", "TXT", NAME,
+                            f"@{server}"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if r.returncode != 0 or any(line.startswith(";") for line in r.stdout.splitlines()):
+    lines = r.stdout.splitlines()
+    status = [m.group(1) for m in map(HEADER.fullmatch, lines) if m]
+    flags = [m for m in map(FLAGS.match, lines) if m]
+    if r.returncode != 0 or len(status) != 1 or len(flags) != 1 or status[0] not in ("NOERROR", "NXDOMAIN"):
         return None
-    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+    if "aa" not in flags[0].group(1).split() or "tc" in flags[0].group(1).split():
+        return None
+    answers = [line.split("\t") for line in lines if line and not line.startswith(";")]
+    if len(answers) != int(flags[0].group(2)) or (status[0] == "NXDOMAIN" and answers):
+        return None
+    values = []
+    for fields in answers:
+        fields = [f for f in fields if f]
+        if len(fields) != 5 or fields[0] != NAME or fields[2:4] != ["IN", "TXT"]:
+            return None
+        values.append(fields[4])
+    return values
 
 
 def served(zone, wanted, ask=dig):
-    """Whether the zone's own name servers give `wanted` (a list of values): (all that answered agree, lines)."""
-    lines, right, answered = [], True, 0
+    """Whether every one of the zone's own name servers gives exactly `wanted` (a list of values; empty for no TXT
+    record): (yes, lines). A server that gave no authoritative answer makes it no."""
+    lines, right = [], True
     for server in name_servers(zone):
         got = ask(server)
-        if got is None:
-            lines.append(f"  {server}: could not be asked")
-            continue
-        answered += 1
         right = right and got == wanted
-        lines.append(f"  {server}: {', '.join(got) or 'no TXT record'}")
-    return right and answered > 0, lines
+        lines.append(f"  {server}: " + ("no authoritative answer" if got is None else ", ".join(got) or "no TXT record"))
+    return right, lines
+
+
+def confirmed(zone, wanted, synced, what, ask):
+    """The completion gate after the name read as wanted in Route 53's listing: Refused unless Route 53 said INSYNC
+    (when the change's id is known) and every name server gives `wanted`."""
+    ok, lines = served(zone, wanted, ask)
+    say("the zone's name servers answer:\n" + "\n".join(lines))
+    if synced is False or not ok:
+        missing = ["Route 53 did not say the change is INSYNC"] * (synced is False) + \
+                  ["not every name server gives it as an authoritative answer"] * (not ok)
+        raise Refused(f"NOT CONFIRMED: {what} in Route 53's listing, which also shows pending changes, but "
+                      f"{' and '.join(missing)}. Nothing is wrong yet and nothing was undone; run the same command "
+                      "again in a minute: it changes nothing and checks the name servers again")
 
 
 def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
@@ -257,13 +297,9 @@ def setup(pause=time.sleep, clock=time.monotonic, ask=dig):
         say(f"a setup record is already there, alone; nothing to do:\n{described(sets)}")
     else:
         say(f"nothing is at {NAME}; creating the routing record")
-        sets = change(zone, "CREATE", new_value(), pause, clock)
-        say(f"CREATED and read back:\n{described(sets)}")
-    ok, lines = served(zone, [sets[0]["ResourceRecords"][0]["Value"]], ask)
-    say("the zone's name servers answer:\n" + "\n".join(lines))
-    if not ok:
-        raise Refused("the record is in the zone, and not every name server that could be asked gives it (or none could "
-                      "be asked); run --status again in a minute")
+        sets, synced = change(zone, "CREATE", new_value(), pause, clock)
+        say(f"CREATED, as Route 53's listing reads:\n{described(sets)}")
+    confirmed(zone, [sets[0]["ResourceRecords"][0]["Value"]], synced if now == "nothing" else None, "the record is there", ask)
     say("DONE: the origin name has its routing record (revision 0, parked) and no address")
 
 
@@ -283,18 +319,20 @@ def status(ask=dig):
     say("the zone's name servers answer:\n" + "\n".join(lines))
 
 
-def remove(pause=time.sleep, clock=time.monotonic):
+def remove(pause=time.sleep, clock=time.monotonic, ask=dig):
     before_handover("removes")
     zone = zone_id()
     sets = at_name(zone)
     now = state(sets)
+    synced = None
     if now == "nothing":
-        say(f"nothing is at {NAME}; nothing to remove")
-        return
+        say(f"nothing is at {NAME} in Route 53's listing; nothing to remove")
     if now == "other":
         raise Refused(f"what is at {NAME} is not a setup record alone, so nothing was removed:\n{described(sets)}")
-    change(zone, "DELETE", sets[0]["ResourceRecords"][0]["Value"], pause, clock)
-    say(f"REMOVED: nothing is at {NAME} any more")
+    if now == "ours":
+        _, synced = change(zone, "DELETE", sets[0]["ResourceRecords"][0]["Value"], pause, clock)
+    confirmed(zone, [], synced, "the record is gone", ask)
+    say(f"{'REMOVED' if now == 'ours' else 'CONFIRMED'}: nothing is at {NAME}, and every name server says so")
 
 
 def main(argv):

@@ -49,6 +49,7 @@ class Zone:
         self.change = "ok"      # ok | lost-made | lost | retried (made, then told it exists) | denied | raced | beside
         self.mark = False       # the cutover's hand-over mark: False | True | an answer of a failed read
         self.pending, self.truncated_key = 1, True
+        self.on_listing = lambda: None   # what happens while the name's record sets are being read
         self.servers = SERVERS
 
     def changes(self):
@@ -88,6 +89,7 @@ class Zone:
             return 0, json.dumps({"HostedZone": {"Id": f"/hostedzone/{ZONE_ID}"}, "DelegationSet": {"NameServers": self.servers}}), ""
         if cmd == "route53 list-resource-record-sets":
             assert after("--hosted-zone-id") == ZONE_ID and after("--start-record-name") == NAME
+            self.on_listing()
             here = sorted((s for s in self.sets if s["Name"] == NAME), key=lambda s: s["Type"])
             if "--start-record-type" in args:
                 here = [s for s in here if s["Type"] >= after("--start-record-type")]
@@ -143,7 +145,7 @@ def world(monkeypatch):
         zone.clock = Clock()
         zone.ask = lambda server: [s["ResourceRecords"][0]["Value"] for s in zone.sets if s["Name"] == NAME and s["Type"] == "TXT"]
         zone.setup = lambda: origin.setup(zone.clock.pause, zone.clock, lambda server: zone.ask(server))
-        zone.remove = lambda: origin.remove(zone.clock.pause, zone.clock)
+        zone.remove = lambda: origin.remove(zone.clock.pause, zone.clock, lambda server: zone.ask(server))
         return zone
     return make
 
@@ -156,7 +158,7 @@ def test_nothing_at_the_name_one_create_of_the_exact_record_then_read_back_and_s
     assert batch["Changes"] == [{"Action": "CREATE", "ResourceRecordSet": OURS}]
     assert zone.sets == [OURS]
     out = capsys.readouterr().out
-    assert "CREATED and read back" in out and "DONE: the origin name has its routing record (revision 0, parked) and no address" in out
+    assert "CREATED, as Route 53's listing reads" in out and "DONE: the origin name has its routing record (revision 0, parked) and no address" in out
     assert "[routing revision 0, owner setup-0123456789abcdef, parked, target none]" in out
     assert zone.clock.now > 0, "it waited while the change was pending"
     assert [c[:2] for c in zone.calls].index(["route53", "get-change"]) < len(zone.calls) - 2, "in sync is asked before the read-back"
@@ -331,32 +333,51 @@ def test_a_listing_that_pages_inside_the_name_is_read_to_its_end(world, monkeypa
         origin.at_name(ZONE_ID)
 
 
-def test_a_change_that_never_reads_in_sync_is_still_settled_by_the_reading(world, capsys):
+def test_a_change_that_never_reads_in_sync_is_not_done_although_the_listing_and_the_servers_show_it(world, capsys):
     zone = world()
     zone.pending = 10 ** 6
-    zone.setup()
-    assert "did not say INSYNC within 180 s" in capsys.readouterr().out and zone.sets == [OURS]
+    with pytest.raises(origin.Refused, match="NOT CONFIRMED: the record is there in Route 53's listing, which also shows pending "
+                                             "changes, but Route 53 did not say the change is INSYNC. Nothing is wrong yet"):
+        zone.setup()
+    out = capsys.readouterr().out
+    assert "did not say INSYNC within 180 s" in out and "DONE" not in out and zone.sets == [OURS]
     assert zone.clock.now >= origin.SYNC_SECONDS
+    zone.setup()        # the same command again: no change, and every name server gives the value
+    assert len(zone.changes()) == 1 and "DONE: the origin name has its routing record" in capsys.readouterr().out
 
 
-def test_the_name_servers_must_give_the_record(world, capsys):
+def test_done_needs_the_value_from_every_name_server(world, capsys):
     wrong = world()
     wrong.ask = lambda server: [] if server == SERVERS[1] else [VALUE]
-    with pytest.raises(origin.Refused, match="the record is in the zone, and not every name server"):
+    with pytest.raises(origin.Refused, match="NOT CONFIRMED: the record is there .* but not every name server gives it"):
         wrong.setup()
-    assert wrong.sets == [OURS] and f"{SERVERS[1]}: no TXT record" in capsys.readouterr().out
-    silent = world()
-    silent.ask = lambda server: None
-    with pytest.raises(origin.Refused, match="or none could"):
-        silent.setup()
+    out = capsys.readouterr().out
+    assert wrong.sets == [OURS] and f"{SERVERS[1]}: no TXT record" in out and "DONE" not in out
     one = world()
-    one.ask = lambda server: None if server == SERVERS[0] else [VALUE]
+    one.ask = lambda server: None if server == SERVERS[0] else [VALUE]     # a server that cannot be asked is not agreement
+    with pytest.raises(origin.Refused, match="NOT CONFIRMED"):
+        one.setup()
+    assert f"{SERVERS[0]}: no authoritative answer" in capsys.readouterr().out
+    one.ask = lambda server: [VALUE]
     one.setup()
-    assert f"{SERVERS[0]}: could not be asked" in capsys.readouterr().out
+    assert len(one.changes()) == 1 and "DONE" in capsys.readouterr().out
+    both = world()
+    both.pending, both.ask = 10 ** 6, lambda server: None
+    with pytest.raises(origin.Refused, match="did not say the change is INSYNC and not every name server"):
+        both.setup()
     odd = world()
     odd.servers = ["ns-1.example.org; rm"]
     with pytest.raises(origin.Refused, match="name servers could not be read"):
         odd.setup()
+
+
+def test_a_mark_that_appears_after_the_first_reading_still_stops_the_change(world):
+    for sets, run in (([], "setup"), ([dict(OURS)], "remove")):
+        zone = world(*sets)
+        zone.on_listing = lambda zone=zone: setattr(zone, "mark", True)     # the cutover writes its mark meanwhile
+        with pytest.raises(origin.Refused, match="handed over to the reconciler"):
+            getattr(zone, run)()
+        assert zone.changes() == [] and len([c for c in zone.calls if c[:2] == ["ssm", "get-parameter"]]) == 2
 
 
 @pytest.mark.parametrize("sets,line", [
@@ -378,9 +399,22 @@ def test_remove_deletes_the_exact_record_and_reads_that_it_is_gone(world, capsys
     zone.remove()
     (call,) = zone.changes()
     assert json.loads(call[call.index("--change-batch") + 1])["Changes"] == [{"Action": "DELETE", "ResourceRecordSet": OURS}]
-    assert zone.sets == [] and "REMOVED: nothing is at origin.app.testrobin.ai. any more" in capsys.readouterr().out
+    assert zone.sets == [] and "REMOVED: nothing is at origin.app.testrobin.ai., and every name server says so" in capsys.readouterr().out
     zone.remove()
-    assert len(zone.changes()) == 1 and "nothing to remove" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert len(zone.changes()) == 1 and "nothing to remove" in out and "CONFIRMED: nothing is at" in out and "REMOVED" not in out
+
+
+def test_a_removal_is_not_confirmed_while_a_name_server_still_gives_the_record(world, capsys):
+    zone = world(dict(OURS))
+    zone.ask = lambda server: [VALUE] if server == SERVERS[0] else []
+    with pytest.raises(origin.Refused, match="NOT CONFIRMED: the record is gone in Route 53's listing"):
+        zone.remove()
+    assert zone.sets == [] and "REMOVED" not in capsys.readouterr().out
+    zone.ask = lambda server: None
+    with pytest.raises(origin.Refused, match="NOT CONFIRMED"):
+        zone.remove()
+    assert len(zone.changes()) == 1
 
 
 def test_a_removal_is_settled_by_reading_too(world):
@@ -402,25 +436,46 @@ def test_main_knows_three_modes_and_says_a_refusal(world, monkeypatch, capsys):
     assert origin.main(["--remove"]) == 1 and zone.changes() == []
 
 
-def test_dig_reads_one_servers_own_answer(monkeypatch):
+def answer(status="NOERROR", flags="qr aa", count=1, lines=None):
+    """What dig prints with +noall +comments +answer (read from the real zone's servers on 2026-11-30)."""
+    body = [f"{NAME}\t60\tIN\tTXT\t{VALUE}"] if lines is None else lines
+    return "\n".join([";; Got answer:", f";; ->>HEADER<<- opcode: QUERY, status: {status}, id: 49953",
+                      f";; flags: {flags}; QUERY: 1, ANSWER: {count}, AUTHORITY: 4, ADDITIONAL: 1", "", ";; OPT PSEUDOSECTION:",
+                      "; EDNS: version: 0, flags:; udp: 4096", *([";; ANSWER SECTION:", *body, ""] if body else [])]) + "\n"
+
+
+@pytest.mark.parametrize("out,rc,expected", [
+    (answer(), 0, [VALUE]),
+    (answer("NXDOMAIN", count=0, lines=[]), 0, []),
+    (answer(count=0, lines=[]), 0, []),                                   # the name exists, without a TXT record
+    (answer("SERVFAIL", "qr", 0, []), 0, None),                           # exit status 0 and no lines: not an absence
+    (answer("REFUSED", "qr", 0, []), 0, None),
+    (answer("SERVFAIL", "qr aa", 0, []), 0, None),                        # a failure code is none, whatever its flags
+    (answer("FORMERR", "qr aa"), 0, None),
+    (answer(flags="qr", count=0, lines=[]), 0, None),                     # a referral: not this server's own answer
+    (answer(flags="qr aa tc"), 0, None),
+    (answer(count=2), 0, None),                                           # fewer lines than the answer's own count
+    (answer(lines=[f"other.app.testrobin.ai.\t60\tIN\tTXT\t{VALUE}"]), 0, None),
+    (answer(lines=[f"{NAME}\t60\tIN\tCNAME\texample.org."]), 0, None),
+    (answer("NXDOMAIN"), 0, None),
+    ("", 0, None),
+    (";; connection timed out; no servers could be reached\n", 9, None),
+    (answer(), 9, None),
+])
+def test_dig_takes_only_an_authoritative_answer_for_an_answer(monkeypatch, out, rc, expected):
     seen = {}
 
     class Done:
-        returncode, stdout = 0, VALUE + "\n"
+        returncode, stdout = rc, out
 
     def run(cmd, **kwargs):
         seen["cmd"] = cmd
         return Done
 
     monkeypatch.setattr(origin.subprocess, "run", run)
-    assert origin.dig("ns-170.awsdns-21.com") == [VALUE]
-    assert seen["cmd"][:2] == ["dig", "+norecurse"] and seen["cmd"][-3:] == ["TXT", NAME, "@ns-170.awsdns-21.com"]
-    Done.stdout = ""
-    assert origin.dig("x") == [], "that server's own 'no such record'"
-    Done.stdout = ";; connection timed out; no servers could be reached\n"
-    assert origin.dig("x") is None
-    Done.stdout, Done.returncode = "", 9
-    assert origin.dig("x") is None
+    assert origin.dig("ns-170.awsdns-21.com") == expected
+    assert seen["cmd"][:5] == ["dig", "+norecurse", "+noall", "+comments", "+answer"] and "+short" not in seen["cmd"]
+    assert seen["cmd"][-3:] == ["TXT", NAME, "@ns-170.awsdns-21.com"]
     monkeypatch.setattr(origin.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("no dig")))
     assert origin.dig("x") is None
 
