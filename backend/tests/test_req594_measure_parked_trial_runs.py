@@ -48,7 +48,7 @@ class Sim:
         self.cloud, self.t, self.cost = cloud, 0.0, 0.05
         self.answer_delay, self.look_delay, self.lag = 2.0, 0.0, 20.0     # the change's answer; a look; CloudFront behind Route 53
         self.changes, self.probes, self.spawned, self.noted, self.rule = [], [], [], [], None
-        self.sent_at, self.started_last_look_at, self.not_launched = 0.0, 0.0, 0
+        self.sent_at, self.started_last_look_at, self.not_launched, self.startup = 0.0, 0.0, 0, 0.0
         real = cloud.before
 
         def before(cmd, args):
@@ -83,6 +83,9 @@ class Sim:
                     "http_version": None, "status": None, "headers": {}, "head": None, "body": None, "code": None, "bucket": None,
                     "mono_start": start, "mono_end": start, "wall_start": BASE + start, "wall_end": BASE + start}
         max_time = limits[0]
+        if not host and self.startup and self.changes:
+            self.t += self.startup                                   # the child's creation took this long, after its limits were computed
+            start = self.t
         if host:
             token = "origin" if host in self.cloud.buckets else "unexpected"
         else:
@@ -665,7 +668,29 @@ def test_nothing_is_started_after_the_windows_end_and_no_answer_from_after_it_co
     rows = [{"role": "fresh", "class": "error-observed", "launched": True, "start": 118.0, "end": 118.1, "n": 1, "path": "/a", "first_byte": 118.05, "pop": None, "ip": None},
             {"role": "fresh", "class": "origin-shaped", "launched": True, "start": 119.8, "end": 120.3, "n": 2, "path": "/b", "first_byte": 120.2, "pop": None, "ip": None}]
     assert [r["n"] for r in part.within(rows, 120.0)] == [1] and part.within(rows + [{**rows[0], "launched": False}], 200.0) == rows
-    assert part.observed_whole(rows) is True and part.observed_whole(rows + [{**rows[0], "launched": False}]) is False and part.observed_whole([]) is False
+    assert part.observed_whole(rows, 120.0) is True and part.observed_whole(rows + [{**rows[0], "launched": False}], 120.0) is False
+    assert part.observed_whole([], 120.0) is False and part.observed_whole(rows[1:], 120.0) is False, "a started probe dated after the window observes nothing of it"
+
+
+@pytest.mark.parametrize("kind", ["wake", "sleep", "cache"])
+def test_a_window_whose_only_answers_are_dated_after_it_is_not_a_result(sim, world, kind):
+    """Validity was judged on other rows than the result was made of."""
+    low_soa(world)
+    if kind == "sleep":
+        present(world, sim)
+        sim.changes[-1] = (-1e9, "CREATE")
+    window = 300.0 if kind == "sleep" else 120.0
+    sim.startup = window + 1.0                                       # after the change every child is created just past the window
+    with pytest.raises(mp.Refused, match=f"INCOMPLETE: the trial {kind}-1-.* is not a result \\(the required observations were not completed"):
+        sim.trial(kind)
+    lines = record(world)
+    end = lines[-1]["observed"]
+    late = [x for x in lines if x["line"] == "probe" and x["role"] in ("fresh", "fixed")]
+    assert len(late) == 1 and late[0]["end"] > window, "the late answer is kept in the record"
+    assert end["complete"] is False and end["counts"] == {} and end["dated_after_the_window"] == 1 and end["attempts_not_started"] == 0
+    entry = world.state()["sets"]["address"]
+    op = (entry["deletes"] if kind == "sleep" else entry["creates"])[-1]
+    assert op["confirmed"] is True, "the change itself is settled: only the measurement is incomplete"
 
 
 def test_a_change_that_no_longer_fits_at_its_launch_is_never_sent_and_says_so_itself(sim, world, monkeypatch, capsys):

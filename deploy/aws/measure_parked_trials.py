@@ -634,10 +634,12 @@ def summary(run, rows):
             "note": "this client's sequence of observations: a new connection per probe, which shows neither another edge host nor a new origin connection"}
 
 
-def observed_whole(rows):
-    """Whether a window's rows are observations throughout: at least one probe was started and no attempt had to be
-    given up before its start. An attempt that was not started is no observation, and nothing is concluded over it."""
-    return any(r["launched"] for r in rows) and all(r["launched"] for r in rows)
+def observed_whole(attempts, window):
+    """Whether a window was observed: the very rows its result is made of (within()) are not empty, and no attempt had
+    to be given up before its start. An attempt that was not started, or an answer dated after the window, is no
+    observation of it, and nothing is concluded over absent observations (Validity is judged
+    on the same set the result is summed from)."""
+    return bool(within(attempts, window)) and all(r["launched"] for r in attempts)
 
 
 def within(rows, window):
@@ -673,7 +675,8 @@ def wake(run, before, unprimed=False):
     after = within(attempts, window)
     seen = summary(run, after)
     last = after[-1]["end"] if after else 0.0
-    return {**seen, "window": window, "ended_by": ended, "complete": observed_whole(attempts), "attempts_not_started": len([r for r in attempts if not r["launched"]]),
+    return {**seen, "window": window, "ended_by": ended, "complete": observed_whole(attempts, window), "attempts_not_started": len([r for r in attempts if not r["launched"]]),
+            "dated_after_the_window": len([r for r in attempts if r["launched"] and r["end"] > window]),
             "priming": {"asked": "none (--unprimed: this run sent no probe in the recorded quiet interval; that is not an empty cache)" if unprimed else PRIMING,
                         "classes": [r["class"] for r in primed],
                         "baseline": "not asked for" if unprimed else "the expected error was observed" if any(r["class"] == "error-observed" for r in primed)
@@ -689,7 +692,8 @@ def sleep(run, before):
     inside = within(run.rows, SLEEP_WINDOW)
     seen = summary(run, inside)
     last = inside[-1]["class"] if inside else None
-    return {**seen, "window": SLEEP_WINDOW, "complete": observed_whole(run.rows), "attempts_not_started": len([r for r in run.rows if not r["launched"]]),
+    return {**seen, "window": SLEEP_WINDOW, "complete": observed_whole(run.rows, SLEEP_WINDOW), "attempts_not_started": len([r for r in run.rows if not r["launched"]]),
+            "dated_after_the_window": len([r for r in run.rows if r["launched"] and r["end"] > SLEEP_WINDOW]),
             "tail": {"origin-shaped": "the origin's answer was still observed at the window's end (censored)",
                      "client": "the last answer was a client failure: whether the origin's tail had ended is not known",
                      "error-observed": "an error was the last answer within the window"}.get(last, "nothing was observed")}
@@ -725,7 +729,9 @@ def cache(run, before):
     attempts = [r for r in run.rows if r["role"] in ("fixed", "fresh")]
     after = within(attempts, window)
     same = bool(found.get("fixed")) and (found["fixed"]["pop"], found["fixed"]["ip"]) == (found["fresh"]["pop"], found["fresh"]["ip"]) and found["fresh"]["pop"] is not None
-    return {**summary(run, after), "window": window, "ended_by": ended, "complete": observed_whole(attempts), "baseline": told(baseline),
+    return {**summary(run, after), "window": window, "ended_by": ended, "complete": observed_whole(attempts, window), "baseline": told(baseline),
+            "attempts_not_started": len([r for r in attempts if not r["launched"]]),
+            "dated_after_the_window": len([r for r in attempts if r["launched"] and r["end"] > window]),
             "fresh_control_first_origin_shaped": told(found.get("fresh")), "fixed_path_origin_shaped_after_it": told(found.get("fixed")),
             "comparison": ("observed on one edge location and address" if same else "the two answers came from different or unnamed edges: no inference about one cache"
                            if found.get("fixed") else "the fixed path gave no origin-shaped answer after a fresh one within the window"),
