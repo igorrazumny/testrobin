@@ -176,6 +176,22 @@ def begin():
     return state
 
 
+_TRIALS = None
+
+
+def trials_part():
+    """deploy/aws/measure_parked_trials.py, loaded when it is first needed and handed this module: the trials of plan
+    sections 13 and 14."""
+    global _TRIALS
+    if _TRIALS is None:
+        spec = importlib.util.spec_from_file_location("measure_parked_trials", HERE / "measure_parked_trials.py")
+        module = importlib.util.module_from_spec(spec)
+        module.mp = _Here()
+        spec.loader.exec_module(module)
+        _TRIALS = module
+    return _TRIALS
+
+
 # --- the run's own zone ------------------------------------------------------------------------------------------------
 def find_zone(name, reference):
     """The id of the zone of that name made with this run's reference, or None when no zone of that name is there.

@@ -8,12 +8,16 @@ that the answer came from another edge host or that CloudFront opened a new conn
 freshness either: a cached 404 has every mark of the origin's own. What may be concluded from a sequence of probes is
 the trial's business, not the probe's.
 """
+import calendar
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import time
+
+mp = globals().get("mp")                    # measure_parked.py hands itself over when it loads this file for --trial
 
 CURL = "/usr/bin/curl"                      # the system's curl; its capability is checked, not assumed from its name
 NEEDS = (8, 4, 0)                           # --max-filesize also ends a body of unknown length from this version on
@@ -132,3 +136,152 @@ def classify(seen, bucket):
     if seen["status"] in (502, 503, 504) and server == "CloudFront":
         return "error-observed", str(seen["status"])
     return "unexpected", f"{seen['status']} from {server}"
+
+
+# --- the record and the state's facts about trials (plan section 14) -----------------------------------------------------
+KINDS = ("steady", "wake", "sleep", "cache", "soa-low", "soa-back")
+BUDGET = 7200.0                             # seconds from the run's first live resource (the run's `began`)
+MARGIN = 60.0                               # added to a negative time for a washout, a quiet interval and a wake window
+HEADER = re.compile(r";; ->>HEADER<<- opcode: QUERY, status: ([A-Z]+), id: [0-9]+")
+FLAGS = re.compile(r";; flags:([a-z ]*); QUERY: [0-9]+, ANSWER: ([0-9]+), AUTHORITY: ([0-9]+), ADDITIONAL: [0-9]+")
+
+
+class EvidenceLost(Exception):
+    """A line of the record could not be written. Nothing further is started on evidence that is not kept."""
+
+
+def budget_left(state, wall):
+    """Seconds left of the run's two hours, counted from its first live resource; 0 when the anchor cannot be read or
+    the clock stands before it. No new trial work starts at 0; --remove is never asked."""
+    try:
+        began = calendar.timegm(time.strptime(state["began"], "%Y-%m-%dT%H:%M:%SZ"))
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    now = wall()
+    return 0.0 if now < began else max(0.0, BUDGET - (now - began))
+
+
+def segment_path(state, number):
+    return mp.state_path().with_name(f"measure-parked-{state['run']}.{number}.jsonl")
+
+
+class Record:
+    """The run's record: lines of JSON in segment files beside the state, each line flushed and synced before the
+    caller goes on. It is evidence only: no command decides from it. A segment whose tail is not a whole line is never
+    appended to: it is closed as it is, its name and length written into the state, and the next line begins a new
+    segment, so what an interrupted command left stays identifiable."""
+    def __init__(self, state):
+        self.state = state
+        stream = state.setdefault("stream", {"segment": 1, "closed": []})
+        path = segment_path(state, stream["segment"])
+        try:
+            tail_whole = True
+            if path.exists() and path.stat().st_size:
+                with open(path, "rb") as f:
+                    f.seek(-1, os.SEEK_END)
+                    tail_whole = f.read(1) == b"\n"
+            if not tail_whole:
+                stream["closed"].append({"segment": stream["segment"], "bytes": path.stat().st_size, "whole": False})
+                stream["segment"] += 1
+                path = segment_path(state, stream["segment"])
+            mp.save(state)
+            self.path, self.file = path, open(path, "ab")
+        except OSError as exc:
+            raise EvidenceLost(f"the record could not be opened ({type(exc).__name__})")
+
+    def write(self, line, /, **fields):
+        try:
+            self.file.write(json.dumps({**fields, "line": line}, sort_keys=True).encode() + b"\n")
+            self.file.flush()
+            os.fsync(self.file.fileno())
+        except (OSError, ValueError) as exc:
+            raise EvidenceLost(f"a {line} line of the record could not be written ({type(exc).__name__})")
+
+    def close(self):
+        try:
+            self.file.close()
+        except OSError:
+            pass
+
+
+def reserve_trial(state, kind, wall):
+    """A trial's id, written into the state before anything uses it and never used again, whatever fails afterwards.
+    Its entry says how far the trial came: reserved; started (its start line is in the record); ended, with the outcome.
+    A reserved entry without `started` was not a trial."""
+    trials = state.setdefault("trials", [])
+    entry = {"id": f"{kind}-{len(trials) + 1}-{secrets.token_hex(4)}", "kind": kind, "reserved_at": wall(), "started": False, "ended": None}
+    trials.append(entry)
+    mp.save(state)
+    return entry
+
+
+def unfinished(state):
+    """The trials that began and have no end written down: interrupted, so incomplete, and never a reason to send
+    their change again."""
+    return [t for t in state.get("trials") or [] if t["started"] and not t["ended"]]
+
+
+def note_probe(state, wall, process=PROCESS):
+    """Written before EVERY probe: when it starts and the latest moment its process can still be running. An
+    interrupted command therefore cannot make the run look quieter than it was."""
+    now = wall()
+    state["probing"] = {"last_start": now, "active_until": now + process + 1.0}
+    mp.save(state)
+
+
+def quiet_for(state, wall):
+    """Seconds since this run's last probe can have been active; None when the run never probed. A recorded time
+    that lies in the future (the clock went back, or a probe may still run) is 0: a new full wait."""
+    p = state.get("probing")
+    if not p:
+        return None
+    try:
+        return max(0.0, wall() - float(p["active_until"]))
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+
+
+def still_probing(state, wall):
+    """Seconds until a probe of an earlier, interrupted command can no longer be running; 0 when none can."""
+    p = state.get("probing") or {}
+    try:
+        left = float(p.get("active_until", 0)) - wall()
+    except (TypeError, ValueError):
+        return PROCESS + 1.0
+    return min(max(0.0, left), PROCESS + 1.0)
+
+
+def observe(server, name, kind, run=subprocess.run):
+    """What one name server itself says for `kind` at `name`, with what the trials need and the list-or-nothing reader
+    does not carry: the response code, whether the answer is authoritative or truncated, each answer's TTL and value,
+    and the SOA of the authority section (its TTL and fields; for an answer without data, the negative time's source).
+    {"unknown": reason} when the server could not be asked or its answer does not read as one."""
+    try:
+        r = run(["dig", "+norecurse", "+noall", "+comments", "+answer", "+authority", "+time=2", "+tries=1", kind, name, f"@{server}"],
+                capture_output=True, text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        return {"unknown": "timeout"}
+    except OSError as exc:
+        return {"unknown": type(exc).__name__}
+    lines = r.stdout.splitlines()
+    status = [m.group(1) for m in map(HEADER.fullmatch, lines) if m]
+    flags = [m for m in map(FLAGS.match, lines) if m]
+    if r.returncode != 0 or len(status) != 1 or len(flags) != 1:
+        return {"unknown": f"dig exit {r.returncode}" if r.returncode else "no answer header"}
+    rows = [line.split(None, 4) for line in lines if line.strip() and not line.startswith(";")]
+    if any(len(f) != 5 or not f[1].isdigit() or f[2] != "IN" for f in rows) or len(rows) != int(flags[0].group(2)) + int(flags[0].group(3)):
+        return {"unknown": "the answer's lines do not fit its own counts"}
+    answers = [{"ttl": int(f[1]), "value": f[4]} for f in rows[:int(flags[0].group(2))] if f[0] == name and f[3] == kind]
+    if len(answers) != int(flags[0].group(2)):
+        return {"unknown": "an answer for another name or type"}
+    soa = [{"zone": f[0], "ttl": int(f[1]), "fields": f[4].split()} for f in rows[int(flags[0].group(2)):] if f[3] == "SOA"]
+    given = flags[0].group(1).split()
+    return {"rcode": status[0], "authoritative": "aa" in given, "truncated": "tc" in given, "answers": answers,
+            "soa": soa[0] if len(soa) == 1 else None}
+
+
+def holds(seen, values):
+    """Whether an observation is that server's own complete answer with exactly those values (an empty list: its own
+    'no such record' or 'no such name')."""
+    return ("unknown" not in seen and seen["authoritative"] and not seen["truncated"] and seen["rcode"] in ("NOERROR", "NXDOMAIN")
+            and sorted(a["value"] for a in seen["answers"]) == sorted(values))
