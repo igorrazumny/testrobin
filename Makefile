@@ -117,6 +117,13 @@ setup-cert:
 setup-origin-name:
 	python3 -I deploy/aws/setup_origin_name.py $(ARGS)
 
+# REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
+# mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
+# testrobin.ai) and the measurement name; ARGS=--status only reads; ARGS=--remove takes all of it away again. A run
+# needs approval for the plan's resource list.
+measure-parked:
+	python3 -I deploy/aws/measure_parked.py $(ARGS)
+
 # REQ-594 phase 2 step 3: the operator commands, in dry run (deploy/aws/lifecycle.sh; the operator plan's section 4).
 # Each writes the operators' dry-run item intent#dry-run only, then asks the reconciler once and says what it recorded.
 # lifecycle-status only reads. hold: HOURS=n, 1 to 72. sleep: refuses with work or unknown; ARGS=--force asks, typed.

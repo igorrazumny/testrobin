@@ -79,18 +79,19 @@ def zone_id():
     return found.group(1)
 
 
-def at_name(zone):
-    """Every record set at the origin name, of any type. A listing that starts at a name answers with the next names
+def at_name(zone, name=None):
+    """Every record set at the origin name (or at `name`, for the parked measurement's own names), of any type. A listing that starts at a name answers with the next names
     in Route 53's own order when nothing is there, so each set's name is compared, and the reading is whole only when
     the listing went past the name or ended."""
-    sets, start = [], ["--start-record-name", NAME]
+    name = NAME if name is None else name
+    sets, start = [], ["--start-record-name", name]
     for _ in range(PAGES):
         answer = aws_.asked("the record sets at the origin name", "route53", "list-resource-record-sets",
                             "--hosted-zone-id", zone, *start, "--max-items", str(PAGE))
         page = answer.get("ResourceRecordSets")
         if not isinstance(page, list) or not all(isinstance(s, dict) and isinstance(s.get("Name"), str) for s in page):
             raise Refused("the record sets at the origin name did not read as a list of record sets")
-        here = [s for s in page if s["Name"] == NAME]
+        here = [s for s in page if s["Name"] == name]
         if here != page[:len(here)]:
             raise Refused("the listing gave the origin name's record sets out of order")
         sets += here
@@ -99,9 +100,9 @@ def at_name(zone):
             raise Refused("the listing does not say whether it is whole")
         if len(here) < len(page) or not truncated:
             return sets
-        if answer.get("NextRecordName") != NAME:
+        if answer.get("NextRecordName") != name:
             return sets
-        start = ["--start-record-name", NAME, "--start-record-type", str(answer.get("NextRecordType"))]
+        start = ["--start-record-name", name, "--start-record-type", str(answer.get("NextRecordType"))]
         if answer.get("NextRecordIdentifier") is not None:
             start += ["--start-record-identifier", str(answer["NextRecordIdentifier"])]
     raise Refused(f"more than {PAGE * PAGES} record sets are at the origin name")
@@ -232,13 +233,14 @@ HEADER = re.compile(r";; ->>HEADER<<- opcode: QUERY, status: ([A-Z]+), id: [0-9]
 FLAGS = re.compile(r";; flags:([a-z ]*); QUERY: 1, ANSWER: ([0-9]+), ")
 
 
-def dig(server):
-    """The TXT values one name server gives for the origin name, without recursion: a list, or None when that server
+def dig(server, name=None, kind="TXT"):
+    """The TXT values one name server gives for the origin name (or the values of `kind` at `name`), without recursion: a list, or None when that server
     gave no authoritative answer. Only NOERROR or NXDOMAIN with the authoritative flag is an answer; a failure code
     (SERVFAIL and REFUSED come with exit status 0 and no answer lines), a referral, a time-out or an answer whose
     lines do not fit its own count is None. An empty list is that server's own 'no TXT record at this name'."""
+    name = NAME if name is None else name
     try:
-        r = subprocess.run(["dig", "+norecurse", "+noall", "+comments", "+answer", "+time=5", "+tries=2", "TXT", NAME,
+        r = subprocess.run(["dig", "+norecurse", "+noall", "+comments", "+answer", "+time=5", "+tries=2", kind, name,
                             f"@{server}"], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -255,7 +257,7 @@ def dig(server):
         return None
     values = []
     for fields in answers:
-        if len(fields) != 5 or fields[0] != NAME or not fields[1].isdigit() or fields[2:4] != ["IN", "TXT"]:
+        if len(fields) != 5 or fields[0] != name or not fields[1].isdigit() or fields[2:4] != ["IN", kind]:
             return None
         values.append(fields[4])
     return values
