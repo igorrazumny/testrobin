@@ -295,6 +295,7 @@ PROBED = ("steady", "wake", "sleep", "cache")       # the kinds that probe; the 
 STEADY, PRIMING, CACHE_PRIME = 60, 5, 30.0          # fresh probes of `steady`; priming probes of `wake`; seconds for cache's baseline
 STABLE, GAP, SLEEP_WINDOW = 120.0, 3.0, 300.0       # stabilisation; the longest gap that still counts as observing; sleep's window
 LOOK_EVERY, ANSWER_WAIT = 5.0, 130.0                # between two looks at Route 53 and the name servers; for the request's answer
+LOOK_LIMIT = 170.0                                  # a look's reads are each bounded (one aws call of 120 s, eight dig calls of 5 s): it ends within this
 
 
 class Void(Exception):
@@ -396,9 +397,10 @@ def snapshot(state, tools, expect):
 
 
 class Trial:
-    def __init__(self, state, entry, record, tools):
+    def __init__(self, state, entry, record, tools, remaining):
         self.state, self.entry, self.record, self.tools = state, entry, record, tools
-        self.rows, self.fresh_paths, self.lost = [], 0, None
+        self.remaining = remaining      # seconds left of the run's two hours, on this command's monotonic clock
+        self.rows, self.fresh_paths, self.lost, self.closing, self.left_running = [], 0, None, False, None
         self.t0 = self.op = self.action = self.sender = self.monitor = self.answer_at = None
         self.looked_at, self.insync_at, self.served_at = None, None, None
 
@@ -423,8 +425,8 @@ class Trial:
     def probe(self, path, role, end=None):
         """One probe through the distribution, noted in the state before it goes, recorded whole, and returned as its
         row; None when less than half a second of the window is left. An unexpected answer ends the trial as void."""
-        left = min(MAX_TIME, budget_left(self.state, self.tools.wall), *([end - self.tools.clock()] if end is not None else []))
-        if budget_left(self.state, self.tools.wall) < 0.5:
+        left = min(MAX_TIME, self.remaining(), *([end - self.tools.clock()] if end is not None else []))
+        if self.remaining() < 0.5:
             raise OutOfBudget()
         if left < 0.5:
             return None
@@ -444,6 +446,8 @@ class Trial:
     def send(self, action):
         """The change: journalled, then its one request started on a thread of its own; the probes go on at once."""
         pilot = mp.pilot_part()
+        if self.remaining() < 0.5:          # asked again right before the change: nothing is journalled or sent after the two hours
+            raise OutOfBudget()
         self.op, self.action = pilot.prepare_address(self.state, action, self.entry["id"], self.tools.wall), action
         entry = pilot.address_entry(self.state)
         args = mp.batch_args(self.op, entry["zone"], [(action, entry["set"])])
@@ -486,7 +490,7 @@ class Trial:
                 self.insync_at = at
             if self.served_at is None and all(holds(s["A"], wanted) for s in seen["servers"].values()):
                 self.served_at = at
-        if self.monitor is None and (self.looked_at is None or self.tools.clock() - self.looked_at >= LOOK_EVERY):
+        if self.monitor is None and not self.closing and (self.looked_at is None or self.tools.clock() - self.looked_at >= LOOK_EVERY):
             self.looked_at, self.monitor = self.tools.clock(), self.tools.spawn(self.look())
 
     def rest(self, started):
@@ -508,13 +512,22 @@ class Trial:
         return "window"
 
     def finish(self):
-        """Before the lock is given back: the request's answer is waited for (the AWS CLI call has its own limit) and a
-        running look is let end. Whatever came goes into the operation; a record that is lost is not written to."""
+        """Before the lock is given back. First nothing new is started; then the request's answer and a running look are
+        waited for, each for longer than its own calls can take. Whatever came goes into the operation; a record that is
+        lost is not written to. If either is still running after that, the trial says so and is not a result: the
+        command does not end as valid while work it started may still be going on."""
+        self.closing = True
         try:
             if self.sender and self.answer_at is None:
-                self.take(self.sender.result() if self.sender.wait(ANSWER_WAIT) else (1, "", "no answer from the aws command"))
+                if not self.sender.wait(ANSWER_WAIT):
+                    self.left_running = "the change's request had not ended"
+                self.take(self.sender.result() if self.sender.done() else (1, "", "no answer from the aws command"))
+        except EvidenceLost:
+            pass
+        try:
             if self.monitor:
-                self.monitor.wait(30.0)
+                if not self.monitor.wait(LOOK_LIMIT):
+                    self.left_running = self.left_running or "a look at Route 53 and the name servers had not ended"
                 self.collect()
         except EvidenceLost:
             pass
@@ -670,7 +683,7 @@ ENDS = {"steady": "absent", "wake": "present", "cache": "present", "sleep": "abs
 def longest(kind, negative):
     """The seconds a trial of that kind may need, for the question whether it still fits into the budget."""
     return {"steady": STEADY * (MAX_TIME + 1.0), "sleep": SLEEP_WINDOW, "wake": PRIMING * (MAX_TIME + 1.0) + negative + MARGIN,
-            "cache": CACHE_PRIME + MAX_TIME + negative + MARGIN}[kind] + ANSWER_WAIT
+            "cache": CACHE_PRIME + MAX_TIME + negative + MARGIN}[kind] + ANSWER_WAIT + LOOK_LIMIT
 
 
 def trial(kind, unprimed=False, tools=None):
@@ -687,6 +700,10 @@ def trial(kind, unprimed=False, tools=None):
     left = budget_left(state, tools.wall)
     if left <= 0:
         raise mp.Refused("the run's two hours are over (or its beginning cannot be read): no new trial starts; make measure-parked ARGS=--remove")
+    ends = tools.clock() + left             # this command's own deadline: the persisted anchor once, the monotonic clock from here
+
+    def remaining():
+        return ends - tools.clock()
     if still_probing(state, tools.wall):
         mp.say("a probe of an interrupted command may still be running; waiting it out")
         tools.pause(still_probing(state, tools.wall))
@@ -694,10 +711,20 @@ def trial(kind, unprimed=False, tools=None):
         old["ended"], old["why"] = "incomplete", "no end was written; found by a later command"
     mp.save(state)
     mp.settle_pending(state, tools.pause, tools.clock)
+    held = (state.get("sets") or {}).get("address")
+    waiting = mp.open_op(held) if held else None
+    if waiting:
+        # An earlier trial left its change open (not confirmed in time, or interrupted). It is settled here by reading
+        # only: the name must hold now and the change be confirmed, by INSYNC for its own id
+        # or, without an id, by every name server. Nothing is sent again, and the trial it belonged to stays as it ended.
+        action = "DELETE" if waiting in held["deletes"] else "CREATE"
+        if mp.pilot_part().settle_address(state, waiting, action, tools.pause, tools.clock, lambda s, n, k: values(tools.observe(s, n, k))):
+            mp.say(f"an earlier change of the address ({waiting['marker']}) is settled now: the name holds and it is confirmed by "
+                   f"{waiting['confirmed_by']}. The trial it belonged to stays as it ended")
     before = snapshot(state, tools, STARTS[kind])
-    need = longest(kind, before["negative_time"])
+    need, left = longest(kind, before["negative_time"]), remaining()        # asked again: the waits and the reading took time
     if left < need:
-        raise mp.Refused(f"a {kind} trial may need {need:.0f} s and {left:.0f} s of the run's two hours are left; it is not started")
+        raise mp.Refused(f"a {kind} trial may need {need:.0f} s and {max(0.0, left):.0f} s of the run's two hours are left; it is not started")
     quiet = quiet_for(state, tools.wall)
     if unprimed and quiet is not None and quiet < before["negative_time"] + MARGIN:
         raise mp.Refused(f"--unprimed needs {before['negative_time'] + MARGIN:.0f} s without a probe of this run; {quiet:.0f} s have passed")
@@ -710,7 +737,7 @@ def trial(kind, unprimed=False, tools=None):
         raise mp.Refused(f"{exc}; the trial {entry['id']} did not begin and nothing was sent")
     entry["started"] = True
     mp.save(state)
-    run, outcome, why, observed = Trial(state, entry, record, tools), None, None, {}
+    run, outcome, why, observed = Trial(state, entry, record, tools, remaining), None, None, {}
     was = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())) if threading.current_thread() is threading.main_thread() else None
     try:
         observed = wake(run, before, unprimed) if kind == "wake" else RUNS[kind](run, before)
@@ -737,8 +764,8 @@ def trial(kind, unprimed=False, tools=None):
         except mp.Refused as exc:
             outcome, why = "void", f"after the trial: {exc}"
     if outcome is None:
-        outcome = "valid" if observed.get("complete") and not run.lost else "incomplete"
-        why = None if outcome == "valid" else run.lost or "the required observations were not completed"
+        outcome = "valid" if observed.get("complete") and not run.lost and not run.left_running else "incomplete"
+        why = None if outcome == "valid" else run.lost or run.left_running or "the required observations were not completed"
     try:
         run.write("trial-end", outcome=outcome, why=why, observed=observed, summary=None if observed else summary(run, run.rows))
     except EvidenceLost as exc:

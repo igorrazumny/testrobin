@@ -48,6 +48,7 @@ class Sim:
         self.cloud, self.t, self.cost = cloud, 0.0, 0.05
         self.answer_delay, self.look_delay, self.lag = 2.0, 0.0, 20.0     # the change's answer; a look; CloudFront behind Route 53
         self.changes, self.probes, self.spawned, self.noted, self.rule = [], [], [], [], None
+        self.sent_at, self.started_last_look_at = 0.0, 0.0
         real = cloud.before
 
         def before(cmd, args):
@@ -64,6 +65,8 @@ class Sim:
     def spawn(self, call):
         first = not self.spawned or self.spawned[-1] == "trial-over"
         self.spawned.append("sender" if first else "look")
+        self.started_last_look_at = self.started_last_look_at if first else self.t - self.sent_at
+        self.sent_at = self.t if first else self.sent_at
         return Later(self, call, self.answer_delay if first else self.look_delay)
 
     def through_cloudfront(self):
@@ -215,6 +218,14 @@ def test_a_change_whose_answer_never_comes_is_settled_by_the_name_servers_and_th
     answer = next(x for x in lines if x["line"] == "change" and x["phase"] == "answer")
     assert answer["change"] is None and answer["said"] == "TimeoutExpired" and answer["at"] >= 120.0
     assert lines[-1]["observed"]["recovery"] == "observed"
+    # a request that has still not ended when the command must: the trial does not come back as valid over work that may go on
+    low_soa(world)
+    sim.changes[-1] = (-1e9, "CREATE")
+    sim.trial("sleep")
+    sim.answer_delay = 5000.0
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial wake-3-.* is not a result \\(the change's request had not ended"):
+        sim.trial("wake")
+    assert world.state()["sets"]["address"]["creates"][1]["confirmed_by"] == "every name server of the run's zone", "what holds is still written down"
 
 
 def test_a_change_that_is_not_confirmed_makes_the_trial_incomplete_and_rejects_nothing(sim, world):
@@ -412,12 +423,12 @@ def test_the_budget_stops_new_trials_and_ends_a_running_one_as_incomplete(sim, w
     state = mp.load()
     state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE - 7200 + 900))    # fifteen minutes are left
     mp.save(state)
-    with pytest.raises(mp.Refused, match="a wake trial may need 1135 s and 900 s of the run's two hours are left; it is not started"):
+    with pytest.raises(mp.Refused, match="a wake trial may need 1305 s and 900 s of the run's two hours are left; it is not started"):
         sim.trial("wake")
     assert "trials" not in world.state()
-    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE - 7200 + 700))
+    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE + sim.t - 7200 + 900))
     mp.save(state)
-    sim.cost = 14.0                                                  # every answer is slow: sixty probes do not fit
+    sim.cost = 20.0                                                  # every answer is slower than a probe may be: sixty do not fit
     with pytest.raises(mp.Refused, match="INCOMPLETE: the trial steady-1-.* is not a result \\(the run's two hours ended while it observed"):
         sim.trial("steady")
     assert world.state()["trials"][0]["ended"] == "incomplete" and record(world)[-1]["outcome"] == "incomplete"
@@ -474,9 +485,124 @@ def test_an_interrupt_ends_the_trial_with_its_own_end_line_and_a_later_command_r
     state["probing"]["active_until"] = BASE + sim.t + 9.0
     mp.save(state)
     waited = sim.t
-    with pytest.raises(mp.Refused, match="a change of the address is unresolved"):
+    with pytest.raises(mp.Refused, match="the address is present and this needs it absent"):
         sim.trial("steady")
     assert sim.t - waited >= 9.0 and world.state()["trials"][0]["ended"] == "incomplete" and "found by a later command" in world.state()["trials"][0]["why"]
+    assert world.state()["sets"]["address"]["creates"][0]["confirmed_by"] == "INSYNC", "the interrupted change was settled by reading"
+    sim.changes[-1] = (-1e9, "CREATE")
+    sim.trial("sleep")                                               # and a trial that starts from the address being present runs
+    assert [t["ended"] for t in world.state()["trials"]] == ["incomplete", "valid"], "the interrupted trial stays as it ended"
+
+
+def test_an_open_change_of_an_earlier_trial_is_settled_by_reading_and_only_when_it_is_confirmed(sim, world, capsys):
+    """A change that was PENDING when its trial ended, and one whose id was lost."""
+    low_soa(world)
+    world.insync = False
+    with pytest.raises(mp.Refused, match="INCOMPLETE: .*the change is not confirmed"):
+        sim.trial("wake")
+    sent = len(dns_suite_changes(world, world.state()))
+    with pytest.raises(mp.Refused, match="a change of the address is unresolved, or a change of this run is still pending"):
+        sim.trial("sleep")                                           # still PENDING: nothing is admitted
+    assert len(world.state()["trials"]) == 1 and world.state()["sets"]["address"]["creates"][0]["confirmed"] is False
+    world.insync = True
+    sim.changes[-1] = (-1e9, "CREATE")
+    capsys.readouterr()
+    sim.trial("sleep")
+    assert "an earlier change of the address (REQ-594 measure-parked" in capsys.readouterr().out
+    state = world.state()
+    assert [t["ended"] for t in state["trials"]] == ["incomplete", "valid"] and state["sets"]["address"]["creates"][0]["confirmed_by"] == "INSYNC"
+    assert len(dns_suite_changes(world, state)) == sent + 1, "nothing was sent again for the old change: only the new trial's delete"
+    # the id lost and the name servers behind: unknown stays unknown; with the id brought back and INSYNC the next trial runs
+    real, lag = world.ask, {"on": True}
+    world.ask = lambda server, name, kind: [] if lag["on"] and kind == "A" and server in dns_suite.CHILD_SERVERS else real(server, name, kind)
+    world.change = "lost-made"
+    sim.pause(200.0)
+    with pytest.raises(mp.Refused, match="INCOMPLETE: .*the change is not confirmed"):
+        sim.trial("wake")
+    world.change = "ok"
+    with pytest.raises(mp.Refused, match="a change of the address is unresolved"):
+        sim.trial("sleep")
+    op = world.state()["sets"]["address"]["creates"][1]
+    (found,) = [i for i, comment in world.comments.items() if comment == op["marker"]]
+    mp.resolve_create("address", change=found, who="igor", wall=lambda: BASE + sim.t)
+    sim.changes[-1] = (-1e9, "CREATE")
+    with pytest.raises(mp.Refused, match="the name server ns-1.awsdns-01.org does not give the measurement name as it must be \\(with the address\\)"):
+        sim.trial("sleep")                                           # settled by INSYNC, and the state is still not as it must be
+    lag["on"] = False
+    sim.trial("sleep")
+    state = world.state()
+    assert state["sets"]["address"]["creates"][1]["confirmed_by"] == "INSYNC" and [t["ended"] for t in state["trials"]][-2:] == ["incomplete", "valid"]
+
+
+def test_the_budget_is_asked_again_after_the_reading_and_right_before_the_change(sim, world):
+    """The time the pre-check takes is the run's time too."""
+    low_soa(world)
+    state = mp.load()
+    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE - 7200 + 700))    # enough for a wake of 120 s when asked first
+    mp.save(state)
+    real = sim.tools.observe
+
+    def slow(server, name, kind):
+        sim.pause(40.0)                                              # eight reads of 40 s: the pre-check takes 320 s
+        return real(server, name, kind)
+    sim.tools.observe = slow
+    with pytest.raises(mp.Refused, match="a wake trial may need 465 s and 380 s of the run's two hours are left; it is not started"):
+        sim.trial("wake")
+    assert "trials" not in world.state() and "address" not in world.state()["sets"] and dns_suite_changes(world, world.state()) == []
+    # the wall clock set back during the command gives no time: the command's deadline is on its monotonic clock
+    sim.tools.observe = real
+    state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE + sim.t - 7200 + 530))
+    mp.save(state)
+    back, real_reserve = {"by": 0.0}, part.reserve_trial
+    sim.tools.wall = lambda: BASE + sim.t - back["by"]
+
+    def stalled(state_, kind, wall):                                 # admitted with time to spare; then the machine stalls ten minutes
+        entry = real_reserve(state_, kind, wall)                     # and its wall clock is set back
+        sim.pause(600.0)
+        back["by"] = 5000.0
+        return entry
+    part.reserve_trial = stalled
+    try:
+        with pytest.raises(mp.Refused, match="INCOMPLETE: the trial wake-1-.* is not a result \\(the run's two hours ended while it observed"):
+            sim.trial("wake", unprimed=True)
+    finally:
+        part.reserve_trial = real_reserve
+    assert sim.probes == [], "nothing was probed"
+    assert "address" not in world.state()["sets"], "the change was not journalled or sent after the deadline"
+
+
+def test_the_end_of_a_trial_starts_no_new_look_and_does_not_leave_one_running(sim, world, monkeypatch):
+    """Regression case."""
+    low_soa(world)
+    sim.look_delay = 50.0
+    sim.trial("wake")
+    looks = [x for x in sim.spawned if x == "look"]
+    lines = record(world)
+    assert len([x for x in lines if x["line"] == "dns"]) == len(looks), "every look that was started ended and is in the record"
+    assert sim.started_last_look_at <= 120.0, "none was started after the window"
+    present_again = lambda: sim.changes.__setitem__(-1, (-1e9, "CREATE"))   # noqa: E731
+    present_again()
+    sim.look_delay = 500.0                                           # a look that outlasts everything it may take
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial sleep-2-.* is not a result \\(a look at Route 53 and the name servers had not ended"):
+        sim.trial("sleep")
+    assert world.state()["trials"][1]["ended"] == "incomplete"
+    # with a real thread: the look is waited for, and the command does not come back before it ended
+    import threading
+    release, ended = threading.Event(), []
+
+    def look():
+        release.wait(5.0)
+        ended.append(True)
+        return {"change": None, "status": None, "servers": {}}
+    run = part.Trial({"routing": {"name": "x"}, "zone": {"servers": []}, "endpoint": {"address": "a"}}, {"id": "t"}, None, part.Tools(), lambda: 100.0)
+    run.write = lambda line, /, **fields: None
+    run.sender, run.answer_at, run.action = object(), 0.0, "CREATE"
+    run.monitor = part.Worker(look)
+    threading.Timer(0.3, release.set).start()
+    run.finish()
+    assert ended == [True] and run.monitor is None and run.left_running is None and run.closing is True
+    run.collect()
+    assert run.monitor is None, "after the end nothing is started"
 
 
 def test_status_names_every_trial_an_open_change_a_cut_segment_and_what_is_left_of_the_budget(sim, world, capsys):
