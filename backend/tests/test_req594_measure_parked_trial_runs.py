@@ -74,12 +74,12 @@ class Sim:
         effective = [action for at, action in self.changes if at + self.lag <= self.t]
         return "origin" if effective and effective[-1] == "CREATE" else "error"
 
-    def probe(self, url, max_time=8.0, connect=4.0, process=12.0, host=None, ends=None):
+    def probe(self, url, max_time=8.0, connect=4.0, process=12.0, host=None, ends=None, cutoff=None, keep=()):
         start, bucket = self.t, self.cloud.state()["bucket"]["name"]
-        limits = part.launch_limits(ends, lambda: self.t, max_time, process)       # as the real probe does at its launch
-        if limits is None:
-            self.not_launched += 1
-            return {"url": url, "host": host, "ended": "not-launched", "exit": None, "error": None, "timings": None, "remote_ip": None,
+        limits = part.launch_limits(ends, lambda: self.t, max_time, process, cutoff)       # as the real probe does at its launch
+        if isinstance(limits, str):
+            self.not_launched += limits == "its promised end was too near"
+            return {"url": url, "host": host, "ended": "not-launched", "exit": None, "error": limits, "timings": None, "remote_ip": None,
                     "http_version": None, "status": None, "headers": {}, "head": None, "body": None, "code": None, "bucket": None,
                     "mono_start": start, "mono_end": start, "wall_start": BASE + start, "wall_end": BASE + start}
         max_time = limits[0]
@@ -87,7 +87,7 @@ class Sim:
             token = "origin" if host in self.cloud.buckets else "unexpected"
         else:
             self.noted.append(mp.load()["probing"]["last_start"] == BASE + start)
-            self.probes.append({"url": url, "start": start, "max_time": max_time, "lease": mp.load()["probing"]["active_until"] - BASE})
+            self.probes.append({"url": url, "start": start, "max_time": max_time, "lease": mp.load()["probing"]["active_until"] - BASE, "keep": keep})
             token = (self.rule and self.rule(url, len(self.probes))) or self.through_cloudfront()
         if token == "interrupt":
             raise KeyboardInterrupt()
@@ -163,6 +163,7 @@ def test_steady_is_sixty_fresh_probes_one_a_second_each_noted_in_the_state_befor
     assert end["outcome"] == "valid" and end["observed"]["counts"] == {"fresh error-observed": 60} and end["observed"]["complete"] is True
     assert lines[0]["before"]["address"] == "absent" and lines[0]["before"]["negative_time"] == 900 and lines[0]["intends"] is None
     assert dns_suite_changes(world, state) == [] and "address" not in state["sets"], "steady changes nothing"
+    assert state["probing"]["last_start"] < state["probing"]["ended"] <= BASE + sim.t, "the command wrote the end of its own probing"
 
 
 def test_wake_probes_while_the_answer_is_outstanding_and_reports_what_it_observed(sim, world):
@@ -592,19 +593,82 @@ def test_a_probe_whose_note_was_written_late_is_not_started_past_the_end_it_prom
                 sim.pause(9.0)                                       # and once nine seconds later: four are left of the promise
     monkeypatch.setattr(mp, "save", slow_save)
     sim.trial("steady")
-    assert sim.not_launched == 1 and len(sim.probes) == 59, "the seventh was not started: its promised end had passed"
+    assert sim.not_launched == 1 and len(sim.probes) == 60, "the seventh attempt was not started, and sixty probes were"
+    end = record(world)[-1]
+    assert end["outcome"] == "valid" and end["observed"]["attempts_not_started"] == 1 and end["observed"]["counts"] == {"fresh error-observed": 60}
     assert all(p["start"] + p["max_time"] <= p["lease"] - 2.0 + 1e-6 for p in sim.probes), "every child's own limit ends before the end written down"
     short = [p for p in sim.probes if p["max_time"] < 8.0]
     assert len(short) == 1 and 1.9 < short[0]["max_time"] < 2.1, "four seconds of the promise left: curl gets two"
     rows = [x for x in record(world) if x["line"] == "probe"]
-    assert [x["reason"] for x in rows if x["class"] == "client"] == ["not-launched"] and len(rows) == 60
-    assert part.launch_limits(None, lambda: 0.0, 8.0, 12.0) == (8.0, 12.0) and part.launch_limits(100.0, lambda: 97.6, 8.0, 12.0) is None
+    assert [(x["reason"], x["launched"]) for x in rows if x["class"] == "client"] == [("not-launched", False)] and len(rows) == 61
+    assert part.launch_limits(None, lambda: 0.0, 8.0, 12.0) == (8.0, 12.0) and part.launch_limits(100.0, lambda: 97.6, 8.0, 12.0) == "its promised end was too near"
     assert part.launch_limits(100.0, lambda: 90.0, 8.0, 12.0) == (8.0, 9.0) and part.launch_limits(100.0, lambda: 97.0, 8.0, 12.0) == (1.0, 2.0)
+    assert part.launch_limits(100.0, lambda: 50.0, 8.0, 12.0, cutoff=53.0) == (3.0, 12.0), "the window's end cuts the request, without a distance"
+    assert part.launch_limits(100.0, lambda: 50.0, 8.0, 12.0, cutoff=50.4) == "the observation window was over"
     ends = part.note_probe(mp.load(), lambda: 500.0, lambda: 40.0)
-    assert ends == 53.0 and mp.load()["probing"] == {"last_start": 500.0, "active_until": 513.0}, "the same moment on both clocks"
+    assert ends == 53.0 and mp.load()["probing"] == {"last_start": 500.0, "active_until": 513.0, "ended": None}, "the same moment on both clocks"
 
 
-def test_a_change_that_no_longer_fits_at_its_launch_is_never_sent_and_says_so_itself(sim, world, monkeypatch):
+def test_attempts_that_were_not_started_are_no_observations_and_complete_nothing(sim, world, monkeypatch):
+    """With every note written late no probe is started at all."""
+    real = mp.save
+    stall = {"on": True, "from": None}
+
+    def slow_save(state):
+        real(state)
+        if stall["on"] and "probing" in state and state["probing"].get("ended") is None and (stall["from"] is None or sim.t >= stall["from"]):
+            sim.pause(13.5)
+    monkeypatch.setattr(mp, "save", slow_save)
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial steady-1-.* is not a result \\(the required observations were not completed"):
+        sim.trial("steady")
+    end = record(world)[-1]
+    assert sim.probes == [] and end["observed"]["attempts_not_started"] == 120 and end["observed"]["counts"] == {} and end["observed"]["complete"] is False
+    # in a window: one attempt that could not be started, and nothing is concluded over it
+    low_soa(world)
+    stall.update(on=False)
+    sim.pause(200.0)
+    monkeypatch.setattr(mp, "save", real)
+    hit = {"n": 0}
+
+    def once(state):
+        real(state)
+        if "probing" in state and state["probing"].get("ended") is None:
+            hit["n"] += 1
+            if hit["n"] == 40:
+                sim.pause(13.5)
+    monkeypatch.setattr(mp, "save", once)
+    with pytest.raises(mp.Refused, match="INCOMPLETE: the trial wake-2-.* is not a result \\(the required observations were not completed"):
+        sim.trial("wake")
+    end = record(world)[-1]["observed"]
+    assert end["attempts_not_started"] == 1 and end["complete"] is False and end["recovery"] == "observed", "what was seen is reported; it is not a result"
+    assert world.state()["sets"]["address"]["creates"][0]["confirmed"] is True, "the change itself is settled all the same"
+
+
+def test_nothing_is_started_after_the_windows_end_and_no_answer_from_after_it_counts(sim, world, monkeypatch):
+    """A note written two seconds late at second 119 of a 120 s window."""
+    low_soa(world)
+    sim.lag = 120.5                                                  # CloudFront follows just after the window
+    real = mp.save
+
+    def late_at_the_end(state):
+        real(state)
+        if "probing" in state and state["probing"].get("ended") is None and sim.changes and 118.5 <= sim.t - sim.changes[-1][0] < 120.0:
+            sim.pause(2.0)
+    monkeypatch.setattr(mp, "save", late_at_the_end)
+    sim.trial("wake")
+    end = record(world)[-1]
+    sent = sim.changes[-1][0]
+    assert end["outcome"] == "valid" and end["observed"]["recovery"] == "no origin-shaped answer within 120 s (right-censored)"
+    assert max(p["start"] for p in sim.probes) - sent < 120.0 and end["observed"]["attempts_not_started"] == 0
+    assert all(x["end"] <= 120.0 for x in record(world) if x["line"] == "probe" and x["role"] == "fresh")
+    # a probe that was started inside the window and whose answer is dated after it: kept in the record, not in the result
+    rows = [{"role": "fresh", "class": "error-observed", "launched": True, "start": 118.0, "end": 118.1, "n": 1, "path": "/a", "first_byte": 118.05, "pop": None, "ip": None},
+            {"role": "fresh", "class": "origin-shaped", "launched": True, "start": 119.8, "end": 120.3, "n": 2, "path": "/b", "first_byte": 120.2, "pop": None, "ip": None}]
+    assert [r["n"] for r in part.within(rows, 120.0)] == [1] and part.within(rows + [{**rows[0], "launched": False}], 200.0) == rows
+    assert part.observed_whole(rows) is True and part.observed_whole(rows + [{**rows[0], "launched": False}]) is False and part.observed_whole([]) is False
+
+
+def test_a_change_that_no_longer_fits_at_its_launch_is_never_sent_and_says_so_itself(sim, world, monkeypatch, capsys):
     """The preparation takes time after the budget was asked."""
     low_soa(world)
     state = mp.load()
@@ -626,6 +690,12 @@ def test_a_change_that_no_longer_fits_at_its_launch_is_never_sent_and_says_so_it
     assert [x["phase"] for x in record(world) if x["line"] == "change"] == ["journalled", "never-sent"]
     assert mp.open_op(state["sets"]["address"]) is None and pilot.address_state(state) == "absent", "not an open change: it never went out"
     assert not any("an open change of the address" in line for line in part.status_lines(state, lambda: BASE + sim.t))
+    capsys.readouterr()
+    mp.status(lambda *a: world.ask(*a), lambda *a: world.look(*a))   # the whole --status
+    said = capsys.readouterr().out
+    assert "create 1 of the address record (REQ-594 measure-parked" in said and "was journalled and never sent: the run's two hours could no longer hold" in said
+    assert "nothing went out and nothing is to resolve" in said and "UNRESOLVED" not in said
+    assert "absent (0 create(s) and 0 delete(s) sent; 1 journalled and never sent)" in said
     monkeypatch.setattr(pilot, "prepare_address", real)
     # a journal line that cannot be kept: the request is not started either, and the entry says why
     state["began"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(BASE + sim.t - 600))
@@ -724,6 +794,27 @@ def test_the_removal_waits_out_a_probe_a_killed_command_may_have_left(sim, world
     mp.remove(lambda s: waited.append((s, len(world.calls))), lambda: sim.t, lambda *a: world.ask(*a), lambda: BASE + sim.t)
     assert waited[0] == (7.0, first), "the wait comes before the removal's first call"
     assert "may still be running; waiting 7 s before anything is removed" in capsys.readouterr().out and world.state()["removed"]
+
+
+def test_every_probe_of_a_trial_is_started_holding_the_commands_lock(sim, world):
+    with mp.locked():
+        held = mp.lock_fds()
+        sim.trial("steady")
+    assert held and all(p["keep"] == held for p in sim.probes) and len(sim.probes) == 60
+
+
+def test_a_note_a_killed_command_left_counts_as_probing_until_now(sim, world):
+    low_soa(world)
+    sim.trial("steady")
+    state = mp.load()
+    state["probing"]["ended"] = None                                 # the command was killed during its last probe
+    mp.save(state)
+    sim.pause(500.0)                                                 # long ago by the time written beforehand
+    with pytest.raises(mp.Refused, match="--unprimed needs 120 s without a probe of this run; 0 s have passed"):
+        sim.trial("wake", unprimed=True)
+    assert BASE + sim.t - 1.0 < world.state()["probing"]["ended"] <= BASE + sim.t, "its end is taken as now, by the command that found it"
+    sim.pause(121.0)
+    sim.trial("wake", unprimed=True)
 
 
 def test_main_runs_a_trial_under_the_lock(sim, world, monkeypatch, capsys):

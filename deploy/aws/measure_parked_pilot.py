@@ -542,8 +542,10 @@ def status_lines(state):
             now = address_state(state)
         except Refused as exc:
             now = str(exc).splitlines()[0]
-        lines.append(f"the address {entry['set']['ResourceRecords'][0]['Value']}: {now} ({len(entry['creates'])} create(s) and "
-                     f"{len(entry['deletes'])} delete(s) sent)")
+        sent = [len([a for a in entry[k] if not a.get("never_sent")]) for k in ("creates", "deletes")]
+        unsent = len(entry["creates"]) + len(entry["deletes"]) - sum(sent)
+        lines.append(f"the address {entry['set']['ResourceRecords'][0]['Value']}: {now} ({sent[0]} create(s) and {sent[1]} delete(s) sent"
+                     + (f"; {unsent} journalled and never sent" if unsent else "") + ")")
     return lines
 
 

@@ -215,7 +215,99 @@ def test_the_limits_are_cut_at_the_launch_to_the_moment_the_child_must_have_ende
     asked = len(s.asked)
     seen = trials.probe(s.url("/late"), run=record, ends=time.monotonic() + 2.4)
     assert seen["ended"] == "not-launched" and len(lines) == 1 and len(s.asked) == asked, "too near: no child, no request"
-    assert trials.classify(seen, BUCKET) == ("client", "not-launched")
+    assert seen["error"] == "its promised end was too near" and trials.classify(seen, BUCKET) == ("client", "not-launched")
+    # the end of what is observed is another moment: a request may reach it and not pass it, and after it none is started
+    held.clear()
+    began = time.monotonic()
+    seen = trials.probe(s.url("/hang"), run=record, ends=time.monotonic() + 30.0, cutoff=time.monotonic() + 1.0)
+    held.set()
+    limit = float(lines[1][0][lines[1][0].index("--max-time") + 1])
+    assert 0.9 < limit <= 1.0 and seen["exit"] == 28 and time.monotonic() - began < 1.5, "cut to the window's end, without the two seconds"
+    seen = trials.probe(s.url("/after"), run=record, ends=time.monotonic() + 30.0, cutoff=time.monotonic() + 0.3)
+    assert (seen["ended"], seen["error"]) == ("not-launched", "the observation window was over") and len(lines) == 2
+
+
+def test_a_child_is_started_holding_the_commands_lock_and_keeps_it_when_its_parent_is_killed(served, tmp_path, monkeypatch):
+    """No time written beforehand bounds a child; the lock it holds does."""
+    import fcntl
+    import os
+    import signal
+    import sys
+    connected, release = threading.Event(), threading.Event()
+
+    def script(path, send):
+        connected.set()
+        release.wait(30)
+    s = served(script)
+    state = tmp_path / "run.json"
+    child = subprocess.Popen([sys.executable, "-c", f"""
+import importlib.util, os
+os.environ["MEASURE_PARKED_STATE"] = {str(state)!r}
+spec = importlib.util.spec_from_file_location("measure_parked", {str(ROOT / "deploy" / "aws" / "measure_parked.py")!r})
+mp = importlib.util.module_from_spec(spec); spec.loader.exec_module(mp)
+part = mp.trials_part()
+with mp.locked():
+    part.probe({s.url("/hang")!r}, max_time=20.0, process=25.0, keep=mp.lock_fds())
+"""])
+    try:
+        assert connected.wait(15), "the child's curl reached the server"
+        child.send_signal(signal.SIGKILL)                            # the command is killed; only it
+        child.wait(10)
+        curl = subprocess.run(["pgrep", "-f", f"127.0.0.1:{s.port}/hang"], capture_output=True, text=True).stdout.split()
+        assert len(curl) == 1, "its curl is still running"
+        monkeypatch.setenv("MEASURE_PARKED_STATE", str(state))
+        with pytest.raises(mp.Refused, match="a probe or request of a command that was killed has not ended yet"):
+            with mp.locked():
+                raise AssertionError("the lock was given while the left-over curl still runs")
+        assert mp.main(["--remove"]) == 1, "and so every changing command is refused"
+        release.set()                                                # the server lets go; curl ends by itself
+        for _ in range(100):
+            if not subprocess.run(["pgrep", "-f", f"127.0.0.1:{s.port}/hang"], capture_output=True, text=True).stdout.split():
+                break
+            time.sleep(0.1)
+        with mp.locked():                                            # its last holder is gone: the lock is free
+            assert mp.lock_fds() and fcntl.fcntl(mp.lock_fds()[0], fcntl.F_GETFD) >= 0
+        assert mp.lock_fds() == ()
+        with mp.locked():
+            pass                                                     # a command's ordinary end frees it as well
+    finally:
+        release.set()
+        if child.poll() is None:
+            child.kill()
+        for pid in subprocess.run(["pgrep", "-f", f"127.0.0.1:{s.port}/hang"], capture_output=True, text=True).stdout.split():
+            os.kill(int(pid), signal.SIGKILL)
+
+
+def test_a_command_that_ends_while_something_it_started_still_runs_does_not_take_the_lock_away_from_it(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEASURE_PARKED_STATE", str(tmp_path / "run.json"))
+    with mp.locked():
+        left = subprocess.Popen(["sleep", "1.5"], pass_fds=mp.lock_fds())      # as a request that had not ended when the command had to
+    try:
+        with pytest.raises(mp.Refused, match="has not ended yet"):
+            with mp.locked():
+                raise AssertionError("the lock was given while what the last command started still runs")
+    finally:
+        left.wait(10)
+    with mp.locked():
+        pass
+
+
+def test_the_change_request_is_started_holding_the_lock_too(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEASURE_PARKED_STATE", str(tmp_path / "run.json"))
+    seen = {}
+
+    class Done:
+        returncode, stdout, stderr = 0, "{}", ""
+
+    def run_(cmd, **kw):
+        seen.update(kw)
+        return Done
+    monkeypatch.setattr(mp.subprocess, "run", run_)
+    with mp.locked():
+        mp.aws_once("route53", "change-resource-record-sets")
+        assert seen["pass_fds"] == mp.lock_fds() != ()
+    mp.aws_once("route53", "change-resource-record-sets")
+    assert seen["pass_fds"] == ()
 
 
 def test_a_write_out_that_does_not_parse_and_a_missing_header_file_are_said(served):
@@ -341,12 +433,20 @@ def test_a_trials_id_is_in_the_state_before_use_and_never_given_twice(run):
 def test_the_time_of_the_last_probe_is_written_before_each_one_and_never_makes_the_run_quieter(run):
     assert part.quiet_for(run, lambda: 100.0) is None and part.still_probing(run, lambda: 100.0) == 0.0
     part.note_probe(run, lambda: 100.0)
-    assert mp.load()["probing"] == {"last_start": 100.0, "active_until": 113.0}, "on disk before the probe goes"
-    assert part.still_probing(run, lambda: 105.0) == 8.0 and part.quiet_for(run, lambda: 105.0) == 0.0
-    assert part.still_probing(run, lambda: 113.0) == 0.0 and part.quiet_for(run, lambda: 200.0) == 87.0
+    assert mp.load()["probing"] == {"last_start": 100.0, "active_until": 113.0, "ended": None}, "on disk before the probe goes"
+    assert part.still_probing(run, lambda: 105.0) == 8.0 and part.still_probing(run, lambda: 113.0) == 0.0
+    assert part.still_probing(run, lambda: -1e9) == 13.0, "it waits no longer than one probe can run"
+    # a note whose end was never written (the command was killed): no time written beforehand is taken for the child's end
+    assert part.quiet_for(run, lambda: 200.0) == 0.0 and part.quiet_for(run, lambda: 99999.0) == 0.0
+    part.probing_over(run, lambda: 300.0)                            # found by the next command: over only now
+    assert mp.load()["probing"]["ended"] == 300.0 and part.quiet_for(run, lambda: 420.0) == 120.0
+    part.probing_over(run, lambda: 900.0)
+    assert mp.load()["probing"]["ended"] == 300.0, "an end that is written stays"
+    part.note_probe(run, lambda: 500.0)
+    part.probing_over(run, lambda: 501.0)                            # the command's own end, before the last probe's promised end
+    assert part.quiet_for(run, lambda: 600.0) == 87.0, "counted from the later of the two"
     assert part.quiet_for(run, lambda: 50.0) == 0.0, "a clock that went back starts a new full wait"
-    assert part.still_probing(run, lambda: -1e9) == 13.0, "and waits no longer than one probe can run"
-    for broken in ({"probing": {"last_start": 1}}, {"probing": {"active_until": "soon"}}):
+    for broken in ({"probing": {"last_start": 1, "ended": 5.0}}, {"probing": {"active_until": "soon", "ended": 5.0}}, {"probing": {"active_until": 1.0}}):
         assert part.quiet_for(broken, lambda: 500.0) == 0.0
 
 

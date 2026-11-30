@@ -71,19 +71,26 @@ def kept(path):
         return None
 
 
-def launch_limits(ends, clock, max_time, process):
-    """(curl's whole-transfer limit, the process limit) for a child started NOW that must have ended by `ends` on the
-    monotonic clock, or None when that is too near to start one. curl's own limit keeps two seconds' distance, so a
-    child whose parent was killed still ends before `ends`: nobody else would end it."""
-    if ends is None:
-        return max_time, process
-    life = ends - clock()
-    max_time, process = min(max_time, life - 2.0), min(process, life - 1.0)
-    return (max_time, process) if max_time >= 0.5 else None
+def launch_limits(ends, clock, max_time, process, cutoff=None):
+    """(curl's whole-transfer limit, the process limit) for a child started NOW, or the reason, as a text, why none is
+    started. Two different moments on the monotonic clock: `cutoff`, the end of what is being observed (a request may
+    not reach past it, and after it none is started: an answer from outside a window is no observation of that window);
+    and `ends`, the moment the state's note of this probe promised it would have ended by (curl's own limit keeps two
+    seconds' distance from it). Neither is what keeps a removal away from a left-over child: that is the lock."""
+    now = clock()
+    if cutoff is not None:
+        if cutoff - now < 0.5:
+            return "the observation window was over"
+        max_time = min(max_time, cutoff - now)
+    if ends is not None:
+        max_time, process = min(max_time, ends - now - 2.0), min(process, ends - now - 1.0)
+        if max_time < 0.5:
+            return "its promised end was too near"
+    return max_time, process
 
 
 def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subprocess.run, clock=time.monotonic, wall=time.time, host=None,
-          ends=None):
+          ends=None, cutoff=None, keep=()):
     """One GET as one curl process, and everything it showed. Nothing is retried, no redirect is followed, no
     configuration file and no proxy is used, no compression is asked for, and a completed 404 or 503 is an answer, not
     a failure. `ended` says how the process ended: "exit" (curl's own exit code is in `exit`), "process-timeout" (this
@@ -91,7 +98,8 @@ def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subproce
     timings are curl's own and cumulative from its start; the wall and monotonic times are this host's.
     With `ends` (a moment on the monotonic clock by which the child must have ended, as the state's note of this probe
     promises) the limits are cut to it at the launch itself, after every preparation here that can take time; when it
-    is too near, nothing is started and `ended` is "not-launched"."""
+    is too near, or `cutoff` (the end of the observation) has come, nothing is started, `ended` is "not-launched" and
+    `error` says which. `keep` are file descriptors the child is started with: the command's lock."""
     seen = {"url": url, "host": host, "limits": {"max_time": max_time, "connect": connect, "process": process}, "ended": "exit", "exit": None,
             "error": None, "timings": None, "remote_ip": None, "http_version": None, "status": None, "headers": {}, "head": None,
             "body": None, "code": None, "bucket": None}
@@ -104,9 +112,9 @@ def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subproce
     with work as folder:
         head, body = os.path.join(folder, "head"), os.path.join(folder, "body")
         seen["wall_start"], seen["mono_start"] = wall(), clock()
-        limits = launch_limits(ends, clock, max_time, process)      # the last thing before the child: nothing blocks after it
-        if limits is None:
-            return {**seen, "ended": "not-launched", "wall_end": wall(), "mono_end": clock()}
+        limits = launch_limits(ends, clock, max_time, process, cutoff)
+        if isinstance(limits, str):
+            return {**seen, "ended": "not-launched", "error": limits, "wall_end": wall(), "mono_end": clock()}
         max_time, process = limits
         seen["limits"] = {"max_time": max_time, "connect": min(connect, max_time), "process": process}
         args = [CURL, "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", f"={scheme}", "--max-time", f"{max_time:.3f}",
@@ -114,7 +122,7 @@ def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subproce
                 "--user-agent", AGENT, "--output", body, "--dump-header", head, "--write-out", "%{json}"]
         args += (["--header", f"Host: {host}"] if host else []) + [url]
         try:
-            r = run(args, capture_output=True, text=True, timeout=process)      # on a timeout the child is ended and reaped
+            r = run(args, capture_output=True, text=True, timeout=process, pass_fds=keep)   # on a timeout the child is ended and reaped
         except subprocess.TimeoutExpired:
             seen["ended"] = "process-timeout"
             r = None
@@ -252,19 +260,28 @@ def note_probe(state, wall, clock=time.monotonic, process=PROCESS):
     interrupted command therefore cannot make the run look quieter than it was, and a removal that waits until
     `active_until` does not begin while a probe of a killed command still runs."""
     ends, now = clock() + process + 1.0, wall()
-    state["probing"] = {"last_start": now, "active_until": now + process + 1.0}
+    state["probing"] = {"last_start": now, "active_until": now + process + 1.0, "ended": None}
     mp.save(state)
     return ends
 
 
+def probing_over(state, wall):
+    """Written when a command's probing is over, by that command at its end, or by the next one that finds a note
+    without it (the command was killed: its last probe's real end is not known, so it counts as ending only now)."""
+    if state.get("probing") and not state["probing"].get("ended"):
+        state["probing"]["ended"] = wall()
+        mp.save(state)
+
+
 def quiet_for(state, wall):
-    """Seconds since this run's last probe can have been active; None when the run never probed. A recorded time
-    that lies in the future (the clock went back, or a probe may still run) is 0: a new full wait."""
+    """Seconds since this run's probing is known to have been over; None when the run never probed. Counted from the
+    later of the written end and the last probe's promised end; a note without a written end (a killed command), a
+    time in the future (the clock went back) or one that does not read is 0: a new full wait."""
     p = state.get("probing")
     if not p:
         return None
     try:
-        return max(0.0, wall() - float(p["active_until"]))
+        return max(0.0, wall() - max(float(p["ended"]), float(p["active_until"]))) if p.get("ended") else 0.0
     except (KeyError, TypeError, ValueError):
         return 0.0
 
@@ -449,20 +466,23 @@ class Trial:
 
     def probe(self, path, role, end=None):
         """One probe through the distribution, noted in the state before it goes, recorded whole, and returned as its
-        row; None when less than half a second of the window is left. An unexpected answer ends the trial as void."""
-        left = min(MAX_TIME, self.remaining(), *([end - self.tools.clock()] if end is not None else []))
+        row; None when the window `end` is over (asked again at the launch itself, after the note is written: nothing is
+        started after the window's end and no request reaches past it). A probe that was not started because its
+        promised end was too near is a row with `launched` false: an attempt, and no observation. An unexpected answer
+        ends the trial as void."""
         if self.remaining() < 0.5:
             raise OutOfBudget()
-        if left < 0.5:
+        if end is not None and end - self.tools.clock() < 0.5:
             return None
         lease = note_probe(self.state, self.tools.wall, self.tools.clock)
-        ends = min(lease, self.tools.clock() + self.remaining())    # the child's life; the window's end only shortens the request (left)
-        seen = self.tools.probe(f"https://{self.state['distribution']['domain']}{path}", max_time=left, connect=min(CONNECT, left), process=left + 4.0,
-                                ends=ends)
+        seen = self.tools.probe(f"https://{self.state['distribution']['domain']}{path}", max_time=MAX_TIME, connect=CONNECT, process=PROCESS,
+                                ends=min(lease, self.tools.clock() + self.remaining()), cutoff=end, keep=mp.lock_fds())
+        if seen["ended"] == "not-launched" and seen["error"] == "the observation window was over":
+            return None
         kind, reason = classify(seen, self.state["bucket"]["name"])
         first = (seen["timings"] or {}).get("time_starttransfer")
-        row = {"n": len(self.rows) + 1, "path": path, "role": role, "class": kind, "reason": reason, "start": self.since(seen["mono_start"]),
-               "first_byte": self.since(seen["mono_start"] + first) if first else None, "end": self.since(seen["mono_end"]),
+        row = {"n": len(self.rows) + 1, "path": path, "role": role, "class": kind, "reason": reason, "launched": seen["ended"] != "not-launched",
+               "start": self.since(seen["mono_start"]), "first_byte": self.since(seen["mono_start"] + first) if first else None, "end": self.since(seen["mono_end"]),
                "mono_start": seen["mono_start"], "mono_end": seen["mono_end"], "pop": seen["headers"].get("x-amz-cf-pop"), "ip": seen["remote_ip"]}
         self.rows.append(row)
         self.write("probe", **row, seen=seen)
@@ -548,7 +568,7 @@ class Trial:
             started = self.tools.clock()
             row = self.probe(*next(paths), end=end)
             self.collect()
-            if row is None:
+            if row is None or row["end"] > seconds:     # the window is over; an answer from after it is not one of its observations
                 break
             if stop and stop(row):
                 return "stopped"
@@ -614,13 +634,29 @@ def summary(run, rows):
             "note": "this client's sequence of observations: a new connection per probe, which shows neither another edge host nor a new origin connection"}
 
 
+def observed_whole(rows):
+    """Whether a window's rows are observations throughout: at least one probe was started and no attempt had to be
+    given up before its start. An attempt that was not started is no observation, and nothing is concluded over it."""
+    return any(r["launched"] for r in rows) and all(r["launched"] for r in rows)
+
+
+def within(rows, window):
+    """The rows that are observations of a window: probes that were started and whose answer (or failure) is dated
+    inside it. One dated after its end stays in the record and is no part of what the window showed."""
+    return [r for r in rows if r["launched"] and r["end"] <= window]
+
+
 def steady(run, before):
     run.t0 = run.tools.clock()
-    for _ in range(STEADY):
+    for _ in range(STEADY * 2):                         # sixty probes that were started; an attempt that was not is not one of them
+        if len([r for r in run.rows if r["launched"]]) == STEADY:
+            break
         started = run.tools.clock()
         run.probe(*run.fresh())
         run.rest(started)
-    return {**summary(run, run.rows), "complete": len(run.rows) == STEADY, "took": run.since(run.tools.clock())}
+    launched = [r for r in run.rows if r["launched"]]
+    return {**summary(run, launched), "complete": len(launched) == STEADY, "attempts_not_started": len(run.rows) - len(launched),
+            "took": run.since(run.tools.clock())}
 
 
 def wake(run, before, unprimed=False):
@@ -633,10 +669,11 @@ def wake(run, before, unprimed=False):
     stable, window = Stable(), before["negative_time"] + MARGIN
     run.send("CREATE", window + ANSWER_WAIT + LOOK_LIMIT)
     ended = run.watch(window, iter(run.fresh, None), stable.take)
-    after = [r for r in run.rows if r["role"] == "fresh"]
+    attempts = [r for r in run.rows if r["role"] == "fresh"]
+    after = within(attempts, window)
     seen = summary(run, after)
     last = after[-1]["end"] if after else 0.0
-    return {**seen, "window": window, "ended_by": ended, "complete": True,
+    return {**seen, "window": window, "ended_by": ended, "complete": observed_whole(attempts), "attempts_not_started": len([r for r in attempts if not r["launched"]]),
             "priming": {"asked": "none (--unprimed: this run sent no probe in the recorded quiet interval; that is not an empty cache)" if unprimed else PRIMING,
                         "classes": [r["class"] for r in primed],
                         "baseline": "not asked for" if unprimed else "the expected error was observed" if any(r["class"] == "error-observed" for r in primed)
@@ -649,9 +686,10 @@ def wake(run, before, unprimed=False):
 def sleep(run, before):
     run.send("DELETE", SLEEP_WINDOW + ANSWER_WAIT + LOOK_LIMIT)
     run.watch(SLEEP_WINDOW, iter(run.fresh, None))
-    seen = summary(run, run.rows)
-    last = run.rows[-1]["class"] if run.rows else None
-    return {**seen, "window": SLEEP_WINDOW, "complete": True,
+    inside = within(run.rows, SLEEP_WINDOW)
+    seen = summary(run, inside)
+    last = inside[-1]["class"] if inside else None
+    return {**seen, "window": SLEEP_WINDOW, "complete": observed_whole(run.rows), "attempts_not_started": len([r for r in run.rows if not r["launched"]]),
             "tail": {"origin-shaped": "the origin's answer was still observed at the window's end (censored)",
                      "client": "the last answer was a client failure: whether the origin's tail had ended is not known",
                      "error-observed": "an error was the last answer within the window"}.get(last, "nothing was observed")}
@@ -684,9 +722,10 @@ def cache(run, before):
         return "fixed" in found
     window = before["negative_time"] + MARGIN
     ended = run.watch(window, paths(), stop)
-    after = [r for r in run.rows if r["role"] in ("fixed", "fresh")]
+    attempts = [r for r in run.rows if r["role"] in ("fixed", "fresh")]
+    after = within(attempts, window)
     same = bool(found.get("fixed")) and (found["fixed"]["pop"], found["fixed"]["ip"]) == (found["fresh"]["pop"], found["fresh"]["ip"]) and found["fresh"]["pop"] is not None
-    return {**summary(run, after), "window": window, "ended_by": ended, "complete": True, "baseline": told(baseline),
+    return {**summary(run, after), "window": window, "ended_by": ended, "complete": observed_whole(attempts), "baseline": told(baseline),
             "fresh_control_first_origin_shaped": told(found.get("fresh")), "fixed_path_origin_shaped_after_it": told(found.get("fixed")),
             "comparison": ("observed on one edge location and address" if same else "the two answers came from different or unnamed edges: no inference about one cache"
                            if found.get("fixed") else "the fixed path gave no origin-shaped answer after a fresh one within the window"),
@@ -751,6 +790,7 @@ def trial(kind, unprimed=False, tools=None):
     if still_probing(state, tools.wall):
         mp.say("a probe of an interrupted command may still be running; waiting it out")
         tools.pause(still_probing(state, tools.wall))
+    probing_over(state, tools.wall)                     # a note a killed command left: its probing counts as over only now
     for old in unfinished(state):                       # found by this command: they began and wrote no end
         old["ended"], old["why"] = "incomplete", "no end was written; found by a later command"
     mp.save(state)
@@ -795,6 +835,7 @@ def trial(kind, unprimed=False, tools=None):
         outcome, why = "incomplete", "interrupted"
     finally:
         run.finish()
+        probing_over(state, tools.wall)
         if was is not None:
             signal.signal(signal.SIGTERM, was)
     if why != "interrupted" and run.op is not None:

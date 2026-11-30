@@ -86,7 +86,8 @@ def aws_once(*args):
     whose outcome the state does not hold."""
     env = {**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_RETRY_MODE": "standard"}
     try:
-        r = subprocess.run(["aws", *args, "--region", aws_.REGION], capture_output=True, text=True, timeout=120, env=env)
+        r = subprocess.run(["aws", *args, "--region", aws_.REGION], capture_output=True, text=True, timeout=120, env=env,
+                           pass_fds=lock_fds())
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, "", type(exc).__name__
     return r.returncode, r.stdout, r.stderr
@@ -118,18 +119,35 @@ def pilot_part():
 def locked():
     """The one lock every changing command holds for its whole run (plan section 13): held by the operating system on
     a file beside the state, so it ends with the process whatever happens, and a second command is refused, not queued.
-    A removal can therefore never overlap a running trial."""
+    A removal can therefore never overlap a running trial.
+    The lock also goes with every child that could outlive this process (a probe's curl, a change's aws request): they
+    are started holding the same open file (lock_fds()), and the operating system keeps the lock until the last holder
+    has ended. So when this process is killed, the next command is refused for as long as such a child still runs: no
+    time written down beforehand is taken for the child's end (Starting a process has no time
+    bound of its own). For the same reason the lock is never released by hand here, only by closing this process's own
+    handle: an explicit unlock would take it away from a child that still holds it."""
+    global _LOCK_FD
     path = state_path().with_name(state_path().name + ".lock")
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise Refused(f"another measure-parked command is running (the lock {path} is held); nothing was changed")
+            raise Refused(f"another measure-parked command is running, or a probe or request of a command that was killed has not "
+                          f"ended yet (the lock {path} is held); nothing was changed")
+        _LOCK_FD = handle.fileno()
         try:
             yield
         finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+            _LOCK_FD = None
+
+
+_LOCK_FD = None
+
+
+def lock_fds():
+    """The command's lock, as the file descriptors a child is started with; none when no command holds it (the tests)."""
+    return (_LOCK_FD,) if _LOCK_FD is not None else ()
 
 
 def state_path():
@@ -531,7 +549,10 @@ def status(ask=None, look=None):
         say(line)
     for key, entry in sorted((state.get("sets") or {}).items()):
         for n, attempt in enumerate(entry["creates"], 1):
-            if not attempt.get("seen"):
+            if attempt.get("never_sent"):
+                say(f"create {n} of the {key} record ({attempt['marker']}) was journalled and never sent: {attempt['never_sent']['why']}; "
+                    "nothing went out and nothing is to resolve")
+            elif not attempt.get("seen"):
                 how = (f"attested unable to take effect by {attempt['attested']['by']} at {attempt['attested']['at']}" if attempt.get("attested")
                        else "accepted by Route 53 and INSYNC" if attempt.get("synced") else "UNRESOLVED")
                 say(f"create {n} of the {key} record ({attempt['marker']}, {sent_ago(attempt, time.time)}) has not been read as applied: {how}")
