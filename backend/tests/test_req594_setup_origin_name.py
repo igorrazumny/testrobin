@@ -446,6 +446,10 @@ def answer(status="NOERROR", flags="qr aa", count=1, lines=None):
 
 @pytest.mark.parametrize("out,rc,expected", [
     (answer(), 0, [VALUE]),
+    (answer(lines=[f"{NAME} 60\tIN\tTXT\t{VALUE}"]), 0, [VALUE]),         # /usr/bin/dig 9.10.6: a space before the TTL
+    (answer(lines=[f"{NAME}  60 IN  TXT {VALUE}"]), 0, [VALUE]),
+    (answer(lines=[f"{NAME}\tsoon\tIN\tTXT\t{VALUE}"]), 0, None),
+    (answer(lines=[f"{NAME}\t60\tIN\tTXT"]), 0, None),
     (answer("NXDOMAIN", count=0, lines=[]), 0, []),
     (answer(count=0, lines=[]), 0, []),                                   # the name exists, without a TXT record
     (answer("SERVFAIL", "qr", 0, []), 0, None),                           # exit status 0 and no lines: not an absence
@@ -495,3 +499,42 @@ def test_the_script_and_the_make_target_say_the_same():
            f'"v=1 rev=12 owner={LEASE} mode=live target=none"', f'"v=1 rev=12 owner={LEASE} target=none mode=parked"',
            VALUE.replace('none"', 'none extra=1"'), '"v=1 rev=0 owner=setup mode=parked target=none"']
     assert not any(origin.FORM.fullmatch(v) for v in bad)
+
+
+@pytest.mark.parametrize("dig", ["/usr/bin/dig", "/opt/homebrew/bin/dig"])
+def test_each_installed_dig_prints_an_answer_line_the_parser_reads(dig, monkeypatch):
+    """The real program against a responder on this machine: no other machine is asked (
+    the system's dig separates name and TTL by a space, and the stand-in above had only known tabs)."""
+    import os
+    import socket
+    import struct
+    import subprocess
+    import threading
+    if not os.access(dig, os.X_OK):
+        pytest.skip(f"{dig} is not installed")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.settimeout(10)
+    text = VALUE.strip('"').encode()
+
+    def serve():
+        try:
+            query, peer = sock.recvfrom(4096)
+        except OSError:
+            return
+        end = 12 + query[12:].index(b"\0") + 5                       # the header, the name, type and class
+        head = query[:2] + struct.pack(">HHHHH", 0x8400, 1, 1, 0, 0)   # an answer, authoritative, NOERROR
+        rdata = bytes([len(text)]) + text
+        sock.sendto(head + query[12:end] + b"\xc0\x0c" + struct.pack(">HHIH", 16, 1, 60, len(rdata)) + rdata, peer)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    real = subprocess.run
+    port = sock.getsockname()[1]
+    monkeypatch.setattr(origin.subprocess, "run", lambda cmd, **kw: real([dig, "-p", str(port), "+noedns", *cmd[1:]], **kw))
+    try:
+        assert origin.dig("127.0.0.1") == [VALUE]
+    finally:
+        thread.join(5)
+        sock.close()
+

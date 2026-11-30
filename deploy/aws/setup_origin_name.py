@@ -249,13 +249,13 @@ def dig(server):
         return None
     if "aa" not in flags[0].group(1).split() or "tc" in flags[0].group(1).split():
         return None
-    answers = [line.split("\t") for line in lines if line and not line.startswith(";")]
+    # name, TTL, class, type, then the value whole: dig versions separate the columns by tabs or by spaces
+    answers = [line.split(None, 4) for line in lines if line.strip() and not line.startswith(";")]
     if len(answers) != int(flags[0].group(2)) or (status[0] == "NXDOMAIN" and answers):
         return None
     values = []
     for fields in answers:
-        fields = [f for f in fields if f]
-        if len(fields) != 5 or fields[0] != NAME or fields[2:4] != ["IN", "TXT"]:
+        if len(fields) != 5 or fields[0] != NAME or not fields[1].isdigit() or fields[2:4] != ["IN", "TXT"]:
             return None
         values.append(fields[4])
     return values
