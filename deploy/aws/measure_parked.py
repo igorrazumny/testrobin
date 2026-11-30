@@ -210,6 +210,22 @@ def trials_part():
     return _TRIALS
 
 
+_SOA = None
+
+
+def soa_part():
+    """deploy/aws/measure_parked_soa.py, loaded when it is first needed and handed this module: the SOA trials of plan
+    section 15."""
+    global _SOA
+    if _SOA is None:
+        spec = importlib.util.spec_from_file_location("measure_parked_soa", HERE / "measure_parked_soa.py")
+        module = importlib.util.module_from_spec(spec)
+        module.mp = _Here()
+        spec.loader.exec_module(module)
+        _SOA = module
+    return _SOA
+
+
 # --- the run's own zone ------------------------------------------------------------------------------------------------
 def find_zone(name, reference):
     """The id of the zone of that name made with this run's reference, or None when no zone of that name is there.
@@ -289,9 +305,9 @@ def rrset(name, kind, values):
 
 def operations(state):
     """Every operation entry of the state: the zone's create and delete, each record set's create attempts and delete,
-    and the deletes of the run's own zone's records."""
+    the deletes of the run's own zone's records, and the changes of its SOA."""
     z = state["zone"]
-    found = [z.get("create"), z.get("delete")] + list(state.get("child_deletes") or [])
+    found = [z.get("create"), z.get("delete")] + list(state.get("child_deletes") or []) + list((state.get("soa") or {}).get("ops") or [])
     for entry in (state.get("sets") or {}).values():
         found += list(entry["creates"]) + [entry["delete"]] + list(entry.get("deletes") or [])
     return [op for op in found if op]
@@ -545,7 +561,7 @@ def status(ask=None, look=None):
     say(f"run {state['run']}, begun {state['began']}{', REMOVED' if state.get('removed') else ''}; state file {state_path()}")
     for change, what in sorted((state.get("pending") or {}).items()):
         say(f"a change this run knows as not yet INSYNC: {change} ({what})")
-    for line in pilot_part().status_lines(state) + trials_part().status_lines(state):
+    for line in pilot_part().status_lines(state) + trials_part().status_lines(state) + soa_part().status_lines(state):
         say(line)
     for key, entry in sorted((state.get("sets") or {}).items()):
         for n, attempt in enumerate(entry["creates"], 1):
@@ -592,7 +608,7 @@ def not_delegated(parent, name, ask):
     return all(ask(server, name, "NS") == [] for server in origin.name_servers(parent))
 
 
-def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
+def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time, observe=None):
     """The plan's order for this part: the run's records, the delegation, the zone. Each stage goes on only from what
     is confirmed; whatever is unresolved, pending or still there is listed, and the run is not called removed."""
     ask = ask or origin.dig
@@ -677,7 +693,12 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
             else:
                 say(f"no delegation is at {wanted['Name']} in {PARENT}")
     pending = settle_pending(state, pause, clock)
-    if held and delegation_gone and not pending:
+    # The zone's boundary, asked on every run (plan section 15): an SOA change that is still open after a reading keeps
+    # the zone. Nothing is sent for the SOA and the original is not restored: the zone goes with the SOA it has.
+    tools = trials_part().Tools(pause=pause, clock=clock, wall=wall, **({"observe": observe} if observe else {}))
+    soa_open = bool(held) and soa_part().holds_the_zone(state, tools, left)
+    pending = dict(state.get("pending") or {})
+    if held and delegation_gone and not pending and not soa_open:
         say(f"deleting the run's zone {held}")
         z["delete"] = stamp(wall)
         save(state)
@@ -695,7 +716,8 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
             said = (aws_.code_of(err, "DeleteHostedZone") or aws_.first_line(err)) if rc != 0 else "the delete was accepted"
             left.append(f"the run's zone {held} is still there ({said}); again: make measure-parked ARGS=--remove")
     elif held:
-        left.append(f"the run's zone {held} is kept: " + ("a change is still pending" if pending else "its delegation is not confirmed gone"))
+        left.append(f"the run's zone {held} is kept: " + ("a change is still pending" if pending else "a change of its SOA is not settled" if soa_open
+                                                               else "its delegation is not confirmed gone"))
     for change, what in sorted(pending.items()):
         left.append(f"PENDING: Route 53 has not said INSYNC for {change} ({what})")
     if left:
@@ -716,8 +738,8 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
     state = load()
     if state is None:
         raise Refused(f"no run: no state file at {state_path()}")
-    entry = state.get("bucket") if key == "bucket" else (state.get("sets") or {}).get(key)
-    waiting = open_op(entry) if entry else None
+    entry = state.get("bucket") if key == "bucket" else state.get("soa") if key == "soa" else (state.get("sets") or {}).get(key)
+    waiting = (soa_part().open_soa(entry) if key == "soa" else open_op(entry)) if entry else None
     at = datetime.datetime.fromtimestamp(wall(), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     event = {"at": at, "by": who or getpass.getuser(), "record": key, "attempt": waiting.get("marker") if waiting else None,
              "given": {"change": change} if change is not None else {"reason": reason, "evidence": evidence}}
@@ -745,7 +767,8 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
             journal(f"Route 53 did not give the change {change} ({aws_.code_of(err, 'GetChange') or aws_.first_line(err)})")
         if info.get("Comment") != waiting["marker"]:
             journal(f"the change {change} does not carry this attempt's marker, so it is not this request's")
-        keep_change(state, waiting, out, f"CREATE {entry['set']['Type']} at {entry['set']['Name']} (id brought by the operator)")
+        keep_change(state, waiting, out, (f"the SOA's replacement in {entry['zone']['name']}" if key == "soa" else
+                                          f"CREATE {entry['set']['Type']} at {entry['set']['Name']}") + " (id brought by the operator)")
         journal(f"bound to the attempt by its marker; Route 53 says {info.get('Status')}", refuse=False)
         say(f"the change {change} is this attempt's (its comment is the attempt's marker); the next command waits for INSYNC")
         return
@@ -758,8 +781,9 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
         journal("an attestation needs a reason and a reference to its evidence")
     waiting["attested"] = {"by": event["by"], "at": at, "reason": reason.strip(), "evidence": evidence.strip(),
                            "that": "this one request cannot take effect",
-                           "action": "DELETE" if waiting in (entry.get("deletes") or []) else "CREATE",
+                           "action": "REPLACE" if key == "soa" else "DELETE" if waiting in (entry.get("deletes") or []) else "CREATE",
                            **({"bucket": entry["name"], "region": entry["region"]} if key == "bucket"
+                              else {"zone": entry["zone"]["id"], "batch": [["DELETE", waiting["from"]], ["CREATE", waiting["to"]]]} if key == "soa"
                               else {"zone": entry["zone"], "set": entry["set"]})}
     journal("attested by the operator", refuse=False)
     say(f"written down: {event['by']} attests at {at} that the create of the {key} ({waiting.get('marker') or entry.get('name')}, "
@@ -772,14 +796,16 @@ def main(argv):
     run = modes.get(tuple(argv))
     if run is None and argv[:1] == ["--trial"] and len(argv) in (2, 3) and argv[2:] in ([], ["--unprimed"]):
         run = lambda: trials_part().trial(argv[1], unprimed=len(argv) == 3)   # noqa: E731
-    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("address", "bucket"):
+        if argv[1] in soa_part().KINDS and len(argv) == 2:
+            run = lambda: soa_part().trial(argv[1])   # noqa: E731
+    if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("address", "bucket", "soa"):
         if len(argv) == 3 and argv[2] != "--attest":
             run = lambda: resolve_create(argv[1], change=argv[2])   # noqa: E731
         elif len(argv) == 5 and argv[2] == "--attest":
             run = lambda: resolve_create(argv[1], reason=argv[3], evidence=argv[4])   # noqa: E731
     if run is None:
         print("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve "
-              "delegation|routing|address|bucket (<change id> | --attest <reason> <evidence>)", file=sys.stderr)
+              "delegation|routing|address|bucket|soa (<change id> | --attest <reason> <evidence>)", file=sys.stderr)
         return 2
     try:
         if argv == ["--status"]:

@@ -230,7 +230,6 @@ def test_a_change_whose_answer_never_comes_is_settled_by_the_name_servers_and_th
     assert answer["change"] is None and answer["said"] == "TimeoutExpired" and answer["at"] >= 120.0
     assert lines[-1]["observed"]["recovery"] == "observed"
     # a request that has still not ended when the command must: the trial does not come back as valid over work that may go on
-    low_soa(world)
     sim.changes[-1] = (-1e9, "CREATE")
     sim.trial("sleep")
     sim.answer_delay = 5000.0
@@ -627,7 +626,6 @@ def test_attempts_that_were_not_started_are_no_observations_and_complete_nothing
     end = record(world)[-1]
     assert sim.probes == [] and end["observed"]["attempts_not_started"] == 120 and end["observed"]["counts"] == {} and end["observed"]["complete"] is False
     # in a window: one attempt that could not be started, and nothing is concluded over it
-    low_soa(world)
     stall.update(on=False)
     sim.pause(200.0)
     monkeypatch.setattr(mp, "save", real)

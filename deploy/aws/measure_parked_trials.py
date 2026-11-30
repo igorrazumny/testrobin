@@ -812,6 +812,7 @@ def trial(kind, unprimed=False, tools=None):
             mp.say(f"an earlier change of the address ({waiting['marker']}) is settled now: the name holds and it is confirmed by "
                    f"{waiting['confirmed_by']}. The trial it belonged to stays as it ended")
     before = snapshot(state, tools, STARTS[kind])
+    mp.soa_part().gate(state, kind, tools, before["soa"])      # no open SOA change, the SOA the history expects, and the washout
     need, left = longest(kind, before["negative_time"]), remaining()        # asked again: the waits and the reading took time
     if left < need:
         raise mp.Refused(f"a {kind} trial may need {need:.0f} s and {max(0.0, left):.0f} s of the run's two hours are left; it is not started")
