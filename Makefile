@@ -119,8 +119,9 @@ setup-origin-name:
 
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
-# testrobin.ai) and the measurement name; ARGS=--status only reads; ARGS=--remove takes all of it away again. A run
-# needs approval for the plan's resource list.
+# testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
+# CloudFront distribution (plan section 12); ARGS=--status only reads; ARGS=--remove takes all of it away again, the
+# distribution and the bucket before the DNS. A run needs approval for the plan's resource list.
 measure-parked:
 	python3 -I deploy/aws/measure_parked.py $(ARGS)
 
