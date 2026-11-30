@@ -3,7 +3,8 @@
 Design: the step 3 design, revision 6 (sections 2, 3 and 6). The app's
 lifecycle lives in one DynamoDB item (key pk "app"). Each run observes the item, the ECS service and its
 tasks (with their protection) and the app's own answers, and decides the one step it would take towards
-the intended state. The origin name is not observed yet: it does not exist before the cutover (step 6),
+the intended state. The origin name's routing record is read from Route 53's listing and never changed
+here (the origin name plan, section 4). CloudFront does not use the name before the cutover (step 6),
 and it will hold the task's public address, which this step does not read; so routing, and with it a
 proven awake (clause 12), is recorded as not yet established.
 
@@ -62,8 +63,14 @@ AHEAD_SECONDS = 60                                     # an intent further ahead
 RESOLVED_KEPT = 20                                     # the record keeps the last 20 resolutions (section 2)
 SETTINGS = {  # the Lambda's environment, set by the setup script; a missing one stops the run (no silent default)
     "table": "LIFECYCLE_TABLE", "cluster": "ECS_CLUSTER", "service": "ECS_SERVICE", "app_url": "APP_URL",
-    "credential_param": "CONTROL_CREDENTIAL_PARAM"}
+    "credential_param": "CONTROL_CREDENTIAL_PARAM", "origin_zone": "ORIGIN_ZONE_ID", "origin_name": "ORIGIN_NAME"}
 _HEX = re.compile(r"[0-9a-f]{32,}")
+# The origin name's routing record (the origin name plan, section 2): one canonical
+# string. deploy/aws/setup_origin_name.py holds the same pattern, and a test holds the two equal.
+ORIGIN_FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup-[0-9a-f]{16}|[0-9a-f]{32,}) '
+                         r'mode=(?:(parked) target=(none|[0-9]{1,3}(?:\.[0-9]{1,3}){3})|(live) target=([0-9]{1,3}(?:\.[0-9]{1,3}){3}))"')
+ORIGIN_TTL = 60
+ORIGIN_PAGE = 100   # record sets in the one answer the name is read from; more at one name is unreadable
 
 
 def config(env=None):
@@ -76,6 +83,9 @@ def config(env=None):
     if not cfg["app_url"].startswith("https://"):
         raise RuntimeError("lifecycle reconciler: APP_URL must be an https address (REQ-594 clause 6)")
     cfg["app_url"] = cfg["app_url"].rstrip("/")
+    if not re.fullmatch(r"Z[A-Z0-9]+", cfg["origin_zone"]) or not re.fullmatch(r"[a-z0-9.-]+\.", cfg["origin_name"]):
+        raise RuntimeError("lifecycle reconciler: ORIGIN_ZONE_ID must be a hosted zone's id and ORIGIN_NAME a lower-case "
+                           "name with its final dot (REQ-594 clause 6)")
     return cfg
 
 
@@ -227,6 +237,61 @@ def read_ecs(ecs, cfg):
     return service, tasks
 
 
+def _plain_set(s, kind):
+    """The one value of a plain record set of that type with the origin's TTL, else None: a weighted set, an alias,
+    several values or another TTL is not the record the plan describes."""
+    records = s.get("ResourceRecords")
+    if set(s) != {"Name", "Type", "TTL", "ResourceRecords"} or s["Type"] != kind or s["TTL"] != ORIGIN_TTL:
+        return None
+    if not isinstance(records, list) or len(records) != 1 or not isinstance(records[0], dict):
+        return None
+    value = records[0].get("Value")
+    return value if isinstance(value, str) and set(records[0]) == {"Value"} else None
+
+
+def read_origin(r53, cfg):
+    """The origin name's record sets, from one answer of Route 53's listing (one answer is one view; pages could mix
+    two). {"error"} when it could not be read whole; else {"read": "absent"} or {"read": "present", "types",
+    "consistent", "why", and, when the routing record has the plan's form, "revision", "owner", "mode", "target"}.
+    Consistent means: one plain TXT set in the plan's form, an A set exactly when the target is an address and then
+    with that address, and nothing else at the name. The listing shows pending changes too and is no proof of what
+    the name servers give, let alone of public routing."""
+    name = cfg["origin_name"]
+    try:
+        answer = r53.list_resource_record_sets(HostedZoneId=cfg["origin_zone"], StartRecordName=name,
+                                               MaxItems=str(ORIGIN_PAGE))
+        page, truncated = answer.get("ResourceRecordSets"), answer.get("IsTruncated")
+        if not isinstance(page, list) or not isinstance(truncated, bool) or \
+                not all(isinstance(s, dict) and isinstance(s.get("Name"), str) and isinstance(s.get("Type"), str) for s in page):
+            raise Unknown("the listing did not read as record sets with a statement of its wholeness")
+        here = [s for s in page if s["Name"] == name]
+        if here != page[:len(here)]:
+            raise Unknown("the listing gave the name's record sets out of order")
+        if len(here) == len(page) and truncated:
+            raise Unknown(f"the name holds more record sets than one answer gives ({len(here)}+)")
+    except Unknown as exc:
+        return {"error": f"Unknown: {exc}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"error": type(exc).__name__}
+    if not here:
+        return {"read": "absent"}
+    seen = {"read": "present", "types": sorted(s["Type"] for s in here), "consistent": False}
+    texts = [s for s in here if s["Type"] == "TXT"]
+    value = _plain_set(texts[0], "TXT") if len(texts) == 1 else None
+    form = ORIGIN_FORM.fullmatch(value) if value else None
+    if not form:
+        return {**seen, "why": "no single plain TXT record in the routing record's form"}
+    rev, owner, parked, where, live, address = form.groups()
+    seen.update(revision=int(rev), owner=owner, mode=parked or live, target=where or address)
+    others = [s for s in here if s["Type"] != "TXT"]
+    if seen["target"] == "none":
+        if others:
+            return {**seen, "why": f"the record names no address and the name holds {', '.join(s['Type'] for s in others)}"}
+    elif len(others) != 1 or _plain_set(others[0], "A") != seen["target"]:
+        return {**seen, "why": "the record names an address and the name does not hold exactly that plain A record"}
+    return {**seen, "consistent": True, "why": None}
+
+
 def credential(ssm, cfg):
     """The controller's credential, without SSM's trailing newline, or None."""
     try:
@@ -283,7 +348,8 @@ def read_app(ssm, http, cfg, tasks, deadline):
 def observe(clients, cfg, deadline, http):
     service, tasks = read_ecs(clients["ecs"], cfg)
     return {"item": read_item(clients["dynamodb"], cfg), "intents": read_intents(clients["dynamodb"], cfg),
-            "service": service, "tasks": tasks, "app": read_app(clients["ssm"], http, cfg, tasks, deadline)}
+            "service": service, "tasks": tasks, "app": read_app(clients["ssm"], http, cfg, tasks, deadline),
+            "origin": read_origin(clients["route53"], cfg)}
 
 
 # --- what it would do ----------------------------------------------------------------------------------
@@ -348,7 +414,27 @@ def awake_proof(obs):
                        "so nothing is attributable"}
     return {"identity": obs["tasks"][0]["revision"] == obs["service"]["task_definition"], "routing": None,
             "public_ready": _ready(obs["app"]), "proven": False,
-            "why": "no origin name before the cutover (step 6), so the routing cannot be proven yet"}
+            "why": f"{origin_said(obs['origin'])}; CloudFront does not use it before the cutover (step 6), so the routing "
+                   "cannot be proven yet"}
+
+
+def origin_said(origin):
+    """What the reading of the origin name showed, in words, for the record."""
+    if origin.get("error"):
+        return f"the origin name could not be read ({origin['error']})"
+    if origin["read"] == "absent":
+        return "nothing is at the origin name"
+    if not origin["consistent"]:
+        return f"the origin name contradicts itself ({origin['why']})"
+    return f"the origin name reads {origin['mode']} at routing revision {origin['revision']}, target {origin['target']}"
+
+
+def origin_unknown(origin):
+    """Why the origin name's reading lets the run decide nothing, or None when it read whole and consistent
+    (design section 6: a failed, partial or self-contradicting read decides nothing and proves nothing)."""
+    if origin.get("error") or origin["read"] == "absent" or not origin["consistent"]:
+        return origin_said(origin)
+    return None
 
 
 def _number(value):
@@ -495,6 +581,8 @@ def decide(obs, now, marks=None):
         return {"would": "nothing", "why": f"the lifecycle item could not be read ({item['error']})"}
     if intents.get("error"):
         return {"would": "nothing", "why": f"the operators' intents could not be read ({intents['error']})"}
+    if origin_unknown(obs["origin"]):
+        return {"would": "nothing", "why": f"{origin_unknown(obs['origin'])}, so nothing is decided"}
     handled = (marks or {}).get("op_handled", 0)
     if intents["seq"] < handled:
         return {"would": "nothing", "why": f"the operators' sequence {intents['seq']} is below this record's mark "
@@ -524,7 +612,7 @@ def summary(obs):
     protection = q.get("protection") if q and isinstance(q.get("protection"), dict) else None
     return {
         "item": item.get("error") or ("present" if item.get("present") else "absent"),
-        "state": item.get("state"), "service": obs["service"],
+        "state": item.get("state"), "service": obs["service"], "origin": obs["origin"],
         "tasks": [{k: t[k] for k in ("arn", "revision", "status", "health", "address", "protected")}
                   for t in obs["tasks"]],
         "app": {"asked": app.get("asked"), "error": app.get("error"),
@@ -604,7 +692,7 @@ def handler(event, context):
     import boto3                       # provided by the Lambda runtime
     from botocore.config import Config
     bounded = Config(connect_timeout=3, read_timeout=5, retries={"max_attempts": 2})
-    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "ssm")}
+    clients = {name: boto3.client(name, config=bounded) for name in ("dynamodb", "ecs", "ssm", "route53")}
     budget = max(1.0, context.get_remaining_time_in_millis() / 1000.0 - 5.0) if context else 20.0
     record = run(clients, config(), budget=budget)
     print(json.dumps({"lifecycle": record["mode"], "would": record["would"], "why": record["why"],
