@@ -13,8 +13,10 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import tempfile
+import threading
 import time
 
 mp = globals().get("mp")                    # measure_parked.py hands itself over when it loads this file for --trial
@@ -69,13 +71,13 @@ def kept(path):
         return None
 
 
-def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subprocess.run, clock=time.monotonic, wall=time.time):
+def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subprocess.run, clock=time.monotonic, wall=time.time, host=None):
     """One GET as one curl process, and everything it showed. Nothing is retried, no redirect is followed, no
     configuration file and no proxy is used, no compression is asked for, and a completed 404 or 503 is an answer, not
     a failure. `ended` says how the process ended: "exit" (curl's own exit code is in `exit`), "process-timeout" (this
     side ended it; curl said nothing), "no-program", or "output-failure" (its files could not be made or read). The
     timings are curl's own and cumulative from its start; the wall and monotonic times are this host's."""
-    seen = {"url": url, "limits": {"max_time": max_time, "connect": connect, "process": process}, "ended": "exit", "exit": None,
+    seen = {"url": url, "host": host, "limits": {"max_time": max_time, "connect": connect, "process": process}, "ended": "exit", "exit": None,
             "error": None, "timings": None, "remote_ip": None, "http_version": None, "status": None, "headers": {}, "head": None,
             "body": None, "code": None, "bucket": None}
     scheme = url.split(":", 1)[0]
@@ -88,7 +90,8 @@ def probe(url, max_time=MAX_TIME, connect=CONNECT, process=PROCESS, run=subproce
         head, body = os.path.join(folder, "head"), os.path.join(folder, "body")
         args = [CURL, "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", f"={scheme}", "--max-time", f"{max_time:.3f}",
                 "--connect-timeout", f"{connect:.3f}", "--retry", "0", "--max-redirs", "0", "--max-filesize", str(BODY_LIMIT),
-                "--user-agent", AGENT, "--output", body, "--dump-header", head, "--write-out", "%{json}", url]
+                "--user-agent", AGENT, "--output", body, "--dump-header", head, "--write-out", "%{json}"]
+        args += (["--header", f"Host: {host}"] if host else []) + [url]
         seen["wall_start"], seen["mono_start"] = wall(), clock()
         try:
             r = run(args, capture_output=True, text=True, timeout=process)      # on a timeout the child is ended and reaped
@@ -285,3 +288,441 @@ def holds(seen, values):
     'no such record' or 'no such name')."""
     return ("unknown" not in seen and seen["authoritative"] and not seen["truncated"] and seen["rcode"] in ("NOERROR", "NXDOMAIN")
             and sorted(a["value"] for a in seen["answers"]) == sorted(values))
+
+
+# --- a trial (plan sections 13 and 14) -------------------------------------------------------------------------------------
+PROBED = ("steady", "wake", "sleep", "cache")       # the kinds that probe; the SOA kinds change the run's zone only
+STEADY, PRIMING, CACHE_PRIME = 60, 5, 30.0          # fresh probes of `steady`; priming probes of `wake`; seconds for cache's baseline
+STABLE, GAP, SLEEP_WINDOW = 120.0, 3.0, 300.0       # stabilisation; the longest gap that still counts as observing; sleep's window
+LOOK_EVERY, ANSWER_WAIT = 5.0, 130.0                # between two looks at Route 53 and the name servers; for the request's answer
+
+
+class Void(Exception):
+    """The trial observed something it may not conclude from. Its observations stay; nothing is rolled back."""
+
+
+class OutOfBudget(Exception):
+    """The run's two hours ended while the trial observed."""
+
+
+class Worker:
+    """One call on a thread of its own, so that the trial goes on observing while it is outstanding. The thread only
+    calls and keeps the result (an exception is kept as the result); the trial alone writes the state and the record."""
+    def __init__(self, call):
+        self.box = []
+
+        def work():
+            try:
+                self.box.append(call())
+            except Exception as exc:    # noqa: BLE001 (whatever it was, the trial is told and decides)
+                self.box.append(exc)
+        self.thread = threading.Thread(target=work, daemon=True)
+        self.thread.start()
+
+    def done(self):
+        return bool(self.box)
+
+    def wait(self, seconds):
+        self.thread.join(seconds)
+        return self.done()
+
+    def result(self):
+        return self.box[0]
+
+
+class Tools:
+    """What a trial uses to reach outside itself; the tests hand in their own."""
+    def __init__(self, **other):
+        self.probe, self.observe, self.spawn = probe, observe, Worker
+        self.clock, self.wall, self.pause = time.monotonic, time.time, time.sleep
+        self.__dict__.update(other)
+
+
+def values(seen):
+    """An observation as the list-or-nothing answer the address's settlement asks for."""
+    return [a["value"] for a in seen["answers"]] if holds(seen, [a["value"] for a in seen.get("answers", [])]) else None
+
+
+def change_status(change):
+    """Route 53's word on one change, asked once: "INSYNC", "PENDING" or None."""
+    rc, out, _ = mp.aws_.aws("route53", "get-change", "--id", change, "--output", "json")
+    try:
+        return json.loads(out)["ChangeInfo"]["Status"] if rc == 0 else None
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def negative_time(state):
+    """(the SOA record set of the run's zone as Route 53 lists it, its negative time: the smaller of the record's TTL
+    and its MINIMUM field)."""
+    z = state["zone"]
+    found = [s for s in mp.whole_zone(z["id"]) if s["Name"] == z["name"] and s["Type"] == "SOA"]
+    try:
+        (soa,) = found
+        (value,) = soa["ResourceRecords"]
+        return soa, min(int(soa["TTL"]), int(value["Value"].split()[6]))
+    except (ValueError, KeyError, IndexError, TypeError):
+        raise mp.Refused("the run's zone's SOA did not read as one record of seven fields")
+
+
+def snapshot(state, tools, expect):
+    """The whole allowed state, read now; Refused when any of it is not as written down (plan section 13). Nothing here
+    goes through CloudFront: the origin's own answer is fetched at the recorded address with the whole-transfer limit."""
+    pilot, d = mp.pilot_part(), state["distribution"]
+    dist = mp.aws_.asked("the distribution", "cloudfront", "get-distribution", "--id", d["id"]).get("Distribution") or {}
+    if not isinstance(dist.get("DistributionConfig"), dict):
+        raise mp.Refused(f"the distribution {d['id']} did not read with its configuration")
+    pilot.as_intended(d["id"], dist["DistributionConfig"], d["config"], True)
+    if dist.get("Status") != "Deployed":
+        raise mp.Refused(f"the distribution {d['id']} does not read Deployed")
+    address = pilot.address_state(state)                    # complete record sets; anything else at the name is refused
+    entry = (state.get("sets") or {}).get("address")
+    if (entry and mp.open_op(entry)) or state.get("pending"):
+        raise mp.Refused("a change of the address is unresolved, or a change of this run is still pending; see --status")
+    if address != expect:
+        raise mp.Refused(f"the address is {address} and this needs it {expect}")
+    direct = tools.probe(f"http://{state['endpoint']['address']}/", host=state["bucket"]["name"])
+    if classify(direct, state["bucket"]["name"]) != ("origin-shaped", None):
+        raise mp.Refused(f"the origin does not give its recorded answer at {state['endpoint']['address']} "
+                         f"({classify(direct, state['bucket']['name'])[1]}); nothing was sent")
+    name, wanted = state["routing"]["name"], [state["endpoint"]["address"]] if expect == "present" else []
+    servers = {s: {"A": tools.observe(s, name, "A"), "TXT": tools.observe(s, name, "TXT")} for s in state["zone"]["servers"]}
+    for server, seen in servers.items():
+        if not holds(seen["A"], wanted) or not holds(seen["TXT"], [state["routing"]["value"]]):
+            raise mp.Refused(f"the name server {server} does not give the measurement name as it must be ({'with' if wanted else 'without'} the address)")
+    soa, negative = negative_time(state)
+    return {"address": address, "distribution": {"id": d["id"], "status": dist["Status"]}, "origin": {k: direct[k] for k in ("status", "code", "bucket")},
+            "servers": servers, "soa": soa, "negative_time": negative, "wall": tools.wall()}
+
+
+class Trial:
+    def __init__(self, state, entry, record, tools):
+        self.state, self.entry, self.record, self.tools = state, entry, record, tools
+        self.rows, self.fresh_paths, self.lost = [], 0, None
+        self.t0 = self.op = self.action = self.sender = self.monitor = self.answer_at = None
+        self.looked_at, self.insync_at, self.served_at = None, None, None
+
+    def write(self, line, /, **fields):
+        """A line of the record. After the first that could not be kept, nothing more is written and EvidenceLost goes
+        up once: the trial stops starting things, and what it already sent stays in the state."""
+        if self.lost:
+            return
+        try:
+            self.record.write(line, trial=self.entry["id"], **fields)
+        except EvidenceLost as exc:
+            self.lost = str(exc)
+            raise
+
+    def since(self, mono):
+        return None if self.t0 is None or mono is None else round(mono - self.t0, 3)
+
+    def fresh(self):
+        self.fresh_paths += 1
+        return f"/t/{self.entry['id']}/{self.fresh_paths}", "fresh"
+
+    def probe(self, path, role, end=None):
+        """One probe through the distribution, noted in the state before it goes, recorded whole, and returned as its
+        row; None when less than half a second of the window is left. An unexpected answer ends the trial as void."""
+        left = min(MAX_TIME, budget_left(self.state, self.tools.wall), *([end - self.tools.clock()] if end is not None else []))
+        if budget_left(self.state, self.tools.wall) < 0.5:
+            raise OutOfBudget()
+        if left < 0.5:
+            return None
+        note_probe(self.state, self.tools.wall)
+        seen = self.tools.probe(f"https://{self.state['distribution']['domain']}{path}", max_time=left, connect=min(CONNECT, left), process=left + 4.0)
+        kind, reason = classify(seen, self.state["bucket"]["name"])
+        first = (seen["timings"] or {}).get("time_starttransfer")
+        row = {"n": len(self.rows) + 1, "path": path, "role": role, "class": kind, "reason": reason, "start": self.since(seen["mono_start"]),
+               "first_byte": self.since(seen["mono_start"] + first) if first else None, "end": self.since(seen["mono_end"]),
+               "mono_start": seen["mono_start"], "mono_end": seen["mono_end"], "pop": seen["headers"].get("x-amz-cf-pop"), "ip": seen["remote_ip"]}
+        self.rows.append(row)
+        self.write("probe", **row, seen=seen)
+        if kind == "unexpected":
+            raise Void(f"an unexpected answer on {path}: {reason}")
+        return row
+
+    def send(self, action):
+        """The change: journalled, then its one request started on a thread of its own; the probes go on at once."""
+        pilot = mp.pilot_part()
+        self.op, self.action = pilot.prepare_address(self.state, action, self.entry["id"], self.tools.wall), action
+        entry = pilot.address_entry(self.state)
+        args = mp.batch_args(self.op, entry["zone"], [(action, entry["set"])])
+        self.write("change", phase="journalled", action=action, marker=self.op["marker"], seq=self.op["seq"])
+        self.t0 = self.tools.clock()
+        self.sender = self.tools.spawn(lambda: mp.aws_once(*args))
+        self.write("change", phase="request-started", wall=self.tools.wall())
+
+    def look(self):
+        """Started as one call; reads only. Route 53's word on the change when its id is known, and every name server's
+        own A and TXT answers."""
+        name, servers, change, observe_ = self.state["routing"]["name"], list(self.state["zone"]["servers"]), self.op.get("change"), self.tools.observe
+        return lambda: {"change": change, "status": change_status(change) if change else None,
+                        "servers": {s: {"A": observe_(s, name, "A"), "TXT": observe_(s, name, "TXT")} for s in servers}}
+
+    def take(self, answer):
+        if isinstance(answer, Exception):
+            answer = (1, "", type(answer).__name__)
+        entry = mp.pilot_part().address_entry(self.state)
+        accepted = mp.take_answer(self.state, self.op, answer, f"{self.action} A at {entry['set']['Name']}", entry["set"]["Name"])
+        self.answer_at = self.since(self.tools.clock())
+        self.write("change", phase="answer", at=self.answer_at, change=accepted, said=None if accepted else (answer[2] or "")[:KEPT])
+
+    def collect(self):
+        """What came in meanwhile, taken by the trial itself: the request's answer into its operation, and a finished
+        look into the record. A new look starts only when the last one is done: a slow one holds nothing up."""
+        if not self.sender:
+            return
+        if self.answer_at is None and self.sender.done():
+            self.take(self.sender.result())
+        if self.monitor and self.monitor.done():
+            seen, self.monitor = self.monitor.result(), None
+            at = self.since(self.tools.clock())
+            if isinstance(seen, Exception):
+                self.write("dns", at=at, unknown=type(seen).__name__)
+                return
+            self.write("dns", at=at, **seen)
+            wanted = [self.state["endpoint"]["address"]] if self.action == "CREATE" else []
+            if seen["status"] == "INSYNC" and self.insync_at is None:
+                self.insync_at = at
+            if self.served_at is None and all(holds(s["A"], wanted) for s in seen["servers"].values()):
+                self.served_at = at
+        if self.monitor is None and (self.looked_at is None or self.tools.clock() - self.looked_at >= LOOK_EVERY):
+            self.looked_at, self.monitor = self.tools.clock(), self.tools.spawn(self.look())
+
+    def rest(self, started):
+        """At most one probe a second: a slow answer delays the next one, and nothing is caught up."""
+        self.tools.pause(max(0.0, 1.0 - (self.tools.clock() - started)))
+
+    def watch(self, seconds, paths, stop=None):
+        """Probes until `seconds` after the request was started, or until stop(row) says so. Returns "window" or "stopped"."""
+        end = self.t0 + seconds
+        while self.tools.clock() < end:
+            started = self.tools.clock()
+            row = self.probe(*next(paths), end=end)
+            self.collect()
+            if row is None:
+                break
+            if stop and stop(row):
+                return "stopped"
+            self.rest(started)
+        return "window"
+
+    def finish(self):
+        """Before the lock is given back: the request's answer is waited for (the AWS CLI call has its own limit) and a
+        running look is let end. Whatever came goes into the operation; a record that is lost is not written to."""
+        try:
+            if self.sender and self.answer_at is None:
+                self.take(self.sender.result() if self.sender.wait(ANSWER_WAIT) else (1, "", "no answer from the aws command"))
+            if self.monitor:
+                self.monitor.wait(30.0)
+                self.collect()
+        except EvidenceLost:
+            pass
+
+
+class Stable:
+    """Whether fresh paths gave only the origin's answer for STABLE seconds without a break in observing. A client
+    failure, an error or a gap longer than GAP between two probes starts the count again."""
+    def __init__(self):
+        self.since = self.last = None
+        self.established = False
+
+    def take(self, row):
+        if row["role"] != "fresh":
+            return self.established
+        if row["class"] != "origin-shaped" or (self.last is not None and row["start"] - self.last > GAP):
+            self.since = None
+        if row["class"] == "origin-shaped" and self.since is None:
+            self.since = row["start"]
+        self.last = row["start"]
+        self.established = self.established or (self.since is not None and row["end"] - self.since >= STABLE)
+        return self.established
+
+
+def told(row):
+    return None if row is None else {k: row[k] for k in ("n", "path", "class", "start", "first_byte", "end", "pop", "ip")}
+
+
+def summary(run, rows):
+    fresh = [r for r in rows if r["role"] == "fresh"]
+    origin, errors = [r for r in fresh if r["class"] == "origin-shaped"], [r for r in rows if r["class"] == "error-observed"]
+    counts = {}
+    for r in rows:
+        counts[f"{r['role']} {r['class']}"] = counts.get(f"{r['role']} {r['class']}", 0) + 1
+    return {"counts": counts, "first_observed_origin_shaped": told(origin[0] if origin else None),
+            "last_observed_origin_shaped": told(origin[-1] if origin else None),
+            "last_observed_error_within_this_window": told(errors[-1] if errors else None), "last_answer": told(rows[-1] if rows else None),
+            "request_started": 0.0 if run.t0 is not None else None, "answer_at": run.answer_at, "insync_first_observed_at": run.insync_at,
+            "name_servers_first_observed_at": run.served_at, "times": "seconds after the request was started; each probe with its start, first byte and end",
+            "note": "this client's sequence of observations: a new connection per probe, which shows neither another edge host nor a new origin connection"}
+
+
+def steady(run, before):
+    run.t0 = run.tools.clock()
+    for _ in range(STEADY):
+        started = run.tools.clock()
+        run.probe(*run.fresh())
+        run.rest(started)
+    return {**summary(run, run.rows), "complete": len(run.rows) == STEADY, "took": run.since(run.tools.clock())}
+
+
+def wake(run, before, unprimed=False):
+    primed = []
+    if not unprimed:
+        for _ in range(PRIMING):
+            started = run.tools.clock()
+            primed.append(run.probe(*run.fresh()[:1], "prime"))
+            run.rest(started)
+    run.send("CREATE")
+    stable, window = Stable(), before["negative_time"] + MARGIN
+    ended = run.watch(window, iter(run.fresh, None), stable.take)
+    after = [r for r in run.rows if r["role"] == "fresh"]
+    seen = summary(run, after)
+    last = after[-1]["end"] if after else 0.0
+    return {**seen, "window": window, "ended_by": ended, "complete": True,
+            "priming": {"asked": "none (--unprimed: this run sent no probe in the recorded quiet interval; that is not an empty cache)" if unprimed else PRIMING,
+                        "classes": [r["class"] for r in primed],
+                        "baseline": "not asked for" if unprimed else "the expected error was observed" if any(r["class"] == "error-observed" for r in primed)
+                        else "the primed baseline was not established"},
+            "recovery": "observed" if seen["first_observed_origin_shaped"] else f"no origin-shaped answer within {window:.0f} s (right-censored)",
+            "stabilisation": "established" if stable.established else f"not established: no {STABLE:.0f} s of only origin-shaped answers on fresh paths within the window",
+            "error_in_the_last_120_s": any(r["class"] == "error-observed" and r["end"] >= last - STABLE for r in after)}
+
+
+def sleep(run, before):
+    run.send("DELETE")
+    run.watch(SLEEP_WINDOW, iter(run.fresh, None))
+    seen = summary(run, run.rows)
+    last = run.rows[-1]["class"] if run.rows else None
+    return {**seen, "window": SLEEP_WINDOW, "complete": True,
+            "tail": {"origin-shaped": "the origin's answer was still observed at the window's end (censored)",
+                     "client": "the last answer was a client failure: whether the origin's tail had ended is not known",
+                     "error-observed": "an error was the last answer within the window"}.get(last, "nothing was observed")}
+
+
+def cache(run, before):
+    """Self-contained: its own fixed path until CloudFront's error is observed on it, then the create, then ONE request
+    a second in all, fixed and fresh in turn. What it can report is a comparison of observations, not a caching time."""
+    fixed, began, baseline = f"/fixed/{run.entry['id']}", run.tools.clock(), None
+    while run.tools.clock() - began < CACHE_PRIME and baseline is None:
+        started = run.tools.clock()
+        row = run.probe(fixed, "fixed-prime")
+        baseline = row if row["class"] == "error-observed" else None
+        if row["class"] == "origin-shaped":
+            raise Void("the fixed path gave the origin's answer while the address is absent")
+        run.rest(started)
+    if baseline is None:
+        raise Void(f"no error was observed on the fixed path within {CACHE_PRIME:.0f} s (client failures only establish no baseline); nothing was sent")
+    run.send("CREATE")
+    turn, found = {"n": 0}, {}
+
+    def paths():
+        while True:
+            turn["n"] += 1
+            yield (fixed, "fixed") if turn["n"] % 2 else run.fresh()
+
+    def stop(row):
+        if row["class"] == "origin-shaped" and (row["role"] == "fresh" or "fresh" in found):
+            found.setdefault(row["role"], row)          # the fixed path counts only after a fresh control reached the origin
+        return "fixed" in found
+    window = before["negative_time"] + MARGIN
+    ended = run.watch(window, paths(), stop)
+    after = [r for r in run.rows if r["role"] in ("fixed", "fresh")]
+    same = bool(found.get("fixed")) and (found["fixed"]["pop"], found["fixed"]["ip"]) == (found["fresh"]["pop"], found["fresh"]["ip"]) and found["fresh"]["pop"] is not None
+    return {**summary(run, after), "window": window, "ended_by": ended, "complete": True, "baseline": told(baseline),
+            "fresh_control_first_origin_shaped": told(found.get("fresh")), "fixed_path_origin_shaped_after_it": told(found.get("fixed")),
+            "comparison": ("observed on one edge location and address" if same else "the two answers came from different or unnamed edges: no inference about one cache"
+                           if found.get("fixed") else "the fixed path gave no origin-shaped answer after a fresh one within the window"),
+            "this_is": "an observed comparison, not a measured caching time; the address stays present"}
+
+
+RUNS = {"steady": steady, "wake": wake, "sleep": sleep, "cache": cache}
+STARTS = {"steady": "absent", "wake": "absent", "cache": "absent", "sleep": "present"}
+ENDS = {"steady": "absent", "wake": "present", "cache": "present", "sleep": "absent"}
+
+
+def longest(kind, negative):
+    """The seconds a trial of that kind may need, for the question whether it still fits into the budget."""
+    return {"steady": STEADY * (MAX_TIME + 1.0), "sleep": SLEEP_WINDOW, "wake": PRIMING * (MAX_TIME + 1.0) + negative + MARGIN,
+            "cache": CACHE_PRIME + MAX_TIME + negative + MARGIN}[kind] + ANSWER_WAIT
+
+
+def trial(kind, unprimed=False, tools=None):
+    tools = tools or Tools()
+    state = mp.load()
+    if kind not in PROBED or (unprimed and kind != "wake"):
+        raise mp.Refused(f"a trial is one of {', '.join(PROBED)}; --unprimed belongs to wake")
+    if state is None or not (state.get("distribution") or {}).get("id") or not (state.get("bucket") or {}).get("answer"):
+        raise mp.Refused("the pilot is not there yet: make measure-parked ARGS=--dns, then ARGS=--pilot")
+    if state.get("removed") or state.get("removing"):
+        raise mp.Refused(f"the run {state['run']} is removed or being removed; finish with --remove")
+    if curl_version() is None or curl_version() < NEEDS:
+        raise mp.Refused(f"{CURL} is older than {'.'.join(map(str, NEEDS))} or cannot be run: its size limit would not end a body of unknown length")
+    left = budget_left(state, tools.wall)
+    if left <= 0:
+        raise mp.Refused("the run's two hours are over (or its beginning cannot be read): no new trial starts; make measure-parked ARGS=--remove")
+    if still_probing(state, tools.wall):
+        mp.say("a probe of an interrupted command may still be running; waiting it out")
+        tools.pause(still_probing(state, tools.wall))
+    for old in unfinished(state):                       # found by this command: they began and wrote no end
+        old["ended"], old["why"] = "incomplete", "no end was written; found by a later command"
+    mp.save(state)
+    mp.settle_pending(state, tools.pause, tools.clock)
+    before = snapshot(state, tools, STARTS[kind])
+    need = longest(kind, before["negative_time"])
+    if left < need:
+        raise mp.Refused(f"a {kind} trial may need {need:.0f} s and {left:.0f} s of the run's two hours are left; it is not started")
+    quiet = quiet_for(state, tools.wall)
+    if unprimed and quiet is not None and quiet < before["negative_time"] + MARGIN:
+        raise mp.Refused(f"--unprimed needs {before['negative_time'] + MARGIN:.0f} s without a probe of this run; {quiet:.0f} s have passed")
+    entry = reserve_trial(state, kind, tools.wall)
+    try:
+        record = Record(state)
+        record.write("trial-start", trial=entry["id"], run=state["run"], kind=kind, unprimed=unprimed, before=before,
+                     intends={"wake": "CREATE", "cache": "CREATE", "sleep": "DELETE"}.get(kind), quiet_for=quiet, budget_left=left)
+    except EvidenceLost as exc:
+        raise mp.Refused(f"{exc}; the trial {entry['id']} did not begin and nothing was sent")
+    entry["started"] = True
+    mp.save(state)
+    run, outcome, why, observed = Trial(state, entry, record, tools), None, None, {}
+    was = signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt())) if threading.current_thread() is threading.main_thread() else None
+    try:
+        observed = wake(run, before, unprimed) if kind == "wake" else RUNS[kind](run, before)
+    except Void as exc:
+        outcome, why = "void", str(exc)
+    except OutOfBudget:
+        outcome, why = "incomplete", "the run's two hours ended while it observed"
+    except EvidenceLost as exc:
+        outcome, why = "incomplete", f"{exc}; nothing further was started"
+    except KeyboardInterrupt:
+        outcome, why = "incomplete", "interrupted"
+    finally:
+        run.finish()
+        if was is not None:
+            signal.signal(signal.SIGTERM, was)
+    if why != "interrupted" and run.op is not None:
+        # the change's settlement: the name holds now, confirmed by INSYNC or, without an id, by every name server
+        settled = mp.pilot_part().settle_address(state, run.op, run.action, tools.pause, tools.clock, lambda s, n, k: values(tools.observe(s, n, k)))
+        if not settled and outcome is None:
+            outcome, why = "incomplete", "the change is not confirmed; it stays the address's open change (see --status, --resolve address)"
+    if outcome is None:
+        try:
+            observed["after"] = snapshot(state, tools, ENDS[kind])
+        except mp.Refused as exc:
+            outcome, why = "void", f"after the trial: {exc}"
+    if outcome is None:
+        outcome = "valid" if observed.get("complete") and not run.lost else "incomplete"
+        why = None if outcome == "valid" else run.lost or "the required observations were not completed"
+    try:
+        run.write("trial-end", outcome=outcome, why=why, observed=observed, summary=None if observed else summary(run, run.rows))
+    except EvidenceLost as exc:
+        outcome, why = "incomplete", why or str(exc)
+    record.close()
+    entry["ended"], entry["why"] = outcome, why
+    mp.save(state)
+    mp.say(f"the trial {entry['id']} ended {outcome}" + (f": {why}" if why else "") + f"; its record is {record.path}")
+    for key in ("recovery", "stabilisation", "tail", "comparison"):
+        if key in observed:
+            mp.say(f"  {key}: {observed[key]}")
+    if outcome != "valid":
+        raise mp.Refused(f"{outcome.upper()}: the trial {entry['id']} is not a result ({why}). Nothing was rolled back; see --status")

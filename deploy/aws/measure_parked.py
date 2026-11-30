@@ -320,6 +320,25 @@ def name_holds(sets, action, wanted_set, beside=None):
     return len(sets) == len(wanted) and all(w in sets for w in wanted)
 
 
+def batch_args(op, zone, changes):
+    """The one request of a record change, as the arguments of aws_once: one batch of (action, record set) pairs with
+    the operation's marker as its comment."""
+    batch = json.dumps({"Comment": op["marker"], "Changes": [{"Action": a, "ResourceRecordSet": s} for a, s in changes]})
+    return ("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch, "--output", "json")
+
+
+def take_answer(state, op, answer, what, name):
+    """The request's answer into its operation: the change id when Route 53 gave one (kept and pending at once), or
+    the plain statement that the answer settles nothing. Returns the id or None."""
+    rc, out, err = answer
+    accepted = keep_change(state, op, out if rc == 0 else "", what)
+    if not accepted:
+        save(state)
+        say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
+            f"{name} is read to see what holds")
+    return accepted
+
+
 def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=time.monotonic, beside=None, settle=True):
     """One batch with one CREATE or DELETE of exactly that record set. `op` is the operation's own entry in the state:
     it was saved as sent before this call; the change's id is saved into it and into `pending` as soon as Route 53
@@ -327,14 +346,7 @@ def change_exact(state, op, zone, action, wanted_set, pause=time.sleep, clock=ti
     name that decides (name_holds); Refused when it does not hold. With `settle` off the request is only sent and
     journalled, for a trial that observes while the change takes effect, and settle_change() is called later."""
     name = wanted_set["Name"]
-    batch = json.dumps({"Comment": op["marker"], "Changes": [{"Action": action, "ResourceRecordSet": wanted_set}]})
-    rc, out, err = aws_once("route53", "change-resource-record-sets", "--hosted-zone-id", zone, "--change-batch", batch,
-                            "--output", "json")
-    accepted = keep_change(state, op, out if rc == 0 else "", f"{action} {wanted_set['Type']} at {name}")
-    if not accepted:
-        save(state)
-        say(f"the batch's answer settles nothing ({aws_.code_of(err, 'ChangeResourceRecordSets') or aws_.first_line(err) or 'no change id'}); "
-            f"{name} is read to see what holds")
+    accepted = take_answer(state, op, aws_once(*batch_args(op, zone, [(action, wanted_set)])), f"{action} {wanted_set['Type']} at {name}", name)
     if not settle:
         return accepted
     if accepted:
@@ -733,14 +745,16 @@ def resolve_create(key, change=None, reason=None, evidence=None, wall=time.time,
 def main(argv):
     modes = {("--dns",): dns, ("--status",): status, ("--remove",): remove, ("--pilot",): lambda: pilot_part().pilot()}
     run = modes.get(tuple(argv))
+    if run is None and argv[:1] == ["--trial"] and len(argv) in (2, 3) and argv[2:] in ([], ["--unprimed"]):
+        run = lambda: trials_part().trial(argv[1], unprimed=len(argv) == 3)   # noqa: E731
     if run is None and argv[:1] == ["--resolve"] and len(argv) >= 3 and argv[1] in SETS + ("address", "bucket"):
         if len(argv) == 3 and argv[2] != "--attest":
             run = lambda: resolve_create(argv[1], change=argv[2])   # noqa: E731
         elif len(argv) == 5 and argv[2] == "--attest":
             run = lambda: resolve_create(argv[1], reason=argv[3], evidence=argv[4])   # noqa: E731
     if run is None:
-        print("usage: measure_parked.py --dns|--pilot|--status|--remove|--resolve delegation|routing|address|bucket "
-              "(<change id> | --attest <reason> <evidence>)", file=sys.stderr)
+        print("usage: measure_parked.py --dns|--pilot|--trial <kind> [--unprimed]|--status|--remove|--resolve "
+              "delegation|routing|address|bucket (<change id> | --attest <reason> <evidence>)", file=sys.stderr)
         return 2
     try:
         if argv == ["--status"]:
