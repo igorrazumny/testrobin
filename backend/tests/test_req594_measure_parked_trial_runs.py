@@ -505,6 +505,17 @@ def test_status_names_every_trial_an_open_change_a_cut_segment_and_what_is_left_
     assert "trial steady-1-" in capsys.readouterr().out, "--status prints them"
 
 
+def test_the_removal_waits_out_a_probe_a_killed_command_may_have_left(sim, world, capsys):
+    sim.trial("steady")
+    state = mp.load()
+    state["probing"]["active_until"] = BASE + sim.t + 7.0            # the command was killed while a probe ran
+    mp.save(state)
+    waited, first = [], len(world.calls)
+    mp.remove(lambda s: waited.append((s, len(world.calls))), lambda: sim.t, lambda *a: world.ask(*a), lambda: BASE + sim.t)
+    assert waited[0] == (7.0, first), "the wait comes before the removal's first call"
+    assert "may still be running; waiting 7 s before anything is removed" in capsys.readouterr().out and world.state()["removed"]
+
+
 def test_main_runs_a_trial_under_the_lock(sim, world, monkeypatch, capsys):
     called = []
     monkeypatch.setattr(part, "trial", lambda kind, unprimed=False: called.append((kind, unprimed)))

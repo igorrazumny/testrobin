@@ -581,6 +581,10 @@ def remove(pause=time.sleep, clock=time.monotonic, ask=None, wall=time.time):
         return
     state["removing"] = True
     save(state)
+    active = trials_part().still_probing(state, wall)
+    if active:      # a probe of a command that was killed may still be running; the removal begins after its latest end
+        say(f"a probe of an interrupted trial may still be running; waiting {active:.0f} s before anything is removed")
+        pause(active)
     z, left = state["zone"], []
     settle_pending(state, pause, clock)
     if not pilot_part().remove_pilot(state, left, pause, clock, wall, ask):
