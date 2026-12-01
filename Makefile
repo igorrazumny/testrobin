@@ -151,6 +151,12 @@ edge-measure:
 edge-fixture:
 	python3 -I deploy/aws/edge_fixture_run.py $(ARGS)
 
+# REQ-594 clause 6, step 6 part 3, the disposable half: the trials on the run's own distribution (make edge-fixture).
+# ARGS=--unmapped, then --map (ONE update adding the three custom error responses), then --mapped and --flip;
+# ARGS=--status reads only. Needs approval. Nothing of app.testrobin.ai is touched.
+edge-fixture-trials:
+	python3 -I deploy/aws/edge_fixture_trials.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
