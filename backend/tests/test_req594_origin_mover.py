@@ -1,0 +1,373 @@
+"""REQ-594 clause 6, step 6 part 2: the origin name's mover (deploy/aws/lifecycle/origin_mover.py), TC-REQ-594-71.
+
+The module is loaded as it is. Its env is a world: Route 53 (a listing that shows a change as soon as it is applied,
+name servers that follow when told, requests that can be answered, lost after applying, lost before applying, refused,
+or applied late), the journal's store with its condition, and the hand-over mark.
+"""
+import copy
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+NAME, ZONE = "origin.app.testrobin.ai.", "Z0123456789EXAMPLE001"
+SETUP = '"v=1 rev=0 owner=setup-04b930b44f77aeb0 mode=parked target=none"'
+IP, IP2 = "18.117.5.9", "3.14.15.92"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("origin_mover", ROOT / "deploy" / "aws" / "lifecycle" / "origin_mover.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+mover = load()
+
+
+class World:
+    zone, name = ZONE, NAME
+
+    def __init__(self):
+        self.sets = mover.pair(NAME, SETUP, None)      # what Route 53 holds (its listing shows it at once)
+        self.ns = [copy.deepcopy(self.sets) for _ in range(4)]   # what each name server gives
+        self.version, self.journal, self.mark = None, None, None
+        self.send_mode = "ok"       # ok | lost-applied | lost-not-applied | late (applied by self.land()) | refused
+        self.status = "INSYNC"      # what get-change answers
+        self.save_mode = []         # per save, popped: ok | conflict | unknown-kept | unknown-lost
+        self.mark_mode = "ok"       # ok | unknown-made | unknown-not-made
+        self.sent, self.saves, self.ids, self.clock, self.pending_batch = [], 0, 0, 0, None
+        self.follow = True          # name servers follow Route 53 at once
+
+    # the store
+    def load(self):
+        return self.version, copy.deepcopy(self.journal)
+
+    def save(self, version, journal):
+        self.saves += 1
+        mode = self.save_mode.pop(0) if self.save_mode else "ok"
+        if mode == "conflict" or version != self.version:
+            return "conflict"
+        if mode == "unknown-lost":
+            return "unknown"
+        json.dumps(journal)                            # the journal must be plain data
+        self.version, self.journal = (version or 0) + 1, copy.deepcopy(journal)
+        return "unknown" if mode == "unknown-kept" else "ok"
+
+    # Route 53
+    def listing(self):
+        return copy.deepcopy(self.sets)
+
+    def servers(self):
+        return [{"TXT": [s["ResourceRecords"][0]["Value"] for s in one if s["Type"] == "TXT"],
+                 "A": [s["ResourceRecords"][0]["Value"] for s in one if s["Type"] == "A"]} if one is not None else {"TXT": None, "A": None}
+                for one in self.ns]
+
+    def apply(self, batch):
+        deletes = [c["ResourceRecordSet"] for c in batch["Changes"] if c["Action"] == "DELETE"]
+        creates = [c["ResourceRecordSet"] for c in batch["Changes"] if c["Action"] == "CREATE"]
+        if sorted(deletes, key=json.dumps) != sorted(self.sets, key=json.dumps):
+            return False                               # the batch deletes exactly what is there, or nothing happens
+        self.sets = copy.deepcopy(creates)
+        if self.follow:
+            self.propagate()
+        return True
+
+    def propagate(self):
+        self.ns = [copy.deepcopy(self.sets) for _ in range(4)]
+
+    def land(self):
+        return self.apply(self.pending_batch)
+
+    def send(self, batch):
+        self.sent.append(copy.deepcopy(batch))
+        if self.send_mode == "refused":
+            return "refused", "InvalidChangeBatch"
+        if self.send_mode == "late":
+            self.pending_batch = batch
+            return "unknown", "TimeoutExpired"
+        if self.send_mode == "lost-not-applied":
+            return "unknown", "TimeoutExpired"
+        if not self.apply(batch):
+            return "refused", "InvalidChangeBatch"
+        return ("unknown", "TimeoutExpired") if self.send_mode == "lost-applied" else ("accepted", f"/change/C{len(self.sent):04d}")
+
+    def change_status(self, change):
+        return self.status
+
+    # the mark
+    def mark_read(self):
+        return self.mark
+
+    def mark_create(self, value):
+        if self.mark is not None:
+            return "exists"
+        if self.mark_mode != "unknown-not-made":
+            self.mark = value
+        return "created" if self.mark_mode == "ok" else "unknown"
+
+    def new_id(self):
+        self.ids += 1
+        return f"{self.ids:032x}"
+
+    def now(self):
+        self.clock += 1
+        return f"t{self.clock}"
+
+    def run(self, want, limit=12):
+        """Call step until it says done or something that is not progress; the states it went through."""
+        seen = []
+        for _ in range(limit):
+            seen.append(mover.step(self, want)["state"])
+            if seen[-1] not in ("prepared", "marked", "sent", "retry", "pending") or seen[-2:] == ["pending", "pending"]:
+                break
+        return seen
+
+    def txt(self):
+        return [s["ResourceRecords"][0]["Value"] for s in self.sets if s["Type"] == "TXT"][0]
+
+
+@pytest.fixture
+def world():
+    return World()
+
+
+OWNER = f"{1:032x}"
+
+
+def test_the_hand_over_then_live_then_parked_each_step_in_its_own_call(world):
+    assert world.run(("live", IP)) == ["prepared", "marked", "sent", "done"]
+    assert world.mark == OWNER and world.journal["handover"]["setup"] == SETUP and world.journal["owner"] == OWNER
+    assert world.sets == mover.pair(NAME, f'"v=1 rev=1 owner={OWNER} mode=live target={IP}"', IP)
+    first = world.sent[0]
+    assert first["Comment"] == f"REQ-594 origin mover {OWNER} change 1"
+    assert [(c["Action"], c["ResourceRecordSet"]["Type"]) for c in first["Changes"]] == [("DELETE", "TXT"), ("CREATE", "A"), ("CREATE", "TXT")]
+    assert first["Changes"][0]["ResourceRecordSet"] == mover.pair(NAME, SETUP, None)[0]          # the exact setup value
+    assert all(c["ResourceRecordSet"]["TTL"] == 60 for c in first["Changes"])
+    assert world.run(("parked", None)) == ["sent", "done"]
+    assert world.sets == mover.pair(NAME, f'"v=1 rev=2 owner={OWNER} mode=parked target=none"', None)
+    assert [c["Action"] for c in world.sent[1]["Changes"]] == ["DELETE", "DELETE", "CREATE"]     # both sets read, deleted exactly
+    assert world.run(("live", IP2)) == ["sent", "done"] and "rev=3" in world.txt() and len(world.sent) == 3
+    assert [op["confirmed"] for op in world.journal["done"]] == ["insync"] * 3 and world.journal["open"] is None
+
+
+def test_the_first_change_publishes_this_owner_even_when_the_name_stays_parked(world):
+    assert world.run(("parked", None)) == ["prepared", "marked", "sent", "done"]
+    assert world.txt() == f'"v=1 rev=1 owner={OWNER} mode=parked target=none"' and len(world.sent) == 1
+
+
+def test_the_wanted_state_already_there_sends_nothing(world):
+    world.run(("live", IP))
+    assert world.run(("live", IP)) == ["done"] and len(world.sent) == 1
+    world.ns[2] = mover.pair(NAME, SETUP, None)        # one name server behind: not done, and still nothing sent
+    assert world.run(("live", IP)) == ["pending", "pending"] and len(world.sent) == 1
+
+
+def test_the_entry_is_in_the_journal_before_the_request_and_the_request_goes_once(world):
+    world.run(("parked", None))
+    seen = []
+    real = world.send
+
+    def send(batch):
+        seen.append(copy.deepcopy(world.journal["open"]))
+        return real(batch)
+    world.send = send
+    world.run(("live", IP))
+    assert seen[0]["outcome"] == "sent" and seen[0]["batch"]["Comment"] == world.sent[-1]["Comment"] and seen[0]["want"]["rev"] == 2
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("mode", ["lost-not-applied", "late"])
+def test_an_unanswered_request_stays_open_on_the_old_state_and_blocks_every_change(world, mode):
+    """The old pair, read from Route 53 and every name server, however often, proves nothing."""
+    world.run(("parked", None))
+    world.send_mode = mode
+    assert world.run(("live", IP)) == ["unresolved"]
+    for want in (("live", IP), ("parked", None), ("live", IP2), None):
+        answer = mover.step(world, want)
+        assert answer["state"] == "unresolved" and "the old state does not prove" in answer["text"]
+    assert len(world.sent) == 2 and world.journal["open"]["outcome"] == "sent" and world.journal["open"]["id"] is None
+    if mode == "late":                                 # then the request lands after all: closed by the wanted pair itself
+        assert world.land() is True
+        assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers" and world.journal["rev"] == 2
+        world.send_mode = "ok"
+        assert world.run(("parked", None)) == ["sent", "done"] and "rev=3" in world.txt()
+
+
+def test_a_request_applied_with_its_answer_lost_is_closed_only_by_every_name_server(world):
+    world.run(("parked", None))
+    world.send_mode, world.follow = "lost-applied", False
+    assert world.run(("live", IP)) == ["unresolved"]   # the listing shows it; the name servers do not yet
+    assert mover.step(world, None)["state"] == "unresolved"
+    world.ns[:3] = [copy.deepcopy(world.sets)] * 3
+    assert mover.step(world, None)["state"] == "unresolved"       # three of four
+    world.ns[3] = None
+    assert mover.step(world, None)["state"] == "unresolved"       # one gave no authoritative answer
+    world.propagate()
+    assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers" and len(world.sent) == 2
+
+
+def test_a_known_id_that_is_pending_is_not_outvoted_by_the_name_servers(world):
+    world.status = "PENDING"
+    assert world.run(("live", IP)) == ["prepared", "marked", "sent", "pending", "pending"]      # every server already gives it
+    assert world.journal["open"]["id"] == "/change/C0001" and mover.step(world, ("parked", None))["state"] == "pending"
+    world.status = None
+    assert mover.step(world, None)["state"] == "pending" and "unreadable" in mover.step(world, None)["text"]
+    world.status = "INSYNC"
+    assert world.run(None) == ["done"] and len(world.sent) == 1
+
+
+def test_insync_with_a_name_server_behind_is_not_done(world):
+    world.follow = False
+    assert world.run(("live", IP)) == ["prepared", "marked", "sent", "pending", "pending"]
+    world.propagate()
+    assert world.run(None) == ["done"]
+
+
+def test_a_refusal_of_the_one_request_closes_it_and_changes_nothing(world):
+    world.run(("parked", None))
+    world.send_mode = "refused"
+    before = copy.deepcopy(world.sets)
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "refused" and "InvalidChangeBatch" in answer["text"] and world.sets == before
+    assert world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "refused: InvalidChangeBatch"
+    assert world.journal["rev"] == 1 and world.journal["published"]["rev"] == 1
+    world.send_mode = "ok"
+    assert world.run(("live", IP)) == ["sent", "done"] and "rev=2" in world.txt()      # the refused revision was never published
+
+
+@pytest.mark.parametrize("how, state, sent", [("conflict", "conflict", 0), ("unknown-lost", "store-unknown", 0), ("unknown-kept", "never-sent", 0)])
+def test_a_claim_that_was_not_written_for_sure_sends_nothing(world, how, state, sent):
+    world.run(("parked", None))
+    world.save_mode = [how]
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == state and len(world.sent) == 1 + sent
+    if how == "unknown-kept":                          # found kept, and closed by the call that knows it did not send
+        assert world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "never_sent"
+    assert world.run(("live", IP)) == ["sent", "done"]
+
+
+def test_a_kept_claim_whose_closing_also_fails_stays_open_and_is_never_sent_later(world):
+    world.run(("parked", None))
+    world.save_mode = ["unknown-kept", "conflict"]
+    assert mover.step(world, ("live", IP))["state"] == "never-sent"
+    assert world.journal["open"]["outcome"] == "sent"              # a later call cannot know: it stays open
+    assert mover.step(world, ("live", IP))["state"] == "unresolved" and len(world.sent) == 1
+
+
+def test_two_callers_one_claim(world):
+    world.run(("parked", None))
+    other = World.__new__(World)
+    other.__dict__ = world.__dict__                    # the same Route 53 and store
+    version, journal = world.load()
+    assert mover.step(world, ("live", IP))["state"] == "sent"
+    stale = dict(journal, open={"marker": "x"}, seq=journal["seq"] + 1)
+    assert world.save(version, stale) == "conflict"    # the second claim on the version both read is refused
+    assert mover.step(other, ("live", IP2))["state"] in ("pending", "done") and len(world.sent) == 2
+
+
+def test_an_id_that_could_not_be_written_is_said_and_the_change_settles_by_the_name_servers(world):
+    world.run(("parked", None))
+    world.save_mode = ["ok", "unknown-lost"]           # the claim is kept; the id's write is lost
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "sent" and "THE ID WAS NOT WRITTEN" in answer["text"] and answer["id"] == "/change/C0002"
+    assert world.journal["open"]["id"] is None
+    assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers"
+
+
+@pytest.mark.parametrize("bend, why", [
+    (lambda w: w.sets.clear(), "an absent or other name is never taken over"),
+    (lambda w: w.sets.append({"Name": NAME, "Type": "A", "TTL": 60, "ResourceRecords": [{"Value": IP}]}), "an absent or other name is never taken over"),
+    (lambda w: w.sets[0].update(TTL=300), "an absent or other name is never taken over"),
+    (lambda w: w.sets[0]["ResourceRecords"][0].update(Value=f'"v=1 rev=4 owner={"a" * 32} mode=parked target=none"'), "an absent or other name is never taken over"),
+    (lambda w: setattr(w, "mark", "f" * 32), "the hand-over mark exists and the journal records no hand-over"),
+])
+def test_the_hand_over_refuses_a_name_that_is_not_the_setup_record_alone_and_a_mark_without_a_journal(world, bend, why):
+    bend(world)
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "stopped" and why in answer["text"] and world.sent == [] and world.journal is None
+
+
+def test_a_crash_on_either_side_of_the_mark_is_resumed(world):
+    assert mover.step(world, ("live", IP))["state"] == "prepared" and world.mark is None       # crash before the mark
+    assert world.run(("live", IP)) == ["marked", "sent", "done"]
+    w = World()
+    mover.step(w, ("live", IP))
+    w.mark_mode = "unknown-made"                       # the mark was made, its answer lost
+    assert mover.step(w, ("live", IP))["state"] == "retry" and w.sent == []
+    assert w.run(("live", IP)) == ["sent", "done"]
+    w = World()
+    mover.step(w, ("live", IP))
+    w.mark_mode = "unknown-not-made"
+    assert mover.step(w, ("live", IP))["state"] == "retry"
+    w.mark_mode = "ok"
+    assert w.run(("live", IP)) == ["marked", "sent", "done"]
+
+
+def test_a_mark_that_names_another_hand_over_stops_everything(world):
+    mover.step(world, ("live", IP))
+    world.mark = "e" * 32
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "stopped" and "somebody else took the name over" in answer["text"] and world.sent == []
+
+
+def test_the_setup_value_changed_between_the_hand_over_and_the_first_change_stops_it(world):
+    mover.step(world, ("live", IP))
+    mover.step(world, ("live", IP))
+    world.sets = mover.pair(NAME, '"v=1 rev=0 owner=setup-ffffffffffffffff mode=parked target=none"', None)
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "stopped" and "no longer holds the setup value" in answer["text"] and world.sent == []
+
+
+@pytest.mark.parametrize("bend", [
+    lambda w: w.sets.__setitem__(0, dict(w.sets[0], ResourceRecords=[{"Value": IP2}])),                  # the address changed by hand
+    lambda w: w.sets.pop(0),                                                                            # the address removed
+    lambda w: w.sets.append({"Name": NAME, "Type": "AAAA", "TTL": 60, "ResourceRecords": [{"Value": "::1"}]}),
+    lambda w: w.sets[1]["ResourceRecords"][0].update(Value=f'"v=1 rev=9 owner={"b" * 32} mode=live target={IP}"'),
+])
+def test_a_name_that_is_not_as_this_mover_left_it_is_not_changed(world, bend):
+    world.run(("live", IP))
+    bend(world)
+    answer = mover.step(world, ("parked", None))
+    assert answer["state"] == "stopped" and len(world.sent) == 1
+
+
+@pytest.mark.parametrize("want", [("live", None), ("parked", IP), ("live", "999.1.1.1"), ("live", "18.117.5"), ("asleep", None)])
+def test_a_want_that_is_no_state_of_the_plan_changes_nothing(world, want):
+    world.run(("parked", None))
+    assert mover.step(world, want)["state"] == "stopped" and len(world.sent) == 1
+
+
+def test_a_revision_is_never_used_twice_and_closed_history_is_cut_while_ownership_stays(world):
+    world.run(("parked", None))
+    for n in range(8):
+        assert world.run(("live", IP) if n % 2 == 0 else ("parked", None))[-1] == "done"
+    revs = [int(mover.FORM.fullmatch(c["ResourceRecordSet"]["ResourceRecords"][0]["Value"]).group(1))
+            for b in world.sent for c in b["Changes"] if c["Action"] == "CREATE" and c["ResourceRecordSet"]["Type"] == "TXT"]
+    assert revs == list(range(1, 10)) and len(world.journal["done"]) == mover.KEEP
+    assert world.journal["handover"]["id"] == OWNER and world.journal["seq"] == 9 and world.journal["rev"] == 9
+
+
+def test_what_cannot_be_read_stops_the_call_and_sends_nothing(world):
+    world.run(("parked", None))
+
+    def broken():
+        raise mover.Unreadable("the listing did not read whole")
+    world.listing = broken
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "stopped" and "did not read whole" in answer["text"] and len(world.sent) == 1
+
+
+def test_view_writes_nothing_also_when_it_sees_what_a_step_would_close(world):
+    world.run(("parked", None))
+    world.send_mode = "lost-applied"
+    mover.step(world, ("live", IP))                    # open, and already confirmed everywhere: a step would close it
+    before, saves, sent = (world.version, copy.deepcopy(world.journal), world.mark), world.saves, len(world.sent)
+    lines = "\n".join(mover.view(world))
+    assert (world.version, world.journal, world.mark) == before and world.saves == saves and len(world.sent) == sent
+    assert "OPEN change 2" in lines and "UNRESOLVED" in lines and f"hand-over mark: {OWNER}" in lines and "name server 4" in lines
+    empty = World()
+    lines = "\n".join(mover.view(empty))
+    assert "empty (no hand-over yet)" in lines and "hand-over mark: not there" in lines and empty.saves == 0
