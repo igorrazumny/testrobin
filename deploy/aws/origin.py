@@ -30,7 +30,6 @@ import importlib.util
 import json
 import os
 import secrets
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -61,13 +60,20 @@ def say(text):
 
 
 def once(*args):
-    """One aws call as exactly one request: (exit status, out, err). The CLI's own retries are off."""
-    env = {**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_RETRY_MODE": "standard"}
+    """One aws call as exactly one request: (exit status, out, err). The CLI's own retries are off for this call.
+    It goes through aws_.aws like every read of this command, so that ONE function is every way this file reaches
+    AWS: a test that replaces that function has replaced all of them (on 2026-12-01 a path of its own for changes,
+    in another tool, let ten real requests through an older stand-in). This file starts no process itself."""
+    kept = {key: os.environ.get(key) for key in ("AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE")}
+    os.environ.update(AWS_MAX_ATTEMPTS="1", AWS_RETRY_MODE="standard")
     try:
-        r = subprocess.run(["aws", *args, "--region", aws_.REGION, "--output", "json"], capture_output=True, text=True, timeout=60, env=env)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", type(exc).__name__
-    return r.returncode, r.stdout, r.stderr
+        return aws_.aws(*args, "--output", "json")
+    finally:
+        for key, value in kept.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def read(what, call):
