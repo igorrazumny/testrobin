@@ -1,36 +1,40 @@
 """REQ-594 clause 6, step 6 part 3, the disposable half (the step 6 plan, section 3): the
 run's own resources, made and removed again.
 
-make edge-fixture ARGS=--create   makes, for one run: a role that may write its own log and nothing else (proved with
-                                  IAM's simulator), a log group, the inert fixture function (deploy/aws/edge_fixture)
-                                  with a function URL (AWS_IAM), an origin access control for it, and ONE CloudFront
-                                  distribution without an alternate name in front of it, with no custom error response
-                                  yet (the unmapped phase), and the distribution's two rights on the function
-make edge-fixture ARGS=--status   what the run's record holds and what AWS shows for each resource; reads only
-make edge-fixture ARGS=--remove   takes all of it away again, by dependency
-The trials (the unmapped phase, the three mappings, the mapped phase, the flip) are the next change.
+make edge-fixture ARGS=--create       makes, for one run: a role that may write its own log and nothing else, a log
+                                      group, the inert fixture function (deploy/aws/edge_fixture) with a function URL
+                                      (AWS_IAM), an origin access control for it, ONE CloudFront distribution without
+                                      an alternate name in front of it, with no custom error response yet, and the
+                                      distribution's two rights on the function
+make edge-fixture ARGS=--status       the record, every resource it names as AWS shows it now, and what is unresolved
+make edge-fixture ARGS=--remove       takes all of it away again, by dependency
+make edge-fixture ARGS="--attest N"   an operator's statement about one unresolved request (below)
+The trials are the next change. Nothing here touches app.testrobin.ai, its distribution, its functions, its table, DNS
+or the app.
 
-Nothing here touches app.testrobin.ai, its distribution, its functions, its table, DNS or the app. The function reads
-no table and calls no service; its role is proved to allow nothing but its own log.
-
-The rules it keeps:
-- Every resource carries the run's id in its name (the distribution in its caller reference and comment), and the run
-  and each resource are in the record (~/.testrobin/edge-fixture.json) BEFORE the request that makes it. A name is
-  what makes a repeated create harmless: the services refuse a second role, function, URL, permission statement or
-  access control of that name, and CloudFront gives the same distribution back for the same caller reference. So
-  --create can be run again after any interruption: it reads each resource by its name and makes only what is missing.
-- Nothing is adopted: a resource is the run's only when the record names it; --remove without a record does nothing.
-- What was made is verified, not assumed: the function's code hash against the package that was built (the fixture's
-  pinned page), its environment's run id, its role; the URL's auth type; the role's policy read back and simulated;
-  the distribution's configuration compared with the one intended, key by key, and found without an alternate name,
-  a web ACL or another origin.
-- --remove goes by dependency and counts a resource gone only on the service's own "does not exist" for a read after
-  the delete: the distribution is disabled, waited for, deleted; then the permissions, the URL, the function, the log
-  group, the role's policy, the role, the access control. It can be run again after any interruption. What is not
-  shown gone stays in the record and the command ends as not done.
+The rules it keeps (the measurement tooling's, the parked measurement plan, sections 10
+to 15):
+- The run is bound to one account and region, written down before anything is made and read again before every
+  change. A record of another account changes nothing.
+- A request is one attempt (the CLI's own retries are off) and is in the record before it goes out. Its outcome is
+  kept as what it was: done, refused by the service itself, or unknown. An unknown CREATE is not settled by reading
+  "not there": it can still arrive. It is settled only by finding what it made, by sending it again when the run still
+  wants the thing (a name can be made only once, so one of the two requests is refused), or by an operator's
+  attestation that it can no longer arrive, which is allowed fifteen minutes after it was sent at the earliest and is
+  recorded as an attestation, never as a fact. While an unknown request is open, --remove does not say REMOVED.
+- A name is a plan, not ownership. A resource is the run's only with evidence: the record holds a request that made it,
+  it reads exactly as this run would have made it, and from then on its own identity as the service gives it (the
+  role's id, the function's ARN and code, the access control's id, the distribution's id) is in the record. Before any
+  write to it and before every delete that identity is read again; another generation under the same name is foreign
+  and is neither changed nor deleted. Nothing is repaired: what does not read as made is refused.
+- "As intended" is a complete comparison (deploy/aws/config_compare.py): what the configuration holds beyond the
+  intent is a difference, unless it is a named inactive default. The function may have no layer, no network, no file
+  system and no other setting than the ones made here. "Done" needs one reading that is both as intended and Deployed.
+- --remove goes by dependency, and each step waits for the one before it to be shown gone: the distribution disabled,
+  Deployed, deleted and read as not existing; then its rights on the function; the URL; the function; and only then the
+  log group and the role; the access control after the distribution. A removed run's record authorises nothing more:
+  a second --remove sends nothing.
 - --status writes nothing.
-What stays as it is, said plainly: a create whose answer was lost can arrive after a --remove found nothing; it would
-carry this run's name, --status shows it, and --remove takes it away.
 Standard library only; it calls the aws command, for which the tests put a stand-in.
 """
 import base64
