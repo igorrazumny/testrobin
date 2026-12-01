@@ -321,6 +321,8 @@ def test_an_unanswered_create_that_never_arrives_is_sent_again_while_the_run_sti
     (lambda w, n: w.roles.update({n: {"RoleId": "AROAFOREIGN", "trust": run.TRUST, "Description": "somebody's", "inline": {}, "attached": []}}), "a role named"),
     (lambda w, n: w.logs.update({f"/aws/lambda/{n}": {"logGroupName": f"/aws/lambda/{n}", "creationTime": 1}}), "a log group named"),
     (lambda w, n: w.oacs.update({"EOACX": {"Id": "EOACX", "Name": n, "Description": "x", "SigningProtocol": "sigv4", "SigningBehavior": "always", "OriginAccessControlOriginType": "lambda"}}), "an origin access control named"),
+    (lambda w, n: w.functions.update({n: {"FunctionName": n, "FunctionArn": f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:{n}", "State": "Active", "LastUpdateStatus": "Successful"}}), "a function named"),
+    (lambda w, n: w.dists.update({"EFOREIGN": {"etag": "E1", "status": "Deployed", "looks": 0, "config": {"Comment": "REQ-594 edge fixture 0a0b0c0d (disposable)", "CallerReference": "edge-fixture-0a0b0c0d", "Enabled": True}}}), "the distribution EFOREIGN carries this run's comment"),
 ])
 def test_a_thing_found_under_the_runs_name_without_the_runs_request_is_foreign_and_untouched(world, capsys, monkeypatch, plant, why):
     """A name in the record is a plan, not ownership."""
@@ -328,13 +330,16 @@ def test_a_thing_found_under_the_runs_name_without_the_runs_request_is_foreign_a
     name = "testrobin-edge-fixture-0a0b0c0d"
     plant(world, name)
     planted = {"a role named": lambda: world.roles.get(name), "a log group named": lambda: world.logs.get(f"/aws/lambda/{name}"),
-               "an origin access control named": lambda: [o for o in world.oacs.values() if o["Name"] == name]}[why]
+               "an origin access control named": lambda: [o for o in world.oacs.values() if o["Name"] == name],
+               "a function named": lambda: world.functions.get(name), "the distribution EFOREIGN carries this run's comment": lambda: world.dists.get("EFOREIGN")}[why]
     before = copy.deepcopy(planted())
     code, out = go(world, capsys, "--create")
     assert code == 1 and why in out and "holds no request that made it" in out and planted() == before       # the foreign thing is as it was
     made_after = [c[1] for c in world.changes()]
     assert {"a role named": not made_after, "a log group named": "put-retention-policy" not in made_after and "create-function" not in made_after,
-            "an origin access control named": "create-distribution" not in made_after}[why]
+            "an origin access control named": "create-distribution" not in made_after,
+            "a function named": "create-function" not in made_after and "create-function-url-config" not in made_after,
+            "the distribution EFOREIGN carries this run's comment": "create-distribution" not in made_after and "add-permission" not in made_after}[why]
 
 
 @pytest.mark.parametrize("bend, why", [
@@ -432,6 +437,21 @@ def test_another_generation_under_the_runs_name_is_not_deleted(world, capsys):
     code, out = go(world, capsys, "--remove")
     assert code == 1 and "is not the one this run made (another id or description); it is not deleted" in out and name in world.roles
     assert world.mine()["functions"] == [] and world.mine()["dists"] == []      # what was the run's and came before it is gone
+
+
+@pytest.mark.parametrize("replace, why, kept, untouched", [
+    (lambda w, n: w.functions[n].update(CodeSha256="another"), "is not the one this run made (another generation, or one it never verified)", "functions", ("delete-function", "remove-permission", "delete-function-url-config", "delete-log-group", "delete-role")),
+    (lambda w, n: w.logs[f"/aws/lambda/{n}"].update(creationTime=-1), "for log is not the one this run made (another generation); it is not deleted", "logs", ("delete-log-group",)),
+    (lambda w, n: w.oacs[record(w)["resources"]["oac"]["id"]].update(Description="somebody's"), "for oac is not the one this run made (another generation); it is not deleted", "oacs", ("delete-origin-access-control",)),
+])
+def test_another_generation_of_the_function_the_log_or_the_access_control_is_not_deleted(world, capsys, replace, why, kept, untouched):
+    """The removal's other steps: what is under the run's name now must be the thing the run recorded."""
+    go(world, capsys, "--create")
+    replace(world, name_of(world))
+    before = len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    sent = [c[1] for c in world.changes()[before:]]
+    assert code == 1 and why in out and world.mine()[kept] and not [c for c in sent if c in untouched]
 
 
 def test_each_step_of_the_removal_waits_for_the_one_before_it(world, capsys):
