@@ -52,6 +52,20 @@ def test_only_get_and_head_are_answered(method, path):
     assert ask(path, "HEAD")["statusCode"] == ask(path)["statusCode"] and ask(path, "head")["statusCode"] == ask(path)["statusCode"]
 
 
+@pytest.mark.parametrize("path", ["/_wake/page", "/e/502", "/e/503/t", "/e/504", "/ok", "/flip/1796166005/k", "/flip/1796165990/k", "/nothing"])
+def test_head_is_the_same_answer_without_a_body(path):
+    get, head = ask(path), ask(path, "HEAD")
+    assert head["body"] == "" and get["body"] != "" and head["statusCode"] == get["statusCode"] and head["headers"] == get["headers"]
+    assert "Content-Length" not in head["headers"]
+
+
+def test_head_of_the_page_does_not_even_read_it():
+    def page():
+        raise AssertionError("the page was read for a HEAD")
+    got = fixture.handle({"rawPath": "/_wake/page", "requestContext": {"http": {"method": "HEAD"}}}, page, NOW)
+    assert got["statusCode"] == 200 and got["body"] == ""
+
+
 @pytest.mark.parametrize("event", [None, [], "x", {}, {"rawPath": None}, {"requestContext": None, "rawPath": "/ok"}])
 def test_an_event_that_is_no_request_is_refused_and_never_raises(event):
     assert fixture.handle(event, lambda: "p", NOW)["statusCode"] == 405
@@ -87,4 +101,33 @@ def test_a_page_whose_urls_are_not_where_they_were_is_not_neutered_silently(bend
 def test_it_imports_nothing_that_could_reach_another_service():
     text = (ROOT / "deploy" / "aws" / "edge_fixture" / "fixture.py").read_text()
     imports = sorted(line.split()[1] for line in text.splitlines() if line.startswith("import ") or line.startswith("from "))
-    assert imports == ["os", "pathlib", "re", "time"] and "boto" not in text and "urllib" not in text and "socket" not in text
+    assert imports == ["hashlib", "io", "os", "pathlib", "re", "time", "zipfile"] and "boto" not in text and "urllib" not in text and "socket" not in text
+
+
+def test_the_package_is_the_reviewed_page_neutered_and_this_file_as_the_same_bytes_every_time(tmp_path):
+    import hashlib
+    import io
+    import zipfile
+    page, code = PAGE.read_bytes(), (ROOT / "deploy" / "aws" / "edge_fixture" / "fixture.py").read_bytes()
+    assert hashlib.sha256(page).hexdigest() == fixture.REVIEWED_PAGE      # the page on main is the one pinned; a changed page fails here first
+    made, facts = fixture.package(page, code)
+    again, _ = fixture.package(page, code)
+    assert made == again and facts["zip_sha256"] == hashlib.sha256(made).hexdigest() and facts["page_source_sha256"] == fixture.REVIEWED_PAGE
+    with zipfile.ZipFile(io.BytesIO(made)) as z:
+        assert sorted(z.namelist()) == ["fixture.py", "page.html"] and z.read("fixture.py") == code
+        assert {i.date_time for i in z.infolist()} == {fixture.ZIP_TIME}          # no clock in the bytes
+        neutered = z.read("page.html")
+    assert neutered == fixture.neuter(page.decode()).encode() and hashlib.sha256(neutered).hexdigest() == facts["page_sha256"] and len(neutered) == facts["page_bytes"]
+    # the packaged pair works as the function would run it: the handler reads page.html beside itself
+    (tmp_path / "fixture.py").write_bytes(code)
+    (tmp_path / "page.html").write_bytes(neutered)
+    spec = importlib.util.spec_from_file_location("packaged_fixture", tmp_path / "fixture.py")
+    packaged = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packaged)
+    got = packaged.handler({"rawPath": "/_wake/page", "requestContext": {"http": {"method": "GET"}}}, None)
+    assert got["statusCode"] == 200 and got["body"].encode() == neutered and got["headers"]["X-Fixture"] == "unset"
+
+
+def test_another_page_than_the_reviewed_one_is_not_packaged():
+    with pytest.raises(ValueError, match="not the one reviewed"):
+        fixture.package(PAGE.read_bytes() + b"\n", b"code")
