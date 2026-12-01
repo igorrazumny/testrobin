@@ -344,7 +344,7 @@ def still_open(group, me, open_, door=(frozenset(), None)):
             + by_address + "then run this again")
 
 
-def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic):
+def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic, seen=None):
     account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
     group = group_id()
     listing = inbound(group)                          # one listing for both: what is the door, and what else is there
@@ -355,6 +355,8 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         raise Refused(f"the task's security group already admits the TLS port by a rule this check did not make "
                       f"({', '.join(f'{rid} from {source}' for rid, source in foreign)}); nothing was changed")
     task, address = task_address(account)
+    if seen is not None:                              # for a caller that must know which task and address were checked
+        seen.update(task=task, address=address)
     revision = pair_revision()
     leaf = stored_leaf()
     try:

@@ -535,3 +535,11 @@ def test_a_receipt_is_never_written_into_another_claims_open_change(world):
     answer = mover.step(world, ("live", IP))
     assert answer["state"] == "receipt-unsaved" and answer["receipt"]["detail"] == "/change/C0002"
     assert world.journal["open"]["claim"] == "d" * 32 and world.journal["open"]["outcome"] == "dispatching" and world.journal["open"]["id"] is None
+
+
+def test_a_request_the_adapter_did_not_launch_closes_its_claim_as_never_sent(world):
+    world.run(("parked", None))
+    world.send = lambda batch: ("unsent", "the run's time was over")
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "never-sent" and "was not launched" in answer["text"] and world.journal["open"] is None
+    assert world.journal["done"][-1]["outcome"] == "refused: never sent by its caller: the run's time was over" and world.journal["rev"] == 1

@@ -31,9 +31,10 @@ The rules it keeps (the plan's section 2):
 
 env gives: load() -> (version or None, journal or None); save(version, journal) -> "ok" | "conflict" | "unknown";
 listing() -> the record sets at the name, whole; servers() -> one {"TXT": [...] or None, "A": [...] or None} per
-authoritative name server; send(batch) -> ("accepted", id) | ("refused", code) | ("unknown", why), exactly one request,
+authoritative name server; send(batch) -> ("accepted", id) | ("refused", code) | ("unknown", why) | ("unsent", why), exactly one request,
 where "refused" is the adapter's word that Route 53 itself answered this one request with a code that means nothing
-was applied (never a time-out, an unreadable or a lost answer);
+was applied (never a time-out, an unreadable or a lost answer), and "unsent" is its word that it did not launch the
+request at all (never said after a launch);
 change_status(id) -> "INSYNC" | "PENDING" | None; mark_read() -> the mark's value or None when it is not there;
 mark_create(value) -> "created" | "exists" | "unknown"; new_id() -> 32 hex digits; now() -> a time as text;
 zone and name. Each may raise Unreadable; step() then reports it and has changed nothing in that call after it.
@@ -295,13 +296,19 @@ def step(env, want=None, receipt=None):
             outcome, detail = env.send(batch)
         except Unreadable as failed:                  # the adapter could not say: the request may have gone out
             outcome, detail = "unknown", str(failed)
+        if outcome == "unsent":                       # the adapter's word that it did not launch the request at all
+            outcome, detail, unsent = "refused", f"never sent by its caller: {detail}", True
+        else:
+            unsent = False
         receipt = {"claim": claim, "outcome": {"accepted": "accepted", "refused": "refused"}.get(outcome, "unanswered"), "detail": detail}
         why = keep(env, version + 1, claimed, receipt)
         if why:
-            return result("receipt-unsaved", f"change {seq} went out ({receipt['outcome']}: {detail}) and that could not be written to the "
+            return result("receipt-unsaved", f"change {seq}: what became of its request ({receipt['outcome']}: {detail}) could not be written to the "
                                              f"journal ({why}); hand its receipt in again", receipt=receipt)
         if outcome == "accepted":
             return result("sent", f"change {seq} is accepted by Route 53 as {detail}", id=detail)
+        if unsent:
+            return result("never-sent", f"change {seq} was claimed and its request was not launched ({detail}); the claim is closed")
         if outcome == "refused":
             return result("refused", f"Route 53 refused change {seq} ({detail}); nothing was changed")
         return result("unresolved", f"change {seq} was sent and not answered ({detail}). {UNRESOLVED}")
