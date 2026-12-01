@@ -516,3 +516,22 @@ def test_an_adapter_that_cannot_say_whether_the_request_went_out_is_recorded_as_
     answer = mover.step(world, ("live", IP))
     assert answer["state"] == "unresolved" and world.journal["open"]["outcome"] == "unanswered" and world.sent == world.sent[:1]
     assert mover.step(world, ("live", IP))["state"] == "unresolved"
+
+
+def test_a_receipt_is_never_written_into_another_claims_open_change(world):
+    """The receipt's write is not answered, and when the journal is read again its open change is another claim's
+    (this one's was closed meanwhile and a new one claimed). The receipt is handed back; the other change is untouched."""
+    world.run(("parked", None))
+    real_save, state = world.save, {"n": 0}
+
+    def save(version, journal):
+        state["n"] += 1
+        if state["n"] == 2:                            # the receipt's write: lost, and the journal moves on under it
+            other = dict(journal["open"], claim="d" * 32, outcome="dispatching", id=None)
+            world.journal, world.version = dict(world.journal, open=other), world.version + 1
+            return "unknown"
+        return real_save(version, journal)
+    world.save = save
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "receipt-unsaved" and answer["receipt"]["detail"] == "/change/C0002"
+    assert world.journal["open"]["claim"] == "d" * 32 and world.journal["open"]["outcome"] == "dispatching" and world.journal["open"]["id"] is None
