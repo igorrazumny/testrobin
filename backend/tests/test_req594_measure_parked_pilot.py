@@ -93,6 +93,9 @@ class Cloud(dns_suite.Account):
                 return said("DistributionAlreadyExists", "CreateDistribution")
             dist = f"E{self.next_dist:013d}"
             self.next_dist += 1
+            methods = config["DefaultCacheBehavior"]["AllowedMethods"]      # as CloudFront does (seen live, 2026-12-01): HEAD before GET,
+            methods["Items"] = sorted(methods["Items"], reverse=True)       # whatever order was sent
+            methods["CachedMethods"]["Items"] = sorted(methods["CachedMethods"]["Items"], reverse=True)
             self.dists[dist] = {"config": config, "etag": "E1", "domain": f"d{dist.lower()}.cloudfront.net", "left": self.deploying}
             return (1, "", "TimeoutExpired") if self.create_dist == "lost-made" else (0, json.dumps({"Distribution": {"Id": dist}, "ETag": "E1"}), "")
         d = self.dists.get(after("--id"))
@@ -166,7 +169,10 @@ def test_the_pilot_makes_the_bucket_and_the_distribution_each_after_its_receipt(
     assert frozen["create"] == {"sent_at": world.wall, "change": None, "synced": False} and "id" not in frozen
     (dist,) = world.dists
     config = world.dists[dist]["config"]
-    assert config == frozen["config"] == state["distribution"]["config"], "what was sent is what was written down first"
+    (call,) = world.by("cloudfront create-distribution")
+    sent = json.loads(call[call.index("--distribution-config") + 1])
+    assert sent == frozen["config"] == state["distribution"]["config"], "what was sent is what was written down first"
+    assert pilot.drift(config, state["distribution"]["config"], True) == [], "and what CloudFront holds is that, with the methods in its own order"
     assert config["CallerReference"] == f"testrobin-measure-parked-{state['run']}" and config["Aliases"] == {"Quantity": 0}
     (origin_,) = config["Origins"]["Items"]
     assert origin_["DomainName"] == name and origin_["CustomOriginConfig"]["OriginProtocolPolicy"] == "http-only"
@@ -987,6 +993,36 @@ def test_a_run_with_dns_only_is_removed_without_reading_for_an_address(world):
     world.remove()
     assert world.state()["pilot_removed"] is True and world.state()["removed"] and world.child() is None
     assert "bucket" not in world.state() and zone not in world.zones
+
+
+def test_the_methods_are_a_set_whose_order_cloudfront_decides_and_every_other_list_keeps_its_order(world):
+    """The first live run, 2026-12-01: CloudFront gave the methods back as HEAD, GET and the complete comparison refused
+    a distribution that was exactly as intended. The stand-in answers like that now."""
+    world.dns()
+    world.pilot()                                                    # made, compared, Deployed: not refused
+    state = world.state()
+    live = world.dists[state["distribution"]["id"]]["config"]
+    assert live["DefaultCacheBehavior"]["AllowedMethods"]["Items"] == ["HEAD", "GET"] == live["DefaultCacheBehavior"]["AllowedMethods"]["CachedMethods"]["Items"]
+    assert state["distribution"]["config"]["DefaultCacheBehavior"]["AllowedMethods"]["Items"] == ["GET", "HEAD"], "the intent stays as it was written down"
+    wanted = state["distribution"]["config"]
+    assert pilot.drift(live, wanted, True) == []
+    import copy
+    for what, change, where in [
+        ("another method", lambda c: c["DefaultCacheBehavior"]["AllowedMethods"]["Items"].__setitem__(0, "OPTIONS"), "config.DefaultCacheBehavior.AllowedMethods.Items"),
+        ("a method twice", lambda c: c["DefaultCacheBehavior"]["AllowedMethods"]["CachedMethods"].__setitem__("Items", ["GET", "GET"]),
+         "config.DefaultCacheBehavior.AllowedMethods.CachedMethods.Items"),
+        ("a third method", lambda c: c["DefaultCacheBehavior"]["AllowedMethods"]["Items"].append("OPTIONS"), "config.DefaultCacheBehavior.AllowedMethods.Items"),
+        ("the error responses in another order", lambda c: c["CustomErrorResponses"]["Items"].reverse(), "config.CustomErrorResponses.Items[0].ErrorCode"),
+    ]:
+        changed = copy.deepcopy(live)
+        change(changed)
+        assert where in pilot.drift(changed, wanted, True), what
+    methods = pilot.UNORDERED[0]
+    assert pilot.differences(["GET", "GET", "HEAD"], ["GET", "HEAD", "HEAD"], methods) == [methods], "the same members, each as often"
+    assert pilot.differences(["HEAD", "GET"], ["GET", "HEAD"], methods) == []
+    assert pilot.differences({"X": ["a", "b"]}, {"X": ["b", "a"]}) == ["config.X[0]", "config.X[1]"], "any other list of names keeps its order"
+    world.remove()                                                   # and the removal compares the same way
+    assert world.state()["removed"] and world.dists == {}
 
 
 def test_a_refused_distribution_says_what_stands(world):

@@ -229,6 +229,12 @@ HARMLESS = {"config.ViewerCertificate.CertificateSource": ("cloudfront",),
             "config.ViewerCertificate.MinimumProtocolVersion": ("TLSv1", "TLSv1.2_2021")}
 
 
+# Lists whose order CloudFront decides and that mean a set: it gives the methods back as HEAD, GET whatever order they
+# were sent in (seen on the first live run, 2026-12-01: the distribution was as intended and the comparison refused it).
+# Everywhere else a list's order is part of the configuration.
+UNORDERED = ("config.DefaultCacheBehavior.AllowedMethods.Items", "config.DefaultCacheBehavior.AllowedMethods.CachedMethods.Items")
+
+
 def differences(actual, wanted, path="config"):
     """Where the distribution's actual configuration is not what this run wrote down, as a list of paths (empty: it is
     the intent). The comparison is complete: every key the intent names must hold the intended value and type, a list
@@ -248,6 +254,8 @@ def differences(actual, wanted, path="config"):
     if isinstance(wanted, list):
         if not isinstance(actual, list) or len(actual) != len(wanted):
             return [path]
+        if path in UNORDERED and all(isinstance(x, str) for x in actual + wanted):
+            return [] if sorted(actual) == sorted(wanted) else [path]       # the same members, each as often; their order is CloudFront's
         return [d for n, item in enumerate(wanted) for d in differences(actual[n], item, f"{path}[{n}]")]
     return [] if actual == wanted and type(actual) is type(wanted) else [path]
 
