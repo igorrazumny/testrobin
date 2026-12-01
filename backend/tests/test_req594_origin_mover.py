@@ -445,3 +445,74 @@ def test_view_writes_nothing_also_when_it_sees_what_a_step_would_close(world):
     empty = World()
     lines = "\n".join(mover.view(empty))
     assert "empty (no hand-over yet)" in lines and "hand-over mark: not there" in lines and empty.saves == 0
+
+
+def failing(world, name, calls):
+    """Make world.<name> raise Unreadable on the calls numbered in `calls` (counted from 1, from now on)."""
+    real, count = getattr(world, name), {"n": 0}
+
+    def wrapped(*args):
+        count["n"] += 1
+        if count["n"] in calls:
+            raise mover.Unreadable(f"the journal is unavailable ({name} {count['n']})")
+        return real(*args)
+    setattr(world, name, wrapped)
+
+
+@pytest.mark.parametrize("break_it", [
+    lambda w: failing(w, "save", {2}) or failing(w, "load", {2}),            # the receipt's save raises, then the reading
+    lambda w: failing(w, "save", {2, 3}),                                    # the receipt's save raises, and its second save
+    lambda w: failing(w, "save", {2}),                                       # the receipt's save raises once: written at the second try
+    lambda w: (w.save_mode.extend(["ok", "unknown-lost"]), failing(w, "load", {2})),   # an unanswered save, then the reading raises
+])
+def test_a_store_that_raises_after_the_request_never_costs_the_caller_its_receipt(world, break_it):
+    """Route 53 gave an id; the store raises. The id comes back to the caller."""
+    world.run(("parked", None))
+    break_it(world)
+    answer = mover.step(world, ("live", IP))
+    if answer["state"] == "sent":                      # one raise only: the same call wrote it at its second try
+        assert world.journal["open"]["id"] == "/change/C0002"
+    else:
+        assert answer["state"] == "receipt-unsaved" and answer["receipt"] == {"claim": world.journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0002"}
+        assert world.journal["open"]["outcome"] == "dispatching" and len(world.sent) == 2
+        assert mover.step(world, None, receipt=answer["receipt"])["state"] == "recorded" and world.journal["open"]["id"] == "/change/C0002"
+    assert world.run(("live", IP)) == ["done"] and len(world.sent) == 2
+
+
+def test_a_store_that_raises_while_the_receipt_is_handed_in_hands_it_back_again(world):
+    world.run(("parked", None))
+    world.save_mode = ["ok", "unknown-lost", "conflict"]
+    receipt = mover.step(world, ("live", IP))["receipt"]
+    failing(world, "save", {1, 2})
+    again = mover.step(world, None, receipt=receipt)
+    assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and world.journal["open"]["outcome"] == "dispatching"
+    failing(world, "load", {1})                        # and when the journal cannot even be read at the hand-in
+    again = mover.step(world, None, receipt=receipt)
+    assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt
+    assert mover.step(world, None, receipt=receipt)["state"] == "recorded"
+
+
+@pytest.mark.parametrize("break_it, kept", [
+    (lambda w: (w.save_mode.append("unknown-kept"), failing(w, "save", {2})), True),     # the claim is kept; its closing raises
+    (lambda w: (w.save_mode.append("unknown-kept"), failing(w, "load", {2})), True),     # the claim is kept; the reading raises
+    (lambda w: failing(w, "save", {1}) or failing(w, "load", {2}), False),               # the claim's own save raises, then the reading
+])
+def test_a_store_that_raises_around_a_claim_never_costs_the_caller_its_knowledge_that_it_did_not_send(world, break_it, kept):
+    world.run(("parked", None))
+    break_it(world)
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "never-sent" and answer["receipt"]["outcome"] == "refused" and len(world.sent) == 1
+    handed = mover.step(world, None, receipt=answer["receipt"])
+    if kept:
+        assert handed["state"] == "recorded" and world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "refused: never sent by its caller"
+    else:
+        assert handed["state"] == "stopped" and world.journal["open"] is None       # the claim was never kept: nothing to close
+    assert world.run(("live", IP)) == ["sent", "done"]
+
+
+def test_an_adapter_that_cannot_say_whether_the_request_went_out_is_recorded_as_unanswered(world):
+    world.run(("parked", None))
+    failing(world, "send", {1})
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "unresolved" and world.journal["open"]["outcome"] == "unanswered" and world.sent == world.sent[:1]
+    assert mover.step(world, ("live", IP))["state"] == "unresolved"
