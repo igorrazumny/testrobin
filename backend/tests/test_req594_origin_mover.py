@@ -121,7 +121,8 @@ class World:
         seen = []
         for _ in range(limit):
             seen.append(mover.step(self, want)["state"])
-            if seen[-1] not in ("prepared", "marked", "sent", "retry", "pending") or seen[-2:] == ["pending", "pending"]:
+            if seen[-1] not in ("prepared", "marked", "sent", "retry", "pending", "recorded") and not (seen[-1] == "settled" and want is not None) \
+                    or seen[-2:] == ["pending", "pending"]:
                 break
         return seen
 
@@ -142,7 +143,7 @@ def test_the_hand_over_then_live_then_parked_each_step_in_its_own_call(world):
     assert world.mark == OWNER and world.journal["handover"]["setup"] == SETUP and world.journal["owner"] == OWNER
     assert world.sets == mover.pair(NAME, f'"v=1 rev=1 owner={OWNER} mode=live target={IP}"', IP)
     first = world.sent[0]
-    assert first["Comment"] == f"REQ-594 origin mover {OWNER} change 1"
+    assert first["Comment"] == f"REQ-594 origin mover {OWNER} change 1 claim {2:032x}"
     assert [(c["Action"], c["ResourceRecordSet"]["Type"]) for c in first["Changes"]] == [("DELETE", "TXT"), ("CREATE", "A"), ("CREATE", "TXT")]
     assert first["Changes"][0]["ResourceRecordSet"] == mover.pair(NAME, SETUP, None)[0]          # the exact setup value
     assert all(c["ResourceRecordSet"]["TTL"] == 60 for c in first["Changes"])
@@ -175,7 +176,7 @@ def test_the_entry_is_in_the_journal_before_the_request_and_the_request_goes_onc
         return real(batch)
     world.send = send
     world.run(("live", IP))
-    assert seen[0]["outcome"] == "sent" and seen[0]["batch"]["Comment"] == world.sent[-1]["Comment"] and seen[0]["want"]["rev"] == 2
+    assert seen[0]["outcome"] == "dispatching" and seen[0]["batch"]["Comment"] == world.sent[-1]["Comment"] and seen[0]["want"]["rev"] == 2
     assert len(seen) == 1
 
 
@@ -188,10 +189,10 @@ def test_an_unanswered_request_stays_open_on_the_old_state_and_blocks_every_chan
     for want in (("live", IP), ("parked", None), ("live", IP2), None):
         answer = mover.step(world, want)
         assert answer["state"] == "unresolved" and "the old state does not prove" in answer["text"]
-    assert len(world.sent) == 2 and world.journal["open"]["outcome"] == "sent" and world.journal["open"]["id"] is None
+    assert len(world.sent) == 2 and world.journal["open"]["outcome"] == "unanswered" and world.journal["open"]["id"] is None
     if mode == "late":                                 # then the request lands after all: closed by the wanted pair itself
         assert world.land() is True
-        assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers" and world.journal["rev"] == 2
+        assert world.run(None) == ["settled"] and world.journal["done"][-1]["confirmed"] == "servers" and world.journal["rev"] == 2
         world.send_mode = "ok"
         assert world.run(("parked", None)) == ["sent", "done"] and "rev=3" in world.txt()
 
@@ -206,7 +207,7 @@ def test_a_request_applied_with_its_answer_lost_is_closed_only_by_every_name_ser
     world.ns[3] = None
     assert mover.step(world, None)["state"] == "unresolved"       # one gave no authoritative answer
     world.propagate()
-    assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers" and len(world.sent) == 2
+    assert world.run(None) == ["settled"] and world.journal["done"][-1]["confirmed"] == "servers" and len(world.sent) == 2
 
 
 def test_a_known_id_that_is_pending_is_not_outvoted_by_the_name_servers(world):
@@ -216,14 +217,14 @@ def test_a_known_id_that_is_pending_is_not_outvoted_by_the_name_servers(world):
     world.status = None
     assert mover.step(world, None)["state"] == "pending" and "unreadable" in mover.step(world, None)["text"]
     world.status = "INSYNC"
-    assert world.run(None) == ["done"] and len(world.sent) == 1
+    assert world.run(("live", IP)) == ["done"] and len(world.sent) == 1
 
 
 def test_insync_with_a_name_server_behind_is_not_done(world):
     world.follow = False
     assert world.run(("live", IP)) == ["prepared", "marked", "sent", "pending", "pending"]
     world.propagate()
-    assert world.run(None) == ["done"]
+    assert world.run(None) == ["settled"] and world.run(("live", IP)) == ["done"]
 
 
 def test_a_refusal_of_the_one_request_closes_it_and_changes_nothing(world):
@@ -249,32 +250,105 @@ def test_a_claim_that_was_not_written_for_sure_sends_nothing(world, how, state, 
     assert world.run(("live", IP)) == ["sent", "done"]
 
 
-def test_a_kept_claim_whose_closing_also_fails_stays_open_and_is_never_sent_later(world):
+def test_a_kept_claim_whose_closing_also_fails_stays_open_until_its_receipt_is_handed_in(world):
     world.run(("parked", None))
     world.save_mode = ["unknown-kept", "conflict"]
-    assert mover.step(world, ("live", IP))["state"] == "never-sent"
-    assert world.journal["open"]["outcome"] == "sent"              # a later call cannot know: it stays open
-    assert mover.step(world, ("live", IP))["state"] == "unresolved" and len(world.sent) == 1
-
-
-def test_two_callers_one_claim(world):
-    world.run(("parked", None))
-    other = World.__new__(World)
-    other.__dict__ = world.__dict__                    # the same Route 53 and store
-    version, journal = world.load()
-    assert mover.step(world, ("live", IP))["state"] == "sent"
-    stale = dict(journal, open={"marker": "x"}, seq=journal["seq"] + 1)
-    assert world.save(version, stale) == "conflict"    # the second claim on the version both read is refused
-    assert mover.step(other, ("live", IP2))["state"] in ("pending", "done") and len(world.sent) == 2
-
-
-def test_an_id_that_could_not_be_written_is_said_and_the_change_settles_by_the_name_servers(world):
-    world.run(("parked", None))
-    world.save_mode = ["ok", "unknown-lost"]           # the claim is kept; the id's write is lost
     answer = mover.step(world, ("live", IP))
-    assert answer["state"] == "sent" and "THE ID WAS NOT WRITTEN" in answer["text"] and answer["id"] == "/change/C0002"
-    assert world.journal["open"]["id"] is None
-    assert world.run(None) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers"
+    assert answer["state"] == "never-sent" and answer["receipt"]["outcome"] == "refused" and len(world.sent) == 1
+    assert world.journal["open"]["outcome"] == "dispatching"       # a later call cannot know: it stays open
+    assert mover.step(world, ("live", IP))["state"] == "unresolved" and len(world.sent) == 1
+    assert mover.step(world, None, receipt=answer["receipt"])["state"] == "recorded" and world.journal["open"] is None
+    assert world.journal["done"][-1]["outcome"] == "refused: never sent by its caller" and world.run(("live", IP)) == ["sent", "done"]
+
+
+def test_a_caller_whose_claim_was_lost_never_closes_another_callers_accepted_change(world):
+    """Two callers read one version. A's claim is not kept and its answer is lost; B claims,
+    sends and is accepted before A looks again. A finds an open change with the same owner and number; it is not A's."""
+    world.run(("parked", None))
+    real_save, done = world.save, {}
+
+    def save(version, journal):                        # A's claim write: not kept, not answered; then B's whole step
+        if not done:
+            done["b"] = True
+            world.save = real_save
+            assert mover.step(world, ("live", IP2))["state"] == "sent"
+            return "unknown"
+        return real_save(version, journal)
+    world.save = save
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "store-unknown" and "nothing was sent" in answer["text"]
+    assert world.journal["open"]["outcome"] == "accepted" and world.journal["open"]["id"] == "/change/C0002"   # B's, untouched
+    assert world.journal["open"]["want"]["address"] == IP2 and len(world.sent) == 2
+
+
+def test_done_is_only_said_for_the_state_asked_for_in_this_call(world):
+    """An open change to live becomes confirmable while the caller now asks for parked."""
+    world.run(("parked", None))
+    world.status = "PENDING"
+    assert world.run(("live", IP)) == ["sent", "pending", "pending"]
+    world.status = "INSYNC"
+    answer = mover.step(world, ("parked", None))
+    assert answer["state"] == "settled" and "not the state asked for now" in answer["text"] and world.sets[0]["Type"] == "A"
+    assert mover.step(world, None)["state"] == "idle"
+    assert world.run(("parked", None)) == ["sent", "done"] and len(world.sets) == 1
+    world.status = "PENDING"
+    world.run(("live", IP))
+    world.status = "INSYNC"
+    assert mover.step(world, None)["state"] == "settled" and mover.step(world, ("live", IP))["state"] == "done"
+
+
+def test_an_id_whose_write_was_not_answered_is_written_again_in_the_same_call(world):
+    world.run(("parked", None))
+    world.save_mode = ["ok", "unknown-lost"]           # the claim is kept; the id's first write is lost
+    assert mover.step(world, ("live", IP))["state"] == "sent" and world.journal["open"]["id"] == "/change/C0002"
+    w = World()
+    w.run(("parked", None))
+    w.save_mode = ["ok", "unknown-kept"]               # kept without an answer: found, not written twice
+    saves = w.saves
+    assert mover.step(w, ("live", IP))["state"] == "sent" and w.journal["open"]["id"] == "/change/C0002" and w.saves == saves + 2
+
+
+@pytest.mark.parametrize("mode, outcome", [("ok", "accepted"), ("lost-applied", "unanswered"), ("refused", "refused")])
+def test_a_receipt_that_cannot_be_written_is_handed_back_and_the_change_is_never_closed_without_it(world, mode, outcome):
+    """Route 53 gave an id and the journal did not take it. The change is not settled by the name servers as if
+    no id existed; it stays open until the receipt is handed in, and then its id decides."""
+    world.run(("parked", None))
+    world.send_mode, world.status = mode, "PENDING"
+    world.save_mode = ["ok", "unknown-lost", "conflict"]
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "receipt-unsaved" and answer["receipt"]["outcome"] == outcome and world.journal["open"]["outcome"] == "dispatching"
+    for want in (None, ("live", IP), ("parked", None)):      # every name server may already give the wanted pair
+        again = mover.step(world, want)
+        assert again["state"] == "unresolved" and "closed only with its receipt" in again["text"] and len(world.sent) == 2
+    assert mover.step(world, None, receipt={"claim": "0" * 32, "outcome": "accepted", "detail": "/change/CX"})["state"] == "stopped"
+    assert mover.step(world, None, receipt=answer["receipt"])["state"] == "recorded"
+    if outcome == "accepted":
+        assert world.journal["open"]["id"] == "/change/C0002" and mover.step(world, None)["state"] == "pending"    # its id decides
+        world.status = "INSYNC"
+        assert world.run(("live", IP)) == ["done"]
+    elif outcome == "unanswered":
+        assert world.run(("live", IP)) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers"
+    else:
+        assert world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "refused: InvalidChangeBatch"
+    assert mover.step(world, None, receipt=answer["receipt"])["state"] == "stopped"      # a receipt is taken once
+
+
+def test_insync_with_the_name_changed_since_is_drift_and_stays_open(world):
+    world.run(("parked", None))
+    world.status = "PENDING"
+    world.run(("live", IP))
+    world.status = "INSYNC"
+    world.sets = mover.pair(NAME, f'"v=1 rev=7 owner={"c" * 32} mode=parked target=none"', None)
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "drift" and "Nothing is repaired" in answer["text"] and world.journal["open"]["id"] and len(world.sent) == 2
+
+
+def test_a_journal_of_another_zone_or_name_changes_nothing(world):
+    world.run(("parked", None))
+    world.journal["handover"]["name"] = "origin.other.example."
+    answer = mover.step(world, ("live", IP))
+    assert answer["state"] == "stopped" and "another zone or name" in answer["text"] and len(world.sent) == 1
+    assert mover.step(world, None, receipt={"claim": "0" * 32, "outcome": "accepted", "detail": "x"})["state"] == "stopped"
 
 
 @pytest.mark.parametrize("bend, why", [
@@ -363,7 +437,7 @@ def test_what_cannot_be_read_stops_the_call_and_sends_nothing(world):
 def test_view_writes_nothing_also_when_it_sees_what_a_step_would_close(world):
     world.run(("parked", None))
     world.send_mode = "lost-applied"
-    mover.step(world, ("live", IP))                    # open, and already confirmed everywhere: a step would close it
+    mover.step(world, ("live", IP))                    # open, unanswered, and already given everywhere: a step would close it
     before, saves, sent = (world.version, copy.deepcopy(world.journal), world.mark), world.saves, len(world.sent)
     lines = "\n".join(mover.view(world))
     assert (world.version, world.journal, world.mark) == before and world.saves == saves and len(world.sent) == sent

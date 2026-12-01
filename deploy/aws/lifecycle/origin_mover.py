@@ -11,10 +11,16 @@ The rules it keeps (the plan's section 2):
   that loses the condition, or whose outcome is not known, sends nothing.
 - One change is outstanding at most. Its entry, with the exact batch, its marker, and the owner and revision it will
   publish, is in the journal before the one request goes out. The request is never sent a second time.
-- A change is closed only by evidence: its own id read as INSYNC; or, without an id, Route 53's listing AND every
+- A change is closed only by evidence: its own id read as INSYNC, with the wanted pair in Route 53's listing and on
+  every name server; or, when it is RECORDED that the one request got no answer, Route 53's listing AND every
   authoritative name server giving exactly the pair it wanted, which carries a revision nobody else has; or Route 53's
   own refusal of that one request; or this very call knowing that it did not send. The OLD state proves nothing: a
   request can still be on its way. Such a change stays open, and while one is open nothing else is changed.
+- What became of the request (accepted with its id, refused, not answered) is the request's receipt. A change whose
+  receipt is not in the journal ("dispatching") is never closed by the name servers: Route 53 may have given it an id,
+  and an id is settled only by its own INSYNC. When the receipt cannot be written, step() returns it and the caller
+  hands it in again; a call never treats a change as its own because of its owner and number: every claim has an
+  identity of its own, and only the claim a call made itself is closed as never sent.
 - A batch deletes exactly the record sets that were read and creates the new ones; every change raises `rev`, and a
   revision is never used twice.
 - The hand-over (the origin name plan's four duties): the journal first holds the hand-over's identity and the exact
@@ -25,7 +31,9 @@ The rules it keeps (the plan's section 2):
 
 env gives: load() -> (version or None, journal or None); save(version, journal) -> "ok" | "conflict" | "unknown";
 listing() -> the record sets at the name, whole; servers() -> one {"TXT": [...] or None, "A": [...] or None} per
-authoritative name server; send(batch) -> ("accepted", id) | ("refused", code) | ("unknown", why), exactly one request;
+authoritative name server; send(batch) -> ("accepted", id) | ("refused", code) | ("unknown", why), exactly one request,
+where "refused" is the adapter's word that Route 53 itself answered this one request with a code that means nothing
+was applied (never a time-out, an unreadable or a lost answer);
 change_status(id) -> "INSYNC" | "PENDING" | None; mark_read() -> the mark's value or None when it is not there;
 mark_create(value) -> "created" | "exists" | "unknown"; new_id() -> 32 hex digits; now() -> a time as text;
 zone and name. Each may raise Unreadable; step() then reports it and has changed nothing in that call after it.
@@ -75,12 +83,15 @@ def canonical(name, sets):
     raise Unreadable(f"the name does not hold exactly one state of the plan: {sets!r}")
 
 
-def wanted_everywhere(env, op):
-    """Whether Route 53's listing and every authoritative name server give exactly the pair `op` wanted."""
+def listed(env, op):
+    """Whether Route 53's listing holds exactly the pair `op` wanted."""
     want = op["want"]
-    if sorted(env.listing(), key=lambda s: s["Type"]) != pair(env.name, want["txt"], want["address"]):
-        return False
-    answers = env.servers()
+    return sorted(env.listing(), key=lambda s: s["Type"]) == pair(env.name, want["txt"], want["address"])
+
+
+def served(env, op):
+    """Whether every authoritative name server gives exactly the pair `op` wanted."""
+    want, answers = op["want"], env.servers()
     return bool(answers) and all(a.get("TXT") == [want["txt"]] and a.get("A") == ([want["address"]] if want["address"] else [])
                                  for a in answers)
 
@@ -97,26 +108,68 @@ def result(state, text, **more):
     return {"state": state, "text": text, **more}
 
 
-def settle(env, version, journal):
+def is_want(op, want):
+    return want is not None and (op["want"]["mode"], op["want"]["address"]) == tuple(want)
+
+
+def record(env, version, journal, receipt):
+    """Write what became of the one request into the open change: (state, text, journal version after). The receipt is
+    {"claim", "outcome": accepted | unanswered | refused, "detail"}. It is written only into the open change that
+    carries this very claim and is still "dispatching"; anything else in the journal is left as it is."""
+    op = (journal or {}).get("open")
+    if not op or op.get("claim") != receipt["claim"] or op["outcome"] != "dispatching":
+        return "stopped", "the receipt names no open, unrecorded change of this journal; nothing was written", version
+    if receipt["outcome"] == "refused":
+        new = close(journal, op, f"refused: {receipt['detail']}", None, env.now())
+    else:
+        new = dict(journal, open=dict(op, outcome=receipt["outcome"], id=receipt["detail"] if receipt["outcome"] == "accepted" else None))
+    return env.save(version, new), "", version + 1
+
+
+def keep(env, version, journal, receipt):
+    """record(), and when its write was not answered: read, and write once more if the receipt is not there. True when
+    the journal holds it."""
+    saved, _, _ = record(env, version, journal, receipt)
+    if saved == "ok":
+        return True
+    again, kept = env.load()
+    op = (kept or {}).get("open")
+    if (not op or op.get("claim") != receipt["claim"]) and any(d.get("claim") == receipt["claim"] for d in (kept or {}).get("done") or []):
+        return True                                   # the refusal's closing was kept
+    if op and op.get("claim") == receipt["claim"] and op["outcome"] != "dispatching":
+        return True
+    return record(env, again, kept, receipt)[0] == "ok"
+
+
+def settle(env, version, journal, want):
     """One look at the open change. It is closed by evidence only (the module's rules); otherwise it stays open."""
     op = journal["open"]
+    if op["outcome"] == "dispatching":
+        return result("unresolved", f"change {op['seq']} (claim {op['claim']}) was claimed and what became of its request is not "
+                                    "recorded: it may have been sent, and Route 53 may have given it an id. It is closed only with its "
+                                    "receipt (step's receipt, from the call that sent it); no new change will be sent", claim=op["claim"])
     if op["outcome"] == "accepted":
         status = env.change_status(op["id"])
         if status != "INSYNC":
             return result("pending", f"change {op['seq']} ({op['id']}) reads {status or 'unreadable'}, not yet INSYNC")
-        if not wanted_everywhere(env, op):
-            return result("pending", f"change {op['seq']} ({op['id']}) is INSYNC; not every name server gives the wanted pair yet, "
-                                     "or the name was changed since: read with --status")
+        if not listed(env, op):
+            return result("drift", f"change {op['seq']} ({op['id']}) is INSYNC and Route 53's listing does not hold the pair it "
+                                   "wanted: the name was changed since. Nothing is repaired and the change stays open: read with view()")
+        if not served(env, op):
+            return result("pending", f"change {op['seq']} ({op['id']}) is INSYNC; not every name server gives the wanted pair yet")
         confirmed = "insync"
-    elif wanted_everywhere(env, op):
-        confirmed = "servers"                        # no id: only the wanted pair itself, everywhere, with its own revision
+    elif listed(env, op) and served(env, op):
+        confirmed = "servers"                        # recorded as unanswered: only the wanted pair itself, everywhere
     else:
         return result("unresolved", f"change {op['seq']} (marker {op['marker']}) was sent and has no answer. {UNRESOLVED}")
     saved = env.save(version, close(journal, op, op["outcome"], confirmed, env.now()))
     if saved != "ok":
         return result("retry", f"change {op['seq']} is confirmed ({confirmed}); its closing was not written ({saved}); call again")
-    return result("done", f"change {op['seq']} is confirmed ({confirmed}): the name is {op['want']['mode']}"
-                          + (f" at {op['want']['address']}" if op["want"]["address"] else "") + f", revision {op['want']['rev']}")
+    text = (f"change {op['seq']} is confirmed ({confirmed}): the name is {op['want']['mode']}"
+            + (f" at {op['want']['address']}" if op["want"]["address"] else "") + f", revision {op['want']['rev']}")
+    if is_want(op, want):
+        return result("done", text)
+    return result("settled", text + ("; this is not the state asked for now: call again" if want is not None else ""))
 
 
 def hand_over(env, version, journal, sets):
@@ -149,14 +202,29 @@ def hand_over(env, version, journal, sets):
     return None
 
 
-def step(env, want=None):
+def step(env, want=None, receipt=None):
     """Take at most the next step towards `want` (("live", address), ("parked", None), or None to only look at an open
-    change). Returns {"state", "text"}: done, idle, pending, unresolved, prepared, marked, sent, refused, conflict,
-    store-unknown, never-sent, retry or stopped. Only done means the wanted state is confirmed."""
+    change). Returns {"state", "text"}; only "done" means that the state asked for in THIS call is confirmed.
+    The states: done; settled (an open change was confirmed; it is not, or nothing was, asked for: call again); idle;
+    pending; drift; unresolved; prepared; marked; sent; recorded; refused; conflict; store-unknown; never-sent; retry;
+    stopped; and receipt-unsaved, which carries "receipt": the request went out and what became of it could not be
+    written. The caller must hand that receipt to step(receipt=...) until it is "recorded"; until then the change stays
+    open and nothing else is sent. A receipt is never guessed: only the call that sent the request has it.
+    env.save's contract: "ok" means the journal now holds exactly this value at the version read plus one."""
     try:
         version, journal = env.load()
+        bound = (journal or {}).get("handover")
+        if bound and (bound.get("zone"), bound.get("name")) != (env.zone, env.name):
+            raise Unreadable("the journal's hand-over is for another zone or name than this caller's; nothing is changed")
+        if receipt is not None:
+            state, text, _ = record(env, version, journal, receipt)
+            if state == "stopped":
+                return result("stopped", text)
+            if state != "ok" and not keep(env, *env.load(), receipt):
+                return result("receipt-unsaved", "the receipt could not be written; hand it in again", receipt=receipt)
+            return result("recorded", f"the receipt of claim {receipt['claim']} is in the journal ({receipt['outcome']})")
         if journal and journal.get("open"):
-            return settle(env, version, journal)
+            return settle(env, version, journal, want)
         if want is None:
             return result("idle", "no change is open")
         mode, address = want
@@ -173,39 +241,42 @@ def step(env, want=None):
         if published is not None and (now["txt"], now["address"]) != (published["txt"], published["address"]):
             raise Unreadable(f"the name is not as this mover left it (revision {published['rev']}): {sets!r}; nothing is changed")
         if published is not None and (now["mode"], now["address"]) == (mode, address):
-            op = {"want": published, "seq": journal["seq"]}
-            if wanted_everywhere(env, op):
+            if served(env, {"want": published}):
                 return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}, and every name server gives it")
             return result("pending", "the name is as wanted in Route 53's listing; not every name server gives it yet")
-        rev = max(now["rev"], journal["rev"]) + 1
-        value, seq = txt(rev, journal["owner"], "live" if address else "parked", address), journal["seq"] + 1
-        marker = f"REQ-594 origin mover {journal['owner']} change {seq}"
+        rev, seq, claim = max(now["rev"], journal["rev"]) + 1, journal["seq"] + 1, env.new_id()
+        if not ID.fullmatch(str(claim)):
+            raise Unreadable("the new claim id is not 32 hex digits")
+        value = txt(rev, journal["owner"], "live" if address else "parked", address)
+        marker = f"REQ-594 origin mover {journal['owner']} change {seq} claim {claim}"
         batch = {"Comment": marker, "Changes": [{"Action": "DELETE", "ResourceRecordSet": s} for s in sets]
                  + [{"Action": "CREATE", "ResourceRecordSet": s} for s in pair(env.name, value, address)]}
-        op = {"seq": seq, "marker": marker, "batch": batch, "before": {"txt": now["txt"], "address": now["address"]},
+        op = {"seq": seq, "claim": claim, "marker": marker, "batch": batch, "before": {"txt": now["txt"], "address": now["address"]},
               "want": {"txt": value, "address": address, "rev": rev, "mode": "live" if address else "parked"},
-              "outcome": "sent", "id": None, "claimed": env.now()}
+              "outcome": "dispatching", "id": None, "claimed": env.now()}
         claimed = dict(journal, open=op, seq=seq)
         saved = env.save(version, claimed)
         if saved == "conflict":
             return result("conflict", "another writer changed the journal first; nothing was sent")
-        if saved != "ok":                             # was the claim kept? This call knows it sent nothing.
+        if saved != "ok":                             # was THIS claim kept? Only this call knows that it sent nothing.
             again, kept = env.load()
-            if kept and (kept.get("open") or {}).get("marker") == marker:
-                closed = env.save(again, close(kept, kept["open"], "never_sent", None, env.now()))
+            mine = (kept or {}).get("open") or {}
+            if mine.get("claim") == claim and mine.get("outcome") == "dispatching":
+                closed = env.save(again, close(kept, mine, "never_sent", None, env.now()))
                 return result("never-sent", "the claim's write was not answered; it was found kept and is closed as never sent"
-                              if closed == "ok" else "the claim's write was not answered and is kept; it was not sent: call again", claim=marker)
-            return result("store-unknown", "the claim's write was not answered and is not in the journal; nothing was sent")
+                              if closed == "ok" else "the claim's write was not answered and is kept; it was not sent, and this call's "
+                              "closing of it was not written: hand in its receipt", claim=claim,
+                              **({} if closed == "ok" else {"receipt": {"claim": claim, "outcome": "refused", "detail": "never sent by its caller"}}))
+            return result("store-unknown", "the claim's write was not answered and this claim is not in the journal; nothing was sent")
         outcome, detail = env.send(batch)
+        receipt = {"claim": claim, "outcome": {"accepted": "accepted", "refused": "refused"}.get(outcome, "unanswered"), "detail": detail}
+        if not keep(env, version + 1, claimed, receipt):
+            return result("receipt-unsaved", f"change {seq} went out ({receipt['outcome']}: {detail}) and that could not be written to the "
+                                             "journal; hand its receipt in again", receipt=receipt)
         if outcome == "accepted":
-            op = dict(op, outcome="accepted", id=detail)
-            saved = env.save(version + 1, dict(claimed, open=op))
-            return result("sent", f"change {seq} is accepted by Route 53 as {detail}"
-                          + ("" if saved == "ok" else f"; THE ID WAS NOT WRITTEN TO THE JOURNAL ({saved}): keep it; the change is settled by the name servers"), id=detail)
+            return result("sent", f"change {seq} is accepted by Route 53 as {detail}", id=detail)
         if outcome == "refused":
-            saved = env.save(version + 1, close(claimed, op, f"refused: {detail}", None, env.now()))
-            return result("refused", f"Route 53 refused change {seq} ({detail}); nothing was changed"
-                          + ("" if saved == "ok" else f"; the refusal was not written to the journal ({saved}), where the change stays open"))
+            return result("refused", f"Route 53 refused change {seq} ({detail}); nothing was changed")
         return result("unresolved", f"change {seq} was sent and not answered ({detail}). {UNRESOLVED}")
     except Unreadable as stop:
         return result("stopped", str(stop))
@@ -222,10 +293,12 @@ def view(env):
                          f"last revision {journal['rev']}; changes claimed {journal['seq']}")
             op = journal.get("open")
             if op:
-                lines.append(f"  OPEN change {op['seq']}: marker {op['marker']!r}, outcome {op['outcome']}, id {op['id']}, "
+                lines.append(f"  OPEN change {op['seq']}: claim {op['claim']}, marker {op['marker']!r}, outcome {op['outcome']}, id {op['id']}, "
                              f"before {op['before']}, wanted {op['want']}")
-                if op["outcome"] != "accepted":
+                if op["outcome"] == "unanswered":
                     lines.append("  " + UNRESOLVED)
+                if op["outcome"] == "dispatching":
+                    lines.append("  UNRESOLVED: what became of its request is not recorded; it closes only with its receipt")
             for op in journal.get("done") or []:
                 lines.append(f"  change {op['seq']}: {op['outcome']}, confirmed {op['confirmed']}, wanted {op['want']['txt']}")
         mark = env.mark_read()
