@@ -130,6 +130,13 @@ setup-origin-door:
 origin:
 	python3 -I deploy/aws/origin.py $(ARGS)
 
+# REQ-594 clause 6 (the step 6 plan, part 3): the controlled check's one change to the
+# production distribution. ARGS=--add gives it one more origin (the origin name on 8443) and one behaviour for the exact
+# path /assets/icon-32.png; ARGS=--remove takes exactly those two away; ARGS=--status reads only. Needs approval.
+# While they are there, make setup-edge refuses to build.
+edge-check:
+	python3 -I deploy/aws/edge_check.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
