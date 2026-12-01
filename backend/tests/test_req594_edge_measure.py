@@ -196,6 +196,10 @@ def test_a_live_proves_the_task_before_any_probe_and_reports_the_first_answer(wo
     (lambda w: setattr(w, "check", "the distribution holds part of the check"), "holds part of the check"),
     (lambda w: setattr(w, "edge_open", {"etag": "E2", "attempts": [{}]}), "make edge-check has a change whose outcome is not known"),
     (lambda w: w.behaviours.insert(0, {"PathPattern": "/assets/*", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is /assets/*"),
+    (lambda w: w.behaviours.insert(0, {"PathPattern": "assets/*", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is assets/*"),
+    (lambda w: w.behaviours.insert(0, {"PathPattern": "assets/icon-32.png", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is assets/icon-32.png"),
+    (lambda w: w.behaviours.insert(0, {"PathPattern": "*.png", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is *.png"),
+    (lambda w: w.behaviours.insert(0, {"PathPattern": "/assets/icon-3?.png", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is /assets/icon-3?.png"),
     (lambda w: setattr(w, "open", {"seq": 2}), "the mover's journal has an open change"),
     (lambda w: w.controls.update({"/": 500}), "a control does not answer as in the baseline"),
     (lambda w: setattr(w, "mode", "parked"), "the origin name is already parked"),
@@ -436,3 +440,19 @@ def test_a_comparison_during_which_the_distribution_changed_is_not_a_comparison(
         bend()
         code, out = go(world, capsys, "--compare")                 # in progress, or only a fragment of the check
         assert code == 1 and why in out and "COMPARED" not in out
+
+
+@pytest.mark.parametrize("pattern, yes", [
+    ("/assets/icon-32.png", True), ("assets/icon-32.png", True), ("/assets/*", True), ("assets/*", True), ("*", True), ("/*", True), ("*.png", True),
+    ("/assets/icon-3?.png", True), ("/_wake*", False), ("/assets/icon-32.pn", False), ("/Assets/*", False), ("/assets/icon-[3]2.png", False), ("assets", False),
+])
+def test_a_pattern_applies_as_cloudfront_reads_it(pattern, yes):
+    """The leading slash of a pattern is optional."""
+    assert measure.matches(pattern) is yes
+
+
+def test_a_slashless_earlier_pattern_stops_the_comparison_too(world, capsys):
+    based(world, capsys)
+    world.behaviours.insert(0, {"PathPattern": "assets/*", "TargetOriginId": "testrobin-alb"})
+    code, out = go(world, capsys, "--compare")
+    assert code == 1 and "the path does not go to the test origin" in out and "COMPARED" not in out

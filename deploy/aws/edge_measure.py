@@ -185,6 +185,15 @@ def controls(baseline=None):
     return now
 
 
+def matches(pattern, path=None):
+    """Whether a behaviour's path pattern applies to the path, as CloudFront reads patterns: the leading slash is
+    optional (an "assets/*" is "/assets/*"), * is any run of characters, ? is one, and nothing else is special."""
+    path = PATH if path is None else path
+    pattern = str(pattern)
+    pattern = pattern[1:] if pattern.startswith("/") else pattern
+    return fnmatch.fnmatchcase(path[1:] if path.startswith("/") else path, pattern.replace("[", "[[]"))
+
+
 def phase():
     """What the distribution is for the check, as one coherent reading: ("absent" | "present", ETag). Refused unless it
     is Deployed, its record has no open change, and it is exactly one of the two: nothing of the check at all, or the
@@ -197,7 +206,7 @@ def phase():
         raise Refused("make edge-check has a change whose outcome is not known (make edge-check ARGS=--status); nothing was started")
     if edge_.holds(config, state) == "none":
         return "absent", etag
-    first = next((b for b in config["CacheBehaviors"].get("Items") or [] if fnmatch.fnmatchcase(PATH, str(b.get("PathPattern", "")))), None)
+    first = next((b for b in config["CacheBehaviors"].get("Items") or [] if matches(b.get("PathPattern", ""))), None)
     if first is None or first.get("PathPattern") != PATH or first.get("TargetOriginId") != edge_.CHECK_ID:
         raise Refused(f"the check's entries are there, and the first behaviour that matches {PATH} is "
                       f"{first.get('PathPattern') if first else 'none'}: the path does not go to the test origin; nothing was started")
