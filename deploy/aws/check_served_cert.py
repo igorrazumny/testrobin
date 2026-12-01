@@ -14,7 +14,10 @@ The rules it keeps:
   only its first certificate is kept (as a SHA-256 of its DER form), and the key is never printed, written or
   kept. The pair's revision is read before and after the check; a pair that changed meanwhile fails the check.
   (The certificate function can store a new pair and fail to write its record.)
-- A rule for the port that is not this check's stops it before anything changes.
+- A rule for the port that is not this check's stops it before anything changes. One exception: the origin door, the
+  one rule setup_origin_door.py makes (its mark, CloudFront's address list read live, the port alone). It is left as it
+  is, never revoked here, and not counted as open when the check closes. A rule with the door's mark that is not exactly
+  the door is foreign like any other.
 - What was seen or made is never forgotten: every rule id the check saw with its mark or got from its own
   create stays known to the end and is revoked by id, whatever later listings show, until AWS's answer names the rule
   as removed: an exit status of 0 is not that, and neither is "no such rule" for a rule seen or made a moment ago. A
@@ -55,6 +58,8 @@ PORT = 8443
 GROUP = f"{PROJECT}-task-sg"
 PAIR = f"/{PROJECT}/ORIGIN_TLS_PAIR"
 MARK = "REQ-594 make setup-cert --check-served: this machine, during the check"
+DOOR_MARK = "REQ-594 the origin door: CloudFront to the task on 8443"      # setup_origin_door.py makes that one rule
+PREFIX_LIST = "com.amazonaws.global.cloudfront.origin-facing"
 CONNECT_SECONDS, PAUSE = 60.0, 5.0                  # one deadline for every try to connect; a new rule takes a few seconds
 RECONCILE, RECONCILE_PAUSE = 4, 5.0                 # looks at the group's rules while the removal is settled
 # The create is one request (authorize_once). When that one request failed with one of these, it was refused before
@@ -88,8 +93,27 @@ def group_id():
     return found[0]["GroupId"]
 
 
-def port_rules(group):
-    """[(rule id, description, source)] of the group's inbound rules that reach the TLS port."""
+def prefix_list():
+    """The id of CloudFront's origin-facing address list in this region: exactly one, AWS's own, complete."""
+    found = aws_.asked("CloudFront's origin-facing address list", "ec2", "describe-managed-prefix-lists", "--filters",
+                       f"Name=prefix-list-name,Values={PREFIX_LIST}").get("PrefixLists")
+    one = found[0] if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else {}
+    if (one.get("PrefixListName") != PREFIX_LIST or one.get("OwnerId") != "AWS" or one.get("State") != "create-complete"
+            or not str(one.get("PrefixListId", "")).startswith("pl-")):
+        raise Refused("CloudFront's origin-facing address list did not read as exactly one complete list of AWS's own")
+    return one["PrefixListId"]
+
+
+def is_door(rule, prefix):
+    """Whether a rule, as describe-security-group-rules gives it, is exactly the origin door: inbound, tcp, the TLS port
+    alone, from that address list alone, with the door's mark."""
+    return (rule.get("IsEgress") is False and rule.get("IpProtocol") == "tcp" and rule.get("FromPort") == PORT
+            and rule.get("ToPort") == PORT and rule.get("PrefixListId") == prefix and rule.get("Description") == DOOR_MARK
+            and not (rule.get("CidrIpv4") or rule.get("CidrIpv6") or rule.get("ReferencedGroupInfo")))
+
+
+def inbound(group):
+    """The group's inbound rules that reach the TLS port, each as AWS gives it; a listing that is not whole is refused."""
     answer = aws_.asked("the security group's rules", "ec2", "describe-security-group-rules", "--filters",
                         f"Name=group-id,Values={group}")
     rules = answer.get("SecurityGroupRules")
@@ -102,9 +126,29 @@ def port_rules(group):
         low, high = rule.get("FromPort"), rule.get("ToPort")
         covers = rule.get("IpProtocol") == "-1" or (isinstance(low, int) and isinstance(high, int) and low <= PORT <= high)
         if not rule["IsEgress"] and covers:
-            source = rule.get("CidrIpv4") or rule.get("CidrIpv6") or rule.get("PrefixListId") or (rule.get("ReferencedGroupInfo") or {}).get("GroupId")
+            found.append(rule)
+    return found
+
+
+def port_rules(group, door=frozenset(), rules=None):
+    """[(rule id, description, source)] of the group's inbound rules that reach the TLS port, without the rule ids in
+    `door` (the origin door, which is not this check's and stays). `rules` is a listing already taken by inbound()."""
+    found = []
+    for rule in inbound(group) if rules is None else rules:
+        source = rule.get("CidrIpv4") or rule.get("CidrIpv6") or rule.get("PrefixListId") or (rule.get("ReferencedGroupInfo") or {}).get("GroupId")
+        if rule["SecurityGroupRuleId"] not in door:
             found.append((rule["SecurityGroupRuleId"], rule.get("Description"), str(source)))
     return found
+
+
+def door_ids(rules):
+    """The ids of the rules, in one listing by inbound(), that are exactly the origin door. The address list is read only
+    when a rule carries the door's mark; a marked rule that is not exactly the door stays foreign to the check."""
+    marked = [rule for rule in rules if rule.get("Description") == DOOR_MARK]
+    if not marked:
+        return frozenset()
+    prefix = prefix_list()
+    return frozenset(rule["SecurityGroupRuleId"] for rule in marked if is_door(rule, prefix))
 
 
 def task_address(account):
@@ -210,10 +254,11 @@ def served(address, left):
     return hashlib.sha256(der).hexdigest(), end, status
 
 
-def revoke(group, *spec):
+def revoke(group, *spec, only=None):
     """One removal, by what AWS's answer says was done, not by the call's exit status: "removed" only when the answer
     names a rule it revoked and no permission it did not know; otherwise why not. In a default VPC a revoke of a rule
-    that is not there exits 0 and lists it as unknown."""
+    that is not there exits 0 and lists it as unknown. With `only`, a removal asked
+    for by id, the answer must name exactly that id and no other."""
     rc, out, err = aws_.aws("ec2", "revoke-security-group-ingress", "--group-id", group, *spec, "--output", "json")
     if rc != 0:
         code = aws_.code_of(err, "RevokeSecurityGroupIngress")
@@ -227,10 +272,12 @@ def revoke(group, *spec):
         return "AWS's answer to the removal could not be read"
     if answer.get("Return") is not True or unknown or not revoked or not all(isinstance(r, str) and r.startswith("sgr-") for r in revoked):
         return "AWS answered without naming a rule it removed"
+    if only is not None and revoked != [only]:
+        return f"AWS's answer names {', '.join(revoked)}, not the rule asked for"
     return "removed"
 
 
-def close(group, known, cidr, pause=time.sleep, removed=None):
+def close(group, known, cidr, pause=time.sleep, removed=None, door=frozenset()):
     """Settle the check's rules; {what is not settled: why}, empty when all is. `known` is the set of rule ids the
     check saw with its mark or made: it only grows, and every id in it is revoked by id, at every look, until its own
     revoke answers "removed". Nothing else settles an id: "no such rule" for a rule the check saw or made a moment
@@ -241,22 +288,23 @@ def close(group, known, cidr, pause=time.sleep, removed=None):
 . Listings are looked at to find more
     of the check's rules, never to prove there are none. `removed` is the set of ids a revoke has already answered
     "removed" for, kept by the caller across calls: a confirmed removal is not asked for again, and stays apart from
-    a rule that is new or uncertain."""
+    a rule that is new or uncertain. `door` are the origin door's rule ids as read before the check changed anything:
+    they are not the check's, are never revoked by it and do not count as left open."""
     removed = set() if removed is None else removed
     earlier = set(removed)                            # removals from before this call: they say nothing about `cidr`
     answers, uncertain, listed = {rid: "removed" for rid in known & removed}, cidr is not None, None
     for look in range(RECONCILE):
         for rid in sorted(known):
             if answers.get(rid) != "removed":
-                answers[rid] = revoke(group, "--security-group-rule-ids", rid)
+                answers[rid] = revoke(group, "--security-group-rule-ids", rid, only=rid)
         try:
-            listed = port_rules(group)
+            listed = port_rules(group, door)
         except Refused:
             listed = None
         for rid, description, source in listed or []:
             if description == MARK and rid not in known:
                 known.add(rid)
-                answers[rid] = revoke(group, "--security-group-rule-ids", rid)
+                answers[rid] = revoke(group, "--security-group-rule-ids", rid, only=rid)
             if description == MARK and source == cidr and answers.get(rid) == "removed" and rid not in earlier:
                 uncertain = False                     # removed now, after the create: not a rule an earlier pass removed
         if uncertain and revoke(group, "--protocol", "tcp", "--port", str(PORT), "--cidr", cidr) == "removed":
@@ -286,7 +334,9 @@ def still_open(group, me, open_):
 def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic):
     account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
     group = group_id()
-    before = port_rules(group)
+    listing = inbound(group)                          # one listing for both: what is the door, and what else is there
+    door = door_ids(listing)
+    before = port_rules(group, door, listing)
     foreign = [(rid, source) for rid, description, source in before if description != MARK]
     if foreign:
         raise Refused(f"the task's security group already admits the TLS port by a rule this check did not make "
@@ -304,7 +354,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     removed = set()                                   # the ids AWS has answered "removed" for
     if known:
         say(f"a rule of an earlier, interrupted check is there ({', '.join(sorted(known))}); it is removed first")
-        left = close(group, known, None, pause, removed)
+        left = close(group, known, None, pause, removed, door)
         if left:
             raise Refused(still_open(group, me, left) + ". Nothing else was changed")
     paths = ssl.get_default_verify_paths()
@@ -341,7 +391,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     except Refused as refused:
         problem = refused
     finally:
-        left = close(group, known, cidr, pause, removed)
+        left = close(group, known, cidr, pause, removed, door)
         say("the rule is removed again (each removal answered by AWS; no rule for the port is listed)" if not left else still_open(group, me, left))
     if problem is not None:
         raise problem

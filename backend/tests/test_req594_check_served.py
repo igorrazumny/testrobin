@@ -84,6 +84,9 @@ class World:
             return 0, json.dumps({"Account": ACCOUNT}), ""
         if cmd == "ec2 describe-security-groups":
             return 0, json.dumps({"SecurityGroups": [{"GroupId": "sg-0task"}]}), ""
+        if cmd == "ec2 describe-managed-prefix-lists":
+            return 0, json.dumps({"PrefixLists": [{"PrefixListId": "pl-b6a144df", "State": "create-complete", "OwnerId": "AWS",
+                                                   "PrefixListName": "com.amazonaws.global.cloudfront.origin-facing"}]}), ""
         if cmd == "ec2 describe-security-group-rules":
             return 0, json.dumps({"SecurityGroupRules": [r for rid, r in self.rules.items() if rid not in self.hidden]}), ""
         if cmd == "ecs list-tasks":
@@ -124,7 +127,7 @@ class World:
                 return done([rid]) if self.rules.pop(rid, None) else said("InvalidSecurityGroupRuleId.NotFound", "RevokeSecurityGroupIngress")
             if self.revoke_by_cidr == "denied":
                 return said("UnauthorizedOperation", "RevokeSecurityGroupIngress")
-            match = [rid for rid, r in self.rules.items() if r["CidrIpv4"] == after("--cidr") and r["FromPort"] == int(after("--port")) == r["ToPort"]
+            match = [rid for rid, r in self.rules.items() if r.get("CidrIpv4") == after("--cidr") and r["FromPort"] == int(after("--port")) == r["ToPort"]
                      and self.revoke_by_cidr != "unknown"]
             for rid in match:
                 del self.rules[rid]
@@ -133,11 +136,18 @@ class World:
                 {"IpProtocol": "tcp", "FromPort": 8443, "ToPort": 8443, "IpRanges": [{"CidrIp": after("--cidr")}]}]}), "")
         raise AssertionError(f"unexpected call: {args}")
 
+    def door(self, low=8443, high=8443, prefix="pl-b6a144df", **more):
+        """The origin door as describe-security-group-rules gives a rule from a prefix list (read live 2026-12-01)."""
+        rid = self.rule(served.DOOR_MARK, low=low, high=high)
+        del self.rules[rid]["CidrIpv4"]
+        self.rules[rid].update({"PrefixListId": prefix, **more})
+        return rid
+
     def connect(self, address, left):
         self.connects += 1
         seconds = min(10.0, left())
         assert address == TASK_IP and 0 < seconds <= 10
-        assert any(r["CidrIpv4"] == f"{ME}/32" and r["Description"] == served.MARK for r in self.rules.values())
+        assert any(r.get("CidrIpv4") == f"{ME}/32" and r["Description"] == served.MARK for r in self.rules.values())
         self.during()
         if isinstance(self.answer, BaseException):
             self.now += seconds if isinstance(self.answer, OSError) else 0
@@ -483,3 +493,39 @@ def test_the_setup_script_hands_the_check_its_own_argument():
     script = (ROOT / "deploy/aws/setup-cert.sh").read_text()
     assert 'exec python3 -I "$(cd "$(dirname "$0")" && pwd)/check_served_cert.py" ;;' in script and "--check-served" in script.split("usage=")[1].splitlines()[0]
     assert served.main(["extra"]) == 1
+
+
+def test_the_origin_door_is_left_alone_and_does_not_stop_or_fail_the_check(world, capsys):
+    """Step 6 part 1 (b): once setup_origin_door.py's rule is there, the check still runs, never revokes it, and does not
+    count it as left open."""
+    door = world.door()
+    kept = dict(world.rules[door])
+    code, out = world.go(capsys)
+    assert code == 0 and "Z CHECKED:" in out and REMOVED in out and world.rules == {door: kept}
+    assert all(door not in c for c in world.changes()) and len(world.changes()) == 2      # its own rule made and removed
+    # with an interrupted check's rule beside the door: that one is removed first, the door stays
+    old = world.rule(served.MARK, "198.51.100.77/32")
+    code, out = world.go(capsys)
+    assert code == 0 and f"a rule of an earlier, interrupted check is there ({old})" in out and world.rules == {door: kept}
+
+
+@pytest.mark.parametrize("bend", [
+    lambda w: w.door(low=8000, high=9000),                       # the mark on a wider range
+    lambda w: w.door(high=9000),                                 # the mark on a range that starts at the port
+    lambda w: w.door(low=8000),                                  # and on one that ends at it
+    lambda w: w.door(prefix="pl-0another"),                      # the mark on another list
+    lambda w: w.door(CidrIpv4="0.0.0.0/0"),                      # the mark on a rule that also names addresses
+    lambda w: w.door(IsEgress=True) and w.rule("someone else's"),
+])
+def test_a_rule_with_the_doors_mark_that_is_not_exactly_the_door_is_foreign(world, capsys, bend):
+    bend(world)
+    code, out = world.go(capsys)
+    assert code == 1 and "by a rule this check did not make" in out and "nothing was changed" in out and world.changes() == []
+
+
+def test_a_door_that_appears_during_the_check_is_reported_and_not_removed(world, capsys):
+    made = {}
+    world.during = lambda: made.setdefault("door", world.door())
+    code, out = world.go(capsys)
+    assert code == 1 and "STILL OPEN or not shown closed" in out and f"{made['door']} (still listed for the port)" in out
+    assert made["door"] in world.rules and all(made["door"] not in c for c in world.changes())
