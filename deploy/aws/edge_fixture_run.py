@@ -8,7 +8,7 @@ make edge-fixture ARGS=--create       makes, for one run: a role that may write 
                                       distribution's two rights on the function
 make edge-fixture ARGS=--status       the record, every resource it names as AWS shows it now, and what is unresolved
 make edge-fixture ARGS=--remove       takes all of it away again, by dependency
-make edge-fixture ARGS="--attest N"   an operator's statement about one unresolved request (below)
+make edge-fixture ARGS="--waive N"    an operator's waiver for one unanswered request (below)
 The trials are the next change. Nothing here touches app.testrobin.ai, its distribution, its functions, its table, DNS
 or the app.
 
@@ -17,12 +17,19 @@ to 15):
 - The run is bound to one account and region, written down before anything is made and read again before every
   change. A record of another account changes nothing.
 - A request is one attempt (the CLI's own retries are off) and is in the record before it goes out. Its outcome is
-  kept as what it was: done, refused by the service itself, or unknown. An unknown CREATE is not settled by reading
-  "not there": it can still arrive. It is settled only by finding what it made, by sending it again when the run still
-  wants the thing (a name can be made only once, so one of the two requests is refused), or by an operator's
-  attestation that it can no longer arrive, which is allowed fifteen minutes after it was sent at the earliest and is
-  recorded as an attestation, never as a fact. While an unknown request is open, --remove does not say REMOVED.
-- A name is a plan, not ownership. A resource is the run's only with evidence: the record holds a request that made it,
+  kept as what it was: done, refused by the service itself, or unknown. An unknown request is NEVER sent again, create,
+  delete or update alike: a second one would make two requests that can each arrive, and no reading could say which of
+  them it shows. It stays open until a reading is evidence about that one request:
+  a create by finding what it made; a delete by its thing being gone; an update by its thing reading as the update
+  asked, or by its target's id no longer existing. "Not there" settles no create and "still there" no delete: the
+  command stops and is run again later. While a create is unanswered and its thing is not there, --remove takes
+  nothing away that the thing would depend on. --remove says REMOVED only when no request of any kind is open.
+- When a request never arrives, an operator can WAIVE it (--waive N, fifteen minutes after it at the earliest; that
+  time proves nothing, it keeps a waiver from being a reflex). A waiver is an accepted risk and not a resolution: the
+  request stays in the record as unresolved, the command may then send another one for the same thing, and --remove's
+  last line names every waived request, because each can still arrive and make or delete a thing of the run's name.
+- A name is a plan, not ownership. A resource is the run's only with evidence: the record holds a request that can
+  have made it (answered done, or not answered; a request the service refused made nothing and is no evidence),
   it reads exactly as this run would have made it, and from then on its own identity as the service gives it (the
   role's id, the function's ARN and code, the access control's id, the distribution's id) is in the record. Before any
   write to it and before every delete that identity is read again; another generation under the same name is foreign
@@ -72,9 +79,10 @@ DENIED = ("dynamodb:GetItem", "dynamodb:PutItem", "ecs:UpdateService", "route53:
           "lambda:InvokeFunction", "cloudfront:UpdateDistribution", "s3:GetObject", "iam:PassRole", "logs:CreateLogGroup")
 UNSURE = ("InternalFailure", "InternalError", "InternalServerError", "ServiceException", "ServiceUnavailable", "ServiceUnavailableException",
           "Throttling", "ThrottlingException", "TooManyRequestsException", "RequestTimeout", "RequestTimeoutException", "RequestExpired")
-ATTEST_AFTER = 900.0                                # seconds after a request was sent before an operator may attest it cannot arrive
+WAIVE_AFTER = 900.0                                 # seconds before a waiver is taken: it proves nothing, it keeps a waiver from being a reflex
+WAIVER = "; an operator who accepts that it may still arrive can say so: make edge-fixture ARGS=\"--waive N\" (a waiver, not a resolution)"
 ROLE_TRIES, PAUSE, DEPLOY_SECONDS, DEPLOY_PAUSE = 12, 5.0, 1200.0, 15.0
-USAGE = 'usage: edge_fixture_run.py --create | --status | --remove | --attest N   (make edge-fixture ARGS=...)'
+USAGE = 'usage: edge_fixture_run.py --create | --status | --remove | --waive N   (make edge-fixture ARGS=...)'
 
 
 def say(text):
@@ -136,7 +144,12 @@ def save(state):
 
 def send(state, kind, resource, operation, *args):
     """One journalled request: its entry is saved before it goes out and its outcome after. Returns the entry:
-    outcome "done" (with `out`), "refused" (the service's own code for this operation) or "unknown"."""
+    outcome "done" (with `out`), "refused" (the service's own code for this operation) or "unknown". A request of the
+    same kind for the same thing that is still unanswered is NEVER sent again: what it did is looked for."""
+    held = blocking(state, resource, kind)
+    if held:
+        raise Refused(f"request {held[0]['seq']} ({held[0]['operation']} of {held[0]['at']}) is unanswered: it can still arrive, and it is not sent again. "
+                      "Nothing was sent. Run this again later: what it did is looked for" + WAIVER.replace(" N", f" {held[0]['seq']}"))
     op = {"seq": len(state["ops"]) + 1, "kind": kind, "resource": resource, "operation": operation, "at": stamp(), "epoch": time.time(), "outcome": "sending"}
     state["ops"].append(op)
     save(state)
@@ -149,21 +162,31 @@ def send(state, kind, resource, operation, *args):
 
 
 def open_ops(state, resource=None, kind=None):
-    """The requests whose outcome is not known and that nothing has settled yet."""
+    """The requests whose outcome is not known and that no evidence about THAT request has settled. A waived one
+    stays among them: a waiver resolves nothing."""
     return [o for o in state["ops"] if o["outcome"] in ("sending", "unknown") and not o.get("settled")
             and resource in (None, o["resource"]) and kind in (None, o["kind"])]
 
 
+def blocking(state, resource=None, kind=None):
+    """The unresolved requests no operator has waived: they stop a second request of their kind and a REMOVED."""
+    return [o for o in open_ops(state, resource, kind) if not o.get("waived")]
+
+
 def settle(state, resource, kind, how):
-    for op in open_ops(state, resource, kind):
+    """Evidence about the one unanswered request of this kind for this thing (there is never a second one: send
+    refuses it). A waived request is not settled by it: beside it another request was allowed, and a reading cannot
+    say which of the two it shows."""
+    for op in blocking(state, resource, kind):
         op["settled"] = how
     save(state)
 
 
 def made_by_us(state, resource):
-    """Whether the record holds a create request for the resource: the evidence without which a thing found under the
-    run's name is not the run's."""
-    return any(o["resource"] == resource and o["kind"] == "create" for o in state["ops"])
+    """Whether the record holds a create request for the resource that can have made it (answered done, or not
+    answered): the evidence without which a thing found under the run's name is not the run's. A request the service
+    refused made nothing and is no such evidence."""
+    return any(o["resource"] == resource and o["kind"] == "create" and o["outcome"] != "refused" for o in state["ops"])
 
 
 def names(run):
@@ -189,16 +212,15 @@ def bound(state):
 
 
 def want(state, resource, absent, operation, *args):
-    """Make a named thing exist: with an unknown create open, or with none, the create is sent (a name is made only
-    once: a second request for it is refused by the service, which is evidence that it is there). Never called for a
-    thing that reads as present without this run's create."""
-    if absent:
-        op = send(state, "create", resource, operation, *args)
-        if op["outcome"] == "refused" and op["detail"] not in ("EntityAlreadyExists", "ResourceConflictException", "ResourceAlreadyExistsException",
-                                                              "OriginAccessControlAlreadyExists", "DistributionAlreadyExists"):
-            raise Refused(f"{operation} was refused ({op['detail']}); nothing further was changed")
-        return op
-    return None
+    """Make a named thing exist: its create is sent when it is not there (and send refuses when an earlier create for
+    it is unanswered). A refusal, "already exists" included, made nothing of this run's and stops the command. Never
+    called for a thing that reads as present without this run's create."""
+    if not absent:
+        return None
+    op = send(state, "create", resource, operation, *args)
+    if op["outcome"] == "refused":
+        raise Refused(f"{operation} was refused ({op['detail']}); nothing further was changed")
+    return op
 
 
 def ensure_role(state, n, acct):
@@ -258,7 +280,9 @@ def ensure_log(state, n):
         raise Refused("the log group is not there after its create, or is another one than this run's; run this again")
     state["resources"]["log"] = {"name": n["log"], "created": got.get("creationTime")}
     settle(state, "log", "create", "found")
-    if got.get("retentionInDays") != 7:
+    if got.get("retentionInDays") == 7:
+        settle(state, "log", "update", "read with seven days of retention")
+    else:
         op = send(state, "update", "log", "PutRetentionPolicy", "logs", "put-retention-policy", "--log-group-name", n["log"], "--retention-in-days", "7")
         if op["outcome"] != "done":
             raise Refused(f"the log group's retention was not set ({op['outcome']}: {op['detail']}); run this again")
@@ -285,7 +309,7 @@ def ensure_function(state, n, role, zipped, facts):
                 if op["outcome"] != "refused" or op["detail"] != "InvalidParameterValueException":
                     break
                 time.sleep(PAUSE)                      # that refusal made nothing; the next request is a new one
-            if op["outcome"] == "refused" and op["detail"] != "ResourceConflictException":
+            if op["outcome"] == "refused":
                 raise Refused(f"CreateFunction was refused ({op['detail']}); run this again")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
@@ -312,6 +336,8 @@ def url_facts(n):
 
 def ensure_url(state, n):
     got = url_facts(n)
+    if got is not None and not made_by_us(state, "url"):
+        raise Refused("the run's function has a URL and this run's record holds no request that made it; nothing was changed")
     want(state, "url", got is None, "CreateFunctionUrlConfig", "lambda", "create-function-url-config", "--function-name", n["name"], "--auth-type", "AWS_IAM")
     got = url_facts(n)
     if got is None:
@@ -426,6 +452,9 @@ def ensure_permissions(state, n, function_arn, dist_arn):
     have = statements(n)
     if set(have) - set(RIGHTS):
         raise Refused("the function's policy holds a statement this run did not make: " + ", ".join(sorted(set(have) - set(RIGHTS))))
+    foreign = [sid for sid in have if not made_by_us(state, f"permission:{sid}")]
+    if foreign:
+        raise Refused("the function's policy holds a statement of this run's naming that no request of this run made: " + ", ".join(sorted(foreign)))
     for sid, (action, _, _, _, option) in RIGHTS.items():
         want(state, f"permission:{sid}", sid not in have, "AddPermission", "lambda", "add-permission", "--function-name", n["name"], "--statement-id", sid,
              "--action", action, "--principal", "cloudfront.amazonaws.com", "--source-arn", dist_arn, *option)
@@ -476,7 +505,7 @@ def create():
     ensure_permissions(state, n, function_arn, dist_arn)
     say(f"the distribution {ident} ({domain}) is as intended, with no custom error response yet; waiting for one reading that is both as intended and Deployed")
     settled_deployed(ident, wanted)
-    if open_ops(state):
+    if blocking(state):
         raise Refused("requests of this run are still unresolved (make edge-fixture ARGS=--status); the run is not called created")
     state["created"] = stamp()
     save(state)
@@ -497,6 +526,19 @@ def drop(state, resource, there, same, operation, *args):
         raise Refused(f"{operation} was refused ({op['detail']}); nothing behind it was touched; run this again")
 
 
+def gate(state, resource, there):
+    """Before a step of the removal. An unanswered create of a thing that is not there can still make it: the removal
+    stops, so that nothing it would depend on is taken away. An unanswered delete of a thing that is still there is
+    not sent again. An unanswered delete whose thing is gone is settled by that reading."""
+    for op in blocking(state, resource):
+        if (op["kind"], there) in (("create", False), ("delete", True)):
+            raise Refused(f"NOT REMOVED: request {op['seq']} ({op['operation']} of {op['at']}) is unanswered and "
+                          + ("what it makes is not there: it can still arrive, and nothing it would depend on was taken away" if op["kind"] == "create"
+                             else "what it deletes is still there: it is not sent again") + ". Run --remove again later" + WAIVER.replace(" N", f" {op['seq']}"))
+    if not there:
+        settle(state, resource, "delete", "read as not existing")
+
+
 def remove():
     state = load()
     if state is None:
@@ -507,10 +549,10 @@ def remove():
         return 0
     bound(state)
     n, res = names(state["run"]), state["resources"]
-    pending = open_ops(state, kind="create")
     # 1. the distribution: disabled, Deployed, deleted, and read as not existing before anything behind it is touched
     ident = res.get("distribution", {}).get("id") or (find_distribution(n) if made_by_us(state, "distribution") else None)
     got = distribution(ident) if ident else None
+    gate(state, "distribution", got is not None)
     if got is not None:
         if got[2].get("CallerReference") != n["reference"]:
             raise Refused(f"the distribution {ident} does not carry this run's caller reference; it is not deleted")
@@ -529,11 +571,12 @@ def remove():
                 raise Refused("the distribution is not disabled and Deployed yet; nothing behind it was touched; run this again")
             time.sleep(DEPLOY_PAUSE)
         if got is not None:
+            settle(state, "distribution", "update", "read as disabled")
             drop(state, "distribution", True, True, "DeleteDistribution", "cloudfront", "delete-distribution", "--id", ident, "--if-match", got[1])
     if ident and distribution(ident) is not None:
         raise Refused(f"not removed: the distribution {ident} is still there; nothing behind it was touched; run this again")
     settle(state, "distribution", "delete", "read as not existing")
-    settle(state, "distribution", "update", "the distribution does not exist")
+    settle(state, "distribution", "update", "its distribution's id does not exist any more, and an id is not given twice")
     # 2. behind it, each step only when the one before it is shown gone: the rights, the URL, the function; then log and role
     facts = function_facts(n)
     digest = base64.b64encode(hashlib.sha256(package()[0]).digest()).decode()
@@ -542,33 +585,40 @@ def remove():
             and facts.get("FunctionArn") == res.get("function", {}).get("arn", facts.get("FunctionArn")))
     if facts is not None and not ours:
         raise Refused(f"the function {n['name']} is not the one this run made (another generation, or one it never verified); it and what it depends on are not deleted")
-    if facts is not None:
-        for sid in RIGHTS:
-            drop(state, f"permission:{sid}", sid in statements(n), True, "RemovePermission", "lambda", "remove-permission", "--function-name", n["name"], "--statement-id", sid)
-        if set(statements(n)) & set(RIGHTS):
-            raise Refused("the distribution's rights on the function are still there; run this again")
-        url = url_facts(n)
-        drop(state, "url", url is not None, url is None or str(url.get("FunctionUrl", "")).removeprefix("https://").rstrip("/") == res.get("url", {}).get("host"),
-             "DeleteFunctionUrlConfig", "lambda", "delete-function-url-config", "--function-name", n["name"])
-        if url_facts(n) is not None:
-            raise Refused("the function's URL is still there; run this again")
-        drop(state, "function", True, True, "DeleteFunction", "lambda", "delete-function", "--function-name", n["name"])
+    have = statements(n)
+    for sid in RIGHTS:
+        gate(state, f"permission:{sid}", sid in have)
+        drop(state, f"permission:{sid}", sid in have, made_by_us(state, f"permission:{sid}"), "RemovePermission", "lambda", "remove-permission", "--function-name", n["name"], "--statement-id", sid)
+    if set(statements(n)) & set(RIGHTS):
+        raise Refused("the distribution's rights on the function are still there; run this again")
+    url = url_facts(n)
+    gate(state, "url", url is not None)
+    drop(state, "url", url is not None, url is None or (made_by_us(state, "url") and str(url.get("FunctionUrl", "")).removeprefix("https://").rstrip("/") == res.get("url", {}).get("host")),
+         "DeleteFunctionUrlConfig", "lambda", "delete-function-url-config", "--function-name", n["name"])
+    if url_facts(n) is not None:
+        raise Refused("the function's URL is still there; run this again")
+    gate(state, "function", facts is not None)
+    drop(state, "function", facts is not None, True, "DeleteFunction", "lambda", "delete-function", "--function-name", n["name"])
     if function_facts(n) is not None:
         raise Refused(f"not removed: the function {n['name']} is still there; its log group and its role were not touched; run this again")
     for key in ("function", "url", "permission:cloudfront-url", "permission:cloudfront-invoke"):
         settle(state, key, "delete", "read as not existing")
     group = log_group(n)
+    gate(state, "log", group is not None)
     drop(state, "log", group is not None, group is None or (made_by_us(state, "log") and group.get("creationTime") == res.get("log", {}).get("created", group.get("creationTime"))),
          "DeleteLogGroup", "logs", "delete-log-group", "--log-group-name", n["log"])
     role = (read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) or {}).get("Role")
+    listed = (read("ListRolePolicies", (), "iam", "list-role-policies", "--role-name", n["name"]).get("PolicyNames") or []) if role is not None else []
+    gate(state, "role-policy", n["name"] in listed)
+    gate(state, "role", role is not None)
     if role is not None:
         if not made_by_us(state, "role") or role.get("RoleId") != res.get("role", {}).get("id", role.get("RoleId")) or role.get("Description") != n["comment"]:
             raise Refused(f"the role {n['name']} is not the one this run made (another id or description); it is not deleted")
         settle(state, "role", "create", "found, then removed")
-        listed = read("ListRolePolicies", (), "iam", "list-role-policies", "--role-name", n["name"]).get("PolicyNames")
-        drop(state, "role-policy", n["name"] in (listed or []), True, "DeleteRolePolicy", "iam", "delete-role-policy", "--role-name", n["name"], "--policy-name", n["name"])
+        drop(state, "role-policy", n["name"] in listed, True, "DeleteRolePolicy", "iam", "delete-role-policy", "--role-name", n["name"], "--policy-name", n["name"])
         drop(state, "role", True, True, "DeleteRole", "iam", "delete-role", "--role-name", n["name"])
     found = access_controls(n)
+    gate(state, "oac", bool(found))
     for control in found:
         etag = (read("GetOriginAccessControl", ("NoSuchOriginAccessControl",), "cloudfront", "get-origin-access-control", "--id", control["Id"]) or {}).get("ETag")
         drop(state, "oac", etag is not None, made_by_us(state, "oac") and control.get("Id") == res.get("oac", {}).get("id", control.get("Id")) and control.get("Description") == n["comment"],
@@ -579,32 +629,38 @@ def remove():
         raise Refused("not shown gone: " + ", ".join(left) + "; run this again")
     for key in ("log", "role", "role-policy", "oac"):
         settle(state, key, "delete", "read as not existing")
-    still = [o for o in pending if not o.get("settled")]
+    still = blocking(state)
     if still:
         raise Refused("everything that is there was taken away, but the outcome of " + ", ".join(f"request {o['seq']} ({o['operation']} of {o['at']})" for o in still)
-                      + " is not known: it can still arrive and make its thing. NOT REMOVED. Run --remove again later; when the thing has appeared it is taken away; "
-                      f"after {ATTEST_AFTER / 60:.0f} minutes an operator may state that it can no longer arrive: make edge-fixture ARGS=\"--attest N\"")
-    state.update(removed=True, removed_at=stamp())
+                      + " is not known: it can still arrive. NOT REMOVED. Run --remove again later; what has appeared by then is taken away" + WAIVER)
+    waived = [o["seq"] for o in open_ops(state)]
+    state.update(removed=True, removed_at=stamp(), waived_unresolved=waived)
     save(state)
     say(f"REMOVED: run {state['run']}: the distribution, its rights, the URL, the function, its log group, the role and the access control are gone, each by "
-        "the service's own answer, and no request of the run is unresolved")
+        "the service's own answer, " + (f"BUT {len(waived)} request(s) ({', '.join(map(str, waived))}) were WAIVED by an operator and are NOT resolved: each can "
+                                        "still arrive and make or delete a thing of this run's name; make edge-fixture ARGS=--status reads what AWS shows"
+                                        if waived else "and no request of the run is unresolved"))
     return 0
 
 
-def attest(seq):
+def waive(seq):
+    """An operator accepts that one unanswered request may still arrive. It resolves nothing and is recorded as what
+    it is; from then on the command may send another request for that thing, and --remove says so in its last line."""
     state = load()
     if state is None:
         raise Refused("there is no record")
     bound(state)
-    found = [o for o in open_ops(state) if str(o["seq"]) == seq]
+    found = [o for o in blocking(state) if str(o["seq"]) == seq]
     if not found:
-        raise Refused(f"request {seq} is not an unresolved request of this run")
+        raise Refused(f"request {seq} is not an unanswered, unwaived request of this run")
     age = time.time() - found[0]["epoch"]
-    if age < ATTEST_AFTER:
-        raise Refused(f"request {seq} was sent {age:.0f} s ago; an attestation is taken {ATTEST_AFTER:.0f} s after it at the earliest")
-    found[0]["settled"] = f"ATTESTED by the operator at {stamp()}: it can no longer arrive (a statement, not an observation)"
+    if age < WAIVE_AFTER:
+        raise Refused(f"request {seq} was sent {age:.0f} s ago; a waiver is taken {WAIVE_AFTER:.0f} s after it at the earliest (that time proves nothing; "
+                      "run the command again meanwhile: what the request did is looked for)")
+    found[0]["waived"] = f"WAIVED by the operator at {stamp()}: an accepted risk, not a resolution; nothing shows that the request can no longer arrive"
     save(state)
-    say(f"request {seq} ({found[0]['operation']} of {found[0]['at']}) is recorded as attested; run --remove or --create again")
+    say(f"request {seq} ({found[0]['operation']} of {found[0]['at']}) is recorded as WAIVED, not resolved: it can still arrive. The command may now send "
+        "another request for the same thing; --remove will say in its last line that this request was waived")
     return 0
 
 
@@ -628,12 +684,13 @@ def status():
     say("  role: " + (("there" + ("" if role.get("RoleId") == res.get("role", {}).get("id") else " (NOT the recorded one)")) if role else "does not exist"))
     say("  access control: " + (", ".join(o["Id"] for o in access_controls(n)) or "does not exist"))
     for op in open_ops(state):
-        say(f"  UNRESOLVED request {op['seq']}: {op['operation']} for {op['resource']}, sent {op['at']}, outcome {op['outcome']} ({op.get('detail')}): it may still arrive")
+        say(f"  UNRESOLVED request {op['seq']}: {op['operation']} for {op['resource']}, sent {op['at']}, outcome {op['outcome']} ({op.get('detail')}): it may still arrive"
+            + (f" [{op['waived']}]" if op.get("waived") else ""))
     return 0
 
 
 def main(argv):
-    if not argv or argv[0] not in ("--create", "--status", "--remove", "--attest") or len(argv) != (2 if argv[0] == "--attest" else 1):
+    if not argv or argv[0] not in ("--create", "--status", "--remove", "--waive") or len(argv) != (2 if argv[0] == "--waive" else 1):
         print(USAGE, file=sys.stderr)
         return 1
     try:
@@ -645,7 +702,7 @@ def main(argv):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise Refused("another make edge-fixture is running; nothing was changed") from None
-            return create() if argv[0] == "--create" else remove() if argv[0] == "--remove" else attest(argv[1])
+            return create() if argv[0] == "--create" else remove() if argv[0] == "--remove" else waive(argv[1])
     except Refused as stop:
         say(f"NOT DONE: {stop}")
         return 1

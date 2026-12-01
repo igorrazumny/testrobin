@@ -302,6 +302,9 @@ def test_create_after_a_refusal_or_an_unanswered_request_at_any_point_finishes_t
     assert code == 1 and "NOT DONE" in out
     first = record(world)["run"]
     if how == "late":
+        sent = len(world.changes())
+        code, out = go(world, capsys, "--create")      # An unanswered request is not sent again
+        assert code == 1 and len(world.changes()) == sent and ("it is not sent again" in out or "run this again" in out or "run --status" in out)
         world.land()                                   # the unanswered request arrives after all
     code, out = go(world, capsys, "--create")
     name = f"testrobin-edge-fixture-{first}"
@@ -309,12 +312,141 @@ def test_create_after_a_refusal_or_an_unanswered_request_at_any_point_finishes_t
     assert run.open_ops(record(world)) == []
 
 
-def test_an_unanswered_create_that_never_arrives_is_sent_again_while_the_run_still_wants_it(world, capsys):
+def test_an_unanswered_create_is_never_sent_again_and_only_what_it_made_settles_it(world, capsys):
+    """A retry that succeeds says nothing about the earlier request, which can then
+    arrive after the removal. So there is no retry."""
+    world.fail["iam create-role"] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1
+    for _ in range(2):
+        code, out = go(world, capsys, "--create")
+        assert code == 1 and "request 1 (CreateRole" in out and "it is not sent again" in out and "--waive 1" in out
+    assert [c for c in world.calls if c[:2] == ["iam", "create-role"]] == [] and len(world.late) == 1 and run.blocking(record(world))
+    world.land()
+    assert go(world, capsys, "--create")[0] == 0
+    (made,) = [o for o in record(world)["ops"] if o["operation"] == "CreateRole"]
+    assert made["outcome"] == "unknown" and made["settled"].startswith("found") and len([c for c in world.calls if c[:2] == ["iam", "create-role"]]) == 1
+    assert go(world, capsys, "--remove")[0] == 0 and world.late == [] and world.mine()["roles"] == []
+
+
+def test_a_request_that_never_arrives_can_only_be_waived_and_a_waiver_resolves_nothing(world, capsys):
+    """Its note on the attestation: elapsed time proves nothing. A waiver is an operator's accepted risk, kept as one."""
     world.fail["lambda create-function"] = ["late"]
     go(world, capsys, "--create")
     world.late.clear()                                 # it never arrives
+    (seq,) = [str(o["seq"]) for o in run.blocking(record(world))]
+    assert go(world, capsys, "--create")[0] == 1 and len([c for c in world.calls if c[:2] == ["lambda", "create-function"]]) == 0
+    code, out = go(world, capsys, "--waive", seq)
+    assert code == 1 and "a waiver is taken 900 s after it at the earliest (that time proves nothing" in out
+    world.clock += 901
+    code, out = go(world, capsys, "--waive", seq)
+    assert code == 0 and "recorded as WAIVED, not resolved: it can still arrive" in out and go(world, capsys, "--waive", seq)[0] == 1
     code, out = go(world, capsys, "--create")
-    assert code == 0 and [o["outcome"] for o in record(world)["ops"] if o["operation"] == "CreateFunction"] == ["unknown", "done"]
+    r = record(world)
+    assert code == 0 and [o["outcome"] for o in r["ops"] if o["operation"] == "CreateFunction"] == ["unknown", "done"]
+    assert [str(o["seq"]) for o in run.open_ops(r)] == [seq] and run.blocking(r) == [] and "settled" not in r["ops"][int(seq) - 1]
+    code, out = go(world, capsys, "--status")
+    assert f"UNRESOLVED request {seq}: CreateFunction" in out and "WAIVED by the operator" in out
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and f"BUT 1 request(s) ({seq}) were WAIVED by an operator and are NOT resolved" in out and record(world)["waived_unresolved"] == [int(seq)]
+
+
+def test_an_unanswered_delete_is_never_sent_again_and_only_its_things_absence_settles_it(world, capsys):
+    """A second delete that succeeds leaves the first one free to delete a later role of the same name."""
+    go(world, capsys, "--create")
+    name = name_of(world)
+    world.fail["iam delete-role"] = ["late"]
+    assert go(world, capsys, "--remove")[0] == 1
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "(DeleteRole" in out and "what it deletes is still there: it is not sent again" in out and record(world)["removed"] is False
+    assert [c for c in world.calls if c[:2] == ["iam", "delete-role"]] == [] and name in world.roles
+    world.land()
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and "no request of the run is unresolved" in out and world.late == [] and len([c for c in world.calls if c[:2] == ["iam", "delete-role"]]) == 1
+
+
+def test_an_unanswered_update_is_settled_by_its_reading_or_keeps_the_removal_open(world, capsys):
+    """A retention whose answer was lost after it applied is settled by the reading that shows it; one that
+    did not apply stays open through --remove, which then does not say REMOVED."""
+    real, state = world.aws, {}
+
+    def lost_after_applying(*args):
+        if list(args[:2]) == ["logs", "put-retention-policy"] and not state.get("done"):
+            state["done"] = True
+            real(*args)
+            return 1, "", "TimeoutExpired"
+        return real(*args)
+    run.aws_.aws = lost_after_applying
+    assert go(world, capsys, "--create")[0] == 1
+    assert go(world, capsys, "--create")[0] == 0 and run.open_ops(record(world)) == [] and len([c for c in world.calls if c[:2] == ["logs", "put-retention-policy"]]) == 1
+    assert go(world, capsys, "--remove")[0] == 0
+    w2 = Aws()
+    run.aws_.aws = w2.aws
+    world.state.unlink()
+    w2.fail["logs put-retention-policy"] = [(1, "", "TimeoutExpired")]       # unanswered, and it did not apply
+    assert go(world, capsys, "--create")[0] == 1
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and "(PutRetentionPolicy" in out and "it is not sent again" in out and len([c for c in w2.calls if c[:2] == ["logs", "put-retention-policy"]]) == 1
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "NOT REMOVED" in out and "(PutRetentionPolicy" in out and record(world)["removed"] is False
+    assert w2.mine() == {"roles": [], "logs": [], "functions": [], "urls": [], "policies": [], "oacs": [], "dists": []}      # what was there is gone all the same
+
+
+def test_an_unanswered_create_of_the_distribution_keeps_everything_it_would_depend_on(world, capsys):
+    """The removal's last warning came after the function and the access control were deleted."""
+    world.fail["cloudfront create-distribution"] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1
+    before, sent = copy.deepcopy(world.mine()), len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "NOT REMOVED: request" in out and "(CreateDistribution" in out and "nothing it would depend on was taken away" in out
+    assert world.mine() == before and len(world.changes()) == sent and before["functions"] and before["oacs"]
+    world.land()
+    assert go(world, capsys, "--remove")[0] == 0 and world.mine()["dists"] == [] and world.mine()["functions"] == []
+
+
+def test_a_refused_create_is_no_evidence_of_ownership(world, capsys, monkeypatch):
+    """After AccessDenied a role of the expected look under the run's name was adopted and written to."""
+    monkeypatch.setattr(run.secrets, "token_hex", lambda n: "0a0b0c0d")
+    name = "testrobin-edge-fixture-0a0b0c0d"
+    world.fail["iam create-role"] = [said("AccessDenied", "CreateRole")]
+    assert go(world, capsys, "--create")[0] == 1
+    world.roles[name] = {"RoleId": "AROALOOKALIKE", "trust": run.TRUST, "Description": "REQ-594 edge fixture 0a0b0c0d (disposable)", "inline": {}, "attached": []}
+    before = copy.deepcopy(world.roles[name])
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and "holds no request that made it" in out and world.roles[name] == before and not [c for c in world.calls if c[1] == "put-role-policy"]
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "is not the one this run made" in out and name in world.roles
+
+
+def test_already_exists_is_a_refusal_and_not_a_way_to_adopt_what_appeared_meanwhile(world, capsys, monkeypatch):
+    """A role that somebody makes between this run's reading and its create: the create is refused, and the role, though
+    it looks like the run's, is not written to now or later."""
+    monkeypatch.setattr(run.secrets, "token_hex", lambda n: "0a0b0c0d")
+    name, real = "testrobin-edge-fixture-0a0b0c0d", world.aws
+
+    def raced(*args):
+        if list(args[:2]) == ["iam", "create-role"]:
+            world.roles[name] = {"RoleId": "AROARACED", "trust": run.TRUST, "Description": "REQ-594 edge fixture 0a0b0c0d (disposable)", "inline": {}, "attached": []}
+            return said("EntityAlreadyExists", "CreateRole")
+        return real(*args)
+    run.aws_.aws = raced
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and "CreateRole was refused (EntityAlreadyExists)" in out
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and "holds no request that made it" in out and world.roles[name]["inline"] == {} and not [c for c in world.calls if c[1] == "put-role-policy"]
+
+
+@pytest.mark.parametrize("stop_at, operation, plant, why", [
+    ("lambda create-function-url-config", "CreateFunctionUrlConfig", lambda w, n: w.urls.update({n: "uforeign.lambda-url.us-east-2.on.aws"}), "has a URL and this run's record holds no request that made it"),
+    ("lambda add-permission", "AddPermission", lambda w, n: w.policies.setdefault(n, {}).update({"cloudfront-url": {"Sid": "cloudfront-url", "Effect": "Allow"}}), "no request of this run made: cloudfront-url"),
+])
+def test_a_url_or_a_right_on_the_runs_function_that_no_request_of_the_run_made_is_foreign(world, capsys, stop_at, operation, plant, why):
+    """Owning the function does not prove who made what is attached to it."""
+    world.fail[stop_at] = [said("AccessDenied", operation)]
+    assert go(world, capsys, "--create")[0] == 1
+    plant(world, name_of(world))
+    sent = len(world.changes())
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and why in out and len(world.changes()) == sent
 
 
 @pytest.mark.parametrize("plant, why", [
@@ -476,7 +608,7 @@ def test_a_distribution_that_is_still_there_keeps_everything_behind_it(world, ca
     assert not {"remove-permission", "delete-function", "delete-role", "delete-origin-access-control"} & {c[1] for c in world.changes()[changes:]}
 
 
-def test_an_unanswered_create_keeps_the_removal_from_saying_removed_until_it_arrives_or_is_attested(world, capsys):
+def test_an_unanswered_create_keeps_the_removal_from_going_on_until_what_it_makes_is_found(world, capsys):
     """CreateRole gets no answer; --remove finds nothing; the request arrives afterwards."""
     world.fail["iam create-role"] = ["late"]
     assert go(world, capsys, "--create")[0] == 1
@@ -489,19 +621,6 @@ def test_an_unanswered_create_keeps_the_removal_from_saying_removed_until_it_arr
     assert name in world.roles
     code, out = go(world, capsys, "--remove")          # found, so the request is settled by what it made, and that is taken away
     assert code == 0 and "REMOVED" in out and name not in world.roles
-    w2 = Aws()
-    run.aws_.aws = w2.aws
-    world.state.unlink()
-    w2.fail["iam create-role"] = ["late"]
-    go(world, capsys, "--create")
-    w2.late.clear()                                    # this one never arrives
-    assert go(world, capsys, "--remove")[0] == 1
-    code, out = go(world, capsys, "--attest", "1")
-    assert code == 1 and "an attestation is taken 900 s after it at the earliest" in out
-    world.clock += 901
-    code, out = go(world, capsys, "--attest", "1")
-    assert code == 0 and "recorded as attested" in out and "ATTESTED by the operator" in record(world)["ops"][0]["settled"]
-    assert go(world, capsys, "--remove")[0] == 0 and go(world, capsys, "--attest", "1")[0] == 1
 
 
 def test_remove_after_an_interrupted_create_takes_away_what_there_is(world, capsys):
