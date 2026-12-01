@@ -27,6 +27,7 @@ def load():
 
 
 origin = load()
+REAL_ONCE = origin.once                             # the command's own way to send a change, before any fixture replaces it
 mover = origin.mover
 
 
@@ -319,7 +320,7 @@ def test_other_arguments_change_nothing(world, capsys, argv):
 def test_the_makefile_runs_it_isolated_and_one_request_means_one_attempt():
     assert "origin:\n\tpython3 -I deploy/aws/origin.py $(ARGS)\n" in (ROOT / "Makefile").read_text()
     text = (ROOT / "deploy" / "aws" / "origin.py").read_text()
-    assert '"AWS_MAX_ATTEMPTS": "1"' in text
+    assert 'os.environ.update(AWS_MAX_ATTEMPTS="1", AWS_RETRY_MODE="standard")' in text      # what it means when run: the last case of this file
 
 
 def test_once_the_owner_becomes_active_during_a_run_nothing_more_is_written(world, capsys, monkeypatch):
@@ -405,3 +406,34 @@ def test_a_receipt_file_is_replaced_whole_and_a_stopped_hand_in_keeps_the_receip
     assert code == 1 and path.read_text() == before and [p.name for p in world.receipts.iterdir()] == [path.name]
     world.fail["dynamodb get-item"] = []
     assert go(world, capsys, "--receipt", str(path))[0] == 0
+
+
+def test_every_aws_call_of_the_command_goes_through_the_one_function_a_stand_in_replaces(world, capsys, monkeypatch):
+    """On 2026-12-01 another tool's changes had a path of their own (a process started in its file) that an older
+    stand-in did not know, and ten real requests went out. Here: with ONLY aws_.aws replaced and every way to start a
+    process forbidden, a whole live, park and status run; each change goes out as one attempt (the CLI's own retries
+    off for that call only), and the file itself cannot start a process."""
+    text = (ROOT / "deploy" / "aws" / "origin.py").read_text()
+    assert "subprocess" not in text and "Popen" not in text and "os.system" not in text and "os.exec" not in text and "os.spawn" not in text
+    import os
+    import subprocess
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"a process was started: {args[:1]}")
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setattr(os, "system", forbidden)
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "4")
+    monkeypatch.delenv("AWS_RETRY_MODE", raising=False)
+    real, seen = world.aws, []
+
+    def watched(*args):
+        seen.append((" ".join(args[:2]), os.environ.get("AWS_MAX_ATTEMPTS"), os.environ.get("AWS_RETRY_MODE")))
+        return real(*args)
+    monkeypatch.setattr(origin.aws_, "aws", watched)       # the one function; nothing else of AWS is replaced
+    monkeypatch.setattr(origin, "once", REAL_ONCE)         # the command's own once(), not the fixture's
+    assert go(world, capsys, "--live")[0] == 0 and go(world, capsys, "--park")[0] == 0 and go(world, capsys, "--status")[0] == 0
+    changes = {"dynamodb update-item", "route53 change-resource-record-sets", "ssm put-parameter"}
+    assert changes <= {s[0] for s in seen} and len(world.sent()) == 2
+    assert all((attempts, mode) == (("1", "standard") if call in changes else ("4", None)) for call, attempts, mode in seen)
+    assert os.environ.get("AWS_MAX_ATTEMPTS") == "4" and "AWS_RETRY_MODE" not in os.environ      # as it was, afterwards
