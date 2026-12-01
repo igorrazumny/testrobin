@@ -128,7 +128,9 @@ class Account:
                 rest = here + [rr("zz-next.testrobin.ai.", "CNAME", ["x"], 500)]
                 n = int(after("--max-items"))
                 return 0, json.dumps({"ResourceRecordSets": rest[:n], "IsTruncated": len(rest) > n, "MaxItems": str(n)}), ""
-            return 0, json.dumps({"ResourceRecordSets": sets, "IsTruncated": False, "MaxItems": "300"}), ""
+            if "--no-paginate" not in args:      # as the AWS CLI really answers its own pagination (read live, 2026-12-01):
+                return 0, json.dumps({"ResourceRecordSets": sets}), ""       # a complete listing carries no IsTruncated
+            return 0, json.dumps({"ResourceRecordSets": sets[:100], "IsTruncated": len(sets) > 100, "MaxItems": "100"}), ""
         if cmd == "route53 change-resource-record-sets":
             batch = json.loads(after("--change-batch"))
             mode = self.change(after("--hosted-zone-id"), batch["Changes"][0]["Action"]) if callable(self.change) else self.change
@@ -829,6 +831,22 @@ def test_a_resolvers_answer_is_read_by_its_header(monkeypatch):
     assert mp.resolve(name) is None
     monkeypatch.setattr(mp.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError()))
     assert mp.resolve(name) is None
+
+
+def test_the_whole_zone_is_read_as_one_page_that_says_it_is_whole(world):
+    """The first live run, 2026-12-01: with the CLI's own pagination a complete listing has no IsTruncated, and the
+    reader refused it. It asks for one page of Route 53's own answer now, and still refuses a page that is not the whole."""
+    world.dns()
+    zone = world.child()
+    assert [s["Type"] for s in mp.whole_zone(zone)] == ["NS", "SOA", "TXT"]
+    call = world.by("route53 list-resource-record-sets")[-1]
+    assert "--no-paginate" in call and "--max-items" not in call and "--start-record-name" not in call
+    world.zones[zone]["sets"] += [rr(f"n{i}.{world.zones[zone]['name']}", "TXT", ['"x"']) for i in range(120)]
+    with pytest.raises(mp.Refused, match="the run's zone's records did not read as one whole list"):
+        mp.whole_zone(zone)                                          # more than one page: not concluded from
+    world.fail["route53 list-resource-record-sets"] = (0, json.dumps({"ResourceRecordSets": []}), "")
+    with pytest.raises(mp.Refused, match="did not read as one whole list"):
+        mp.whole_zone(zone)                                          # an answer that does not say whether it is whole
 
 
 def test_main_and_the_make_target(world, capsys):

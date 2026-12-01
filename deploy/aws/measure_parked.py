@@ -593,8 +593,10 @@ def status(ask=None, look=None):
 
 def whole_zone(zone):
     """Every record set of the run's own zone; the zone is small, and a listing that is not whole is refused."""
-    answer = aws_.asked("the run's zone's records", "route53", "list-resource-record-sets", "--hosted-zone-id", zone,
-                        "--max-items", "300")
+    # One page as Route 53 itself answers it (--no-paginate): it says IsTruncated. With the AWS CLI's own pagination
+    # (--max-items) a complete listing comes back WITHOUT that field (seen on the first live run, 2026-12-01), and then
+    # nothing in the answer says that it is whole.
+    answer = aws_.asked("the run's zone's records", "route53", "list-resource-record-sets", "--hosted-zone-id", zone, "--no-paginate")
     sets = answer.get("ResourceRecordSets")
     if not isinstance(sets, list) or answer.get("IsTruncated") is not False or answer.get("NextToken") \
             or not all(isinstance(s, dict) and isinstance(s.get("Name"), str) and isinstance(s.get("Type"), str) for s in sets):
