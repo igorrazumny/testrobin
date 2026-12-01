@@ -137,6 +137,13 @@ origin:
 edge-check:
 	python3 -I deploy/aws/edge_check.py $(ARGS)
 
+# REQ-594 clause 6 (the step 6 plan, part 3): the controlled check's measuring, through
+# app.testrobin.ai. ARGS=--baseline before make edge-check ARGS=--add; --compare after it and after --remove; --park and
+# --live each change the origin name once and observe the one path from before the change to after it; --wrong-header;
+# --status reads only. Attended, with approval.
+edge-measure:
+	python3 -I deploy/aws/edge_measure.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
