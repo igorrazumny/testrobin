@@ -165,7 +165,9 @@ def test_add_puts_exactly_one_origin_and_one_behaviour_and_everything_else_stays
     mode, folder, path_ = world.files[0]
     assert mode == 0o600 and folder == 0o700 and not path_.exists() and not path_.parent.exists()     # this user's alone, and removed
     record = json.loads(world.state.read_text())
-    assert record["open"] is None and set(record["added"]) == {"fingerprint", "at"} and record["done"][-1]["result"] == "applied"
+    assert record["open"] is None and set(record["added"]) == {"fingerprint", "at"}
+    assert record["done"][-1]["result"] == "the version moved from E1 to E2; what is read now: added"
+    assert record["done"][-1]["attempts"][0]["outcome"] == "accepted" and record["done"][-1]["attempts"][0]["detail"] == "E2"
 
 
 def test_remove_takes_exactly_those_two_away_and_a_second_run_of_either_changes_nothing(world, capsys):
@@ -217,27 +219,30 @@ def test_a_configuration_changed_by_somebody_since_the_reading_is_never_overwrit
     edge.origin_.once = changed_meanwhile
     code, out = go(world, capsys, "--add")
     assert code == 1 and "CloudFront refused the change (PreconditionFailed)" in out and world.config["Comment"] == "changed by somebody"
-    assert world.config["Origins"]["Quantity"] == 2 and json.loads(world.state.read_text())["done"][-1]["result"] == "not applied"
+    record = json.loads(world.state.read_text())
+    assert world.config["Origins"]["Quantity"] == 2 and record["added"] is None and record["open"] is None
+    assert record["done"][-1]["result"] == "the version moved from E1 to E7; what is read now: none" and record["done"][-1]["attempts"][0]["outcome"] == "refused"
 
 
 def test_an_answer_lost_after_applying_is_settled_by_the_wanted_state_read_back(world, capsys):
     world.update = "lost-applied"
     code, out = go(world, capsys, "--add")
-    assert code == 0 and "gave no answer that settles the change" in out and "is closed: applied" in out and len(world.updates()) == 1
+    assert code == 0 and "gave no answer that settles the change" in out and "what is read now: added" in out and len(world.updates()) == 1
 
 
 def test_an_unanswered_change_on_the_old_state_and_etag_stays_open_and_is_safe_to_repeat(world, capsys):
     world.update = "late"
     code, out = go(world, capsys, "--add")
-    assert code == 1 and "UNRESOLVED" in out and "can still apply" in out and json.loads(world.state.read_text())["open"]["outcome"] == "unknown"
+    assert code == 1 and "UNRESOLVED" in out and "can still apply" in out and json.loads(world.state.read_text())["open"]["attempts"][0]["outcome"] == "unknown"
     code, out = go(world, capsys, "--remove")          # nothing is there to remove, and the add may still land: only waits
-    assert code == 1 and "UNRESOLVED" in out and "there is nothing to remove now that would replace it" in out and len(world.updates()) == 1
+    assert code == 1 and "UNRESOLVED" in out and "There is nothing to remove now that would replace it" in out and len(world.updates()) == 1
     world.update = "ok"
     code, out = go(world, capsys, "--add")             # the same change again, against the same ETag: one of the two applies
     assert code == 0 and len(world.updates()) == 2 and world.config["Origins"]["Quantity"] == 3
     assert world.land() is False                       # the first request arrives now: its ETag is gone, CloudFront refuses it
     record = json.loads(world.state.read_text())
-    assert record["done"][-2]["result"].startswith("unknown; followed by another change") and record["done"][-1]["result"] == "applied"
+    assert [a["outcome"] for a in record["done"][-1]["attempts"]] == ["unknown", "accepted"] and record["done"][-1]["etag"] == "E1"
+    assert record["done"][-1]["result"] == "the version moved from E1 to E2; what is read now: added" and record["open"] is None
 
 
 def test_the_late_request_that_lands_first_makes_the_repeat_a_refusal_and_the_state_is_read(world, capsys):
@@ -246,7 +251,7 @@ def test_the_late_request_that_lands_first_makes_the_repeat_a_refusal_and_the_st
     assert world.land() is True                        # it applied after all
     world.update = "ok"
     code, out = go(world, capsys, "--add")
-    assert code == 0 and "is closed: applied" in out and "nothing to add" in out and len(world.updates()) == 1
+    assert code == 0 and "what is read now: added" in out and "nothing to add" in out and len(world.updates()) == 1
 
 
 def test_remove_works_beside_unrelated_drift_and_refuses_altered_entries_or_another_user_of_the_origin(world, capsys):
@@ -306,4 +311,74 @@ def test_the_operation_is_in_the_record_before_its_one_request(world, capsys):
         return real(*args)
     edge.origin_.once = at_the_request
     go(world, capsys, "--add")
-    assert len(seen) == 1 and seen[0]["action"] == "add" and seen[0]["etag"] == "E1" and seen[0]["outcome"] == "sending" and len(seen[0]["fingerprint"]) == 64
+    (attempt,) = seen[0]["attempts"]
+    assert len(seen) == 1 and seen[0]["etag"] == "E1" and attempt["action"] == "add" and attempt["outcome"] == "sending" and len(attempt["fingerprint"]) == 64
+
+
+@pytest.mark.parametrize("action, other", [("--add", "--remove"), ("--remove", "--add")])
+@pytest.mark.parametrize("retry", [said("AccessDenied", "UpdateDistribution"), said("Throttling", "UpdateDistribution")])
+def test_a_refused_repeat_does_not_retire_an_earlier_request_that_can_still_apply(world, capsys, action, other, retry):
+    """A is unanswered and still on its way; B, against the same ETag, is
+    refused. The group stays open, the opposite command only waits, and A arriving later is seen as what it is."""
+    if action == "--remove":
+        go(world, capsys, "--add")
+    etag = world.etag
+    world.update = "late"
+    assert go(world, capsys, action)[0] == 1
+    world.update = "ok"
+    world.fail["cloudfront update-distribution"] = [retry]
+    code, out = go(world, capsys, action)
+    record = json.loads(world.state.read_text())
+    assert code == 1 and "UNRESOLVED" in out and record["open"]["etag"] == etag and len(record["open"]["attempts"]) == 2
+    code, out = go(world, capsys, other)               # the state already is what the opposite command wants: it must not say done
+    assert code == 1 and "UNRESOLVED" in out and "would replace it" in out
+    assert world.land() is True                        # A arrives and applies
+    code, out = go(world, capsys, other)               # now the version moved: the group closes, and the opposite command acts
+    assert code == 0 and ("what is read now: added" in out if action == "--add" else "what is read now: none" in out)
+    assert (world.config["Origins"]["Quantity"] == 2) == (other == "--remove")
+
+
+def test_a_group_whose_every_attempt_cloudfront_refused_is_closed_without_a_new_version(world, capsys):
+    world.fail["cloudfront update-distribution"] = [said("AccessDenied", "UpdateDistribution")]
+    code, out = go(world, capsys, "--add")
+    record = json.loads(world.state.read_text())
+    assert code == 1 and "CloudFront refused the change: AccessDenied" in out and record["open"] is None
+    assert record["done"][-1]["result"] == "every attempt was refused by CloudFront; the version did not move" and world.etag == "E1"
+
+
+@pytest.mark.parametrize("action", ["--add", "--remove"])
+def test_nothing_to_do_is_said_only_for_the_reading_that_is_deployed(world, capsys, action):
+    """The first reading holds the wanted state; while this command waits for Deployed another writer changes it."""
+    if action == "--add":
+        go(world, capsys, "--add")
+    world.status, world.deploy_after = "InProgress", 2
+    real = world.aws
+    base, added = config(), copy.deepcopy(world.config)
+
+    def another_writer(*args):
+        if list(args[:2]) == ["cloudfront", "get-distribution"] and world.deploy_after == 1:
+            if action == "--add":
+                world.config = base
+            else:
+                o, b = edge.entries(base)
+                world.config = edge.with_entries(base, dict(o, ConnectionTimeout=9), b)
+            world.etag = "E5"
+        return real(*args)
+    edge.aws_.aws = another_writer
+    code, out = go(world, capsys, action)
+    assert code == 1 and "nothing to" not in out and ("changed while this command waited" in out or "NOT DONE" in out)
+
+
+def test_cloudfronts_own_order_of_the_method_lists_does_not_make_the_pair_foreign(world, capsys):
+    """The two method lists come back in CloudFront's order."""
+    go(world, capsys, "--add")
+    ours = world.config["CacheBehaviors"]["Items"][1]
+    ours["AllowedMethods"]["Items"].reverse()
+    ours["AllowedMethods"]["CachedMethods"]["Items"].reverse()
+    assert "as recorded" in go(world, capsys, "--status")[1]
+    ours["AllowedMethods"]["Items"].append("POST")     # another member is another pair
+    assert "are not the ones this command recorded" in go(world, capsys, "--status")[1]
+    ours["AllowedMethods"]["Items"].remove("POST")
+    world.config["CacheBehaviors"]["Items"].reverse()  # the behaviours' own order is CloudFront's precedence: it still is our pair
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and world.config["CacheBehaviors"]["Quantity"] == 1

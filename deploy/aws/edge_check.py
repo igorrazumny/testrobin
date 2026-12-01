@@ -22,13 +22,15 @@ The rules it keeps:
 - The origin header's value is a secret. It is never printed, never an argument of a command and never in the record:
   the configuration goes to the aws command as a file only this user can read, in a folder of its own that is removed,
   and the record keeps a fingerprint of the two entries, not the entries.
-- One operation is open at most, written to the record before its one request (one attempt). It is closed only by
-  evidence: a reading that shows the wanted state; CloudFront's own refusal; or a reading with another ETag than the one
-  it was sent against (its If-Match can then no longer match). A reading that still shows the old state with the old
-  ETag proves nothing: the request may still apply, and the operation stays open. What makes that harmless is the
-  If-Match itself: CloudFront applies at most one change against one ETag, so the same command can be run again, and
-  the reading after it shows which request won. The one case that only waits: the wanted state is already what is
-  read (nothing to send) while an earlier request against that ETag is still unknown. "Done" also needs Deployed.
+- Every request is written to the record before it goes out (one attempt each). The requests sent against one ETag
+  form one open group. The group is closed only when none of them can still apply: the distribution has another ETag
+  (no If-Match of the group can match any more), or CloudFront itself refused every one of them. One request's refusal
+  says nothing about another request of the group. While the group is open, the same command can be run again: its
+  request joins the group against the same ETag, and CloudFront applies at most one change against one ETag. The one
+  case that only waits: the wanted state is already what is read (nothing to send) while a request of the group can
+  still apply. What a closed group's record says is what was read, not which request did it. "Done" needs the wanted
+  state in the very reading that says Deployed.
+- An origin at the origin name that is not this check's stops --add and --remove alike; it is never removed here.
 - --add needs the distribution to hold exactly what setup-edge.py manages, the origin name live in the mover's journal
   with no open change, and no trace of this check. --remove needs none of that: it removes its own two entries, exactly
   as recorded, from whatever the configuration is now, and refuses only when those entries were altered or something
@@ -118,6 +120,14 @@ def entries(config):
 
 
 def fingerprint(origin, behaviour):
+    """A hash of the pair. CloudFront gives a behaviour's two method lists back in an order of its own, so those two
+    lists are taken as sets with their counts; everything else, the order of all other lists included, is taken as it is."""
+    behaviour = copy.deepcopy(behaviour)
+    methods = behaviour.get("AllowedMethods")
+    if isinstance(methods, dict):
+        for part in (methods, methods.get("CachedMethods")):
+            if isinstance(part, dict) and isinstance(part.get("Items"), list):
+                part["Items"] = sorted(map(str, part["Items"]))
     return hashlib.sha256(json.dumps([origin, behaviour], sort_keys=True).encode()).hexdigest()
 
 
@@ -223,37 +233,39 @@ def holds(config, state):
     if origin is None or behaviour is None or others:
         raise Refused("the distribution holds part of the check or another user of its origin: "
                       + ", ".join(["no test origin"] * (origin is None) + ["no behaviour for the path"] * (behaviour is None) + [str(o) for o in others]))
-    wanted = (state.get("added") or state.get("open") or {}).get("fingerprint")
-    if fingerprint(origin, behaviour) != wanted:
+    known = [(state.get("added") or {}).get("fingerprint")] + [a["fingerprint"] for a in (state.get("open") or {}).get("attempts") or []]
+    if fingerprint(origin, behaviour) not in [k for k in known if k]:
         raise Refused("the distribution holds an origin and a behaviour for the check that are not the ones this command recorded "
                       "(altered, or made elsewhere); nothing is removed or overwritten")
     return "added"
 
 
 def settle(distribution, state):
-    """Close an open operation by evidence. Returns (status, ETag, configuration, unresolved): what was read now, and
-    whether an operation stays open because its request can still apply (the old state with the ETag it was sent against)."""
+    """Look at the open group of attempts. Every attempt in it was sent against the group's one ETag. Returns (status,
+    ETag, configuration, unresolved) as read now. The group is closed only when no attempt in it can still apply: the
+    distribution has another ETag than the group's (no If-Match of the group can match any more), or CloudFront itself
+    refused every single attempt. One attempt's refusal says nothing about another attempt;
+    while the ETag is the group's and any attempt is not refused, the group is unresolved."""
     status, etag, config = read(distribution)
-    op = state["open"]
-    if op is None:
+    group = state["open"]
+    if group is None:
         return status, etag, config, False
-    want = "added" if op["action"] == "add" else "none"
-    try:
-        here = holds(config, state)
-    except Refused:
-        here = "other"
-    if here == want:
-        outcome = "applied"                          # the wanted state itself, read back
-    elif op["outcome"] == "refused" or etag != op["etag"]:
-        outcome = "not applied"                      # refused by CloudFront, or its If-Match can no longer match
+    if etag == group["etag"]:
+        if not all(a["outcome"] == "refused" for a in group["attempts"]):
+            return status, etag, config, True
+        result = "every attempt was refused by CloudFront; the version did not move"
     else:
-        return status, etag, config, True
-    closed = dict(op, closed=now(), result=outcome)
-    state.update(open=None, done=state["done"][-9:] + [closed])
-    if outcome == "applied":
-        state["added"] = {"fingerprint": op["fingerprint"], "at": op["at"]} if op["action"] == "add" else None
+        try:
+            here = holds(config, state)
+        except Refused:
+            here = "something else"
+        result = f"the version moved from {group['etag']} to {etag}; what is read now: {here}"
+        if here in ("added", "none"):
+            state["added"] = ({"fingerprint": group["attempts"][-1]["fingerprint"], "at": group["attempts"][-1]["at"]}
+                              if here == "added" else None)
+    state.update(open=None, done=state["done"][-9:] + [dict(group, closed=now(), result=result)])
     save(state)
-    say(f"the {op['action']} of {op['at']} is closed: {outcome}")
+    say(f"the open change against ETag {group['etag']} ({len(group['attempts'])} attempt(s)) is closed: {result}")
     return status, etag, config, False
 
 
@@ -268,19 +280,23 @@ def deployed(distribution):
         time.sleep(PAUSE)
 
 
+UNRESOLVED = ("UNRESOLVED: a change was sent against ETag {etag} and its outcome is not known; the distribution still has that ETag, so "
+              "the request can still apply. ")
+
+
 def change(action):
     distribution = find()
     state = load()
+    target = "added" if action == "add" else "none"
     status, etag, config, unresolved = settle(distribution, state)
-    here = holds(config, state)
-    if here == ("added" if action == "add" else "none"):
+    if holds(config, state) == target:
         if unresolved:
-            op = state["open"]
-            raise Refused(f"UNRESOLVED: the {op['action']} of {op['at']} was sent and its outcome is not known; the distribution still has "
-                          f"the ETag it was sent against, so that request can still apply, and there is nothing to {action} now that would "
-                          "replace it. Nothing is sent; run the same command again in a minute")
+            raise Refused(UNRESOLVED.format(etag=etag) + f"There is nothing to {action} now that would replace it. Nothing is sent; run the "
+                          "same command again in a minute")
         etag, config = deployed(distribution)
-        say(f"nothing to {action}: the distribution {distribution} already holds {'the check' if action == 'add' else 'nothing of the check'} and is Deployed")
+        if holds(config, state) != target:            # the snapshot that is Deployed is the one that must hold it
+            raise Refused(f"the distribution changed while this command waited: it is Deployed and does not hold what was read before; run --status")
+        say(f"nothing to {action}: the distribution {distribution} {'holds the check' if action == 'add' else 'holds nothing of the check'} and is Deployed")
         return 0
     if status != "Deployed":
         raise Refused(f"the distribution is {status}, not Deployed: another change is on its way; nothing was changed")
@@ -297,26 +313,25 @@ def change(action):
     else:
         origin, behaviour, _ = found(config)
         new, mark = without_entries(config), fingerprint(origin, behaviour)
-    if unresolved:
-        # The earlier request and this one carry the same ETag: CloudFront applies at most one of them, and the reading
-        # after this one's answer shows which. So the earlier one needs no waiting; it is kept in the record as it was.
-        state["done"] = state["done"][-9:] + [dict(state["open"], closed=now(), result="unknown; followed by another change against the same ETag")]
-    state["open"] = {"action": action, "at": now(), "etag": etag, "fingerprint": mark, "outcome": "sending"}
+    # An unresolved group has this very ETag: CloudFront applies at most one change against one ETag, so another attempt
+    # against it is safe. It joins the group; the group stays open until the version moves or every attempt was refused.
+    attempt = {"action": action, "at": now(), "fingerprint": mark, "outcome": "sending", "detail": None}
+    group = state["open"] if unresolved else {"etag": etag, "attempts": []}
+    group["attempts"].append(attempt)
+    state["open"] = group
     save(state)
     outcome, detail = update(distribution, etag, new)
-    state["open"]["outcome"] = outcome if outcome != "accepted" else "accepted"
-    state["open"]["detail"] = detail if outcome != "accepted" else None
+    attempt.update(outcome=outcome, detail=detail)    # an accepted attempt keeps the new ETag CloudFront gave
     save(state)
     if outcome != "accepted":
         say(f"CloudFront {'refused the change' if outcome == 'refused' else 'gave no answer that settles the change'} ({detail}); reading what holds")
     if settle(distribution, state)[3]:
-        op = state["open"]
-        raise Refused(f"UNRESOLVED: the {op['action']} of {op['at']} was sent and its outcome is not known; the distribution still has the "
-                      "ETag it was sent against, so it can still apply. Run the same command again in a minute: it is safe, because "
-                      "CloudFront applies at most one change against one ETag")
+        raise Refused(UNRESOLVED.format(etag=etag) + "Run the same command again in a minute: it is safe, because CloudFront applies at most "
+                      "one change against one ETag")
     etag, config = deployed(distribution)
-    if holds(config, state) != ("added" if action == "add" else "none"):
-        raise Refused("the distribution is Deployed and does not hold what this command made; run --status")
+    if holds(config, state) != target:
+        raise Refused("the distribution is Deployed and does not hold what this command wanted"
+                      + (f" (CloudFront refused the change: {detail})" if outcome == "refused" else "") + "; run --status")
     say(f"DONE: the distribution {distribution} is Deployed "
         + (f"with one more origin ({CHECK_ID}: {ORIGIN_NAME} on {PORT}) and one more behaviour ({PATH}, GET and HEAD); everything else is as it was. "
            "The way back: make edge-check ARGS=--remove" if action == "add" else "without the check's origin and behaviour; everything else is as it was read"))
@@ -333,8 +348,9 @@ def show():
         say(f"the check: {'its origin and behaviour are there, as recorded' if holds(config, state) == 'added' else 'nothing of it is there'}")
     except Refused as other:
         say(f"the check: {other}")
-    op = state["open"]
-    say(f"the record {STATE}: " + (f"OPEN {op['action']} of {op['at']} against ETag {op['etag']}, outcome {op['outcome']}" if op else "no open operation")
+    group = state["open"]
+    say(f"the record {STATE}: " + ("OPEN against ETag " + group["etag"] + ": " + "; ".join(f"{a['action']} of {a['at']}, {a['outcome']}" for a in group["attempts"])
+                                    if group else "no open change")
         + f"; {len(state['done'])} closed")
     return 0
 
