@@ -123,6 +123,13 @@ setup-origin-name:
 setup-origin-door:
 	python3 -I deploy/aws/setup_origin_door.py $(ARGS)
 
+# REQ-594 clause 6 (the step 6 plan, part 2): the origin name's mover, by hand, for the
+# controlled check before the cutover. ARGS=--status reads only. ARGS=--live proves the service's one task on 8443 and
+# points origin.app.testrobin.ai at it; ARGS=--park takes the address away again. The first change hands the name over
+# (it writes /testrobin/origin/handed-over). Each needs approval. Once the lifecycle owner is active it only reads.
+origin:
+	python3 -I deploy/aws/origin.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
