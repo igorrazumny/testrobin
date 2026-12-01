@@ -313,7 +313,11 @@ def close(group, known, cidr, pause=time.sleep, removed=None, door=(frozenset(),
                 answers[rid] = revoke(group, "--security-group-rule-ids", rid, only=rid)
             if description == MARK and source == cidr and answers.get(rid) == "removed" and rid not in earlier:
                 uncertain = False                     # removed now, after the create: not a rule an earlier pass removed
-        if uncertain and revoke(group, "--protocol", "tcp", "--port", str(PORT), "--cidr", cidr) == "removed":
+        # A removal by address names no rule: it takes whatever rule has that address now, and a rule id can be modified
+        # in place. With an origin door read at the start it is therefore never sent (the door could have become that
+        # address, and a duplicate answer would then be about the door). The uncertain
+        # rule is then settled only by an id of the check's own, found with its mark and removed by id; else STILL OPEN.
+        if uncertain and not door[0] and revoke(group, "--protocol", "tcp", "--port", str(PORT), "--cidr", cidr) == "removed":
             uncertain = False
         if not (uncertain or listed is None or listed or any(a != "removed" for a in answers.values())):
             break
@@ -330,11 +334,14 @@ def close(group, known, cidr, pause=time.sleep, removed=None, door=(frozenset(),
     return open_
 
 
-def still_open(group, me, open_):
+def still_open(group, me, open_, door=(frozenset(), None)):
+    by_address = (f"by address: aws ec2 revoke-security-group-ingress --group-id {group} --protocol tcp --port {PORT} --cidr {me}/32 --region {REGION}; "
+                  if not door[0] else
+                  f"NOT by address: the origin door ({', '.join(sorted(door[0]))}) was there when the check began and may be what is listed; "
+                  f"read it first (make setup-origin-door ARGS=--status) and remove only a rule that is this check's; ")
     return (f"STILL OPEN or not shown closed in {group}: " + "; ".join(f"{what} ({why})" for what, why in sorted(open_.items()))
             + f". Remove by id: aws ec2 revoke-security-group-ingress --group-id {group} --security-group-rule-ids <id> --region {REGION}; "
-              f"by address: aws ec2 revoke-security-group-ingress --group-id {group} --protocol tcp --port {PORT} --cidr {me}/32 --region {REGION}; "
-              "then run this again")
+            + by_address + "then run this again")
 
 
 def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic):
@@ -362,7 +369,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         say(f"a rule of an earlier, interrupted check is there ({', '.join(sorted(known))}); it is removed first")
         left = close(group, known, None, pause, removed, door)
         if left:
-            raise Refused(still_open(group, me, left) + ". Nothing else was changed")
+            raise Refused(still_open(group, me, left, door) + ". Nothing else was changed")
     paths = ssl.get_default_verify_paths()
     say(f"the task {task.rsplit('/', 1)[1]} at {address}; the stored pair is version {revision[0]}, modified {revision[1]}; its certificate's "
         f"SHA-256 ends in ...{leaf[-12:]}; trust store: {paths.cafile or paths.capath or 'the interpreter default'}")
@@ -399,7 +406,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     finally:
         left = close(group, known, cidr, pause, removed, door)
         say(("the rule is removed again (each removal answered by AWS; no rule for the port is listed"
-             + (" but the origin door, which stays)" if door[0] else ")")) if not left else still_open(group, me, left))
+             + (" but the origin door, which stays)" if door[0] else ")")) if not left else still_open(group, me, left, door))
     if problem is not None:
         raise problem
     if left:

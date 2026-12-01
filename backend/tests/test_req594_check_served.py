@@ -549,3 +549,42 @@ def test_a_door_modified_in_place_during_the_check_is_reported_and_never_revoked
         assert code == 0 and "Z CHECKED:" in out
     else:
         assert code == 1 and "Z CHECKED:" not in out and f"{door} (still listed for the port)" in out and "STILL OPEN or not shown closed" in out
+
+
+def test_a_door_that_became_this_machines_address_is_not_taken_away_by_a_removal_by_address(world, capsys):
+    """The door is read, then modified in place to this machine's /32; the check's create
+    is answered "duplicate" and made nothing. No removal by address is sent: it would remove the door."""
+    door = world.door()
+    real = world.aws
+
+    def modified_before_the_create(*args):
+        if list(args[:2]) == ["ec2", "authorize-security-group-ingress"]:
+            world.rules[door].pop("PrefixListId", None)
+            world.rules[door]["CidrIpv4"] = f"{ME}/32"
+            return said("InvalidPermission.Duplicate", "AuthorizeSecurityGroupIngress")
+        return real(*args)
+    served.authorize_once = modified_before_the_create
+    code, out = world.go(capsys)
+    assert code == 1 and door in world.rules and world.changes() == []                 # nothing was revoked, by id or by address
+    assert "STILL OPEN or not shown closed" in out and f"{door} (still listed for the port)" in out and "NOT by address: the origin door" in out
+
+
+@pytest.mark.parametrize("how", ["lost", "noid", "limited"])
+def test_with_the_door_there_an_unclear_create_is_settled_by_its_own_marked_rule_or_stays_open(world, capsys, how):
+    door = world.door()
+    world.authorize = how
+    code, out = world.go(capsys)                       # the made rule is listed with the check's mark: removed by its id
+    assert door in world.rules and len(world.rules) == 1 and all("--cidr" not in c for c in world.changes())
+    hidden = World()
+    hidden.authorize, d2 = how, hidden.door()
+    served.aws_.aws, real = hidden.aws, hidden.aws
+
+    def never_listed(*args):
+        answer = real(*args)
+        if list(args[:2]) == ["ec2", "authorize-security-group-ingress"]:
+            hidden.hidden.update(r for r in hidden.rules if r != d2)
+        return answer
+    served.authorize_once = never_listed
+    code, out = hidden.go(capsys)                      # never listed: no removal by address, so it says STILL OPEN
+    assert code == 1 and "its making was not ruled out, and no removal of it was confirmed" in out and "NOT by address" in out
+    assert d2 in hidden.rules and all("--cidr" not in c for c in hidden.changes())
