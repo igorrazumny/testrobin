@@ -501,7 +501,8 @@ def test_the_origin_door_is_left_alone_and_does_not_stop_or_fail_the_check(world
     door = world.door()
     kept = dict(world.rules[door])
     code, out = world.go(capsys)
-    assert code == 0 and "Z CHECKED:" in out and REMOVED in out and world.rules == {door: kept}
+    assert code == 0 and "Z CHECKED:" in out and world.rules == {door: kept}
+    assert "no rule for the port is listed but the origin door, which stays)" in out
     assert all(door not in c for c in world.changes()) and len(world.changes()) == 2      # its own rule made and removed
     # with an interrupted check's rule beside the door: that one is removed first, the door stays
     old = world.rule(served.MARK, "198.51.100.77/32")
@@ -529,3 +530,22 @@ def test_a_door_that_appears_during_the_check_is_reported_and_not_removed(world,
     code, out = world.go(capsys)
     assert code == 1 and "STILL OPEN or not shown closed" in out and f"{made['door']} (still listed for the port)" in out
     assert made["door"] in world.rules and all(made["door"] not in c for c in world.changes())
+
+
+@pytest.mark.parametrize("drift, clean", [
+    (lambda r: r.update(FromPort=8000, ToPort=9000), False),             # the same rule id, modified in place: wider ports
+    (lambda r: (r.pop("PrefixListId"), r.update(CidrIpv4="0.0.0.0/0")), False),   # its source replaced by everyone
+    (lambda r: r.update(Description=served.MARK), False),                # its description changed to the check's own mark
+    (lambda r: r.update(Tags=[{"Key": "note", "Value": "x"}]), True),    # something that is no part of the door
+    (lambda r: None, True),
+])
+def test_a_door_modified_in_place_during_the_check_is_reported_and_never_revoked(world, capsys, drift, clean):
+    """The door is left out of a listing only while that listing still shows the exact door."""
+    door = world.door()
+    world.during = lambda: drift(world.rules[door])
+    code, out = world.go(capsys)
+    assert door in world.rules and all(door not in c for c in world.changes())          # never revoked, whatever it became
+    if clean:
+        assert code == 0 and "Z CHECKED:" in out
+    else:
+        assert code == 1 and "Z CHECKED:" not in out and f"{door} (still listed for the port)" in out and "STILL OPEN or not shown closed" in out

@@ -130,25 +130,30 @@ def inbound(group):
     return found
 
 
-def port_rules(group, door=frozenset(), rules=None):
-    """[(rule id, description, source)] of the group's inbound rules that reach the TLS port, without the rule ids in
-    `door` (the origin door, which is not this check's and stays). `rules` is a listing already taken by inbound()."""
+def port_rules(group, door=(frozenset(), None), rules=None):
+    """[(rule id, description, source)] of the group's inbound rules that reach the TLS port, without the origin door.
+    `door` is (the door's rule ids, the address list) as door_ids() read them before the check changed anything. A rule
+    is left out only while it has one of those ids AND is still exactly the door in THIS listing: a rule id can be
+    modified in place, and a door that changed is listed like any other rule.
+    `rules` is a listing already taken by inbound()."""
+    ids, prefix = door
     found = []
     for rule in inbound(group) if rules is None else rules:
         source = rule.get("CidrIpv4") or rule.get("CidrIpv6") or rule.get("PrefixListId") or (rule.get("ReferencedGroupInfo") or {}).get("GroupId")
-        if rule["SecurityGroupRuleId"] not in door:
+        if not (rule["SecurityGroupRuleId"] in ids and is_door(rule, prefix)):
             found.append((rule["SecurityGroupRuleId"], rule.get("Description"), str(source)))
     return found
 
 
 def door_ids(rules):
-    """The ids of the rules, in one listing by inbound(), that are exactly the origin door. The address list is read only
-    when a rule carries the door's mark; a marked rule that is not exactly the door stays foreign to the check."""
+    """(the ids of the rules, in one listing by inbound(), that are exactly the origin door; the address list they were
+    judged against). The address list is read only when a rule carries the door's mark; a marked rule that is not exactly
+    the door stays foreign to the check."""
     marked = [rule for rule in rules if rule.get("Description") == DOOR_MARK]
     if not marked:
-        return frozenset()
+        return frozenset(), None
     prefix = prefix_list()
-    return frozenset(rule["SecurityGroupRuleId"] for rule in marked if is_door(rule, prefix))
+    return frozenset(rule["SecurityGroupRuleId"] for rule in marked if is_door(rule, prefix)), prefix
 
 
 def task_address(account):
@@ -277,7 +282,7 @@ def revoke(group, *spec, only=None):
     return "removed"
 
 
-def close(group, known, cidr, pause=time.sleep, removed=None, door=frozenset()):
+def close(group, known, cidr, pause=time.sleep, removed=None, door=(frozenset(), None)):
     """Settle the check's rules; {what is not settled: why}, empty when all is. `known` is the set of rule ids the
     check saw with its mark or made: it only grows, and every id in it is revoked by id, at every look, until its own
     revoke answers "removed". Nothing else settles an id: "no such rule" for a rule the check saw or made a moment
@@ -288,8 +293,9 @@ def close(group, known, cidr, pause=time.sleep, removed=None, door=frozenset()):
 . Listings are looked at to find more
     of the check's rules, never to prove there are none. `removed` is the set of ids a revoke has already answered
     "removed" for, kept by the caller across calls: a confirmed removal is not asked for again, and stays apart from
-    a rule that is new or uncertain. `door` are the origin door's rule ids as read before the check changed anything:
-    they are not the check's, are never revoked by it and do not count as left open."""
+    a rule that is new or uncertain. `door` is door_ids()'s reading from before the check changed anything: those
+    ids are never the check's and are never revoked by it, whatever they have become; they do not count as left open
+    only while they still are exactly the door, and are reported as still listed when they are not."""
     removed = set() if removed is None else removed
     earlier = set(removed)                            # removals from before this call: they say nothing about `cidr`
     answers, uncertain, listed = {rid: "removed" for rid in known & removed}, cidr is not None, None
@@ -302,7 +308,7 @@ def close(group, known, cidr, pause=time.sleep, removed=None, door=frozenset()):
         except Refused:
             listed = None
         for rid, description, source in listed or []:
-            if description == MARK and rid not in known:
+            if description == MARK and rid not in known and rid not in door[0]:
                 known.add(rid)
                 answers[rid] = revoke(group, "--security-group-rule-ids", rid, only=rid)
             if description == MARK and source == cidr and answers.get(rid) == "removed" and rid not in earlier:
@@ -392,7 +398,8 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         problem = refused
     finally:
         left = close(group, known, cidr, pause, removed, door)
-        say("the rule is removed again (each removal answered by AWS; no rule for the port is listed)" if not left else still_open(group, me, left))
+        say(("the rule is removed again (each removal answered by AWS; no rule for the port is listed"
+             + (" but the origin door, which stays)" if door[0] else ")")) if not left else still_open(group, me, left))
     if problem is not None:
         raise problem
     if left:
