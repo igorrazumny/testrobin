@@ -6,6 +6,8 @@ single run starts, HeadlessDriver.RESERVED covers startup through teardown.
 The slot is process-local, like the single-worker browser/run registries.
 """
 import asyncio
+import logging
+import os
 from collections import Counter
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +18,58 @@ _current = ContextVar("testrobin_execution_slot", default=None)
 
 class Busy(Exception):
     pass
+
+
+class Closed(Busy):
+    """REQ-594 clause 11: the lifecycle controller closed admission; the app is about to sleep."""
+
+
+# REQ-594 step 6 part 4 (a): the gate for NEW work. Closed, acquire() refuses, and spawn() refuses unless its caller
+# holds the active admission lease (a folder run already admitted goes on sequencing its children: that is work in
+# progress). Closing releases no hold and cancels nothing. Process-local and synchronous like everything here, so the
+# controller's "close, then count the work" is one step no start can slip into (backend.control).
+SLEEPING = "TestRobin is about to sleep; try again in a few minutes."
+START_ENV = "ADMISSION_AT_START"
+
+
+def _at_start(env=None):
+    """(closed, error) from ADMISSION_AT_START, read once at import, before any listener serves: unset is open
+    (today's behaviour); "open" or "closed"; anything else, an empty value included, is a configuration error and
+    closes the gate, loudly (an operator sees it in the log and in the controller's status)."""
+    value = (os.environ if env is None else env).get(START_ENV)
+    if value is None or value == "open":
+        return False, None
+    if value == "closed":
+        return True, None
+    return True, f"{START_ENV} is neither open nor closed; admission is closed"
+
+
+_closed, _gate_error = _at_start()
+_gate_seq = None
+if _gate_error:
+    logging.getLogger("testrobin").error("Admission CLOSED: %s (REQ-594)", _gate_error)
+
+
+def closed():
+    return _closed
+
+
+def gate():
+    """The gate as the controller reads it: its state, the sequence last applied (None before any) and a start
+    configuration error, if there was one."""
+    return {"admission": "closed" if _closed else "open", "seq": _gate_seq, "error": _gate_error}
+
+
+def set_gate(shut, seq):
+    """Apply the controller's command. No hold is released and no task is cancelled."""
+    global _closed, _gate_seq
+    _closed, _gate_seq = bool(shut), seq
+
+
+def admit():
+    """The early check of a start that reaches spawn() directly: before it makes anything."""
+    if _closed:
+        raise Closed(SLEEPING)
 
 
 def blocked():
@@ -29,6 +83,8 @@ def busy():
 
 def acquire():
     global _holder
+    if _closed:
+        raise Closed(SLEEPING)
     if _holder is not None or busy():
         raise Busy("TestRobin's browser is in use; try again when the current run finishes.")
     lease = object()
@@ -91,6 +147,9 @@ def session_busy(session_id):
 
 def spawn(coroutine, session_ids=()):
     """Register sessions before scheduling; the done callback also covers early cancellation."""
+    if _closed and not (_holder is not None and _current.get() is _holder):
+        coroutine.close()              # never submitted: no counter changed, nothing to clean up
+        raise Closed(SLEEPING)
     ids = set(session_ids)
     _sessions.update(ids)
     def finished(task):

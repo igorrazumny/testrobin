@@ -113,6 +113,8 @@ class Runner:
         try:
             with execution_slots.reservation():
                 return await self._start(steps, title, source, since)
+        except execution_slots.Closed as exc:      # REQ-594 clause 11: say why, not "a test is running"
+            raise Refused("Refused: " + execution_slots.SLEEPING) from exc
         except execution_slots.Busy as exc:
             raise Refused(BUSY) from exc
 
