@@ -382,17 +382,31 @@ def test_an_earlier_removal_at_the_same_address_does_not_settle_a_new_create(wor
 
 
 def test_the_create_is_one_request_so_its_answer_is_about_that_request(monkeypatch):
-    """Its residual (b): the CLI retries by itself and shows its last attempt. The create is run with one attempt."""
+    """Its residual (b): the CLI retries by itself and shows its last attempt. The create is run with one attempt,
+    and through the ONE function every aws call of the file uses: with only aws_.aws replaced and every way to start
+    a process forbidden, the create reaches the stand-in (on 2026-12-01 a path of its own for changes, in another
+    tool, let ten real requests through an older stand-in)."""
+    import os
+    import subprocess
     seen = {}
 
-    def run(argv, **more):
-        seen.update(argv=argv, env=more["env"])
-        return type("R", (), {"returncode": 0, "stdout": "{}", "stderr": ""})()
-    monkeypatch.setattr(served.subprocess, "run", run)
+    def forbidden(*args, **kwargs):
+        raise AssertionError(f"a process was started: {args[:1]}")
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    monkeypatch.setattr(subprocess, "Popen", forbidden)
+    monkeypatch.setenv("AWS_MAX_ATTEMPTS", "4")
+    monkeypatch.delenv("AWS_RETRY_MODE", raising=False)
+
+    def one(*args):
+        seen.update(args=args, attempts=os.environ.get("AWS_MAX_ATTEMPTS"), mode=os.environ.get("AWS_RETRY_MODE"))
+        return 0, "{}", ""
+    monkeypatch.setattr(served.aws_, "aws", one)
     assert served.authorize_once("ec2", "authorize-security-group-ingress") == (0, "{}", "")
-    assert seen["env"]["AWS_MAX_ATTEMPTS"] == "1" and seen["argv"][:3] == ["aws", "ec2", "authorize-security-group-ingress"]
+    assert (seen["attempts"], seen["mode"]) == ("1", "standard") and seen["args"] == ("ec2", "authorize-security-group-ingress")
+    assert os.environ.get("AWS_MAX_ATTEMPTS") == "4" and "AWS_RETRY_MODE" not in os.environ          # as it was, afterwards
     check_source = (ROOT / "deploy/aws/check_served_cert.py").read_text()
     assert check_source.count('authorize_once("ec2", "authorize-security-group-ingress"') == 1 and 'aws_.aws("ec2", "authorize-security-group-ingress"' not in check_source
+    assert "subprocess" not in check_source and "Popen" not in check_source and "os.system" not in check_source
 
 
 def test_a_revoke_that_is_denied_is_not_called_removed_when_listings_are_empty(world, capsys):

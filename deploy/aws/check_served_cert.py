@@ -41,7 +41,6 @@ import os
 import re
 import socket
 import ssl
-import subprocess
 import sys
 import time
 import urllib.request
@@ -72,13 +71,19 @@ LEAF = re.compile(r"-----BEGIN CERTIFICATE-----.+?-----END CERTIFICATE-----", re
 
 def authorize_once(*args):
     """The create, as exactly one request: (exit status, out, err). The AWS CLI retries a failed request by itself and
-    shows only its last attempt, so a refusal could follow an attempt that had made the rule. With one attempt, what the call answers is what happened to that one request."""
-    env = {**os.environ, "AWS_MAX_ATTEMPTS": "1", "AWS_RETRY_MODE": "standard"}
+    shows only its last attempt, so a refusal could follow an attempt that had made the rule. With one attempt, what the call answers is what happened to that one request.
+    It goes through aws_.aws like every other aws call of this file, so that a test which replaces that one function
+    has replaced the create too; the retries are off for this call only, and the environment is put back afterwards."""
+    kept = {key: os.environ.get(key) for key in ("AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE")}
+    os.environ.update(AWS_MAX_ATTEMPTS="1", AWS_RETRY_MODE="standard")
     try:
-        r = subprocess.run(["aws", *args, "--region", REGION], capture_output=True, text=True, timeout=60, env=env)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return 1, "", type(exc).__name__
-    return r.returncode, r.stdout, r.stderr
+        return aws_.aws(*args)
+    finally:
+        for key, value in kept.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def say(text):
