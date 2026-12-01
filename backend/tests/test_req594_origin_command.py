@@ -256,7 +256,7 @@ def test_a_receipt_the_journal_cannot_take_is_handed_in_again_by_the_same_run(wo
     go(world, capsys, "--park")
     world.fail["dynamodb update-item"] = [None, said("InternalServerError", "UpdateItem"), said("InternalServerError", "UpdateItem")]
     code, out = go(world, capsys, "--live")
-    assert code == 0 and "  receipt-unsaved: change 2 went out (accepted: /change/C0003)" in out and "  recorded: the receipt of claim" in out
+    assert code == 0 and "  receipt-unsaved: change 2: what became of its request (accepted: /change/C0003)" in out and "  recorded: the receipt of claim" in out
     assert world.journal()["done"][-1]["id"] == "/change/C0003" and list(world.receipts.iterdir()) == [] and len(world.sent()) == 2
 
 
@@ -265,7 +265,7 @@ def test_a_receipt_still_unsaved_at_the_end_is_kept_in_a_file_and_handed_in_late
     world.fail["dynamodb update-item"] = [None] + [said("InternalServerError", "UpdateItem")] * 400
     code, out = go(world, capsys, "--live")
     files = list(world.receipts.iterdir())
-    assert code == 1 and "NOT CONFIRMED within 300 s" in out and "A RECEIPT IS NOT IN THE JOURNAL" in out and len(files) == 1
+    assert code == 1 and "A RECEIPT IS NOT IN THE JOURNAL. It is kept in" in out and len(files) == 1
     receipt = json.loads(files[0].read_text())
     assert receipt["outcome"] == "accepted" and receipt["detail"] == "/change/C0003" and world.journal()["open"]["outcome"] == "dispatching"
     world.fail["dynamodb update-item"] = []
@@ -280,7 +280,7 @@ def test_a_receipt_still_unsaved_at_the_end_is_kept_in_a_file_and_handed_in_late
 def test_a_change_that_is_not_confirmed_within_the_budget_says_so_and_a_later_run_finishes_it(world, capsys):
     world.status = "PENDING"
     code, out = go(world, capsys, "--park")
-    assert code == 1 and "NOT CONFIRMED within 300 s" in out and world.clock >= 300 and len(world.sent()) == 1
+    assert code == 1 and "NOT CONFIRMED: the 300 s in which this run starts a new step are over" in out and world.clock >= 300 and len(world.sent()) == 1
     world.status = "INSYNC"
     code, out = go(world, capsys, "--park")
     assert code == 0 and len(world.sent()) == 1
@@ -320,3 +320,88 @@ def test_the_makefile_runs_it_isolated_and_one_request_means_one_attempt():
     assert "origin:\n\tpython3 -I deploy/aws/origin.py $(ARGS)\n" in (ROOT / "Makefile").read_text()
     text = (ROOT / "deploy" / "aws" / "origin.py").read_text()
     assert '"AWS_MAX_ATTEMPTS": "1"' in text
+
+
+def test_once_the_owner_becomes_active_during_a_run_nothing_more_is_written(world, capsys, monkeypatch):
+    """The first reading sees no owner; the owner takes the journal while the certificate
+    check runs. Every later reading of this run refuses."""
+    go(world, capsys, "--park")
+
+    def check(seen=None):
+        journal = dict(world.journal(), active={"at": "t"})
+        world.item.update(origin_journal={"S": json.dumps(journal)}, origin_version={"N": str(int(world.item["origin_version"]["N"]) + 1)})
+        seen.update(task=TASK, address=IP)
+        return 0
+    monkeypatch.setattr(origin.served_, "check", check)
+    writes = len(world.writes())
+    code, out = go(world, capsys, "--live")
+    assert code == 1 and "the lifecycle owner is active" in out and len(world.writes()) == writes and len(world.sent()) == 1
+
+
+def test_the_task_is_read_again_before_a_step_that_follows_a_pending_one(world, capsys, monkeypatch):
+    """This run proved one task and waits on an older pending change; when that settles, the task is another."""
+    world.status = "PENDING"
+    go(world, capsys, "--park")                        # leaves an open, pending change
+    state = {"sleeps": 0}
+
+    def sleep(seconds):
+        state["sleeps"] += 1
+        world.clock += seconds
+        if state["sleeps"] == 2:                       # while this run waits: the old change settles and the task is replaced
+            world.status, world.task = "INSYNC", (TASK.replace("9c", "8b"), IP2)
+    monkeypatch.setattr(origin.time, "sleep", sleep)
+    code, out = go(world, capsys, "--live")
+    assert code == 1 and "the service's task or its address changed since the check; nothing further is sent" in out
+    assert len(world.sent()) == 1 and len(world.sets) == 1          # only the park's request; the name is still parked
+
+
+def test_no_request_is_launched_after_the_runs_time_and_its_claim_is_closed_as_never_sent(world, capsys, monkeypatch):
+    """Readings inside one step can outlast the run's time; the request is then not launched."""
+    go(world, capsys, "--park")
+    real = world.dig
+
+    def slow(server, name=None, kind="TXT"):
+        world.clock += 100.0                           # each of the four readings takes a hundred seconds
+        return real(server, name, kind)
+    real_listing = origin.name_.at_name
+
+    def slow_listing(zone, name=None):
+        world.clock += 400.0
+        return real_listing(zone, name)
+    monkeypatch.setattr(origin.name_, "at_name", slow_listing)
+    code, out = go(world, capsys, "--live")
+    assert code == 1 and "  never-sent: change 2 was claimed and its request was not launched" in out and len(world.sent()) == 1
+    assert world.journal()["open"] is None and world.journal()["done"][-1]["outcome"].startswith("refused: never sent by its caller")
+    monkeypatch.setattr(origin.name_, "at_name", real_listing)
+    world.clock = 0.0
+    assert go(world, capsys, "--live")[0] == 0 and len(world.sent()) == 2
+
+
+@pytest.mark.parametrize("how", ["mkdir", "write"])
+def test_a_receipt_whose_file_cannot_be_written_is_printed_whole(world, capsys, monkeypatch, how):
+    """Regression case."""
+    go(world, capsys, "--park")
+    world.fail["dynamodb update-item"] = [None] + [said("InternalServerError", "UpdateItem")] * 400
+    if how == "mkdir":
+        monkeypatch.setattr(origin, "RECEIPTS", world.receipts / "a-file")
+        (world.receipts / "a-file").write_text("not a folder")
+    else:
+        monkeypatch.setattr(origin.os, "replace", lambda a, b: (_ for _ in ()).throw(OSError("no space left")))
+    code, out = go(world, capsys, "--live")
+    claim = world.journal()["open"]["claim"]
+    assert code == 1 and "COULD NOT BE SAVED TO A FILE" in out
+    assert json.dumps({"claim": claim, "detail": "/change/C0003", "outcome": "accepted"}, sort_keys=True) in out
+
+
+def test_a_receipt_file_is_replaced_whole_and_a_stopped_hand_in_keeps_the_receipt(world, capsys):
+    go(world, capsys, "--park")
+    world.fail["dynamodb update-item"] = [None] + [said("InternalServerError", "UpdateItem")] * 400
+    go(world, capsys, "--live")
+    (path,) = list(world.receipts.iterdir())
+    before = path.read_text()
+    world.fail["dynamodb update-item"] = []
+    world.fail["dynamodb get-item"] = [said("InternalServerError", "GetItem")] * 400      # the journal cannot be read at the hand-in
+    code, out = go(world, capsys, "--receipt", str(path))
+    assert code == 1 and path.read_text() == before and [p.name for p in world.receipts.iterdir()] == [path.name]
+    world.fail["dynamodb get-item"] = []
+    assert go(world, capsys, "--receipt", str(path))[0] == 0

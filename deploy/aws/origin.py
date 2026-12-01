@@ -19,8 +19,10 @@ The rules are the mover's (deploy/aws/lifecycle/origin_mover.py); this file only
   when that check was made against the very task and address read here. Before every step that could send the
   change, task and address are read again; a difference stops it. This is an observation, not a lock: a task that
   restarts later leaves the name pointing at nothing, which the check in part 3 would show and stop on.
-- A receipt the mover hands back because the journal could not take it is kept in this process and handed in again;
-  if the run ends with it unsaved it is written to a file under ~/.testrobin/ and the command says how to hand it in.
+- A receipt the mover hands back because the journal could not take it is held until the mover says it is recorded,
+  and handed in again; if the run ends with it unsaved it is written whole to a file under ~/.testrobin/ and the
+  command says how to hand it in; if that file cannot be written, the whole receipt is printed.
+- Once the owner is active, every reading a changing run makes refuses, not only the first.
 Standard library only; it calls the aws command and dig, for which the tests put stand-ins.
 """
 import datetime
@@ -49,7 +51,7 @@ served_ = _load("check_served_cert", HERE / "check_served_cert.py")   # task_add
 aws_, Refused, Unreadable = name_.aws_, name_.Refused, mover.Unreadable
 TABLE, KEY = "testrobin-lifecycle", '{"pk": {"S": "app"}}'
 REFUSED = ("InvalidChangeBatch", "InvalidInput", "NoSuchHostedZone", "AccessDenied", "PriorRequestNotComplete")
-BUDGET, PAUSE = 300.0, 5.0                          # one run's time for a change to be confirmed, and the wait between looks
+BUDGET, PAUSE = 300.0, 5.0                          # the time in which a run starts a new step (see run), and the wait between looks
 RECEIPTS = Path.home() / ".testrobin"
 USAGE = 'usage: origin.py --status | --live | --park | --receipt FILE   (make origin ARGS=...)'
 
@@ -79,8 +81,9 @@ class World:
     """The mover's env, on the aws command and dig."""
     name = name_.NAME
 
-    def __init__(self):
-        self.zone = read("the zone", name_.zone_id)
+    def __init__(self, changing=False):
+        self.zone, self.changing = read("the zone", name_.zone_id), changing
+        self.deadline = None                          # set by run(): after it no request to Route 53 is launched
 
     def load(self):
         rc, out, err = aws_.aws("dynamodb", "get-item", "--table-name", TABLE, "--key", KEY, "--consistent-read", "--output", "json")
@@ -101,9 +104,15 @@ class World:
             found = None
         if not found or found[0] < 1 or not isinstance(found[1], dict):
             raise Unreadable("the journal's attributes on the state item do not read as a version and a value")
+        if self.changing and found[1].get("active") is not None:
+            # Every reading a changing run makes says this again: the owner's activation raises the version, so a write
+            # from a reading before it loses its condition, and a reading after it stops here.
+            raise Unreadable("the lifecycle owner is active: it alone changes the origin name; this command only reads (--status)")
         return found
 
     def save(self, version, journal):
+        if journal.get("active") is not None:
+            return "conflict"                         # this command never writes a journal the owner has taken
         values = {":j": {"S": json.dumps(journal, sort_keys=True)}, ":n": {"N": str((version or 0) + 1)}}
         condition = "attribute_not_exists(origin_version) AND attribute_not_exists(origin_journal)"
         if version is not None:
@@ -123,6 +132,8 @@ class World:
                 for server in read("the zone's name servers", lambda: name_.name_servers(self.zone))]
 
     def send(self, batch):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            return "unsent", "the run's time for starting a change was over before the request; it was not launched"
         rc, out, err = once("route53", "change-resource-record-sets", "--hosted-zone-id", self.zone, "--change-batch", json.dumps(batch))
         if rc == 0:
             try:
@@ -187,37 +198,70 @@ def proved():
 
 
 def keep_receipt(receipt):
-    RECEIPTS.mkdir(mode=0o700, exist_ok=True)
+    """Keep a receipt in a file, written whole or not at all; the path. A file that cannot be written must not cost the
+    receipt: it is then printed whole, and the caller says that it was not saved."""
+    text = json.dumps(receipt, sort_keys=True)
     path = RECEIPTS / f"origin-receipt-{receipt['claim']}.json"
-    path.write_text(json.dumps(receipt) + "\n")
+    try:
+        RECEIPTS.mkdir(mode=0o700, exist_ok=True)
+        part = path.with_suffix(f".{os.getpid()}.part")
+        part.write_text(text + "\n")
+        os.replace(part, path)
+    except OSError as failed:
+        say(f"A RECEIPT IS NOT IN THE JOURNAL AND COULD NOT BE SAVED TO A FILE ({type(failed).__name__}: {failed}). Keep this line; it is the "
+            f"whole receipt. Put it into a file and hand it in with make origin ARGS=\"--receipt FILE\". Until then no change is sent:\n{text}")
+        return None
+    say(f"A RECEIPT IS NOT IN THE JOURNAL. It is kept in {path}; hand it in with: make origin ARGS=\"--receipt {path}\". "
+        f"Until then no change is sent. The receipt: {text}")
     return path
 
 
 def run(env, want, receipt=None, bound=None):
-    """Call the mover step by step until the wanted state is confirmed, something stops it, or the budget ends.
-    `bound` is the (task, address) --live proved: it is read again before every step that could send a change."""
-    end, last = time.monotonic() + BUDGET, None
+    """Call the mover step by step until the wanted state is confirmed or something stops it. BUDGET is the time in
+    which a new step may be started and in which the request to Route 53 may be launched: it is asked before every step
+    and again right before the request (a request that would start after it is not launched, and the mover closes its
+    claim as never sent). Readings that run are not cut short, so a run can end later than that. After it nothing new
+    is started except one more try to hand in a receipt that is held.
+    `bound` is the (task, address) --live proved: it is read again before EVERY step towards the wanted state, whatever
+    the step before answered, because any of them can be the one that sends. A hand-in of
+    a receipt needs no such proof: it records what already happened. A receipt is held until the mover says "recorded"."""
+    end, held = time.monotonic() + BUDGET, receipt
+    env.deadline = end
     try:
         while True:
-            if bound is not None and receipt is None and last not in ("sent", "pending", "retry") and task() != bound:
+            over = time.monotonic() >= end
+            if over and held is None:
+                say(f"NOT CONFIRMED: the {BUDGET:.0f} s in which this run starts a new step are over (it is {time.monotonic() - end + BUDGET:.0f} s "
+                    "after its start); nothing further is started and nothing was sent a second time. Run make origin ARGS=--status, then the same command again")
+                return 1
+            if held is None and bound is not None and task() != bound:
                 raise Refused("the service's task or its address changed since the check; nothing further is sent")
-            answer = mover.step(env, None if receipt is not None else want, receipt=receipt)
-            last, receipt = answer["state"], answer.get("receipt")
-            say(f"  {last}: {answer['text']}")
-            if last == "done" or (want is None and last in ("settled", "idle")):
+            answer = mover.step(env, None if held is not None else want, receipt=held)
+            state = answer["state"]
+            say(f"  {state}: {answer['text']}")
+            if held is not None and state == "recorded":
+                held = None
+                continue
+            if answer.get("receipt") is not None:
+                held = answer["receipt"]
+            if held is not None:
+                if over or state == "stopped":
+                    return 1
+                time.sleep(PAUSE)
+                continue
+            if state == "done" or (want is None and state in ("settled", "idle")):
                 return 0
-            if last in ("unresolved", "drift", "stopped", "refused", "conflict", "store-unknown") or (last == "never-sent" and receipt is None):
+            if state in ("unresolved", "drift", "stopped", "refused", "conflict", "store-unknown", "never-sent"):
                 return 1
-            if time.monotonic() >= end:
-                say(f"NOT CONFIRMED within {BUDGET:.0f} s; nothing is wrong by that alone: run make origin ARGS=--status, then the same command again")
-                return 1
-            if last in ("pending", "retry", "receipt-unsaved", "never-sent"):
+            if state in ("pending", "retry"):
                 time.sleep(PAUSE)
     finally:
-        if receipt is not None:
-            path = keep_receipt(receipt)
-            say(f"A RECEIPT IS NOT IN THE JOURNAL. It is kept in {path}; hand it in with: make origin ARGS=\"--receipt {path}\". "
-                "Until then no change is sent.")
+        if held is not None:
+            try:
+                keep_receipt(held)
+            except OSError as failed:                 # whatever goes wrong with the file, the receipt itself is shown whole
+                say(f"A RECEIPT IS NOT IN THE JOURNAL AND COULD NOT BE SAVED TO A FILE ({type(failed).__name__}: {failed}). Keep this line; it is "
+                    f"the whole receipt, to be handed in with make origin ARGS=\"--receipt FILE\":\n{json.dumps(held, sort_keys=True)}")
 
 
 def main(argv):
@@ -225,12 +269,11 @@ def main(argv):
         print(USAGE, file=sys.stderr)
         return 1
     try:
-        env = World()
+        env = World(changing=argv[0] != "--status")
         if argv[0] == "--status":
             say("\n".join(mover.view(env)))
             return 0
-        if ((env.load()[1] or {}).get("active")) is not None:
-            raise Refused("the lifecycle owner is active: it alone changes the origin name; this command only reads (--status)")
+        env.load()                                    # refuses at once when the owner is active; every later reading does too
         if argv[0] == "--receipt":
             receipt = json.loads(Path(argv[1]).read_text())
             if not isinstance(receipt, dict) or set(receipt) != {"claim", "outcome", "detail"} or receipt["outcome"] not in ("accepted", "unanswered", "refused"):
