@@ -29,6 +29,9 @@ measure = load()
 class World:
     def __init__(self):
         self.clock, self.mode, self.check, self.status, self.open = 0.0, "live", "added", "Deployed", None
+        self.rev, self.etag, self.edge_open, self.after_run = 1, "E2", None, lambda: None
+        self.behaviours = [{"PathPattern": "/_wake*", "TargetOriginId": "testrobin-wake"},
+                           {"PathPattern": measure.PATH, "TargetOriginId": "testrobin-origin-check"}]
         self.controls = {"/": 200, "/health": 200, "/_wake/status": 200}
         self.probes, self.script, self.proved, self.ran = [], {}, 0, []
         self.run_takes, self.run_result, self.lag = 3, 0, 2        # probes the command takes; its result; probes until viewers see the change
@@ -61,7 +64,8 @@ class World:
         self.ran.append((want, bound))
         self.release_at = len(self.probes) + self.run_takes
         assert self.release.wait(20), "the probing did not go on while the command ran"
-        self.mode, self.changed_at = want[0], len(self.probes) + 1
+        self.mode, self.changed_at, self.rev = want[0], len(self.probes) + 1, self.rev + 1
+        self.after_run()
         self.applied.set()
         return self.run_result
 
@@ -80,17 +84,22 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(measure.time, "sleep", w.sleep)
     monkeypatch.setattr(measure.time, "monotonic", lambda: w.clock)
     monkeypatch.setattr(measure.edge_, "find", lambda: "EXAMPLEDIST001")
-    monkeypatch.setattr(measure.edge_, "read", lambda d: (w.status, "E2", {"the": "config"}))
-    monkeypatch.setattr(measure.edge_, "load", lambda: {"open": None, "added": {"fingerprint": "f"}, "done": []})
-    monkeypatch.setattr(measure.edge_, "holds", lambda config, state: w.check)
-    monkeypatch.setattr(measure.edge_, "found", lambda config: (None, None, []) if w.check == "none" else ({"Id": "x"}, {"PathPattern": "p"}, []))
+    monkeypatch.setattr(measure.edge_, "read", lambda d: (w.status, w.etag, {"CacheBehaviors": {"Quantity": len(w.behaviours), "Items": w.behaviours}}))
+    monkeypatch.setattr(measure.edge_, "load", lambda: {"open": w.edge_open, "added": {"fingerprint": "f"}, "done": []})
+
+    def holds(config, state):
+        if w.check not in ("added", "none"):
+            raise measure.Refused(w.check)
+        return w.check
+    monkeypatch.setattr(measure.edge_, "holds", holds)
 
     class Journal:
         def __init__(self, changing=False):
             pass
 
         def load(self):
-            return 4, {"published": {"mode": w.mode, "rev": 1, "address": IP if w.mode == "live" else None}, "open": w.open}
+            return 4, {"published": {"mode": w.mode, "rev": w.rev, "address": IP if w.mode == "live" else None}, "open": w.open,
+                       "done": [{"seq": w.rev, "id": f"/change/C{w.rev}", "claimed": "t1", "closed": "t2", "outcome": "accepted", "confirmed": "insync"}]}
     monkeypatch.setattr(measure.origin_, "World", Journal)
     monkeypatch.setattr(measure.origin_, "run", w.run)
 
@@ -121,11 +130,15 @@ def test_the_baseline_is_taken_before_the_check_and_kept(world, capsys):
     world.check = "added"
     code, out = go(world, capsys, "--baseline")
     assert code == 1 and "the baseline is taken before make edge-check ARGS=--add" in out and len(world.rows()) == 1
+    world.check, world.status = "none", "InProgress"
+    code, out = go(world, capsys, "--baseline")
+    assert code == 1 and "is InProgress, not Deployed" in out and len(world.rows()) == 1
 
 
 @pytest.mark.parametrize("bend, why", [
     (lambda w: w.script.update({2: {"sha256": "d" * 64}}), "does not answer three times alike with 200"),
     (lambda w: w.script.update({1: {"status": 404}}), "does not answer three times alike with 200"),
+    (lambda w: w.script.update({n: {"content_type": "text/html"} for n in (1, 2, 3)}), "does not answer three times alike with 200 and image/png"),
     (lambda w: w.controls.update({"/health": 503}), "a control does not answer 200 today"),
 ])
 def test_a_baseline_that_is_not_steady_is_not_kept(world, capsys, bend, why):
@@ -139,7 +152,7 @@ def test_compare_wants_the_baselines_bytes_and_the_controls_as_before(world, cap
     assert go(world, capsys, "--compare")[0] == 1          # no baseline yet
     based(world, capsys)
     code, out = go(world, capsys, "--compare")
-    assert code == 0 and "answers exactly the baseline's bytes three times, with the check's entries in place" in out
+    assert code == 0 and "answers exactly the baseline's bytes three times, with the check's entries in place and first for the path" in out
     world.script = {len(world.probes) + 2: {"sha256": "d" * 64}}
     code, out = go(world, capsys, "--compare")
     assert code == 1 and "does not answer as in the baseline" in out and "make edge-check ARGS=--remove" in out
@@ -154,17 +167,18 @@ def test_a_park_is_observed_from_before_its_launch_to_after_its_end(world, capsy
     rows = world.rows()
     kinds = [r["kind"] for r in rows]
     assert code == 0 and world.ran == [(("parked", None), None)]
-    launch = kinds.index("launch")
+    launch = kinds.index("command-launched")
     before = [r for r in rows[:launch] if r["kind"] == "probe"]
     assert len(before) == 5 and all(r["class"] == "origin" and r["since_launch"] is None for r in before)     # five answers first
     during = [r for r in rows[launch:kinds.index("command-ended")] if r["kind"] == "probe"]
     assert len(during) >= world.run_takes                                                                    # probing went on while the command ran
     summary = rows[-1]
     # probes 1 to 5 before the launch, 6 to 8 while the command runs, 9 and 10 until viewers see the change, errors from 11
-    assert summary["kind"] == "summary" and summary["command_result"] == 0 and summary["counts"]["origin"] == 10
+    assert summary["kind"] == "summary" and summary["command_result"] == 0 and summary["counts"]["origin"] == 10 and summary["usable"] is True
+    assert summary["mover_receipt"]["id"] == "/change/C2" and summary["tail"]["origin"] == 2 and summary["last_in_a_row"] >= 170 and all("sha256" in r for r in before)
     assert summary["first_after"] == 5.0 and summary["last_before"] == 4.0 and summary["controls_after"] == {"/": 200, "/health": 200, "/_wake/status": 200}
     after_end = [r for r in rows[kinds.index("command-ended"):] if r["kind"] == "probe"]
-    assert len(after_end) >= 180 and "OBSERVED" in out and "the first error at 5.0 s" in out and "the last answer of the app at 4.0 s" in out
+    assert len(after_end) >= 178 and "OBSERVED" in out      # 180 s from the moment the command itself ended and "the first error at 5.0 s" in out and "the last answer of the app at 4.0 s" in out and "NOT USABLE" not in out
 
 
 def test_a_live_proves_the_task_before_any_probe_and_reports_the_first_answer(world, capsys):
@@ -177,8 +191,11 @@ def test_a_live_proves_the_task_before_any_probe_and_reports_the_first_answer(wo
 
 
 @pytest.mark.parametrize("bend, why", [
-    (lambda w: setattr(w, "check", "none"), "does not hold the check as recorded"),
-    (lambda w: setattr(w, "status", "InProgress"), "does not hold the check as recorded"),
+    (lambda w: setattr(w, "check", "none"), "the distribution does not hold the check"),
+    (lambda w: setattr(w, "status", "InProgress"), "is InProgress, not Deployed"),
+    (lambda w: setattr(w, "check", "the distribution holds part of the check"), "holds part of the check"),
+    (lambda w: setattr(w, "edge_open", {"etag": "E2", "attempts": [{}]}), "make edge-check has a change whose outcome is not known"),
+    (lambda w: w.behaviours.insert(0, {"PathPattern": "/assets/*", "TargetOriginId": "testrobin-alb"}), "the first behaviour that matches /assets/icon-32.png is /assets/*"),
     (lambda w: setattr(w, "open", {"seq": 2}), "the mover's journal has an open change"),
     (lambda w: w.controls.update({"/": 500}), "a control does not answer as in the baseline"),
     (lambda w: setattr(w, "mode", "parked"), "the origin name is already parked"),
@@ -188,7 +205,7 @@ def test_nothing_is_launched_unless_the_start_is_as_it_must_be(world, capsys, be
     based(world, capsys)
     bend(world)
     code, out = go(world, capsys, "--park")
-    assert code == 1 and why in out and world.ran == [] and "launch" not in [r["kind"] for r in world.rows()]
+    assert code == 1 and why in out and world.ran == [] and "command-launched" not in [r["kind"] for r in world.rows()]
 
 
 def test_an_unexpected_answer_voids_the_observation_and_the_running_command_is_still_waited_for(world, capsys):
@@ -201,7 +218,7 @@ def test_an_unexpected_answer_voids_the_observation_and_the_running_command_is_s
     def run(env, want, bound=None):
         world.ran.append("started")
         world.release.wait(20)
-        world.mode = want[0]
+        world.mode, world.rev = want[0], world.rev + 1
         return 0
     measure.origin_.run = run
     threading.Timer(0.2, world.release.set).start()               # the command ends after the observation gave up
@@ -224,7 +241,8 @@ def test_a_command_that_fails_is_recorded_and_the_run_says_not_done(world, capsy
         return 1
     measure.origin_.run = failing
     code, out = go(world, capsys, "--park")
-    assert code == 1 and world.rows()[-1]["command_result"] == 1 and "the command ended with 1" in out
+    assert code == 1 and world.rows()[-1]["command_result"] == 1 and world.rows()[-1]["usable"] is False
+    assert "NOT USABLE as a controlled measurement" in out and "the change's command ended with 1" in out
 
 
 @pytest.mark.parametrize("seen, kind", [
@@ -261,3 +279,160 @@ def test_the_wrong_header_check_goes_through_the_certificate_checks_own_rule_and
     assert code == 0 and callable(calls["connect"]) and world.rows()[-1] == {"kind": "wrong-header", "at": world.rows()[-1]["at"], "checked": True}
     text = (ROOT / "deploy" / "aws" / "edge_measure.py").read_text()
     assert 'WRONG = "edge-measure-deliberately-wrong-origin-header-value"' in text and "EDGE_ORIGIN_SECRET" not in text
+
+
+@pytest.mark.parametrize("bend, why", [
+    (lambda w: setattr(w, "check", "none"), "the distribution changed during the observation"),                  # the pair removed after the launch
+    (lambda w: setattr(w, "etag", "E9"), "the distribution changed during the observation"),                     # anybody's update
+    (lambda w: setattr(w, "rev", w.rev + 1), "not parked revision 2"),                                           # another change of the name as well
+    (lambda w: setattr(w, "mode", "live"), "not parked revision 2"),
+])
+def test_an_observation_during_which_something_else_moved_is_kept_and_not_usable(world, capsys, bend, why):
+    """With the pair removed after the launch the controls still answer and the icon comes
+    through the load balancer. The run rechecks the distribution and the journal afterwards."""
+    based(world, capsys)
+    world.lag = 10 ** 6 if "distribution" in why else 2          # with the pair gone the viewer keeps getting the app's bytes
+    world.after_run = lambda: bend(world)
+    code, out = go(world, capsys, "--park")
+    summary = world.rows()[-1]
+    assert code == 1 and summary["kind"] == "summary" and summary["usable"] is False and "NOT USABLE as a controlled measurement" in out and why in out
+
+
+def test_an_observation_that_does_not_end_on_thirty_answers_of_the_new_kind_is_not_usable(world, capsys):
+    based(world, capsys)
+    world.script = {40: {"ended": "process-timeout", "exit": None, "status": None}}     # one failed request early in the tail: recorded, and the end is steady
+    code, out = go(world, capsys, "--park")
+    assert code == 0 and world.rows()[-1]["tail"]["client"] == 1 and world.rows()[-1]["last_client"] is not None
+    w2 = world
+    w2.mode, w2.rev, w2.probes, w2.changed_at, w2.release_at = "live", w2.rev, [], None, None
+    w2.release, w2.applied = threading.Event(), threading.Event()
+    w2.script = {n: {"ended": "process-timeout", "exit": None, "status": None} for n in (170, 185)}   # failures near the end: the end is not steady
+    code, out = go(w2, capsys, "--park")
+    assert code == 1 and "last 30 answers are not all the new kind" in out and w2.rows()[-1]["usable"] is False
+
+
+def test_two_measuring_commands_never_run_at_once(world, capsys):
+    import fcntl
+    measure.RECORD.parent.mkdir(exist_ok=True)
+    with open(measure.RECORD.with_suffix(".lock"), "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        for argv in ("--baseline", "--compare", "--park", "--live", "--wrong-header"):
+            code, out = go(world, capsys, argv)
+            assert code == 1 and "another make edge-measure is running; nothing was started" in out
+        assert go(world, capsys, "--status")[0] == 0               # reading is never locked out
+    assert world.probes == [] and world.ran == []
+
+
+def test_run_ids_are_never_alike(world, capsys):
+    based(world, capsys)
+    go(world, capsys, "--park")
+    world.release, world.applied, world.changed_at, world.release_at = threading.Event(), threading.Event(), None, None
+    go(world, capsys, "--live")
+    runs = {r["run"] for r in world.rows() if r["kind"] == "start"}
+    assert len(runs) == 2 and all(len(r.rsplit("-", 1)[1]) == 8 for r in runs)
+
+
+class Slow:
+    """A TLS socket whose answer arrives one byte per 0.6 s of the fake clock, however long each read may wait."""
+    def __init__(self, clock, data=b"HTTP/1.1 403 Forbidden\r\n\r\n"):
+        self.clock, self.data, self.timeouts, self.sent = clock, list(data), [], b""
+
+    def settimeout(self, seconds):
+        self.timeouts.append(seconds)
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, n):
+        self.clock[0] += 0.6
+        return bytes([self.data.pop(0)]) if self.data else b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def test_the_wrong_header_request_keeps_the_checks_one_deadline_at_every_read():
+    """One byte every 0.6 s with two seconds left ends after the deadline, not after the whole line."""
+    clock = [0.0]
+    tls = Slow(clock)
+
+    class Context:
+        def wrap_socket(self, raw, server_hostname=None):
+            assert server_hostname == "app.testrobin.ai"
+            return tls
+    left = lambda: 2.0 - clock[0]   # noqa: E731
+    with pytest.raises(TimeoutError):
+        measure.wrong_status("18.117.5.9", left, connect=lambda where, timeout: Slow(clock), context=Context())
+    assert clock[0] <= 2.0 + 0.6 and all(0 < t <= 2.0 for t in tls.timeouts) and b"X-TestRobin-Origin: edge-measure-deliberately-wrong" in tls.sent
+    clock[0] = 0.0
+    quick = Slow(clock)
+
+    class Quick(Context):
+        def wrap_socket(self, raw, server_hostname=None):
+            return quick
+    assert measure.wrong_status("18.117.5.9", lambda: 60.0 - clock[0], connect=lambda where, timeout: Slow(clock), context=Quick()) == "403"
+    with pytest.raises(TimeoutError):                              # with nothing left, nothing is started
+        measure.wrong_status("18.117.5.9", lambda: 0.0, connect=lambda where, timeout: pytest.fail("connected after the deadline"), context=Quick())
+
+
+def test_the_probe_itself_one_bounded_curl_per_request_and_one_request_a_second(monkeypatch, tmp_path):
+    """The transport: the real probe() with curl replaced. Baseline's and the controls' requests are paced too."""
+    clock, starts, calls = [100.0], [], []
+    monkeypatch.setattr(measure.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(measure.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(measure, "_last_start", [None])
+
+    def run(args, capture_output=True, text=True, timeout=None):
+        starts.append(clock[0])
+        calls.append((args, timeout))
+        clock[0] += 0.05
+        Path(args[args.index("--output") + 1]).write_bytes(b"png-bytes")
+        Path(args[args.index("--dump-header") + 1]).write_text("HTTP/2 100\r\n\r\nHTTP/2 200\r\nserver: uvicorn\r\nX-Cache: Miss from cloudfront\r\n\r\n")
+
+        class R:
+            returncode, stdout, stderr = 0, json.dumps({"http_code": 200, "content_type": "image/png", "time_total": 0.04}), ""
+        return R
+    monkeypatch.setattr(measure.subprocess, "run", run)
+    seen = [measure.probe(path) for path in (measure.PATH, "/", "/health", "/_wake/status", measure.PATH, measure.PATH)]
+    assert [round(b - a, 6) for a, b in zip(starts, starts[1:])] == [1.0] * 5                   # six requests, a second apart, whatever they ask
+    args, timeout = calls[0]
+    assert args[0] == "/usr/bin/curl" and args[1] == "-q" and timeout == 12.0 and args[-1] == "https://app.testrobin.ai/assets/icon-32.png"
+    for flag, value in (("--max-time", "8.0"), ("--connect-timeout", "4.0"), ("--retry", "0"), ("--max-redirs", "0"), ("--max-filesize", str(1 << 20)), ("--proto", "=https")):
+        assert args[args.index(flag) + 1] == value
+    assert not {"--insecure", "-k", "--location", "-L", "--compressed"} & set(args)
+    assert seen[0]["status"] == 200 and seen[0]["server"] == "uvicorn" and seen[0]["x_cache"] == "Miss from cloudfront" and seen[0]["size"] == 9
+
+    def broken(args, capture_output=True, text=True, timeout=None):
+        class R:
+            returncode, stdout, stderr = 0, "not json", ""
+        return R
+    monkeypatch.setattr(measure.subprocess, "run", broken)
+    assert measure.probe(measure.PATH)["ended"] == "output-failure"
+
+    def hung(args, capture_output=True, text=True, timeout=None):
+        raise measure.subprocess.TimeoutExpired(args, timeout)
+    monkeypatch.setattr(measure.subprocess, "run", hung)
+    bad = measure.probe(measure.PATH)
+    assert bad["ended"] == "process-timeout" and measure.classify(bad, {"content_type": "image/png", "sha256": "x"}) == "client"
+
+
+def test_a_comparison_during_which_the_distribution_changed_is_not_a_comparison(world, capsys):
+    based(world, capsys)
+    real = world.answer
+
+    def answer(path):
+        if len(world.probes) == 2:
+            world.etag = "E3"                                      # somebody's update while the path is being compared
+        return real(path)
+    measure.probe = answer
+    code, out = go(world, capsys, "--compare")
+    assert code == 1 and "the distribution changed while it was compared" in out and "COMPARED" not in out
+    for bend, why in ((lambda: setattr(world, "status", "InProgress"), "is InProgress, not Deployed"),
+                      (lambda: setattr(world, "check", "the distribution holds part of the check: no behaviour for the path"), "holds part of the check")):
+        world.status, world.check = "Deployed", "added"
+        bend()
+        code, out = go(world, capsys, "--compare")                 # in progress, or only a fragment of the check
+        assert code == 1 and why in out and "COMPARED" not in out

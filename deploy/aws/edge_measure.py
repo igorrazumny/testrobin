@@ -13,26 +13,37 @@ what a viewer gets, nothing more is claimed: CloudFront may answer an error from
 a query string is no way around a cache, so none is added and no answer is called "fresh from the origin".
 
 The rules it keeps (the pilot's, the parked measurement plan, sections 13 and 14):
-- One GET a second at most, each one curl process with its own limits, no retry, no redirect, HTTPS only. A probe's
-  row is on disk before the next one starts. An answer is "origin" only as status 200, image/png and exactly the
+- One GET a second at most, for every request this command makes (the path and the controls alike), each one curl
+  process with its own limits, no retry, no redirect, HTTPS only. A probe's row is on disk before the next one starts. An answer is "origin" only as status 200, image/png and exactly the
   baseline's bytes (its SHA-256); "error" only as 502, 503 or 504 from CloudFront; a request that did not complete
   here is "client"; everything else is "unexpected" and makes the observation void.
 - Probes run BEFORE the change and through it: five answers first, which must all be what the starting state gives;
-  then the change is launched on a thread of its own (make origin's own code, unchanged) while the probing goes on;
-  the launch, the command's end and its result are each written with their own time. Nothing is inferred from when a
-  command returned.
-- Before a change: the distribution is Deployed and holds exactly the check's two entries and no other user of the
-  test origin, and the mover's journal has no open change. Otherwise nothing is started.
+  then the change's COMMAND is launched on a thread of its own (make origin's own code, unchanged) while the probing
+  goes on. What is timed here is that command: its launch, and its end as the thread itself noted it. The request to
+  Route 53, its acknowledgment and INSYNC are make origin's own evidence: the summary carries the journal's entry of
+  the change (its id and times) and claims nothing finer.
+- One measuring command at a time: a lock is held from the first reading to the last line, so one observation's
+  window never holds another's change. Other writers (make origin, make edge-check, a deploy) are not excluded by it:
+  the window is attended and frozen, and the run checks afterwards that nothing else moved.
+- Before a change: the distribution is Deployed, its record has no open change, it holds exactly the check's two
+  entries and no other user of the test origin, and the check's behaviour is the first one that matches the path (an
+  earlier pattern would send it elsewhere); the mover's journal has no open change. Otherwise nothing is started. The
+  same is read again after the observation, with the distribution's ETag and the journal's revision: an observation
+  during which any of it moved, whose own change is not the journal's next revision, or whose last thirty answers
+  are not all the new kind, is kept and marked NOT USABLE.
 - The controls (the login page, /health, /_wake/status) are asked before and after each observation and must answer
   as in the baseline: they go through the load balancer and must not notice anything.
 - The record is a file of whole lines under ~/.testrobin/; it holds no secret (the origin header is never used here
   except in --wrong-header, which sends a fixed WRONG value).
 Standard library only; it calls curl and, through make origin's and make edge-check's code, the aws command.
 """
+import fcntl
+import fnmatch
 import hashlib
 import importlib.util
 import json
 import os
+import secrets
 import socket
 import ssl
 import subprocess
@@ -61,7 +72,9 @@ PATH = edge_.PATH
 CONTROLS = ("/", "/health", "/_wake/status")
 MAX_TIME, CONNECT, PROCESS, BODY_LIMIT = 8.0, 4.0, 12.0, 1 << 20
 PRIME, TAIL = 5, {"parked": 180.0, "live": 120.0}       # answers before the change; seconds observed after the command ended
-LIMIT = 900.0                                           # one observation never runs longer than this
+LIMIT = 900.0                                           # the observing never goes on longer than this (the change's command is still waited for)
+SETTLED = 30                                            # the last answers of an observation that must all be the new kind, in a row
+SPACING = 1.0                                           # seconds between the starts of any two requests this command makes
 WRONG = "edge-measure-deliberately-wrong-origin-header-value"
 RECORD = Path.home() / ".testrobin" / "edge-measure.jsonl"
 USAGE = "usage: edge_measure.py --baseline | --compare | --park | --live | --wrong-header | --status   (make edge-measure ARGS=...)"
@@ -71,8 +84,21 @@ def say(text):
     print(text, flush=True)
 
 
+_last_start = [None]
+
+
+def pace():
+    """Wait until SPACING after the last request's start; the one rate for everything this command asks."""
+    if _last_start[0] is not None:
+        wait = _last_start[0] + SPACING - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+    _last_start[0] = time.monotonic()
+
+
 def probe(path):
     """One GET of BASE + path as one curl process: what it showed, with this host's times. Nothing is retried."""
+    pace()
     seen = {"path": path, "wall_start": time.time(), "mono_start": time.monotonic(), "ended": "exit", "exit": None, "status": None,
             "content_type": None, "server": None, "x_cache": None, "sha256": None, "size": None, "time_total": None}
     with tempfile.TemporaryDirectory() as folder:
@@ -159,15 +185,51 @@ def controls(baseline=None):
     return now
 
 
+def phase():
+    """What the distribution is for the check, as one coherent reading: ("absent" | "present", ETag). Refused unless it
+    is Deployed, its record has no open change, and it is exactly one of the two: nothing of the check at all, or the
+    recorded pair with the check's behaviour as the FIRST behaviour that matches the path."""
+    status, etag, config = edge_.read(edge_.find())
+    state = edge_.load()
+    if status != "Deployed":
+        raise Refused(f"the distribution is {status}, not Deployed; nothing was started")
+    if state.get("open"):
+        raise Refused("make edge-check has a change whose outcome is not known (make edge-check ARGS=--status); nothing was started")
+    if edge_.holds(config, state) == "none":
+        return "absent", etag
+    first = next((b for b in config["CacheBehaviors"].get("Items") or [] if fnmatch.fnmatchcase(PATH, str(b.get("PathPattern", "")))), None)
+    if first is None or first.get("PathPattern") != PATH or first.get("TargetOriginId") != edge_.CHECK_ID:
+        raise Refused(f"the check's entries are there, and the first behaviour that matches {PATH} is "
+                      f"{first.get('PathPattern') if first else 'none'}: the path does not go to the test origin; nothing was started")
+    return "present", etag
+
+
+def journal():
+    """The mover's published state, with no open change; Refused otherwise."""
+    found = origin_.World().load()[1] or {}
+    if found.get("open") or not found.get("published"):
+        raise Refused("the mover's journal has an open change or no published state: run make origin ARGS=--status; nothing was started")
+    return found
+
+
+def confined():
+    """Before an observation: (the distribution's ETag, the mover's journal). The check is there and first for the path,
+    nothing is open at the edge or in the journal."""
+    there, etag = phase()
+    if there != "present":
+        raise Refused("the distribution does not hold the check: make edge-check ARGS=--add first; nothing was started")
+    return etag, journal()
+
+
 def baseline():
-    status, _, config = edge_.read(edge_.find())
-    if edge_.found(config) != (None, None, []):
-        raise Refused("the distribution already holds something of the check: the baseline is taken before make edge-check ARGS=--add")
+    if phase()[0] != "absent":
+        raise Refused("the distribution already holds the check: the baseline is taken before make edge-check ARGS=--add")
     seen = [probe(PATH) for _ in range(3)]
     first = seen[0]
     if not all(s["ended"] == "exit" and s["exit"] == 0 and s["status"] == 200 and s["sha256"] == first["sha256"]
-               and s["content_type"] == first["content_type"] for s in seen) or not first["sha256"]:
-        raise Refused(f"the path {PATH} does not answer three times alike with 200: {[(s['status'], s['ended'], s['exit']) for s in seen]}")
+               and s["content_type"] == "image/png" for s in seen) or not first["sha256"]:
+        raise Refused(f"the path {PATH} does not answer three times alike with 200 and image/png: "
+                      f"{[(s['status'], s['content_type'], s['ended'], s['exit']) for s in seen]}")
     row = {"kind": "baseline", "at": time.time(), "path": PATH, "status": 200, "content_type": first["content_type"], "sha256": first["sha256"],
            "size": first["size"], "controls": controls()}
     if not all(v == 200 for v in row["controls"].values()):
@@ -178,62 +240,54 @@ def baseline():
     return 0
 
 
-def confined():
-    """The distribution is Deployed and holds exactly the check's two entries; the mover's journal has no open change.
-    Returns the journal's published state."""
-    status, _, config = edge_.read(edge_.find())
-    state = edge_.load()
-    if status != "Deployed" or edge_.holds(config, state) != "added":
-        raise Refused(f"the distribution is {status} and does not hold the check as recorded: run make edge-check ARGS=--status; nothing was started")
-    journal = origin_.World().load()[1] or {}
-    if journal.get("open") or not journal.get("published"):
-        raise Refused("the mover's journal has an open change or no published state: run make origin ARGS=--status; nothing was started")
-    return journal["published"]
-
-
 def compare():
     base = baseline_of(rows())
-    status, _, config = edge_.read(edge_.find())
-    there = edge_.found(config) != (None, None, [])
+    there, etag = phase()
     seen = [probe(PATH) for _ in range(3)]
     kinds = [classify(s, base) for s in seen]
-    write({"kind": "compare", "at": time.time(), "check_there": there, "status": status, "classes": kinds, "controls": controls(base)})
+    after = phase()
+    write({"kind": "compare", "at": time.time(), "phase": there, "etag": etag, "phase_after": list(after), "classes": kinds, "controls": controls(base)})
+    if after != (there, etag):
+        raise Refused("the distribution changed while it was compared; run this again")
     if kinds != ["origin"] * 3:
         raise Refused(f"the path does not answer as in the baseline ({kinds}; {[(s['status'], s['size']) for s in seen]}); "
-                      + ("make edge-check ARGS=--remove" if there else "look before going on"))
-    say(f"COMPARED: {PATH} answers exactly the baseline's bytes three times, with the check's entries {'in place' if there else 'not there'} "
-        f"(distribution {status}); the controls answer as in the baseline")
+                      + ("make edge-check ARGS=--remove" if there == "present" else "look before going on"))
+    say(f"COMPARED: {PATH} answers exactly the baseline's bytes three times, with the check's entries "
+        f"{'in place and first for the path' if there == 'present' else 'not there'} (the distribution is Deployed, ETag {etag}); the controls answer as in the baseline")
     return 0
 
 
 def observe(want):
     """One change of the origin name, observed from before it to after it. Returns the summary row."""
-    record = rows()
-    base = baseline_of(record)
-    published = confined()
+    base = baseline_of(rows())
+    etag, before = confined()
+    published = before["published"]
     start, after = ("origin", "error") if want == "parked" else ("error", "origin")
     if published["mode"] == want:
         raise Refused(f"the origin name is already {want}: nothing to observe")
     bound = origin_.proved() if want == "live" else None        # as make origin ARGS=--live: the task is proved before anything
     controls(base)
-    run = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{want}"
-    write({"kind": "start", "run": run, "want": want, "at": time.time(), "published_before": {k: published[k] for k in ("mode", "rev")}})
-    began, launched, worker, box, counts, n, tail_ends = time.monotonic(), None, None, [], {}, 0, None
+    run = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{want}-{secrets.token_hex(4)}"
+    write({"kind": "start", "run": run, "want": want, "at": time.time(), "etag": etag, "published_before": {k: published[k] for k in ("mode", "rev")}})
+    began, launched, worker, box, counts, n, tail_ends, tail, streak = time.monotonic(), None, None, [], {}, 0, None, {}, 0
     marks = {"first_after": None, "last_before": None, "last_client": None}
 
     def void(why, text):
         write({"kind": "void", "run": run, "at": time.time(), "why": why})
         return Refused(text)
+
+    def work(env):
+        result = _change(env, want, bound)
+        box.append({"result": result, "at": time.time(), "mono": time.monotonic()})     # the end as the command's own thread saw it
     try:
         while True:
-            tick = time.monotonic()
             seen = probe(PATH)
             kind = classify(seen, base)
             n += 1
             counts[kind] = counts.get(kind, 0) + 1
             since = None if launched is None else seen["mono_start"] - launched
             write({"kind": "probe", "run": run, "n": n, "class": kind, "since_launch": since,
-                   **{k: seen[k] for k in ("wall_start", "wall_end", "status", "size", "server", "x_cache", "ended", "exit", "time_total")}})
+                   **{k: seen[k] for k in ("wall_start", "wall_end", "status", "content_type", "sha256", "size", "server", "x_cache", "ended", "exit", "time_total")}})
             if kind == "unexpected":
                 raise void(f"an unexpected answer: {seen['status']}, {seen['size']} bytes",
                            f"VOID: probe {n} got an answer that is neither the baseline's nor CloudFront's error ({seen['status']}); the change "
@@ -244,8 +298,8 @@ def observe(want):
                 if n >= PRIME:
                     env = origin_.World(changing=True)
                     launched = time.monotonic()
-                    write({"kind": "launch", "run": run, "at": time.time(), "want": want})
-                    worker = threading.Thread(target=lambda: box.append(_change(env, want, bound)))
+                    write({"kind": "command-launched", "run": run, "at": time.time(), "want": want})
+                    worker = threading.Thread(target=work, args=(env,))
                     worker.start()
             else:
                 if kind == after and marks["first_after"] is None:
@@ -254,22 +308,45 @@ def observe(want):
                     marks["last_before"] = since
                 if kind == "client":
                     marks["last_client"] = since
+                streak = streak + 1 if kind == after else 0
                 if box and tail_ends is None:
-                    tail_ends = time.monotonic() + TAIL[want]
-                    write({"kind": "command-ended", "run": run, "at": time.time(), "since_launch": time.monotonic() - launched, "result": box[0]})
+                    tail_ends = box[0]["mono"] + TAIL[want]
+                    write({"kind": "command-ended", "run": run, "at": box[0]["at"], "noticed_at": time.time(), "since_launch": box[0]["mono"] - launched,
+                           "result": box[0]["result"]})
+                elif tail_ends is not None:
+                    tail[kind] = tail.get(kind, 0) + 1
                 if tail_ends is not None and time.monotonic() >= tail_ends:
                     break
             if time.monotonic() - began >= LIMIT:
-                raise void(f"not over after {LIMIT:.0f} s", f"the observation did not end within {LIMIT:.0f} s; the change's own state: make origin ARGS=--status")
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - tick)))
+                raise void(f"the observing was not over after {LIMIT:.0f} s", f"the observing did not end within {LIMIT:.0f} s (the change's command is "
+                           "still waited for); the change's own state: make origin ARGS=--status")
     finally:
         # The change's command is never cut off by this observation, whatever ended the observing: it is waited for, so
-        # that its journal and its receipt are as make origin itself would leave them.
+        # that its journal and its receipt are as make origin itself would leave them. Its end is recorded also after a void.
         if worker is not None:
             worker.join()
             if tail_ends is None:
-                write({"kind": "command-ended", "run": run, "at": time.time(), "since_launch": time.monotonic() - launched, "result": box[0] if box else None})
-    summary = {"kind": "summary", "run": run, "want": want, "at": time.time(), "probes": n, "counts": counts, "command_result": box[0], **marks,
+                done = box[0] if box else {"result": None, "at": time.time(), "mono": time.monotonic()}
+                write({"kind": "command-ended", "run": run, "at": done["at"], "noticed_at": time.time(), "since_launch": done["mono"] - launched, "result": done["result"]})
+    why = []                                              # what makes this observation not usable as a controlled measurement
+    try:
+        if phase() != ("present", etag):
+            why.append("the distribution changed during the observation")
+        now = journal()
+        last = (now.get("done") or [{}])[-1]
+        if (now["published"]["mode"], now["published"]["rev"]) != (want, published["rev"] + 1):
+            why.append(f"the mover's journal is at {now['published']['mode']} revision {now['published']['rev']}, not {want} revision {published['rev'] + 1}: "
+                       "the change did not happen, or something else changed the name as well")
+        receipt = {k: last.get(k) for k in ("seq", "id", "claimed", "closed", "outcome", "confirmed")}
+    except Refused as stop:
+        why.append(str(stop))
+        receipt = None
+    if box[0]["result"] != 0:
+        why.append(f"the change's command ended with {box[0]['result']!r}")
+    if streak < SETTLED:                                  # the old kind going on for a while after the command's end is the tail being measured
+        why.append(f"the observation's last {SETTLED} answers are not all the new kind (only the last {streak} are; after the command's end: {tail})")
+    summary = {"kind": "summary", "run": run, "want": want, "at": time.time(), "probes": n, "counts": counts, "tail": tail, "command_result": box[0]["result"],
+               "command_seconds": box[0]["mono"] - launched, "mover_receipt": receipt, "usable": not why, "why_not": why, "last_in_a_row": streak, **marks,
                "controls_after": controls(base)}
     write(summary)
     return summary
@@ -285,10 +362,37 @@ def _change(env, want, bound):
 
 def change(want):
     s = observe(want)
-    say(f"OBSERVED ({s['run']}): {s['probes']} probes, {s['counts']}; the command ended with {s['command_result']!r}. "
-        f"After the launch: the first {'error' if want == 'parked' else 'answer of the app'} at {s['first_after']} s, "
-        f"the last {'answer of the app' if want == 'parked' else 'error'} at {s['last_before']} s. The controls answer as in the baseline")
-    return 0 if s["command_result"] == 0 else 1
+    new, old = ("error", "answer of the app") if want == "parked" else ("answer of the app", "error")
+    say(f"OBSERVED ({s['run']}): {s['probes']} probes, {s['counts']}; the command (make origin) took {s['command_seconds']:.1f} s and ended with "
+        f"{s['command_result']!r}; its change in the journal: {s['mover_receipt']}. Counted from the command's launch, not from Route 53's "
+        f"request: the first {new} at {s['first_after']} s, the last {old} at {s['last_before']} s. After the command's end: {s['tail']}; the last "
+        f"{s['last_in_a_row']} answers were all the new kind. "
+        "The controls answer as in the baseline")
+    if not s["usable"]:
+        say("NOT USABLE as a controlled measurement: " + "; ".join(s["why_not"]))
+    return 0 if s["usable"] else 1
+
+
+def wrong_status(address, left, connect=socket.create_connection, context=None):
+    """The status of one GET with a WRONG origin header, on the TLS port. Every blocking step gets no more than what is
+    left of the check's one deadline, asked again before each of them, each read included; with none left nothing more
+    is started."""
+    def budget():
+        seconds = left()
+        if seconds <= 0:
+            raise TimeoutError("the check's deadline has passed")
+        return min(10.0, seconds)
+    context = context or ssl.create_default_context()
+    with connect((address, served_.PORT), timeout=budget()) as raw:
+        raw.settimeout(budget())
+        with context.wrap_socket(raw, server_hostname=served_.NAME) as tls:
+            tls.settimeout(budget())
+            tls.sendall(f"GET /health HTTP/1.1\r\nHost: {served_.NAME}\r\nX-TestRobin-Origin: {WRONG}\r\nConnection: close\r\n\r\n".encode("ascii"))
+
+            def read(n):
+                tls.settimeout(budget())
+                return tls.recv(n)
+            return served_.status_line(read)
 
 
 def wrong_header():
@@ -296,11 +400,7 @@ def wrong_header():
     and safeguards. The check's own request (no header) and this one must both be answered 403."""
     def connect(address, left):
         got, end, without = served_.served(address, left)
-        with socket.create_connection((address, served_.PORT), timeout=min(10.0, max(0.1, left()))) as raw:
-            with ssl.create_default_context().wrap_socket(raw, server_hostname=served_.NAME) as tls:
-                tls.settimeout(min(10.0, max(0.1, left())))
-                tls.sendall(f"GET /health HTTP/1.1\r\nHost: {served_.NAME}\r\nX-TestRobin-Origin: {WRONG}\r\nConnection: close\r\n\r\n".encode("ascii"))
-                wrong = served_.status_line(tls.recv)
+        wrong = wrong_status(address, left)
         say(f"without the origin header: {without}; with a WRONG origin header: {wrong}")
         return got, end, without if wrong == "403" else f"{wrong} with a wrong origin header"
     code = served_.check(connect=connect)
@@ -324,7 +424,15 @@ def main(argv):
         print(USAGE, file=sys.stderr)
         return 1
     try:
-        return names[argv[0]]()
+        if argv[0] == "--status":
+            return status()
+        RECORD.parent.mkdir(mode=0o700, exist_ok=True)
+        with open(RECORD.with_suffix(".lock"), "a") as lock:      # held from the first reading to the last line
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise Refused("another make edge-measure is running; nothing was started") from None
+            return names[argv[0]]()
     except (Refused, origin_.Unreadable) as stop:
         say(f"NOT DONE: {stop}")
         return 1
