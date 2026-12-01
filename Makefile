@@ -117,6 +117,12 @@ setup-cert:
 setup-origin-name:
 	python3 -I deploy/aws/setup_origin_name.py $(ARGS)
 
+# REQ-594 clause 6 (the step 6 plan, part 1): the origin door, the one rule that lets
+# CloudFront's origin-facing addresses reach the task on 8443. It only creates, and refuses anything else on that port.
+# Nothing users reach changes. ARGS=--status reads only; the way back: ARGS=--remove (refused while the edge uses the door).
+setup-origin-door:
+	python3 -I deploy/aws/setup_origin_door.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
