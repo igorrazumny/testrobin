@@ -60,22 +60,38 @@ aws_ = _load("cutover_barrier", HERE / "cutover_barrier.py")
 fixture_ = _load("edge_fixture", HERE / "edge_fixture" / "fixture.py")
 shape_ = _load("edge_fixture_shape", HERE / "edge_fixture_shape.py")     # what each resource must look like, exactly
 Refused, REGION = aws_.Refused, aws_.REGION
-CACHING_DISABLED, PAGE_PATH, RIGHTS = shape_.CACHING_DISABLED, shape_.PAGE_PATH, shape_.RIGHTS
-policy, intended, differs, right = shape_.policy, shape_.intended, shape_.differs, shape_.right
+CACHING_DISABLED, PAGE_PATH, TRUST, RIGHTS = shape_.CACHING_DISABLED, shape_.PAGE_PATH, shape_.TRUST, shape_.RIGHTS
+policy, function_wrong, intended, differs, right = shape_.policy, shape_.function_wrong, shape_.intended, shape_.differs, shape_.right
 PAGE = HERE / "waking-page" / "index.html"
 STATE = Path.home() / ".testrobin" / "edge-fixture.json"
 DENIED = ("dynamodb:GetItem", "dynamodb:PutItem", "ecs:UpdateService", "route53:ChangeResourceRecordSets", "ssm:GetParameter",
           "lambda:InvokeFunction", "cloudfront:UpdateDistribution", "s3:GetObject", "iam:PassRole", "logs:CreateLogGroup")
+UNSURE = ("InternalFailure", "InternalError", "InternalServerError", "ServiceException", "ServiceUnavailable", "ServiceUnavailableException",
+          "Throttling", "ThrottlingException", "TooManyRequestsException", "RequestTimeout", "RequestTimeoutException", "RequestExpired")
+ATTEST_AFTER = 900.0                                # seconds after a request was sent before an operator may attest it cannot arrive
 ROLE_TRIES, PAUSE, DEPLOY_SECONDS, DEPLOY_PAUSE = 12, 5.0, 1200.0, 15.0
-USAGE = "usage: edge_fixture_run.py --create | --status | --remove   (make edge-fixture ARGS=...)"
+USAGE = 'usage: edge_fixture_run.py --create | --status | --remove | --attest N   (make edge-fixture ARGS=...)'
 
 
 def say(text):
     print(text, flush=True)
 
 
-def code_of(err, operation):
-    return aws_.code_of(err, operation)
+def stamp():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# Every aws call of this command is one attempt: the CLI's own retries are switched off for the whole process, reads
+# included. And every call, reads and changes alike, goes through ONE function, aws_.aws: a test that replaces that one
+# function has replaced all of them. (On 2026-12-01 a separate path for changes, which an older test's stand-in did not
+# know, let ten real CreateRole requests through.)
+os.environ["AWS_MAX_ATTEMPTS"] = "1"
+os.environ["AWS_RETRY_MODE"] = "standard"
+
+
+def once(*args):
+    """One aws call as exactly one request: (exit status, out, err)."""
+    return aws_.aws(*args, "--output", "json")
 
 
 def read(operation, missing, *args):
@@ -90,19 +106,8 @@ def read(operation, missing, *args):
         if isinstance(answer, dict):
             return answer
         raise Refused(f"{operation}: the answer is not a JSON object")
-    if code_of(err, operation) in missing:
+    if aws_.code_of(err, operation) in missing:
         return None
-    raise Refused(f"{operation} failed ({aws_.first_line(err)})")
-
-
-def call(operation, accept, *args):
-    """One change: "done", or one of `accept` (the service's codes that mean it is already so). Anything else raises."""
-    rc, out, err = aws_.aws(*args, "--output", "json")
-    if rc == 0:
-        return "done", out
-    code = code_of(err, operation)
-    if code in accept:
-        return code, ""
     raise Refused(f"{operation} failed ({aws_.first_line(err)})")
 
 
@@ -113,7 +118,7 @@ def load():
         return None
     except (OSError, ValueError):
         raise Refused(f"the run's record {STATE} cannot be read; nothing was changed") from None
-    if not isinstance(state, dict) or not isinstance(state.get("resources"), dict) or not isinstance(state.get("run"), str):
+    if not isinstance(state, dict) or not isinstance(state.get("resources"), dict) or not isinstance(state.get("ops"), list) or not isinstance(state.get("run"), str):
         raise Refused(f"the run's record {STATE} is not this command's; nothing was changed")
     return state
 
@@ -125,10 +130,36 @@ def save(state):
     os.replace(part, STATE)
 
 
-def note(state, key, **facts):
-    """Write a resource's facts into the record before going on."""
-    state["resources"][key] = {**state["resources"].get(key, {}), **facts}
+def send(state, kind, resource, operation, *args):
+    """One journalled request: its entry is saved before it goes out and its outcome after. Returns the entry:
+    outcome "done" (with `out`), "refused" (the service's own code for this operation) or "unknown"."""
+    op = {"seq": len(state["ops"]) + 1, "kind": kind, "resource": resource, "operation": operation, "at": stamp(), "epoch": time.time(), "outcome": "sending"}
+    state["ops"].append(op)
     save(state)
+    rc, out, err = once(*args)
+    code = aws_.code_of(err, operation) if rc != 0 else None
+    op["outcome"] = "done" if rc == 0 else "refused" if code and code not in UNSURE else "unknown"
+    op["detail"] = None if rc == 0 else code or aws_.first_line(err)
+    save(state)
+    return dict(op, out=out)
+
+
+def open_ops(state, resource=None, kind=None):
+    """The requests whose outcome is not known and that nothing has settled yet."""
+    return [o for o in state["ops"] if o["outcome"] in ("sending", "unknown") and not o.get("settled")
+            and resource in (None, o["resource"]) and kind in (None, o["kind"])]
+
+
+def settle(state, resource, kind, how):
+    for op in open_ops(state, resource, kind):
+        op["settled"] = how
+    save(state)
+
+
+def made_by_us(state, resource):
+    """Whether the record holds a create request for the resource: the evidence without which a thing found under the
+    run's name is not the run's."""
+    return any(o["resource"] == resource and o["kind"] == "create" for o in state["ops"])
 
 
 def names(run):
@@ -137,40 +168,66 @@ def names(run):
 
 
 def package():
-    """(zip bytes, facts) of the function's code: the reviewed page, neutered, and the fixture's own file."""
     try:
         return fixture_.package(PAGE.read_bytes(), (HERE / "edge_fixture" / "fixture.py").read_bytes())
     except ValueError as stop:
         raise Refused(str(stop)) from None
 
 
-def account():
+def bound(state):
+    """The record's account and region are the caller's, or nothing is changed."""
     found = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
     if not isinstance(found, str) or not found.isdigit() or len(found) != 12:
         raise Refused("the account did not read as twelve digits")
+    if state is not None and (state.get("account"), state.get("region")) != (found, REGION):
+        raise Refused(f"the run's record is of account {state.get('account')} in {state.get('region')}, and this caller is {found} in {REGION}; nothing was changed")
     return found
 
 
+def want(state, resource, absent, operation, *args):
+    """Make a named thing exist: with an unknown create open, or with none, the create is sent (a name is made only
+    once: a second request for it is refused by the service, which is evidence that it is there). Never called for a
+    thing that reads as present without this run's create."""
+    if absent:
+        op = send(state, "create", resource, operation, *args)
+        if op["outcome"] == "refused" and op["detail"] not in ("EntityAlreadyExists", "ResourceConflictException", "ResourceAlreadyExistsException",
+                                                              "OriginAccessControlAlreadyExists", "DistributionAlreadyExists"):
+            raise Refused(f"{operation} was refused ({op['detail']}); nothing further was changed")
+        return op
+    return None
+
+
 def ensure_role(state, n, acct):
-    trust = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
-    note(state, "role", name=n["name"])
-    if read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) is None:
-        call("CreateRole", ("EntityAlreadyExists",), "iam", "create-role", "--role-name", n["name"], "--assume-role-policy-document", json.dumps(trust),
-             "--description", n["comment"])
+    got = read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"])
+    if got is not None and not made_by_us(state, "role"):
+        raise Refused(f"a role named {n['name']} exists and this run's record holds no request that made it: it is not the run's; nothing was changed")
+    want(state, "role", got is None, "CreateRole", "iam", "create-role", "--role-name", n["name"], "--assume-role-policy-document", json.dumps(TRUST), "--description", n["comment"])
+    role = (read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) or {}).get("Role")
+    if role is None:
+        raise Refused("the role is not there after its create (its outcome is in the record); run this again")
+    known = state["resources"].get("role", {}).get("id")
+    if role.get("AssumeRolePolicyDocument") != TRUST or role.get("Description") != n["comment"] or (known and role.get("RoleId") != known):
+        raise Refused("the role under the run's name is not the one this run made (its trust, its description or its id differ); nothing was changed")
+    state["resources"]["role"] = {"name": n["name"], "id": role["RoleId"], "arn": role["Arn"]}
+    settle(state, "role", "create", "found with this run's trust and description")
     wanted = policy(n, acct)
-    call("PutRolePolicy", (), "iam", "put-role-policy", "--role-name", n["name"], "--policy-name", n["name"], "--policy-document", json.dumps(wanted))
-    role = read("GetRole", (), "iam", "get-role", "--role-name", n["name"])["Role"]
-    got = read("GetRolePolicy", (), "iam", "get-role-policy", "--role-name", n["name"], "--policy-name", n["name"]).get("PolicyDocument")
     listed = read("ListRolePolicies", (), "iam", "list-role-policies", "--role-name", n["name"]).get("PolicyNames")
     attached = read("ListAttachedRolePolicies", (), "iam", "list-attached-role-policies", "--role-name", n["name"]).get("AttachedPolicies")
-    if got != wanted or listed != [n["name"]] or attached != [] or role.get("AssumeRolePolicyDocument") != trust:
-        raise Refused("the role does not read back as made: its trust, its one inline policy and no attached policy")
+    if attached != [] or listed not in ([], [n["name"]]):
+        raise Refused("the role holds a policy this run did not put there; nothing was changed")
+    if listed == []:                                   # written only onto the verified role, and only when it has none
+        op = send(state, "create", "role-policy", "PutRolePolicy", "iam", "put-role-policy", "--role-name", n["name"], "--policy-name", n["name"], "--policy-document", json.dumps(wanted))
+        if op["outcome"] == "refused":
+            raise Refused(f"PutRolePolicy was refused ({op['detail']})")
+    got = read("GetRolePolicy", ("NoSuchEntity",), "iam", "get-role-policy", "--role-name", n["name"], "--policy-name", n["name"])
+    if got is None or got.get("PolicyDocument") != wanted:
+        raise Refused("the role's policy is not the one this run writes (it is not repaired); run --status")
+    settle(state, "role-policy", "create", "read back as written")
     for _ in range(ROLE_TRIES):                        # IAM's simulator can lag behind a role that was just made
         answer = read("SimulatePrincipalPolicy", ("NoSuchEntity",), "iam", "simulate-principal-policy", "--policy-source-arn", role["Arn"],
                       "--action-names", *DENIED, "--resource-arns", "*")
         results = {r.get("EvalActionName"): r.get("EvalDecision") for r in (answer or {}).get("EvaluationResults") or []}
         if set(results) == set(DENIED) and all(d == "implicitDeny" for d in results.values()):
-            note(state, "role", arn=role["Arn"], proved=True)
             return role["Arn"]
         if answer is not None and set(results) == set(DENIED):
             raise Refused(f"the role is NOT limited to its own log: {sorted(a for a, d in results.items() if d != 'implicitDeny')}")
@@ -178,10 +235,29 @@ def ensure_role(state, n, acct):
     raise Refused("IAM's simulator did not answer for the new role; run this again")
 
 
+def log_group(n):
+    groups = aws_.asked("the log groups", "logs", "describe-log-groups", "--log-group-name-prefix", n["log"]).get("logGroups")
+    if not isinstance(groups, list):
+        raise Refused("the log groups did not read as a list")
+    found = [g for g in groups if isinstance(g, dict) and g.get("logGroupName") == n["log"]]
+    return found[0] if found else None
+
+
 def ensure_log(state, n):
-    note(state, "log", name=n["log"])
-    call("CreateLogGroup", ("ResourceAlreadyExistsException",), "logs", "create-log-group", "--log-group-name", n["log"])
-    call("PutRetentionPolicy", (), "logs", "put-retention-policy", "--log-group-name", n["log"], "--retention-in-days", "7")
+    got = log_group(n)
+    if got is not None and not made_by_us(state, "log"):
+        raise Refused(f"a log group named {n['log']} exists and this run's record holds no request that made it; nothing was changed")
+    want(state, "log", got is None, "CreateLogGroup", "logs", "create-log-group", "--log-group-name", n["log"])
+    got = log_group(n)
+    known = state["resources"].get("log", {}).get("created")
+    if got is None or (known and got.get("creationTime") != known):
+        raise Refused("the log group is not there after its create, or is another one than this run's; run this again")
+    state["resources"]["log"] = {"name": n["log"], "created": got.get("creationTime")}
+    settle(state, "log", "create", "found")
+    if got.get("retentionInDays") != 7:
+        op = send(state, "update", "log", "PutRetentionPolicy", "logs", "put-retention-policy", "--log-group-name", n["log"], "--retention-in-days", "7")
+        if op["outcome"] != "done":
+            raise Refused(f"the log group's retention was not set ({op['outcome']}: {op['detail']}); run this again")
 
 
 def function_facts(n):
@@ -190,23 +266,23 @@ def function_facts(n):
 
 def ensure_function(state, n, role, zipped, facts):
     digest = base64.b64encode(hashlib.sha256(zipped).digest()).decode()
-    note(state, "function", name=n["name"], code_sha256=digest, package=facts)
-    if function_facts(n) is None:
+    got = function_facts(n)
+    if got is not None and not made_by_us(state, "function"):
+        raise Refused(f"a function named {n['name']} exists and this run's record holds no request that made it; nothing was changed")
+    if got is None:
         folder = tempfile.mkdtemp(prefix="edge-fixture-")
         try:
             path = Path(folder) / "fixture.zip"
             path.write_bytes(zipped)
-            for attempt in range(ROLE_TRIES):          # a role that was just made cannot be assumed for some seconds
-                rc, _, err = aws_.aws("lambda", "create-function", "--function-name", n["name"], "--runtime", "python3.13", "--handler", "fixture.handler",
-                                      "--role", role, "--timeout", "10", "--memory-size", "128", "--architectures", "arm64",
-                                      "--environment", json.dumps({"Variables": {"FIXTURE_RUN": state["run"]}}), "--zip-file", f"fileb://{path}", "--output", "json")
-                if rc == 0 or code_of(err, "CreateFunction") == "ResourceConflictException":
+            for _ in range(ROLE_TRIES):                # a role that was just made cannot be assumed for some seconds
+                op = send(state, "create", "function", "CreateFunction", "lambda", "create-function", "--function-name", n["name"], "--runtime", "python3.13",
+                          "--handler", "fixture.handler", "--role", role, "--timeout", "10", "--memory-size", "128", "--architectures", "arm64",
+                          "--environment", json.dumps({"Variables": {"FIXTURE_RUN": state["run"]}}), "--zip-file", f"fileb://{path}")
+                if op["outcome"] != "refused" or op["detail"] != "InvalidParameterValueException":
                     break
-                if "cannot be assumed" not in err:
-                    raise Refused(f"CreateFunction failed ({aws_.first_line(err)})")
-                time.sleep(PAUSE)
-            else:
-                raise Refused("the function could not be created: its role could still not be assumed; run this again")
+                time.sleep(PAUSE)                      # that refusal made nothing; the next request is a new one
+            if op["outcome"] == "refused" and op["detail"] != "ResourceConflictException":
+                raise Refused(f"CreateFunction was refused ({op['detail']}); run this again")
         finally:
             shutil.rmtree(folder, ignore_errors=True)
     for _ in range(ROLE_TRIES):
@@ -215,50 +291,62 @@ def ensure_function(state, n, role, zipped, facts):
             break
         time.sleep(PAUSE)
     else:
-        raise Refused("the function did not become active; run this again")
-    if (got.get("CodeSha256") != digest or (got.get("Environment") or {}).get("Variables") != {"FIXTURE_RUN": state["run"]} or got.get("Role") != role
-            or got.get("Handler") != "fixture.handler" or got.get("Runtime") != "python3.13"):
-        raise Refused("the function is not the one this run packaged (its code hash, run id, role, handler or runtime differ); nothing is updated here")
-    note(state, "function", arn=got["FunctionArn"], verified=True)
+        raise Refused("the function is not there and active after its create (its outcome is in the record); run this again")
+    wrong = function_wrong(got, state["run"], digest, role)
+    if wrong:
+        raise Refused("the function is not the one this run packaged and made (" + ", ".join(wrong) + "); nothing is updated or repaired")
+    # Its identity is its ARN with this run's code and run id. (Its revision id is not used: the service may renew that
+    # when a permission is added, and an identity that drifts by itself would block the run's own removal.)
+    state["resources"]["function"] = {"name": n["name"], "arn": got["FunctionArn"], "code_sha256": digest, "last_modified": got.get("LastModified"), "package": facts}
+    settle(state, "function", "create", "found with this run's code and run id")
     return got["FunctionArn"]
 
 
+def url_facts(n):
+    return read("GetFunctionUrlConfig", ("ResourceNotFoundException",), "lambda", "get-function-url-config", "--function-name", n["name"])
+
+
 def ensure_url(state, n):
-    note(state, "url", function=n["name"])
-    got = read("GetFunctionUrlConfig", ("ResourceNotFoundException",), "lambda", "get-function-url-config", "--function-name", n["name"])
+    got = url_facts(n)
+    want(state, "url", got is None, "CreateFunctionUrlConfig", "lambda", "create-function-url-config", "--function-name", n["name"], "--auth-type", "AWS_IAM")
+    got = url_facts(n)
     if got is None:
-        call("CreateFunctionUrlConfig", ("ResourceConflictException",), "lambda", "create-function-url-config", "--function-name", n["name"], "--auth-type", "AWS_IAM")
-        got = read("GetFunctionUrlConfig", (), "lambda", "get-function-url-config", "--function-name", n["name"])
+        raise Refused("the function's URL is not there after its create; run this again")
     url = str(got.get("FunctionUrl", ""))
     host = url.removeprefix("https://").rstrip("/")
-    if got.get("AuthType") != "AWS_IAM" or not url.startswith("https://") or not host.endswith(f".lambda-url.{REGION}.on.aws"):
-        raise Refused("the function's URL is not an AWS_IAM function URL of this region")
-    note(state, "url", host=host)
+    known = state["resources"].get("url", {}).get("host")
+    if (got.get("AuthType") != "AWS_IAM" or got.get("InvokeMode", "BUFFERED") != "BUFFERED" or got.get("Cors") or not url.startswith("https://")
+            or not host.endswith(f".lambda-url.{REGION}.on.aws") or (known and host != known)):
+        raise Refused("the function's URL is not the plain AWS_IAM function URL this run made")
+    state["resources"]["url"] = {"function": n["name"], "host": host}
+    settle(state, "url", "create", "found")
     return host
 
 
-def access_controls():
+def access_controls(n):
     listing = aws_.asked("the origin access controls", "cloudfront", "list-origin-access-controls", "--no-paginate").get("OriginAccessControlList")
     if not isinstance(listing, dict) or listing.get("IsTruncated") is not False:
         raise Refused("the listing of origin access controls is not whole")
-    return listing.get("Items") or []
+    return [o for o in listing.get("Items") or [] if isinstance(o, dict) and o.get("Name") == n["name"]]
 
 
 def ensure_oac(state, n):
-    note(state, "oac", name=n["name"])
-    found = [o for o in access_controls() if o.get("Name") == n["name"]]
-    if not found:
-        config = {"Name": n["name"], "Description": n["comment"], "SigningProtocol": "sigv4", "SigningBehavior": "always", "OriginAccessControlOriginType": "lambda"}
-        call("CreateOriginAccessControl", ("OriginAccessControlAlreadyExists",), "cloudfront", "create-origin-access-control", "--origin-access-control-config", json.dumps(config))
-        found = [o for o in access_controls() if o.get("Name") == n["name"]]
-    if len(found) != 1 or (found[0].get("SigningProtocol"), found[0].get("SigningBehavior"), found[0].get("OriginAccessControlOriginType")) != ("sigv4", "always", "lambda"):
-        raise Refused("the origin access control did not read as one sigv4, always-signing control for a function")
-    note(state, "oac", id=found[0]["Id"])
+    found = access_controls(n)
+    if found and not made_by_us(state, "oac"):
+        raise Refused(f"an origin access control named {n['name']} exists and this run's record holds no request that made it; nothing was changed")
+    config = {"Name": n["name"], "Description": n["comment"], "SigningProtocol": "sigv4", "SigningBehavior": "always", "OriginAccessControlOriginType": "lambda"}
+    want(state, "oac", not found, "CreateOriginAccessControl", "cloudfront", "create-origin-access-control", "--origin-access-control-config", json.dumps(config))
+    found = access_controls(n)
+    known = state["resources"].get("oac", {}).get("id")
+    if len(found) != 1 or {k: found[0].get(k) for k in config} != config or (known and found[0].get("Id") != known):
+        raise Refused("the origin access control is not there after its create, or is not the one this run made; run --status")
+    state["resources"]["oac"] = {"name": n["name"], "id": found[0]["Id"]}
+    settle(state, "oac", "create", "found with this run's description")
     return found[0]["Id"]
 
 
 def distribution(ident):
-    """(status, ETag, configuration, ARN) of a distribution, or None when CloudFront says it does not exist."""
+    """(status, ETag, configuration, ARN, domain) of a distribution, or None when CloudFront says it does not exist."""
     answer = read("GetDistribution", ("NoSuchDistribution",), "cloudfront", "get-distribution", "--id", ident)
     if answer is None:
         return None
@@ -270,50 +358,54 @@ def distribution(ident):
 
 
 def find_distribution(n):
+    """The id of the one distribution with this run's comment AND caller reference, or None."""
     listing = aws_.asked("the distributions", "cloudfront", "list-distributions", "--no-paginate").get("DistributionList")
     if not isinstance(listing, dict) or listing.get("IsTruncated") is not False:
         raise Refused("the listing of distributions is not whole")
     found = [d.get("Id") for d in listing.get("Items") or [] if isinstance(d, dict) and d.get("Comment") == n["comment"]]
     if len(found) > 1:
         raise Refused(f"{len(found)} distributions carry this run's comment")
+    if found:
+        got = distribution(found[0])
+        if got is None or got[2].get("CallerReference") != n["reference"]:
+            raise Refused(f"the distribution {found[0]} carries this run's comment and not its caller reference: it is not the run's")
     return found[0] if found else None
 
 
-def put_config(operation, config, *args):
-    """A CloudFront call whose configuration goes in as a file of this user's own."""
+def with_config(config, call):
+    """Run `call(path)` with the configuration in a file of this user's own."""
     folder = tempfile.mkdtemp(prefix="edge-fixture-")
     try:
         path = Path(folder) / "config.json"
         path.write_text(json.dumps(config))
-        return call(operation, (), "cloudfront", *args, "--distribution-config", f"file://{path}")
+        return call(f"file://{path}")
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def verified(n, ident, want):
-    status, etag, config, arn, domain = distribution(ident)
-    wrong = differs(want, config)
-    if wrong or config["Origins"]["Quantity"] != 1 or config["CacheBehaviors"]["Quantity"] != 1 or config.get("WebACLId") or config["Aliases"]["Quantity"] != 0:
-        raise Refused("the distribution is not the one intended: " + ", ".join(wrong[:8] or ["another origin, behaviour, alias or web ACL"]))
-    return status, etag, config, arn, domain
-
-
 def ensure_distribution(state, n, host, oac):
-    want = intended(n, host, oac, tuple(state.get("mapped") or ()))
-    note(state, "distribution", reference=n["reference"])
-    ident = state["resources"]["distribution"].get("id") or find_distribution(n)
+    wanted = intended(n, host, oac, tuple(state.get("mapped") or ()))
+    ident = state["resources"].get("distribution", {}).get("id") or find_distribution(n)
+    if ident is not None and not made_by_us(state, "distribution"):
+        raise Refused(f"the distribution {ident} carries this run's comment and this run's record holds no request that made it; nothing was changed")
     if ident is None:
-        _, out = put_config("CreateDistribution", want, "create-distribution")
+        op = with_config(wanted, lambda path: want(state, "distribution", True, "CreateDistribution", "cloudfront", "create-distribution", "--distribution-config", path))
         try:
-            ident = json.loads(out)["Distribution"]["Id"]
+            ident = json.loads(op["out"])["Distribution"]["Id"] if op["outcome"] == "done" else None
         except (ValueError, KeyError, TypeError):
-            ident = find_distribution(n)
+            ident = None
+        ident = ident or find_distribution(n)
         if not ident:
-            raise Refused("the distribution's creation gave no id and it is not listed yet; run this again")
-    note(state, "distribution", id=ident)
-    _, _, _, arn, domain = verified(n, ident, want)
-    note(state, "distribution", arn=arn, domain=domain)
-    return ident, arn, domain
+            raise Refused("the distribution is not listed after its create (its outcome is in the record); run this again")
+    state["resources"]["distribution"] = {**state["resources"].get("distribution", {}), "id": ident, "reference": n["reference"]}
+    save(state)
+    got = distribution(ident)
+    wrong = differs(wanted, got[2]) if got else ["it does not exist"]
+    if wrong:
+        raise Refused(f"the distribution {ident} is not the one intended: " + ", ".join(wrong[:8]) + "; nothing is updated or repaired")
+    state["resources"]["distribution"].update(arn=got[3], domain=got[4])
+    settle(state, "distribution", "create", "found with this run's reference and configuration")
+    return ident, got[3], got[4], wanted
 
 
 def statements(n):
@@ -327,26 +419,30 @@ def statements(n):
 
 
 def ensure_permissions(state, n, function_arn, dist_arn):
-    note(state, "permissions", function=n["name"])
     have = statements(n)
-    if "cloudfront-url" not in have:
-        call("AddPermission", ("ResourceConflictException",), "lambda", "add-permission", "--function-name", n["name"], "--statement-id", "cloudfront-url",
-             "--action", "lambda:InvokeFunctionUrl", "--principal", "cloudfront.amazonaws.com", "--source-arn", dist_arn, "--function-url-auth-type", "AWS_IAM")
-    if "cloudfront-invoke" not in have:
-        call("AddPermission", ("ResourceConflictException",), "lambda", "add-permission", "--function-name", n["name"], "--statement-id", "cloudfront-invoke",
-             "--action", "lambda:InvokeFunction", "--principal", "cloudfront.amazonaws.com", "--source-arn", dist_arn, "--invoked-via-function-url")
+    if set(have) - set(RIGHTS):
+        raise Refused("the function's policy holds a statement this run did not make: " + ", ".join(sorted(set(have) - set(RIGHTS))))
+    for sid, (action, _, _, _, option) in RIGHTS.items():
+        want(state, f"permission:{sid}", sid not in have, "AddPermission", "lambda", "add-permission", "--function-name", n["name"], "--statement-id", sid,
+             "--action", action, "--principal", "cloudfront.amazonaws.com", "--source-arn", dist_arn, *option)
     have = statements(n)
     if set(have) != set(RIGHTS) or not all(right(have[sid], sid, function_arn, dist_arn) for sid in RIGHTS):
-        raise Refused("the function's policy is not exactly the distribution's two rights (statements: " + ", ".join(sorted(have)) + ")")
-    note(state, "permissions", verified=True)
+        raise Refused("the function's policy is not exactly the distribution's two rights (statements: " + ", ".join(sorted(have)) + "); nothing is repaired")
+    state["resources"]["permissions"] = {"function": n["name"], "distribution": dist_arn}
+    for sid in RIGHTS:
+        settle(state, f"permission:{sid}", "create", "found")
 
 
-def deployed(ident):
+def settled_deployed(ident, wanted):
+    """Wait for ONE reading that is both as intended and Deployed; that reading."""
     end = time.monotonic() + DEPLOY_SECONDS
     while True:
         got = distribution(ident)
         if got is None:
             raise Refused("the distribution does not exist any more")
+        wrong = differs(wanted, got[2])
+        if wrong:
+            raise Refused(f"the distribution {ident} is not the one intended: " + ", ".join(wrong[:8]))
         if got[0] == "Deployed":
             return got
         if time.monotonic() >= end:
@@ -357,33 +453,44 @@ def deployed(ident):
 def create():
     state = load()
     zipped, facts = package()
+    acct = bound(state)
     if state is None:
-        state = {"run": secrets.token_hex(4), "began": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "resources": {}, "mapped": [], "removed": False}
+        state = {"run": secrets.token_hex(4), "account": acct, "region": REGION, "began": stamp(), "resources": {}, "ops": [], "mapped": [], "removed": False}
         save(state)
     if state.get("removed"):
         raise Refused(f"the record {STATE} is of a run that was removed; move it aside to begin another run")
-    n, acct = names(state["run"]), account()
-    say(f"run {state['run']}: resources named {n['name']}; the fixture's page is {facts['page_bytes']} bytes, SHA-256 {facts['page_sha256']}")
+    n = names(state["run"])
+    say(f"run {state['run']} in account {acct}: resources named {n['name']}; the fixture's page is {facts['page_bytes']} bytes, SHA-256 {facts['page_sha256']}")
     role = ensure_role(state, n, acct)
     say("the role allows its own log and nothing else: proved with IAM's simulator")
     ensure_log(state, n)
     function_arn = ensure_function(state, n, role, zipped, facts)
-    say("the function is the packaged one (its code hash and run id read back)")
+    say("the function is the packaged one and nothing but it (code hash, run id, no layer, no network)")
     host = ensure_url(state, n)
     oac = ensure_oac(state, n)
-    ident, dist_arn, domain = ensure_distribution(state, n, host, oac)
+    ident, dist_arn, domain, wanted = ensure_distribution(state, n, host, oac)
     ensure_permissions(state, n, function_arn, dist_arn)
-    say(f"the distribution {ident} ({domain}) is as intended, with no custom error response yet; waiting until it is Deployed")
-    deployed(ident)
-    verified(n, ident, intended(n, host, oac, tuple(state.get("mapped") or ())))
-    state["created"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    say(f"the distribution {ident} ({domain}) is as intended, with no custom error response yet; waiting for one reading that is both as intended and Deployed")
+    settled_deployed(ident, wanted)
+    if open_ops(state):
+        raise Refused("requests of this run are still unresolved (make edge-fixture ARGS=--status); the run is not called created")
+    state["created"] = stamp()
     save(state)
-    say(f"DONE: run {state['run']} is in place at https://{domain}/ (Deployed). The way back: make edge-fixture ARGS=--remove")
+    say(f"DONE: run {state['run']} is in place at https://{domain}/ (as intended and Deployed in one reading). The way back: make edge-fixture ARGS=--remove")
     return 0
 
 
-def gone(operation, missing, *args):
-    return read(operation, missing, *args) is None
+def drop(state, resource, there, same, operation, *args):
+    """Delete one of the run's things: nothing when it is not there; refused when what is there is not the run's own
+    generation; otherwise one journalled delete. A thing that is found settles the create that made it."""
+    if not there:
+        return
+    if not same:
+        raise Refused(f"what is there under the run's name for {resource} is not the one this run made (another generation); it is not deleted")
+    settle(state, resource, "create", "found, then removed")
+    op = send(state, "delete", resource, operation, *args)
+    if op["outcome"] == "refused" and op["detail"] not in ("NoSuchEntity", "ResourceNotFoundException", "NoSuchDistribution", "NoSuchOriginAccessControl"):
+        raise Refused(f"{operation} was refused ({op['detail']}); nothing behind it was touched; run this again")
 
 
 def remove():
@@ -391,54 +498,109 @@ def remove():
     if state is None:
         say(f"there is no record {STATE}: nothing is this command's to remove, and nothing is adopted by name")
         return 0
-    n, res, left = names(state["run"]), state["resources"], []
-    ident = res.get("distribution", {}).get("id") or (find_distribution(n) if "distribution" in res else None)
+    if state.get("removed"):
+        say(f"run {state['run']} was removed at {state.get('removed_at')}; its record authorises nothing more and nothing is sent. --status reads what AWS shows now")
+        return 0
+    bound(state)
+    n, res = names(state["run"]), state["resources"]
+    pending = open_ops(state, kind="create")
+    # 1. the distribution: disabled, Deployed, deleted, and read as not existing before anything behind it is touched
+    ident = res.get("distribution", {}).get("id") or (find_distribution(n) if made_by_us(state, "distribution") else None)
+    got = distribution(ident) if ident else None
+    if got is not None:
+        if got[2].get("CallerReference") != n["reference"]:
+            raise Refused(f"the distribution {ident} does not carry this run's caller reference; it is not deleted")
+        if got[2].get("Enabled"):
+            op = with_config(dict(got[2], Enabled=False), lambda path: send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
+                                                                        "--id", ident, "--if-match", got[1], "--distribution-config", path))
+            if op["outcome"] == "refused":
+                raise Refused(f"the distribution could not be disabled ({op['detail']}); run this again")
+            say(f"the distribution {ident} is being disabled; waiting until that is Deployed")
+        end = time.monotonic() + DEPLOY_SECONDS
+        while True:
+            got = distribution(ident)
+            if got is None or (got[0] == "Deployed" and not got[2].get("Enabled")):
+                break
+            if time.monotonic() >= end:
+                raise Refused("the distribution is not disabled and Deployed yet; nothing behind it was touched; run this again")
+            time.sleep(DEPLOY_PAUSE)
+        if got is not None:
+            drop(state, "distribution", True, True, "DeleteDistribution", "cloudfront", "delete-distribution", "--id", ident, "--if-match", got[1])
     if ident and distribution(ident) is not None:
-        status, etag, config, _, _ = distribution(ident)
-        if config.get("Enabled"):
-            put_config("UpdateDistribution", dict(config, Enabled=False), "update-distribution", "--id", ident, "--if-match", etag)
-            say(f"the distribution {ident} is disabled; waiting until that is Deployed")
-        status, etag, config, _, _ = deployed(ident)
-        if config.get("Enabled"):
-            raise Refused("the distribution is Deployed and still enabled; run this again")
-        call("DeleteDistribution", ("NoSuchDistribution",), "cloudfront", "delete-distribution", "--id", ident, "--if-match", etag)
-    if ident and distribution(ident) is not None:
-        left.append(f"the distribution {ident}")
-    if left:                                           # nothing behind the distribution is taken away while it can still exist
-        raise Refused("not removed: " + ", ".join(left) + "; nothing behind it was touched; run this again")
-    if "permissions" in res or "function" in res:
-        for sid in ("cloudfront-url", "cloudfront-invoke"):
-            if sid in statements(n):
-                call("RemovePermission", ("ResourceNotFoundException",), "lambda", "remove-permission", "--function-name", n["name"], "--statement-id", sid)
-    if "url" in res:
-        call("DeleteFunctionUrlConfig", ("ResourceNotFoundException",), "lambda", "delete-function-url-config", "--function-name", n["name"])
-    if "function" in res:
-        call("DeleteFunction", ("ResourceNotFoundException",), "lambda", "delete-function", "--function-name", n["name"])
-        if function_facts(n) is not None:
-            left.append(f"the function {n['name']}")
-    if "log" in res:
-        call("DeleteLogGroup", ("ResourceNotFoundException",), "logs", "delete-log-group", "--log-group-name", n["log"])
-        groups = aws_.asked("the log groups", "logs", "describe-log-groups", "--log-group-name-prefix", n["log"]).get("logGroups")
-        if not isinstance(groups, list) or any(g.get("logGroupName") == n["log"] for g in groups):
-            left.append(f"the log group {n['log']}")
-    if "role" in res:
-        call("DeleteRolePolicy", ("NoSuchEntity",), "iam", "delete-role-policy", "--role-name", n["name"], "--policy-name", n["name"])
-        call("DeleteRole", ("NoSuchEntity",), "iam", "delete-role", "--role-name", n["name"])
-        if not gone("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]):
-            left.append(f"the role {n['name']}")
-    if "oac" in res:
-        for control in [o for o in access_controls() if o.get("Name") == n["name"]]:
-            got = read("GetOriginAccessControl", ("NoSuchOriginAccessControl",), "cloudfront", "get-origin-access-control", "--id", control["Id"])
-            if got is not None:
-                call("DeleteOriginAccessControl", ("NoSuchOriginAccessControl",), "cloudfront", "delete-origin-access-control", "--id", control["Id"], "--if-match", got["ETag"])
-        if any(o.get("Name") == n["name"] for o in access_controls()):
-            left.append(f"the origin access control {n['name']}")
+        raise Refused(f"not removed: the distribution {ident} is still there; nothing behind it was touched; run this again")
+    settle(state, "distribution", "delete", "read as not existing")
+    settle(state, "distribution", "update", "the distribution does not exist")
+    # 2. behind it, each step only when the one before it is shown gone: the rights, the URL, the function; then log and role
+    facts = function_facts(n)
+    digest = base64.b64encode(hashlib.sha256(package()[0]).digest()).decode()
+    ours = (facts is not None and made_by_us(state, "function") and facts.get("CodeSha256") == res.get("function", {}).get("code_sha256", digest)
+            and (facts.get("Environment") or {}).get("Variables") == {"FIXTURE_RUN": state["run"]}
+            and facts.get("FunctionArn") == res.get("function", {}).get("arn", facts.get("FunctionArn")))
+    if facts is not None and not ours:
+        raise Refused(f"the function {n['name']} is not the one this run made (another generation, or one it never verified); it and what it depends on are not deleted")
+    if facts is not None:
+        for sid in RIGHTS:
+            drop(state, f"permission:{sid}", sid in statements(n), True, "RemovePermission", "lambda", "remove-permission", "--function-name", n["name"], "--statement-id", sid)
+        if set(statements(n)) & set(RIGHTS):
+            raise Refused("the distribution's rights on the function are still there; run this again")
+        url = url_facts(n)
+        drop(state, "url", url is not None, url is None or str(url.get("FunctionUrl", "")).removeprefix("https://").rstrip("/") == res.get("url", {}).get("host"),
+             "DeleteFunctionUrlConfig", "lambda", "delete-function-url-config", "--function-name", n["name"])
+        if url_facts(n) is not None:
+            raise Refused("the function's URL is still there; run this again")
+        drop(state, "function", True, True, "DeleteFunction", "lambda", "delete-function", "--function-name", n["name"])
+    if function_facts(n) is not None:
+        raise Refused(f"not removed: the function {n['name']} is still there; its log group and its role were not touched; run this again")
+    for key in ("function", "url", "permission:cloudfront-url", "permission:cloudfront-invoke"):
+        settle(state, key, "delete", "read as not existing")
+    group = log_group(n)
+    drop(state, "log", group is not None, group is None or (made_by_us(state, "log") and group.get("creationTime") == res.get("log", {}).get("created", group.get("creationTime"))),
+         "DeleteLogGroup", "logs", "delete-log-group", "--log-group-name", n["log"])
+    role = (read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) or {}).get("Role")
+    if role is not None:
+        if not made_by_us(state, "role") or role.get("RoleId") != res.get("role", {}).get("id", role.get("RoleId")) or role.get("Description") != n["comment"]:
+            raise Refused(f"the role {n['name']} is not the one this run made (another id or description); it is not deleted")
+        settle(state, "role", "create", "found, then removed")
+        listed = read("ListRolePolicies", (), "iam", "list-role-policies", "--role-name", n["name"]).get("PolicyNames")
+        drop(state, "role-policy", n["name"] in (listed or []), True, "DeleteRolePolicy", "iam", "delete-role-policy", "--role-name", n["name"], "--policy-name", n["name"])
+        drop(state, "role", True, True, "DeleteRole", "iam", "delete-role", "--role-name", n["name"])
+    found = access_controls(n)
+    for control in found:
+        etag = (read("GetOriginAccessControl", ("NoSuchOriginAccessControl",), "cloudfront", "get-origin-access-control", "--id", control["Id"]) or {}).get("ETag")
+        drop(state, "oac", etag is not None, made_by_us(state, "oac") and control.get("Id") == res.get("oac", {}).get("id", control.get("Id")) and control.get("Description") == n["comment"],
+             "DeleteOriginAccessControl", "cloudfront", "delete-origin-access-control", "--id", control["Id"], "--if-match", str(etag))
+    left = (["the log group"] * (log_group(n) is not None) + ["the role"] * (read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) is not None)
+            + ["the origin access control"] * bool(access_controls(n)))
     if left:
         raise Refused("not shown gone: " + ", ".join(left) + "; run this again")
-    state.update(removed=True, removed_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    for key in ("log", "role", "role-policy", "oac"):
+        settle(state, key, "delete", "read as not existing")
+    still = [o for o in pending if not o.get("settled")]
+    if still:
+        raise Refused("everything that is there was taken away, but the outcome of " + ", ".join(f"request {o['seq']} ({o['operation']} of {o['at']})" for o in still)
+                      + " is not known: it can still arrive and make its thing. NOT REMOVED. Run --remove again later; when the thing has appeared it is taken away; "
+                      f"after {ATTEST_AFTER / 60:.0f} minutes an operator may state that it can no longer arrive: make edge-fixture ARGS=\"--attest N\"")
+    state.update(removed=True, removed_at=stamp())
     save(state)
-    say(f"REMOVED: run {state['run']}: the distribution, the permissions, the URL, the function, its log group, the role and the access control are gone, "
-        "each by the service's own answer")
+    say(f"REMOVED: run {state['run']}: the distribution, its rights, the URL, the function, its log group, the role and the access control are gone, each by "
+        "the service's own answer, and no request of the run is unresolved")
+    return 0
+
+
+def attest(seq):
+    state = load()
+    if state is None:
+        raise Refused("there is no record")
+    bound(state)
+    found = [o for o in open_ops(state) if str(o["seq"]) == seq]
+    if not found:
+        raise Refused(f"request {seq} is not an unresolved request of this run")
+    age = time.time() - found[0]["epoch"]
+    if age < ATTEST_AFTER:
+        raise Refused(f"request {seq} was sent {age:.0f} s ago; an attestation is taken {ATTEST_AFTER:.0f} s after it at the earliest")
+    found[0]["settled"] = f"ATTESTED by the operator at {stamp()}: it can no longer arrive (a statement, not an observation)"
+    save(state)
+    say(f"request {seq} ({found[0]['operation']} of {found[0]['at']}) is recorded as attested; run --remove or --create again")
     return 0
 
 
@@ -448,19 +610,26 @@ def status():
         say(f"there is no record {STATE}: no run")
         return 0
     n, res = names(state["run"]), state["resources"]
-    say(f"run {state['run']}, begun {state['began']}; created {state.get('created')}; removed {state.get('removed')}; mapped codes {state.get('mapped')}")
-    ident = res.get("distribution", {}).get("id")
+    say(f"run {state['run']}, account {state.get('account')} {state.get('region')}, begun {state['began']}; created {state.get('created')}; "
+        f"removed {state.get('removed')}; mapped codes {state.get('mapped')}")
+    ident = res.get("distribution", {}).get("id") or find_distribution(n)
     got = distribution(ident) if ident else None
-    say(f"  distribution: {ident or 'none recorded'}: " + (f"{got[0]}, enabled {got[2].get('Enabled')}, {got[4]}, error responses {got[2]['CustomErrorResponses']['Quantity']}" if got else "does not exist"))
+    say(f"  distribution: {ident or 'no id recorded and none listed with this run comment'}: "
+        + (f"{got[0]}, enabled {got[2].get('Enabled')}, {got[4]}, error responses {got[2]['CustomErrorResponses']['Quantity']}" if got else "does not exist"))
     facts = function_facts(n)
-    say("  function: " + (f"{facts.get('State')}, code {facts.get('CodeSha256')}" if facts else "does not exist"))
-    say("  role: " + ("there" if read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) else "does not exist"))
-    say("  access control: " + ("there" if any(o.get("Name") == n["name"] for o in access_controls()) else "does not exist"))
+    say("  function: " + (f"{facts.get('State')}, code {facts.get('CodeSha256')}" + ("" if facts.get("FunctionArn") == res.get("function", {}).get("arn") else " (NOT the recorded one)") if facts else "does not exist"))
+    say("  function URL: " + ("there" if url_facts(n) else "does not exist") + "; rights: " + (", ".join(sorted(statements(n))) or "none"))
+    say("  log group: " + ("there" if log_group(n) else "does not exist"))
+    role = (read("GetRole", ("NoSuchEntity",), "iam", "get-role", "--role-name", n["name"]) or {}).get("Role")
+    say("  role: " + (("there" + ("" if role.get("RoleId") == res.get("role", {}).get("id") else " (NOT the recorded one)")) if role else "does not exist"))
+    say("  access control: " + (", ".join(o["Id"] for o in access_controls(n)) or "does not exist"))
+    for op in open_ops(state):
+        say(f"  UNRESOLVED request {op['seq']}: {op['operation']} for {op['resource']}, sent {op['at']}, outcome {op['outcome']} ({op.get('detail')}): it may still arrive")
     return 0
 
 
 def main(argv):
-    if len(argv) != 1 or argv[0] not in ("--create", "--status", "--remove"):
+    if not argv or argv[0] not in ("--create", "--status", "--remove", "--attest") or len(argv) != (2 if argv[0] == "--attest" else 1):
         print(USAGE, file=sys.stderr)
         return 1
     try:
@@ -472,7 +641,7 @@ def main(argv):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise Refused("another make edge-fixture is running; nothing was changed") from None
-            return create() if argv[0] == "--create" else remove()
+            return create() if argv[0] == "--create" else remove() if argv[0] == "--remove" else attest(argv[1])
     except Refused as stop:
         say(f"NOT DONE: {stop}")
         return 1
