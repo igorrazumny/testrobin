@@ -144,6 +144,13 @@ edge-check:
 edge-measure:
 	python3 -I deploy/aws/edge_measure.py $(ARGS)
 
+# REQ-594 clause 6 (the step 6 plan, part 3, the disposable half): one run's own inert
+# function and one CloudFront distribution without an alternate name in front of it, for showing the custom error
+# responses. ARGS=--create makes them, ARGS=--status reads only, ARGS=--remove takes all of it away. Needs approval.
+# Nothing of app.testrobin.ai is touched.
+edge-fixture:
+	python3 -I deploy/aws/edge_fixture_run.py $(ARGS)
+
 # REQ-594 clause 6 (the parked measurement plan): the measurement of what "parked" should
 # mean, on disposable resources only. ARGS=--dns makes the run's own zone, its delegation (one NS record set in the zone
 # testrobin.ai) and the measurement name; ARGS=--pilot then makes one empty private bucket named as that name and one
