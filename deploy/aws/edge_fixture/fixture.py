@@ -15,12 +15,19 @@ to answer) and X-Fixture-Clock (this function's clock), so an answer of the fixt
 integration around it. When CloudFront replaces an error by the custom page, the viewer sees the PAGE's headers, not
 the error's: that is what the measuring relies on and says.
 
+package() makes the function's code as the bytes of one zip, the same bytes for the same inputs: this file and the
+neutered copy of exactly the page that was reviewed (its SHA-256 is pinned here; another page is refused until this
+file is changed under review).
+
 neuter() makes the page's copy: the waking page as it is, with its two URLs replaced by paths of this fixture that
 answer 404, so the copy can be fetched and shown and its script can reach nothing that wakes anything.
 """
+import hashlib
+import io
 import os
 import re
 import time
+import zipfile
 from pathlib import Path
 
 RUN = os.environ.get("FIXTURE_RUN", "unset")
@@ -35,6 +42,29 @@ STATUS_LINE, WAKE_LINE = '  var STATUS_URL = "/_wake/status";\n', '  var WAKE_UR
 NEUTERED_STATUS, NEUTERED_WAKE = '  var STATUS_URL = "/fixture-no-status";\n', '  var WAKE_URL = "/fixture-no-wake";\n'
 
 
+REVIEWED_PAGE = "5a94929d36354e30b890f19c3efe5b760e06f36f26ebf68a4b87093eeed4ecf1"   # SHA-256 of deploy/aws/waking-page/index.html as reviewed
+ZIP_TIME = (2026, 12, 1, 0, 0, 0)                   # a fixed time for both entries, so the zip's bytes do not change with the clock
+
+
+def package(page_bytes, code_bytes):
+    """(zip bytes, facts) of the function's code: fixture.py as given and page.html, the neutered copy of the reviewed
+    page. facts holds the SHA-256 of the source page, of the neutered page and of the zip. ValueError when the page is
+    not the reviewed one or cannot be neutered."""
+    source = hashlib.sha256(page_bytes).hexdigest()
+    if source != REVIEWED_PAGE:
+        raise ValueError(f"the waking page is not the one reviewed for the fixture (SHA-256 {source}, reviewed {REVIEWED_PAGE})")
+    neutered = neuter(page_bytes.decode("utf-8")).encode("utf-8")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as z:
+        for name, data in (("fixture.py", code_bytes), ("page.html", neutered)):
+            info = zipfile.ZipInfo(name, ZIP_TIME)
+            info.external_attr = 0o644 << 16
+            z.writestr(info, data)
+    made = out.getvalue()
+    return made, {"page_source_sha256": source, "page_sha256": hashlib.sha256(neutered).hexdigest(), "page_bytes": len(neutered),
+                  "zip_sha256": hashlib.sha256(made).hexdigest()}
+
+
 def neuter(page):
     """The page's text with exactly its two URL lines replaced; ValueError unless each occurs exactly once and no other
     mention of the wake paths as a script string is left."""
@@ -46,8 +76,10 @@ def neuter(page):
     return made
 
 
-def respond(status, answer, body, content_type="text/plain; charset=utf-8", now=None):
-    return {"statusCode": status, "isBase64Encoded": False, "body": body,
+def respond(status, answer, body, content_type="text/plain; charset=utf-8", now=None, head=False):
+    """One answer. For HEAD the body is empty and everything else is as for the same GET;
+    no Content-Length is set here, so none claims a length that is not sent."""
+    return {"statusCode": status, "isBase64Encoded": False, "body": "" if head else body,
             "headers": {"Content-Type": content_type, "Cache-Control": NO_STORE, "X-Fixture": RUN, "X-Fixture-Answer": answer,
                         "X-Fixture-Clock": f"{time.time() if now is None else now:.3f}"}}
 
@@ -61,18 +93,19 @@ def handle(event, page, now):
         method, path = "", ""
     if method not in ("GET", "HEAD"):
         return respond(405, "405", BODIES["405"], now=now)
+    head = method == "HEAD"
     if path == PAGE_PATH:
-        return respond(200, "page", page(), "text/html; charset=utf-8", now)
+        return respond(200, "page", "" if head else page(), "text/html; charset=utf-8", now, head)
     found = ERROR.fullmatch(path)
     if found:
-        return respond(int(found.group(1)), found.group(1), BODIES[found.group(1)], now=now)
+        return respond(int(found.group(1)), found.group(1), BODIES[found.group(1)], now=now, head=head)
     if OK.fullmatch(path):
-        return respond(200, "ok", BODIES["ok"], now=now)
+        return respond(200, "ok", BODIES["ok"], now=now, head=head)
     found = FLIP.fullmatch(path)
     if found:
         side = "before" if now < int(found.group(1)) else "after"
-        return respond(503 if side == "before" else 200, f"flip-{side}", BODIES[side], now=now)
-    return respond(404, "404", BODIES["404"], now=now)
+        return respond(503 if side == "before" else 200, f"flip-{side}", BODIES[side], now=now, head=head)
+    return respond(404, "404", BODIES["404"], now=now, head=head)
 
 
 def handler(event, context):
