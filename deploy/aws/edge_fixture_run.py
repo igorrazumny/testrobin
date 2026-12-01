@@ -58,12 +58,12 @@ def _load(name, path):
 
 aws_ = _load("cutover_barrier", HERE / "cutover_barrier.py")
 fixture_ = _load("edge_fixture", HERE / "edge_fixture" / "fixture.py")
+shape_ = _load("edge_fixture_shape", HERE / "edge_fixture_shape.py")     # what each resource must look like, exactly
 Refused, REGION = aws_.Refused, aws_.REGION
+CACHING_DISABLED, PAGE_PATH, RIGHTS = shape_.CACHING_DISABLED, shape_.PAGE_PATH, shape_.RIGHTS
+policy, intended, differs, right = shape_.policy, shape_.intended, shape_.differs, shape_.right
 PAGE = HERE / "waking-page" / "index.html"
 STATE = Path.home() / ".testrobin" / "edge-fixture.json"
-CACHING_DISABLED = "4135ea2d-6df8-44a3-9df3-4b5a84be39ad"           # CloudFront's managed policy "CachingDisabled", as the cutover uses
-ALL_VIEWER_EXCEPT_HOST = "b689b0a8-53d0-40ab-baf2-68738e2966ac"     # the origin request policy the wake route uses
-ORIGIN_ID, PAGE_PATH = "fixture", "/_wake/page"
 DENIED = ("dynamodb:GetItem", "dynamodb:PutItem", "ecs:UpdateService", "route53:ChangeResourceRecordSets", "ssm:GetParameter",
           "lambda:InvokeFunction", "cloudfront:UpdateDistribution", "s3:GetObject", "iam:PassRole", "logs:CreateLogGroup")
 ROLE_TRIES, PAUSE, DEPLOY_SECONDS, DEPLOY_PAUSE = 12, 5.0, 1200.0, 15.0
@@ -149,11 +149,6 @@ def account():
     if not isinstance(found, str) or not found.isdigit() or len(found) != 12:
         raise Refused("the account did not read as twelve digits")
     return found
-
-
-def policy(n, acct):
-    return {"Version": "2012-10-17", "Statement": [{"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
-                                                     "Resource": f"arn:aws:logs:{REGION}:{acct}:log-group:{n['log']}:*"}]}
 
 
 def ensure_role(state, n, acct):
@@ -262,46 +257,6 @@ def ensure_oac(state, n):
     return found[0]["Id"]
 
 
-def behaviour(**more):
-    methods = {"Quantity": 2, "Items": ["HEAD", "GET"], "CachedMethods": {"Quantity": 2, "Items": ["HEAD", "GET"]}}
-    return {"TargetOriginId": ORIGIN_ID, "ViewerProtocolPolicy": "redirect-to-https", "AllowedMethods": methods, "CachePolicyId": CACHING_DISABLED,
-            "OriginRequestPolicyId": ALL_VIEWER_EXCEPT_HOST, "Compress": False, "SmoothStreaming": False, "FieldLevelEncryptionId": "",
-            "LambdaFunctionAssociations": {"Quantity": 0}, "FunctionAssociations": {"Quantity": 0}, **more}
-
-
-def intended(n, host, oac, errors=()):
-    """The distribution's whole configuration. `errors` are the codes that get the custom error response (none in the
-    unmapped phase)."""
-    mapped = [{"ErrorCode": code, "ResponsePagePath": PAGE_PATH, "ResponseCode": "503", "ErrorCachingMinTTL": 0} for code in errors]
-    return {"CallerReference": n["reference"], "Comment": n["comment"], "Enabled": True, "Aliases": {"Quantity": 0},
-            "Origins": {"Quantity": 1, "Items": [{
-                "Id": ORIGIN_ID, "DomainName": host, "OriginPath": "", "CustomHeaders": {"Quantity": 0},
-                "CustomOriginConfig": {"HTTPPort": 80, "HTTPSPort": 443, "OriginProtocolPolicy": "https-only",
-                                       "OriginSslProtocols": {"Quantity": 1, "Items": ["TLSv1.2"]}, "OriginReadTimeout": 30, "OriginKeepaliveTimeout": 5},
-                "ConnectionAttempts": 3, "ConnectionTimeout": 10, "OriginShield": {"Enabled": False}, "OriginAccessControlId": oac}]},
-            "DefaultCacheBehavior": behaviour(),
-            "CacheBehaviors": {"Quantity": 1, "Items": [behaviour(PathPattern=PAGE_PATH)]},
-            "CustomErrorResponses": {"Quantity": len(mapped), **({"Items": mapped} if mapped else {})},
-            "ViewerCertificate": {"CloudFrontDefaultCertificate": True},
-            "Restrictions": {"GeoRestriction": {"RestrictionType": "none", "Quantity": 0}}, "WebACLId": "", "HttpVersion": "http2and3",
-            "IsIPV6Enabled": True, "PriceClass": "PriceClass_All", "DefaultRootObject": "",
-            "Logging": {"Enabled": False, "IncludeCookies": False, "Bucket": "", "Prefix": ""}}
-
-
-def differs(want, got, path="config"):
-    """The paths at which `got` does not hold what `want` names. Lists are compared whole and in order, but for the two
-    method lists, which CloudFront gives back in an order of its own. What `got` holds beyond `want` is not judged here."""
-    if isinstance(want, dict):
-        if not isinstance(got, dict):
-            return [path]
-        return [p for key, value in want.items() for p in differs(value, got.get(key), f"{path}.{key}")]
-    if isinstance(want, list) and isinstance(got, list) and path.endswith("Methods.Items"):
-        return [] if sorted(want) == sorted(got) else [path]
-    if isinstance(want, list) and isinstance(got, list) and len(want) == len(got):
-        return [p for i, (w, g) in enumerate(zip(want, got)) for p in differs(w, g, f"{path}[{i}]")]
-    return [] if want == got else [path]
-
-
 def distribution(ident):
     """(status, ETag, configuration, ARN) of a distribution, or None when CloudFront says it does not exist."""
     answer = read("GetDistribution", ("NoSuchDistribution",), "cloudfront", "get-distribution", "--id", ident)
@@ -359,20 +314,6 @@ def ensure_distribution(state, n, host, oac):
     _, _, _, arn, domain = verified(n, ident, want)
     note(state, "distribution", arn=arn, domain=domain)
     return ident, arn, domain
-
-
-RIGHTS = {"cloudfront-url": ("lambda:InvokeFunctionUrl", "StringEquals", "lambda:FunctionUrlAuthType", "aws_iam"),
-          "cloudfront-invoke": ("lambda:InvokeFunction", "Bool", "lambda:InvokedViaFunctionUrl", "true")}
-
-
-def right(statement, sid, function_arn, dist_arn):
-    """Whether a statement of the function's policy is exactly the distribution's right `sid`, as Lambda writes it."""
-    action, kind, key, value = RIGHTS[sid]
-    conditions = statement.get("Condition") or {}
-    source = (conditions.get("ArnLike") or conditions.get("ArnEquals") or {}).get("AWS:SourceArn")
-    return (statement.get("Effect") == "Allow" and statement.get("Principal") == {"Service": "cloudfront.amazonaws.com"}
-            and statement.get("Action") == action and statement.get("Resource") == function_arn and source == dist_arn
-            and str((conditions.get(kind) or {}).get(key)).lower() == value and set(conditions) == {kind, "ArnLike" if "ArnLike" in conditions else "ArnEquals"})
 
 
 def statements(n):
