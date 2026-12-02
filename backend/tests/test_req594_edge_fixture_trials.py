@@ -691,3 +691,23 @@ def test_a_probe_that_started_nothing_gives_no_answer_and_no_line(world, capsys)
     trials.probe = refusing
     s = {"base": "https://d1.cloudfront.net", "run": record(world)["run"], "page": "x", "phase": "flip", "token": "t"}
     assert trials.launch(s, "/ok/x", world.clock + 5) is None and seen == [world.clock + 5] and len(lines(world)) == before
+
+
+def test_the_mapping_update_carries_the_configuration_as_read_with_only_the_error_responses_replaced(world, capsys):
+    """Met live on 2026-12-02 (run 1e78ae92): the intended form names the certificate block as the run chose it, and
+    CloudFront refuses an update that does not carry its own full form (InvalidViewerCertificate). The stand-in now
+    refuses like that; what is sent is the reading with one key replaced."""
+    go(world, capsys, "--unmapped")
+    ident = base.dist_of(world)
+    before = json.loads(json.dumps(world.dists[ident]["config"]))
+    real, sent = world.aws, {}
+
+    def watching(*args):
+        if list(args[:2]) == ["cloudfront", "update-distribution"]:
+            sent.update(json.loads(Path(args[args.index("--distribution-config") + 1].removeprefix("file://")).read_text()))
+        return real(*args)
+    run.aws_.aws = watching
+    assert go(world, capsys, "--map")[0] == 0
+    assert sent["ViewerCertificate"] == before["ViewerCertificate"] and "CertificateSource" in sent["ViewerCertificate"]
+    assert {k: v for k, v in sent.items() if k != "CustomErrorResponses"} == {k: v for k, v in before.items() if k != "CustomErrorResponses"}
+    assert sent["CustomErrorResponses"]["Quantity"] == 3 and before["CustomErrorResponses"] == {"Quantity": 0}

@@ -202,6 +202,9 @@ class Aws:
             d = self.dists[after("--id")]
             if after("--if-match") != d["etag"]:
                 return said("PreconditionFailed", "UpdateDistribution")
+            given = json.loads(Path(after("--distribution-config").removeprefix("file://")).read_text())
+            if given.get("ViewerCertificate") != d["config"].get("ViewerCertificate"):      # as met live on 2026-12-02: an update must carry
+                return said("InvalidViewerCertificate", "UpdateDistribution")              # CloudFront's own full form of the certificate block
             d.update(config=json.loads(Path(after("--distribution-config").removeprefix("file://")).read_text()), etag=f"E{int(d['etag'][1:]) + 1}", status="InProgress", looks=self.deploy_looks)
             return ok({})
         if cmd == "cloudfront delete-distribution":
