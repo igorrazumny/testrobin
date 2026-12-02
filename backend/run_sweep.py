@@ -348,6 +348,18 @@ def shared(sessions=None, taken=None, read_arn=run_owner.read_task_arn, ecs_clie
         return _shared
 
 
+def established():
+    """(task ARN, start id) of this process once its task's name is established, else None: outside ECS ("local"),
+    while the name is still to be read, and for the placeholder of an unreadable name. Reads nothing: what is known."""
+    keeper = _shared
+    if keeper is None or keeper.read_arn is not None:
+        return None
+    found = run_owner.parts(keeper.owner)
+    if found is None or not run_owner.TASK_ARN.fullmatch(found[0]):
+        return None
+    return found
+
+
 def _ecs():
     import boto3
     from botocore.config import Config
