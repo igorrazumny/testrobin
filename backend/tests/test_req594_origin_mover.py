@@ -543,3 +543,80 @@ def test_a_request_the_adapter_did_not_launch_closes_its_claim_as_never_sent(wor
     answer = mover.step(world, ("live", IP))
     assert answer["state"] == "never-sent" and "was not launched" in answer["text"] and world.journal["open"] is None
     assert world.journal["done"][-1]["outcome"] == "refused: never sent by its caller: the run's time was over" and world.journal["rev"] == 1
+
+
+def deaf(world):
+    """A world whose name servers cannot be asked: the lifecycle function's."""
+    def never():
+        raise AssertionError("the name servers were asked under the insync rule")
+    world.servers = never
+    return world
+
+
+def test_the_insync_rule_confirms_a_change_by_its_id_and_the_listing_and_asks_no_name_server():
+    """the step 6 owner design, section 6: the owner's proof rule."""
+    w = deaf(World())
+    states = []
+    for _ in range(8):
+        states.append(mover.step(w, ("live", IP), proof="insync")["state"])
+        if states[-1] == "done":
+            break
+    assert states == ["prepared", "marked", "sent", "done"]
+    published = w.journal["published"]
+    assert published["id"] == "/change/C0001" and published["confirmed"] == "insync" and published["address"] == IP
+    assert mover.step(w, ("live", IP), proof="insync")["state"] == "done" and len(w.sent) == 1      # recognised by its id, nothing sent
+    w.status = "PENDING"
+    again = mover.step(w, ("live", IP), proof="insync")
+    assert again["state"] == "pending" and "reads PENDING, not INSYNC" in again["text"] and len(w.sent) == 1
+
+
+def test_under_the_insync_rule_a_change_is_not_done_before_its_id_reads_insync_or_when_the_listing_moved():
+    w = deaf(World())
+    w.status = "PENDING"
+    for _ in range(3):
+        mover.step(w, ("live", IP), proof="insync")
+    assert mover.step(w, ("live", IP), proof="insync")["state"] == "pending" and w.journal["open"] is not None
+    w.status = "INSYNC"
+    w.sets = mover.pair(NAME, w.sets[1]["ResourceRecords"][0]["Value"].replace(IP, IP2), IP2)      # somebody changed the name since
+    assert mover.step(w, ("live", IP), proof="insync")["state"] == "drift" and w.journal["open"] is not None
+
+
+@pytest.mark.parametrize("mode", ["lost-applied", "lost-not-applied"])
+def test_under_the_insync_rule_a_change_without_an_id_is_never_settled_by_the_listing(mode):
+    w = deaf(World())
+    w.send_mode = mode
+    for _ in range(3):
+        last = mover.step(w, ("live", IP), proof="insync")
+    assert last["state"] == "unresolved" and w.journal["open"]["outcome"] == "unanswered"
+    for _ in range(3):
+        again = mover.step(w, ("live", IP), proof="insync")
+        assert again["state"] == "unresolved" and "can confirm only a change by its id" in again["text"] and len(w.sent) == 1
+    servers = World.servers.__get__(w)                  # a caller that DOES read the name servers settles it, when it applied
+    w.servers = servers
+    settled = mover.step(w, ("live", IP))
+    assert settled["state"] == ("done" if mode == "lost-applied" else "unresolved") and len(w.sent) == 1
+
+
+def test_a_published_state_without_a_recorded_id_is_not_recognised_under_the_insync_rule():
+    """A state published before this rule existed, or confirmed by the name servers alone, carries no id."""
+    w = World()
+    w.send_mode = "lost-applied"
+    for _ in range(4):
+        mover.step(w, ("live", IP))                      # confirmed by the servers, with no id
+    assert w.journal["published"]["confirmed"] == "servers" and w.journal["published"]["id"] is None
+    stopped = mover.step(deaf(w), ("live", IP), proof="insync")
+    assert stopped["state"] == "stopped" and "has no change id recorded with it" in stopped["text"] and len(w.sent) == 1
+    w.send_mode = "ok"
+    states = [mover.step(w, ("parked", None), proof="insync")["state"] for _ in range(2)]       # its next change records one
+    assert states == ["sent", "done"] and w.journal["published"]["id"] == "/change/C0002"
+
+
+def test_the_default_rule_is_unchanged_and_an_unknown_rule_does_nothing():
+    w = World()
+    w.follow = False                                    # the name servers do not follow yet
+    for _ in range(3):
+        mover.step(w, ("live", IP))
+    assert mover.step(w, ("live", IP))["state"] == "pending"       # INSYNC and listed, and still not done: the servers decide
+    assert mover.step(w, ("live", IP), proof="listing") == {"state": "stopped", "text": "not a proof rule: 'listing'"}
+    w.propagate()
+    assert mover.step(w, ("live", IP))["state"] == "done" and w.journal["published"]["confirmed"] == "insync"
