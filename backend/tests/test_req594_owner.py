@@ -44,6 +44,7 @@ class World:
         self.calls = []                                 # every external action, in order
         self.stopped, self.ids, self.service_fails = [], 0, 0
         self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
+        self.crowd, self.unadoptable = 0, None          # running tasks beside the one (then there is no single task); the adapter's reason against a definition
 
     # the store
     def load(self):
@@ -76,10 +77,10 @@ class World:
         if self.service_fails:
             self.service_fails -= 1
             raise owner.Unreadable("ECS did not answer")
-        t = self.task
-        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": 1 if t else 0, "pending": self.pending,
-                "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start, "restartable": self.restartable,
-                "stopped": list(self.stopped)}
+        t = None if self.crowd else self.task           # as the adapter gives it: a task only when exactly one runs
+        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd,
+                "pending": self.pending, "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start,
+                "restartable": self.restartable, "unadoptable": self.unadoptable, "stopped": list(self.stopped)}
 
     def stop_task(self):
         """ECS has stopped the task: it reads as STOPPED and nothing runs."""
@@ -1080,3 +1081,53 @@ def test_an_open_that_is_journalled_and_not_confirmed_is_repeated_and_never_foll
     run(w)
     opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
     assert phase(w) == "awake" and not w.app["closed"] and {o[2] for o in opens} == {reopen["seq"]} and w.state["route"] == "alb"
+
+
+def asleep_world():
+    """Asleep after one sleep; nothing is wanted."""
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    w.clock += 121
+    run(w)
+    assert phase(w) == "asleep" and w.task is None and w.desired == 0 and ("scale", 1) not in w.calls
+    return w
+
+
+@pytest.mark.parametrize("shape", ["two running tasks", "one pending task"])
+@pytest.mark.parametrize("asked", ["wake", "back"])
+def test_a_start_is_sent_only_to_a_service_that_is_positively_empty(shape, asked):
+    """The adapter's contract, section 12.1, from two offline probes of 2026-12-02: no single task is not
+    no task. With two running tasks, or one that is pending, at desired 0, nothing is started and nothing is written,
+    from asleep and on the way back alike; once the service is empty the start goes out, once."""
+    w = asleep_world()
+    if asked == "back":                                  # the way back from a phase that is not asleep, with no task and none wanted
+        w.state.update(phase="halted", why="a refusal")
+        w.alb = True
+    w.want[asked] = 1
+    w.crowd, w.pending = (2, 0) if shape == "two running tasks" else (0, 1)
+    run(w)                                               # a wake is latched first; then the call stops
+    version, state = w.version, copy.deepcopy(w.state)
+    got = run(w)[1]
+    assert got["state"] == "stopped" and ("not empty" in got["text"] or "shows desired 0" in got["text"])
+    assert ("scale", 1) not in w.calls and (w.version, w.state) == (version, state)
+    w.crowd, w.pending = 0, 0
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and not w.app["closed"]
+
+
+def test_a_task_whose_definition_is_not_the_reviewed_launch_is_not_adopted():
+    """The adapter's contract, sections 4 and 12.4: the adapter's own reason against a definition comes before the
+    owner's checks. A replacement of such a definition stays closed and the cycle halts with that reason; so does a
+    task the owner started."""
+    w = World()
+    w.unadoptable = "its container has a command of its own"
+    w.replace()                                          # ECS replaces the task while the owner says awake
+    run(w)
+    assert phase(w) == "halted" and "not the reviewed launch: its container has a command of its own" in w.state["why"]
+    assert w.app["closed"] and not [c for c in w.calls if c[0] == "gate"]
+    w = asleep_world()
+    w.unadoptable, w.want["wake"] = "an image named by tag", 1
+    run(w)
+    assert phase(w) == "halted" and "an image named by tag" in w.state["why"] and w.app["closed"] and w.calls.count(("scale", 1)) == 1
+    assert w.state["wake"] == {"pending": 1, "served": 0}        # the visitor's wake is still pending
