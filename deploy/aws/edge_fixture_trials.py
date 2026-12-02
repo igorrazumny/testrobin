@@ -23,7 +23,8 @@ What it claims and what it does not:
   CloudFront's own 503s (capacity, limits), which no custom page replaces.
 - The page's script is never run: these are plain GETs. The page's real wake journey is part 4's and the window's.
 - Every phase asks under a path that is new for that phase, so nothing asked before can answer for it.
-- A phase counts only when the distribution read Deployed and as intended before it AND reads the same ETag after it.
+- A phase counts only when the distribution read Deployed and as intended before it AND reads the same ETag after it,
+  and is asked only while NO request of the run is unresolved: a waived one counts, because it can still arrive.
 Every aws call goes through the run tool's one function (aws_.aws); the only process this file starts is curl.
 """
 import fcntl
@@ -135,8 +136,8 @@ def setting(mapped):
     if state is None or not state.get("created") or state.get("removed"):
         raise Refused("there is no created run (make edge-fixture ARGS=--create first); nothing was asked")
     run_.bound(state)
-    if run_.blocking(state):
-        raise Refused("requests of the run are unresolved (make edge-fixture ARGS=--status); nothing was asked")
+    if run_.open_ops(state):                             # a WAIVED request counts too: it can still arrive and change the run's things
+        raise Refused("requests of the run are unresolved, waived ones included (make edge-fixture ARGS=--status): this is no quiet experiment; nothing was asked")
     if tuple(state.get("mapped") or ()) != tuple(mapped):
         raise Refused(f"the run's record says mapped codes {state.get('mapped')}, and this phase needs {list(mapped)}")
     n, res = run_.names(state["run"]), state["resources"]
@@ -220,8 +221,8 @@ def mapping():
         passed = (state.get("trials") or {}).get("unmapped") or {}
         if not passed.get("passed") or passed.get("etag_after") != got[1] or got[0] != "Deployed":
             raise Refused("the unmapped phase has not passed on the distribution as it is now (its ETag, Deployed); run --unmapped first; nothing was changed")
-        if [o for o in run_.blocking(state) if (o["resource"], o["kind"]) != ("distribution", "update")]:
-            raise Refused("other requests of the run are unresolved; nothing was changed")
+        if [o for o in run_.open_ops(state) if (o["resource"], o["kind"]) != ("distribution", "update") or o.get("waived")]:
+            raise Refused("other requests of the run are unresolved, waived ones included; nothing was changed")
         op = run_.with_config(wanted, lambda path: run_.send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
                                                            "--id", ident, "--if-match", got[1], "--distribution-config", path))
         if op["outcome"] == "refused":

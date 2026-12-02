@@ -145,6 +145,29 @@ def test_a_phase_asks_nothing_unless_the_run_and_its_distribution_are_exactly_as
     assert code == 1 and "there is no created run" in out and world.edge.asked == []
 
 
+def test_a_waived_request_is_still_an_unresolved_one_for_the_trials(world, capsys):
+    """A waiver resolves nothing, so a run with one is no quiet experiment."""
+    state = record(world)
+    state["ops"].append({"seq": len(state["ops"]) + 1, "kind": "update", "resource": "log", "operation": "PutRetentionPolicy", "at": "2026-12-02T00:00:00Z",
+                         "epoch": 0, "outcome": "unknown", "detail": "TimeoutExpired", "waived": "WAIVED by the operator"})
+    world.state.write_text(json.dumps(state))
+    assert run.blocking(record(world)) == [] and len(run.open_ops(record(world))) == 1
+    for phase in ("--unmapped", "--map"):
+        code, out = go(world, capsys, phase)
+        assert code == 1 and world.edge.asked == [] and not updates(world)
+    code, out = go(world, capsys, "--unmapped")
+    assert "waived ones included" in out and "no quiet experiment" in out
+    state["ops"].pop()                                 # the same for --map once the unmapped phase has passed: a waived update of the distribution
+    world.state.write_text(json.dumps(state))
+    assert go(world, capsys, "--unmapped")[0] == 0
+    state = record(world)
+    state["ops"].append({"seq": len(state["ops"]) + 1, "kind": "update", "resource": "distribution", "operation": "UpdateDistribution", "at": "2026-12-02T00:00:00Z",
+                         "epoch": 0, "outcome": "unknown", "detail": "TimeoutExpired", "waived": "WAIVED by the operator"})
+    world.state.write_text(json.dumps(state))
+    code, out = go(world, capsys, "--map")
+    assert code == 1 and "other requests of the run are unresolved, waived ones included" in out and not updates(world)
+
+
 def test_a_phase_does_not_count_when_the_distribution_changed_during_it(world, capsys):
     def touch():
         world.dists[base.dist_of(world)]["etag"] = "E9"
