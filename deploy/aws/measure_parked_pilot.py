@@ -32,6 +32,9 @@ if mp is None:                              # loaded on its own: bring the DNS p
     _spec.loader.exec_module(mp)
     mp._PILOT = sys.modules.get(__name__)
 aws_, Refused, say = mp.aws_, mp.Refused, mp.say
+_compare = importlib.util.spec_from_file_location("config_compare", Path(__file__).resolve().parent / "config_compare.py")
+compare_ = importlib.util.module_from_spec(_compare)
+_compare.loader.exec_module(compare_)             # the complete comparison, shared with the disposable half's tool
 
 REGION = "us-east-2"
 ENDPOINT = f"s3-website.{REGION}.amazonaws.com"      # plain HTTP only; it answers by the Host it is given
@@ -237,27 +240,12 @@ UNORDERED = ("config.DefaultCacheBehavior.AllowedMethods.Items", "config.Default
 
 def differences(actual, wanted, path="config"):
     """Where the distribution's actual configuration is not what this run wrote down, as a list of paths (empty: it is
-    the intent). The comparison is complete: every key the intent names must hold the intended value and type, a list
-    the same members in the same order, and a key the intent does not name is a difference too, at any value, unless
-    it is an empty Items list beside a Quantity of 0 or one of HARMLESS at one of its listed values (An attached origin request policy, Origin Shield switched on and a second cache behaviour
-    all passed as additions)."""
-    if isinstance(wanted, dict):
-        if not isinstance(actual, dict):
-            return [path]
-        found = [d for key in sorted(wanted) for d in differences(actual.get(key), wanted[key], f"{path}.{key}")]
-        for key in sorted(set(actual) - set(wanted)):
-            where = re.sub(r"\[[0-9]+\]", "[]", f"{path}.{key}")
-            empty_items = key == "Items" and actual[key] == [] and wanted.get("Quantity") == 0
-            if not empty_items and actual[key] not in HARMLESS.get(where, ()):
-                found.append(f"{path}.{key} (not in the intent)")
-        return found
-    if isinstance(wanted, list):
-        if not isinstance(actual, list) or len(actual) != len(wanted):
-            return [path]
-        if path in UNORDERED and all(isinstance(x, str) for x in actual + wanted):
-            return [] if sorted(actual) == sorted(wanted) else [path]       # the same members, each as often; their order is CloudFront's
-        return [d for n, item in enumerate(wanted) for d in differences(actual[n], item, f"{path}[{n}]")]
-    return [] if actual == wanted and type(actual) is type(wanted) else [path]
+    the intent). The comparison is complete (deploy/aws/config_compare.py, where this rule now lives so that other
+    tools judge by the same one): every key the intent names must hold the intended value and type, a list the same
+    members in the same order, and a key the intent does not name is a difference too, at any value, unless it is an
+    empty Items list beside a Quantity of 0 or one of HARMLESS at one of its listed values (An attached origin request policy, Origin Shield switched on and a second cache behaviour all passed
+    as additions)."""
+    return compare_.differences(actual, wanted, HARMLESS, UNORDERED, path)
 
 
 def drift(config, wanted, enabled=None):
