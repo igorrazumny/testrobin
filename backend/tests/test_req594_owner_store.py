@@ -255,7 +255,10 @@ def unknown_journal(phase="publishing"):
 def test_with_the_journals_version_unknown_only_a_save_that_changes_held_alone_is_sent():
     """Trace 19 (and 14): the one validated exception, on the owner's version alone; every other save is not sent."""
     table, s, version, read, receipt = unknown_journal()
-    assert s.owner_save(version, dict(read, held=receipt, phase="halted")) == "conflict" and table.writes == []
+    asked = table.attempts
+    for name in ({"version": None}, {}, {"version": True}, {"version": 0}, {"version": "10"}):      # no version is never a permission
+        assert s.owner_save(version, dict(read, phase="proving", name=name)) == "conflict"
+    assert s.owner_save(version, dict(read, held=receipt, phase="halted")) == "conflict" and table.writes == [] and table.attempts == asked
     assert s.owner_save(version, dict(read)) == "conflict" and table.writes == []                 # nothing to keep: no such save
     assert s.owner_save(version, dict(read, held=receipt)) == "ok"
     assert table.writes == [sorted([store.OWNER, store.OWNER_VERSION])] and table.value(store.OWNER)["held"] == receipt
@@ -268,6 +271,15 @@ CLAIM = {"seq": 9, "claim": "c" * 32, "marker": "m", "batch": {}, "before": {}, 
          "outcome": "dispatching", "id": None, "claimed": "t"}
 OPEN = dict(J, seq=9, open=CLAIM)
 DONE = dict(CLAIM, outcome="accepted", id="/change/C1", confirmed="insync", closed="t")
+ACCEPTED = dict(OPEN, open=dict(CLAIM, outcome="accepted", id="/change/C1"))
+
+
+def closing(entry=None, published=None):
+    """The confirmed closing of ACCEPTED, bent in one place."""
+    was = dict(CLAIM["want"], id="/change/C1", claim="c" * 32, confirmed="insync")
+    return dict(OPEN, open=None, done=[dict(DONE, **(entry or {}))], rev=9, published=dict(was, **(published or {})))
+
+
 KINDS = [
     ("a new claim", J, OPEN, "claim"),
     ("a claim that skips a number", J, dict(OPEN, seq=10), None),
@@ -285,6 +297,17 @@ KINDS = [
     ("a closing of another claim", OPEN, dict(OPEN, open=None, done=[dict(CLAIM, claim="d" * 32, outcome="never_sent", confirmed=None)]), None),
     ("a closing that rewrites the history", dict(OPEN, done=[{"claim": "e" * 32}]), dict(OPEN, open=None, done=[dict(CLAIM, outcome="never_sent", confirmed=None)]), None),
     ("the active marker taken away", J, {k: v for k, v in OPEN.items() if k != "active"}, None),
+    ("its closing as refused", OPEN, dict(OPEN, open=None, done=[dict(CLAIM, outcome="refused: InvalidChangeBatch", confirmed=None, closed="t")]), "same"),
+    ("a refusal that carries a confirmation", OPEN, dict(OPEN, open=None, done=[dict(CLAIM, outcome="refused: X", confirmed="insync", closed="t")]), None),
+    ("a receipt accepted without an id", OPEN, dict(OPEN, open=dict(CLAIM, outcome="accepted", id=None)), None),
+    ("a closing that changes what the operation wanted", ACCEPTED, closing(entry={"want": {}}), None),
+    ("a closing that replaces its batch", ACCEPTED, closing(entry={"batch": {"x": 1}}), None),
+    ("a closing that changes its marker", ACCEPTED, closing(entry={"marker": "other"}), None),
+    ("a closing that changes its sequence", ACCEPTED, closing(entry={"seq": 10}), None),
+    ("an accepted operation closed as never sent and still published", ACCEPTED, closing(entry={"outcome": "never_sent"}), None),
+    ("a closing that drops the operation's id", ACCEPTED, closing(entry={"id": None}), None),
+    ("a closing that publishes another change id", ACCEPTED, closing(published={"id": "/change/C2"}), None),
+    ("a closing with an invented confirmation", ACCEPTED, closing(entry={"confirmed": "trust me"}, published={"confirmed": "trust me"}), None),
     ("the hand-over changed", J, dict(OPEN, handover={}), None),
     ("nothing", J, J, None),
 ]
@@ -311,8 +334,11 @@ def test_what_does_not_read_as_the_two_values_stops_the_caller_that_asked():
         step(table, names).mover_load()
     table, names = world()
     del table.item[store.OWNER], table.item[store.OWNER_VERSION]
+    table.put(store.JOURNAL, store.JOURNAL_VERSION, {k: v for k, v in journal().items() if k != "active"}, 10)      # never activated
     s = step(table, names)
     assert s.owner_load() == (None, None) and s.decision is None and s.owner_save(1, state()) == "conflict"
+    with pytest.raises(mover.Unreadable, match="active marker"):          # readable as inactive; never for the mover's change
+        step(table, names).mover_load()
     table, names = world()
     table.put(store.JOURNAL, store.JOURNAL_VERSION, {k: v for k, v in journal().items() if k != "active"}, 10)
     with pytest.raises(mover.Unreadable, match="active marker"):
@@ -338,3 +364,28 @@ def test_an_unanswered_save_of_the_owner_is_unknown_and_its_version_is_still_thi
     assert s.owner_save(7, read) == "conflict" and s.owner_save(8, dict(read, phase="opening")) == "ok"
     assert s.owner_save(9, dict(read, phase="awake")) == "ok" and table.number(store.OWNER_VERSION) == 10      # its own write is its next version
     assert s.owner_save(True, read) == "conflict"                    # a version that is no number of this step's
+
+
+INCOHERENT = {
+    "no journal": lambda t: (t.item.pop(store.JOURNAL), t.item.pop(store.JOURNAL_VERSION)),
+    "a journal without the marker": lambda t: t.put(store.JOURNAL, store.JOURNAL_VERSION, {k: v for k, v in journal().items() if k != "active"}, 10),
+    "a marker that is false": lambda t: t.put(store.JOURNAL, store.JOURNAL_VERSION, journal(active=False), 10),
+    "an empty marker": lambda t: t.put(store.JOURNAL, store.JOURNAL_VERSION, journal(active={}), 10),
+    "another owner's epoch": lambda t: t.put(store.JOURNAL, store.JOURNAL_VERSION, journal(active={"epoch": "another", "at": "t"}), 10),
+    "a marker and no owner": lambda t: (t.item.pop(store.OWNER), t.item.pop(store.OWNER_VERSION)),
+    "an owner without an epoch": lambda t: t.put(store.OWNER, store.OWNER_VERSION, {k: v for k, v in state().items() if k != "epoch"}, 7),
+}
+
+
+@pytest.mark.parametrize("what", list(INCOHERENT))
+def test_an_item_that_is_not_one_activation_is_read_for_no_action(what):
+    """The owner's state with its epoch, the journal, and the journal's marker naming that
+    very epoch are ONE activation or nothing is read for an action. The real mover through such a step sends nothing."""
+    table, names = world()
+    INCOHERENT[what](table)
+    with pytest.raises(owner.Unreadable, match="one activation"):
+        step(table, names).owner_load()
+    with pytest.raises(mover.Unreadable, match="one activation"):
+        step(table, names).mover_load()
+    got = mover.step(step(table, names).mover_env(), ("live", IP), proof="insync")
+    assert got["state"] == "stopped" and names.sent == [] and table.attempts == 0
