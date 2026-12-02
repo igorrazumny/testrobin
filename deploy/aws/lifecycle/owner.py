@@ -34,8 +34,8 @@ The rules behind it:
   and number, never a third.
 - What must outlive a cycle is state of its own: `route` ("alb" once the way back was asked: the app is then proved
   through the public name and the origin name is left alone, also for a later replacement, and a sleep is refused),
-  `goal` (what the app is owed, a back, a recovery or a wake, kept until awake: a start that was never launched closes
-  the request, not the goal; a start the service REFUSES ends the goal with the cycle halted, is not sent again by
+  `goal` (what the app is owed, a back, a recovery or a wake, kept until awake, with the time it was first set, which a
+  new attempt does not renew: a start that was never launched closes the request, not the goal; a start the service REFUSES ends the goal with the cycle halted, is not sent again by
   itself, and only a new back intent takes it up), `affected` (the tasks seen while an accepted stop completes: each
   must read as STOPPED) and `carried` (gate commands journalled and not confirmed).
 - The name is the mover's: its unresolved, drift and stopped results do not end anything here, the owner stays in its
@@ -59,7 +59,8 @@ env gives (each may raise Unreadable; nothing has then been changed by that call
   gate(command) -> ("answered", status, body) | ("unanswered", why)       POST /_control/admission, one request
   ready() -> ("answered", status, body) | ("unanswered", why)             GET /_control/ready through the public name
   scale(count) -> ("accepted", detail) | ("refused", code) | ("unknown", why) | ("unsent", why)     UpdateService, one request
-  mover(want, receipt) -> origin_mover.step's result, under the "insync" proof rule; (None, None) only looks
+  mover(want, receipt) -> origin_mover.step's result, under the "insync" proof rule; (None, None) only looks. A "done" is
+               taken only with its complete "evidence" for the target asked, which is kept as `name`
   now() -> seconds;  new_id() -> a new identifier for an operation
 """
 WAIT_SECONDS = 120          # between the confirmed parking and the stop (the plan, section 1)
@@ -149,6 +150,18 @@ def acceptable(snap):
     if not snap.get("address"):
         return "it has no public address"
     return None
+
+
+def name_proof(got, target):
+    """The evidence of the mover's "done", when it is complete and for the target asked; None otherwise (I1: a transition
+    that consumes a result of the mover names what it consumed, and nothing of another call is ever taken for it)."""
+    ev = got.get("evidence")
+    whole = lambda v: isinstance(v, int) and not isinstance(v, bool)      # noqa: E731
+    if not isinstance(ev, dict) or list(ev.get("target") or []) != [target[0], target[1]] or ev.get("confirmed") != "insync":
+        return None
+    if not (whole(ev.get("revision")) and whole(ev.get("version")) and isinstance(ev.get("claim"), str) and ev["claim"] and isinstance(ev.get("id"), str) and ev["id"]):
+        return None
+    return {key: ev[key] for key in ("target", "revision", "claim", "id", "confirmed", "version")}
 
 
 def consumed(state):
@@ -349,7 +362,7 @@ def step(env, receipt=None):
                 if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
                     return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "
                                              f"pending {snap['pending']}, desired {snap['desired']}", phase)
-                goal = state.get("goal") or ({"kind": "recover"} if affected else None)       # a replacement was seen: the app is owed (I10)
+                goal = state.get("goal") or ({"kind": "recover", "since": now} if affected else None)       # a replacement was seen: the app is owed (I10)
                 new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
                                  sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
                 return write(env, version, new, "progress", "the bound task is stopped, no task runs and none is starting: asleep")
@@ -371,7 +384,7 @@ def step(env, receipt=None):
             # The cached phase proves nothing: also from "awake" the task that is there is read, proved through
             # the public name and opened again before the way back counts as done. The goal stays until then.
             seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
-            marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq})
+            marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq, "since": goal.get("since") or now})
             cycle = {"kind": "back", "seq": seq, "began": now}
             if empty(snap):                                               # positively empty: the way back starts a task
                 return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
@@ -393,7 +406,7 @@ def step(env, receipt=None):
                                  f"task {snap['task']}): somebody else changed it; nothing is done")
             if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
                 kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
-                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq")),
+                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq"), since=goal.get("since") or now),
                            back_seen=max(int(state.get("back_seen") or 0), int(want["back"])), route="alb" if kind == "back" else state.get("route"))
                 return begin_scale(env, version, new, 1, "starting")
             return result("idle", "asleep; nothing is wanted", phase)
@@ -447,11 +460,14 @@ def step(env, receipt=None):
                     pass
                 return result("receipt-unsaved", got["text"], phase, False, receipt=got["receipt"])
             if got["state"] == "done":
+                proof = name_proof(got, target)
+                if proof is None:
+                    raise Unreadable("the mover said done without complete evidence for the target asked; nothing advances")
                 if phase == "parking":
                     at = env.now()                                         # AFTER the confirming call returned (I8)
-                    return write(env, version, dict(state, phase="waiting", deadline=at + WAIT_SECONDS), "progress",
+                    return write(env, version, dict(state, phase="waiting", deadline=at + WAIT_SECONDS, name=proof), "progress",
                                  f"the name is parked and confirmed; the task is stopped {WAIT_SECONDS} s from now", False)
-                return write(env, version, dict(state, phase="proving"), "progress", "the name is live for the bound task and confirmed: proving")
+                return write(env, version, dict(state, phase="proving", name=proof), "progress", "the name is live for the bound task and confirmed: proving")
             if got["state"] == "refused":
                 return write(env, version, dict(state, phase="halted", why=f"Route 53 refused the name's change: {got['text']}"), "halted", f"the name's change was refused: {got['text']}", False)
             if got["state"] == "conflict":
