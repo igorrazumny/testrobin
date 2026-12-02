@@ -899,3 +899,105 @@ def test_a_way_back_over_an_unanswered_close_keeps_the_close_in_the_envelope_unt
     assert phase(w) == "awake" and not w.app["closed"] and w.state["done"][-1]["superseded"] == [close["seq"]] and w.state["carried"] == []
     opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
     assert len(opens) == 2 and opens[0][2] == opens[1][2]
+
+
+def test_a_start_for_the_way_back_goes_straight_to_proving():
+    """The route decides where an accepted start goes: with the way back in force the origin name is not the next step,
+    and nothing has to be abandoned to find that out."""
+    w = waiting_world()
+    w.clock += 121
+    run(w)
+    assert phase(w) == "asleep"
+    w.want["back"], w.alb = 3, True
+    owner.step(w)                                        # the start is journalled, sent and accepted
+    assert phase(w) == "starting" and w.state["route"] == "alb"
+    done = len(w.state["done"])
+    owner.step(w)
+    assert phase(w) == "proving" and [d["what"] for d in w.state["done"][done:]] == ["started"]
+    run(w)
+    assert phase(w) == "awake" and "abandoned" not in [d["what"] for d in w.state["done"][done:]]
+
+
+def test_the_way_back_asked_of_an_app_that_is_awake_and_unchanged_is_still_proved_and_opened():
+    """A new back intent is taken from awake too, also when the bound task is still the one that runs."""
+    w = World()
+    w.want["back"], w.alb = 3, True
+    run(w)
+    gates = [c for c in w.calls if c[0] == "gate"]
+    assert phase(w) == "awake" and w.state["back_seen"] == 3 and w.state["route"] == "alb" and w.state["goal"] is None
+    assert [g[1] for g in gates] == ["open"] and gates[0][2] > 1 and [c[0] for c in w.calls] == ["gate"]
+    assert run(w)[1]["state"] == "idle" and len(w.calls) == 1      # asked once, done once
+
+
+def test_the_way_back_is_taken_up_again_by_its_goal_when_its_start_was_never_launched_before_asleep():
+    """The intent is marked as seen when its start is journalled; a start that never went out, from a phase that is not
+    asleep, leaves the goal, and the goal brings the owner back to it."""
+    w = waiting_world()
+    w.task, w.desired = None, 0                          # the task is gone and nothing is wanted of the service
+    w.want["back"], w.alb = 4, True
+    w.scale_mode = ["unsent"]
+    owner.step(w)
+    assert phase(w) == "waiting" and w.state["back_seen"] == 4 and w.state["goal"] == {"kind": "back", "seq": 4} and ("scale", 1) not in w.calls
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and not w.app["closed"] and w.state["goal"] is None
+
+
+@pytest.mark.parametrize("desired", [0, 2])
+def test_an_accepted_start_whose_service_wants_another_count_stops_the_call(desired):
+    w = waiting_world()
+    w.clock += 121
+    run(w)
+    w.want["wake"] = 1
+    owner.step(w), owner.step(w)                         # latched; the start journalled, sent and accepted
+    assert phase(w) == "starting" and w.state["open"]["outcome"] == "accepted"
+    w.desired, before = desired, list(w.calls)
+    for _ in range(3):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "somebody else changed it" in got["text"] and phase(w) == "starting" and w.calls == before
+    w.desired = 1
+    run(w)
+    assert phase(w) == "awake"
+
+
+@pytest.mark.parametrize("desired", [0, 2])
+@pytest.mark.parametrize("at", ["awake", "closing", "deadline"])
+def test_a_task_phase_whose_service_wants_another_count_stops_the_call(at, desired):
+    if at == "awake":
+        w = World()
+        w.want["sleep"] = 1
+    elif at == "closing":
+        w = World()
+        w.want["sleep"] = 1
+        owner.step(w)
+    else:
+        w = waiting_world()
+        w.clock += 121
+    w.desired, before, was = desired, list(w.calls), phase(w)
+    for _ in range(3):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "somebody else changed it" in got["text"] and phase(w) == was and w.calls == before
+    w.desired = 1
+    run(w)
+    assert len(w.calls) > len(before)
+
+
+@pytest.mark.parametrize("left", ["pending", "desired", "running"])
+def test_stopped_evidence_for_every_task_is_not_asleep_while_the_service_still_shows_one(left):
+    """Asleep needs the service's own counts beside the tasks' terminal evidence."""
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["slow"]
+    run(w)
+    task = w.task
+    w.stopped.append(task["arn"])
+    if left != "running":                                # "running": the list says STOPPED and the task is still counted as running
+        w.task = None
+    if left == "pending":
+        w.pending = 1
+    if left == "desired":
+        w.desired = 1
+    for _ in range(3):
+        assert run(w)[1]["state"] == "pending" and phase(w) == "stopping" and w.state["open"]["outcome"] == "accepted"
+    w.task, w.pending, w.desired = None, 0, 0
+    run(w)
+    assert phase(w) == "asleep" and w.calls.count(("scale", 0)) == 1

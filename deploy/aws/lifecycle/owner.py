@@ -23,8 +23,15 @@ Every call goes the same way:
 
 The rules behind it:
 - One gate or task-count operation is open at a time (`open`), with an id, written before it is sent and never sent
-  again unanswered. The gate's exact command is repeated with its own number; a reopen follows only a CONFIRMED busy
-  close (the reopen over an unanswered close, which the contract allows, is not built: the exact close is repeated).
+  again unanswered. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
+  CONFIRMED busy close. The ONE higher-numbered command over an unanswered one is the open of the way back or of a
+  recovery on the same process (I3's exception): the unanswered command is carried in full into that open's envelope
+  and is recorded as superseded only when the open is confirmed.
+- What must outlive a cycle is state of its own: `route` ("alb" once the way back was asked: the app is then proved
+  through the public name and the origin name is left alone, also for a later replacement, and a sleep is refused),
+  `goal` (what the app is owed, a back, a recovery or a wake, kept until awake: a start that was never launched closes
+  the request, not the goal), `affected` (the tasks seen while an accepted stop completes: each must read as STOPPED)
+  and `carried` (gate commands journalled and not confirmed).
 - The name is the mover's: its unresolved, drift and stopped results do not end anything here, the owner stays in its
   phase and asks the mover again, which reconciles the same change without sending. Only its refusal halts. Every
   receipt it returns is held, whatever its label, until the mover says recorded or no longer shows that claim open.
