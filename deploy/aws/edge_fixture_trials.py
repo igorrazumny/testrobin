@@ -35,6 +35,7 @@ Every aws call goes through the run tool's one function (aws_.aws); the only pro
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import secrets
@@ -75,18 +76,24 @@ def pace():
     _last_start[0] = time.monotonic()
 
 
-def probe(base, path):
+def probe(base, path, deadline=None):
     """One GET of base + path as one curl process: what it showed, with this host's wall and monotonic times and the
-    address it reached. Nothing is retried, nothing is decoded."""
-    seen = {"path": path, "wall_start": time.time(), "mono_start": time.monotonic(), "ended": "exit", "exit": None, "status": None,
-            "content_type": None, "sha256": None, "size": None, "remote_ip": None, "headers": {}}
+    address it reached. Nothing is retried, nothing is decoded. With a deadline (monotonic), the process is started
+    only before it: the check is made, and the start is dated, right where curl is launched, after everything local;
+    past it, None, and nothing was launched. The request's own time is cut to what is left of the window."""
+    seen = {"path": path, "ended": "exit", "exit": None, "status": None, "content_type": None, "sha256": None, "size": None, "remote_ip": None, "headers": {}}
     with tempfile.TemporaryDirectory() as folder:
         body, head = os.path.join(folder, "body"), os.path.join(folder, "head")
-        args = [CURL, "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", "=https", "--max-time", f"{MAX_TIME:.1f}",
-                "--connect-timeout", f"{CONNECT:.1f}", "--retry", "0", "--max-redirs", "0", "--max-filesize", str(BODY_LIMIT),
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            return None
+        most = MAX_TIME if left is None else max(min(MAX_TIME, left), 0.1)
+        args = [CURL, "-q", "--silent", "--show-error", "--noproxy", "*", "--proto", "=https", "--max-time", f"{most:.1f}",
+                "--connect-timeout", f"{min(CONNECT, most):.1f}", "--retry", "0", "--max-redirs", "0", "--max-filesize", str(BODY_LIMIT),
                 "--user-agent", AGENT, "--output", body, "--dump-header", head, "--write-out", "%{json}", base + path]
+        seen["wall_start"], seen["mono_start"] = time.time(), time.monotonic()
         try:
-            r = subprocess.run(args, capture_output=True, text=True, timeout=PROCESS)
+            r = subprocess.run(args, capture_output=True, text=True, timeout=most + (PROCESS - MAX_TIME))
         except subprocess.TimeoutExpired:
             r, seen["ended"] = None, "process-timeout"
         except OSError:
@@ -124,7 +131,12 @@ def launch(s, path, deadline=None, **marks):
     pace()
     if deadline is not None and time.monotonic() >= deadline:
         return None
-    seen = probe(s["base"], path)
+    # The real probe takes the deadline to the place where curl is started. A stand-in for it that takes only the
+    # address and the path is asked without: the check above is then the only one.
+    takes_deadline = deadline is not None and len(inspect.signature(probe).parameters) > 2
+    seen = probe(s["base"], path, deadline) if takes_deadline else probe(s["base"], path)
+    if seen is None:
+        return None
     seen.update(kind=kind(seen, s["run"], s["page"]), phase=s["phase"], token=s["token"],
                 late=deadline is not None and seen.get("mono_end", seen["mono_start"]) > deadline, **marks)
     note(s, seen)
@@ -251,7 +263,8 @@ def mapping():
     """ONE conditional update that adds exactly the three custom error responses. Its intent (the distribution, the
     ETag it is sent against, the hash of the configuration it asks for, its place in the record) is written before it
     goes out. Like every request of the run it is never sent again while unanswered. Mappings found on the
-    distribution are this run's only by THAT request: answered done or unanswered, never refused or waived, and with
+    distribution are this run's only by THAT request: answered done or unanswered, never refused or waived (an entry still marked
+    "sending" is an unanswered one: the process ended between the request and its receipt), and with
     the distribution on another ETag than the one it was sent against (Any other update
     of the run's, its disable included, is no evidence). No other request of the run may be unresolved."""
     state = run_.load()
@@ -266,7 +279,7 @@ def mapping():
     intent, mine = state.get("mapping") or {}, None
     if intent.get("id") == ident and intent.get("config_sha256") == digest and isinstance(intent.get("seq"), int) and 0 < intent["seq"] <= len(state["ops"]):
         op = state["ops"][intent["seq"] - 1]
-        if (op["resource"], op["kind"], op["operation"]) == ("distribution", "update", "UpdateDistribution") and op["outcome"] in ("done", "unknown") and not op.get("waived"):
+        if (op["resource"], op["kind"], op["operation"]) == ("distribution", "update", "UpdateDistribution") and op["outcome"] in ("done", "unknown", "sending") and not op.get("waived"):
             mine = op
     if [o for o in run_.open_ops(state) if o is not mine]:
         raise Refused("other requests of the run are unresolved, waived ones included; nothing was changed")
@@ -301,7 +314,7 @@ def mapping():
         if got is None or run_.differs(wanted, got[2]) or got[1] == sent_against:
             raise Refused("the distribution does not show the mappings yet and the update's outcome is in the record; run --map again "
                           "later: the update is looked for, and it is not sent again while it is unanswered")
-    if mine["outcome"] == "unknown" and not mine.get("settled"):
+    if mine["outcome"] in ("unknown", "sending") and not mine.get("settled"):    # "sending": the process ended between the request and its receipt
         mine["settled"] = "read with exactly the three mappings, on another ETag than the one it was sent against"
     state["mapped"] = list(CODES)
     run_.save(state)
@@ -312,8 +325,11 @@ def mapping():
 
 def edges(rows):
     """The flip per edge location, from the answers that came in time and name their location. For one location: the
-    first new path that showed the origin's 200 there; the errors of the fixed path seen there before it; the fixed
-    path's last error and first 200 there. Durations are of this host's monotonic clock."""
+    first new path that showed the origin's 200 there (the control); the errors of the fixed path seen there before
+    it; the fixed path's last error and first 200 there. A location is complete only with the control, three errors
+    before it, AND the fixed path seen there afterwards or at its 200: its own 200 (a signed interval; negative when
+    it came one request before the control) or an error after the control (a lower bound, up to the last time it was
+    seen there, not to the window's end). Durations are of this host's monotonic clock."""
     found, void = [], []
     for pop in sorted({r["headers"].get("x-amz-cf-pop") for r in rows if r["headers"].get("x-amz-cf-pop")}):
         mine = [r for r in rows if r["headers"].get("x-amz-cf-pop") == pop]
@@ -323,7 +339,8 @@ def edges(rows):
         if oks and [e for e in errors if e > oks[0]]:
             void.append(f"at {pop} the fixed path showed the error again after its 200")
         primed = len([e for e in errors if fresh is not None and e < fresh])
-        found.append({"pop": pop, "complete": fresh is not None and primed >= FLIP_PRIME, "primed_errors": primed, "confirmed": len(oks),
+        later = [e for e in errors if fresh is not None and e > fresh]         # the fixed path seen THERE after the control, still in error
+        found.append({"pop": pop, "complete": fresh is not None and primed >= FLIP_PRIME and bool(oks or later), "primed_errors": primed, "confirmed": len(oks),
                       "last_error_after": round(errors[-1] - fresh, 3) if fresh is not None and errors else None,
                       "first_ok_after": round(oks[0] - fresh, 3) if fresh is not None and oks else None,
                       "addresses": sorted({r["remote_ip"] for r in mine if r.get("remote_ip")})})
@@ -370,7 +387,8 @@ def flip():
     else:
         result.update(passed=True, **{k: whole[0][k] for k in ("primed_errors", "last_error_after", "first_ok_after")})
         if whole[0]["first_ok_after"] is None:
-            result["why"] = f"at {whole[0]['pop']} the fixed path still showed the error {whole[0]['last_error_after']} s after a new path showed the 200, when the observing ended"
+            result["why"] = (f"at {whole[0]['pop']} the fixed path was last seen {whole[0]['last_error_after']} s after a new path showed the 200, still with the error "
+                             "(a lower bound: it was not seen there with its 200)")
     result = keep(s, result)
     if not result["passed"]:
         raise Refused(f"the flip gives no result: {result['why']}")

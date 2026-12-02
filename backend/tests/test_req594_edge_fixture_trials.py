@@ -39,7 +39,7 @@ class Edge:
     def now(self):
         return T0 + self.aws.clock
 
-    def probe(self, base_url, path):
+    def probe(self, base_url, path, *window):
         self.asked.append(path)
         state = json.loads(self.state_path.read_text())
         (ident,) = self.aws.mine()["dists"]
@@ -127,7 +127,7 @@ def test_a_502_that_is_not_the_fixtures_own_does_not_pass_as_the_source_of_a_lat
     world.edge.break_path = "prefix"
     real = world.edge.probe
 
-    def broken(base_url, path):
+    def broken(base_url, path, *window):
         world.edge.break_path = path if path.startswith("/e/502/") else None
         return real(base_url, path)
     trials.probe = broken
@@ -278,7 +278,7 @@ def test_a_fixed_path_that_keeps_the_error_is_reported_as_still_the_error_not_as
     world.edge.stick = 10000.0
     code, out = go(world, capsys, "--flip")
     got = record(world)["trials"]["flip"]
-    assert code == 0 and got["first_ok_after"] is None and "still showed the error" in got["why"] and got["last_error_after"] > 60
+    assert code == 0 and got["first_ok_after"] is None and "still with the error (a lower bound" in got["why"] and got["last_error_after"] > 60
 
 
 @pytest.mark.parametrize("bend, why", [
@@ -290,7 +290,7 @@ def test_a_flip_without_a_primed_error_or_with_another_answer_gives_no_result(wo
     monkeypatch.setattr(trials, "FLIP_AHEAD", 0 if why.startswith("INCONCLUSIVE") else 40)
     real = world.edge.probe
 
-    def later(base_url, path):
+    def later(base_url, path, *window):
         if path.startswith("/flip/"):
             bend(world)
         return real(base_url, path)
@@ -303,7 +303,7 @@ def test_a_client_failure_voids_the_flip(world, capsys):
     mapped_world(world, capsys)
     real, n = world.edge.probe, [0]
 
-    def failing(base_url, path):
+    def failing(base_url, path, *window):
         n[0] += 1
         world.edge.break_path = "client" if n[0] == 4 else None
         if n[0] == 4:
@@ -379,7 +379,7 @@ def test_the_flip_measures_nothing_without_the_fixtures_200_first(world, capsys)
     mapped_world(world, capsys)
     real = world.edge.probe
 
-    def broken(base_url, path):
+    def broken(base_url, path, *window):
         world.edge.break_path = path if path.startswith("/ok/") else None
         return real(base_url, path)
     trials.probe = broken
@@ -401,7 +401,7 @@ def test_a_fixed_path_that_shows_the_error_again_after_its_200_voids_the_flip(wo
     mapped_world(world, capsys)
     real, state = world.edge.probe, {}
 
-    def relapsing(base_url, path):
+    def relapsing(base_url, path, *window):
         if "/fixed-" in path and state.get("ok"):
             return dict(real(base_url, "/e/503/again"), path=path)
         seen = real(base_url, path)
@@ -503,7 +503,7 @@ def test_the_flips_times_are_monotonic_and_a_step_of_the_wall_clock_changes_noth
     real, offset = world.edge.probe, [0.0]
     monkeypatch.setattr(run.time, "time", lambda: T0 + world.clock + offset[0])
 
-    def stepped(base_url, path):
+    def stepped(base_url, path, *window):
         seen = real(base_url, path)
         if "/new-" in path and seen["status"] == 200 and offset[0] == 0.0:
             offset[0] = 120.0
@@ -518,7 +518,7 @@ def test_nothing_is_launched_after_the_window_and_a_late_answer_is_kept_but_not_
     world.edge.stick = 10000.0
     real, state, launched_late = world.edge.probe, {}, []
 
-    def slow(base_url, path):
+    def slow(base_url, path, *window):
         if "deadline" in state and world.clock >= state["deadline"]:
             launched_late.append(path)
         seen = real(base_url, path)
@@ -539,7 +539,7 @@ def test_a_slow_first_answer_does_not_end_the_flip_before_a_new_path_was_asked(w
     mapped_world(world, capsys)
     real, first = world.edge.probe, [True]
 
-    def slow_first(base_url, path):
+    def slow_first(base_url, path, *window):
         seen = real(base_url, path)
         if first[0] and path.startswith("/ok/"):
             first[0] = False
@@ -554,7 +554,7 @@ def test_a_slow_first_answer_does_not_end_the_flip_before_a_new_path_was_asked(w
 def test_every_answer_is_on_disk_with_its_token_before_the_next_is_asked(world, capsys):
     real, seen = world.edge.probe, []
 
-    def counting(base_url, path):
+    def counting(base_url, path, *window):
         seen.append(len(lines(world)))                   # what the file holds when this one is asked
         return real(base_url, path)
     trials.probe = counting
@@ -606,3 +606,89 @@ def test_a_mapping_request_answered_done_is_not_sent_again_when_the_mappings_are
     world.state.write_text(json.dumps(state))
     code, out = go(world, capsys, "--map")
     assert code == 1 and "is in the record and the distribution does not show the mappings" in out and len(updates(world)) == 1
+
+
+def test_a_mapping_request_whose_receipt_was_never_written_is_settled_by_the_same_reading(world, capsys):
+    """The process ends after the update applied and before its outcome was saved; the
+    record says "sending". The mappings on a moved ETag settle exactly that request; absent, it is not sent again."""
+    go(world, capsys, "--unmapped")
+    real = world.aws
+
+    def dying(*args):
+        if list(args[:2]) == ["cloudfront", "update-distribution"]:
+            real(*args)
+            raise SystemExit("killed before the receipt")
+        return real(*args)
+    run.aws_.aws = dying
+    with pytest.raises(SystemExit):
+        trials.main(["--map"])
+    run.aws_.aws = real
+    assert record(world)["ops"][-1]["outcome"] == "sending" and record(world)["mapped"] == []
+    code, out = go(world, capsys, "--map")
+    assert code == 0 and record(world)["mapped"] == [502, 503, 504] and len(updates(world)) == 1 and not run.open_ops(record(world))
+
+
+def test_a_mapping_request_left_as_sending_is_not_sent_again_while_the_mappings_are_absent(world, capsys):
+    go(world, capsys, "--unmapped")
+    real = world.aws
+
+    def dying(*args):
+        if list(args[:2]) == ["cloudfront", "update-distribution"]:
+            raise SystemExit("killed before anything applied")
+        return real(*args)
+    run.aws_.aws = dying
+    with pytest.raises(SystemExit):
+        trials.main(["--map"])
+    run.aws_.aws = real
+    code, out = go(world, capsys, "--map")
+    assert code == 1 and "it is not sent again" in out and updates(world) == [] and record(world)["mapped"] == []
+
+
+def test_a_location_where_the_fixed_path_was_not_seen_after_the_control_is_not_complete(world, capsys):
+    """From the threshold on the fixed path is answered in Zurich and the new paths stay in Frankfurt.
+    Frankfurt has the control and the errors before it and nothing of the fixed path afterwards."""
+    mapped_world(world, capsys)
+    world.edge.pop = lambda path: "ZRH55-P2" if "/fixed-" in path and world.edge.now() >= int(path.split("/")[2]) - 1 else "FRA56-P1"
+    code, out = go(world, capsys, "--flip")
+    got = record(world)["trials"]["flip"]
+    assert code == 1 and "INCONCLUSIVE" in out and got["passed"] is False and [e["complete"] for e in got["edges"]] == [False, False]
+    assert got["edges"][0]["pop"] == "FRA56-P1" and got["edges"][0]["primed_errors"] >= 3 and got["edges"][0]["first_ok_after"] is None
+
+
+def test_the_real_probe_starts_nothing_after_the_deadline_also_when_its_own_setup_was_slow(monkeypatch):
+    """The check is at the place where curl is started, and the start is dated there."""
+    clock, started = [4.0], []
+    real_directory = trials.tempfile.TemporaryDirectory
+
+    class Slow:
+        def __enter__(self):
+            self.under = real_directory()
+            name = self.under.__enter__()
+            clock[0] += 1.0
+            return name
+
+        def __exit__(self, *args):
+            return self.under.__exit__(*args)
+
+    def curl(args, **more):
+        started.append((clock[0], args[args.index("--max-time") + 1], more["timeout"]))
+        raise OSError("no curl here")
+    monkeypatch.setattr(trials.tempfile, "TemporaryDirectory", Slow)
+    monkeypatch.setattr(trials.subprocess, "run", curl)
+    monkeypatch.setattr(trials.time, "monotonic", lambda: clock[0])
+    assert trials.probe("https://d1.cloudfront.net", "/ok/x", 4.5) is None and started == []
+    seen = trials.probe("https://d1.cloudfront.net", "/ok/x", 9.0)                 # 3 s are left when curl starts: its own limit is cut to them
+    assert started == [(6.0, "3.0", 8.0)] and seen["mono_start"] == 6.0 and seen["ended"] == "no-program"
+
+
+def test_a_probe_that_started_nothing_gives_no_answer_and_no_line(world, capsys):
+    """The real probe refuses at the place where curl would start; launch hands that on: nothing was asked."""
+    before, seen = len(lines(world)), []
+
+    def refusing(base_url, path, deadline):
+        seen.append(deadline)
+        return None
+    trials.probe = refusing
+    s = {"base": "https://d1.cloudfront.net", "run": record(world)["run"], "page": "x", "phase": "flip", "token": "t"}
+    assert trials.launch(s, "/ok/x", world.clock + 5) is None and seen == [world.clock + 5] and len(lines(world)) == before
+
