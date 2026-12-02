@@ -350,6 +350,69 @@ def test_a_request_that_never_arrives_can_only_be_waived_and_a_waiver_resolves_n
     assert code == 0 and f"BUT 1 request(s) ({seq}) were WAIVED by an operator and are NOT resolved" in out and record(world)["waived_unresolved"] == [int(seq)]
 
 
+def test_beside_a_waived_request_no_reading_settles_a_later_unanswered_one(world, capsys):
+    """A waiver lets a second request go out; what is then read can be the effect of
+    either, so it settles neither, and the second one blocks until it is answered or waived itself."""
+    world.fail["iam create-role"] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1
+    world.clock += 901
+    assert go(world, capsys, "--waive", "1")[0] == 0
+    world.fail["iam create-role"] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1 and len(world.late) == 2
+    second = record(world)["ops"][-1]["seq"]
+    world.aws(*world.late.pop(0))                      # only the WAIVED request arrives: the role is there
+    code, out = go(world, capsys, "--create")
+    assert code == 1 and "requests of this run are still unresolved" in out and "settled" not in record(world)["ops"][second - 1]
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "NOT REMOVED" in out and f"request {second} (CreateRole" in out and record(world)["removed"] is False
+    # the same for deletes
+    w2 = Aws()
+    run.aws_.aws = w2.aws
+    world.state.unlink()
+    assert go(world, capsys, "--create")[0] == 0
+    name = name_of(world)
+    w2.fail["iam delete-role"] = ["late"]
+    assert go(world, capsys, "--remove")[0] == 1
+    first = [o for o in record(world)["ops"] if o["operation"] == "DeleteRole"][-1]["seq"]
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(first))[0] == 0
+    w2.fail["iam delete-role"] = ["late"]
+    assert go(world, capsys, "--remove")[0] == 1 and len(w2.late) == 2
+    second = [o for o in record(world)["ops"] if o["operation"] == "DeleteRole"][-1]["seq"]
+    w2.aws(*w2.late.pop(0))                            # the waived delete removes the role
+    code, out = go(world, capsys, "--remove")
+    assert name not in w2.roles and code == 1 and "NOT REMOVED" in out and f"request {second} (DeleteRole" in out and "settled" not in record(world)["ops"][second - 1]
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(second))[0] == 0
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and f"BUT 2 request(s) ({first}, {second}) were WAIVED" in out
+
+
+@pytest.mark.parametrize("call, operation, kept", [("lambda create-function", "CreateFunction", ("roles", "logs")), ("iam put-role-policy", "PutRolePolicy", ("roles",))])
+def test_what_an_open_create_would_need_is_kept_also_after_its_own_thing_was_taken_away(world, capsys, call, operation, kept):
+    """Request A waived, request B unanswered; A lands; --remove takes away
+    what A made, and B can still arrive: the role (and for a function its log group) must still be there for it."""
+    world.fail[call] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1
+    first = record(world)["ops"][-1]["seq"]
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(first))[0] == 0
+    world.fail[call] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1 and len(world.late) == 2
+    second = record(world)["ops"][-1]["seq"]
+    world.aws(*world.late.pop(0))                      # the waived one arrives
+    go(world, capsys, "--create")
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and f"NOT REMOVED: request {second} ({operation}" in out and "which is therefore kept" in out
+    assert all(world.mine()[kind] for kind in kept) and record(world)["removed"] is False
+    world.land()                                       # B arrives: what it needed was there
+    assert go(world, capsys, "--remove")[0] == 1       # still unanswered and unwaived: a reading settles nothing beside a waived one
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(second))[0] == 0
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and f"BUT 2 request(s) ({first}, {second}) were WAIVED" in out and world.mine()["roles"] == [] and world.mine()["functions"] == []
+
+
 def test_an_unanswered_delete_is_never_sent_again_and_only_its_things_absence_settles_it(world, capsys):
     """A second delete that succeeds leaves the first one free to delete a later role of the same name."""
     go(world, capsys, "--create")

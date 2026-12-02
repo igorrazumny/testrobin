@@ -24,10 +24,14 @@ to 15):
   asked, or by its target's id no longer existing. "Not there" settles no create and "still there" no delete: the
   command stops and is run again later. While a create is unanswered and its thing is not there, --remove takes
   nothing away that the thing would depend on. --remove says REMOVED only when no request of any kind is open.
+- All of this assumes that nobody else makes or deletes things under the run's names. A thing of the run's that
+  another actor deleted would let a late delete of the run's hit a later thing of that name; the tool cannot see that.
 - When a request never arrives, an operator can WAIVE it (--waive N, fifteen minutes after it at the earliest; that
   time proves nothing, it keeps a waiver from being a reflex). A waiver is an accepted risk and not a resolution: the
   request stays in the record as unresolved, the command may then send another one for the same thing, and --remove's
   last line names every waived request, because each can still arrive and make or delete a thing of the run's name.
+  Beside a waived request no reading settles anything of that kind for that thing: the second request is resolved
+  only by the service's own answer to it, and unanswered it blocks like the first until it is waived too.
 - A name is a plan, not ownership. A resource is the run's only with evidence: the record holds a request that can
   have made it (answered done, or not answered; a request the service refused made nothing and is no evidence),
   it reads exactly as this run would have made it, and from then on its own identity as the service gives it (the
@@ -174,10 +178,14 @@ def blocking(state, resource=None, kind=None):
 
 
 def settle(state, resource, kind, how):
-    """Evidence about the one unanswered request of this kind for this thing (there is never a second one: send
-    refuses it). A waived request is not settled by it: beside it another request was allowed, and a reading cannot
-    say which of the two it shows."""
-    for op in blocking(state, resource, kind):
+    """A READING as evidence about the one unanswered request of this kind for this thing. It is evidence only while
+    that request is the only one that can explain it. Once a request of this kind for this thing was waived, a second
+    one was allowed beside it, and no reading can say which of the two it shows: then
+    nothing is settled by reading, the waived request stays unresolved, and the other one is resolved only by its own
+    answer from the service; unanswered, it keeps blocking until an operator waives it too."""
+    if [o for o in open_ops(state, resource, kind) if o.get("waived")]:
+        return
+    for op in open_ops(state, resource, kind):           # none of them is waived here
         op["settled"] = how
     save(state)
 
@@ -513,13 +521,25 @@ def create():
     return 0
 
 
+# What can only be made while a thing exists: an unanswered create of one of these can still arrive and need it.
+NEEDED_BY = {"oac": ("distribution",), "url": ("distribution",), "log": ("function",), "role-policy": (), "role": ("function", "role-policy"),
+             "function": ("url", "permission:cloudfront-url", "permission:cloudfront-invoke", "distribution")}
+
+
 def drop(state, resource, there, same, operation, *args):
     """Delete one of the run's things: nothing when it is not there; refused when what is there is not the run's own
-    generation; otherwise one journalled delete. A thing that is found settles the create that made it."""
+    generation, or while an unanswered, unwaived create of something that needs it is open, whether that something is
+    there at the moment or was just taken away (Beside a waived request a
+    second create stays open after its thing was deleted, and what it would need must stay); otherwise one journalled
+    delete. A thing that is found settles the create that made it."""
     if not there:
         return
     if not same:
         raise Refused(f"what is there under the run's name for {resource} is not the one this run made (another generation); it is not deleted")
+    held = [o for needs in NEEDED_BY.get(resource, ()) for o in blocking(state, needs, "create")]
+    if held:
+        raise Refused(f"NOT REMOVED: request {held[0]['seq']} ({held[0]['operation']} of {held[0]['at']}) is unanswered: it can still arrive and make a thing "
+                      f"that needs the run's {resource}, which is therefore kept. Run --remove again later" + WAIVER.replace(" N", f" {held[0]['seq']}"))
     settle(state, resource, "create", "found, then removed")
     op = send(state, "delete", resource, operation, *args)
     if op["outcome"] == "refused" and op["detail"] not in ("NoSuchEntity", "ResourceNotFoundException", "NoSuchDistribution", "NoSuchOriginAccessControl"):
