@@ -851,7 +851,7 @@ async def start_run(req: StartRunRequest, authorization: str = Header(None)):
                             content={"error": "Headless execution is not permitted."})
 
     # REQ-606: include preparations/folder sequences and every driver's teardown in admission.
-    if execution_slots.closed():   # REQ-594 clause 11: before anything of this run is made; nothing below awaits
+    if execution_slots.refusing():   # REQ-594 clause 11: before anything of this run is made; nothing below awaits
         return JSONResponse(status_code=409, content={"error": execution_slots.SLEEPING, "sleeping": True})
     if execution_slots.blocked() or (req.headless and execution_slots.busy()):
         return JSONResponse(status_code=409, content={"error": "TestRobin's browser is in use.", "busy": True})
@@ -1112,7 +1112,7 @@ async def start_batch_run(req: BatchRunRequest, authorization: str = Header(None
         return refused
     if req.session_id not in active_connections or not browser_sessions.owned_by(req.session_id, user.org_id):  # REQ-597 clause 1
         return {"error": f"No session connected: {req.session_id}"}
-    if execution_slots.closed():   # REQ-594 clause 11
+    if execution_slots.refusing():   # REQ-594 clause 11
         return JSONResponse(status_code=409, content={"error": execution_slots.SLEEPING, "sleeping": True})
     if execution_slots.blocked():
         return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})
@@ -1384,7 +1384,7 @@ async def start_parallel_run(req: ParallelRunRequest, authorization: str = Heade
         return {"error": f"Sessions not connected: {missing}"}
     if not req.steps:
         return {"error": "No steps to execute"}
-    if execution_slots.closed():   # REQ-594 clause 11
+    if execution_slots.refusing():   # REQ-594 clause 11
         return JSONResponse(status_code=409, content={"error": execution_slots.SLEEPING, "sleeping": True})
     if execution_slots.blocked():
         return JSONResponse(status_code=409, content={"error": "A folder run is using TestRobin's browser."})

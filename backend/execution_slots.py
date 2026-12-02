@@ -66,10 +66,12 @@ def set_gate(shut, seq):
     _closed, _gate_seq = bool(shut), seq
 
 
-def admit():
-    """The early check of a start that reaches spawn() directly: before it makes anything."""
-    if _closed:
-        raise Closed(SLEEPING)
+def refusing():
+    """Whether a start asked NOW is new work the closed gate refuses. Work under the ACTIVE lease is not new: a folder
+    run's next child and an agent's prepared run reach the same start route as a person's click, and go on.
+    A lease kept in a task's context after its release is no such exception. The one
+    rule for the routes' early check and for spawn(); closed() stays the gate's raw state."""
+    return _closed and not (_holder is not None and _current.get() is _holder)
 
 
 def blocked():
@@ -147,7 +149,7 @@ def session_busy(session_id):
 
 def spawn(coroutine, session_ids=()):
     """Register sessions before scheduling; the done callback also covers early cancellation."""
-    if _closed and not (_holder is not None and _current.get() is _holder):
+    if refusing():
         coroutine.close()              # never submitted: no counter changed, nothing to clean up
         raise Closed(SLEEPING)
     ids = set(session_ids)

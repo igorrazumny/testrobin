@@ -85,14 +85,8 @@ BODY_LIMIT = 1024
 def own_identity():
     """(task ARN, start id) of this process once its task's name is established, else None: outside ECS, and while
     the name is not read yet, there is no task to name and nothing may be applied."""
-    from backend import run_owner, run_sweep
-    keeper = run_sweep._shared
-    if keeper is None or keeper.read_arn is not None:
-        return None
-    found = run_owner.parts(keeper.owner)
-    if found is None or not run_owner.TASK_ARN.fullmatch(found[0]):
-        return None
-    return found
+    from backend import run_sweep
+    return run_sweep.established()
 
 
 def gate_view(counts, identity):
@@ -145,7 +139,7 @@ async def read_body(receive, limit=BODY_LIMIT):
             return data
 
 
-def quiescence(counts, now=None):
+def quiescence(counts, now=None, identity=None):
     """The quiescence answer for the given work counts; work seen running counts as activity now."""
     busy = any(bool(v) for v in counts.values())
     if busy:
@@ -155,7 +149,7 @@ def quiescence(counts, now=None):
     return {"quiescent": not busy and idle >= IDLE_SECONDS, "idle_seconds": int(idle),
             "last_activity_at": activity.last_activity(), "work": counts,
             "protection": task_protection.state(),   # REQ-594 step 3c
-            "gate": gate_view(counts, own_identity())}   # REQ-594 step 6 part 4 (a)
+            "gate": gate_view(counts, (identity or own_identity)())}   # REQ-594 step 6 part 4 (a)
 
 
 def mount(inner, credential=None, work_counts=None, ready=None, identity=None):
@@ -198,7 +192,7 @@ def mount(inner, credential=None, work_counts=None, ready=None, identity=None):
             await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
             return
         if path == PREFIX + "quiescence":
-            answer = quiescence(work_counts())
+            answer = quiescence(work_counts(), identity=identity)
             await JSONResponse(answer, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         if path == PREFIX + "ready":

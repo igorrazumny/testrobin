@@ -64,13 +64,13 @@ def test_closed_new_work_is_refused_and_work_already_admitted_goes_on():
         execution_slots.set_gate(True, 1)
         assert execution_slots.held()                   # closing released nothing
         with execution_slots.activate(lease):
+            assert execution_slots.closed() and not execution_slots.refusing()
             child = execution_slots.spawn(nothing())    # it goes on sequencing its children
         with pytest.raises(execution_slots.Closed):     # the same call without the lease is new work
             execution_slots.spawn(nothing())
         with pytest.raises(execution_slots.Closed):
             execution_slots.acquire()
-        with pytest.raises(execution_slots.Closed):
-            execution_slots.admit()
+        assert execution_slots.refusing() and execution_slots.closed()
         await child
         execution_slots.release(lease)
         with pytest.raises(execution_slots.Closed):
@@ -168,7 +168,7 @@ def test_outside_ecs_and_before_the_name_is_established_the_process_has_no_ident
     class Keeper:
         read_arn, owner = None, run_owner.owner_of(None, "s")
     monkeypatch.setattr(run_sweep, "_shared", None)
-    assert control.own_identity() is None
+    assert control.own_identity() is None and run_sweep.established() is None
     monkeypatch.setattr(run_sweep, "_shared", Keeper)
     assert control.own_identity() is None                # "local": no task to name
     Keeper.owner = run_owner.owner_of(TASK, "s")
@@ -204,7 +204,7 @@ def test_without_the_credential_or_with_another_method_or_path_it_does_not_exist
 def test_a_lost_answer_is_recovered_by_the_read_side_and_a_start_error_is_shown(monkeypatch):
     app = mounted({"admission_held": False, "browser_reserved": False, "run_tasks": 0})
     post(app, cmd("closed", 9))
-    monkeypatch.setattr(control, "own_identity", lambda: ME)
+    monkeypatch.setattr(control, "own_identity", lambda: ("another", "one"))     # the mounted identity is the one used
     monkeypatch.setattr(execution_slots, "_gate_error", "ADMISSION_AT_START is neither open nor closed; admission is closed")
     status, answer, _ = post(app, b"", method="GET", path="/_control/quiescence")
     assert status == 200 and answer["gate"] == {"admission": "closed", "seq": 9, "error": execution_slots._gate_error, "task": TASK, "start": "start-1",
@@ -239,7 +239,7 @@ def test_each_direct_start_route_checks_the_gate_before_it_makes_anything_and_do
     spawn are one turn of the event loop and a refusal leaves no row, evidence or reserved browser behind."""
     tree = ast.parse((ROOT / "backend" / "main.py").read_text())
     (fn,) = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == route]
-    checks = [n for n in fn.body if isinstance(n, ast.If) and "execution_slots.closed()" in ast.unparse(n.test)]
+    checks = [n for n in fn.body if isinstance(n, ast.If) and "execution_slots.refusing()" in ast.unparse(n.test)]
     assert len(checks) == 1 and "SLEEPING" in ast.unparse(checks[0]) and "409" in ast.unparse(checks[0])
     after = fn.body[fn.body.index(checks[0]) + 1:]
 
