@@ -19,7 +19,10 @@ origin_mover.step their load() and save() on it, for ONE step (one call of owner
   journal's version (a mover write was not answered) the save is not sent and answers "conflict", with ONE exception:
   a save that differs from the owner's state as last read in `held` alone goes on the owner's version alone.
 - "Unknown" is never "absent" and never "unchanged": a write that was not answered makes its version unknown until the
-  next read.
+  next read. And no version is never a permission: a `name` without a whole journal version is not saved at all.
+- The item is read for an action only as ONE activation: the owner's state with its epoch, the journal, and the
+  journal's active marker naming that very epoch. An owner without its marker, a marker without its owner, or two
+  epochs, stop the caller that asked. An item with neither is not activated, and reads as that.
 
 It has no client of its own: its caller gives it `ddb` (get_item and update_item as boto3's DynamoDB client has them,
 built with exactly one attempt) and `names`, the name's side of the mover's env (listing, send, change_status,
@@ -91,17 +94,21 @@ def kind_of(before, after, keep):
         return None
     if isinstance(now, dict):                          # the receipt, written into the very claim that was open
         same = {k: v for k, v in now.items() if k not in ("outcome", "id")} == {k: v for k, v in was.items() if k not in ("outcome", "id")}
-        return "same" if same and still and was.get("outcome") == "dispatching" and now.get("outcome") in ("accepted", "unanswered") else None
+        answered = (isinstance(now.get("id"), str) and bool(now["id"])) if now.get("outcome") == "accepted" else (now.get("outcome") == "unanswered" and now.get("id") is None)
+        return "same" if same and still and was.get("outcome") == "dispatching" and answered else None
     done = after.get("done") or []
-    if now is not None or not done or not isinstance(done[-1], dict) or done[-1].get("claim") != was.get("claim"):
+    if now is not None or not done or not isinstance(done[-1], dict) or done[:-1] != (before.get("done") or [])[-(keep - 1):]:
         return None
-    if done[:-1] != (before.get("done") or [])[-(keep - 1):]:
+    closed, fixed = done[-1], lambda op: {k: v for k, v in op.items() if k not in ("outcome", "id", "confirmed", "closed")}      # noqa: E731
+    if fixed(closed) != fixed(was) or closed.get("id") != was.get("id"):      # the very operation that was open, and its own id
         return None
-    if before.get("published") == after.get("published") and before.get("rev") == after.get("rev"):      # closed without a confirmation: refused, or never sent
-        return "same" if not done[-1].get("confirmed") else None
-    want, published = was.get("want") or {}, after.get("published") or {}
-    moved = all(published.get(k) == want.get(k) for k in ("txt", "address", "rev", "mode")) and after.get("rev") == want.get("rev")
-    return "same" if moved and done[-1].get("confirmed") and published.get("claim") == was.get("claim") else None
+    outcome, confirmed, want = closed.get("outcome"), closed.get("confirmed"), was.get("want") or {}
+    if before.get("published") == after.get("published") and before.get("rev") == after.get("rev"):
+        unsent = isinstance(outcome, str) and (outcome == "never_sent" or outcome.startswith("refused: "))      # closed without a confirmation
+        return "same" if unsent and confirmed is None and was.get("outcome") == "dispatching" else None
+    proved = (outcome, confirmed) in (("accepted", "insync"), ("unanswered", "servers")) and outcome == was.get("outcome")
+    exact = after.get("published") == dict(want, id=was.get("id"), claim=was.get("claim"), confirmed=confirmed) and after.get("rev") == want.get("rev")
+    return "same" if proved and exact and isinstance(was.get("claim"), str) else None
 
 
 class Step:
@@ -131,6 +138,11 @@ class Step:
             self.deploy = json.loads(record["S"]) if record is not None else None
         except (KeyError, TypeError, ValueError):
             raise Problem("the deploy's record on the item does not read as one") from None
+        marker, epoch = (journal[1] or {}).get("active"), (owner[1] or {}).get("epoch")
+        if owner[1] is not None or marker is not None:    # activated: both values, and a marker that names the owner's own epoch
+            named = isinstance(marker, dict) and isinstance(marker.get("epoch"), str) and bool(marker["epoch"])
+            if owner[1] is None or journal[1] is None or not named or marker["epoch"] != epoch:
+                raise Problem("the owner's state and the journal's active marker do not name one activation; nothing is read for an action")
         if self.expected is not None and owner[0] not in self.expected:
             self.moved = True                           # not this step's own version: an observation, never an authority
         elif self.expected is not None:
@@ -162,18 +174,16 @@ class Step:
     def owner_save(self, version, state):
         if self.decision is None or not whole(version) or self.expected is None or version not in self.expected:
             return "conflict"                           # not a version this step read or wrote: nothing is sent
-        fresh = state.get("name") if isinstance(state.get("name"), dict) and state.get("name") != (self.state or {}).get("name") else None
-        if fresh is not None:                           # a consumed done: the journal version its evidence carries
-            paired = fresh.get("version")
-        elif self.journal is not UNKNOWN:
-            paired = self.journal[0]
+        fresh = isinstance(state.get("name"), dict) and state.get("name") != (self.state or {}).get("name")
+        if fresh or self.journal is not UNKNOWN:        # a consumed done names the journal version of its own evidence
+            paired = state["name"].get("version") if fresh else self.journal[0]
+            if not whole(paired) or paired < 1:         # no version is never a permission: nothing is sent
+                return "conflict"
         else:                                           # the journal's version is not known: only the receipt may be kept
             bare = lambda s: {k: v for k, v in (s or {}).items() if k != "held"}      # noqa: E731
             if self.state is None or bare(state) != bare(self.state) or state.get("held") == self.state.get("held"):
                 return "conflict"
-            paired = None
-        if paired is not None and not whole(paired):
-            return "conflict"
+            paired = None                               # the ONE save that goes on the owner's version alone
         values = {":o": {"S": json.dumps(state, sort_keys=True)}, ":n": {"N": str(version + 1)}, ":v": {"N": str(version)}}
         condition, names = "#ov = :v", ["#o", "#ov"]
         if paired is not None:
@@ -194,7 +204,7 @@ class Step:
             _, (version, journal) = self.read()
         except Problem as failed:
             raise self.mover.Unreadable(str(failed)) from None
-        if journal is None or journal.get("active") is None:
+        if journal is None or not journal.get("active"):
             raise self.mover.Unreadable("the name's journal does not carry the owner's active marker: the operator's command owns it; nothing is changed")
         return version, journal
 
