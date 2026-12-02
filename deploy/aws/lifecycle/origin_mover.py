@@ -100,8 +100,8 @@ def served(env, op):
 def close(journal, op, outcome, confirmed, now):
     op = dict(op, outcome=outcome, confirmed=confirmed, closed=now)
     journal = dict(journal, open=None, done=(journal.get("done") or [])[-(KEEP - 1):] + [op])
-    if confirmed:
-        journal.update(published=dict(op["want"]), rev=op["want"]["rev"])
+    if confirmed:                                     # the id and how it was confirmed stay with what is published: the
+        journal.update(published=dict(op["want"], id=op.get("id"), confirmed=confirmed), rev=op["want"]["rev"])   # "insync" rule recognises it by them
     return journal
 
 
@@ -150,8 +150,12 @@ def keep(env, version, journal, receipt):
         return f"the journal could not be read or written ({failed})"
 
 
-def settle(env, version, journal, want):
-    """One look at the open change. It is closed by evidence only (the module's rules); otherwise it stays open."""
+PROOFS = ("servers", "insync")
+
+
+def settle(env, version, journal, want, proof="servers"):
+    """One look at the open change. It is closed by evidence only (the module's rules); otherwise it stays open.
+    `proof` is the caller's rule for propagation (step's docstring)."""
     op = journal["open"]
     if op["outcome"] == "dispatching":
         return result("unresolved", f"change {op['seq']} (claim {op['claim']}) was claimed and what became of its request is not "
@@ -164,11 +168,15 @@ def settle(env, version, journal, want):
         if not listed(env, op):
             return result("drift", f"change {op['seq']} ({op['id']}) is INSYNC and Route 53's listing does not hold the pair it "
                                    "wanted: the name was changed since. Nothing is repaired and the change stays open: read with view()")
-        if not served(env, op):
+        if proof == "servers" and not served(env, op):
             return result("pending", f"change {op['seq']} ({op['id']}) is INSYNC; not every name server gives the wanted pair yet")
         confirmed = "insync"
-    elif listed(env, op) and served(env, op):
+    elif proof == "servers" and listed(env, op) and served(env, op):
         confirmed = "servers"                        # recorded as unanswered: only the wanted pair itself, everywhere
+    elif proof != "servers":                         # no id, and this caller reads no name server: the listing alone proves nothing
+        return result("unresolved", f"change {op['seq']} (marker {op['marker']}) was sent and has no answer, so it has no id, and this caller's "
+                                    "rule (insync) can confirm only a change by its id. It stays open and no new change is sent; a caller "
+                                    "that reads the name servers can settle it")
     else:
         return result("unresolved", f"change {op['seq']} (marker {op['marker']}) was sent and has no answer. {UNRESOLVED}")
     saved = env.save(version, close(journal, op, op["outcome"], confirmed, env.now()))
@@ -211,7 +219,7 @@ def hand_over(env, version, journal, sets):
     return None
 
 
-def step(env, want=None, receipt=None):
+def step(env, want=None, receipt=None, proof="servers"):
     """Take at most the next step towards `want` (("live", address), ("parked", None), or None to only look at an open
     change). Returns {"state", "text"}; only "done" means that the state asked for in THIS call is confirmed.
     The states: done; settled (an open change was confirmed; it is not, or nothing was, asked for: call again); idle;
@@ -219,7 +227,17 @@ def step(env, want=None, receipt=None):
     stopped; and receipt-unsaved, which carries "receipt": the request went out and what became of it could not be
     written. The caller must hand that receipt to step(receipt=...) until it is "recorded"; until then the change stays
     open and nothing else is sent. A receipt is never guessed: only the call that sent the request has it.
-    env.save's contract: "ok" means the journal now holds exactly this value at the version read plus one."""
+    env.save's contract: "ok" means the journal now holds exactly this value at the version read plus one.
+
+    `proof` is the caller's rule for "the change has propagated" (the step 6 owner design,
+    section 6). "servers" (the default, the operator's command): as above, every authoritative name server gives the
+    wanted pair. "insync" (a caller that cannot ask the name servers, the lifecycle function): for a change with a
+    recorded accepted id, that exact id reading INSYNC together with the exact wanted pair in Route 53's listing; AWS
+    defines INSYNC as propagated to all of the zone's Route 53 servers. Under it env.servers() is never called; a change
+    without an id (unanswered) is never settled; and a published state is recognised as already there only by the id
+    recorded with it. The rule relaxes nothing else."""
+    if proof not in PROOFS:
+        return result("stopped", f"not a proof rule: {proof!r}")
     try:
         try:
             version, journal = env.load()
@@ -239,7 +257,7 @@ def step(env, want=None, receipt=None):
                 return result("receipt-unsaved", f"the receipt could not be written ({why}); hand it in again", receipt=receipt)
             return result("recorded", f"the receipt of claim {receipt['claim']} is in the journal ({receipt['outcome']})")
         if journal and journal.get("open"):
-            return settle(env, version, journal, want)
+            return settle(env, version, journal, want, proof)
         if want is None:
             return result("idle", "no change is open")
         mode, address = want
@@ -255,6 +273,14 @@ def step(env, want=None, receipt=None):
             raise Unreadable("the name no longer holds the setup value the hand-over recorded; nothing is changed")
         if published is not None and (now["txt"], now["address"]) != (published["txt"], published["address"]):
             raise Unreadable(f"the name is not as this mover left it (revision {published['rev']}): {sets!r}; nothing is changed")
+        if published is not None and (now["mode"], now["address"]) == (mode, address) and proof == "insync":
+            if not published.get("id"):
+                raise Unreadable(f"the published revision {published['rev']} has no change id recorded with it, so the insync rule cannot "
+                                 "recognise it; a caller that reads the name servers can (make origin), and its next change records one")
+            status = env.change_status(published["id"])
+            if status == "INSYNC":
+                return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}; its change {published['id']} reads INSYNC and the listing holds exactly its pair")
+            return result("pending", f"the name is as wanted in Route 53's listing; its change {published['id']} reads {status or 'unreadable'}, not INSYNC")
         if published is not None and (now["mode"], now["address"]) == (mode, address):
             if served(env, {"want": published}):
                 return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}, and every name server gives it")
