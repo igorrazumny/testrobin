@@ -261,3 +261,39 @@ def test_a_folder_run_is_refused_with_the_same_words():
     with pytest.raises(HTTPException) as refused:
         folder_runs.start("f1", user, [], None)
     assert refused.value.status_code == 409 and refused.value.detail == execution_slots.SLEEPING
+
+
+@pytest.mark.parametrize("gate_closed", [False, True])
+def test_the_readiness_answer_names_the_process_that_read_the_database(gate_closed):
+    """The owner's contract I6 (the step 6 owner design): ready and the identity are ONE
+    answer, and a closed gate does not keep the app from answering it."""
+    async def inner(scope, receive, send):
+        raise AssertionError("passed on")
+    order = []
+
+    def read():
+        order.append("database")
+        return True
+
+    def who():
+        order.append("identity")
+        return ME
+    app = control.mount(inner, credential=CREDENTIAL, work_counts=dict, ready=read, identity=who)
+    if gate_closed:
+        execution_slots.set_gate(True, 3)
+    status, answer, headers = post(app, b"", method="GET", path="/_control/ready")
+    assert status == 200 and answer == {"ready": True, "task": TASK, "start": "start-1"} and headers[b"cache-control"] == b"no-store"
+    assert order == ["database", "identity"]               # the identity is the one in force when the read has been made
+
+
+@pytest.mark.parametrize("ready, identity, expected", [
+    (lambda: False, ME, {"ready": False, "task": TASK, "start": "start-1"}),
+    (lambda: 1 / 0, ME, {"ready": False, "task": TASK, "start": "start-1"}),          # a database read that fails is not ready, and is still this process's answer
+    (lambda: True, None, {"ready": True, "task": None, "start": None}),               # no established name: nothing to bind; the owner refuses such a ready
+])
+def test_a_failed_read_and_an_unavailable_identity_are_said_as_they_are(ready, identity, expected):
+    async def inner(scope, receive, send):
+        raise AssertionError("passed on")
+    app = control.mount(inner, credential=CREDENTIAL, work_counts=dict, ready=ready, identity=lambda: identity)
+    status, answer, _ = post(app, b"", method="GET", path="/_control/ready")
+    assert status == 200 and answer == expected
