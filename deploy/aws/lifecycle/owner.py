@@ -1,0 +1,468 @@
+"""REQ-594 step 6 part 4 (b): the lifecycle's owner, the one actor that changes the origin name, the service's task
+count and the app's gate. Its contract is the step 6 owner design (I1 to I12, the phases,
+the input contract). This module is the state machine alone: it has no I/O of its own, and its caller
+gives it the world as `env`, so that the tests and the lifecycle function run the same rules.
+
+step(env, receipt=None) takes AT MOST one external action and returns {"state", "text", "phase", "again"}:
+"again" says that the caller should call once more at once (I11); otherwise the next tick, a nudge or `until` decides.
+A result that carries "receipt" hands the caller what this call learned and could not write down: the caller gives it
+back with step(env, receipt=...) until the answer is "recorded". Nothing a call learned is ever dropped.
+
+Every call goes the same way:
+1. A receipt, the caller's or one the owner holds for the name, is handed in before anything else.
+2. The producer's pending-wake number is copied (section 5 of the contract).
+3. A change of the task count that is unanswered, or journalled without its receipt, stops everything else: only its
+   own answer settles it (I3). No count that reads as asked does, and no opposite change is sent.
+4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4).
+5. An accepted change of the task count is finished: asleep needs the bound task and every task seen during the stop
+   read as STOPPED and no task running, none pending, desired 0; a start needs exactly one running task of the
+   service's selected definition. Wherever the owner is about a task (here, on the way back with a task there, and in
+   every task phase) the service must want exactly one: another count stops the call (wants_one).
+6. A new back intent is taken before any further effect of a sleep (I9): no stop is sent after it.
+7. The phase: the bound task is compared (ARN, definition and address) before every effect, the gate's included.
+   No task while the service wants one is the gap of a replacement: it is waited for, never an end state. A task that
+   differs before a stop was launched voids the cycle, and the task that is there is brought up as in a wake (I10).
+
+The rules behind it:
+- One gate or task-count operation is open at a time (`open`), with an id, written before it is sent and never sent
+  again unanswered. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
+  CONFIRMED busy close. The ONE higher-numbered command over an unanswered one is the open of the way back or of a
+  recovery on the same process (I3's exception): the unanswered command is carried in full into that open's envelope
+  and is recorded as superseded only when the open is confirmed. An open that is journalled for the same process and
+  not confirmed IS that open: asked again, or asked over an unanswered reopen, the way back repeats that very command
+  and number, never a third.
+- What must outlive a cycle is state of its own: `route` ("alb" once the way back was asked: the app is then proved
+  through the public name and the origin name is left alone, also for a later replacement, and a sleep is refused),
+  `goal` (what the app is owed, a back, a recovery or a wake, kept until awake: a start that was never launched closes
+  the request, not the goal; a start the service REFUSES ends the goal with the cycle halted, is not sent again by
+  itself, and only a new back intent takes it up), `affected` (the tasks seen while an accepted stop completes: each
+  must read as STOPPED) and `carried` (gate commands journalled and not confirmed).
+- The name is the mover's: its unresolved, drift and stopped results do not end anything here, the owner stays in its
+  phase and asks the mover again, which reconciles the same change without sending. Only its refusal halts. Every
+  receipt it returns is held, whatever its label, until the mover says recorded or no longer shows that claim open.
+- The wait after parking counts from the time AFTER the confirming call returned (I8).
+- Awake is said only after the name is live for the bound task, the readiness answer of THAT task says ready, and its
+  gate is opened and confirmed (I6). A wake is never lost; a sleep is consumed once, also when it is abandoned.
+
+env gives (each may raise Unreadable; nothing has then been changed by that call):
+  load() -> (version or None, state or None)      the owner's state; None before activation
+  save(version, state) -> "ok" | "conflict" | "unknown"     conditional on the owner's AND the name journal's versions (I1)
+  wanted() -> {"sleep": seq or 0, "wake": n, "back": seq or 0}     the newest sleep and back intents, the pending-wake number
+  service() -> one snapshot that agrees with itself: "task" (the one running task's ARN or None), "definition" and
+               "address" (that task's), "running", "pending", "desired", "selected" (the service's task definition),
+               "closed_at_start" and "restartable" (of the task's definition), and "stopped": the ARNs among the tasks
+               this owner asks about that read as STOPPED (the adapter describes the bound task and every task in
+               `affected` by their ARNs)
+  gate(command) -> ("answered", status, body) | ("unanswered", why)       POST /_control/admission, one request
+  ready() -> ("answered", status, body) | ("unanswered", why)             GET /_control/ready through the public name
+  scale(count) -> ("accepted", detail) | ("refused", code) | ("unknown", why) | ("unsent", why)     UpdateService, one request
+  mover(want, receipt) -> origin_mover.step's result, under the "insync" proof rule; (None, None) only looks
+  now() -> seconds;  new_id() -> a new identifier for an operation
+"""
+WAIT_SECONDS = 120          # between the confirmed parking and the stop (the plan, section 1)
+KEEP = 20                   # completed entries kept; an open operation and a held receipt are never in this list
+PHASES = ("awake", "closing", "reopening", "parking", "waiting", "stopping", "asleep", "starting", "publishing", "proving",
+          "opening", "unresolved", "halted")
+MOVER_PROGRESS = ("prepared", "marked", "sent", "recorded", "settled", "idle", "never-sent")      # call again at once
+MOVER_WAITS = ("pending", "retry", "store-unknown", "stopped", "unresolved", "drift")           # the same change is looked at again later
+WORK = {"admission_held": bool, "browser_reserved": bool, "run_tasks": int}
+
+
+class Unreadable(Exception):
+    """Something could not be read or did not read as expected; the text says what."""
+
+
+def result(state, text, phase=None, again=False, **more):
+    return {"state": state, "text": text, "phase": phase, "again": again, **more}
+
+
+def entry(state, what, now):
+    """`state` with one completed entry more, the list capped; watermarks, the open operation and a held receipt live elsewhere."""
+    return dict(state, done=(state.get("done") or [])[-(KEEP - 1):] + [dict(what, at=now)])
+
+
+def gate_proof(body, command):
+    """Whether an admission answer is the confirmation of exactly `command` by exactly its process; then its "busy"."""
+    if not isinstance(body, dict):
+        return None
+    work = body.get("work")
+    if (body.get("task"), body.get("start"), body.get("seq"), body.get("admission")) != (command["task"], command["start"], command["seq"], command["admission"]):
+        return None
+    if not isinstance(work, dict) or set(work) != set(WORK):
+        return None
+    for key, kind in WORK.items():
+        if isinstance(work[key], bool) != (kind is bool) or not isinstance(work[key], kind) or (kind is int and work[key] < 0):
+            return None
+    busy = any(bool(v) for v in work.values())
+    return busy if body.get("busy") is busy else None
+
+
+def next_seq(version, state):
+    """A gate sequence above every one this owner has used: the version about to be written, and never below the floor."""
+    return max((version or 0) + 1, int(state.get("seq_floor") or 0) + 1)
+
+
+def bound(state, snap):
+    """Whether the service's one task is still the bound one: its ARN, its definition and its address."""
+    return snap["task"] is not None and (snap["task"], snap["definition"], snap["address"]) == (state.get("task"), state.get("definition"), state.get("address"))
+
+
+def settled(snap):
+    """Why the service is not in the shape every effect on a running task needs; None when it is: exactly one running
+    task, none pending, of the definition the service selects. One predicate for every phase about a task (A task that is still the bound one does not make an unsettled service settled)."""
+    if snap.get("running") != 1 or snap.get("pending") or snap.get("task") is None:
+        return f"it shows running {snap.get('running')} and pending {snap.get('pending')}: it is between tasks"
+    if snap.get("definition") != snap.get("selected"):
+        return "its one task is not of the definition it selects: a replacement is on its way"
+    return None
+
+
+def wants_one(snap, where):
+    """The service must want exactly ONE task wherever the owner is about a task: in every task phase, at an accepted
+    start, and on the way back when a task is there. Another count means that somebody else changed it: the call stops,
+    and nothing is written or sent. One rule for all three places (the contract's section 4a.3)."""
+    if snap["desired"] != 1:
+        raise Unreadable(f"{where}, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+
+
+def acceptable(snap):
+    """Why the service's ONE task may not be adopted (I4, I5); None when it may. Its callers have seen a settled
+    service: exactly one running task, none pending, of the selected definition."""
+    if not snap.get("closed_at_start"):
+        return "its task definition does not start with admission closed"
+    if snap.get("restartable"):
+        return "its task definition lets the container restart inside the task"
+    if not snap.get("address"):
+        return "it has no public address"
+    return None
+
+
+def consumed(state):
+    """The watermark of sleeps after the one this cycle answers has been given up or done: it never runs again."""
+    cycle = state.get("cycle") or {}
+    seen = int(state.get("sleep_seen") or 0)
+    return max(seen, int(cycle.get("seq") or 0)) if cycle.get("kind") == "sleep" else seen
+
+
+def adopt(state, snap, cycle, now, why):
+    """The cycle so far is void; the task that is there is bound, or the cycle halts when it may not be (it stays
+    closed). Where it goes next is the route's: while the way back is in force the app is proved through the public
+    name and the origin name is left alone; otherwise the origin name is published for the new address first.
+    Gate commands that were journalled and not confirmed are CARRIED, in full, into the next gate operation's
+    envelope: on the same process the higher number of the open that follows supersedes them, and they are recorded
+    as superseded only when that open is confirmed (I3's one exception)."""
+    carried = (state.get("carried") or []) + [c for c in (state.get("open") or {}).get("commands") or [] if (state.get("open") or {}).get("kind") == "gate"]
+    new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, carried=carried),
+                {"what": "abandoned", "phase": state["phase"], "why": why}, now)
+    problem = acceptable(snap)
+    if problem:
+        return dict(new, phase="halted", why=f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
+    if snap["task"] != state.get("task"):
+        new["carried"] = []                              # another process: its gate was never sent anything of the old one's
+    return dict(new, phase="proving" if state.get("route") == "alb" else "publishing", task=snap["task"], definition=snap["definition"], address=snap["address"])
+
+
+def write(env, version, state, done, text, again=True, **more):
+    """Save a transition; the answer for the caller. A lost condition is a reload, never an incident (I1)."""
+    saved = env.save(version, state)
+    if saved == "ok":
+        return result(done, text, state["phase"], again, **more)
+    if saved == "conflict":
+        return result("conflict", "another writer changed the lifecycle's journals first; nothing was done: read again", state["phase"], True, **more)
+    return result("store-unknown", f"the owner's own write was not answered ({saved}); no external action follows it", state["phase"], False, **more)
+
+
+def with_receipt(state, receipt, now):
+    """The owner's state once a task-count receipt is in it; None when it names no open, unrecorded operation of this state."""
+    op = state.get("open")
+    if not op or op.get("kind") != "scale" or op.get("id") != receipt["op"] or op["outcome"] != "dispatching":
+        return None
+    count, outcome, detail = op["count"], receipt["outcome"], receipt.get("detail")
+    if outcome == "accepted":                                              # also out of "unresolved", when the receipt came late
+        return dict(state, phase=op["to"], why=None, open=dict(op, outcome="accepted", detail=detail))
+    if outcome == "refused":                                               # a refusal ends what the request was for, whatever that was: it is
+        return entry(dict(state, phase="halted", open=None, goal=None,     # not sent again by itself, and only a NEW back intent takes it up
+                          why=f"the service refused the task count {count} ({detail}); nothing was changed"),
+                     {"what": "task count refused", "op": op["id"], "count": count, "for": state.get("goal")}, now)
+    if outcome == "unsent":
+        return entry(dict(state, phase=op["from"], open=None), {"what": "task count never launched", "op": op["id"], "count": count, "why": detail}, now)
+    return dict(state, phase="unresolved", open=dict(op, outcome="unknown", detail=detail),
+                why=f"the change of the task count to {count} was sent and not answered ({detail})")
+
+
+def recorded(state, receipt):
+    """Whether the owner's state shows that this task-count receipt is in it already."""
+    op = state.get("open") or {}
+    if op.get("id") == receipt["op"]:
+        return op["outcome"] != "dispatching"
+    return any(d.get("op") == receipt["op"] for d in state.get("done") or [])
+
+
+def keep(env, version, state, receipt):
+    """Write a task-count receipt into the owner's state: save; when that is not confirmed, READ and decide by the
+    operation's id (it is there; or write once more with the version read; or it cannot be kept). Never raises.
+    Returns (None, state as kept) or (why not, None): then the caller is given the receipt."""
+    try:
+        new = with_receipt(state, receipt, env.now())
+        if new is None:
+            return (None, state) if recorded(state, receipt) else ("it names no open operation of the owner's state", None)
+        try:
+            saved = env.save(version, new)
+        except Unreadable:
+            saved = "unknown"                                              # a write that raised may have been kept: read
+        if saved == "ok":
+            return None, new
+        again, kept = env.load()
+        if kept is not None and recorded(kept, receipt):
+            return None, kept
+        newer = with_receipt(kept, receipt, env.now()) if kept is not None else None
+        if newer is None:
+            return ("the operation is not in the owner's state as read" if receipt["outcome"] != "unsent" else None), kept
+        saved = env.save(again, newer)
+        return (None, newer) if saved == "ok" else (f"the owner's write answered {saved}", None)
+    except Unreadable as failed:
+        return f"the owner's state could not be read or written ({failed})", None
+
+
+def begin_scale(env, version, state, count, phase):
+    """Journal the change of the task count with its id, send it ONCE, and keep what the service answered."""
+    op = {"id": env.new_id(), "kind": "scale", "count": count, "outcome": "dispatching", "from": state["phase"], "to": phase, "at": env.now()}
+    journalled = dict(state, phase=phase, open=op)
+    unsent = {"op": op["id"], "kind": "scale", "outcome": "unsent", "detail": "never sent by its caller"}
+    try:
+        saved = env.save(version, journalled)
+    except Unreadable as failed:
+        saved = f"unknown ({failed})"
+    if saved == "conflict":
+        return result("conflict", "another writer changed the lifecycle's journals first; nothing was sent: read again", state["phase"], True)
+    if saved != "ok":                                                      # only this call knows that it sent nothing
+        why, _ = keep(env, version, journalled, unsent)
+        return result("store-unknown" if why is None else "receipt-unsaved",
+                      "the change of the task count was not journalled for certain; nothing was sent" + (f"; that could not be written either ({why})" if why else ""),
+                      state["phase"], False, **({"receipt": unsent} if why else {}))
+    try:
+        outcome, detail = env.scale(count)
+    except Unreadable as failed:                                           # the adapter could not say: it may have gone out
+        outcome, detail = "unknown", str(failed)
+    receipt = {"op": op["id"], "kind": "scale", "outcome": outcome if outcome in ("accepted", "refused", "unsent") else "unknown", "detail": detail}
+    why, kept = keep(env, (version or 0) + 1, journalled, receipt)
+    if why:
+        return result("receipt-unsaved", f"the task count {count} was {receipt['outcome']} ({detail}) and that could not be written ({why}); hand its receipt in",
+                      phase, False, receipt=receipt)
+    words = {"accepted": "progress", "refused": "halted", "unsent": "progress", "unknown": "unresolved"}[receipt["outcome"]]
+    return result(words, f"the task count {count}: {receipt['outcome']} ({detail})", kept["phase"], receipt["outcome"] == "accepted")
+
+
+def hand_in(env, version, state, receipt, own):
+    """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; a receipt of
+    the name goes to the mover, and the owner lets go of it only on evidence about its claim."""
+    phase = state["phase"]
+    if "op" in receipt:
+        why, kept = keep(env, version, state, receipt)
+        if why:
+            return result("receipt-unsaved", f"the task-count receipt could not be written ({why}); hand it in again", phase, False, receipt=receipt)
+        return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state", kept["phase"], True)
+    got = env.mover(None, receipt)
+    if got.get("receipt") is not None:
+        return result("receipt-unsaved", got["text"], phase, False, receipt=got["receipt"])
+    if got["state"] != "recorded":
+        look = env.mover(None, None)                                       # only looks: is that claim still open and unrecorded?
+        cannot_tell = look["state"] in ("stopped", "store-unknown", "conflict", "retry")      # the journal was not read: no evidence either way
+        if cannot_tell or (look["state"] == "unresolved" and look.get("claim") == receipt.get("claim")):
+            return result("receipt-unsaved", f"the name's receipt is not recorded yet ({got['state']}: {got['text']}); hand it in again", phase, False, receipt=receipt)
+    if own:
+        return write(env, version, dict(state, held=None), "recorded", f"the name's receipt was handed in ({got['state']})")
+    return result("recorded", f"the name's receipt was handed in ({got['state']})", phase, True)
+
+
+def send_gate(env, state, command):
+    """Send the journalled gate command (again): it is safe to repeat exactly, the app answers by its number.
+    Returns ("confirmed", busy) | ("pending", text). An answer for another process is no confirmation: the service's
+    own reading, taken before every command, is what finds a replacement."""
+    outcome, *rest = env.gate(command)
+    if outcome != "answered":
+        return "pending", f"the gate command (seq {command['seq']}, {command['admission']}) was not answered ({rest[0]}); the same command is repeated"
+    status, body = rest
+    busy = gate_proof(body, command) if status == 200 else None
+    if busy is not None:
+        return "confirmed", busy
+    return "pending", f"the gate's answer (status {status}) does not confirm seq {command['seq']} for this process; the same command is repeated"
+
+
+def step(env, receipt=None):
+    phase = None
+    try:
+        try:
+            version, state = env.load()
+        except Unreadable as failed:
+            if receipt is None:
+                raise
+            return result("receipt-unsaved", f"the owner's state could not be read ({failed}); hand the receipt in again", None, False, receipt=receipt)
+        if state is None:
+            return result("inactive", "the owner is not activated; nothing is done", None, False, **({"receipt": receipt} if receipt else {}))
+        phase = state.get("phase")
+        if phase not in PHASES:
+            raise Unreadable(f"the owner's state has no known phase: {phase!r}")
+        # 1. receipts first
+        if receipt is not None:
+            return hand_in(env, version, state, receipt, own=False)
+        if state.get("held"):
+            return hand_in(env, version, state, state["held"], own=True)
+        # 2. the pending wake
+        want, op = env.wanted(), state.get("open")
+        wake = dict(state.get("wake") or {"pending": 0, "served": 0})
+        if int(want["wake"]) > wake["pending"]:
+            return write(env, version, dict(state, wake=dict(wake, pending=int(want["wake"]))), "latched", f"a wake is pending (number {want['wake']}); it is kept until it is served")
+        wake_due, back_new = wake["pending"] > wake["served"], int(want["back"]) > int(state.get("back_seen") or 0)
+        # 3. the task count's barrier
+        if op and op["kind"] == "scale" and op["outcome"] in ("dispatching", "unknown"):
+            why = (f"the change of the task count to {op['count']} " + ("was journalled and has no receipt: it may have been sent" if op["outcome"] == "dispatching" else "was sent and not answered")
+                   + "; no count that reads as asked settles it, nothing opposite is sent, and the way back waits for it too")
+            if phase != "unresolved" or state.get("why") != why:
+                return write(env, version, dict(state, phase="unresolved", why=why), "unresolved", why, False)
+            return result("unresolved", why, phase)
+        # 4. one fresh reading of the service; without it nothing below is done
+        snap, now = env.service(), env.now()
+        # 5. an accepted change of the task count is finished
+        if op and op["kind"] == "scale":
+            if op["count"] == 0:
+                affected = list(state.get("affected") or [])
+                if snap["task"] is not None and snap["task"] != state.get("task") and snap["task"] not in affected:
+                    return write(env, version, dict(state, affected=affected + [snap["task"]]), "progress",
+                                 f"a task that is not the bound one ({snap['task']}) is seen while the accepted stop completes: it is remembered, the stop is "
+                                 "finished for it too, and then the app is brought up again")
+                gone = all(arn in (snap.get("stopped") or []) for arn in ([state["task"]] if state.get("task") else []) + affected)
+                if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
+                    return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "
+                                             f"pending {snap['pending']}, desired {snap['desired']}", phase)
+                goal = state.get("goal") or ({"kind": "recover"} if affected else None)       # a replacement was seen: the app is owed (I10)
+                new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
+                                 sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
+                return write(env, version, new, "progress", "the bound task is stopped, no task runs and none is starting: asleep")
+            wants_one(snap, "the start is accepted")
+            if settled(snap):
+                return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
+            problem = acceptable(snap)
+            if problem:
+                halted = entry(dict(state, phase="halted", open=None, why=f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
+                               {"what": "start not adopted", "op": op["id"]}, now)
+                return write(env, version, halted, "halted", halted["why"], False)
+            after = "proving" if state.get("route") == "alb" else "publishing"
+            new = entry(dict(state, phase=after, open=None, task=snap["task"], start=None, definition=snap["definition"], address=snap["address"], gate=None, carried=[]),
+                        {"what": "started", "op": op["id"], "task": snap["task"]}, now)
+            return write(env, version, new, "progress", f"one task runs ({snap['task']}); next: {after}")
+        # 6. the way back comes before any further effect of a sleep
+        goal = state.get("goal") or {}
+        if (back_new or (goal.get("kind") == "back" and phase not in ("starting", "proving", "opening"))) and phase != "asleep":
+            # The cached phase proves nothing: also from "awake" the task that is there is read, proved through
+            # the public name and opened again before the way back counts as done. The goal stays until then.
+            seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
+            marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq})
+            cycle = {"kind": "back", "seq": seq, "began": now}
+            if snap["task"] is None and snap["desired"] == 0:             # no task is there and none is wanted: the way back starts one
+                return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
+            wants_one(snap, "the way back is asked")                      # before anything of it is written: the intent is not taken either
+            if settled(snap):
+                return result("pending", f"the way back is asked; the service is not settled: {settled(snap)}", phase)
+            problem = acceptable(snap)
+            if problem and phase == "halted" and not back_new:             # asked before, and the task still cannot be adopted: nothing new to write
+                return result("halted", state.get("why") or problem, phase)
+            if problem:
+                return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "halted", f"the way back is asked and the task cannot be adopted: {problem}", False)
+            return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "progress",
+                         "the way back: the task that runs is proved through the public name, then opened; the origin name is left alone from now on")
+        if phase == "halted":
+            return result("halted", state.get("why") or "", phase)
+        if phase == "asleep":
+            if snap["task"] is not None or snap["desired"] != 0:
+                raise Unreadable(f"asleep, and the service shows desired {snap['desired']} and task {snap['task']}: somebody else changed it; nothing is done")
+            if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
+                kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
+                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq")),
+                           back_seen=max(int(state.get("back_seen") or 0), int(want["back"])), route="alb" if kind == "back" else state.get("route"))
+                return begin_scale(env, version, new, 1, "starting")
+            return result("idle", "asleep; nothing is wanted", phase)
+        # 7. the phases about the bound task
+        wants_one(snap, f"phase {phase}")
+        if settled(snap):                                                  # bound or not: nothing is sent to, or about, a service between tasks
+            return result("pending", f"the service is not settled: {settled(snap)}; nothing is sent meanwhile", phase)
+        if not bound(state, snap):
+            return write(env, version, adopt(state, snap, dict(state.get("cycle") or {}, kind="recover"), now,
+                                             f"the service's task is {snap['task']} at {snap['address']}, not the bound one"), "progress",
+                         "the bound task was replaced: nothing of the old cycle is used, and the task that is there is brought up")
+        if phase == "awake":
+            if int(want["sleep"]) > int(state.get("sleep_seen") or 0) and state.get("route") == "alb":
+                refused = entry(dict(state, sleep_seen=int(want["sleep"])), {"what": "sleep refused", "why": "the way back is in force: the edge does not use the origin name", "seq": int(want["sleep"])}, now)
+                return write(env, version, refused, "progress", "a sleep is wanted and the way back is in force: refused, the app stays awake behind the load balancer", False)
+            if int(want["sleep"]) > int(state.get("sleep_seen") or 0):
+                if not state.get("start"):
+                    raise Unreadable("awake without a bound start id")
+                command = {"task": state["task"], "start": state["start"], "admission": "closed", "seq": next_seq(version, state)}
+                new = dict(state, phase="closing", cycle={"kind": "sleep", "seq": int(want["sleep"]), "began": now},
+                           open={"id": env.new_id(), "kind": "gate", "commands": [command]}, seq_floor=command["seq"])
+                return write(env, version, new, "progress", f"a sleep is wanted (intent {want['sleep']}): the gate's close is journalled with seq {command['seq']}")
+            if wake_due:                                                   # a wake asked of an app that is awake is served by that
+                return write(env, version, dict(state, wake=dict(wake, served=wake["pending"])), "progress", "awake: the pending wake is served", False)
+            return result("idle", "awake; nothing is wanted", phase)
+        if phase in ("closing", "reopening", "opening"):
+            command = op["commands"][-1]
+            said, more = send_gate(env, state, command)
+            if said == "pending":
+                return result("pending", more, phase)
+            at = env.now()
+            new = dict(state, gate={"admission": command["admission"], "seq": command["seq"]}, seq_floor=max(int(state.get("seq_floor") or 0), command["seq"]))
+            if phase == "closing" and not more:
+                return write(env, version, dict(new, phase="parking", open=None), "progress", "the gate is closed and the app counts no work: parking the name")
+            if phase == "closing":
+                reopen = dict(command, admission="open", seq=next_seq(version, new))
+                refused = entry(dict(new, phase="reopening", open=dict(op, commands=op["commands"] + [reopen]), sleep_seen=consumed(new), seq_floor=reopen["seq"]),
+                                {"what": "sleep refused", "why": "the app counts work", "seq": new["cycle"]["seq"]}, at)
+                return write(env, version, refused, "progress", "the app counts work: the sleep is given up and the gate is opened again")
+            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=None, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
+                         {"what": "awake", "op": op["id"], "superseded": [c["seq"] for c in op["commands"][:-1]], "cycle": new.get("cycle")}, at)
+            return write(env, version, done, "progress", "the gate is open for the proved process: awake", False)
+        if phase in ("parking", "publishing"):
+            target = ("parked", None) if phase == "parking" else ("live", state["address"])
+            got = env.mover(target, None)
+            if got.get("receipt") is not None:                             # whatever the label: what the mover could not write is held
+                held = dict(state, held=got["receipt"])
+                try:
+                    env.save(version, held)
+                except Unreadable:
+                    pass
+                return result("receipt-unsaved", got["text"], phase, False, receipt=got["receipt"])
+            if got["state"] == "done":
+                if phase == "parking":
+                    at = env.now()                                         # AFTER the confirming call returned (I8)
+                    return write(env, version, dict(state, phase="waiting", deadline=at + WAIT_SECONDS), "progress",
+                                 f"the name is parked and confirmed; the task is stopped {WAIT_SECONDS} s from now", False)
+                return write(env, version, dict(state, phase="proving"), "progress", "the name is live for the bound task and confirmed: proving")
+            if got["state"] == "refused":
+                return write(env, version, dict(state, phase="halted", why=f"Route 53 refused the name's change: {got['text']}"), "halted", f"the name's change was refused: {got['text']}", False)
+            if got["state"] == "conflict":
+                return result("conflict", "the name's journal was changed first; read again", phase, True)
+            if got["state"] in MOVER_PROGRESS:
+                return result("progress", f"the name: {got['text']}", phase, True)
+            if got["state"] in MOVER_WAITS:                                # the same change is asked about again; nothing is sent for it here
+                return result("unresolved" if got["state"] in ("unresolved", "drift") else "pending", f"the name ({got['state']}): {got['text']}", phase)
+            raise Unreadable(f"the mover answered with a state this owner does not know: {got['state']!r}")
+        if phase == "waiting":
+            if now < state["deadline"]:
+                return result("waiting", f"parked; the task is stopped at {state['deadline']:.0f}", phase, False, until=state["deadline"])
+            return begin_scale(env, version, state, 0, "stopping")
+        if phase == "proving":
+            outcome, *rest = env.ready()
+            body = rest[1] if outcome == "answered" and rest[0] == 200 else None
+            if not isinstance(body, dict) or body.get("ready") is not True or body.get("task") != state["task"] or not isinstance(body.get("start"), str) or not body["start"]:
+                return result("pending", "the public readiness answer is not 'ready' from the bound task with its start id", phase)
+            before = [c for c in state.get("carried") or [] if (c["task"], c["start"]) == (state["task"], body["start"])]            # the envelope: what this open supersedes
+            if before and before[-1]["admission"] == "open":               # an open journalled for this very process and not confirmed IS the
+                command, before = before[-1], before[:-1]                  # open: that command and number are repeated, never a third (I3)
+            else:
+                command = {"task": state["task"], "start": body["start"], "admission": "open", "seq": next_seq(version, state)}
+            new = dict(state, phase="opening", start=body["start"], carried=[], open={"id": env.new_id(), "kind": "gate", "commands": before + [command]},
+                       seq_floor=max(int(state.get("seq_floor") or 0), command["seq"]))
+            return write(env, version, new, "progress", f"the bound task is ready ({body['start']}): the gate's open is journalled with seq {command['seq']}")
+        raise Unreadable(f"phase {phase} has nothing to do and no open operation")
+    except Unreadable as stop:
+        return result("stopped", str(stop), phase, False, **({"receipt": receipt} if receipt else {}))
