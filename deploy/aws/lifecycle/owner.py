@@ -14,8 +14,10 @@ Every call goes the same way:
 3. A change of the task count that is unanswered, or journalled without its receipt, stops everything else: only its
    own answer settles it (I3). No count that reads as asked does, and no opposite change is sent.
 4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4).
-5. An accepted change of the task count is finished: asleep needs the bound task read as STOPPED and no task running,
-   none pending, desired 0; a start needs exactly one running task of the service's selected definition.
+5. An accepted change of the task count is finished: asleep needs the bound task and every task seen during the stop
+   read as STOPPED and no task running, none pending, desired 0; a start needs exactly one running task of the
+   service's selected definition. Wherever the owner is about a task (here, on the way back with a task there, and in
+   every task phase) the service must want exactly one: another count stops the call (wants_one).
 6. A new back intent is taken before any further effect of a sleep (I9): no stop is sent after it.
 7. The phase: the bound task is compared (ARN, definition and address) before every effect, the gate's included.
    No task while the service wants one is the gap of a replacement: it is waited for, never an end state. A task that
@@ -26,12 +28,15 @@ The rules behind it:
   again unanswered. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
   CONFIRMED busy close. The ONE higher-numbered command over an unanswered one is the open of the way back or of a
   recovery on the same process (I3's exception): the unanswered command is carried in full into that open's envelope
-  and is recorded as superseded only when the open is confirmed.
+  and is recorded as superseded only when the open is confirmed. An open that is journalled for the same process and
+  not confirmed IS that open: asked again, or asked over an unanswered reopen, the way back repeats that very command
+  and number, never a third.
 - What must outlive a cycle is state of its own: `route` ("alb" once the way back was asked: the app is then proved
   through the public name and the origin name is left alone, also for a later replacement, and a sleep is refused),
   `goal` (what the app is owed, a back, a recovery or a wake, kept until awake: a start that was never launched closes
-  the request, not the goal), `affected` (the tasks seen while an accepted stop completes: each must read as STOPPED)
-  and `carried` (gate commands journalled and not confirmed).
+  the request, not the goal; a start the service REFUSES ends the goal with the cycle halted, is not sent again by
+  itself, and only a new back intent takes it up), `affected` (the tasks seen while an accepted stop completes: each
+  must read as STOPPED) and `carried` (gate commands journalled and not confirmed).
 - The name is the mover's: its unresolved, drift and stopped results do not end anything here, the owner stays in its
   phase and asks the mover again, which reconciles the same change without sending. Only its refusal halts. Every
   receipt it returns is held, whatever its label, until the mover says recorded or no longer shows that claim open.
@@ -46,7 +51,8 @@ env gives (each may raise Unreadable; nothing has then been changed by that call
   service() -> one snapshot that agrees with itself: "task" (the one running task's ARN or None), "definition" and
                "address" (that task's), "running", "pending", "desired", "selected" (the service's task definition),
                "closed_at_start" and "restartable" (of the task's definition), and "stopped": the ARNs among the tasks
-               this owner asked about that read as STOPPED (the adapter describes the bound task by its ARN)
+               this owner asks about that read as STOPPED (the adapter describes the bound task and every task in
+               `affected` by their ARNs)
   gate(command) -> ("answered", status, body) | ("unanswered", why)       POST /_control/admission, one request
   ready() -> ("answered", status, body) | ("unanswered", why)             GET /_control/ready through the public name
   scale(count) -> ("accepted", detail) | ("refused", code) | ("unknown", why) | ("unsent", why)     UpdateService, one request
@@ -111,6 +117,14 @@ def settled(snap):
     return None
 
 
+def wants_one(snap, where):
+    """The service must want exactly ONE task wherever the owner is about a task: in every task phase, at an accepted
+    start, and on the way back when a task is there. Another count means that somebody else changed it: the call stops,
+    and nothing is written or sent. One rule for all three places (the contract's section 4a.3)."""
+    if snap["desired"] != 1:
+        raise Unreadable(f"{where}, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+
+
 def acceptable(snap):
     """Why the service's ONE task may not be adopted (I4, I5); None when it may. Its callers have seen a settled
     service: exactly one running task, none pending, of the selected definition."""
@@ -166,9 +180,10 @@ def with_receipt(state, receipt, now):
     count, outcome, detail = op["count"], receipt["outcome"], receipt.get("detail")
     if outcome == "accepted":                                              # also out of "unresolved", when the receipt came late
         return dict(state, phase=op["to"], why=None, open=dict(op, outcome="accepted", detail=detail))
-    if outcome == "refused":
-        return entry(dict(state, phase="halted", open=None, why=f"the service refused the task count {count} ({detail}); nothing was changed"),
-                     {"what": "task count refused", "op": op["id"], "count": count}, now)
+    if outcome == "refused":                                               # a refusal ends what the request was for, whatever that was: it is
+        return entry(dict(state, phase="halted", open=None, goal=None,     # not sent again by itself, and only a NEW back intent takes it up
+                          why=f"the service refused the task count {count} ({detail}); nothing was changed"),
+                     {"what": "task count refused", "op": op["id"], "count": count, "for": state.get("goal")}, now)
     if outcome == "unsent":
         return entry(dict(state, phase=op["from"], open=None), {"what": "task count never launched", "op": op["id"], "count": count, "why": detail}, now)
     return dict(state, phase="unresolved", open=dict(op, outcome="unknown", detail=detail),
@@ -324,8 +339,7 @@ def step(env, receipt=None):
                 new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
                                  sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
                 return write(env, version, new, "progress", "the bound task is stopped, no task runs and none is starting: asleep")
-            if snap["desired"] != 1:
-                raise Unreadable(f"the start is accepted, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+            wants_one(snap, "the start is accepted")
             if settled(snap):
                 return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
             problem = acceptable(snap)
@@ -345,8 +359,9 @@ def step(env, receipt=None):
             seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
             marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq})
             cycle = {"kind": "back", "seq": seq, "began": now}
-            if snap["task"] is None and snap["desired"] != 1:
+            if snap["task"] is None and snap["desired"] == 0:             # no task is there and none is wanted: the way back starts one
                 return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
+            wants_one(snap, "the way back is asked")                      # before anything of it is written: the intent is not taken either
             if settled(snap):
                 return result("pending", f"the way back is asked; the service is not settled: {settled(snap)}", phase)
             problem = acceptable(snap)
@@ -368,8 +383,7 @@ def step(env, receipt=None):
                 return begin_scale(env, version, new, 1, "starting")
             return result("idle", "asleep; nothing is wanted", phase)
         # 7. the phases about the bound task
-        if snap["desired"] != 1:
-            raise Unreadable(f"phase {phase}, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+        wants_one(snap, f"phase {phase}")
         if settled(snap):                                                  # bound or not: nothing is sent to, or about, a service between tasks
             return result("pending", f"the service is not settled: {settled(snap)}; nothing is sent meanwhile", phase)
         if not bound(state, snap):
@@ -441,9 +455,13 @@ def step(env, receipt=None):
             body = rest[1] if outcome == "answered" and rest[0] == 200 else None
             if not isinstance(body, dict) or body.get("ready") is not True or body.get("task") != state["task"] or not isinstance(body.get("start"), str) or not body["start"]:
                 return result("pending", "the public readiness answer is not 'ready' from the bound task with its start id", phase)
-            command = {"task": state["task"], "start": body["start"], "admission": "open", "seq": next_seq(version, state)}
-            before = [c for c in state.get("carried") or [] if (c["task"], c["start"]) == (command["task"], command["start"])]       # the envelope: what this open supersedes
-            new = dict(state, phase="opening", start=body["start"], carried=[], open={"id": env.new_id(), "kind": "gate", "commands": before + [command]}, seq_floor=command["seq"])
+            before = [c for c in state.get("carried") or [] if (c["task"], c["start"]) == (state["task"], body["start"])]            # the envelope: what this open supersedes
+            if before and before[-1]["admission"] == "open":               # an open journalled for this very process and not confirmed IS the
+                command, before = before[-1], before[:-1]                  # open: that command and number are repeated, never a third (I3)
+            else:
+                command = {"task": state["task"], "start": body["start"], "admission": "open", "seq": next_seq(version, state)}
+            new = dict(state, phase="opening", start=body["start"], carried=[], open={"id": env.new_id(), "kind": "gate", "commands": before + [command]},
+                       seq_floor=max(int(state.get("seq_floor") or 0), command["seq"]))
             return write(env, version, new, "progress", f"the bound task is ready ({body['start']}): the gate's open is journalled with seq {command['seq']}")
         raise Unreadable(f"phase {phase} has nothing to do and no open operation")
     except Unreadable as stop:

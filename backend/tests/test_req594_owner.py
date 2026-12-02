@@ -1001,3 +1001,82 @@ def test_stopped_evidence_for_every_task_is_not_asleep_while_the_service_still_s
     w.task, w.pending, w.desired = None, 0, 0
     run(w)
     assert phase(w) == "asleep" and w.calls.count(("scale", 0)) == 1
+
+
+@pytest.mark.parametrize("task, desired", [(True, 0), (True, 2), (False, 2)])
+def test_the_way_back_stops_like_every_task_phase_when_the_service_wants_another_count(task, desired):
+    """The desired count belongs to the way back's checks too: with a task there the service must want one, and a task
+    is started only when none is there and none is wanted. Nothing is written, so the intent is not taken either."""
+    w = World()
+    if not task:
+        w.task = None
+    w.want["back"], w.alb, w.desired = 3, True, desired
+    before = copy.deepcopy(w.state)
+    for _ in range(3):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "somebody else changed it" in got["text"] and w.state == before and w.calls == []
+    w.desired = 1 if task else 0
+    run(w)
+    assert phase(w) == "awake" and w.state["back_seen"] == 3 and not w.app["closed"]
+
+
+def test_a_start_the_service_refuses_halts_and_is_not_sent_again_until_a_new_back_intent():
+    """A refusal is the service's own answer that nothing was applied: it ends what the start was for, whatever that
+    was, and only a NEW back intent takes it up. A pending wake is kept."""
+    w = waiting_world()
+    w.task, w.desired = None, 0                          # the way back, from a phase that is not asleep
+    w.want["back"], w.alb = 4, True
+    w.scale_mode = ["refused"] * 3
+    for _ in range(3):
+        run(w)
+    assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and "refused the task count 1" in w.state["why"]
+    assert w.state["done"][-1]["for"] == {"kind": "back", "seq": 4}
+    w.scale_mode = []
+    w.want["back"] = 5
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 2 and w.state["back_seen"] == 5
+    w = waiting_world()                                  # and a wake, from asleep
+    w.clock += 121
+    run(w)
+    w.want["wake"] = 1
+    w.scale_mode = ["refused"] * 3
+    for _ in range(3):
+        run(w)
+    assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and w.state["wake"] == {"pending": 1, "served": 0}
+    w.scale_mode = []
+    w.want["back"], w.alb = 1, True
+    run(w)
+    assert phase(w) == "awake" and w.state["wake"] == {"pending": 1, "served": 1}
+
+
+def test_an_open_that_is_journalled_and_not_confirmed_is_repeated_and_never_followed_by_a_third():
+    """I3's "never a third", for the two ways a second open could be made: the way back asked again while its open is
+    unanswered, and the way back over an unanswered reopen. The same command and number are repeated."""
+    w = World()
+    w.want["sleep"] = 1
+    w.gate_mode = ["lost-after"]                         # the close applied, its answer lost
+    run(w)
+    close = w.state["open"]["commands"][0]
+    w.want["back"], w.alb = 1, True
+    owner.step(w), owner.step(w)                         # proving; the open journalled over the close
+    w.gate_mode = ["lost-after"]
+    owner.step(w)                                        # the open applied, its answer lost
+    first = w.state["open"]["commands"][-1]
+    w.want["back"] = 2                                   # the operator asks again
+    owner.step(w), owner.step(w)
+    assert phase(w) == "opening" and w.state["open"]["commands"] == [close, first]      # the same envelope, the same open
+    run(w)
+    opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
+    assert phase(w) == "awake" and not w.app["closed"] and w.state["back_seen"] == 2 and len(opens) == 2 and len({o[2] for o in opens}) == 1
+    assert w.state["done"][-1]["superseded"] == [close["seq"]]
+    w = World()                                          # a busy close confirmed, the reopen's answer lost, then the way back
+    w.app["work"]["run_tasks"] = 1
+    w.want["sleep"] = 1
+    w.gate_mode = ["ok", "lost-after"]
+    run(w)
+    assert phase(w) == "reopening"
+    reopen = w.state["open"]["commands"][-1]
+    w.want["back"], w.alb = 1, True
+    run(w)
+    opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
+    assert phase(w) == "awake" and not w.app["closed"] and {o[2] for o in opens} == {reopen["seq"]} and w.state["route"] == "alb"
