@@ -12,6 +12,9 @@ controller only:
   to seed), and answers 200 with {"ready": true} and no content, or 200 with
   {"ready": false}: never 503, which CloudFront would replace by its waking page (REQ-594 clause 6 as
   clarified 2026-11-10; the reconciler reads both forms).
+  The answer also names the process that made the read: "task" (its ARN) and "start" (its start id), both
+  null outside ECS and while the task's name is not established (step 6 part 4 (b); the owner takes "ready"
+  only with the identity it bound). Readers that look only at "ready" are unaffected.
 
 Both need the controller's credential in X-TestRobin-Control, compared in constant time with
 CONTROL_SECRET (REQ-597 clause 2 as clarified 2026-11-10; surrounding whitespace is not part of it, as
@@ -201,7 +204,11 @@ def mount(inner, credential=None, work_counts=None, ready=None, identity=None):
             except Exception as exc:  # noqa: BLE001 - any failure to read is "not ready"; only its type is logged
                 logger.warning("Readiness check failed: %s", type(exc).__name__)
                 present = False
-            await JSONResponse({"ready": bool(present)}, headers={"Cache-Control": "no-store"})(scope, receive, send)
+            # REQ-594 step 6 part 4 (b), the owner's contract I6: the SAME answer that carries the database read names the
+            # process that made it (task and start id, null while no name is established), so that "ready" cannot be
+            # taken from one process and the gate opened on another. The identity is read after the database read.
+            task, start = identity() or (None, None)
+            await JSONResponse({"ready": bool(present), "task": task, "start": start}, headers={"Cache-Control": "no-store"})(scope, receive, send)
             return
         await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
 
