@@ -620,3 +620,39 @@ def test_the_default_rule_is_unchanged_and_an_unknown_rule_does_nothing():
     assert mover.step(w, ("live", IP), proof="listing") == {"state": "stopped", "text": "not a proof rule: 'listing'"}
     w.propagate()
     assert mover.step(w, ("live", IP))["state"] == "done" and w.journal["published"]["confirmed"] == "insync"
+
+
+def test_a_done_says_what_it_rests_on_at_the_journal_version_it_was_produced():
+    """The owner's contract, I1, and the adapter's, section 12 (change 2): a done carries its evidence, the target, the
+    revision, the claim and change id that published it, how THIS result was confirmed and the journal version at which
+    that holds; and the published state keeps its claim, since the capped history is no source for it."""
+    w = deaf(World())
+    got = {}
+    for _ in range(8):
+        got = mover.step(w, ("live", IP), proof="insync")
+        if got["state"] == "done":
+            break
+    published, version = w.journal["published"], w.version
+    assert got["evidence"] == {"target": ["live", IP], "revision": published["rev"], "claim": published["claim"], "id": "/change/C0001",
+                               "confirmed": "insync", "version": version}                    # the version AFTER the closing was written
+    assert published["claim"] == w.journal["done"][-1]["claim"] and mover.ID.fullmatch(published["claim"])
+    again = mover.step(w, ("live", IP), proof="insync")                                       # already published: nothing written, the version read
+    assert again["state"] == "done" and again["evidence"] == got["evidence"] and w.version == version and len(w.sent) == 1
+    for state in ("sent", "pending", "settled", "idle"):                                      # only a done carries it
+        assert "evidence" not in mover.result(state, "")
+    parked = [mover.step(w, ("parked", None), proof="insync") for _ in range(3)][-1]
+    assert parked["state"] == "done" and parked["evidence"]["target"] == ["parked", None] and parked["evidence"]["version"] == w.version
+    assert parked["evidence"]["claim"] != got["evidence"]["claim"] and parked["evidence"]["revision"] == got["evidence"]["revision"] + 1
+
+
+def test_under_the_insync_rule_a_published_state_without_its_claim_is_not_recognised():
+    """A state published before the mover kept the claim with it has an id and no claim: the insync rule does not say done
+    for it, and sends nothing; the operator's rule still recognises it, with what evidence there is."""
+    w = World()
+    assert w.run(("live", IP))[-1] == "done"
+    w.journal["published"].pop("claim")
+    deaf_w = deaf(copy.deepcopy(w))
+    got = mover.step(deaf_w, ("live", IP), proof="insync")
+    assert got["state"] == "stopped" and "has no claim recorded with it" in got["text"] and len(deaf_w.sent) == len(w.sent)
+    plain = mover.step(w, ("live", IP))
+    assert plain["state"] == "done" and plain["evidence"]["claim"] is None and plain["evidence"]["confirmed"] == "servers"

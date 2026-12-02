@@ -101,12 +101,20 @@ def close(journal, op, outcome, confirmed, now):
     op = dict(op, outcome=outcome, confirmed=confirmed, closed=now)
     journal = dict(journal, open=None, done=(journal.get("done") or [])[-(KEEP - 1):] + [op])
     if confirmed:                                     # the id and how it was confirmed stay with what is published: the
-        journal.update(published=dict(op["want"], id=op.get("id"), confirmed=confirmed), rev=op["want"]["rev"])   # "insync" rule recognises it by them
+        journal.update(published=dict(op["want"], id=op.get("id"), claim=op.get("claim"), confirmed=confirmed), rev=op["want"]["rev"])   # "insync" rule recognises it by them
     return journal
 
 
 def result(state, text, **more):
     return {"state": state, "text": text, **more}
+
+
+def evidence(state, version, confirmed):
+    """What a "done" rests on, for a caller that keeps it (the owner's contract, I1): the target, its revision, the claim and
+    the change id that published it, how THIS result was confirmed, and the journal version at which that holds (the
+    version after this call's own confirming save, or the version read when the target was already published)."""
+    return {"target": [state["mode"], state["address"]], "revision": state["rev"], "claim": state.get("claim"), "id": state.get("id"),
+            "confirmed": confirmed, "version": version}
 
 
 def is_want(op, want):
@@ -184,8 +192,8 @@ def settle(env, version, journal, want, proof="servers"):
         return result("retry", f"change {op['seq']} is confirmed ({confirmed}); its closing was not written ({saved}); call again")
     text = (f"change {op['seq']} is confirmed ({confirmed}): the name is {op['want']['mode']}"
             + (f" at {op['want']['address']}" if op["want"]["address"] else "") + f", revision {op['want']['rev']}")
-    if is_want(op, want):
-        return result("done", text)
+    if is_want(op, want):                             # the closing was written at the version read: the journal is one further
+        return result("done", text, evidence=evidence(dict(op["want"], id=op.get("id"), claim=op.get("claim")), version + 1, confirmed))
     return result("settled", text + ("; this is not the state asked for now: call again" if want is not None else ""))
 
 
@@ -221,7 +229,8 @@ def hand_over(env, version, journal, sets):
 
 def step(env, want=None, receipt=None, proof="servers"):
     """Take at most the next step towards `want` (("live", address), ("parked", None), or None to only look at an open
-    change). Returns {"state", "text"}; only "done" means that the state asked for in THIS call is confirmed.
+    change). Returns {"state", "text"}; only "done" means that the state asked for in THIS call is confirmed, and a
+    "done" carries "evidence": what it rests on (evidence()), for a caller that keeps it.
     The states: done; settled (an open change was confirmed; it is not, or nothing was, asked for: call again); idle;
     pending; drift; unresolved; prepared; marked; sent; recorded; refused; conflict; store-unknown; never-sent; retry;
     stopped; and receipt-unsaved, which carries "receipt": the request went out and what became of it could not be
@@ -277,13 +286,19 @@ def step(env, want=None, receipt=None, proof="servers"):
             if not published.get("id"):
                 raise Unreadable(f"the published revision {published['rev']} has no change id recorded with it, so the insync rule cannot "
                                  "recognise it; a caller that reads the name servers can (make origin), and its next change records one")
+            if not published.get("claim"):
+                raise Unreadable(f"the published revision {published['rev']} has no claim recorded with it (it was published before the mover "
+                                 "kept one), so the insync rule cannot say what it rests on; the next change by a caller that reads the name "
+                                 "servers records one")
             status = env.change_status(published["id"])
             if status == "INSYNC":
-                return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}; its change {published['id']} reads INSYNC and the listing holds exactly its pair")
+                return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}; its change {published['id']} reads INSYNC and the listing holds exactly its pair",
+                              evidence=evidence(published, version, "insync"))
             return result("pending", f"the name is as wanted in Route 53's listing; its change {published['id']} reads {status or 'unreadable'}, not INSYNC")
         if published is not None and (now["mode"], now["address"]) == (mode, address):
             if served(env, {"want": published}):
-                return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}, and every name server gives it")
+                return result("done", f"the name is already {mode}" + (f" at {address}" if address else "") + f", revision {now['rev']}, and every name server gives it",
+                              evidence=evidence(published, version, "servers"))
             return result("pending", "the name is as wanted in Route 53's listing; not every name server gives it yet")
         rev, seq, claim = max(now["rev"], journal["rev"]) + 1, journal["seq"] + 1, env.new_id()
         if not ID.fullmatch(str(claim)):
