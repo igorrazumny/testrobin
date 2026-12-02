@@ -691,4 +691,3 @@ def test_a_probe_that_started_nothing_gives_no_answer_and_no_line(world, capsys)
     trials.probe = refusing
     s = {"base": "https://d1.cloudfront.net", "run": record(world)["run"], "page": "x", "phase": "flip", "token": "t"}
     assert trials.launch(s, "/ok/x", world.clock + 5) is None and seen == [world.clock + 5] and len(lines(world)) == before
-
