@@ -34,12 +34,12 @@ class Edge:
     def __init__(self, aws, state_path):
         self.aws, self.state_path, self.asked, self.stick, self.kept = aws, state_path, [], 0.0, {}
         self.break_path, self.unmapped_code, self.skew, self.touch = None, None, 0.0, None
+        self.pop = lambda path: "FRA56-P1"               # the edge location that answers a path; None: the header is missing
 
     def now(self):
         return T0 + self.aws.clock
 
     def probe(self, base_url, path):
-        trials.pace()
         self.asked.append(path)
         state = json.loads(self.state_path.read_text())
         (ident,) = self.aws.mine()["dists"]
@@ -47,7 +47,11 @@ class Edge:
         config = self.aws.dists[ident]["config"]
         mapped = {e["ErrorCode"] for e in config["CustomErrorResponses"].get("Items", [])} - {self.unmapped_code}
         page = fixture.neuter((ROOT / "deploy/aws/waking-page/index.html").read_text(encoding="utf-8"))
-        seen = {"path": path, "wall_start": self.now(), "wall_end": self.now() + 0.05, "ended": "exit", "exit": 0, "headers": {"x-amz-cf-pop": "FRA56-P1", "x-cache": "Miss from cloudfront"}}
+        seen = {"path": path, "wall_start": self.now(), "wall_end": self.now() + 0.05, "mono_start": self.aws.clock, "mono_end": self.aws.clock + 0.05, "ended": "exit", "exit": 0,
+                "remote_ip": "203.0.113.1", "headers": {"x-cache": "Miss from cloudfront"}}
+        where = self.pop(path)
+        if where:
+            seen["headers"]["x-amz-cf-pop"] = where
         if self.touch:
             self.touch()
         if path == self.break_path == "client":
@@ -95,9 +99,13 @@ def record(world):
     return json.loads(world.state.read_text())
 
 
-def rows(world):
+def lines(world):
     path = world.state.with_name(f"edge-fixture-trials-{record(world)['run']}.jsonl")
     return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def rows(world):
+    return [row for row in lines(world) if "event" not in row]
 
 
 def updates(world):
@@ -231,7 +239,7 @@ def test_mappings_this_run_did_not_send_are_not_taken_as_its_own(world, capsys):
     wanted = run.intended(run.names(r["run"]), r["resources"]["url"]["host"], r["resources"]["oac"]["id"], (502, 503, 504))
     world.dists[base.dist_of(world)]["config"]["CustomErrorResponses"] = wanted["CustomErrorResponses"]
     code, out = go(world, capsys, "--map")
-    assert code == 1 and "holds no request that made them" in out and record(world)["mapped"] == [] and not updates(world)
+    assert code == 1 and "no mapping request of this run explains them" in out and record(world)["mapped"] == [] and not updates(world)
 
 
 def mapped_world(world, capsys):
@@ -251,14 +259,15 @@ def test_the_mapped_phase_wants_503_html_and_exactly_the_page_for_each_code(worl
     assert code == 1 and "was fixture:504 (status 504), expected page:503" in out and record(world)["trials"]["mapped"]["passed"] is False
 
 
-@pytest.mark.parametrize("stick, first_ok", [(0.0, (1.0, 1.0)), (12.0, (3.0, 14.5))])
+@pytest.mark.parametrize("stick, first_ok", [(0.0, (-1.0, 1.0)), (12.0, (3.0, 14.5))])      # with no error kept, the fixed path's 200 is one request beside the new path's
 def test_the_flip_gives_an_interval_for_the_fixed_path_counted_from_a_new_paths_200(world, capsys, stick, first_ok):
     mapped_world(world, capsys)
     world.edge.stick = stick
     code, out = go(world, capsys, "--flip")
     got = record(world)["trials"]["flip"]
-    assert code == 0 and "OBSERVED (an interval" in out and "not a caching time" in out and got["passed"] and got["primed_errors"] >= 3
-    assert first_ok[0] <= got["first_ok_after"] <= first_ok[1] and got["last_error_after"] < got["first_ok_after"] and got["pops"] == ["FRA56-P1"]
+    assert code == 0 and "OBSERVED at FRA56-P1 (an interval" in out and "not a caching time" in out and got["passed"] and got["primed_errors"] >= 3
+    assert first_ok[0] <= got["first_ok_after"] <= first_ok[1] and got["last_error_after"] < got["first_ok_after"]
+    assert [(e["pop"], e["complete"], e["addresses"]) for e in got["edges"]] == [("FRA56-P1", True, ["203.0.113.1"])] and "OBSERVED at FRA56-P1" in out
     flips = [r for r in rows(world) if r["phase"] == "flip"]
     assert len({r["path"] for r in flips if not r.get("fixed")}) == len([r for r in flips if not r.get("fixed")])      # every other path is new
     assert all(b["wall_start"] - a["wall_start"] >= 1.0 for a, b in zip(flips, flips[1:]))                           # one request a second
@@ -273,11 +282,12 @@ def test_a_fixed_path_that_keeps_the_error_is_reported_as_still_the_error_not_as
 
 
 @pytest.mark.parametrize("bend, why", [
-    (lambda w: setattr(w.edge, "skew", 100.0), "INCONCLUSIVE: 0 errors were seen on the fixed path"),      # the origin is past the threshold from the start
+    (lambda w: None, "INCONCLUSIVE: at no single named edge location were 3 errors of the fixed path seen before"),      # the origin is past the threshold at once
     (lambda w: setattr(w.edge, "unmapped_code", 503), "VOID:"),                                                 # the error arrives unmapped
 ])
-def test_a_flip_without_a_primed_error_or_with_another_answer_gives_no_result(world, capsys, bend, why):
+def test_a_flip_without_a_primed_error_or_with_another_answer_gives_no_result(world, capsys, bend, why, monkeypatch):
     mapped_world(world, capsys)
+    monkeypatch.setattr(trials, "FLIP_AHEAD", 0 if why.startswith("INCONCLUSIVE") else 40)
     real = world.edge.probe
 
     def later(base_url, path):
@@ -374,7 +384,7 @@ def test_the_flip_measures_nothing_without_the_fixtures_200_first(world, capsys)
         return real(base_url, path)
     trials.probe = broken
     code, out = go(world, capsys, "--flip")
-    assert code == 1 and "the fixture's 200 did not arrive; nothing was measured" in out and "flip" not in (record(world).get("trials") or {})
+    assert code == 1 and "the fixture's 200 with its clock did not arrive; nothing was measured" in out and "flip" not in (record(world).get("trials") or {})
 
 
 def test_errors_seen_only_after_a_new_path_showed_the_200_do_not_prime_the_flip(world, capsys, monkeypatch):
@@ -383,7 +393,7 @@ def test_errors_seen_only_after_a_new_path_showed_the_200_do_not_prime_the_flip(
     world.edge.stick = 10000.0                           # and the fixed path keeps its error long after it
     code, out = go(world, capsys, "--flip")
     got = record(world)["trials"]["flip"]
-    assert code == 1 and "INCONCLUSIVE" in out and got["primed_errors"] in (1, 2) and got["passed"] is False
+    assert code == 1 and "INCONCLUSIVE" in out and got["edges"][0]["primed_errors"] in (1, 2) and got["edges"][0]["complete"] is False and got["passed"] is False
     assert len([r for r in rows(world) if r["phase"] == "flip" and r.get("fixed") and r["kind"] == "page:503"]) > 3      # it went on showing the error
 
 
@@ -400,5 +410,199 @@ def test_a_fixed_path_that_shows_the_error_again_after_its_200_voids_the_flip(wo
         return seen
     trials.probe = relapsing
     code, out = go(world, capsys, "--flip")
-    assert code == 1 and "VOID: the fixed path showed the error again after its 200" in out
+    assert code == 1 and "VOID: at FRA56-P1 the fixed path showed the error again after its 200" in out
 
+
+@pytest.mark.parametrize("source", ["refused", "disable"])
+def test_mappings_are_the_runs_only_by_its_own_mapping_request(world, capsys, source):
+    """A refused mapping update, or the run tool's disable, is no evidence that this
+    run made the mappings found on the distribution."""
+    go(world, capsys, "--unmapped")
+    ident = base.dist_of(world)
+    if source == "refused":
+        world.fail["cloudfront update-distribution"] = [base.said("PreconditionFailed", "UpdateDistribution")]
+        assert go(world, capsys, "--map")[0] == 1
+    else:
+        config = json.loads(json.dumps(world.dists[ident]["config"]))
+        config["Enabled"] = False
+        state = record(world)
+        run.with_config(config, lambda path: run.send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution", "--id", ident,
+                                                      "--if-match", world.dists[ident]["etag"], "--distribution-config", path))
+    r = record(world)
+    wanted = run.intended(run.names(r["run"]), r["resources"]["url"]["host"], r["resources"]["oac"]["id"], (502, 503, 504))
+    world.dists[ident].update(config=json.loads(json.dumps(wanted)), etag="EFOREIGN", status="Deployed")
+    code, out = go(world, capsys, "--map")
+    assert code == 1 and "no mapping request of this run explains them" in out and record(world)["mapped"] == []
+
+
+def test_the_mapping_requests_intent_is_in_the_record_before_it_goes_out(world, capsys):
+    go(world, capsys, "--unmapped")
+    real, seen = world.aws, {}
+
+    def watching(*args):
+        if list(args[:2]) == ["cloudfront", "update-distribution"]:
+            seen.update(record(world)["mapping"], ops=len(record(world)["ops"]))
+        return real(*args)
+    run.aws_.aws = watching
+    assert go(world, capsys, "--map")[0] == 0
+    assert seen["if_match"] == "E1" and seen["id"] == base.dist_of(world) and seen["seq"] == seen["ops"] and len(seen["config_sha256"]) == 64
+
+
+CHANGES = [lambda w, n: w.functions[n].update(CodeSha256="different-code"), lambda w, n: w.functions[n].update(Layers=[{"Arn": "x"}]),
+           lambda w, n: w.policies[n].update({"extra": {"Sid": "extra", "Effect": "Allow"}}), lambda w, n: w.urls.update({n: "uother.lambda-url.us-east-2.on.aws"})]
+
+
+@pytest.mark.parametrize("when, change", [(when, change) for when in ("before", "during") for change in CHANGES]
+                         + [("during", lambda w, n: w.functions[n].update(LastModified="2026-12-02T09:00:00.000+0000"))])     # a new write of the function, whatever it wrote
+def test_a_fixture_that_changed_before_or_during_a_phase_voids_it(world, capsys, when, change):
+    """CloudFront's ETag does not move when the function behind it is changed."""
+    name = base.name_of(world)
+
+    def now():
+        change(world, name)
+        world.edge.touch = None
+    if when == "before":
+        now()
+    else:
+        world.edge.touch = now
+    code, out = go(world, capsys, "--unmapped")
+    assert code == 1 and ("the run's fixture is not as the run made it" in out or "the fixture changed during the phase" in out)
+    assert (record(world).get("trials") or {}).get("unmapped", {}).get("passed") is not True
+    if when == "before":
+        assert world.edge.asked == []
+
+
+@pytest.mark.parametrize("pops, why", [(lambda path: "ZRH55-P2" if "/fixed-" in path else "FRA56-P1", "locations seen: ['FRA56-P1', 'ZRH55-P2']"), (lambda path: None, "answers without a location")])
+def test_the_flip_needs_the_new_path_and_the_fixed_path_at_one_named_edge(world, capsys, pops, why):
+    """A fixed path answered in Zurich and new paths answered in Frankfurt are not one comparison."""
+    mapped_world(world, capsys)
+    world.edge.pop = pops
+    code, out = go(world, capsys, "--flip")
+    assert code == 1 and "INCONCLUSIVE" in out and why in out and record(world)["trials"]["flip"]["passed"] is False
+    assert len([r for r in rows(world) if r["phase"] == "flip"]) > 100       # five 200s of the fixed path at an edge without its control end nothing: the whole window is used
+
+
+def test_two_edges_are_judged_each_by_itself(world, capsys):
+    mapped_world(world, capsys)
+    turn = {"n": 0}
+
+    def alternating(path):
+        if "/flip/" not in path:
+            return "FRA56-P1"
+        turn["n"] += 1
+        return "FRA56-P1" if (turn["n"] - 1) // 2 % 2 == 0 else "ZRH55-P2"      # each pair of new and fixed path at one location, by turns
+    world.edge.pop = alternating
+    code, out = go(world, capsys, "--flip")
+    got = record(world)["trials"]["flip"]
+    assert code == 0 and sorted(e["pop"] for e in got["edges"] if e["complete"]) == ["FRA56-P1", "ZRH55-P2"] and out.count("OBSERVED at ") == 2
+
+
+def test_the_flips_times_are_monotonic_and_a_step_of_the_wall_clock_changes_nothing(world, capsys, monkeypatch):
+    """A wall clock stepped by two minutes had become two minutes of measured recovery."""
+    mapped_world(world, capsys)
+    real, offset = world.edge.probe, [0.0]
+    monkeypatch.setattr(run.time, "time", lambda: T0 + world.clock + offset[0])
+
+    def stepped(base_url, path):
+        seen = real(base_url, path)
+        if "/new-" in path and seen["status"] == 200 and offset[0] == 0.0:
+            offset[0] = 120.0
+        return seen
+    trials.probe = stepped
+    code, out = go(world, capsys, "--flip")
+    assert code == 0 and abs(record(world)["trials"]["flip"]["first_ok_after"]) == pytest.approx(1.0)      # one request apart, as without the step
+
+
+def test_nothing_is_launched_after_the_window_and_a_late_answer_is_kept_but_not_used(world, capsys):
+    mapped_world(world, capsys)
+    world.edge.stick = 10000.0
+    real, state, launched_late = world.edge.probe, {}, []
+
+    def slow(base_url, path):
+        if "deadline" in state and world.clock >= state["deadline"]:
+            launched_late.append(path)
+        seen = real(base_url, path)
+        if path.startswith("/ok/"):
+            state["deadline"] = world.clock + trials.FLIP_AHEAD + trials.FLIP_AFTER
+        if "/new-" in path and 0 < state["deadline"] - world.clock < 3:
+            world.clock += trials.MAX_TIME               # this answer takes the rest of the window and more
+            seen.update(mono_end=world.clock, status=500)       # and is no answer of either kind: used, it would void the flip
+        return seen
+    trials.probe = slow
+    code, out = go(world, capsys, "--flip")
+    flips = [r for r in rows(world) if r["phase"] == "flip"]
+    assert code == 0 and "VOID" not in out and flips[-1]["kind"] == "other"
+    assert launched_late == [] and [r["late"] for r in flips].count(True) == 1 and flips[-1]["late"] is True and "/new-" in flips[-1]["path"]
+
+
+def test_a_slow_first_answer_does_not_end_the_flip_before_a_new_path_was_asked(world, capsys):
+    mapped_world(world, capsys)
+    real, first = world.edge.probe, [True]
+
+    def slow_first(base_url, path):
+        seen = real(base_url, path)
+        if first[0] and path.startswith("/ok/"):
+            first[0] = False
+            world.clock += 19.0
+            seen["mono_end"] = world.clock
+        return seen
+    trials.probe = slow_first
+    code, out = go(world, capsys, "--flip")
+    assert code == 0 and any("/new-" in path for path in world.edge.asked) and record(world)["trials"]["flip"]["primed_errors"] >= 3
+
+
+def test_every_answer_is_on_disk_with_its_token_before_the_next_is_asked(world, capsys):
+    real, seen = world.edge.probe, []
+
+    def counting(base_url, path):
+        seen.append(len(lines(world)))                   # what the file holds when this one is asked
+        return real(base_url, path)
+    trials.probe = counting
+    go(world, capsys, "--unmapped")
+    token = record(world)["trials"]["unmapped"]["token"]
+    assert seen == [1, 2, 3, 4, 5]                       # the phase's start line, then one line per answer already given
+    assert lines(world)[0]["event"] == "start" and lines(world)[-1]["event"] == "result" and all(row["token"] == token for row in lines(world))
+    assert lines(world)[0]["pins"]["code_sha256"] == record(world)["resources"]["function"]["code_sha256"]
+
+
+def test_text_html_is_the_type_itself_with_or_without_parameters():
+    page = hashlib.sha256(b"page").hexdigest()
+    seen = {"ended": "exit", "exit": 0, "status": 503, "sha256": page, "headers": {}}
+    for content_type, expected in (("text/html", "page:503"), ("Text/HTML; charset=utf-8", "page:503"), ("text/html-sandboxed", "other"), ("text/htmlx; a=b", "other"), (None, "other")):
+        assert trials.kind(dict(seen, content_type=content_type), "r1", page) == expected
+
+
+def unanswered_map(world, capsys):
+    """The unmapped phase passed and the mapping update went out, unanswered and not applied."""
+    go(world, capsys, "--unmapped")
+    world.fail["cloudfront update-distribution"] = [(1, "", "TimeoutExpired")]
+    assert go(world, capsys, "--map")[0] == 1 and record(world)["mapping"]["if_match"] == "E1"
+    r = record(world)
+    return json.loads(json.dumps(run.intended(run.names(r["run"]), r["resources"]["url"]["host"], r["resources"]["oac"]["id"], (502, 503, 504))))
+
+
+@pytest.mark.parametrize("spoil, etag", [(lambda state: state["ops"][-1].update(waived="WAIVED by the operator"), "E2"),          # the request was waived
+                                         (lambda state: state["mapping"].update(config_sha256="0" * 64), "E2"),                   # it asked for another configuration
+                                         (lambda state: None, "E1")])                                                             # the distribution is still on the ETag it was sent against
+def test_mappings_are_explained_only_by_the_unwaived_request_for_exactly_them_on_a_moved_etag(world, capsys, spoil, etag):
+    wanted = unanswered_map(world, capsys)
+    state = record(world)
+    spoil(state)
+    world.state.write_text(json.dumps(state))
+    world.dists[base.dist_of(world)].update(config=wanted, etag=etag, status="Deployed")
+    code, out = go(world, capsys, "--map")
+    assert code == 1 and record(world)["mapped"] == [] and len(updates(world)) == 1
+    assert "no mapping request of this run explains them" in out or "other requests of the run are unresolved" in out
+
+
+def test_a_mapping_request_answered_done_is_not_sent_again_when_the_mappings_are_gone(world, capsys):
+    go(world, capsys, "--unmapped")
+    assert go(world, capsys, "--map")[0] == 0
+    ident, state = base.dist_of(world), record(world)
+    plain = json.loads(json.dumps(run.intended(run.names(state["run"]), state["resources"]["url"]["host"], state["resources"]["oac"]["id"], ())))
+    world.dists[ident].update(config=plain, etag="E7", status="Deployed")          # somebody took the mappings away again
+    state["mapped"] = []
+    state["trials"]["unmapped"]["etag_after"] = "E7"
+    world.state.write_text(json.dumps(state))
+    code, out = go(world, capsys, "--map")
+    assert code == 1 and "is in the record and the distribution does not show the mappings" in out and len(updates(world)) == 1
