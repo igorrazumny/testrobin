@@ -94,11 +94,19 @@ def bound(state, snap):
     return snap["task"] is not None and (snap["task"], snap["definition"], snap["address"]) == (state.get("task"), state.get("definition"), state.get("address"))
 
 
-def acceptable(snap):
-    """Why the service's ONE task may not be adopted (I4, I5); None when it may. Its callers have seen exactly one
-    running task and none pending."""
+def settled(snap):
+    """Why the service is not in the shape every effect on a running task needs; None when it is: exactly one running
+    task, none pending, of the definition the service selects. One predicate for every phase about a task (A task that is still the bound one does not make an unsettled service settled)."""
+    if snap.get("running") != 1 or snap.get("pending") or snap.get("task") is None:
+        return f"it shows running {snap.get('running')} and pending {snap.get('pending')}: it is between tasks"
     if snap.get("definition") != snap.get("selected"):
-        return "it is not of the task definition the service selects"
+        return "its one task is not of the definition it selects: a replacement is on its way"
+    return None
+
+
+def acceptable(snap):
+    """Why the service's ONE task may not be adopted (I4, I5); None when it may. Its callers have seen a settled
+    service: exactly one running task, none pending, of the selected definition."""
     if not snap.get("closed_at_start"):
         return "its task definition does not start with admission closed"
     if snap.get("restartable"):
@@ -115,15 +123,22 @@ def consumed(state):
     return max(seen, int(cycle.get("seq") or 0)) if cycle.get("kind") == "sleep" else seen
 
 
-def adopt(state, snap, cycle, phase, now, why):
-    """The cycle so far is void; the task that is there is bound, or the cycle halts when it may not be (it stays closed)."""
-    dropped = [c["seq"] for c in (state.get("open") or {}).get("commands") or []]
-    new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, after_stop=False),
-                {"what": "abandoned", "phase": state["phase"], "why": why, "gate_commands_dropped": dropped}, now)
+def adopt(state, snap, cycle, now, why):
+    """The cycle so far is void; the task that is there is bound, or the cycle halts when it may not be (it stays
+    closed). Where it goes next is the route's: while the way back is in force the app is proved through the public
+    name and the origin name is left alone; otherwise the origin name is published for the new address first.
+    Gate commands that were journalled and not confirmed are CARRIED, in full, into the next gate operation's
+    envelope: on the same process the higher number of the open that follows supersedes them, and they are recorded
+    as superseded only when that open is confirmed (I3's one exception)."""
+    carried = (state.get("carried") or []) + [c for c in (state.get("open") or {}).get("commands") or [] if (state.get("open") or {}).get("kind") == "gate"]
+    new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, carried=carried),
+                {"what": "abandoned", "phase": state["phase"], "why": why}, now)
     problem = acceptable(snap)
     if problem:
         return dict(new, phase="halted", why=f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
-    return dict(new, phase=phase, task=snap["task"], definition=snap["definition"], address=snap["address"])
+    if snap["task"] != state.get("task"):
+        new["carried"] = []                              # another process: its gate was never sent anything of the old one's
+    return dict(new, phase="proving" if state.get("route") == "alb" else "publishing", task=snap["task"], definition=snap["definition"], address=snap["address"])
 
 
 def write(env, version, state, done, text, again=True, **more):
@@ -289,64 +304,75 @@ def step(env, receipt=None):
         # 5. an accepted change of the task count is finished
         if op and op["kind"] == "scale":
             if op["count"] == 0:
-                if snap["task"] is not None and snap["task"] != state.get("task") and not state.get("after_stop"):
-                    return write(env, version, dict(state, after_stop=True), "progress",
-                                 f"a task that is not the bound one ({snap['task']}) is seen while the accepted stop completes: the stop is finished, then the app is brought up again")
-                gone = state.get("task") is None or state["task"] in (snap.get("stopped") or [])
+                affected = list(state.get("affected") or [])
+                if snap["task"] is not None and snap["task"] != state.get("task") and snap["task"] not in affected:
+                    return write(env, version, dict(state, affected=affected + [snap["task"]]), "progress",
+                                 f"a task that is not the bound one ({snap['task']}) is seen while the accepted stop completes: it is remembered, the stop is "
+                                 "finished for it too, and then the app is brought up again")
+                gone = all(arn in (snap.get("stopped") or []) for arn in ([state["task"]] if state.get("task") else []) + affected)
                 if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
-                    return result("pending", f"the stop is accepted; the bound task reads as {'stopped' if gone else 'not stopped'}, running {snap['running']}, "
+                    return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "
                                              f"pending {snap['pending']}, desired {snap['desired']}", phase)
+                goal = state.get("goal") or ({"kind": "recover"} if affected else None)       # a replacement was seen: the app is owed (I10)
                 new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
-                                 sleep_seen=consumed(state)), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle")}, now)
+                                 sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
                 return write(env, version, new, "progress", "the bound task is stopped, no task runs and none is starting: asleep")
-            problem = acceptable(snap) if snap["task"] is not None else "no task runs yet"
-            if snap["task"] is None or snap.get("running") != 1 or snap.get("pending"):
-                return result("pending", f"the start is accepted; the service shows running {snap['running']}, pending {snap['pending']}", phase)
+            if snap["desired"] != 1:
+                raise Unreadable(f"the start is accepted, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+            if settled(snap):
+                return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
+            problem = acceptable(snap)
             if problem:
                 halted = entry(dict(state, phase="halted", open=None, why=f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
                                {"what": "start not adopted", "op": op["id"]}, now)
                 return write(env, version, halted, "halted", halted["why"], False)
-            after = "proving" if (state.get("cycle") or {}).get("kind") == "back" else "publishing"
-            new = entry(dict(state, phase=after, open=None, task=snap["task"], start=None, definition=snap["definition"], address=snap["address"], gate=None),
+            after = "proving" if state.get("route") == "alb" else "publishing"
+            new = entry(dict(state, phase=after, open=None, task=snap["task"], start=None, definition=snap["definition"], address=snap["address"], gate=None, carried=[]),
                         {"what": "started", "op": op["id"], "task": snap["task"]}, now)
             return write(env, version, new, "progress", f"one task runs ({snap['task']}); next: {after}")
         # 6. the way back comes before any further effect of a sleep
-        if back_new and phase != "asleep":
-            marked = dict(state, back_seen=int(want["back"]))
-            if phase == "awake":
-                return write(env, version, marked, "progress", "the way back is asked and the app is awake: nothing to bring back", False)
-            cycle = {"kind": "back", "seq": int(want["back"]), "began": now}
-            if snap["task"] is None:
-                if snap["desired"] == 1:
-                    return result("pending", "the way back is asked; the service wants one task and shows none yet", phase)
+        goal = state.get("goal") or {}
+        if (back_new or (goal.get("kind") == "back" and phase not in ("starting", "proving", "opening"))) and phase != "asleep":
+            # The cached phase proves nothing: also from "awake" the task that is there is read, proved through
+            # the public name and opened again before the way back counts as done. The goal stays until then.
+            seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
+            marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq})
+            cycle = {"kind": "back", "seq": seq, "began": now}
+            if snap["task"] is None and snap["desired"] != 1:
                 return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
-            if snap["running"] != 1 or snap["pending"]:
-                return result("pending", f"the way back is asked; the service shows running {snap['running']} and pending {snap['pending']}: it is between tasks", phase)
-            return write(env, version, adopt(marked, snap, cycle, "proving", now, "the way back was asked"), "progress",
-                         "the way back: the sleep is given up; the task that runs is proved through the public name, then opened")
+            if settled(snap):
+                return result("pending", f"the way back is asked; the service is not settled: {settled(snap)}", phase)
+            problem = acceptable(snap)
+            if problem and phase == "halted" and not back_new:             # asked before, and the task still cannot be adopted: nothing new to write
+                return result("halted", state.get("why") or problem, phase)
+            if problem:
+                return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "halted", f"the way back is asked and the task cannot be adopted: {problem}", False)
+            return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "progress",
+                         "the way back: the task that runs is proved through the public name, then opened; the origin name is left alone from now on")
         if phase == "halted":
             return result("halted", state.get("why") or "", phase)
         if phase == "asleep":
             if snap["task"] is not None or snap["desired"] != 0:
                 raise Unreadable(f"asleep, and the service shows desired {snap['desired']} and task {snap['task']}: somebody else changed it; nothing is done")
-            if wake_due or back_new or state.get("after_stop"):
-                kind = "back" if back_new else "wake" if wake_due else "recover"
-                new = dict(state, cycle={"kind": kind, "began": now, "seq": int(want["back"]) if back_new else None}, after_stop=False,
-                           back_seen=max(int(state.get("back_seen") or 0), int(want["back"])))
+            if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
+                kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
+                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq")),
+                           back_seen=max(int(state.get("back_seen") or 0), int(want["back"])), route="alb" if kind == "back" else state.get("route"))
                 return begin_scale(env, version, new, 1, "starting")
             return result("idle", "asleep; nothing is wanted", phase)
         # 7. the phases about the bound task
-        if snap["task"] is None:
-            if snap["desired"] == 1:
-                return result("pending", "the service wants one task and shows none: a replacement is on its way; nothing is sent meanwhile", phase)
-            raise Unreadable(f"phase {phase}, and the service shows desired {snap['desired']} and no task: somebody else changed it; nothing is done")
+        if snap["desired"] != 1:
+            raise Unreadable(f"phase {phase}, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
+        if settled(snap):                                                  # bound or not: nothing is sent to, or about, a service between tasks
+            return result("pending", f"the service is not settled: {settled(snap)}; nothing is sent meanwhile", phase)
         if not bound(state, snap):
-            if snap["running"] != 1 or snap["pending"]:                    # between two tasks: wait for the service to settle on one
-                return result("pending", f"the service shows running {snap['running']} and pending {snap['pending']}: it is between tasks; nothing is sent meanwhile", phase)
-            return write(env, version, adopt(state, snap, dict(state.get("cycle") or {}, kind="recover"), "publishing", now,
+            return write(env, version, adopt(state, snap, dict(state.get("cycle") or {}, kind="recover"), now,
                                              f"the service's task is {snap['task']} at {snap['address']}, not the bound one"), "progress",
                          "the bound task was replaced: nothing of the old cycle is used, and the task that is there is brought up")
         if phase == "awake":
+            if int(want["sleep"]) > int(state.get("sleep_seen") or 0) and state.get("route") == "alb":
+                refused = entry(dict(state, sleep_seen=int(want["sleep"])), {"what": "sleep refused", "why": "the way back is in force: the edge does not use the origin name", "seq": int(want["sleep"])}, now)
+                return write(env, version, refused, "progress", "a sleep is wanted and the way back is in force: refused, the app stays awake behind the load balancer", False)
             if int(want["sleep"]) > int(state.get("sleep_seen") or 0):
                 if not state.get("start"):
                     raise Unreadable("awake without a bound start id")
@@ -371,7 +397,7 @@ def step(env, receipt=None):
                 refused = entry(dict(new, phase="reopening", open=dict(op, commands=op["commands"] + [reopen]), sleep_seen=consumed(new), seq_floor=reopen["seq"]),
                                 {"what": "sleep refused", "why": "the app counts work", "seq": new["cycle"]["seq"]}, at)
                 return write(env, version, refused, "progress", "the app counts work: the sleep is given up and the gate is opened again")
-            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
+            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=None, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
                          {"what": "awake", "op": op["id"], "superseded": [c["seq"] for c in op["commands"][:-1]], "cycle": new.get("cycle")}, at)
             return write(env, version, done, "progress", "the gate is open for the proved process: awake", False)
         if phase in ("parking", "publishing"):
@@ -409,7 +435,8 @@ def step(env, receipt=None):
             if not isinstance(body, dict) or body.get("ready") is not True or body.get("task") != state["task"] or not isinstance(body.get("start"), str) or not body["start"]:
                 return result("pending", "the public readiness answer is not 'ready' from the bound task with its start id", phase)
             command = {"task": state["task"], "start": body["start"], "admission": "open", "seq": next_seq(version, state)}
-            new = dict(state, phase="opening", start=body["start"], open={"id": env.new_id(), "kind": "gate", "commands": [command]}, seq_floor=command["seq"])
+            before = [c for c in state.get("carried") or [] if (c["task"], c["start"]) == (command["task"], command["start"])]       # the envelope: what this open supersedes
+            new = dict(state, phase="opening", start=body["start"], carried=[], open={"id": env.new_id(), "kind": "gate", "commands": before + [command]}, seq_floor=command["seq"])
             return write(env, version, new, "progress", f"the bound task is ready ({body['start']}): the gate's open is journalled with seq {command['seq']}")
         raise Unreadable(f"phase {phase} has nothing to do and no open operation")
     except Unreadable as stop:

@@ -43,7 +43,7 @@ class World:
         self.save_mode, self.gate_mode, self.scale_mode, self.mover_script = [], [], [], []
         self.calls = []                                 # every external action, in order
         self.stopped, self.ids, self.service_fails = [], 0, 0
-        self.ghost, self.alb, self.mover_takes, self.pending = None, False, 0.0, 0      # an old process that still answers; the edge back at the load balancer
+        self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
 
     # the store
     def load(self):
@@ -78,7 +78,7 @@ class World:
             raise owner.Unreadable("ECS did not answer")
         t = self.task
         return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": 1 if t else 0, "pending": self.pending,
-                "desired": self.desired, "selected": "testrobin:66", "closed_at_start": self.closed_at_start, "restartable": self.restartable,
+                "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start, "restartable": self.restartable,
                 "stopped": list(self.stopped)}
 
     def stop_task(self):
@@ -486,7 +486,12 @@ def test_the_way_back_goes_through_this_owner_and_not_through_the_name():
     run(w)
     assert phase(w) == "awake" and not w.app["closed"] and len([c for c in w.calls if c[0] == "mover"]) == movers and w.state["back_seen"] == 1
     assert w.state["sleep_seen"] == 1 and run(w)[1]["state"] == "idle" and phase(w) == "awake"       # the abandoned sleep does not run again
-    w.want["sleep"], w.mover_script, w.alb = 2, [], False     # from asleep the way back starts the task and does not publish
+    assert w.state["route"] == "alb" and w.state["goal"] is None
+    w.want["sleep"] = 2                                   # while the way back is in force a sleep is refused: the edge does not use the name
+    run(w)
+    assert phase(w) == "awake" and w.state["sleep_seen"] == 2 and w.state["done"][-1]["what"] == "sleep refused" and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
+    w = World()                                          # from asleep the way back starts the task and does not publish
+    w.want["sleep"] = 2
     run(w)
     w.clock += 121
     run(w)
@@ -510,9 +515,9 @@ def test_a_back_intent_comes_before_the_stop_and_the_sleep_it_abandons_is_consum
     for _ in range(3):
         assert run(w)[1]["state"] == "idle"
     assert len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1 and phase(w) == "awake"
-    w.want["sleep"] = 8                                   # a genuinely later sleep is a new intent
+    w.want["sleep"] = 8                                   # a later sleep is a new intent, and is refused while the way back is in force
     run(w)
-    assert phase(w) == "waiting"
+    assert phase(w) == "awake" and w.state["sleep_seen"] == 8 and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
 
 
 @pytest.mark.parametrize("at", ["closing", "opening"])
@@ -641,12 +646,12 @@ def test_a_replacement_seen_while_an_accepted_stop_completes_is_brought_up_after
     bound = w.state["task"]
     w.replace()                                          # ECS put a new task there in between; the accepted stop will take it too
     run(w)
-    assert phase(w) == "stopping" and w.state["after_stop"] is True
+    assert phase(w) == "stopping" and w.state["affected"] == [w.task["arn"]]
     w.stopped.append(bound)                              # the bound task is stopped; the other one still runs: not asleep yet
     assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"
     w.stop_task()
     run(w)
-    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and w.state["wake"] == {"pending": 0, "served": 0} and not w.state["after_stop"]
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and w.state["wake"] == {"pending": 0, "served": 0} and w.state["goal"] is None
     assert w.calls.index(("scale", 0)) < w.calls.index(("scale", 1))
 
 
@@ -728,9 +733,9 @@ def test_a_service_between_two_tasks_is_waited_for_and_a_task_of_another_definit
     for _ in range(3):
         assert run(w)[1]["state"] == "pending" and phase(w) == "awake" and w.calls == []
     w.pending = 0
-    w.task["definition"] = "testrobin:65"                # not the definition the service selects
-    run(w)
-    assert phase(w) == "halted" and "not of the task definition the service selects" in w.state["why"] and w.calls == [] and w.app["closed"]
+    w.task["definition"] = "testrobin:65"                # not the definition the service selects: its replacement is on its way
+    seen, last = run(w)
+    assert last["state"] == "pending" and "not of the definition it selects" in last["text"] and phase(w) == "awake" and w.calls == [] and w.app["closed"]
 
 
 def test_a_receipt_the_mover_gives_back_at_the_hand_in_is_given_to_the_caller_again():
@@ -756,3 +761,141 @@ def test_the_way_back_with_no_task_starts_one_and_consumes_the_sleep():
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and w.state["sleep_seen"] == 5
     assert run(w)[1]["state"] == "idle" and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
+
+
+def waiting_world():
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    assert phase(w) == "waiting"
+    return w
+
+
+@pytest.mark.parametrize("unsettle", [lambda w: setattr(w, "pending", 1), lambda w: setattr(w, "selected", "testrobin:67")])
+@pytest.mark.parametrize("at", ["closing", "opening", "deadline"])
+def test_a_task_that_is_still_the_bound_one_does_not_make_an_unsettled_service_settled(unsettle, at):
+    """With another task pending, or another definition selected, the bound task's gate
+    is not commanded and the service is not stopped."""
+    if at == "closing":
+        w = World()
+        w.want["sleep"] = 1
+        owner.step(w)
+    elif at == "opening":
+        w = World()
+        w.replace()
+        for _ in range(3):
+            owner.step(w)
+    else:
+        w = waiting_world()
+        w.clock += 121
+    before = list(w.calls)
+    unsettle(w)
+    for _ in range(3):
+        seen, last = run(w)
+        assert last["state"] == "pending" and "not settled" in last["text"] and w.calls == before
+    w.pending, w.selected = 0, "testrobin:66"
+    run(w)
+    assert len(w.calls) > len(before)
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_the_way_back_from_awake_reads_the_task_that_is_there_and_proves_it(gone):
+    """The cached phase 'awake' is no proof."""
+    w = World()
+    w.replace()                                          # ECS replaced the task; the owner has not looked since; the new one is closed
+    w.alb = True
+    if gone:
+        w.task = None
+    w.want["back"] = 7
+    seen, last = run(w)
+    if gone:
+        assert last["state"] == "pending" and w.state["back_seen"] == 0 and phase(w) == "awake"      # nothing is acknowledged while no app runs
+        w.replace()
+        run(w)
+    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and w.state["start"] == w.task["start"] and not w.app["closed"] and w.state["back_seen"] == 7
+    assert [c[0] for c in w.calls] == ["gate"] and w.state["route"] == "alb"      # proved and opened; the name was not touched
+
+
+def test_every_task_seen_during_an_accepted_stop_must_read_as_stopped():
+    """The replacement vanishes from the running tasks and is not among the stopped ones."""
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["slow"]
+    run(w)
+    original = w.state["task"]
+    w.replace()
+    replacement = w.task["arn"]
+    run(w)
+    w.stopped.append(original)
+    w.task = None
+    for _ in range(3):
+        assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"
+    w.stopped.append(replacement)
+    owner.step(w)
+    assert phase(w) == "asleep" and w.state["goal"] == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [replacement]
+
+
+def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
+    """Regression case."""
+    w = World()
+    w.want["sleep"] = 1
+    w.mover_script = ["unresolved"] * 60
+    run(w)
+    w.want["back"], w.alb = 2, True
+    run(w)
+    assert phase(w) == "awake"
+    movers = len([c for c in w.calls if c[0] == "mover"])
+    w.replace()
+    run(w)
+    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and not w.app["closed"] and len([c for c in w.calls if c[0] == "mover"]) == movers
+
+
+@pytest.mark.parametrize("goal", ["back", "recover", "wake"])
+def test_a_start_that_was_never_launched_does_not_finish_what_it_was_for(goal):
+    """Regression case."""
+    w = waiting_world()
+    w.clock += 121
+    if goal == "recover":
+        w.scale_mode = ["slow"]
+        run(w)
+        original = w.state["task"]
+        w.replace()
+        run(w)
+        w.stopped.append(original)
+        w.stop_task()
+        owner.step(w)
+    else:
+        run(w)
+    assert phase(w) == "asleep"
+    if goal == "back":
+        w.want["back"], w.alb = 4, True
+    if goal == "wake":
+        w.want["wake"] = 2
+        owner.step(w)
+    w.scale_mode = ["unsent", "unsent"]
+    owner.step(w), owner.step(w)
+    assert phase(w) == "asleep" and ("scale", 1) not in w.calls and w.state["goal"]["kind"] == goal
+    run(w)
+    assert phase(w) == "awake" and w.task is not None and not w.app["closed"] and w.state["goal"] is None
+
+
+def test_a_way_back_over_an_unanswered_close_keeps_the_close_in_the_envelope_until_the_open_is_confirmed():
+    """Its scope note: this IS the gate's supersession, and both commands are kept."""
+    w = World()
+    w.want["sleep"] = 1
+    w.gate_mode = ["lost-after"]                         # the close applied; its answer was lost
+    run(w)
+    assert phase(w) == "closing" and w.app["closed"]
+    close = w.state["open"]["commands"][0]
+    w.want["back"], w.alb = 1, True
+    owner.step(w)
+    assert phase(w) == "proving" and w.state["carried"] == [close]
+    owner.step(w)
+    assert phase(w) == "opening" and w.state["open"]["commands"][0] == close and w.state["open"]["commands"][1]["seq"] > close["seq"]
+    w.gate_mode = ["lost-after"]                         # the open's answer is lost too: both stay, the same open is repeated
+    owner.step(w)
+    assert phase(w) == "opening" and len(w.state["open"]["commands"]) == 2
+    run(w)
+    assert phase(w) == "awake" and not w.app["closed"] and w.state["done"][-1]["superseded"] == [close["seq"]] and w.state["carried"] == []
+    opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
+    assert len(opens) == 2 and opens[0][2] == opens[1][2]
