@@ -299,8 +299,14 @@ def mapping():
         if not passed.get("passed") or passed.get("etag_after") != got[1] or got[0] != "Deployed":
             raise Refused("the unmapped phase has not passed on the distribution as it is now (its ETag, Deployed); run --unmapped first; nothing was changed")
         state["mapping"] = {"seq": len(state["ops"]) + 1, "id": ident, "if_match": got[1], "config_sha256": digest, "at": run_.stamp()}
-        sent = run_.with_config(wanted, lambda path: run_.send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
-                                                             "--id", ident, "--if-match", got[1], "--distribution-config", path))
+        # What is SENT is the configuration as it was just read, with only its custom error responses replaced: an update
+        # must carry CloudFront's own full form of what it filled in at creation (the viewer certificate's source, method
+        # and protocol), and the intended form, which names only what the run chose, is refused as InvalidViewerCertificate
+        # (met live on 2026-12-02, run 1e78ae92; nothing was changed by it). That reading has no difference from the
+        # unmapped intent, so the result has none from the mapped one, which the reading afterwards must show.
+        asked = dict(got[2], CustomErrorResponses=wanted["CustomErrorResponses"])
+        sent = run_.with_config(asked, lambda path: run_.send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
+                                                            "--id", ident, "--if-match", got[1], "--distribution-config", path))
         if sent["outcome"] == "refused":
             raise Refused(f"the update was refused ({sent['detail']}); nothing was changed by it")
         mine, sent_against = state["ops"][state["mapping"]["seq"] - 1], got[1]
