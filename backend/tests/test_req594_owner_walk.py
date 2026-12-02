@@ -1,0 +1,74 @@
+"""REQ-594 step 6 part 4 (b): the owner's random walk (backend/tests/owner_walk.py), TC-REQ-594-79.
+
+The suite runs a small fixed range of seeds, and six planted defects that the walk must find at seeds that are fixed
+here: a walk that finds nothing says something only if it finds what is there. Larger searches are run by hand
+(`python backend/tests/owner_walk.py 40000 0`); they are a search, not a proof.
+"""
+import importlib.util
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+OWNER = ROOT / "deploy" / "aws" / "lifecycle" / "owner.py"
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("owner_walk", ROOT / "backend" / "tests" / "owner_walk.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+walk = load()
+
+
+def planted(old, new):
+    """The owner with ONE deliberate fault, as a module of its own: its source with `old` replaced by `new`."""
+    text = OWNER.read_text()
+    assert text.count(old) == 1, old
+    module = types.ModuleType("owner_with_a_fault")
+    exec(compile(text.replace(old, new), "owner_with_a_fault.py", "exec"), module.__dict__)
+    module.Unreadable = walk.suite.owner.Unreadable      # the world raises the suite's own class; the faulty copy must catch that one
+    return module
+
+
+def test_the_walk_finds_nothing_in_a_fixed_range_of_seeds_and_every_kind_of_end_occurs():
+    ends, kinds = walk.walk(range(0, 300))
+    assert kinds == {}, {key: (seed, text) for key, (seed, text, _) in kinds.items()}
+    assert sum(ends.values()) == 300 and set(ends) == {"awake", "asleep", "blocked"} and min(ends.values()) >= 5, ends
+
+
+# (what is planted, the owner's text, its replacement, the rules that must report it, the seeds that do)
+PLANTED = [
+    ("a third gate command over an unanswered open", '            if before and before[-1]["admission"] == "open":', '            if False:', {"S4"}, [27, 112]),
+    ("a refused start sent again by itself", 'phase="halted", open=None, goal=None,', 'phase="halted", open=None,', {"S2"}, [141, 349]),
+    ("effects on a service that is not settled", '        if settled(snap):                                                  # bound or not',
+     '        if False:                                                  # bound or not', {"S1", "S3"}, [6, 16]),
+    ("the back intent taken only after the stop", 'if (back_new or (goal.get("kind") == "back" and phase not in ("starting", "proving", "opening"))) and phase != "asleep":',
+     'if back_new and phase in ("unresolved", "halted"):', {"S1", "L"}, [5, 12]),
+    ("asleep without every task read as stopped", 'if not gone or snap["running"]', 'if snap["running"]', {"S7"}, [145, 252]),
+    ("a goal dropped by a start that was never launched", '            if wake_due or back_new or goal:', '            if wake_due or back_new:', {"L"}, [430, 1072]),
+]
+
+
+@pytest.mark.parametrize("what, old, new, rules, seeds", PLANTED, ids=[p[0] for p in PLANTED])
+def test_the_walk_finds_a_planted_defect(what, old, new, rules, seeds):
+    faulty = planted(old, new)
+    for seed in seeds:
+        end, trace = walk.one(seed, faulty)
+        assert end.startswith("VIOLATION") and end.split()[1] in rules, (what, seed, end)
+        assert trace[-1] == end                          # the trace ends with what was found
+        clean, _ = walk.one(seed)                        # and the same sequence on the owner as it is finds nothing
+        assert clean in ("awake", "asleep", "blocked"), (seed, clean)
+
+
+def test_the_tool_replays_one_sequence_and_its_command_line_says_what_it_found(capsys):
+    lines = []
+    assert walk.replay(7, out=lines.append) in ("awake", "asleep", "blocked")
+    assert lines[-1].startswith("seed 7: ") and any("event: " in line for line in lines) and all("| phase " in line for line in lines[:-1])
+    assert walk.main(["20", "0"]) == 0
+    out = capsys.readouterr().out
+    assert "sequences 20 from seed 0; kinds of violation 0" in out
+    assert walk.main(["many"]) == 2 and walk.main(["--replay", "7"]) == 0
