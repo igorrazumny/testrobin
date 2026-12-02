@@ -521,13 +521,25 @@ def create():
     return 0
 
 
+# What can only be made while a thing exists: an unanswered create of one of these can still arrive and need it.
+NEEDED_BY = {"oac": ("distribution",), "url": ("distribution",), "log": ("function",), "role-policy": (), "role": ("function", "role-policy"),
+             "function": ("url", "permission:cloudfront-url", "permission:cloudfront-invoke", "distribution")}
+
+
 def drop(state, resource, there, same, operation, *args):
     """Delete one of the run's things: nothing when it is not there; refused when what is there is not the run's own
-    generation; otherwise one journalled delete. A thing that is found settles the create that made it."""
+    generation, or while an unanswered, unwaived create of something that needs it is open, whether that something is
+    there at the moment or was just taken away (Beside a waived request a
+    second create stays open after its thing was deleted, and what it would need must stay); otherwise one journalled
+    delete. A thing that is found settles the create that made it."""
     if not there:
         return
     if not same:
         raise Refused(f"what is there under the run's name for {resource} is not the one this run made (another generation); it is not deleted")
+    held = [o for needs in NEEDED_BY.get(resource, ()) for o in blocking(state, needs, "create")]
+    if held:
+        raise Refused(f"NOT REMOVED: request {held[0]['seq']} ({held[0]['operation']} of {held[0]['at']}) is unanswered: it can still arrive and make a thing "
+                      f"that needs the run's {resource}, which is therefore kept. Run --remove again later" + WAIVER.replace(" N", f" {held[0]['seq']}"))
     settle(state, resource, "create", "found, then removed")
     op = send(state, "delete", resource, operation, *args)
     if op["outcome"] == "refused" and op["detail"] not in ("NoSuchEntity", "ResourceNotFoundException", "NoSuchDistribution", "NoSuchOriginAccessControl"):

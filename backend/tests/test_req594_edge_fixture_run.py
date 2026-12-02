@@ -388,6 +388,31 @@ def test_beside_a_waived_request_no_reading_settles_a_later_unanswered_one(world
     assert code == 0 and f"BUT 2 request(s) ({first}, {second}) were WAIVED" in out
 
 
+@pytest.mark.parametrize("call, operation, kept", [("lambda create-function", "CreateFunction", ("roles", "logs")), ("iam put-role-policy", "PutRolePolicy", ("roles",))])
+def test_what_an_open_create_would_need_is_kept_also_after_its_own_thing_was_taken_away(world, capsys, call, operation, kept):
+    """Request A waived, request B unanswered; A lands; --remove takes away
+    what A made, and B can still arrive: the role (and for a function its log group) must still be there for it."""
+    world.fail[call] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1
+    first = record(world)["ops"][-1]["seq"]
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(first))[0] == 0
+    world.fail[call] = ["late"]
+    assert go(world, capsys, "--create")[0] == 1 and len(world.late) == 2
+    second = record(world)["ops"][-1]["seq"]
+    world.aws(*world.late.pop(0))                      # the waived one arrives
+    go(world, capsys, "--create")
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and f"NOT REMOVED: request {second} ({operation}" in out and "which is therefore kept" in out
+    assert all(world.mine()[kind] for kind in kept) and record(world)["removed"] is False
+    world.land()                                       # B arrives: what it needed was there
+    assert go(world, capsys, "--remove")[0] == 1       # still unanswered and unwaived: a reading settles nothing beside a waived one
+    world.clock += 901
+    assert go(world, capsys, "--waive", str(second))[0] == 0
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and f"BUT 2 request(s) ({first}, {second}) were WAIVED" in out and world.mine()["roles"] == [] and world.mine()["functions"] == []
+
+
 def test_an_unanswered_delete_is_never_sent_again_and_only_its_things_absence_settles_it(world, capsys):
     """A second delete that succeeds leaves the first one free to delete a later role of the same name."""
     go(world, capsys, "--create")
