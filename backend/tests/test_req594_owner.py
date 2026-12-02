@@ -44,6 +44,7 @@ class World:
         self.calls = []                                 # every external action, in order
         self.stopped, self.ids, self.service_fails = [], 0, 0
         self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
+        self.name_rev, self.journal_version = 8, 20     # what the name's done rests on, as the mover gives it
         self.crowd, self.unadoptable = 0, None          # running tasks beside the one (then there is no single task); the adapter's reason against a definition
 
     # the store
@@ -145,9 +146,15 @@ class World:
         if self.mover_script:
             got = self.mover_script.pop(0)
             return got if isinstance(got, dict) else {"state": got, "text": f"the mover said {got}"}
+        if tuple(want) != self.name:                     # a change: a new revision, and the journal one version further
+            self.name_rev, self.journal_version = self.name_rev + 1, self.journal_version + 1
         self.name = tuple(want)
         self.clock += self.mover_takes                   # the confirming call itself takes time
-        return {"state": "done", "text": "confirmed"}
+        return {"state": "done", "text": "confirmed", "evidence": self.evidence(want)}
+
+    def evidence(self, want):
+        return {"target": list(want), "revision": self.name_rev, "claim": f"{self.name_rev:032x}", "id": f"/change/C{self.name_rev:04d}",
+                "confirmed": "insync", "version": self.journal_version}
 
 
 def run(world, limit=40):
@@ -163,6 +170,11 @@ def run(world, limit=40):
 
 def phase(world):
     return world.state["phase"]
+
+
+def bare(goal):
+    """A goal without the time it was first set (which has its own case)."""
+    return {k: v for k, v in (goal or {}).items() if k != "since"}
 
 
 def test_one_sleep_and_one_wake_in_the_contracts_order():
@@ -833,7 +845,7 @@ def test_every_task_seen_during_an_accepted_stop_must_read_as_stopped():
         assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"
     w.stopped.append(replacement)
     owner.step(w)
-    assert phase(w) == "asleep" and w.state["goal"] == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [replacement]
+    assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [replacement] and isinstance(w.state["goal"]["since"], float)
 
 
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
@@ -938,7 +950,7 @@ def test_the_way_back_is_taken_up_again_by_its_goal_when_its_start_was_never_lau
     w.want["back"], w.alb = 4, True
     w.scale_mode = ["unsent"]
     owner.step(w)
-    assert phase(w) == "waiting" and w.state["back_seen"] == 4 and w.state["goal"] == {"kind": "back", "seq": 4} and ("scale", 1) not in w.calls
+    assert phase(w) == "waiting" and w.state["back_seen"] == 4 and bare(w.state["goal"]) == {"kind": "back", "seq": 4} and ("scale", 1) not in w.calls
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and not w.app["closed"] and w.state["goal"] is None
 
@@ -1031,7 +1043,7 @@ def test_a_start_the_service_refuses_halts_and_is_not_sent_again_until_a_new_bac
     for _ in range(3):
         run(w)
     assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and "refused the task count 1" in w.state["why"]
-    assert w.state["done"][-1]["for"] == {"kind": "back", "seq": 4}
+    assert bare(w.state["done"][-1]["for"]) == {"kind": "back", "seq": 4}
     w.scale_mode = []
     w.want["back"] = 5
     run(w)
@@ -1131,3 +1143,82 @@ def test_a_task_whose_definition_is_not_the_reviewed_launch_is_not_adopted():
     run(w)
     assert phase(w) == "halted" and "an image named by tag" in w.state["why"] and w.app["closed"] and w.calls.count(("scale", 1)) == 1
     assert w.state["wake"] == {"pending": 1, "served": 0}        # the visitor's wake is still pending
+
+
+BAD_EVIDENCE = {
+    "none": None,
+    "for another target": {"target": ["live", "18.117.5.99"]},
+    "without a journal version": {"version": None},
+    "not confirmed by its id": {"confirmed": "servers"},
+    "without a claim": {"claim": None},
+    "without a change id": {"id": ""},
+    "a revision that is no number": {"revision": True},
+}
+
+
+@pytest.mark.parametrize("what", list(BAD_EVIDENCE))
+def test_the_names_done_is_taken_only_with_complete_evidence_for_the_target_asked(what):
+    """The contract's I1 and trace 25 (the adapter's contract, section 12, change 2): the mover says what its done rests
+    on, and a done without that, or with evidence of something else, advances nothing; the call stops."""
+    w = World()
+    w.want["sleep"] = 1
+    good = w.evidence(("parked", None))
+    bad = None if BAD_EVIDENCE[what] is None else {**good, **BAD_EVIDENCE[what]}
+    w.mover_script = [{"state": "done", "text": "confirmed", **({"evidence": bad} if bad is not None else {})}]
+    seen, got = run(w)
+    assert got["state"] == "stopped" and "without complete evidence" in got["text"] and phase(w) == "parking"
+    assert w.state.get("deadline") is None and "name" not in w.state and ("scale", 0) not in w.calls
+    run(w)                                               # the mover asked again, now with what its done rests on
+    assert phase(w) == "waiting" and w.state["name"]["target"] == ["parked", None]
+
+
+def test_the_evidence_of_the_name_is_kept_in_the_transition_that_consumes_it():
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    parked = w.state["name"]
+    assert phase(w) == "waiting" and parked == w.evidence(("parked", None)) and parked["version"] == 21 and parked["revision"] == 9
+    w.clock += 121
+    run(w)
+    w.want["wake"] = 1
+    run(w)
+    live = w.state["name"]
+    assert phase(w) == "awake" and live["target"] == ["live", w.task["address"]] and (live["revision"], live["version"]) == (10, 22)
+    assert live["claim"] != parked["claim"] and live["id"] != parked["id"] and live["confirmed"] == "insync"
+
+
+def test_a_goal_keeps_the_time_it_was_first_set_across_starts_that_were_never_launched():
+    """The adapter's contract, section 5 and section 12, change 5 (trace 26): a new attempt does not renew the goal's
+    beginning, so that an operator's ten minutes count from the real one."""
+    w = asleep_world()
+    w.want["wake"], w.scale_mode = 1, ["unsent", "unsent"]
+    run(w)
+    first = w.state["goal"]["since"]
+    assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "wake", "seq": None} and first == w.clock
+    w.clock += 45
+    run(w)                                               # never launched a second time
+    assert phase(w) == "asleep" and w.state["goal"]["since"] == first and w.calls.count(("scale", 1)) == 0
+    w.clock += 45
+    run(w)
+    assert phase(w) == "awake" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
+    w.want["back"], w.alb = 1, True                      # a way back asked of an app that is awake: its goal begins now
+    w.gate_mode = ["lost-before"]
+    run(w)
+    assert bare(w.state["goal"]) == {"kind": "back", "seq": 1} and w.state["goal"]["since"] == w.clock
+
+
+def test_the_way_backs_goal_keeps_its_beginning_when_it_is_taken_up_again():
+    w = World()
+    w.want["sleep"] = 5
+    run(w)
+    assert phase(w) == "waiting"
+    w.want["back"], w.alb = 1, True
+    w.task, w.desired, w.scale_mode = None, 0, ["unsent", "unsent"]
+    run(w)
+    first = w.state["goal"]["since"]
+    assert bare(w.state["goal"]) == {"kind": "back", "seq": 1} and first == w.clock and phase(w) == "waiting"
+    w.clock += 40
+    run(w)                                               # taken up again by its goal; the start is never launched a second time
+    assert w.state["goal"]["since"] == first and ("scale", 1) not in w.calls
+    run(w)
+    assert phase(w) == "awake" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
