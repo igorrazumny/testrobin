@@ -17,7 +17,8 @@ Every call goes the same way:
 5. An accepted change of the task count is finished: asleep needs the bound task and every task seen during the stop
    read as STOPPED and no task running, none pending, desired 0; a start needs exactly one running task of the
    service's selected definition. Wherever the owner is about a task (here, on the way back with a task there, and in
-   every task phase) the service must want exactly one: another count stops the call (wants_one).
+   every task phase) the service must want exactly one: another count stops the call (wants_one). A task is started
+   only when the service is positively empty (empty): no single task is not no task.
 6. A new back intent is taken before any further effect of a sleep (I9): no stop is sent after it.
 7. The phase: the bound task is compared (ARN, definition and address) before every effect, the gate's included.
    No task while the service wants one is the gap of a replacement: it is waited for, never an end state. A task that
@@ -50,9 +51,11 @@ env gives (each may raise Unreadable; nothing has then been changed by that call
   wanted() -> {"sleep": seq or 0, "wake": n, "back": seq or 0}     the newest sleep and back intents, the pending-wake number
   service() -> one snapshot that agrees with itself: "task" (the one running task's ARN or None), "definition" and
                "address" (that task's), "running", "pending", "desired", "selected" (the service's task definition),
-               "closed_at_start" and "restartable" (of the task's definition), and "stopped": the ARNs among the tasks
-               this owner asks about that read as STOPPED (the adapter describes the bound task and every task in
-               `affected` by their ARNs)
+               "closed_at_start" and "restartable" (of the task's definition), "unadoptable" (the adapter's reason, in
+               words, why that definition is not the reviewed launch; absent or None when it is), and "stopped": the
+               ARNs among the tasks this owner asks about that read as STOPPED (the adapter describes the bound task and
+               every task in `affected` by their ARNs). "task" is None whenever there is not exactly one running task:
+               that is not "no task", and only empty(snap) says that the service is empty
   gate(command) -> ("answered", status, body) | ("unanswered", why)       POST /_control/admission, one request
   ready() -> ("answered", status, body) | ("unanswered", why)             GET /_control/ready through the public name
   scale(count) -> ("accepted", detail) | ("refused", code) | ("unknown", why) | ("unsent", why)     UpdateService, one request
@@ -125,9 +128,20 @@ def wants_one(snap, where):
         raise Unreadable(f"{where}, and the service shows desired {snap['desired']}: somebody else changed it; nothing is done")
 
 
+def empty(snap):
+    """Whether the service is positively empty: no task, none running, none pending, none wanted. "Not exactly one
+    task" is never "no task": two running tasks, or one that is pending, also read as no single task. A start is sent
+    only on this, and asleep rests on it (the adapter's contract, sections 4 and 12)."""
+    return snap["task"] is None and not snap["running"] and not snap["pending"] and snap["desired"] == 0
+
+
 def acceptable(snap):
     """Why the service's ONE task may not be adopted (I4, I5); None when it may. Its callers have seen a settled
-    service: exactly one running task, none pending, of the selected definition."""
+    service: exactly one running task, none pending, of the selected definition. The adapter's own reason comes first:
+    a definition that is not the reviewed launch (more than one container, an image by tag, an entry point or a
+    command of its own) is given as "unadoptable", in words."""
+    if snap.get("unadoptable"):
+        return f"its task definition is not the reviewed launch: {snap['unadoptable']}"
     if not snap.get("closed_at_start"):
         return "its task definition does not start with admission closed"
     if snap.get("restartable"):
@@ -359,7 +373,7 @@ def step(env, receipt=None):
             seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
             marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq})
             cycle = {"kind": "back", "seq": seq, "began": now}
-            if snap["task"] is None and snap["desired"] == 0:             # no task is there and none is wanted: the way back starts one
+            if empty(snap):                                               # positively empty: the way back starts a task
                 return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
             wants_one(snap, "the way back is asked")                      # before anything of it is written: the intent is not taken either
             if settled(snap):
@@ -374,8 +388,9 @@ def step(env, receipt=None):
         if phase == "halted":
             return result("halted", state.get("why") or "", phase)
         if phase == "asleep":
-            if snap["task"] is not None or snap["desired"] != 0:
-                raise Unreadable(f"asleep, and the service shows desired {snap['desired']} and task {snap['task']}: somebody else changed it; nothing is done")
+            if not empty(snap):
+                raise Unreadable(f"asleep, and the service is not empty (desired {snap['desired']}, running {snap['running']}, pending {snap['pending']}, "
+                                 f"task {snap['task']}): somebody else changed it; nothing is done")
             if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
                 kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
                 new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq")),

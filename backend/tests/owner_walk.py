@@ -7,7 +7,8 @@ is missing. On 2026-12-02 two clean fault runs had left three such gaps; this wa
 them in seconds (the third needs somebody else changing the task count, which the walk does not do).
 
 What it does: from a seed it draws a sequence of events (operators' sleep and back intents, visitors' wakes, a
-replaced task, a task gone, a pending task, another selected definition, work starting and ending, the clock, lost
+replaced task, a task gone, a pending task and a second running task (each also while no task is wanted), another
+selected definition, work starting and ending, the clock, lost
 gate answers, every answer the task count and the store can give, the mover's result labels with and without a
 receipt) and, between them, invokes the owner as its caller must: again while it says so, a receipt handed in before
 anything else and again until it is recorded. Then the world goes quiet and the owner is given time to come to rest.
@@ -16,7 +17,8 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
  S1 a stop is sent only to the bound task, closed, without work, with the service settled, the name parked, the wait
     over and no back intent waiting (I4, I7, I8, I9)
  S2 no change of the task count while an earlier one has no answer; none again after the service refused one, unless
-    a new back intent came; a start only when no task runs and none is wanted (I3, section 4a.4)
+    a new back intent came; a start only to a service that is positively empty: no task, none running, none pending,
+    none wanted (I3, section 4a.4; the adapter's contract, section 12.1)
  S3 a gate command only to a settled service's own task, which the public name reaches; an open only with that
     process's start id (I4, I6)
  S4 gate commands are numbered upwards, and never a third: at most one unconfirmed command, plus the ONE of the
@@ -36,7 +38,7 @@ Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-two planted defects, so that a walk that finds nothing means something.
+seven planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -57,7 +59,7 @@ def load_suite():
 suite = load_suite()
 RECEIPT = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C0009"}
 QUIET_INVOCATIONS = 40
-EVENTS = [("sleep", 5), ("wake", 4), ("back", 2), ("replace", 4), ("vanish", 1), ("pending", 2), ("selected", 1), ("work", 3), ("work-ends", 3),
+EVENTS = [("sleep", 5), ("wake", 4), ("back", 2), ("replace", 4), ("vanish", 1), ("pending", 2), ("crowd", 1), ("selected", 1), ("work", 3), ("work-ends", 3),
           ("clock", 8), ("gate-lost", 4), ("scale-says", 4), ("save-says", 4), ("mover-says", 4), ("service-fails", 1), ("stop-completes", 4), ("db", 1)]
 
 
@@ -73,6 +75,7 @@ class Probe(suite.World):
         self.owner = owner or suite.owner
         self.bad_save, self.parked_at, self.sent, self.lost_scale, self.begun, self.dying = False, None, {}, False, set(), []
         self.refused_at = None                           # the back number when the service last refused a change of the count
+        self.holding = None                              # the receipt the caller holds, as invoke() last left it (for the display)
 
     def replace(self):
         if self.task is not None:
@@ -109,7 +112,7 @@ class Probe(suite.World):
                                 f"its gate closed {self.app['closed']}, the name {self.name}, the load balancer's route {self.alb}")
         if new["phase"] == "asleep" and old["phase"] == "stopping":
             need = ([old["task"]] if old.get("task") else []) + list(old.get("affected") or [])
-            if t is not None or self.desired != 0 or self.pending or any(arn not in self.stopped for arn in need):
+            if t is not None or self.desired != 0 or self.pending or self.crowd or any(arn not in self.stopped for arn in need):
                 raise Violation(f"S7 asleep is written: a task there {t is not None}, desired {self.desired}, pending {self.pending}, "
                                 f"not read as stopped {[arn[-4:] for arn in need if arn not in self.stopped]}")
         if new["phase"] == "closing" and old["phase"] == "awake":
@@ -125,7 +128,7 @@ class Probe(suite.World):
     def gate(self, command):
         self.external("a gate command")
         t = self.task
-        if t is None or self.pending or self.selected != t["definition"] or self.desired != 1 or command["task"] != t["arn"]:
+        if t is None or self.pending or self.crowd or self.selected != t["definition"] or self.desired != 1 or command["task"] != t["arn"]:
             raise Violation(f"S3 a gate command ({command['admission']}) while the service is not settled on that task (pending {self.pending}, "
                             f"desired {self.desired}, its task {'none' if t is None else 'another' if command['task'] != t['arn'] else 'the same'})")
         if not (self.alb or self.name == ("live", t["address"])):
@@ -162,14 +165,15 @@ class Probe(suite.World):
                 else:
                     wrong += [text for bad, text in ((self.state.get("task") != t["arn"], "the task is not the bound one"), (not self.app["closed"], "its gate is open"),
                                                     (any(self.app["work"].values()), "it has work"),
-                                                    (self.pending or self.selected != t["definition"] or self.desired != 1, "the service is not settled")) if bad]
+                                                    (self.pending or self.crowd or self.selected != t["definition"] or self.desired != 1, "the service is not settled")) if bad]
                 wrong += [text for bad, text in ((self.name != ("parked", None), "the name is not parked"),
                                                 (self.parked_at is None or self.clock < self.parked_at + self.owner.WAIT_SECONDS, "the wait is not over"),
                                                 (self.want["back"] > int(self.state.get("back_seen") or 0), "a back intent is waiting")) if bad]
                 if wrong:
                     raise Violation("S1 a stop is sent: " + ", ".join(wrong))
-            elif t is not None or self.desired != 0:
-                raise Violation(f"S2 a start is sent with a task {'running' if t else 'absent'} and desired {self.desired}")
+            elif t is not None or self.desired != 0 or self.pending or self.crowd:
+                raise Violation(f"S2 a start is sent to a service that is not empty: a task {'running' if t else 'absent'}, desired {self.desired}, "
+                                f"pending {self.pending}, other running tasks {self.crowd}")
         got = super().scale(count)
         if got[0] == "unknown":
             self.lost_scale = True
@@ -200,8 +204,10 @@ def event(rng, w):
         if w.task is not None:                           # between two tasks, or in the drain of a stop
             w.dying.append(w.task["arn"])
             w.task = None
-    elif kind == "pending":
-        w.pending = (1 - w.pending) if w.desired else 0
+    elif kind == "pending":                              # also while no task is wanted: a task that was starting when the stop came
+        w.pending = 1 - w.pending
+    elif kind == "crowd":                                # more than one running task for a moment: then there is no single task
+        w.crowd = 0 if w.crowd else (1 if w.task is not None else 2)
     elif kind == "selected":
         w.selected = "testrobin:67" if w.selected == "testrobin:66" else "testrobin:66"
     elif kind == "work":
@@ -247,11 +253,13 @@ def invoke(w, held, limit=60):
             if got["state"] == "recorded":
                 held = None
                 continue
-            return seen, got.get("receipt", held)
+            w.holding = got.get("receipt", held)
+            return seen, w.holding
         if got.get("receipt") is not None:
             held = got["receipt"]
             continue
         if not got["again"]:
+            w.holding = held
             return seen, held
     raise Violation(f"L one invocation does not come to rest: {seen[-8:]}")
 
@@ -259,7 +267,7 @@ def invoke(w, held, limit=60):
 def rest(w, held, note=None):
     """The world goes quiet and time passes: where the owner comes to rest, or a Violation naming what is owed."""
     w.gate_mode, w.scale_mode, w.save_mode, w.mover_script = [], [], [], []
-    w.service_fails, w.pending, w.selected, w.db_ready = 0, 0, "testrobin:66", True
+    w.service_fails, w.pending, w.crowd, w.selected, w.db_ready = 0, 0, 0, "testrobin:66", True
     w.app["work"]["run_tasks"] = 0
     for _ in range(QUIET_INVOCATIONS):
         if w.task is None and w.desired == 1:
@@ -294,7 +302,7 @@ def one(seed, owner=None, show=None):
     def note(text):
         trace.append(text)
         if show:
-            show(w, held, text)
+            show(w, w.holding, text)                     # what invoke() last left, in the quiet part too
     try:
         for _ in range(rng.randint(4, 28)):
             for _ in range(rng.choice([0, 1, 1, 2, 3])):
@@ -324,7 +332,7 @@ def replay(seed, owner=None, out=print):
     def show(w, held, text):
         s, t, op = w.state, w.task, w.state.get("open")
         doing = op and (op["kind"], op.get("outcome") or [c["seq"] for c in op["commands"]])
-        out(f"{text[:58]:<58} | phase {s['phase']:<10} task {t['arn'][-2:] if t else '--'} bound {str(s.get('task'))[-2:]} desired {w.desired} pending {w.pending} "
+        out(f"{text[:58]:<58} | phase {s['phase']:<10} task {t['arn'][-2:] if t else '--'} bound {str(s.get('task'))[-2:]} desired {w.desired} pending {w.pending} crowd {w.crowd} "
             f"closed {int(w.app['closed'])} name {w.name[0]} alb {int(w.alb)} open {doing} goal {s.get('goal')} affected {[a[-2:] for a in s.get('affected') or []]} "
             f"stopped {[a[-2:] for a in w.stopped]} wanted {w.want} holding {held is not None}")
     end, _ = one(seed, owner, show)
