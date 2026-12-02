@@ -42,6 +42,8 @@ class World:
                       "open": None, "cycle": None, "deadline": None, "done": []}
         self.save_mode, self.gate_mode, self.scale_mode, self.mover_script = [], [], [], []
         self.calls = []                                 # every external action, in order
+        self.stopped, self.ids, self.service_fails = [], 0, 0
+        self.ghost, self.alb, self.mover_takes, self.pending = None, False, 0.0, 0      # an old process that still answers; the edge back at the load balancer
 
     # the store
     def load(self):
@@ -49,6 +51,8 @@ class World:
 
     def save(self, version, state):
         mode = self.save_mode.pop(0) if self.save_mode else "ok"
+        if mode == "raise":
+            raise owner.Unreadable("the table did not answer")
         if mode == "conflict" or version != self.version:
             return "conflict"
         if mode == "unknown-lost":
@@ -63,11 +67,25 @@ class World:
     def now(self):
         return self.clock
 
+    def new_id(self):
+        self.ids += 1
+        return f"op{self.ids}"
+
     # ECS
     def service(self):
+        if self.service_fails:
+            self.service_fails -= 1
+            raise owner.Unreadable("ECS did not answer")
         t = self.task
-        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": 1 if t else 0, "pending": 0,
-                "desired": self.desired, "closed_at_start": self.closed_at_start, "restartable": self.restartable}
+        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": 1 if t else 0, "pending": self.pending,
+                "desired": self.desired, "selected": "testrobin:66", "closed_at_start": self.closed_at_start, "restartable": self.restartable,
+                "stopped": list(self.stopped)}
+
+    def stop_task(self):
+        """ECS has stopped the task: it reads as STOPPED and nothing runs."""
+        if self.task:
+            self.stopped.append(self.task["arn"])
+        self.task = None
 
     def replace(self):
         """ECS replaces the task by itself: a new process, born as its definition says."""
@@ -86,7 +104,7 @@ class World:
         if mode != "lost-not-applied":
             self.desired = count
             if count == 0 and mode != "slow":
-                self.task = None
+                self.stop_task()
             elif self.task is None:
                 self.replace()
         return ("accepted", "ok") if mode in ("ok", "slow") else ("unknown", "TimeoutExpired")
@@ -100,6 +118,9 @@ class World:
         view = lambda detail=None: {**({"detail": detail} if detail else {}), "admission": "closed" if self.app["closed"] else "open", "seq": self.app["seq"],  # noqa: E731
                                     "error": None, "task": self.task["arn"], "start": self.task["start"], "work": dict(self.app["work"]),
                                     "busy": any(bool(v) for v in self.app["work"].values())}
+        if self.ghost and (command["task"], command["start"]) == (self.ghost["arn"], self.ghost["start"]):      # the old process, over an old route
+            return "answered", 200, {"admission": command["admission"], "seq": command["seq"], "error": None, "task": command["task"], "start": command["start"],
+                                     "work": dict(self.app["work"]), "busy": False}
         if (command["task"], command["start"]) != (self.task["arn"], self.task["start"]):
             return "answered", 409, view("not this process")
         seq = self.app["seq"]
@@ -110,7 +131,7 @@ class World:
         return ("unanswered", "TimeoutExpired") if mode == "lost-after" else ("answered", 200, view())
 
     def ready(self):
-        if self.task is None or self.name != ("live", self.task["address"]):
+        if self.task is None or (not self.alb and self.name != ("live", self.task["address"])):
             return "unanswered", "no route"
         who = self.ready_from or self.task
         return "answered", 200, {"ready": self.db_ready, "task": who["arn"], "start": who["start"]}
@@ -124,6 +145,7 @@ class World:
             got = self.mover_script.pop(0)
             return got if isinstance(got, dict) else {"state": got, "text": f"the mover said {got}"}
         self.name = tuple(want)
+        self.clock += self.mover_takes                   # the confirming call itself takes time
         return {"state": "done", "text": "confirmed"}
 
 
@@ -344,20 +366,73 @@ def test_no_external_action_follows_a_write_that_was_not_confirmed(mode, expecte
     assert got["state"] == expected and ("scale", 0) not in w2.calls
 
 
-@pytest.mark.parametrize("said, ends, sends_again", [("refused", "halted", False), ("unresolved", "unresolved", False), ("drift", "unresolved", False),
-                                                   ("stopped", "unresolved", False), ("conflict", "waiting", False), ("store-unknown", "parking", True)])      # a conflict is read again at once
-def test_the_movers_results_are_mapped_one_by_one(said, ends, sends_again):
+def test_the_movers_refusal_halts_and_nothing_else_of_it_ends_the_parking():
+    """The mover's table (I3), and unresolved, drift and stopped are looked at again."""
     w = World()
     w.want["sleep"] = 1
-    w.mover_script = ["prepared", "marked", "sent", "pending", "retry", "never-sent", said]
-    for _ in range(12):
-        run(w)
-        if phase(w) != "parking" or not w.mover_script:
-            break
-    assert phase(w) == ends and (w.name == ("live", "18.117.5.1") or ends == "waiting") and ("scale", 0) not in w.calls
-    if sends_again:
-        run(w)
-        assert phase(w) == "waiting"
+    w.mover_script = ["refused"]
+    run(w)
+    assert phase(w) == "halted" and "refused" in w.state["why"] and ("scale", 0) not in w.calls
+    for said in ("unresolved", "drift", "stopped", "store-unknown", "pending", "retry", "conflict", "prepared", "never-sent"):
+        w = World()
+        w.want["sleep"] = 1
+        w.mover_script = [said, said]
+        seen, last = run(w)
+        asked = len([c for c in w.calls if c[0] == "mover"])
+        assert phase(w) in ("parking", "waiting") and w.state["open"] is None, said
+        for _ in range(3):
+            run(w)
+        assert phase(w) == "waiting" and len([c for c in w.calls if c[0] == "mover"]) > asked or said in ("conflict", "prepared", "never-sent"), said
+        assert phase(w) == "waiting" and ("scale", 0) not in w.calls, said
+    w = World()
+    w.want["sleep"] = 1
+    w.mover_script = ["a state nobody knows"]
+    assert run(w)[1]["state"] == "stopped" and phase(w) == "parking"
+
+
+def real_mover_world():
+    """The owner on the REAL origin_mover (the insync rule), over the mover suite's own Route 53 world."""
+    spec = importlib.util.spec_from_file_location("mover_suite", ROOT / "backend" / "tests" / "test_req594_origin_mover.py")
+    suite = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(suite)
+    w, m = World(), suite.World()
+    w.task["address"], w.state["address"] = suite.IP, suite.IP
+    for _ in range(4):
+        assert suite.mover.step(m, ("live", suite.IP), proof="insync")["state"] in ("prepared", "marked", "sent", "done")
+    w.mover = lambda want, receipt: (w.calls.append(("mover", tuple(want) if want else None, bool(receipt))), suite.mover.step(m, want, receipt, proof="insync"))[1]
+    return w, m, suite
+
+
+def test_with_the_real_mover_a_journal_that_cannot_be_read_once_does_not_end_the_reconciliation():
+    """The park is accepted, the journal's read fails once, then the change reads INSYNC."""
+    w, m, suite = real_mover_world()
+    w.want["sleep"] = 1
+    owner.step(w), owner.step(w)                         # closing journalled, confirmed: parking
+    m.status = "PENDING"
+    seen, last = run(w)
+    assert phase(w) == "parking" and len(m.sent) == 2 and m.journal["open"]["outcome"] == "accepted"
+    real_load, fails = m.load, [1]
+
+    def failing():
+        if fails[0]:
+            fails[0] -= 1
+            raise suite.mover.Unreadable("the table did not answer")
+        return real_load()
+    m.load = failing
+    seen, last = run(w)
+    assert last["state"] == "pending" and phase(w) == "parking" and "stopped" in last["text"]
+    m.status = "INSYNC"
+    run(w)
+    assert phase(w) == "waiting" and len(m.sent) == 2 and m.journal["open"] is None and m.journal["published"]["mode"] == "parked"
+
+
+def test_with_the_real_mover_an_unanswered_change_stays_open_and_is_never_sent_again():
+    w, m, suite = real_mover_world()
+    w.want["sleep"] = 1
+    m.send_mode = "lost-applied"
+    for _ in range(6):
+        seen, last = run(w)
+    assert phase(w) == "parking" and last["state"] == "unresolved" and len(m.sent) == 2 and ("scale", 0) not in w.calls
 
 
 def test_a_receipt_the_mover_could_not_write_is_kept_and_handed_in_before_anything_else():
@@ -367,7 +442,7 @@ def test_a_receipt_the_mover_could_not_write_is_kept_and_handed_in_before_anythi
     receipt = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C0009"}
     w.mover_script = [{"state": "receipt-unsaved", "text": "could not be written", "receipt": receipt}]
     seen, last = run(w)
-    assert last["state"] == "receipt-unsaved" and last["receipt"] == receipt and w.state["open"] == {"kind": "name", "target": ["parked", None], "receipt": receipt}
+    assert last["state"] == "receipt-unsaved" and last["receipt"] == receipt and w.state["held"] == receipt and phase(w) == "parking"
     run(w)
     handed = [c for c in w.calls if c[0] == "mover"]
     assert handed[1] == ("mover", None, True) and phase(w) == "waiting"      # handed in first; then the parking went on
@@ -378,34 +453,201 @@ def test_a_receipt_the_mover_could_not_write_is_kept_and_handed_in_before_anythi
     assert phase(w2) == "parking"
     w2.save_mode = ["unknown-lost"]
     got = owner.step(w2)
-    assert got["state"] == "receipt-unsaved" and w2.state["open"] is None
-    assert owner.step(w2, receipt=got["receipt"])["state"] == "progress" and w2.calls[-1] == ("mover", None, True)
+    assert got["state"] == "receipt-unsaved" and not w2.state.get("held")
+    assert owner.step(w2, receipt=got["receipt"])["state"] == "recorded" and w2.calls[-1] == ("mover", None, True)
+    w3 = World()                                         # a receipt comes with ANOTHER label too (never-sent), and is held all the same
+    w3.want["sleep"] = 1
+    w3.mover_script = [{"state": "never-sent", "text": "its closing is not settled", "receipt": receipt}]
+    seen, last = run(w3)
+    assert last["state"] == "receipt-unsaved" and last["receipt"] == receipt and w3.state["held"] == receipt
+    looks = []
+
+    def not_recorded(want, given):                       # the mover cannot take it, and still shows that claim open and unrecorded
+        looks.append((want, bool(given)))
+        return {"state": "stopped", "text": "the journal could not be read"} if given else {"state": "unresolved", "text": "claimed", "claim": receipt["claim"]}
+    w3.mover = not_recorded
+    again = owner.step(w3)
+    assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and w3.state["held"] == receipt and looks == [(None, True), (None, False)]
+    w3.mover = lambda want, given: {"state": "stopped", "text": "the journal could not be read"}      # nothing can be read: no evidence, so it is kept
+    assert owner.step(w3)["receipt"] == receipt and w3.state["held"] == receipt
+    w3.mover = lambda want, given: {"state": "stopped", "text": "names no open, unrecorded change"} if given else {"state": "pending", "text": "its id reads PENDING"}
+    assert owner.step(w3)["state"] == "recorded" and not w3.state.get("held")      # the journal was read and that claim is not open and unrecorded any more
 
 
 def test_the_way_back_goes_through_this_owner_and_not_through_the_name():
-    """I9: unresolved by the name; the edge is back at the load balancer; the back intent proves and opens."""
+    """I9: the name's change is unresolved; the edge is back at the load balancer; the back intent proves and opens."""
     w = World()
     w.want["sleep"] = 1
-    w.mover_script = ["unresolved"]
+    w.mover_script = ["unresolved"] * 50
     run(w)
-    assert phase(w) == "unresolved" and w.app["closed"]
-    assert run(w)[1]["state"] == "unresolved"
-    w.want["back"] = 1
+    assert phase(w) == "parking" and w.app["closed"] and run(w)[1]["state"] == "unresolved"
+    w.want["back"], w.alb = 1, True
     movers = len([c for c in w.calls if c[0] == "mover"])
     run(w)
     assert phase(w) == "awake" and not w.app["closed"] and len([c for c in w.calls if c[0] == "mover"]) == movers and w.state["back_seen"] == 1
-    w.want["sleep"] = 2                                   # from asleep the way back starts the task and does not publish
-    w.mover_script = []
+    assert w.state["sleep_seen"] == 1 and run(w)[1]["state"] == "idle" and phase(w) == "awake"       # the abandoned sleep does not run again
+    w.want["sleep"], w.mover_script, w.alb = 2, [], False     # from asleep the way back starts the task and does not publish
     run(w)
     w.clock += 121
     run(w)
-    w.name = ("live", "0.0.0.0")
-    w.want["back"] = 2
+    assert phase(w) == "asleep"
+    w.want["back"], w.alb = 2, True
     movers = len([c for c in w.calls if c[0] == "mover"])
-    owner.step(w), owner.step(w)
-    w.name = ("live", w.task["address"])                 # reachable (through the load balancer, in the real world)
     run(w)
-    assert phase(w) == "awake" and len([c for c in w.calls if c[0] == "mover"]) == movers
+    assert phase(w) == "awake" and len([c for c in w.calls if c[0] == "mover"]) == movers and w.calls.count(("scale", 1)) == 1
+
+
+def test_a_back_intent_comes_before_the_stop_and_the_sleep_it_abandons_is_consumed():
+    """Regression case."""
+    w = World()
+    w.want["sleep"] = 7
+    run(w)
+    assert phase(w) == "waiting"
+    w.want["back"], w.alb = 9, True
+    w.clock += 121                                       # the deadline passes with the back intent there
+    run(w)
+    assert phase(w) == "awake" and ("scale", 0) not in w.calls and not w.app["closed"] and w.state["sleep_seen"] == 7
+    for _ in range(3):
+        assert run(w)[1]["state"] == "idle"
+    assert len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1 and phase(w) == "awake"
+    w.want["sleep"] = 8                                   # a genuinely later sleep is a new intent
+    run(w)
+    assert phase(w) == "waiting"
+
+
+@pytest.mark.parametrize("at", ["closing", "opening"])
+def test_no_gate_command_is_sent_without_a_fresh_reading_of_the_service(at):
+    """The gate's effects had bypassed the service check."""
+    w = World()
+    if at == "closing":
+        w.want["sleep"] = 1
+        owner.step(w)
+    else:
+        w.replace()
+        for _ in range(3):
+            owner.step(w)
+    assert phase(w) == at
+    gates = len([c for c in w.calls if c[0] == "gate"])
+    w.service_fails = 2
+    assert owner.step(w)["state"] == "stopped" and owner.step(w)["state"] == "stopped" and len([c for c in w.calls if c[0] == "gate"]) == gates
+    run(w)
+    assert len([c for c in w.calls if c[0] == "gate"]) == gates + 1
+
+
+def test_an_old_process_that_still_answers_is_not_recorded_as_awake():
+    """The task is replaced before the open is sent; the old process answers its own command."""
+    w = World()
+    w.replace()
+    for _ in range(3):
+        owner.step(w)
+    assert phase(w) == "opening"
+    w.ghost = dict(w.task)
+    w.replace()                                          # and the service now selects another task, closed
+    run(w), run(w)
+    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and w.state["start"] == w.task["start"] and not w.app["closed"]
+    assert w.state["task"] != w.ghost["arn"]
+
+
+def test_the_bound_task_is_its_arn_its_definition_and_its_address():
+    w = World()
+    w.task["address"] = "18.117.5.77"                     # the same ARN at another address is not the bound task
+    run(w)
+    assert phase(w) == "awake" and w.state["address"] == "18.117.5.77" and [d["what"] for d in w.state["done"]][-2:] == ["abandoned", "awake"]
+
+
+@pytest.mark.parametrize("answer, saves, ends", [("ok", ["ok", "unknown-lost", "unknown-lost"], "asleep"), ("ok", ["ok", "raise", "raise"], "asleep"),
+                                                ("refused", ["ok", "unknown-lost", "unknown-lost"], "halted"), ("refused", ["ok", "raise", "raise"], "halted"),
+                                                ("unsent", ["ok", "unknown-lost", "unknown-lost"], "waiting"), ("unsent", ["ok", "raise", "raise"], "waiting")])
+def test_what_the_service_answered_is_never_lost_with_the_write_that_should_have_kept_it(answer, saves, ends):
+    """The receipt is handed to the caller, and handed in by the operation's id."""
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    w.clock += 121
+    w.scale_mode, w.save_mode = [answer], list(saves)
+    got = owner.step(w)
+    assert got["state"] == "receipt-unsaved" and got["receipt"]["outcome"] == {"ok": "accepted"}.get(answer, answer) and got["receipt"]["op"] == w.state["open"]["id"]
+    assert w.state["open"]["outcome"] == "dispatching"
+    handed = owner.step(w, receipt=got["receipt"])
+    assert handed["state"] == "recorded" and owner.step(w, receipt=got["receipt"])["state"] == "recorded"      # handed in twice changes nothing
+    if answer == "unsent":                               # nothing went out: the entry is closed as never launched, and the stop is still to do
+        assert phase(w) == "waiting" and w.state["open"] is None and ("scale", 0) not in w.calls and w.state["done"][-1]["what"] == "task count never launched"
+        return
+    run(w)
+    assert phase(w) == ends and w.calls.count(("scale", 0)) == 1
+
+
+def test_a_receipt_handed_in_late_resolves_the_unresolved_cycle_and_one_kept_after_all_is_found_by_reading():
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    w.clock += 121
+    w.save_mode = ["ok", "unknown-lost", "unknown-lost"]
+    got = owner.step(w)
+    run(w)
+    assert phase(w) == "unresolved"                      # journalled, no receipt: it may have been sent
+    other = dict(got["receipt"], op="another-operation")
+    refused = owner.step(w, receipt=other)               # a receipt is for ITS operation, by id
+    assert refused["state"] == "receipt-unsaved" and refused["receipt"] == other and w.state["open"]["outcome"] == "dispatching"
+    assert owner.step(w, receipt=got["receipt"])["state"] == "recorded" and phase(w) == "stopping" and w.state["why"] is None
+    run(w)
+    assert phase(w) == "asleep"
+    w2 = World()                                         # the first write WAS kept and only its answer lost: reading back finds it
+    w2.want["sleep"] = 1
+    run(w2)
+    w2.clock += 121
+    w2.save_mode = ["ok", "unknown-kept"]
+    assert owner.step(w2)["state"] == "progress" and w2.state["open"]["outcome"] == "accepted"
+    w3 = World()                                         # the journalling write itself unanswered and kept: only this call knows nothing was sent
+    w3.want["sleep"] = 1
+    run(w3)
+    w3.clock += 121
+    w3.save_mode = ["unknown-kept"]
+    got = owner.step(w3)
+    assert got["state"] == "store-unknown" and ("scale", 0) not in w3.calls and w3.state["open"] is None and phase(w3) == "waiting"
+
+
+def test_the_wait_counts_from_after_the_confirming_call():
+    """Invariant I8."""
+    w = World()
+    w.want["sleep"] = 1
+    w.mover_takes = 30.0
+    run(w)
+    assert phase(w) == "waiting" and w.clock == 1030.0 and w.state["deadline"] == 1150.0
+
+
+def test_no_task_while_the_service_wants_one_is_waited_for_and_the_replacement_adopted():
+    """ECS is between the old task and the new one."""
+    w = World()
+    old = w.task
+    w.task = None
+    for _ in range(4):
+        seen, last = run(w)
+        assert last["state"] == "pending" and phase(w) == "awake" and w.calls == []
+    w.task = old
+    w.replace()
+    run(w)
+    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and not w.app["closed"]
+
+
+def test_a_replacement_seen_while_an_accepted_stop_completes_is_brought_up_afterwards_without_a_visitor():
+    """I10: the stop is finished; then the wake path runs by the recorded obligation."""
+    w = World()
+    w.want["sleep"] = 1
+    run(w)
+    w.clock += 121
+    w.scale_mode = ["slow"]
+    run(w)
+    bound = w.state["task"]
+    w.replace()                                          # ECS put a new task there in between; the accepted stop will take it too
+    run(w)
+    assert phase(w) == "stopping" and w.state["after_stop"] is True
+    w.stopped.append(bound)                              # the bound task is stopped; the other one still runs: not asleep yet
+    assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"
+    w.stop_task()
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and w.state["wake"] == {"pending": 0, "served": 0} and not w.state["after_stop"]
+    assert w.calls.index(("scale", 0)) < w.calls.index(("scale", 1))
 
 
 @pytest.mark.parametrize("bend", [lambda b: b["work"].update(run_tasks=True), lambda b: b["work"].update(admission_held=0), lambda b: b["work"].pop("browser_reserved"),
@@ -441,7 +683,9 @@ def test_an_accepted_stop_is_not_asleep_until_no_task_runs():
     run(w)
     assert phase(w) == "stopping" and w.state["open"]["outcome"] == "accepted" and w.task is not None
     assert run(w)[1]["state"] == "pending" and phase(w) == "stopping" and w.state["task"] is not None
-    w.task = None
+    gone, w.task = w.task, None                          # absent from the running tasks is not yet "read as STOPPED"
+    assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"
+    w.stopped.append(gone["arn"])
     run(w)
     assert phase(w) == "asleep" and w.calls.count(("scale", 0)) == 1
 
@@ -475,3 +719,40 @@ def test_a_started_task_whose_definition_would_open_at_start_is_not_adopted():
     run(w)
     assert phase(w) == "halted" and "does not start with admission closed" in w.state["why"]
     assert not [c for c in w.calls if c == ("mover", ("live", w.task["address"]), False)] and not [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
+
+
+def test_a_service_between_two_tasks_is_waited_for_and_a_task_of_another_definition_is_not_adopted():
+    w = World()
+    w.replace()
+    w.pending = 1                                        # the new task runs and another is still starting: not one task yet
+    for _ in range(3):
+        assert run(w)[1]["state"] == "pending" and phase(w) == "awake" and w.calls == []
+    w.pending = 0
+    w.task["definition"] = "testrobin:65"                # not the definition the service selects
+    run(w)
+    assert phase(w) == "halted" and "not of the task definition the service selects" in w.state["why"] and w.calls == [] and w.app["closed"]
+
+
+def test_a_receipt_the_mover_gives_back_at_the_hand_in_is_given_to_the_caller_again():
+    w = World()
+    w.want["sleep"] = 1
+    first, second = {"claim": "a" * 32, "outcome": "accepted", "detail": "/change/C1"}, {"claim": "a" * 32, "outcome": "accepted", "detail": "/change/C1", "again": True}
+    w.mover_script = [{"state": "receipt-unsaved", "text": "could not be written", "receipt": first}]
+    run(w)
+    w.mover = lambda want, given: {"state": "receipt-unsaved", "text": "still not written", "receipt": second}
+    got = owner.step(w)
+    assert got["state"] == "receipt-unsaved" and got["receipt"] == second and w.state["held"] == first
+
+
+def test_the_way_back_with_no_task_starts_one_and_consumes_the_sleep():
+    w = World()
+    w.want["sleep"] = 5
+    run(w)
+    assert phase(w) == "waiting"
+    w.want["back"], w.alb, w.pending = 1, True, 1         # asked while the service is between two tasks: waited for, nothing adopted
+    assert run(w)[1]["state"] == "pending" and phase(w) == "waiting" and w.state["back_seen"] == 0
+    w.pending = 0
+    w.task, w.desired = None, 0                          # the task is gone and nothing is wanted of the service
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and w.state["sleep_seen"] == 5
+    assert run(w)[1]["state"] == "idle" and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
