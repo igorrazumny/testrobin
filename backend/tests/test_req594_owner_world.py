@@ -83,6 +83,10 @@ def card(address=IP, **more):
     return {"NetworkInterfaces": [{"NetworkInterfaceId": CARD, **({"Association": {"PublicIp": address}} if address else {}), **more}]}
 
 
+def credential(stubs):
+    stubs["ssm"].add_response("get_parameter", {"Parameter": {"Name": "/testrobin/CONTROL", "Value": "f" * 64}}, {"Name": "/testrobin/CONTROL", "WithDecryption": True})
+
+
 def see(stubs, listed=(TASK,), tasks=None, failures=(), asked=(), svc=None, launch=True, interface=True, only_the_service=False):
     """Queue the answers of one snapshot, each with the exact request it must be the answer to."""
     ecs, every = stubs["ecs"], list(listed) + [arn for arn in asked if arn not in listed]
@@ -274,6 +278,22 @@ def test_a_task_is_the_reviewed_launch_only_by_its_definition_and_the_deploys_re
     assert (owner.acceptable(snap) is None) is (what in ("the reviewed launch", "a restart policy that is off"))
 
 
+@pytest.mark.parametrize("what, override, problem", [
+    ("a command", {"command": ["supervisord", "-n"]}, "a command of its own"),
+    ("an environment that opens the start", {"environment": [{"name": "ADMISSION_AT_START", "value": "open"}]}, "an environment of its own"),
+    ("environment files", {"environmentFiles": [{"value": "arn:aws:s3:::bucket/app.env", "type": "s3"}]}, "environment files of its own"),
+    ("only the container's name", {}, None),
+    ("empty lists", {"command": [], "environment": []}, None),
+])
+def test_a_running_task_that_overrides_its_container_is_not_the_reviewed_launch(cloud, what, override, problem):
+    """The definition is the reviewed one, and the task itself replaces what runs or how it starts."""
+    world, stubs = cloud
+    see(stubs, tasks=[task(overrides={"containerOverrides": [{"name": "app", **override}], "inferenceAcceleratorOverrides": []})])
+    snap = world.service([], RECORD)
+    assert snap["closed_at_start"] is (problem is None) and (owner.acceptable(snap) is None) is (problem is None)
+    assert snap["unadoptable"] is None if problem is None else snap["unadoptable"] == f"the running task overrides its container with {problem}"
+
+
 def test_a_closed_start_beside_an_injected_value_of_that_name_is_not_closed(cloud):
     world, stubs = cloud
     hidden = {"secrets": [{"name": "ADMISSION_AT_START", "valueFrom": "arn:aws:ssm:x"}]}
@@ -361,12 +381,19 @@ def test_a_refusal_is_read_from_the_structured_error_and_not_from_a_name(cloud):
 
 
 def test_without_room_for_the_change_and_its_receipt_nothing_is_sent(cloud):
-    world, _ = cloud                                 # nothing is stubbed: a request would fail the case
+    world, stubs = cloud                             # no change is stubbed: a request would fail the case
     world.remaining = lambda: wmod.CHANGE_SECONDS + world.reserve - 0.1
     assert world.scale(0) == ("unsent", "the invocation's time is too short for the change and its receipt")
     assert world.names.send({"Changes": []}) == ("unsent", "the invocation's time is too short for the change and its receipt")
     world.remaining = lambda: wmod.HTTP_SECONDS + world.reserve - 0.1
-    assert world.gate({"admission": "closed", "task": TASK, "start": "s1", "seq": 3}) == ("unanswered", "not sent: the invocation's time is too short for it")
+    credential(stubs)
+    command = {"admission": "closed", "task": TASK, "start": "s1", "seq": 3}
+    assert world.gate(command) == ("unanswered", "not sent: the invocation's time is too short for it")
+    world.fresh()                                    # the credential's read itself uses time, and the check comes after it
+    left = [wmod.HTTP_SECONDS + world.reserve + 1]
+    world.remaining = lambda: left[0]
+    world.ssm = type("Ssm", (), {"get_parameter": lambda self, **asked: left.__setitem__(0, world.reserve - 1) or {"Parameter": {"Value": "f" * 64}}})()
+    assert world.gate(command) == ("unanswered", "not sent: the invocation's time is too short for it") and left == [world.reserve - 1]
 
 
 def test_a_change_the_world_went_on_without_is_unknown_and_nothing_new_is_sent_until_it_has_returned(cloud, monkeypatch):
@@ -382,6 +409,7 @@ def test_a_change_the_world_went_on_without_is_unknown_and_nothing_new_is_sent_u
     assert world.scale(0) == ("unknown", "no answer within 0.05 s") and world.outstanding() == 1
     assert world.scale(1) == ("unsent", "an earlier change of this function has not returned") and len(calls) == 1
     assert world.names.send({"Changes": []})[0] == "unsent"
+    credential(stubs)
     assert world.gate({"admission": "open", "task": TASK, "start": "s1", "seq": 4}) == ("unanswered", "not sent: an earlier change of this function has not returned")
     assert world.settle(0.05) == 1                    # the handler waits for it, within what it has
     release.set()
@@ -428,7 +456,7 @@ WANTED = [
     ("a sleep further ahead", {"seq": 4, "op": op("sleep", at=NOW + 61)}, NOTHING),
     ("an operator's wake", {"wake_pending": 3, "seq": 4, "op": op("wake")}, dict(NOTHING, wake=3)),
     ("the way back", {"seq": 7, "op": op("back", seq=7, at=NOW - 86400)}, dict(NOTHING, back=7)),
-    ("a direct", {"seq": 4, "op": op("direct", seq=3)}, dict(NOTHING, direct=3)),
+    ("a direct", {"seq": 3, "op": op("direct", seq=3)}, dict(NOTHING, direct=3)),
     ("a leave", {"seq": 4, "op": op("leave")}, dict(NOTHING, leave=4)),
     ("a commit with its token", {"seq": 4, "op": dict(op("commit"), token=PROOF, **{"for": 3})}, dict(NOTHING, commit={"seq": 4, "for": 3, "token": PROOF})),
 ]
@@ -453,7 +481,8 @@ MALFORMED = [
     ("a sequence and no intent", {"seq": 4}),
     ("an intent and no sequence", {"op": op("sleep")}),
     ("an intent beyond the item's sequence", {"seq": 3, "op": op("sleep")}),
-    ("a sequence that is no whole number", {"seq": 4, "op": op("sleep", seq=3.5)}),
+    ("an intent older than the item's sequence", {"seq": 9, "op": op("sleep")}),
+    ("a sequence that is no whole number, though it equals the item's", {"seq": 4, "op": op("sleep", seq=4.0)}),
     ("a sequence of 0", {"seq": 4, "op": op("back", seq=0)}),
     ("a time that is no number", {"seq": 4, "op": op("sleep", at="now")}),
     ("a commit without its token", {"seq": 4, "op": dict(op("commit"), **{"for": 3})}),
@@ -538,6 +567,10 @@ def test_a_changes_status_and_the_hand_overs_mark(cloud):
     assert world.names.change_status("/change/C1") is None
     stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "/change/C1", "Status": "DONE", "SubmittedAt": WHEN}})
     assert world.names.change_status("/change/C1") is None        # only the two states Route 53 documents are states
+    stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "/change/C2", "Status": "INSYNC", "SubmittedAt": WHEN}})
+    assert world.names.change_status("/change/C1") is None        # another change's status proves nothing
+    stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "C1", "Status": "INSYNC", "SubmittedAt": WHEN}})
+    assert world.names.change_status("/change/C1") == "INSYNC"    # the same change, named without its prefix
     stubs["ssm"].add_response("get_parameter", {"Parameter": {"Name": MARK, "Value": "a" * 32}}, {"Name": MARK})
     assert world.names.mark_read() == "a" * 32
     stubs["ssm"].add_client_error("get_parameter", service_error_code="ParameterNotFound")

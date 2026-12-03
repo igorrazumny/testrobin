@@ -222,6 +222,22 @@ def launch_facts(definition, arn, bad):
     return facts
 
 
+def override_problem(task, bad):
+    """Why the running task ITSELF is not the reviewed launch: a container override of its own that carries a command,
+    an environment or environment files (ECS lets a task replace all three). None when it carries none."""
+    overrides = task.get("overrides")
+    rows = (overrides.get("containerOverrides") or []) if isinstance(overrides, dict) else None if overrides is not None else []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise bad("the task's overrides did not read")
+    for row in rows:
+        for key, what in (("command", "a command"), ("environment", "an environment"), ("environmentFiles", "environment files")):
+            if not isinstance(row.get(key) or [], list):
+                raise bad("the task's overrides did not read")
+            if row.get(key):
+                return f"the running task overrides its container with {what} of its own"
+    return None
+
+
 def launch_problem(facts, arn, record):
     """Why a task of this definition is not the reviewed launch, in words; None when it is (the contract's section 4)."""
     if facts["containers"] != 1:
@@ -256,7 +272,7 @@ def wanted_of(item, now, bad):
     want["wake"] = wake
     if seq is None and op is None:                    # nobody but a visitor has asked anything yet
         return want
-    if not (whole(seq) and seq >= 1 and isinstance(op, dict) and op.get("kind") in KINDS and whole(op.get("seq")) and 1 <= op["seq"] <= seq and finite(op.get("at"))):
+    if not (whole(seq) and seq >= 1 and isinstance(op, dict) and op.get("kind") in KINDS and whole(op.get("seq")) and op["seq"] == seq and finite(op.get("at"))):
         raise bad("what is wanted: the latest operator intent does not read as one (its kind, its sequence or its time)")
     kind = op["kind"]
     if kind == "sleep":
@@ -369,9 +385,9 @@ class World:
                 "stopped": [arn for arn in asked if arn in tasks and arn not in failed and tasks[arn]["lastStatus"] == "STOPPED"]}
         if len(listed) == 1 and tasks[listed[0]]["lastStatus"] == "RUNNING":
             one = tasks[listed[0]]
-            facts = self.definition(one["taskDefinitionArn"])
-            snap.update(task=listed[0], definition=one["taskDefinitionArn"], address=self.address(one), closed_at_start=facts["closed"],
-                        restartable=facts["restartable"], unadoptable=launch_problem(facts, one["taskDefinitionArn"], record))
+            facts, own = self.definition(one["taskDefinitionArn"]), override_problem(one, bad)
+            snap.update(task=listed[0], definition=one["taskDefinitionArn"], address=self.address(one), closed_at_start=facts["closed"] and own is None,
+                        restartable=facts["restartable"], unadoptable=launch_problem(facts, one["taskDefinitionArn"], record) or own)
         return snap
 
     def definition(self, arn):
@@ -420,6 +436,10 @@ class World:
         key = self.credential()
         if key is None:
             return "unanswered", "not sent: the controller's credential could not be read"
+        if change and self.outstanding():             # the last checks before a change: after the credential's read, which takes time
+            return "unanswered", "not sent: an earlier change of this function has not returned"
+        if change and not self.room(HTTP_SECONDS):
+            return "unanswered", "not sent: the invocation's time is too short for it"
         headers = {CONTROL_HEADER: key, "User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -436,10 +456,6 @@ class World:
         body = json.dumps({key: command[key] for key in ("admission", "task", "start", "seq")}, sort_keys=True).encode()
         if len(body) > COMMAND_LIMIT:
             return "unanswered", "not sent: the command is longer than the app takes"
-        if self.outstanding():
-            return "unanswered", "not sent: an earlier change of this function has not returned"
-        if not self.room(HTTP_SECONDS):
-            return "unanswered", "not sent: the invocation's time is too short for it"
         return self.ask("POST", "/_control/admission", body, change=True)
 
     def ready(self):
@@ -515,10 +531,13 @@ class Names:
 
     def change_status(self, change):
         try:
-            status = within(READ_SECONDS, lambda: self.world.r53.get_change(Id=change))["ChangeInfo"]["Status"]
+            info = within(READ_SECONDS, lambda: self.world.r53.get_change(Id=change))["ChangeInfo"]
         except Exception:  # noqa: BLE001 - not read: the mover waits and asks again
             return None
-        return status if status in ("INSYNC", "PENDING") else None
+        bare = lambda value: value[len("/change/"):] if isinstance(value, str) and value.startswith("/change/") else value      # noqa: E731
+        if not isinstance(info, dict) or not text(info.get("Id")) or bare(info["Id"]) != bare(change):
+            return None                               # an answer about another change proves nothing of this one
+        return info["Status"] if info.get("Status") in ("INSYNC", "PENDING") else None
 
     def mark_read(self):
         world, bad = self.world, self.world.mover.Unreadable
