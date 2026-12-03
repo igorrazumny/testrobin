@@ -171,6 +171,7 @@ def test_a_body_that_stalls_past_the_total_time_is_unanswered_and_a_gate_command
     assert world.gate(COMMAND) == ("unanswered", "no answer within 0.3 s") and world.outstanding() == 1      # it may still arrive
     assert world.gate(COMMAND) == ("unanswered", "not sent: an earlier change of this function has not returned")
     assert world.settle(5) == 0 and [seen[0] for seen in server.seen] == ["GET", "POST"]
+    assert world.late() == []                        # a gate command's late answer is dropped: the same numbered command is repeated
 
 
 def test_a_certificate_that_does_not_verify_gets_no_request(app):
@@ -441,6 +442,27 @@ def cloud_asleep():
     cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
     steps(cloud, world, lambda s: s["phase"] == "asleep")
     return cloud, world
+
+
+def test_a_start_that_answers_after_the_world_went_on_is_kept_as_that_operations_receipt(cloud_asleep, monkeypatch):
+    """The start's answer comes after the world
+    went on without the call. The operation is journalled as unknown and nothing else is sent; when the call returns,
+    its validated success is kept as the receipt of exactly that operation, by its id. What the owner does with such a
+    receipt is a later change (the owner's contract, I3 in its v .9): until then it settles nothing."""
+    cloud, world = cloud_asleep
+    cloud.intent["wake_pending"] = 1
+    release, real = threading.Event(), cloud.update_service
+    cloud.update_service = lambda **asked: release.wait(5) and real(**asked)
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.remaining = lambda: world.reserve + 0.05
+    said = [owner.step(world.step())["state"] for _ in range(2)]      # the wake is latched; then the start is journalled and sent
+    state = cloud.table.value(store.OWNER)
+    assert said == ["latched", "unresolved"] and state["open"]["outcome"] == "unknown" and world.outstanding() == 1 and cloud.counts == [0]
+    assert owner.step(world.step())["state"] == "unresolved" and world.late() == []
+    release.set()
+    assert world.settle(2) == 0 and cloud.counts == [0, 1]
+    assert world.late() == [{"op": state["open"]["id"], "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}]
+    assert cloud.table.value(store.OWNER)["phase"] == "unresolved" and world.late() == []
 
 
 def test_a_refused_task_count_is_said_from_the_real_exception_through_the_owner(cloud_asleep):
