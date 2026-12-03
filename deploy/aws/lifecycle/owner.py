@@ -157,7 +157,7 @@ def name_proof(got, target):
     that consumes a result of the mover names what it consumed, and nothing of another call is ever taken for it)."""
     ev = got.get("evidence")
     whole = lambda v: isinstance(v, int) and not isinstance(v, bool)      # noqa: E731
-    if not isinstance(ev, dict) or list(ev.get("target") or []) != [target[0], target[1]] or ev.get("confirmed") != "insync":
+    if not isinstance(ev, dict) or not isinstance(ev.get("target"), (list, tuple)) or list(ev["target"]) != [target[0], target[1]] or ev.get("confirmed") != "insync":
         return None
     if not (whole(ev.get("revision")) and whole(ev.get("version")) and isinstance(ev.get("claim"), str) and ev["claim"] and isinstance(ev.get("id"), str) and ev["id"]):
         return None

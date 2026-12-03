@@ -1148,12 +1148,34 @@ def test_a_task_whose_definition_is_not_the_reviewed_launch_is_not_adopted():
 BAD_EVIDENCE = {
     "none": None,
     "for another target": {"target": ["live", "18.117.5.99"]},
+    "a target that is a mapping whose keys read like the target": {"target": {"parked": 0, None: 0}},
+    "a target that is a text": {"target": "parked"},
     "without a journal version": {"version": None},
     "not confirmed by its id": {"confirmed": "servers"},
     "without a claim": {"claim": None},
     "without a change id": {"id": ""},
     "a revision that is no number": {"revision": True},
 }
+
+
+def test_on_the_publishing_side_a_done_is_taken_only_with_evidence_whose_target_is_a_list_for_the_address_asked():
+    """The evidence's target is an explicit list or tuple; a mapping whose keys happen to
+    read as mode and address, a text, a shorter list or another address advance nothing while the name is published."""
+    w = asleep_world()
+    w.want["wake"] = 1
+    for _ in range(20):
+        if phase(w) == "publishing":
+            break
+        owner.step(w)
+    address = w.state["address"]
+    assert phase(w) == "publishing" and address and w.state["name"]["target"] == ["parked", None]
+    for target in ({"live": 0, address: 0}, "live", ["live"], ["live", "18.117.5.99"], ["parked", None]):
+        w.mover_script = [{"state": "done", "text": "confirmed", "evidence": dict(w.evidence(("live", address)), target=target)}]
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "without complete evidence" in got["text"], target
+        assert phase(w) == "publishing" and w.state["name"]["target"] == ["parked", None] and w.app["closed"], target
+    run(w)                                               # asked again, the mover gives what its done rests on
+    assert phase(w) == "awake" and w.state["name"]["target"] == ["live", address]
 
 
 @pytest.mark.parametrize("what", list(BAD_EVIDENCE))
