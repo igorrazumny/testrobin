@@ -113,7 +113,6 @@ class Function:
         """One invocation: step until nothing is to be done at once, and answer what was done."""
         world, handed = self.world, receipt_of(event, self.owner.seen_receipt)      # the operator's comes first, and is never retained
         said, stale = None, []                          # what the owner answered last for the operator's receipt; receipts let go as stale
-        self.copy(request)                              # a recovery copy still owed comes before any hand-in
         world.remaining, world.reserve = remaining, RECEIPT_SECONDS
         world.fresh()
         need, steps, phase, got, ended = step_reserve(self.bounds), 0, None, None, None

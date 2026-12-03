@@ -331,7 +331,7 @@ def test_a_batch_of_late_receipts_is_held_whole_before_its_first_line_is_written
     rig.world.late = lambda: batches.pop() if batches else []
 
     def log(line):
-        if '"owner_receipt"' in line and NAME["claim"] in line and fails:
+        if '"owner_receipt"' in line and '"op1"' in line and fails:      # the FIRST line of the batch fails: the second receipt must be held all the same
             fails.pop()
             raise OSError("the log did not take it")
         lines.append(line)
@@ -339,12 +339,16 @@ def test_a_batch_of_late_receipts_is_held_whole_before_its_first_line_is_written
     handed = scripted(rig, lambda r: {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
     with pytest.raises(RuntimeError, match="A RECEIPT COULD NOT BE WRITTEN TO THE LOG") as failed:
         rig.invoke()
-    assert NAME["claim"] in str(failed.value) and handed == [] and rig.function.receipts == [COUNT, NAME]
-    assert rig.function.logged == [COUNT] and [receipt for receipt, _ in rig.function.owed] == [NAME]
+    assert '"op1"' in str(failed.value) and handed == [] and rig.function.receipts == [COUNT, NAME]
+    assert rig.function.logged == [] and [receipt for receipt, _ in rig.function.owed] == [COUNT, NAME]
     answer = rig.invoke()
     copies = [json.loads(line) for line in lines if '"owner_receipt"' in line]
     assert [c["id"] for c in copies] == ["op1", NAME["claim"]] and all(c["hand_in"] == fmod.HAND_IN for c in copies)
     assert handed == [COUNT, NAME, None] and rig.function.receipts == [] and "receipts" not in answer
+    late, batches = Rig(), [[dict(COUNT)]]               # and what answers while no step can be begun any more is taken when the stepping has ended
+    late.world.late = lambda: batches.pop() if batches else []
+    answer = late.invoke(budget=0.0)
+    assert answer["steps"] == 0 and answer["receipts"] == [COUNT] and json.loads(late.lines[-2])["owner_receipt"] == COUNT and json.loads(late.lines[-1])["owner"] == answer
 
 
 def test_an_observation_a_step_hands_back_is_held_logged_by_its_stop_and_handed_in():
