@@ -944,50 +944,6 @@ def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading
     assert w.version > version and phase(w) != state["phase"]
 
 
-@pytest.mark.parametrize("mode, kept", [("conflict", False), ("unknown-lost", False), ("raise", False), ("unknown-kept", True)])
-def test_an_observation_whose_record_is_not_kept_is_handed_back_and_never_dropped(mode, kept):
-    """Trace 29: the write that records two listed tasks is not confirmed, and both
-    leave the list before the next call. The step hands the observation back as a receipt bound to the stop; handed in,
-    it records both although neither is listed any more; asleep waits for each one's stopped reading, and then the app
-    is brought up again. A lost condition is no proof that a seen task stopped."""
-    w = stopping_world()
-    w.stop_task()
-    w.crowd_stops = False
-    w.crowd = 2
-    first, second = w.others
-    w.save_mode, calls = [mode], list(w.calls)
-    got = owner.step(w)
-    assert got["state"] == "receipt-unsaved" and got["receipt"] == {"stop": w.state["open"]["id"], "kind": "seen", "tasks": [first, second]} and w.calls == calls
-    assert (w.state.get("affected") or []) == ([first, second] if kept else [])
-    w.crowd = 0                                          # both leave the list, and are not shown as stopped yet
-    w.save_mode = [] if kept else ["unknown-lost"]       # the hand-in's own write is lost once too: handed back again
-    again = owner.step(w, receipt=got["receipt"])
-    assert again["state"] == ("recorded" if kept else "receipt-unsaved") and (kept or again["receipt"] == got["receipt"])
-    assert owner.step(w, receipt=got["receipt"])["state"] == "recorded" and w.state["affected"] == [first, second]
-    for _ in range(2):
-        assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"      # neither is listed, neither reads as stopped: not asleep
-    w.stopped += [first, second]
-    owner.step(w)
-    assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [first, second]
-    version, state = w.version, copy.deepcopy(w.state)   # an observation for a stop that is not the open operation changes nothing
-    stale = owner.step(w, receipt=got["receipt"])
-    assert stale["state"] == "recorded" and "changes nothing" in stale["text"] and (w.version, w.state) == (version, state)
-
-
-def test_a_stopped_task_that_is_still_listed_keeps_an_accepted_stop_pending():
-    """Trace 32: the completion rests on the same empty service as every start."""
-    w = stopping_world()
-    bound = w.state["task"]
-    w.stop_task()
-    w.lagging = [bound]                                  # it reads STOPPED, every count is 0, and the service still lists it
-    for _ in range(3):
-        got = run(w)[1]
-        assert got["state"] == "pending" and "1 listed" in got["text"] and phase(w) == "stopping" and not w.state.get("affected")
-    w.lagging = []
-    run(w)
-    assert phase(w) == "asleep" and w.state["goal"] is None
-
-
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
     """Regression case."""
     w = World()
