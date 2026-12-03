@@ -284,10 +284,51 @@ def begin_scale(env, version, state, count, phase):
     return result(words, f"the task count {count}: {receipt['outcome']} ({detail})", kept["phase"], receipt["outcome"] == "accepted")
 
 
+def note_seen(env, version, state, op, seen):
+    """Write the tasks seen while the accepted stop `op` completes into `affected`, in ONE write. When that write is
+    not confirmed the observation is not dropped: a lost condition or an unanswered write is no proof that a seen task
+    stopped. It goes back to the caller as a receipt of its own kind, bound to that stop, to be handed in before
+    anything else (section 4a.6)."""
+    words = f"{len(seen)} task(s) that are not the bound one ({', '.join(seen)}) are listed while the accepted stop completes"
+    try:
+        saved = env.save(version, dict(state, affected=list(state.get("affected") or []) + seen))
+    except Unreadable as failed:
+        saved = f"unknown ({failed})"
+    if saved == "ok":
+        return result("progress", words + ": each is remembered, the stop is finished for each on its own stopped reading, and then the app is brought up again", state["phase"], True)
+    return result("receipt-unsaved", words + f", and that could not be written ({saved}): the observation is handed back; hand it in", state["phase"], False,
+                  receipt={"stop": op["id"], "kind": "seen", "tasks": seen})
+
+
+def hand_in_seen(env, version, state, receipt):
+    """An observation handed back by note_seen: its tasks are written into `affected` of the very stop it names. When
+    that stop is not the open, accepted operation any more, it changes nothing. A write that is not confirmed is read
+    back; the receipt is let go only when the state read holds its tasks."""
+    phase, op, affected = state["phase"], state.get("open") or {}, list(state.get("affected") or [])
+    if not (op.get("id") == receipt["stop"] and op.get("kind") == "scale" and op.get("count") == 0 and op.get("outcome") == "accepted"):
+        return result("recorded", "the observation names a stop that is not the open operation; it changes nothing", phase, True)
+    new = [arn for arn in dict.fromkeys(receipt["tasks"]) if arn != state.get("task") and arn not in affected]
+    if not new:
+        return result("recorded", "the tasks of the observation are remembered for the stop", phase, True)
+    try:
+        saved = env.save(version, dict(state, affected=affected + new))
+    except Unreadable:
+        saved = "unknown"                                # a write that raised may have been kept: read
+    if saved != "ok":
+        _, kept = env.load()
+        there = kept is not None and ((kept.get("open") or {}).get("id") == receipt["stop"]) and all(arn in (kept.get("affected") or []) for arn in new)
+        if not there:
+            return result("receipt-unsaved", f"the observation could not be written ({saved}); hand it in again", phase, False, receipt=receipt)
+    return result("recorded", f"{len(new)} task(s) seen while the stop completed are remembered: each owes its own stopped reading", phase, True)
+
+
 def hand_in(env, version, state, receipt, own):
-    """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; a receipt of
-    the name goes to the mover, and the owner lets go of it only on evidence about its claim."""
+    """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; an
+    observation of tasks seen during a stop goes into that stop's `affected`; a receipt of the name goes to the mover,
+    and the owner lets go of it only on evidence about its claim."""
     phase = state["phase"]
+    if "stop" in receipt:
+        return hand_in_seen(env, version, state, receipt)
     if "op" in receipt:
         why, kept = keep(env, version, state, receipt)
         if why:
@@ -363,13 +404,11 @@ def step(env, receipt=None):
                 affected = list(state.get("affected") or [])
                 seen = [arn for arn in dict.fromkeys(listed) if arn != state.get("task") and arn not in affected]
                 if seen:                                # EVERY listed task, also when several are listed and no single one is named (4a.6)
-                    return write(env, version, dict(state, affected=affected + seen), "progress",
-                                 f"{len(seen)} task(s) that are not the bound one ({', '.join(seen)}) are listed while the accepted stop completes: each is "
-                                 "remembered, the stop is finished for each on its own stopped reading, and then the app is brought up again")
+                    return note_seen(env, version, state, op, seen)
                 gone = all(arn in (snap.get("stopped") or []) for arn in ([state["task"]] if state.get("task") else []) + affected)
-                if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
+                if not gone or not empty(snap):          # the same empty service as before every start: a stopped task that is still listed is not gone
                     return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "
-                                             f"pending {snap['pending']}, desired {snap['desired']}", phase)
+                                             f"pending {snap['pending']}, desired {snap['desired']}, {len(listed)} listed", phase)
                 goal = state.get("goal") or ({"kind": "recover", "since": now} if affected else None)       # a replacement was seen: the app is owed (I10)
                 new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
                                  sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
