@@ -66,8 +66,8 @@ class Rig:
         self.cloud = cloud or Timed()
         self.world = wmod.World(self.cloud.clients(), wmod.config(base.ENVIRON), owner, mover, store, remaining=lambda: 0.0, reserve=0.0,
                                 open_=self.cloud.open, clock=lambda: self.cloud.clock)
-        self.lines, self.naps = [], 0
-        self.function = fmod.Function(self.world, owner, wmod, log=self.lines.append, sleep=self.nap)
+        self.lines, self.naps, self.exits = [], 0, []
+        self.function = fmod.Function(self.world, owner, wmod, log=self.lines.append, sleep=self.nap, exit=self.exits.append)      # the process's end is recorded, not made
 
     def nap(self, seconds):
         self.naps += 1
@@ -95,7 +95,7 @@ class Rig:
 def test_the_reserve_is_the_sum_of_the_named_bounds_and_no_step_is_begun_below_it():
     r, c, h = wmod.READ_SECONDS, wmod.CHANGE_SECONDS, wmod.HTTP_SECONDS
     need = fmod.step_reserve(wmod)
-    assert fmod.STORE_SECONDS == fmod.CONNECT_SECONDS + fmod.SOCKET_SECONDS and fmod.RECEIPT_SECONDS == 3 * fmod.STORE_SECONDS + fmod.LOG_SECONDS
+    assert fmod.STORE_SECONDS == fmod.CONNECT_SECONDS + fmod.SOCKET_SECONDS and fmod.RECEIPT_SECONDS == 4 * fmod.STORE_SECONDS + fmod.LOG_SECONDS + fmod.MARGIN_SECONDS
     assert need == fmod.STORE_SECONDS + 6 * r + 2 * fmod.STORE_SECONDS + 2 * r + max(c, r + h) + fmod.RECEIPT_SECONDS
     rig = Rig()
     reads, rig.world.cached = rig.cloud.table.reads, "the credential of the invocation before"
@@ -249,15 +249,18 @@ def test_a_log_line_that_cannot_be_written_fails_the_invocation_with_the_whole_r
 def test_no_step_is_begun_while_a_change_left_behind_has_not_returned(monkeypatch):
     rig, release = Rig(), threading.Event()
     monkeypatch.setattr(fmod, "SETTLE_SECONDS", 0.05)
+    monkeypatch.setattr(fmod, "LAST_SECONDS", 0.05)
     thread = threading.Thread(target=release.wait, args=(5,), daemon=True)
     thread.start()
     rig.world.behind.append(wmod.Left(thread, {}, None))      # as the world keeps a call it went on without (since #600)
     reads = rig.cloud.table.reads
     answer = rig.invoke()
     assert answer["steps"] == 0 and "has not returned" in answer["ended"] and rig.cloud.table.reads == reads
+    # v .7: the worker still lives when the stepping has ended: the answer line, then the line of the end, then the process is ended
+    assert rig.exits == [1] and json.loads(rig.lines[-2])["owner"] == answer and "the process is ended" in json.loads(rig.lines[-1])["owner"]
     release.set()
     thread.join(2)
-    assert rig.invoke()["steps"] == 1
+    assert rig.invoke()["steps"] == 1 and rig.exits == [1]      # it has returned: a normal return
 
 
 def test_what_is_not_an_owners_state_and_an_item_that_is_not_activated_end_at_once():
@@ -274,12 +277,12 @@ def test_what_is_not_an_owners_state_and_an_item_that_is_not_activated_end_at_on
 
 def test_steps_asked_at_once_are_capped_and_a_pending_result_outside_a_transition_is_not_polled():
     rig, asked = Rig(), []
-    endless = types.SimpleNamespace(PHASES=owner.PHASES, step=lambda env, receipt=None: asked.append(1) or {"state": "conflict", "text": "again", "phase": "awake", "again": True})
+    endless = types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=lambda env, receipt=None: asked.append(1) or {"state": "conflict", "text": "again", "phase": "awake", "again": True})
     rig.function.owner = endless
     answer = rig.invoke()
     assert answer["steps"] == len(asked) == fmod.STEPS_AT_ONCE and "steps were taken at once" in answer["ended"] and rig.naps == 0
     for state, phase, polled in (("pending", "awake", False), ("unresolved", "unresolved", False), ("waiting", "waiting", False), ("pending", "proving", True), ("unresolved", "parking", True)):
-        rig.naps, rig.function.owner = 0, types.SimpleNamespace(PHASES=owner.PHASES, step=lambda env, receipt=None, s=state, p=phase: {"state": s, "text": "x", "phase": p, "again": False})
+        rig.naps, rig.function.owner = 0, types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=lambda env, receipt=None, s=state, p=phase: {"state": s, "text": "x", "phase": p, "again": False})
         rig.invoke(budget=fmod.step_reserve(wmod) + 3 * fmod.WAIT_SECONDS + 0.5)
         assert (rig.naps > 0) is polled and rig.naps <= 3, (state, phase, rig.naps)
 
@@ -289,10 +292,11 @@ def test_receipts_are_handed_in_one_per_step_and_the_operators_comes_first():
     mine = {"op": "op1", "kind": "scale", "outcome": "accepted", "detail": "d"}
     theirs = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C1"}
     rig.function.receipts = [mine]
-    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, step=lambda env, receipt=None: handed.append(receipt) or {
+    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=lambda env, receipt=None: handed.append(receipt) or {
         "state": "recorded" if receipt else "idle", "text": "x", "phase": "awake", "again": bool(receipt)})
     answer = rig.invoke({"receipt": theirs})
     assert handed == [theirs, mine, None] and answer["steps"] == 3 and "receipts" not in answer and rig.function.receipts == []
+    assert answer["handed"] == {"state": "recorded", "text": "x"}      # what the owner answered for the operator's receipt, which is never held (v .7)
 
 
 def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_container(monkeypatch):
