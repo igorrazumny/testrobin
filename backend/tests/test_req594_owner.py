@@ -623,8 +623,8 @@ def test_a_receipt_handed_in_late_resolves_the_unresolved_cycle_and_one_kept_aft
     run(w)
     assert phase(w) == "unresolved"                      # journalled, no receipt: it may have been sent
     other = dict(got["receipt"], op="another-operation")
-    refused = owner.step(w, receipt=other)               # a receipt is for ITS operation, by id
-    assert refused["state"] == "receipt-unsaved" and refused["receipt"] == other and w.state["open"]["outcome"] == "dispatching"
+    refused = owner.step(w, receipt=other)               # a receipt is for ITS operation, by id: one for no operation the state knows is stale
+    assert refused["state"] == "stale" and "receipt" not in refused and w.state["open"]["outcome"] == "dispatching"
     assert owner.step(w, receipt=got["receipt"])["state"] == "recorded" and phase(w) == "stopping" and w.state["why"] is None
     run(w)
     assert phase(w) == "asleep"
@@ -668,8 +668,9 @@ def test_a_late_acceptance_settles_a_change_of_the_task_count_that_was_recorded_
     receipt for another operation is not this one's."""
     w = unanswered(count)
     receipt = late(w, "accepted")
-    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))
-    assert stray["state"] == "receipt-unsaved" and w.state["open"]["outcome"] == "unknown"
+    version, state = w.version, copy.deepcopy(w.state)
+    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))      # no operation the state knows: stale, never handed in for ever
+    assert stray["state"] == "stale" and "no operation with that id" in stray["text"] and "receipt" not in stray and (w.version, w.state) == (version, state)
     got = owner.step(w, receipt=receipt)
     assert got["state"] == "recorded" and "is in the owner's state" in got["text"] and w.state["open"]["outcome"] == "accepted"
     assert phase(w) == ("stopping" if count == 0 else "starting") and w.state["why"] is None
@@ -677,6 +678,28 @@ def test_a_late_acceptance_settles_a_change_of_the_task_count_that_was_recorded_
     assert owner.step(w, receipt=receipt)["state"] == "recorded" and (w.version, w.state) == (version, state)
     run(w)
     assert phase(w) == ("asleep" if count == 0 else "awake") and w.calls.count(("scale", count)) == 1
+    again = owner.step(w, receipt=receipt)               # after its operation completed, the entry it made holds that answer
+    assert again["state"] == "recorded" and "its operation is closed" in again["text"]
+    assert owner.step(w, receipt=dict(receipt, outcome="refused"))["state"] == "stale"      # and no other answer
+
+
+def test_a_receipt_of_a_change_that_was_never_launched_is_held_by_the_entry_it_made():
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["unsent"]
+    run(w)
+    made = w.state["done"][-1]
+    assert made["what"] == "task count never launched" and phase(w) == "waiting"
+    receipt, version = {"op": made["op"], "kind": "scale", "outcome": "unsent", "detail": "never sent by its caller"}, w.version
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and owner.step(w, receipt=dict(receipt, outcome="accepted"))["state"] == "stale" and w.version == version
+
+
+def test_an_unanswered_change_whose_receipt_was_kept_without_an_answer_is_found_by_reading():
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode, w.save_mode = ["lost-applied"], ["ok", "unknown-kept"]
+    got = owner.step(w)
+    assert got["state"] == "unresolved" and "receipt" not in got and w.state["open"]["outcome"] == "unknown" and phase(w) == "unresolved"
 
 
 @pytest.mark.parametrize("count", [0, 1])
@@ -687,7 +710,9 @@ def test_a_late_refusal_of_an_unanswered_change_halts_as_a_refusal_in_time_does(
     assert got["state"] == "recorded" and phase(w) == "halted" and w.state["open"] is None and w.state["goal"] is None
     assert "refused the task count" in w.state["why"] and w.state["done"][-1]["what"] == "task count refused" and w.state["done"][-1]["op"] == receipt["op"]
     version = w.version
-    assert owner.step(w, receipt=receipt)["state"] == "recorded" and owner.step(w, receipt=dict(receipt, outcome="accepted"))["state"] == "recorded" and w.version == version
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and w.version == version      # the entry that a refusal makes holds it
+    other = owner.step(w, receipt=dict(receipt, outcome="accepted"))                           # closed, and not by an acceptance: stale
+    assert other["state"] == "stale" and "its operation is closed (task count refused)" in other["text"] and w.version == version
     run(w)
     assert phase(w) == "halted" and w.calls.count(("scale", count)) == 1      # closed stays closed, and nothing is sent again by itself
 
@@ -697,8 +722,8 @@ def test_a_receipt_that_says_less_settles_nothing_of_an_unanswered_change(outcom
     w = unanswered(1)
     version, state = w.version, copy.deepcopy(w.state)
     got = owner.step(w, receipt=late(w, outcome))
-    assert got["state"] == "recorded" and (w.version, w.state) == (version, state)      # let go, and never applied
-    assert ("changes nothing: its operation is recorded as unknown" in got["text"]) == (outcome == "unsent")
+    assert got["state"] == ("recorded" if outcome == "unknown" else "stale") and (w.version, w.state) == (version, state)      # never applied
+    assert "its operation is recorded as unknown" in got["text"] and ("changes nothing and is not recorded" in got["text"]) == (outcome == "unsent")
     assert run(w)[1]["state"] == "unresolved" and w.calls.count(("scale", 1)) == 1
 
 
@@ -707,8 +732,8 @@ def test_no_receipt_changes_an_accepted_change_of_the_task_count(outcome):
     w = stopping_world()
     version, state = w.version, copy.deepcopy(w.state)
     got = owner.step(w, receipt=late(w, outcome, "another answer"))
-    assert got["state"] == "recorded" and (w.version, w.state) == (version, state) and state["open"]["outcome"] == "accepted"
-    assert ("changes nothing: its operation is recorded as accepted" in got["text"]) == (outcome != "accepted")
+    assert got["state"] == ("recorded" if outcome == "accepted" else "stale") and (w.version, w.state) == (version, state) and state["open"]["outcome"] == "accepted"
+    assert "its operation is recorded as accepted" in got["text"] and ("receipt" not in got) and got["again"]
 
 
 @pytest.mark.parametrize("saves, said, outcome", [(["unknown-lost"], "recorded", "accepted"), (["unknown-kept"], "recorded", "accepted"), (["conflict"], "recorded", "accepted"),

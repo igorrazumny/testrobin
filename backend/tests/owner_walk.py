@@ -21,7 +21,7 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
  S1 a stop is sent only to the bound task, closed, without work, with the service settled, the name parked, the wait
     over and no back intent waiting (I4, I7, I8, I9)
  S2 no change of the task count while an earlier one has no answer; none again after the service refused one, unless
-    a new back intent came; a start only to a service that is positively empty: no task listed, none running, none
+    a new back intent came (one the owner had not taken when that request was made, also when its refusal came late); a start only to a service that is positively empty: no task listed, none running, none
     pending, none wanted (I3, sections 4a.3 and 4a.4; the adapter's contract, section 12.1)
  S3 a gate command only to a settled service's own task, which the public name reaches; an open only with that
     process's start id (I4, I6)
@@ -150,7 +150,7 @@ class Probe(suite.World):
         if was.get("kind") == "scale" and was.get("outcome") == "unknown" and not (stop.get("id") == was["id"] and stop.get("outcome") == "unknown"):
             self.lost_scale = False                      # its own late answer settled it: accepted, or refused and closed
             if any(d.get("what") == "task count refused" and d.get("op") == was["id"] for d in new.get("done") or []):
-                self.refused_at = self.want["back"]
+                self.refused_at = int(old.get("back_seen") or 0)      # a back intent written while the change had no answer was never taken: it is new
         if new["phase"] == "closing" and old["phase"] == "awake":
             seq = (new.get("cycle") or {}).get("seq")
             if seq in self.begun:
@@ -302,8 +302,8 @@ def invoke(w, held, limit=60):
         got = w.owner.step(w, receipt=held) if held is not None else w.owner.step(w)
         w.step_ended()
         seen.append(got["state"])
-        if got["state"] == "stale":                      # only an observation of a stop that is no longer open is: here its caller still holds it
-            raise Violation(f"S7 an observation its caller holds is answered as stale: {got['text']}")
+        if got["state"] == "stale":                      # said only of what nothing can apply any more: here its caller holds a live one
+            raise Violation(("S7 an observation" if "stop" in (held or {}) else "S10 a receipt of the task count") + f" its caller holds is answered as stale: {got['text']}")
         if held is not None:
             if got["state"] == "recorded":
                 op = w.state.get("open") or {}

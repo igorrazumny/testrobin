@@ -7,8 +7,9 @@ step(env, receipt=None) takes AT MOST one external action and returns {"state", 
 "again" says that the caller should call once more at once (I11); otherwise the next tick, a nudge or `until` decides.
 A result that carries "receipt" hands the caller what this call learned and could not write down: the caller gives it
 back with step(env, receipt=...) until the answer is "recorded". Nothing a call learned is ever dropped. An observation
-of tasks seen while a stop completed ({"stop", "kind": "seen", "tasks"}) has one more final answer, "stale": its stop
-is no longer the open one, nothing can apply it, and its caller lets go of it only with that answer in its own record.
+of tasks seen while a stop completed ({"stop", "kind": "seen", "tasks"}) and a receipt of the task count have one
+more final answer, "stale": nothing can apply it and the state does not hold it (its stop or its operation is no
+longer the open one, or is settled otherwise), and its caller lets go of it only with that answer in its own record.
 
 Every call goes the same way:
 1. A receipt, the caller's or one the owner holds for the name, is handed in before anything else.
@@ -240,6 +241,23 @@ def recorded(state, receipt):
     return any(d.get("op") == receipt["op"] for d in state.get("done") or [])
 
 
+CLOSED_AS = {"accepted": ("started", "asleep", "start not adopted"), "refused": ("task count refused",), "unsent": ("task count never launched",)}
+
+
+def standing(state, receipt):
+    """What the state says of a task-count receipt that with_receipt does not apply (section 4a.1): ("recorded", why)
+    when it holds that very answer already (the operation open with the same outcome, or closed by the entry that
+    outcome makes), else ("stale", why): the operation is settled otherwise, the receipt says less than what is
+    recorded, or no operation with that id is open or among the completed entries kept."""
+    op = state.get("open") or {}
+    if op.get("id") == receipt["op"]:
+        return ("recorded" if op.get("outcome") == receipt["outcome"] else "stale"), f"its operation is recorded as {op.get('outcome')}"
+    closed = [d.get("what") for d in state.get("done") or [] if d.get("op") == receipt["op"]]
+    if not closed:
+        return "stale", "no operation with that id is open or among the completed entries kept"
+    return ("recorded" if closed[-1] in CLOSED_AS.get(receipt["outcome"], ()) else "stale"), f"its operation is closed ({closed[-1]})"
+
+
 def keep(env, version, state, receipt):
     """Write a task-count receipt into the owner's state: save; when that is not confirmed, READ and decide by the
     operation's id (it is there; or write once more with the version read; or it cannot be kept). Never raises.
@@ -373,12 +391,14 @@ def hand_in(env, version, state, receipt, own):
     if "stop" in receipt or receipt.get("kind") == "seen":
         return hand_in_seen(env, version, state, receipt)
     if "op" in receipt:
+        if with_receipt(state, receipt, env.now()) is None:               # nothing of it can be written: which of two things is it (section 4a.1)
+            said, why = standing(state, receipt)
+            if said == "recorded":
+                return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state already: {why}", phase, True)
+            return result("stale", f"the task-count receipt ({receipt['outcome']}) for the operation {receipt['op']} changes nothing and is not recorded: {why}", phase, True)
         why, kept = keep(env, version, state, receipt)
         if why:
             return result("receipt-unsaved", f"the task-count receipt could not be written ({why}); hand it in again", phase, False, receipt=receipt)
-        op = kept.get("open") or {}
-        if op.get("id") == receipt["op"] and op["outcome"] != receipt["outcome"]:      # let go, and never applied (section 4a.1)
-            return result("recorded", f"the task-count receipt ({receipt['outcome']}) changes nothing: its operation is recorded as {op['outcome']}", kept["phase"], True)
         return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state", kept["phase"], True)
     got = env.mover(None, receipt)
     if got.get("receipt") is not None:
