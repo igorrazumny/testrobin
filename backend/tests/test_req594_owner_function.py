@@ -373,6 +373,40 @@ def test_an_events_receipt_comes_first_and_is_never_held_by_the_container():
         rig.invoke({"receipt": dict(SEEN, tasks=[])})      # the owner's own check: an empty list is no observation
 
 
+@pytest.mark.parametrize("late, ends", [("accepted", "awake"), ("refused", "halted")])
+def test_a_start_that_answers_late_is_taken_from_the_world_and_handed_in_by_the_next_invocation(monkeypatch, late, ends):
+    """Trace 22 through the REAL owner, mover, store and world: the start's
+    own answer comes after the world went on. That invocation journals the change as not answered, writes its answer
+    line, and ends the process, because the worker still lives. When the answer has come, the next invocation takes it
+    from the world, writes its recovery line, hands it in first, and the wake goes on; a late refusal halts."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    release, real = threading.Event(), rig.cloud.update_service
+    refusal = cyc.ClientError({"Error": {"Code": "ServiceNotActiveException", "Message": "inactive"}}, "UpdateService")
+
+    def slow(**asked):
+        release.wait(5)
+        if late == "refused":
+            raise refusal
+        return real(**asked)
+    rig.cloud.update_service = slow
+    for module, bounds in ((wmod, {"READ_SECONDS": 0.02, "CHANGE_SECONDS": 0.05, "HTTP_SECONDS": 0.02}),
+                           (fmod, {"STORE_SECONDS": 0.01, "RECEIPT_SECONDS": 0.2, "SETTLE_SECONDS": 0.05, "LAST_SECONDS": 0.05})):
+        for name, value in bounds.items():
+            monkeypatch.setattr(module, name, value)
+    first = rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)      # the change is waited for until only the receipt's path is left
+    op = rig.state()["open"]
+    assert (first["phase"], first["state"], op["outcome"], op["count"]) == ("unresolved", "unresolved", "unknown", 1) and rig.cloud.counts == [0]
+    assert rig.exits == [1] and json.loads(rig.lines[-2])["owner"] == first and "the process is ended" in json.loads(rig.lines[-1])["owner"]
+    release.set()
+    assert rig.world.settle(2) == 0
+    second = rig.invoke()
+    copies = [json.loads(line) for line in rig.lines if '"owner_receipt"' in line]
+    assert len(copies) == 1 and copies[0]["id"] == op["id"] and copies[0]["owner_receipt"]["outcome"] == late and copies[0]["epoch"] == "e1"
+    assert second["phase"] == ends and rig.function.receipts == [] and rig.exits == [1] and "stale" not in second
+    assert rig.cloud.counts == ([0, 1] if late == "accepted" else [0]) and rig.state()["wake"]["served"] == (1 if late == "accepted" else 0)
+
+
 def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_container(monkeypatch):
     cloud, made = Timed(), []
     boto3 = types.SimpleNamespace(client=lambda name, config: made.append((name, config)) or cloud)
