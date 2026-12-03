@@ -98,8 +98,9 @@ def test_the_reserve_is_the_sum_of_the_named_bounds_and_no_step_is_begun_below_i
     assert fmod.STORE_SECONDS == fmod.CONNECT_SECONDS + fmod.SOCKET_SECONDS and fmod.RECEIPT_SECONDS == 3 * fmod.STORE_SECONDS + fmod.LOG_SECONDS
     assert need == fmod.STORE_SECONDS + 6 * r + 2 * fmod.STORE_SECONDS + 2 * r + max(c, r + h) + fmod.RECEIPT_SECONDS
     rig = Rig()
-    reads = rig.cloud.table.reads
+    reads, rig.world.cached = rig.cloud.table.reads, "the credential of the invocation before"
     answer = rig.invoke(budget=need - 0.5)
+    assert rig.world.cached is None                  # a new invocation reads the credential anew
     assert answer["steps"] == 0 and "time is used up" in answer["ended"] and rig.cloud.table.reads == reads
     assert rig.invoke(budget=need)["steps"] == 1 and rig.world.reserve == fmod.RECEIPT_SECONDS and json.loads(rig.lines[-1])["owner"]["phase"] == "awake"
 
@@ -141,6 +142,25 @@ def test_a_snapshot_refused_once_is_taken_again_within_seconds_in_a_transition_a
     began = rig.cloud.clock
     assert rig.invoke()["phase"] == "awake" and seen == [began] and rig.cloud.clock - began <= 180      # it cost one wait of 2 s, not a tick
     rig.cloud.describe_services, naps = real, rig.naps
+    table, failing = rig.cloud.table.get_item, []     # and a state item that cannot be read: polled by the last phase THIS invocation read
+    rig.cloud.intent = {"wake_pending": 1, "seq": 2, "op": base.op("sleep", seq=2, at=rig.cloud.clock)}
+
+    def unread(**asked):
+        if rig.state()["phase"] == "parking" and not failing:
+            failing.append(1)
+            raise base.ClientError({"Error": {"Code": "InternalServerError", "Message": "no"}}, "GetItem")
+        return table(**asked)
+    rig.cloud.table.get_item = unread
+    assert rig.invoke()["phase"] == "waiting" and failing == [1]
+    rig.cloud.table.get_item = lambda **asked: (_ for _ in ()).throw(base.ClientError({"Error": {"Code": "InternalServerError", "Message": "no"}}, "GetItem"))
+    naps, answer = rig.naps, rig.invoke()
+    assert (answer["state"], answer["phase"], answer["steps"]) == ("stopped", None, 1) and rig.naps == naps      # nothing read in THIS invocation: not polled
+    rig.cloud.table.get_item = table
+    rig.cloud.clock = rig.state()["deadline"] + 1
+    assert rig.invoke()["phase"] == "asleep"
+    rig.cloud.intent["wake_pending"] = 2
+    assert rig.invoke()["phase"] == "awake"
+    naps = rig.naps
     rig.cloud.spoil = 1
     answer = rig.invoke()
     assert (answer["state"], answer["phase"], answer["steps"]) == ("stopped", "awake", 1) and rig.naps == naps and "counts 2 running" in answer["text"]
@@ -197,7 +217,7 @@ def test_a_new_container_knows_nothing_and_the_operator_hands_the_logged_receipt
     assert fresh.invoke({"receipt": logged})["state"] == "idle"       # handing it in once more changes nothing
     reads = fresh.cloud.table.reads
     for bad in ({"op": "x"}, {"claim": "", "outcome": "accepted", "detail": None}, {"op": "x", "kind": "gate", "outcome": "accepted", "detail": 1}, "receipt", None,
-                {"claim": "c", "outcome": "done", "detail": None}, dict(logged, extra=1)):
+                {"claim": "c", "outcome": "done", "detail": None}, dict(logged, extra=1), dict(logged, op=""), dict(logged, outcome="done")):
         with pytest.raises(ValueError, match="neither a task-count receipt"):
             fresh.invoke({"receipt": bad})
     assert fresh.cloud.table.reads == reads and fresh.function.receipts == []
@@ -262,6 +282,17 @@ def test_steps_asked_at_once_are_capped_and_a_pending_result_outside_a_transitio
         rig.naps, rig.function.owner = 0, types.SimpleNamespace(PHASES=owner.PHASES, step=lambda env, receipt=None, s=state, p=phase: {"state": s, "text": "x", "phase": p, "again": False})
         rig.invoke(budget=fmod.step_reserve(wmod) + 3 * fmod.WAIT_SECONDS + 0.5)
         assert (rig.naps > 0) is polled and rig.naps <= 3, (state, phase, rig.naps)
+
+
+def test_receipts_are_handed_in_one_per_step_and_the_operators_comes_first():
+    rig, handed = Rig(), []
+    mine = {"op": "op1", "kind": "scale", "outcome": "accepted", "detail": "d"}
+    theirs = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C1"}
+    rig.function.receipts = [mine]
+    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, step=lambda env, receipt=None: handed.append(receipt) or {
+        "state": "recorded" if receipt else "idle", "text": "x", "phase": "awake", "again": bool(receipt)})
+    answer = rig.invoke({"receipt": theirs})
+    assert handed == [theirs, mine, None] and answer["steps"] == 3 and "receipts" not in answer and rig.function.receipts == []
 
 
 def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_container(monkeypatch):
