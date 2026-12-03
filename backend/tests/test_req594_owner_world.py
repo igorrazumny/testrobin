@@ -582,6 +582,39 @@ def test_reads_left_behind_are_bounded_in_number(cloud, monkeypatch):
     assert world.service([TASK], RECORD)["task"] == TASK and world.idle == []
 
 
+def test_the_one_deadline_of_a_wait_is_fixed_before_its_worker_is_started(monkeypatch):
+    """Starting the worker is inside the wait, not before it. With 0.04 s spent on the start
+    and 0.05 s allowed, what is waited for afterwards is the 0.01 s that is left, once; and a start that used the whole
+    time up leaves nothing to wait for."""
+    clock, joins = [10.0], []
+
+    class Worker:
+        cost = 0.04
+
+        def __init__(self, **made):
+            pass
+
+        def start(self):
+            clock[0] += self.cost
+
+        def join(self, seconds):
+            joins.append(seconds)
+            clock[0] += seconds
+
+        def is_alive(self):
+            return True
+    monkeypatch.setattr(wmod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(wmod.threading, "Thread", Worker)
+    behind = []
+    with pytest.raises(wmod.Late, match="no answer within 0.05 s"):
+        wmod.within(0.05, lambda: None, behind)
+    assert len(joins) == 1 and joins[0] == pytest.approx(0.01) and clock[0] == pytest.approx(10.05) and len(behind) == 1
+    Worker.cost = 0.2
+    with pytest.raises(wmod.Late):
+        wmod.within(0.05, lambda: None, behind)
+    assert joins[1:] == [0.0] and len(behind) == 2
+
+
 # --- what is wanted ---------------------------------------------------------------------------------------------------
 
 def typed(value):

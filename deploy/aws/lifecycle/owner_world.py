@@ -102,7 +102,8 @@ class Left:
 
 
 def within(seconds, call, behind=None, receipt=None):
-    """call()'s answer, waited for at most `seconds` on this thread's own clock, once. A call that has not returned by
+    """call()'s answer, waited for until ONE deadline on this thread's own clock: `seconds` from now, fixed BEFORE the
+    worker is started, so that starting it is inside the wait, and renewed by nothing. A call that has not returned by
     then stays in its daemon thread and Late is raised; `behind`, when given, then gets it as a Left (with `receipt`).
     An exception of the call is raised here as it was."""
     box = {}
@@ -112,9 +113,10 @@ def within(seconds, call, behind=None, receipt=None):
             box["answer"] = call()
         except BaseException as failed:  # noqa: BLE001 - handed to the waiting thread, which raises it
             box["failure"] = failed
+    end = time.monotonic() + seconds
     thread = threading.Thread(target=work, name="owner-world", daemon=True)
     thread.start()
-    thread.join(seconds)
+    thread.join(max(0.0, end - time.monotonic()))        # only what is left of the wait once the worker runs
     if thread.is_alive():
         if behind is not None:
             behind.append(Left(thread, box, receipt))
