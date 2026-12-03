@@ -397,6 +397,44 @@ def test_a_service_that_is_not_empty_is_never_started_on(cloud_asleep):
     assert said[0] == "latched" and set(said[1:]) == {"stopped"} and cloud.counts == [0] and cloud.commands[-1][0] == "closed"
 
 
+def test_tasks_listed_while_a_stop_completes_each_owe_their_stopped_reading_through_the_world():
+    """The owner's trace 27, through the REAL owner, mover, store and
+    world: after an accepted stop the bound task has stopped and two replacement tasks are listed at once. The world
+    names no single task and still gives both identities; the owner remembers both in that step; they leave the list
+    while ECS is still taking them down, and asleep is not written until each reads STOPPED. Then the app is brought
+    up again with no visitor. (The probe expected "pending" of the step that sees the two; it now records them and
+    says "progress". Its last assertion, that asleep is not written, is the requirement.)"""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    state, _ = steps(cloud, world, lambda s: s["phase"] == "stopping")
+    assert (state["open"]["count"], state["open"]["outcome"]) == (0, "accepted") and cloud.status[TASKS.format(1)] == "STOPPED"
+    extras = [TASKS.format(8), TASKS.format(9)]
+    cloud.wanted = list(extras)
+    for n, arn in zip((8, 9), extras):
+        cloud.status[arn], cloud.cards[arn], cloud.starts[arn] = "RUNNING", (f"eni-{n:016d}", f"18.117.5.{n}"), f"s{n}"
+    snap = world.step()
+    snap.load()
+    snap = snap.service()
+    assert snap["task"] is None and snap["listed"] == extras and snap["running"] == 2 and snap["stopped"] == [TASKS.format(1)]
+    got = owner.step(world.step())
+    seen = cloud.table.value(store.OWNER)
+    assert got["state"] == "progress" and seen["affected"] == extras and seen["phase"] == "stopping"
+    cloud.wanted = []
+    for arn in extras:
+        cloud.status[arn] = "DEPROVISIONING"             # gone from the list, not counted as running, and not stopped yet
+    for _ in range(3):
+        assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[0]] = "STOPPED"
+    assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[1]] = "STOPPED"
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"]["kind"] == "recover" and asleep["done"][-1]["also_stopped"] == extras and asleep["affected"] == []
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and cloud.running() == [TASKS.format(2)]
+    assert state["task"] == TASKS.format(2) and state["goal"] is None and state["wake"] == {"pending": 0, "served": 0} and cloud.gate["admission"] == "open"
+
+
 @pytest.fixture
 def cloud_asleep():
     cloud, world = living()

@@ -13,12 +13,14 @@ Every call goes the same way:
 2. The producer's pending-wake number is copied (section 5 of the contract).
 3. A change of the task count that is unanswered, or journalled without its receipt, stops everything else: only its
    own answer settles it (I3). No count that reads as asked does, and no opposite change is sent.
-4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4).
+4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4). The
+   reading names every task the service lists as wanted running; one that does not is no reading, in every phase.
 5. An accepted change of the task count is finished: asleep needs the bound task and every task seen during the stop
    read as STOPPED and no task running, none pending, desired 0; a start needs exactly one running task of the
    service's selected definition. Wherever the owner is about a task (here, on the way back with a task there, and in
    every task phase) the service must want exactly one: another count stops the call (wants_one). A task is started
-   only when the service is positively empty (empty): no single task is not no task.
+   only when the service is positively empty (empty): no task LISTED, none running, none pending, none wanted. No
+   single task is not no task, and neither is a task that is listed while the counts still read 0.
 6. A new back intent is taken before any further effect of a sleep (I9): no stop is sent after it.
 7. The phase: the bound task is compared (ARN, definition and address) before every effect, the gate's included.
    No task while the service wants one is the gap of a replacement: it is waited for, never an end state. A task that
@@ -131,10 +133,11 @@ def wants_one(snap, where):
 
 
 def empty(snap):
-    """Whether the service is positively empty: no task, none running, none pending, none wanted. "Not exactly one
-    task" is never "no task": two running tasks, or one that is pending, also read as no single task. A start is sent
-    only on this, and asleep rests on it (the adapter's contract, sections 4 and 12)."""
-    return snap["task"] is None and not snap["running"] and not snap["pending"] and snap["desired"] == 0
+    """Whether the service is positively empty: no task listed, none running, none pending, none wanted. "Not exactly
+    one task" is never "no task": two running tasks, or one that is pending, also read as no single task, and a task
+    that is listed while every count still reads 0 is a task. A start is sent only on this, and asleep rests on it
+    (the adapter's contract, sections 4 and 12; the owner's, section 4a.3). Its callers have a validated `listed`."""
+    return snap["task"] is None and not snap["listed"] and not snap["running"] and not snap["pending"] and snap["desired"] == 0
 
 
 def acceptable(snap):
@@ -351,12 +354,13 @@ def step(env, receipt=None):
             return result("unresolved", why, phase)
         # 4. one fresh reading of the service; without it nothing below is done
         snap, now = env.service(), env.now()
+        listed = snap.get("listed")
+        if not isinstance(listed, list) or not all(isinstance(arn, str) and arn for arn in listed):
+            raise Unreadable("the service's reading does not say which tasks it lists; nothing is done")       # never taken for "none"
         # 5. an accepted change of the task count is finished
         if op and op["kind"] == "scale":
             if op["count"] == 0:
-                affected, listed = list(state.get("affected") or []), snap.get("listed")
-                if not isinstance(listed, list) or not all(isinstance(arn, str) and arn for arn in listed):
-                    raise Unreadable("the service's reading does not say which tasks it lists; nothing is done")       # never taken for "none"
+                affected = list(state.get("affected") or [])
                 seen = [arn for arn in dict.fromkeys(listed) if arn != state.get("task") and arn not in affected]
                 if seen:                                # EVERY listed task, also when several are listed and no single one is named (4a.6)
                     return write(env, version, dict(state, affected=affected + seen), "progress",
@@ -407,7 +411,7 @@ def step(env, receipt=None):
         if phase == "asleep":
             if not empty(snap):
                 raise Unreadable(f"asleep, and the service is not empty (desired {snap['desired']}, running {snap['running']}, pending {snap['pending']}, "
-                                 f"task {snap['task']}): somebody else changed it; nothing is done")
+                                 f"{len(listed)} listed, task {snap['task']}): somebody else changed it; nothing is done")
             if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
                 kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
                 new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq"), since=goal.get("since") or now),

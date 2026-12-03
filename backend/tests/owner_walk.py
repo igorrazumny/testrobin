@@ -7,38 +7,45 @@ is missing. On 2026-12-02 two clean fault runs had left three such gaps; this wa
 them in seconds (the third needs somebody else changing the task count, which the walk does not do).
 
 What it does: from a seed it draws a sequence of events (operators' sleep and back intents, visitors' wakes, a
-replaced task, a task gone, a pending task and a second running task (each also while no task is wanted), another
-selected definition, work starting and ending, the clock, lost
+replaced task, a task gone, a pending task, a second running task and a task that is listed while no count shows it
+(each also while no task is wanted), another selected definition, work starting and ending, the clock, lost
 gate answers, every answer the task count and the store can give, the mover's result labels with and without a
 receipt) and, between them, invokes the owner as its caller must: again while it says so, a receipt handed in before
-anything else and again until it is recorded. Then the world goes quiet and the owner is given time to come to rest.
+anything else and again until it is recorded. Every other stop takes its time, as a stop at ECS does: the task runs
+on until the event that completes the stop, or until the quiet end; so the walk spends time where a stop drains and
+other tasks can be listed beside it. Then the world goes quiet and the owner is given time to come to rest.
 
 What it checks, by the contract (the step 6 owner design), at the moment it happens:
  S1 a stop is sent only to the bound task, closed, without work, with the service settled, the name parked, the wait
     over and no back intent waiting (I4, I7, I8, I9)
  S2 no change of the task count while an earlier one has no answer; none again after the service refused one, unless
-    a new back intent came; a start only to a service that is positively empty: no task, none running, none pending,
-    none wanted (I3, section 4a.4; the adapter's contract, section 12.1)
+    a new back intent came; a start only to a service that is positively empty: no task listed, none running, none
+    pending, none wanted (I3, sections 4a.3 and 4a.4; the adapter's contract, section 12.1)
  S3 a gate command only to a settled service's own task, which the public name reaches; an open only with that
     process's start id (I4, I6)
  S4 gate commands are numbered upwards, and never a third: at most one unconfirmed command, plus the ONE of the
     other kind that supersedes it (I3)
  S5 no external action after a write of the same call that was not confirmed (I3, trace 12)
  S6 awake is written, after a gate's confirmation, only when the bound task is the one there, open and reachable (I6)
- S7 asleep is written, after a stop, only when no task runs or is wanted and every task of the stop reads as stopped
+ S7 asleep is written, after a stop, only when no task runs, is listed or is wanted and every task of the stop reads
+    as stopped: the bound one, and every task that one of the owner's readings listed while the accepted stop
+    completed. The walk keeps its OWN record of those (section 4a.6): the owner's `affected` is not its source, because
+    a task the owner forgot is exactly what this rule must find. A reading taken in a step whose write was not
+    confirmed is the one exception, as the contract's limit says: the next reading decides
  S8 the wake's numbers never go back; S9 a sleep intent begins at most once (section 5)
  L  at rest, with the world quiet, the owner is awake or asleep with nothing owed, or blocked for a stated reason
     (an unanswered change of the task count, or halted)
 
 Its limits, said plainly: the name's mover is the suite's script of result labels, not the real mover (the suite's
-two real-mover cases stay); nobody else changes the task count; a replaced task reads as STOPPED a little later, as
-ECS shows it, which the suite's World does not do by itself. A clean walk is a search that found nothing, not a proof.
+two real-mover cases stay); nobody else changes the task count; a replaced task, and a task of the crowd that goes,
+reads as STOPPED a little later, as ECS shows it, which the suite's World does not do by itself. A clean walk is a
+search that found nothing, not a proof.
 
 Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-seven planted defects, so that a walk that finds nothing means something.
+eight planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -59,7 +66,7 @@ def load_suite():
 suite = load_suite()
 RECEIPT = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C0009"}
 QUIET_INVOCATIONS = 40
-EVENTS = [("sleep", 5), ("wake", 4), ("back", 2), ("replace", 4), ("vanish", 1), ("pending", 2), ("crowd", 1), ("selected", 1), ("work", 3), ("work-ends", 3),
+EVENTS = [("sleep", 5), ("wake", 4), ("back", 2), ("replace", 4), ("vanish", 1), ("pending", 2), ("crowd", 2), ("listed-only", 1), ("selected", 1), ("work", 3), ("work-ends", 3),
           ("clock", 8), ("gate-lost", 4), ("scale-says", 4), ("save-says", 4), ("mover-says", 4), ("service-fails", 1), ("stop-completes", 4), ("db", 1)]
 
 
@@ -76,6 +83,22 @@ class Probe(suite.World):
         self.bad_save, self.parked_at, self.sent, self.lost_scale, self.begun, self.dying = False, None, {}, False, set(), []
         self.refused_at = None                           # the back number when the service last refused a change of the count
         self.holding = None                              # the receipt the caller holds, as invoke() last left it (for the display)
+        self.crowd_stops, self.lag_made, self.stops = False, 0, 0      # a task of the crowd that goes reads as STOPPED a little later, like a replaced one
+        self.owed, self.glimpsed = [], []                # S7's own record: the tasks listed while an accepted stop completes; this step's reading
+
+    def service(self):
+        snap = super().service()
+        op = self.state.get("open") or {}
+        if op.get("kind") == "scale" and op.get("count") == 0 and op.get("outcome") == "accepted":
+            self.glimpsed = [arn for arn in snap["listed"] if arn != self.state.get("task") and arn not in self.owed]
+        return snap
+
+    def step_ended(self):
+        """What this step's reading listed while an accepted stop completes is owed its STOPPED reading from here on,
+        whatever the owner wrote of it; unless a write of the step was not confirmed (the contract's limit)."""
+        if not self.bad_save:
+            self.owed += self.glimpsed
+        self.glimpsed = []
 
     def replace(self):
         if self.task is not None:
@@ -111,10 +134,13 @@ class Probe(suite.World):
                 raise Violation(f"S6 awake is written from {old['phase']}: the bound task there {bool(t and new.get('task') == t['arn'])}, "
                                 f"its gate closed {self.app['closed']}, the name {self.name}, the load balancer's route {self.alb}")
         if new["phase"] == "asleep" and old["phase"] == "stopping":
-            need = ([old["task"]] if old.get("task") else []) + list(old.get("affected") or [])
-            if t is not None or self.desired != 0 or self.pending or self.crowd or any(arn not in self.stopped for arn in need):
-                raise Violation(f"S7 asleep is written: a task there {t is not None}, desired {self.desired}, pending {self.pending}, "
-                                f"not read as stopped {[arn[-4:] for arn in need if arn not in self.stopped]}")
+            need = ([old["task"]] if old.get("task") else []) + self.owed + self.glimpsed      # the walk's own record, not the owner's
+            if t is not None or self.desired != 0 or self.pending or self.crowd or self.lagging or any(arn not in self.stopped for arn in need):
+                raise Violation(f"S7 asleep is written: a task there {t is not None}, desired {self.desired}, pending {self.pending}, listed beside it "
+                                f"{self.crowd + len(self.lagging)}, not read as stopped {[arn[-4:] for arn in need if arn not in self.stopped]}")
+        stop = new.get("open") or {}
+        if not (stop.get("kind") == "scale" and stop.get("count") == 0):
+            self.owed = []                               # no stop is open: nothing is owed to it
         if new["phase"] == "closing" and old["phase"] == "awake":
             seq = (new.get("cycle") or {}).get("seq")
             if seq in self.begun:
@@ -128,7 +154,7 @@ class Probe(suite.World):
     def gate(self, command):
         self.external("a gate command")
         t = self.task
-        if t is None or self.pending or self.crowd or self.selected != t["definition"] or self.desired != 1 or command["task"] != t["arn"]:
+        if t is None or self.pending or self.crowd or self.lagging or self.selected != t["definition"] or self.desired != 1 or command["task"] != t["arn"]:
             raise Violation(f"S3 a gate command ({command['admission']}) while the service is not settled on that task (pending {self.pending}, "
                             f"desired {self.desired}, its task {'none' if t is None else 'another' if command['task'] != t['arn'] else 'the same'})")
         if not (self.alb or self.name == ("live", t["address"])):
@@ -165,15 +191,19 @@ class Probe(suite.World):
                 else:
                     wrong += [text for bad, text in ((self.state.get("task") != t["arn"], "the task is not the bound one"), (not self.app["closed"], "its gate is open"),
                                                     (any(self.app["work"].values()), "it has work"),
-                                                    (self.pending or self.crowd or self.selected != t["definition"] or self.desired != 1, "the service is not settled")) if bad]
+                                                    (self.pending or self.crowd or self.lagging or self.selected != t["definition"] or self.desired != 1, "the service is not settled")) if bad]
                 wrong += [text for bad, text in ((self.name != ("parked", None), "the name is not parked"),
                                                 (self.parked_at is None or self.clock < self.parked_at + self.owner.WAIT_SECONDS, "the wait is not over"),
                                                 (self.want["back"] > int(self.state.get("back_seen") or 0), "a back intent is waiting")) if bad]
                 if wrong:
                     raise Violation("S1 a stop is sent: " + ", ".join(wrong))
-            elif t is not None or self.desired != 0 or self.pending or self.crowd:
+            elif t is not None or self.desired != 0 or self.pending or self.crowd or self.lagging:
                 raise Violation(f"S2 a start is sent to a service that is not empty: a task {'running' if t else 'absent'}, desired {self.desired}, "
-                                f"pending {self.pending}, other running tasks {self.crowd}")
+                                f"pending {self.pending}, other running tasks {self.crowd}, listed and not counted {len(self.lagging)}")
+        if count == 0 and not self.scale_mode:
+            self.stops += 1
+            if self.stops % 2 == 1:                      # every other stop, the first one first, takes its time: accepted, and the task runs on
+                self.scale_mode.append("slow")
         got = super().scale(count)
         if got[0] == "unknown":
             self.lost_scale = True
@@ -207,7 +237,12 @@ def event(rng, w):
     elif kind == "pending":                              # also while no task is wanted: a task that was starting when the stop came
         w.pending = 1 - w.pending
     elif kind == "crowd":                                # more than one running task for a moment: then there is no single task
+        w.dying += w.others                              # one that goes is gone from the list, and reads as STOPPED a little later
         w.crowd = 0 if w.crowd else (1 if w.task is not None else 2)
+    elif kind == "listed-only":                          # a task the service lists while no count shows it yet; it goes the same way
+        w.dying += w.lagging
+        w.lag_made += 0 if w.lagging else 1
+        w.lagging = [] if w.lagging else [suite.ARN.format(800 + w.lag_made)]
     elif kind == "selected":
         w.selected = "testrobin:67" if w.selected == "testrobin:66" else "testrobin:66"
     elif kind == "work":
@@ -248,6 +283,7 @@ def invoke(w, held, limit=60):
     for _ in range(limit):
         w.bad_save = False
         got = w.owner.step(w, receipt=held) if held is not None else w.owner.step(w)
+        w.step_ended()
         seen.append(got["state"])
         if held is not None:
             if got["state"] == "recorded":
@@ -267,7 +303,8 @@ def invoke(w, held, limit=60):
 def rest(w, held, note=None):
     """The world goes quiet and time passes: where the owner comes to rest, or a Violation naming what is owed."""
     w.gate_mode, w.scale_mode, w.save_mode, w.mover_script = [], [], [], []
-    w.service_fails, w.pending, w.crowd, w.selected, w.db_ready = 0, 0, 0, "testrobin:66", True
+    w.dying += w.others + w.lagging                      # what goes now reads as STOPPED a little later
+    w.service_fails, w.pending, w.crowd, w.lagging, w.selected, w.db_ready = 0, 0, 0, [], "testrobin:66", True
     w.app["work"]["run_tasks"] = 0
     for _ in range(QUIET_INVOCATIONS):
         if w.task is None and w.desired == 1:
@@ -333,6 +370,7 @@ def replay(seed, owner=None, out=print):
         s, t, op = w.state, w.task, w.state.get("open")
         doing = op and (op["kind"], op.get("outcome") or [c["seq"] for c in op["commands"]])
         out(f"{text[:58]:<58} | phase {s['phase']:<10} task {t['arn'][-2:] if t else '--'} bound {str(s.get('task'))[-2:]} desired {w.desired} pending {w.pending} crowd {w.crowd} "
+            f"listed-only {len(w.lagging)} owed {[a[-2:] for a in w.owed]} "
             f"closed {int(w.app['closed'])} name {w.name[0]} alb {int(w.alb)} open {doing} goal {s.get('goal')} affected {[a[-2:] for a in s.get('affected') or []]} "
             f"stopped {[a[-2:] for a in w.stopped]} wanted {w.want} holding {held is not None}")
     end, _ = one(seed, owner, show)

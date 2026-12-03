@@ -46,7 +46,8 @@ class World:
         self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
         self.name_rev, self.journal_version = 8, 20     # what the name's done rests on, as the mover gives it
         self.others, self.unadoptable = [], None         # running tasks beside the one, by ARN (then there is no single task); the adapter's reason against a definition
-        self.crowd_stops = True                         # a task of the crowd that goes reads as STOPPED; False: ECS no longer shows it at all
+        self.crowd_stops, self.crowd_made = True, 0     # a task of the crowd that goes reads as STOPPED; False: ECS does not show it as stopped (yet)
+        self.lagging, self.draining = [], 0             # tasks that are listed while no count shows them yet; tasks that still run and are no longer listed
 
     @property
     def crowd(self):
@@ -54,8 +55,12 @@ class World:
 
     @crowd.setter
     def crowd(self, count):
-        """`count` running tasks beside the one, each with its own ARN; those that go read as STOPPED, or are just gone."""
-        gone, self.others = self.others[count:], self.others[:count] + [ARN.format(900 + n) for n in range(len(self.others), count)]
+        """`count` running tasks beside the one, each with an ARN of its own that is never used again (ECS never uses
+        one twice); those that go read as STOPPED, or are just gone."""
+        gone, self.others = self.others[count:], self.others[:count]
+        while len(self.others) < count:
+            self.crowd_made += 1
+            self.others.append(ARN.format(900 + self.crowd_made))
         if self.crowd_stops:
             self.stopped += [arn for arn in gone if arn not in self.stopped]
 
@@ -90,9 +95,9 @@ class World:
         if self.service_fails:
             self.service_fails -= 1
             raise owner.Unreadable("ECS did not answer")
-        t = None if self.crowd else self.task           # as the adapter gives it: a task only when exactly one runs
-        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd,
-                "listed": ([self.task["arn"]] if self.task else []) + list(self.others),
+        t = None if self.crowd or self.lagging else self.task      # as the adapter gives it: a task only when it is the one task listed, and runs
+        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd + self.draining,
+                "listed": ([self.task["arn"]] if self.task else []) + list(self.others) + list(self.lagging),
                 "pending": self.pending, "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start,
                 "restartable": self.restartable, "unadoptable": self.unadoptable, "stopped": list(self.stopped)}
 
@@ -861,6 +866,111 @@ def test_every_task_seen_during_an_accepted_stop_must_read_as_stopped():
     assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [replacement] and isinstance(w.state["goal"]["since"], float)
 
 
+def stopping_world():
+    """An accepted stop that has not completed: the bound task still runs, and is the one task listed."""
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["slow"]
+    run(w)
+    assert phase(w) == "stopping" and w.state["open"]["outcome"] == "accepted" and w.service()["listed"] == [w.state["task"]]
+    return w
+
+
+def test_two_tasks_listed_at_once_during_an_accepted_stop_are_both_remembered_and_each_owes_its_stopped_reading():
+    """The bound task has stopped and two replacements are listed at once, so
+    that no single task can be named. Both are remembered in the step that sees them, in ONE write and before anything
+    else; they leave the list before they read as stopped, and asleep is not written until each of them does; then
+    the app is brought up again, with no visitor."""
+    w = stopping_world()
+    bound = w.state["task"]
+    w.stop_task()
+    w.crowd_stops = False                                # a task that leaves the list is not yet shown as stopped
+    w.crowd = 2
+    first, second = w.others
+    version, calls = w.version, list(w.calls)
+    got = owner.step(w)
+    assert (got["state"], got["again"], w.version, w.state["affected"], w.calls) == ("progress", True, version + 1, [first, second], calls)
+    assert w.service()["task"] is None and phase(w) == "stopping"      # no single task was ever named
+    assert run(w)[1]["state"] == "pending" and w.version == version + 1      # nothing new is listed: nothing is written again
+    w.crowd = 0
+    for _ in range(3):
+        assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"      # gone from the list is not stopped
+    w.stopped.append(first)
+    assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"          # one of the two is not both
+    w.stopped.append(second)
+    owner.step(w)
+    assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [first, second] and w.state["affected"] == []
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and w.state["task"] == w.task["arn"] != bound
+
+
+def test_only_what_is_new_in_the_listing_is_written_and_the_bound_task_is_never_among_the_affected():
+    w = stopping_world()                                 # the bound task still runs and is listed: that is no replacement
+    version = w.version
+    assert run(w)[1]["state"] == "pending" and w.version == version and not w.state.get("affected")
+    w.crowd = 1                                          # another task beside it
+    owner.step(w)
+    assert w.state["affected"] == w.others and w.version == version + 1
+    w.crowd = 2                                          # and one more: only the new one is added
+    real = w.service
+    w.service = lambda: dict(real(), listed=real()["listed"] * 2)      # a list that names a task twice names it once
+    owner.step(w)
+    assert w.state["affected"] == w.others and len(set(w.others)) == 2 and w.version == version + 2
+    assert run(w)[1]["state"] == "pending" and w.version == version + 2 and w.state["task"] not in w.state["affected"]
+
+
+@pytest.mark.parametrize("listed", ["absent", None, "arn", ("arn",), [None], [""], [7], {"arn": 1}])
+@pytest.mark.parametrize("at", ["awake", "stopping", "asleep"])
+def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading(listed, at):
+    """Trace 28: a missing or malformed list is never taken for an empty one, in any phase. With a sleep wanted while
+    awake, a stop completing, and a start wanted while asleep: the call stops, and nothing is written or sent."""
+    w = {"awake": World, "stopping": stopping_world, "asleep": asleep_world}[at]()
+    w.want.update({"awake": {"sleep": w.want["sleep"] + 1}, "stopping": {}, "asleep": {"back": 1}}[at])
+    if at == "stopping":
+        w.stop_task()                                    # with an empty list this reading would complete the stop
+    real = w.service
+
+    def spoiled():
+        snap = real()
+        snap.pop("listed") if listed == "absent" else snap.update(listed=listed)
+        return snap
+    w.service = spoiled
+    version, state, calls = w.version, copy.deepcopy(w.state), list(w.calls)
+    for _ in range(2):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "does not say which tasks it lists" in got["text"] and (w.version, w.state, w.calls) == (version, state, calls)
+    w.service = real
+    run(w)
+    assert w.version > version and phase(w) != state["phase"]
+
+
+@pytest.mark.parametrize("mode, kept, said", [("conflict", False, "conflict"), ("unknown-lost", False, "store-unknown"), ("raise", False, "stopped"), ("unknown-kept", True, "store-unknown")])
+def test_a_recording_write_that_is_not_kept_is_made_again_while_the_tasks_are_listed(mode, kept, said):
+    """Trace 29: nothing else is done in the step whose recording write was not kept; the next call reads again."""
+    w = stopping_world()
+    w.stop_task()
+    w.crowd_stops = False
+    w.crowd = 2
+    w.save_mode, calls = [mode], list(w.calls)
+    assert owner.step(w)["state"] == said and (w.state.get("affected") or []) == (w.others if kept else []) and w.calls == calls
+    owner.step(w)
+    assert w.state["affected"] == w.others and phase(w) == "stopping" and w.calls == calls
+
+
+def test_the_limit_of_a_recording_write_that_is_not_kept_is_what_the_contract_says_it_is():
+    """Section 10's limit, shown and not hidden: the two tasks leave the list before a write that records them is kept.
+    The owner does not know them: the stop completes on the bound task and the service's counts, with no recovery."""
+    w = stopping_world()
+    w.stop_task()
+    w.crowd_stops = False
+    w.crowd = 2
+    w.save_mode = ["conflict"]
+    assert owner.step(w)["state"] == "conflict" and not w.state.get("affected")
+    w.crowd = 0
+    run(w)
+    assert phase(w) == "asleep" and w.state["goal"] is None and w.state["done"][-1]["also_stopped"] == [] and ("scale", 1) not in w.calls
+
+
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
     """Regression case."""
     w = World()
@@ -1119,24 +1229,30 @@ def asleep_world():
     return w
 
 
-@pytest.mark.parametrize("shape", ["two running tasks", "one pending task"])
+SHAPES = {"two running tasks": (2, 0, [], 0), "one pending task": (0, 1, [], 0), "one task listed while every count reads 0": (0, 0, [ARN.format(800)], 0),
+          "one task that still runs and is no longer listed": (0, 0, [], 1)}
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("asked", ["wake", "back"])
 def test_a_start_is_sent_only_to_a_service_that_is_positively_empty(shape, asked):
     """The adapter's contract, section 12.1, from two offline probes of 2026-12-02: no single task is not
-    no task. With two running tasks, or one that is pending, at desired 0, nothing is started and nothing is written,
-    from asleep and on the way back alike; once the service is empty the start goes out, once."""
+    no task. With two running tasks, or one that is pending, or one that is only listed yet (the owner's contract v .9:
+    "no task" is said of the list), or one that ECS is stopping and still counts as running, at desired 0, nothing is
+    started and nothing is written, from asleep and on the way back alike; once the service is empty the start goes
+    out, once."""
     w = asleep_world()
     if asked == "back":                                  # the way back from a phase that is not asleep, with no task and none wanted
         w.state.update(phase="halted", why="a refusal")
         w.alb = True
     w.want[asked] = 1
-    w.crowd, w.pending = (2, 0) if shape == "two running tasks" else (0, 1)
+    w.crowd, w.pending, w.lagging, w.draining = SHAPES[shape]
     run(w)                                               # a wake is latched first; then the call stops
     version, state = w.version, copy.deepcopy(w.state)
     got = run(w)[1]
     assert got["state"] == "stopped" and ("not empty" in got["text"] or "shows desired 0" in got["text"])
     assert ("scale", 1) not in w.calls and (w.version, w.state) == (version, state)
-    w.crowd, w.pending = 0, 0
+    w.crowd, w.pending, w.lagging, w.draining = 0, 0, [], 0
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and not w.app["closed"]
 
