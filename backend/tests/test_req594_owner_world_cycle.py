@@ -328,6 +328,7 @@ def steps(cloud, world, until, most=60, before=None):
         if before:
             before(cloud.table.value(store.OWNER))
         got = owner.step(world.step(), receipt=held)
+        assert got["state"] != "stale", got               # this caller holds what it hands in: its stop is still the open one
         held = got["receipt"] if got.get("receipt") is not None else None if got["state"] == "recorded" else held
         said.append(got["state"])
         cloud.tick()
@@ -434,6 +435,94 @@ def test_tasks_listed_while_a_stop_completes_each_owe_their_stopped_reading_thro
     state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
     assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and cloud.running() == [TASKS.format(2)]
     assert state["task"] == TASKS.format(2) and state["goal"] is None and state["wake"] == {"pending": 0, "served": 0} and cloud.gate["admission"] == "open"
+
+
+def stop_with_two_more():
+    """(the cloud, the world, the two): an accepted stop whose bound task has stopped, and two other tasks that the
+    service lists as running at once."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    state, _ = steps(cloud, world, lambda s: s["phase"] == "stopping")
+    assert (state["open"]["count"], state["open"]["outcome"]) == (0, "accepted") and cloud.status[TASKS.format(1)] == "STOPPED"
+    extras = [TASKS.format(8), TASKS.format(9)]
+    cloud.wanted = list(extras)
+    for n, arn in zip((8, 9), extras):
+        cloud.status[arn], cloud.cards[arn], cloud.starts[arn] = "RUNNING", (f"eni-{n:016d}", f"18.117.5.{n}"), f"s{n}"
+    return cloud, world, extras
+
+
+@pytest.mark.parametrize("failure", ["a lost condition", "no answer, not applied", "no answer, applied"])
+def test_an_observation_that_cannot_be_written_is_handed_back_and_never_forgotten_through_the_world(failure):
+    """The owner's trace 29, through the REAL owner, mover, store and world: the write that records the two listed tasks loses its condition, or is not answered; then both leave
+    the list while ECS is still taking them down. The step hands the observation back as a receipt bound to the stop;
+    handed in, it is recorded although neither is listed any more; asleep is not written until each reads STOPPED, and
+    then the app is brought up again. (The probes expected "conflict" or "store-unknown" of the step that sees the two,
+    and their next step handed nothing in. The step now answers "receipt-unsaved" with the receipt, and its caller
+    hands it in before anything else. Their last assertion, that asleep is not written, is the requirement.)"""
+    cloud, world, extras = stop_with_two_more()
+    stop, version = cloud.table.value(store.OWNER)["open"]["id"], cloud.table.number(store.OWNER_VERSION)
+    if failure == "a lost condition":                    # another writer was first: the version moved under this step
+        real = cloud.update_item
+
+        def lose(**asked):
+            cloud.update_item = real
+            cloud.table.item[store.OWNER_VERSION] = {"N": str(version + 1)}
+            return real(**asked)
+        cloud.update_item = lose
+    else:
+        cloud.table.mode = ["raise-before" if failure == "no answer, not applied" else "lost-after"]
+    got = owner.step(world.step())
+    receipt, kept = got.get("receipt"), failure == "no answer, applied"
+    assert got["state"] == "receipt-unsaved" and receipt == {"stop": stop, "kind": "seen", "tasks": extras} and cloud.counts == [0]
+    assert cloud.table.value(store.OWNER).get("affected", []) == (extras if kept else [])
+    cloud.wanted = []
+    for arn in extras:
+        cloud.status[arn] = "DEPROVISIONING"             # gone from the list, not counted as running, and not stopped yet
+    if not kept:
+        cloud.table.mode = ["raise-before"]              # the hand-in's own write is not answered either: given back again
+        again = owner.step(world.step(), receipt=receipt)
+        assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and "affected" not in cloud.table.value(store.OWNER)
+        cloud.table.mode = ["lost-after"] if failure == "a lost condition" else []      # and once applied without an answer: found by reading
+    writes = len(cloud.table.writes)
+    assert owner.step(world.step(), receipt=receipt)["state"] == "recorded" and cloud.table.value(store.OWNER)["affected"] == extras
+    assert len(cloud.table.writes) == writes + (0 if kept else 1)      # what is there already is found by reading, and not written again
+    for _ in range(3):
+        assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[0]] = "STOPPED"
+    assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[1]] = "STOPPED"
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"]["kind"] == "recover" and asleep["done"][-1]["also_stopped"] == extras
+    late = owner.step(world.step(), receipt=receipt)     # handed in once more after its stop completed with both read as stopped
+    assert late["state"] == "recorded" and "complete" in late["text"]
+    other = owner.step(world.step(), receipt=dict(receipt, tasks=[TASKS.format(7)]))      # and one the stop never read: stale, never recorded
+    assert other["state"] == "stale" and TASKS.format(7) in other["text"] and "receipt" not in other and cloud.table.value(store.OWNER) == asleep
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and state["goal"] is None and cloud.gate["admission"] == "open"
+
+
+def test_a_stop_is_not_complete_while_the_service_still_lists_the_stopped_task_through_the_world():
+    """The owner's trace 32: the bound task reads STOPPED and
+    ListTasks still names it, every count 0. The stop's completion rests on the same empty service as every start."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    steps(cloud, world, lambda s: s["phase"] == "stopping")
+    bound = TASKS.format(1)
+    cloud.wanted = [bound]
+    assert cloud.status[bound] == "STOPPED"
+    env = world.step()
+    env.load()
+    snap = env.service()
+    assert snap["listed"] == [bound] and snap["stopped"] == [bound] and snap["task"] is None and not owner.empty(snap)
+    assert (snap["running"], snap["pending"], snap["desired"]) == (0, 0, 0)
+    for _ in range(3):
+        got = owner.step(world.step())
+        assert got["state"] == "pending" and "1 listed" in got["text"] and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.wanted = []
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"] is None and asleep["done"][-1]["also_stopped"] == []
 
 
 @pytest.fixture

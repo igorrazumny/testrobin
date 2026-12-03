@@ -14,7 +14,8 @@ was not answered in time, the mover's result labels with and without a receipt) 
 as its caller must: again while it says so, a receipt handed in before
 anything else and again until it is recorded. Every other stop takes its time, as a stop at ECS does: the task runs
 on until the event that completes the stop, or until the quiet end; so the walk spends time where a stop drains and
-other tasks can be listed beside it. Then the world goes quiet and the owner is given time to come to rest.
+other tasks can be listed beside it; and the task such a stop has taken down can stay listed for a moment after it
+reads as STOPPED. Then the world goes quiet and the owner is given time to come to rest.
 
 What it checks, by the contract (the step 6 owner design), at the moment it happens:
  S1 a stop is sent only to the bound task, closed, without work, with the service settled, the name parked, the wait
@@ -31,8 +32,9 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
  S7 asleep is written, after a stop, only when no task runs, is listed or is wanted and every task of the stop reads
     as stopped: the bound one, and every task that one of the owner's readings listed while the accepted stop
     completed. The walk keeps its OWN record of those (section 4a.6): the owner's `affected` is not its source, because
-    a task the owner forgot is exactly what this rule must find. A reading taken in a step whose write was not
-    confirmed is the one exception, as the contract's limit says: the next reading decides
+    a task the owner forgot is exactly what this rule must find; and it keeps them whether or not the owner's write
+    of that step was confirmed, because a write that failed is no proof that a seen task stopped. An observation the
+    owner hands back is its caller's until it is recorded: a caller that holds one is never answered "stale"
  S8 the wake's numbers never go back; S9 a sleep intent begins at most once (section 5)
  S10 when the owner answers "recorded" for a TERMINAL receipt of the task count (accepted, refused), the state it leaves
     holds that answer or a settled one: never an unanswered entry with the same id (I3, section 4a.1)
@@ -48,7 +50,7 @@ Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-ten planted defects, so that a walk that finds nothing means something.
+twelve planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -99,9 +101,8 @@ class Probe(suite.World):
 
     def step_ended(self):
         """What this step's reading listed while an accepted stop completes is owed its STOPPED reading from here on,
-        whatever the owner wrote of it; unless a write of the step was not confirmed (the contract's limit)."""
-        if not self.bad_save:
-            self.owed += self.glimpsed
+        whatever the owner wrote of it, and whether or not its write was confirmed: a seen task is never forgotten."""
+        self.owed += self.glimpsed
         self.glimpsed = []
 
     def replace(self):
@@ -281,7 +282,10 @@ def event(rng, w):
     elif kind == "stop-completes":
         w.settle_dying()
         if w.desired == 0 and w.task is not None:
+            arn = w.task["arn"]
             w.stop_task()
+            if rng.random() < 0.4:                       # it reads STOPPED, and the service still lists it for a moment
+                w.lagging, said = w.lagging + [arn], "and it is still listed"
     elif kind == "db":
         w.db_ready = not w.db_ready
     elif kind == "late-answer":                          # the request's own answer comes after all; its caller hands it in at the next invocation
@@ -298,6 +302,8 @@ def invoke(w, held, limit=60):
         got = w.owner.step(w, receipt=held) if held is not None else w.owner.step(w)
         w.step_ended()
         seen.append(got["state"])
+        if got["state"] == "stale":                      # only an observation of a stop that is no longer open is: here its caller still holds it
+            raise Violation(f"S7 an observation its caller holds is answered as stale: {got['text']}")
         if held is not None:
             if got["state"] == "recorded":
                 op = w.state.get("open") or {}

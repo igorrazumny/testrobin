@@ -1025,33 +1025,6 @@ def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading
     assert w.version > version and phase(w) != state["phase"]
 
 
-@pytest.mark.parametrize("mode, kept, said", [("conflict", False, "conflict"), ("unknown-lost", False, "store-unknown"), ("raise", False, "stopped"), ("unknown-kept", True, "store-unknown")])
-def test_a_recording_write_that_is_not_kept_is_made_again_while_the_tasks_are_listed(mode, kept, said):
-    """Trace 29: nothing else is done in the step whose recording write was not kept; the next call reads again."""
-    w = stopping_world()
-    w.stop_task()
-    w.crowd_stops = False
-    w.crowd = 2
-    w.save_mode, calls = [mode], list(w.calls)
-    assert owner.step(w)["state"] == said and (w.state.get("affected") or []) == (w.others if kept else []) and w.calls == calls
-    owner.step(w)
-    assert w.state["affected"] == w.others and phase(w) == "stopping" and w.calls == calls
-
-
-def test_the_limit_of_a_recording_write_that_is_not_kept_is_what_the_contract_says_it_is():
-    """Section 10's limit, shown and not hidden: the two tasks leave the list before a write that records them is kept.
-    The owner does not know them: the stop completes on the bound task and the service's counts, with no recovery."""
-    w = stopping_world()
-    w.stop_task()
-    w.crowd_stops = False
-    w.crowd = 2
-    w.save_mode = ["conflict"]
-    assert owner.step(w)["state"] == "conflict" and not w.state.get("affected")
-    w.crowd = 0
-    run(w)
-    assert phase(w) == "asleep" and w.state["goal"] is None and w.state["done"][-1]["also_stopped"] == [] and ("scale", 1) not in w.calls
-
-
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
     """Regression case."""
     w = World()
