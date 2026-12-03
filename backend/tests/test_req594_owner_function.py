@@ -299,6 +299,80 @@ def test_receipts_are_handed_in_one_per_step_and_the_operators_comes_first():
     assert answer["handed"] == {"state": "recorded", "text": "x"}      # what the owner answered for the operator's receipt, which is never held (v .7)
 
 
+SEEN = {"stop": "op9", "kind": "seen", "tasks": ["arn:task/1", "arn:task/2"]}
+COUNT = {"op": "op1", "kind": "scale", "outcome": "accepted", "detail": "d"}
+NAME = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C1"}
+
+
+def scripted(rig, answer):
+    """The function on a stand-in for the owner that answers by `answer(receipt)`; the receipts it was handed, in order."""
+    handed = []
+    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=lambda env, receipt=None: handed.append(receipt) or answer(receipt))
+    return handed
+
+
+def test_a_hand_in_is_final_as_recorded_or_as_stale_and_a_stale_receipt_gets_its_own_line_first():
+    """Trace 22 (v .7): recorded lets go quietly; stale lets go only with its own line in the log, and is never handed in again."""
+    rig = Rig()
+    rig.function.receipts = [dict(SEEN), dict(COUNT)]
+    handed = scripted(rig, lambda r: {"state": ("stale" if r == SEEN else "recorded") if r else "idle", "text": "why", "phase": "awake", "again": bool(r)})
+    answer = rig.invoke()
+    assert handed == [SEEN, COUNT, None] and rig.function.receipts == [] and answer["stale"] == [SEEN] and "receipts" not in answer
+    stale = [json.loads(line) for line in rig.lines if "owner_receipt_stale" in line]
+    assert len(stale) == 1 and stale[0]["owner_receipt_stale"] == SEEN and stale[0]["text"] == "why" and stale[0]["request"] == "r1"
+    assert "owner_receipt_stale" not in rig.lines[-1] and json.loads(rig.lines[-1])["owner"] == answer      # its line comes before the answer's
+    assert scripted(rig, lambda r: {"state": "idle", "text": "x", "phase": "awake", "again": False}) == [] and rig.invoke()["steps"] == 1 and rig.exits == []
+
+
+def test_a_batch_of_late_receipts_is_held_whole_before_its_first_line_is_written():
+    """Trace 22: what the world gives for changes that answered late is held as a batch; a log line that fails midway
+    loses none of them, the invocation fails with that receipt whole, and the next one writes the line and hands both in."""
+    rig, batches, fails, lines = Rig(), [[dict(COUNT), dict(NAME)]], [1], []
+    rig.world.late = lambda: batches.pop() if batches else []
+
+    def log(line):
+        if '"owner_receipt"' in line and NAME["claim"] in line and fails:
+            fails.pop()
+            raise OSError("the log did not take it")
+        lines.append(line)
+    rig.function.log = log
+    handed = scripted(rig, lambda r: {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
+    with pytest.raises(RuntimeError, match="A RECEIPT COULD NOT BE WRITTEN TO THE LOG") as failed:
+        rig.invoke()
+    assert NAME["claim"] in str(failed.value) and handed == [] and rig.function.receipts == [COUNT, NAME]
+    assert rig.function.logged == [COUNT] and [receipt for receipt, _ in rig.function.owed] == [NAME]
+    answer = rig.invoke()
+    copies = [json.loads(line) for line in lines if '"owner_receipt"' in line]
+    assert [c["id"] for c in copies] == ["op1", NAME["claim"]] and all(c["hand_in"] == fmod.HAND_IN for c in copies)
+    assert handed == [COUNT, NAME, None] and rig.function.receipts == [] and "receipts" not in answer
+
+
+def test_an_observation_a_step_hands_back_is_held_logged_by_its_stop_and_handed_in():
+    rig, script = Rig(), [{"state": "receipt-unsaved", "text": "x", "phase": "stopping", "again": False, "receipt": dict(SEEN)},
+                          {"state": "recorded", "text": "x", "phase": "stopping", "again": True}, {"state": "idle", "text": "x", "phase": "awake", "again": False}]
+    handed = scripted(rig, lambda r: script.pop(0))
+    answer = rig.invoke()
+    copies = [json.loads(line) for line in rig.lines if '"owner_receipt"' in line]
+    assert handed == [None, SEEN, None] and rig.naps == 1 and rig.function.receipts == [] and answer["steps"] == 3
+    assert len(copies) == 1 and copies[0]["owner_receipt"] == SEEN and copies[0]["id"] == "op9" and copies[0]["request"] == "r1"
+
+
+def test_an_events_receipt_comes_first_and_is_never_held_by_the_container():
+    """Trace 22: the operator's receipt is handed in during that invocation only. What the owner cannot take is
+    answered, and nothing of it stays in the container to come before every later step."""
+    rig = Rig()
+    rig.function.receipts = [dict(COUNT)]
+    handed = scripted(rig, lambda r: {"state": "receipt-unsaved", "text": "not written", "phase": "awake", "again": False, "receipt": r} if r == SEEN
+                      else {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
+    answer = rig.invoke({"receipt": dict(SEEN)}, budget=fmod.step_reserve(wmod) + fmod.WAIT_SECONDS + 1)
+    assert handed == [SEEN, SEEN] and answer["handed"] == {"state": "receipt-unsaved", "text": "not written"} and rig.function.receipts == [COUNT]
+    assert answer["receipts"] == [COUNT] and not any('"owner_receipt"' in line and "op9" in line for line in rig.lines)      # no recovery line: the operator has the file
+    handed.clear()
+    assert rig.invoke()["steps"] == 2 and handed == [COUNT, None] and rig.function.receipts == []
+    with pytest.raises(ValueError, match="nor an observation"):
+        rig.invoke({"receipt": dict(SEEN, tasks=[])})      # the owner's own check: an empty list is no observation
+
+
 def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_container(monkeypatch):
     cloud, made = Timed(), []
     boto3 = types.SimpleNamespace(client=lambda name, config: made.append((name, config)) or cloud)
