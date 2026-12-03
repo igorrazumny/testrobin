@@ -114,7 +114,7 @@ def test_the_settings_are_all_there_or_the_function_stops():
 def test_one_running_task_is_read_with_its_definition_its_address_and_the_deploys_record(cloud):
     world, stubs = cloud
     see(stubs)
-    assert world.service([TASK], RECORD) == {"task": TASK, "definition": DEFINITION, "address": IP, "running": 1, "pending": 0, "desired": 1, "selected": DEFINITION,
+    assert world.service([TASK], RECORD) == {"task": TASK, "definition": DEFINITION, "address": IP, "listed": [TASK], "running": 1, "pending": 0, "desired": 1, "selected": DEFINITION,
                                              "closed_at_start": True, "restartable": False, "unadoptable": None, "stopped": []}
     see(stubs, launch=False)                         # a revision does not change: its definition is read once per container
     snap = world.service([TASK, TASK], RECORD)
@@ -133,6 +133,7 @@ def test_not_exactly_one_running_task_is_never_a_task_and_only_an_empty_service_
     see(stubs, listed=listed, tasks=tasks, svc=svc, launch=False, interface=False)
     snap = world.service([], RECORD)
     assert {key: snap[key] for key in shows} == shows and snap["definition"] is None and snap["address"] is None
+    assert snap["listed"] == list(listed)                # every listed identity is given, also when no single task is named
     assert owner.empty(snap) is (what == "no task at all") and (owner.settled(snap) is not None)
 
 

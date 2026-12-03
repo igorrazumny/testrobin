@@ -45,7 +45,19 @@ class World:
         self.stopped, self.ids, self.service_fails = [], 0, 0
         self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
         self.name_rev, self.journal_version = 8, 20     # what the name's done rests on, as the mover gives it
-        self.crowd, self.unadoptable = 0, None          # running tasks beside the one (then there is no single task); the adapter's reason against a definition
+        self.others, self.unadoptable = [], None         # running tasks beside the one, by ARN (then there is no single task); the adapter's reason against a definition
+        self.crowd_stops = True                         # a task of the crowd that goes reads as STOPPED; False: ECS no longer shows it at all
+
+    @property
+    def crowd(self):
+        return len(self.others)
+
+    @crowd.setter
+    def crowd(self, count):
+        """`count` running tasks beside the one, each with its own ARN; those that go read as STOPPED, or are just gone."""
+        gone, self.others = self.others[count:], self.others[:count] + [ARN.format(900 + n) for n in range(len(self.others), count)]
+        if self.crowd_stops:
+            self.stopped += [arn for arn in gone if arn not in self.stopped]
 
     # the store
     def load(self):
@@ -80,6 +92,7 @@ class World:
             raise owner.Unreadable("ECS did not answer")
         t = None if self.crowd else self.task           # as the adapter gives it: a task only when exactly one runs
         return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd,
+                "listed": ([self.task["arn"]] if self.task else []) + list(self.others),
                 "pending": self.pending, "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start,
                 "restartable": self.restartable, "unadoptable": self.unadoptable, "stopped": list(self.stopped)}
 

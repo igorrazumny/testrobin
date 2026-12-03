@@ -50,7 +50,8 @@ env gives (each may raise Unreadable; nothing has then been changed by that call
   save(version, state) -> "ok" | "conflict" | "unknown"     conditional on the owner's AND the name journal's versions (I1)
   wanted() -> {"sleep": seq or 0, "wake": n, "back": seq or 0}     the newest sleep and back intents, the pending-wake number
   service() -> one snapshot that agrees with itself: "task" (the one running task's ARN or None), "definition" and
-               "address" (that task's), "running", "pending", "desired", "selected" (the service's task definition),
+               "address" (that task's), "listed" (EVERY task ARN the service lists as wanted running, also when "task" is None),
+               "running", "pending", "desired", "selected" (the service's task definition),
                "closed_at_start" and "restartable" (of the task's definition), "unadoptable" (the adapter's reason, in
                words, why that definition is not the reviewed launch; absent or None when it is), and "stopped": the
                ARNs among the tasks this owner asks about that read as STOPPED (the adapter describes the bound task and
@@ -353,11 +354,14 @@ def step(env, receipt=None):
         # 5. an accepted change of the task count is finished
         if op and op["kind"] == "scale":
             if op["count"] == 0:
-                affected = list(state.get("affected") or [])
-                if snap["task"] is not None and snap["task"] != state.get("task") and snap["task"] not in affected:
-                    return write(env, version, dict(state, affected=affected + [snap["task"]]), "progress",
-                                 f"a task that is not the bound one ({snap['task']}) is seen while the accepted stop completes: it is remembered, the stop is "
-                                 "finished for it too, and then the app is brought up again")
+                affected, listed = list(state.get("affected") or []), snap.get("listed")
+                if not isinstance(listed, list) or not all(isinstance(arn, str) and arn for arn in listed):
+                    raise Unreadable("the service's reading does not say which tasks it lists; nothing is done")       # never taken for "none"
+                seen = [arn for arn in dict.fromkeys(listed) if arn != state.get("task") and arn not in affected]
+                if seen:                                # EVERY listed task, also when several are listed and no single one is named (4a.6)
+                    return write(env, version, dict(state, affected=affected + seen), "progress",
+                                 f"{len(seen)} task(s) that are not the bound one ({', '.join(seen)}) are listed while the accepted stop completes: each is "
+                                 "remembered, the stop is finished for each on its own stopped reading, and then the app is brought up again")
                 gone = all(arn in (snap.get("stopped") or []) for arn in ([state["task"]] if state.get("task") else []) + affected)
                 if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
                     return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "

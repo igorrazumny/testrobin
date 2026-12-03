@@ -380,7 +380,7 @@ class World:
         running = sum(1 for task in tasks.values() if task["lastStatus"] == "RUNNING")
         if running != s["runningCount"]:              # a running task that is neither listed nor known would be invisible
             raise bad(f"the service counts {s['runningCount']} running task(s) and the tasks read show {running}")
-        snap = {"task": None, "definition": None, "address": None, "running": s["runningCount"], "pending": s["pendingCount"], "desired": s["desiredCount"],
+        snap = {"task": None, "definition": None, "address": None, "listed": list(listed), "running": s["runningCount"], "pending": s["pendingCount"], "desired": s["desiredCount"],
                 "selected": s["taskDefinition"], "closed_at_start": False, "restartable": False, "unadoptable": None,
                 "stopped": [arn for arn in asked if arn in tasks and arn not in failed and tasks[arn]["lastStatus"] == "STOPPED"]}
         if len(listed) == 1 and tasks[listed[0]]["lastStatus"] == "RUNNING":
