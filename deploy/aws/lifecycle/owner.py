@@ -6,19 +6,23 @@ gives it the world as `env`, so that the tests and the lifecycle function run th
 step(env, receipt=None) takes AT MOST one external action and returns {"state", "text", "phase", "again"}:
 "again" says that the caller should call once more at once (I11); otherwise the next tick, a nudge or `until` decides.
 A result that carries "receipt" hands the caller what this call learned and could not write down: the caller gives it
-back with step(env, receipt=...) until the answer is "recorded". Nothing a call learned is ever dropped.
+back with step(env, receipt=...) until the answer is "recorded". Nothing a call learned is ever dropped. An observation
+of tasks seen while a stop completed ({"stop", "kind": "seen", "tasks"}) has one more final answer, "stale": its stop
+is no longer the open one, nothing can apply it, and its caller lets go of it only with that answer in its own record.
 
 Every call goes the same way:
 1. A receipt, the caller's or one the owner holds for the name, is handed in before anything else.
 2. The producer's pending-wake number is copied (section 5 of the contract).
 3. A change of the task count that is unanswered, or journalled without its receipt, stops everything else: only its
    own answer settles it (I3). No count that reads as asked does, and no opposite change is sent.
-4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4).
+4. The service is read ONCE, fresh. Without that reading nothing that depends on the task is done or sent (I4). The
+   reading names every task the service lists as wanted running; one that does not is no reading, in every phase.
 5. An accepted change of the task count is finished: asleep needs the bound task and every task seen during the stop
    read as STOPPED and no task running, none pending, desired 0; a start needs exactly one running task of the
    service's selected definition. Wherever the owner is about a task (here, on the way back with a task there, and in
    every task phase) the service must want exactly one: another count stops the call (wants_one). A task is started
-   only when the service is positively empty (empty): no single task is not no task.
+   only when the service is positively empty (empty): no task LISTED, none running, none pending, none wanted. No
+   single task is not no task, and neither is a task that is listed while the counts still read 0.
 6. A new back intent is taken before any further effect of a sleep (I9): no stop is sent after it.
 7. The phase: the bound task is compared (ARN, definition and address) before every effect, the gate's included.
    No task while the service wants one is the gap of a replacement: it is waited for, never an end state. A task that
@@ -50,7 +54,8 @@ env gives (each may raise Unreadable; nothing has then been changed by that call
   save(version, state) -> "ok" | "conflict" | "unknown"     conditional on the owner's AND the name journal's versions (I1)
   wanted() -> {"sleep": seq or 0, "wake": n, "back": seq or 0}     the newest sleep and back intents, the pending-wake number
   service() -> one snapshot that agrees with itself: "task" (the one running task's ARN or None), "definition" and
-               "address" (that task's), "running", "pending", "desired", "selected" (the service's task definition),
+               "address" (that task's), "listed" (EVERY task ARN the service lists as wanted running, also when "task" is None),
+               "running", "pending", "desired", "selected" (the service's task definition),
                "closed_at_start" and "restartable" (of the task's definition), "unadoptable" (the adapter's reason, in
                words, why that definition is not the reviewed launch; absent or None when it is), and "stopped": the
                ARNs among the tasks this owner asks about that read as STOPPED (the adapter describes the bound task and
@@ -130,10 +135,11 @@ def wants_one(snap, where):
 
 
 def empty(snap):
-    """Whether the service is positively empty: no task, none running, none pending, none wanted. "Not exactly one
-    task" is never "no task": two running tasks, or one that is pending, also read as no single task. A start is sent
-    only on this, and asleep rests on it (the adapter's contract, sections 4 and 12)."""
-    return snap["task"] is None and not snap["running"] and not snap["pending"] and snap["desired"] == 0
+    """Whether the service is positively empty: no task listed, none running, none pending, none wanted. "Not exactly
+    one task" is never "no task": two running tasks, or one that is pending, also read as no single task, and a task
+    that is listed while every count still reads 0 is a task. A start is sent only on this, and asleep rests on it
+    (the adapter's contract, sections 4 and 12; the owner's, section 4a.3). Its callers have a validated `listed`."""
+    return snap["task"] is None and not snap["listed"] and not snap["running"] and not snap["pending"] and snap["desired"] == 0
 
 
 def acceptable(snap):
@@ -280,10 +286,83 @@ def begin_scale(env, version, state, count, phase):
     return result(words, f"the task count {count}: {receipt['outcome']} ({detail})", kept["phase"], receipt["outcome"] == "accepted")
 
 
+def note_seen(env, version, state, op, seen):
+    """Write the tasks seen while the accepted stop `op` completes into `affected`, in ONE write. When that write is
+    not confirmed the observation is not dropped: a lost condition or an unanswered write is no proof that a seen task
+    stopped. It goes back to the caller as a receipt of its own kind, bound to that stop, to be handed in before
+    anything else (section 4a.6)."""
+    words = f"{len(seen)} task(s) that are not the bound one ({', '.join(seen)}) are listed while the accepted stop completes"
+    try:
+        saved = env.save(version, dict(state, affected=list(state.get("affected") or []) + seen))
+    except Unreadable as failed:
+        saved = f"unknown ({failed})"
+    if saved == "ok":
+        return result("progress", words + ": each is remembered, the stop is finished for each on its own stopped reading, and then the app is brought up again", state["phase"], True)
+    return result("receipt-unsaved", words + f", and that could not be written ({saved}): the observation is handed back; hand it in", state["phase"], False,
+                  receipt={"stop": op["id"], "kind": "seen", "tasks": seen})
+
+
+def seen_receipt(receipt):
+    """Whether `receipt` is a whole observation of tasks seen while a stop completed: its kind, the stop's id as a
+    text, and a list of at least one task identity, each a text, and nothing else. A missing, an empty or a malformed
+    list is never an observation of no task (section 4a.6)."""
+    tasks = receipt.get("tasks") if isinstance(receipt, dict) else None
+    return (isinstance(receipt, dict) and set(receipt) == {"stop", "kind", "tasks"} and receipt["kind"] == "seen" and isinstance(receipt["stop"], str)
+            and bool(receipt["stop"]) and isinstance(tasks, list) and bool(tasks) and all(isinstance(arn, str) and arn for arn in tasks))
+
+
+def holds(state, receipt):
+    """None when the stop of the observation is not the OPEN operation of `state`, a change of the task count to 0
+    that was accepted (an id found anywhere else in the state applies nothing); else whether that stop has every
+    task of the observation remembered for it."""
+    op = state.get("open") or {}
+    if (op.get("id"), op.get("kind"), op.get("count"), op.get("outcome")) != (receipt["stop"], "scale", 0, "accepted"):
+        return None                                      # that stop is not the open, accepted one
+    return all(arn == state.get("task") or arn in (state.get("affected") or []) for arn in receipt["tasks"])
+
+
+def hand_in_seen(env, version, state, receipt):
+    """An observation handed back by note_seen: its tasks are written into `affected` of the very stop it names, with
+    nothing removed and the bound task never added. "recorded" is said only of what the state durably holds: that
+    stop, open and accepted, with every task of the observation (written now and confirmed, or found by reading), or
+    that stop's own completed entry naming each of them among the tasks it read as stopped. Every save and read-back
+    that is not confirmed gives the receipt back. A stop that is no longer the open one, and does not show them
+    reconciled, is answered "stale", never "recorded": nothing can apply the observation any more, and its caller
+    lets go of it only with that answer in its own record."""
+    if not seen_receipt(receipt):
+        raise Unreadable("the receipt does not read as an observation of tasks seen while a stop completed; nothing is done")
+    phase, there = state["phase"], holds(state, receipt)
+    if there:
+        return result("recorded", "the tasks of the observation are remembered for the stop", phase, True)
+    if there is None:
+        closed = [d for d in state.get("done") or [] if d.get("what") == "asleep" and d.get("op") == receipt["stop"]]
+        left = [arn for arn in dict.fromkeys(receipt["tasks"]) if not closed or arn not in (closed[-1].get("also_stopped") or [])]
+        if not left:
+            return result("recorded", "the stop of the observation is complete, and each of its tasks was read as stopped for it", phase, True)
+        why = "that stop is complete, and its entry does not name them among the tasks it read as stopped" if closed else "no accepted stop with that id is the open operation"
+        return result("stale", f"the observation of {', '.join(left)} names the stop {receipt['stop']}, and {why}: nothing is written, and it is not recorded", phase, True)
+    affected = list(state.get("affected") or [])
+    new = [arn for arn in dict.fromkeys(receipt["tasks"]) if arn != state.get("task") and arn not in affected]
+    try:
+        saved = env.save(version, dict(state, affected=affected + new))
+        if saved != "ok":                                # not confirmed, a lost condition included: decide by what is there
+            _, kept = env.load()
+            if kept is None or not holds(kept, receipt):
+                return result("receipt-unsaved", f"the observation could not be written ({saved}); hand it in again", phase, False, receipt=receipt)
+    except Unreadable as failed:                         # the write or the read-back raised: nothing is known, so it is given back
+        return result("receipt-unsaved", f"the observation could not be written or read back ({failed}); hand it in again", phase, False, receipt=receipt)
+    return result("recorded", f"{len(new)} task(s) seen while the stop completed are remembered: each owes its own stopped reading", phase, True)
+
+
 def hand_in(env, version, state, receipt, own):
-    """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; a receipt of
-    the name goes to the mover, and the owner lets go of it only on evidence about its claim."""
+    """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; an
+    observation of tasks seen during a stop goes into that stop's `affected`; a receipt of the name goes to the mover,
+    and the owner lets go of it only on evidence about its claim."""
     phase = state["phase"]
+    if not isinstance(receipt, dict):
+        raise Unreadable("what was handed in is no receipt; nothing is done")
+    if "stop" in receipt or receipt.get("kind") == "seen":
+        return hand_in_seen(env, version, state, receipt)
     if "op" in receipt:
         why, kept = keep(env, version, state, receipt)
         if why:
@@ -350,18 +429,20 @@ def step(env, receipt=None):
             return result("unresolved", why, phase)
         # 4. one fresh reading of the service; without it nothing below is done
         snap, now = env.service(), env.now()
+        listed = snap.get("listed")
+        if not isinstance(listed, list) or not all(isinstance(arn, str) and arn for arn in listed):
+            raise Unreadable("the service's reading does not say which tasks it lists; nothing is done")       # never taken for "none"
         # 5. an accepted change of the task count is finished
         if op and op["kind"] == "scale":
             if op["count"] == 0:
                 affected = list(state.get("affected") or [])
-                if snap["task"] is not None and snap["task"] != state.get("task") and snap["task"] not in affected:
-                    return write(env, version, dict(state, affected=affected + [snap["task"]]), "progress",
-                                 f"a task that is not the bound one ({snap['task']}) is seen while the accepted stop completes: it is remembered, the stop is "
-                                 "finished for it too, and then the app is brought up again")
+                seen = [arn for arn in dict.fromkeys(listed) if arn != state.get("task") and arn not in affected]
+                if seen:                                # EVERY listed task, also when several are listed and no single one is named (4a.6)
+                    return note_seen(env, version, state, op, seen)
                 gone = all(arn in (snap.get("stopped") or []) for arn in ([state["task"]] if state.get("task") else []) + affected)
-                if not gone or snap["running"] or snap["pending"] or snap["desired"] != 0 or snap["task"] is not None:
+                if not gone or not empty(snap):          # the same empty service as before every start: a stopped task that is still listed is not gone
                     return result("pending", f"the stop is accepted; the bound task and {len(affected)} other(s) seen read as {'stopped' if gone else 'not all stopped'}, running {snap['running']}, "
-                                             f"pending {snap['pending']}, desired {snap['desired']}", phase)
+                                             f"pending {snap['pending']}, desired {snap['desired']}, {len(listed)} listed", phase)
                 goal = state.get("goal") or ({"kind": "recover", "since": now} if affected else None)       # a replacement was seen: the app is owed (I10)
                 new = entry(dict(state, phase="asleep", open=None, task=None, start=None, definition=None, address=None, gate=None, deadline=None, cycle=None,
                                  sleep_seen=consumed(state), affected=[], carried=[], goal=goal), {"what": "asleep", "op": op["id"], "cycle": state.get("cycle"), "also_stopped": affected}, now)
@@ -403,7 +484,7 @@ def step(env, receipt=None):
         if phase == "asleep":
             if not empty(snap):
                 raise Unreadable(f"asleep, and the service is not empty (desired {snap['desired']}, running {snap['running']}, pending {snap['pending']}, "
-                                 f"task {snap['task']}): somebody else changed it; nothing is done")
+                                 f"{len(listed)} listed, task {snap['task']}): somebody else changed it; nothing is done")
             if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
                 kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
                 new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq"), since=goal.get("since") or now),
