@@ -9,12 +9,20 @@ readiness over HTTPS, the task count, what is wanted (the item intent#live), and
 - Unknown is never a decision. A read that fails, answers late, answers in part or disagrees with itself raises the
   asking module's Unreadable, and that call changed nothing. "Not exactly one task" is never "no task", a task ECS no
   longer knows is not a stopped task, and an address that could not be read is not "no address".
-- Every call is waited for on this module's own clock (within) and then left behind in its thread, its answer never
-  used: socket times bound a connect and each wait for bytes, not a whole call. A CHANGE left behind (the task count, a
-  name change, a gate command) may still be on its way: it is "unknown" ("unanswered" for the gate), and until it has
-  returned no further change is launched from this container. The handler waits for it before its next step (settle).
-- A change is launched only when the invocation's remaining time covers its own bound and the path that keeps its
-  receipt (room); otherwise it is "unsent", said BEFORE the request.
+- Every call is waited for on this module's own clock (within) and then left behind in its thread: socket times bound
+  a connect and each wait for bytes, not a whole call. A read left behind changes nothing and its answer is never used;
+  such reads are bounded in number. A CHANGE left behind (the task count, a name change, a gate command) may still be
+  on its way: it is "unknown" ("unanswered" for the gate), and until it has returned no further change is launched from
+  this container. The handler waits for it before its next step (settle).
+- A change of the task count or of the name is bound, BEFORE its worker starts, to the operation it is for (the owner's
+  operation id with its count; the mover's claim with exactly the batch journalled for it), and it is waited for until
+  ONE deadline: the end of the invocation's remaining time less the path that keeps its receipt, read immediately
+  before the request and renewed by nothing. An answer or error that comes after that is classified by the same table
+  as one in time and, when it is terminal (accepted or refused), kept as that very operation's receipt (late): it
+  refines an unknown and is never anybody else's. A gate command's late answer is dropped: the same numbered command
+  is repeated.
+- A change is launched only when the invocation's remaining time covers the least time a change is begun with and the
+  path that keeps its receipt; otherwise it is "unsent", said BEFORE the request.
 - What the service refused is said only from the structured error of that very call; every other failure is unknown.
 - The controller's credential is read once per invocation (fresh) and is never part of a result, a receipt or a text.
 
@@ -35,9 +43,10 @@ import urllib.error
 import urllib.request
 
 READ_SECONDS = 8.0          # one read, at most, on this module's own clock
-CHANGE_SECONDS = 10.0       # one change of the task count or of the name, at most
+CHANGE_SECONDS = 10.0       # the least time a change of the task count or of the name is BEGUN with; it is waited for until the invocation's one deadline
 HTTP_SECONDS = 8.0          # one request to the app, at most; HTTP_TIMEOUT bounds each single wait on its socket
 HTTP_TIMEOUT = 5.0
+READS_BEHIND = 4            # reads this container went on without that may be unanswered at once; a further read is then not begun
 BODY_LIMIT = 64 * 1024      # of an answer's body that is read; a longer one is not taken as the answer's object
 COMMAND_LIMIT = 1024        # what the app takes as an admission command (backend/control.py)
 TASKS_PER_READ = 100        # DescribeTasks takes at most 100 tasks
@@ -83,10 +92,20 @@ class Late(Exception):
     """A call did not answer within its time on this module's clock; it stays behind in its thread."""
 
 
-def within(seconds, call, behind=None):
-    """call()'s answer, waited for at most `seconds` on this thread's own clock. A call that has not returned by then
-    is left in its daemon thread, its answer never used, and Late is raised; `behind`, when given, then gets that
-    thread (a change that may still be on its way). An exception of the call is raised here as it was."""
+class Left:
+    """A call this module went on without: its thread, where its answer or error arrives (`box`), and for a change
+    `receipt`: the function, made BEFORE the worker was started, that turns that answer or error into the receipt of
+    the very operation the request was bound to. None for a call whose late answer is not used."""
+
+    def __init__(self, thread, box, receipt):
+        self.thread, self.box, self.receipt = thread, box, receipt
+
+
+def within(seconds, call, behind=None, receipt=None):
+    """call()'s answer, waited for until ONE deadline on this thread's own clock: `seconds` from now, fixed BEFORE the
+    worker is started, so that starting it is inside the wait, and renewed by nothing. A call that has not returned by
+    then stays in its daemon thread and Late is raised; `behind`, when given, then gets it as a Left (with `receipt`).
+    An exception of the call is raised here as it was."""
     box = {}
 
     def work():
@@ -94,12 +113,13 @@ def within(seconds, call, behind=None):
             box["answer"] = call()
         except BaseException as failed:  # noqa: BLE001 - handed to the waiting thread, which raises it
             box["failure"] = failed
+    end = time.monotonic() + seconds
     thread = threading.Thread(target=work, name="owner-world", daemon=True)
     thread.start()
-    thread.join(seconds)
+    thread.join(max(0.0, end - time.monotonic()))        # only what is left of the wait once the worker runs
     if thread.is_alive():
         if behind is not None:
-            behind.append(thread)
+            behind.append(Left(thread, box, receipt))
         raise Late(f"no answer within {seconds:g} s")
     if "failure" in box:
         raise box["failure"]
@@ -222,6 +242,22 @@ def launch_facts(definition, arn, bad):
     return facts
 
 
+def override_problem(task, bad):
+    """Why the running task ITSELF is not the reviewed launch: a container override of its own that carries a command,
+    an environment or environment files (ECS lets a task replace all three). None when it carries none."""
+    overrides = task.get("overrides")
+    rows = (overrides.get("containerOverrides") or []) if isinstance(overrides, dict) else None if overrides is not None else []
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise bad("the task's overrides did not read")
+    for row in rows:
+        for key, what in (("command", "a command"), ("environment", "an environment"), ("environmentFiles", "environment files")):
+            if not isinstance(row.get(key) or [], list):
+                raise bad("the task's overrides did not read")
+            if row.get(key):
+                return f"the running task overrides its container with {what} of its own"
+    return None
+
+
 def launch_problem(facts, arn, record):
     """Why a task of this definition is not the reviewed launch, in words; None when it is (the contract's section 4)."""
     if facts["containers"] != 1:
@@ -256,7 +292,7 @@ def wanted_of(item, now, bad):
     want["wake"] = wake
     if seq is None and op is None:                    # nobody but a visitor has asked anything yet
         return want
-    if not (whole(seq) and seq >= 1 and isinstance(op, dict) and op.get("kind") in KINDS and whole(op.get("seq")) and 1 <= op["seq"] <= seq and finite(op.get("at"))):
+    if not (whole(seq) and seq >= 1 and isinstance(op, dict) and op.get("kind") in KINDS and whole(op.get("seq")) and op["seq"] == seq and finite(op.get("at"))):
         raise bad("what is wanted: the latest operator intent does not read as one (its kind, its sequence or its time)")
     kind = op["kind"]
     if kind == "sleep":
@@ -284,7 +320,8 @@ class World:
         self.cfg, self.owner, self.mover, self.store = cfg, owner, mover, store
         self.remaining, self.reserve = remaining, reserve       # seconds left in the invocation (a call); seconds a receipt's path needs
         self.open, self.clock = open_ or opener().open, clock
-        self.definitions, self.behind, self.cached = {}, [], None
+        self.definitions, self.cached = {}, None
+        self.behind, self.idle, self.lates = [], [], []      # changes left behind; reads left behind; receipts of changes that answered late
         self.names = Names(self)
 
     def fresh(self):
@@ -292,29 +329,70 @@ class World:
         self.cached = None
 
     def step(self):
-        """owner.step's env for ONE step."""
-        return Env(self, self.store.Step(self.ddb, self.cfg["table"], self.names, self.owner, self.mover))
+        """owner.step's env for ONE step. The name's side is made for that step too: it binds a change of the name to
+        the claim the step journalled for it."""
+        names = StepNames(self.names)
+        names.step = step = self.store.Step(self.ddb, self.cfg["table"], names, self.owner, self.mover)
+        return Env(self, step)
+
+    def harvest(self):
+        """Take every change that has returned out of `behind`. Its answer or error, classified by the same table as
+        one in time, is the receipt of the operation it was bound to before its worker started, when it is terminal
+        (accepted or refused): it is kept for late(). Any other late outcome settles nothing and is dropped, and so
+        is a gate command's late answer (the same numbered command is repeated)."""
+        still = []
+        for left in self.behind:
+            if left.thread.is_alive():
+                still.append(left)
+            elif left.receipt is not None:
+                found = left.receipt(left.box.get("answer"), left.box.get("failure"))
+                if found is not None:
+                    self.lates.append(found)
+        self.behind[:] = still
 
     def outstanding(self):
         """How many changes this container went on without have still not returned."""
-        self.behind[:] = [thread for thread in self.behind if thread.is_alive()]
+        self.harvest()
         return len(self.behind)
 
     def settle(self, seconds):
         """Wait at most `seconds` for the changes this container went on without; how many have still not returned."""
         end = time.monotonic() + seconds
-        for thread in list(self.behind):
-            thread.join(max(0.0, end - time.monotonic()))
+        for left in list(self.behind):
+            left.thread.join(max(0.0, end - time.monotonic()))
         return self.outstanding()
 
+    def late(self):
+        """The receipts of changes that answered after this module went on without them, oldest first, each in its
+        operation's own form ({"op", "kind", "outcome", "detail"} for the task count, {"claim", "outcome", "detail"}
+        for the name) and bound to the operation its request was sent for. They are the caller's from here on."""
+        self.harvest()
+        found, self.lates = self.lates, []
+        return found
+
     def room(self, bound):
-        """Whether the invocation's remaining time covers a change of that bound and the path that keeps its receipt."""
+        """Whether the invocation's remaining time covers a gate command of that bound and the path that keeps a receipt."""
         return self.remaining() >= bound + self.reserve
+
+    def change_wait(self):
+        """How long a change that is begun NOW is waited for: until the ONE deadline of this invocation, the end of its
+        remaining time less the path that keeps the receipt. None when not even the least time a change is begun with
+        is left. It is asked immediately before the request, after every preparation, and nothing renews it."""
+        left = self.remaining() - self.reserve
+        return left if left >= CHANGE_SECONDS else None
+
+    def awaited(self, seconds, call):
+        """A read's answer within its time. A read left behind changes nothing and is not waited for, but such reads
+        are bounded in number: with READS_BEHIND of them still unanswered a further one is not begun (Late, at once)."""
+        self.idle[:] = [left for left in self.idle if left.thread.is_alive()]
+        if len(self.idle) >= READS_BEHIND:
+            raise Late(f"{len(self.idle)} earlier reads of this function have not returned, and no further one is begun")
+        return within(seconds, call, self.idle)
 
     def read(self, what, call, bad=None):
         bad = bad or self.owner.Unreadable
         try:
-            answer = within(READ_SECONDS, call)
+            answer = self.awaited(READ_SECONDS, call)
         except Exception as failed:  # noqa: BLE001 - whatever the client raised, and a late answer: nothing was read
             raise bad(f"{what} could not be read ({said(failed)})") from None
         if not isinstance(answer, dict):
@@ -364,14 +442,14 @@ class World:
         running = sum(1 for task in tasks.values() if task["lastStatus"] == "RUNNING")
         if running != s["runningCount"]:              # a running task that is neither listed nor known would be invisible
             raise bad(f"the service counts {s['runningCount']} running task(s) and the tasks read show {running}")
-        snap = {"task": None, "definition": None, "address": None, "running": s["runningCount"], "pending": s["pendingCount"], "desired": s["desiredCount"],
+        snap = {"task": None, "definition": None, "address": None, "listed": list(listed), "running": s["runningCount"], "pending": s["pendingCount"], "desired": s["desiredCount"],
                 "selected": s["taskDefinition"], "closed_at_start": False, "restartable": False, "unadoptable": None,
                 "stopped": [arn for arn in asked if arn in tasks and arn not in failed and tasks[arn]["lastStatus"] == "STOPPED"]}
         if len(listed) == 1 and tasks[listed[0]]["lastStatus"] == "RUNNING":
             one = tasks[listed[0]]
-            facts = self.definition(one["taskDefinitionArn"])
-            snap.update(task=listed[0], definition=one["taskDefinitionArn"], address=self.address(one), closed_at_start=facts["closed"],
-                        restartable=facts["restartable"], unadoptable=launch_problem(facts, one["taskDefinitionArn"], record))
+            facts, own = self.definition(one["taskDefinitionArn"]), override_problem(one, bad)
+            snap.update(task=listed[0], definition=one["taskDefinitionArn"], address=self.address(one), closed_at_start=facts["closed"] and own is None,
+                        restartable=facts["restartable"], unadoptable=launch_problem(facts, one["taskDefinitionArn"], record) or own)
         return snap
 
     def definition(self, arn):
@@ -408,7 +486,7 @@ class World:
         """The controller's credential, read once per invocation; None when it cannot be read as one."""
         if self.cached is None:
             try:
-                value = within(READ_SECONDS, lambda: self.ssm.get_parameter(Name=self.cfg["credential_param"], WithDecryption=True))["Parameter"]["Value"]
+                value = self.awaited(READ_SECONDS, lambda: self.ssm.get_parameter(Name=self.cfg["credential_param"], WithDecryption=True))["Parameter"]["Value"]
             except Exception:  # noqa: BLE001 - absent, denied, unreachable, late, or another shape: the app cannot be asked
                 return None
             value = value.strip() if isinstance(value, str) else ""       # SSM's value carries a trailing newline
@@ -420,12 +498,16 @@ class World:
         key = self.credential()
         if key is None:
             return "unanswered", "not sent: the controller's credential could not be read"
+        if change and self.outstanding():             # the last checks before a change: after the credential's read, which takes time
+            return "unanswered", "not sent: an earlier change of this function has not returned"
+        if change and not self.room(HTTP_SECONDS):
+            return "unanswered", "not sent: the invocation's time is too short for it"
         headers = {CONTROL_HEADER: key, "User-Agent": USER_AGENT, "Cache-Control": "no-cache"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self.cfg["app_url"] + path, data=body, method=method, headers=headers)
-        try:
-            status, answer = within(HTTP_SECONDS, lambda: fetch(self.open, request), self.behind if change else None)
+        try:                                          # a gate command left behind bars the next change; its late answer is not used
+            status, answer = within(HTTP_SECONDS, lambda: fetch(self.open, request), self.behind) if change else self.awaited(HTTP_SECONDS, lambda: fetch(self.open, request))
         except Exception as failed:  # noqa: BLE001 - no answer, whatever the reason; only its kind is said
             return "unanswered", said(failed)
         return "answered", status, answer
@@ -436,33 +518,45 @@ class World:
         body = json.dumps({key: command[key] for key in ("admission", "task", "start", "seq")}, sort_keys=True).encode()
         if len(body) > COMMAND_LIMIT:
             return "unanswered", "not sent: the command is longer than the app takes"
-        if self.outstanding():
-            return "unanswered", "not sent: an earlier change of this function has not returned"
-        if not self.room(HTTP_SECONDS):
-            return "unanswered", "not sent: the invocation's time is too short for it"
         return self.ask("POST", "/_control/admission", body, change=True)
 
     def ready(self):
         return self.ask("GET", "/_control/ready")
 
     # --- the task count ----------------------------------------------------------------------------------------------
-    def scale(self, count):
-        """UpdateService with the cluster, the service and the count, once: the table of the contract's section 4."""
+    def scale_said(self, count, answer, failed):
+        """The table of the contract's section 4 for ONE answer or error of UpdateService, in time or late."""
         cfg = self.cfg
-        if count not in (0, 1) or not whole(count):
-            return "unsent", f"{count!r} is not a task count the owner asks"
-        if self.outstanding():
-            return "unsent", "an earlier change of this function has not returned"
-        if not self.room(CHANGE_SECONDS):
-            return "unsent", "the invocation's time is too short for the change and its receipt"
-        try:
-            answer = within(CHANGE_SECONDS, lambda: self.ecs.update_service(cluster=cfg["cluster"], service=cfg["service"], desiredCount=count), self.behind)
-        except Exception as failed:  # noqa: BLE001 - only the service's own refusal of THIS call says "not applied"
+        if failed is not None:                        # only the service's own refusal of THIS call says "not applied"
             return ("refused", error_code(failed)) if error_code(failed) in SCALE_REFUSED else ("unknown", said(failed))
         s = answer.get("service") if isinstance(answer, dict) else None
         if isinstance(s, dict) and (s.get("serviceArn"), s.get("clusterArn")) == (cfg["service_arn"], cfg["cluster_arn"]) and whole(s.get("desiredCount")) and s["desiredCount"] == count:
             return "accepted", f"the service answered with the desired count {count}"
         return "unknown", "the answer does not name this service with the count asked"
+
+    def scale(self, count, op):
+        """UpdateService with the cluster, the service and the count, once. The request is bound, before it is sent, to
+        the owner's operation `op` and to its count: an answer that comes after this module went on without the call
+        is that operation's receipt (late) and nobody else's."""
+        cfg = self.cfg
+        if count not in (0, 1) or not whole(count):
+            return "unsent", f"{count!r} is not a task count the owner asks"
+        if not text(op):
+            return "unsent", "the change is not bound to an operation of the owner"
+        if self.outstanding():
+            return "unsent", "an earlier change of this function has not returned"
+
+        def receipt(answer, failed):
+            outcome, detail = self.scale_said(count, answer, failed)
+            return {"op": op, "kind": "scale", "outcome": outcome, "detail": detail} if outcome in ("accepted", "refused") else None
+        wait = self.change_wait()                     # the remaining time, read immediately before the request
+        if wait is None:
+            return "unsent", "the invocation's time is too short for the change and its receipt"
+        try:
+            answer = within(wait, lambda: self.ecs.update_service(cluster=cfg["cluster"], service=cfg["service"], desiredCount=count), self.behind, receipt)
+        except Exception as failed:  # noqa: BLE001 - classified by the table; a call left behind is unknown
+            return self.scale_said(count, None, failed)
+        return self.scale_said(count, answer, None)
 
     # --- what is wanted ----------------------------------------------------------------------------------------------
     def wanted(self):
@@ -496,16 +590,9 @@ class Names:
             raise bad(f"the name holds more record sets than one answer gives ({len(here)}+)")
         return here
 
-    def send(self, batch):
-        """ONE ChangeResourceRecordSets: ("accepted", id) | ("refused", code) | ("unknown", why) | ("unsent", why)."""
-        world = self.world
-        if world.outstanding():
-            return "unsent", "an earlier change of this function has not returned"
-        if not world.room(CHANGE_SECONDS):
-            return "unsent", "the invocation's time is too short for the change and its receipt"
-        try:
-            answer = within(CHANGE_SECONDS, lambda: world.r53.change_resource_record_sets(HostedZoneId=self.zone, ChangeBatch=batch), world.behind)
-        except Exception as failed:  # noqa: BLE001 - only Route 53's own refusal of THIS request says "not applied"
+    def send_said(self, answer, failed):
+        """What ONE answer or error of ChangeResourceRecordSets says, in time or late."""
+        if failed is not None:                        # only Route 53's own refusal of THIS request says "not applied"
             return ("refused", error_code(failed)) if error_code(failed) in NAME_REFUSED else ("unknown", said(failed))
         info = answer.get("ChangeInfo") if isinstance(answer, dict) else None
         change = info.get("Id") if isinstance(info, dict) else None
@@ -513,17 +600,42 @@ class Names:
             return "accepted", change
         return "unknown", "an answer without a change id"
 
+    def send(self, batch, claim):
+        """ONE ChangeResourceRecordSets: ("accepted", id) | ("refused", code) | ("unknown", why) | ("unsent", why). The
+        request is bound, before it is sent, to the mover's `claim` (StepNames has checked that the batch is the one
+        journalled for it): an answer that comes after this module went on without the call is that claim's receipt."""
+        world = self.world
+        if not text(claim):
+            return "unsent", "the change is not bound to a claim of the mover"
+        if world.outstanding():
+            return "unsent", "an earlier change of this function has not returned"
+
+        def receipt(answer, failed):
+            outcome, detail = self.send_said(answer, failed)
+            return {"claim": claim, "outcome": outcome, "detail": detail} if outcome in ("accepted", "refused") else None
+        wait = world.change_wait()                    # the remaining time, read immediately before the request
+        if wait is None:
+            return "unsent", "the invocation's time is too short for the change and its receipt"
+        try:
+            answer = within(wait, lambda: world.r53.change_resource_record_sets(HostedZoneId=self.zone, ChangeBatch=batch), world.behind, receipt)
+        except Exception as failed:  # noqa: BLE001 - classified like an answer; a call left behind is unknown
+            return self.send_said(None, failed)
+        return self.send_said(answer, None)
+
     def change_status(self, change):
         try:
-            status = within(READ_SECONDS, lambda: self.world.r53.get_change(Id=change))["ChangeInfo"]["Status"]
+            info = self.world.awaited(READ_SECONDS, lambda: self.world.r53.get_change(Id=change))["ChangeInfo"]
         except Exception:  # noqa: BLE001 - not read: the mover waits and asks again
             return None
-        return status if status in ("INSYNC", "PENDING") else None
+        bare = lambda value: value[len("/change/"):] if isinstance(value, str) and value.startswith("/change/") else value      # noqa: E731
+        if not isinstance(info, dict) or not text(info.get("Id")) or bare(info["Id"]) != bare(change):
+            return None                               # an answer about another change proves nothing of this one
+        return info["Status"] if info.get("Status") in ("INSYNC", "PENDING") else None
 
     def mark_read(self):
         world, bad = self.world, self.world.mover.Unreadable
         try:
-            answer = within(READ_SECONDS, lambda: world.ssm.get_parameter(Name=world.cfg["mark_param"]))
+            answer = world.awaited(READ_SECONDS, lambda: world.ssm.get_parameter(Name=world.cfg["mark_param"]))
         except Exception as failed:  # noqa: BLE001
             if error_code(failed) == "ParameterNotFound":
                 return None
@@ -541,13 +653,42 @@ class Names:
         return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.world.clock()))
 
 
+class StepNames:
+    """The name's side for ONE step, which owner_store's MoverEnv asks. The one request of a change is bound, before it
+    is sent, to the claim THIS step journalled for exactly that batch; everything else is the world's Names."""
+
+    def __init__(self, names):
+        self.names, self.step, self.zone, self.name = names, None, names.zone, names.name
+
+    def send(self, batch):
+        journal = getattr(self.step, "journal", None)
+        op = journal[1].get("open") if isinstance(journal, tuple) and isinstance(journal[1], dict) else None
+        if not (isinstance(op, dict) and op.get("outcome") == "dispatching" and text(op.get("claim")) and isinstance(batch, dict)
+                and op.get("batch") == batch and op["claim"] in str(batch.get("Comment"))):
+            return "unsent", "the batch is not the one this step journalled for its open claim"
+        return self.names.send(batch, op["claim"])
+
+    def __getattr__(self, name):
+        if name in ("listing", "change_status", "mark_read", "new_id", "now"):
+            return getattr(self.names, name)
+        raise AttributeError(name)
+
+
 class Env:
     """owner.step's env for ONE step: the state item through the store's Step, everything else through the world."""
 
     def __init__(self, world, step):
         self.world, self.item = world, step
         self.load, self.save = step.owner_load, step.owner_save
-        self.wanted, self.gate, self.ready, self.scale, self.now, self.new_id = world.wanted, world.gate, world.ready, world.scale, world.now, world.new_id
+        self.wanted, self.gate, self.ready, self.now, self.new_id = world.wanted, world.gate, world.ready, world.now, world.new_id
+
+    def scale(self, count):
+        """The task count's ONE request, bound to the operation the owner journalled for it in this step: its id and
+        its count, from the owner's state as this step last wrote it. Without such an operation nothing is sent."""
+        op = (self.item.state or {}).get("open")
+        if not (isinstance(op, dict) and op.get("kind") == "scale" and op.get("outcome") == "dispatching" and op.get("count") == count and text(op.get("id"))):
+            return "unsent", "the owner's state as this step wrote it journals no such change of the task count"
+        return self.world.scale(count, op["id"])
 
     def service(self):
         """The tasks asked about are those of the owner's state as this step last read or wrote it."""

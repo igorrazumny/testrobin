@@ -12,7 +12,8 @@ origin_mover.step their load() and save() on it, for ONE step (one call of owner
   version, needs the phase parking or publishing and that phase's target, and is not sent at all once a later read has
   shown another owner version: a later read never becomes its authority.
 - A mover write is a new claim, an update of the SAME claim (its receipt; its closing as confirmed, refused or never
-  sent), or it is refused here: nothing else is a write the mover makes for the owner. An update of the same claim
+  sent; and, once, the refinement of a claim recorded as unanswered by its own request's later answer: accepted with
+  its id, or closed as refused), or it is refused here: nothing else is a write the mover makes for the owner. An update of the same claim
   carries the journal's condition alone, so that a receipt can be recorded in every phase.
 - The owner's save is conditional on its own version as passed AND on the journal's version: the version the consumed
   evidence carries when the save records a new `name`, else the version the step knows. When the step does not know the
@@ -76,10 +77,13 @@ def pair_of(item, value, version, what):
     return found
 
 
-def kind_of(before, after, keep):
+def kind_of(before, after, keep, never="never sent by its caller"):
     """What a mover write changes in the journal: "claim" (it opens a new, unrecorded change and nothing else), "same"
     (the open claim's receipt, or its closing into the history, with what is published moved only to what that claim
-    wanted), or None for everything else. `keep` is the mover's own number of closed changes kept."""
+    wanted), or None for everything else. A receipt may refine the same claim once: one recorded as unanswered may
+    become accepted with its id, or be closed as refused; an accepted one is never rewritten, and a closing as never
+    sent is no refinement. `keep` is the mover's own number of closed changes kept, `never` how its receipts say that
+    a request was not launched."""
     if not isinstance(before, dict) or not isinstance(after, dict):
         return None
     rest = lambda j: {k: v for k, v in j.items() if k not in ("open", "seq", "done", "published", "rev")}      # noqa: E731
@@ -95,7 +99,8 @@ def kind_of(before, after, keep):
     if isinstance(now, dict):                          # the receipt, written into the very claim that was open
         same = {k: v for k, v in now.items() if k not in ("outcome", "id")} == {k: v for k, v in was.items() if k not in ("outcome", "id")}
         answered = (isinstance(now.get("id"), str) and bool(now["id"])) if now.get("outcome") == "accepted" else (now.get("outcome") == "unanswered" and now.get("id") is None)
-        return "same" if same and still and was.get("outcome") == "dispatching" and answered else None
+        refined = was.get("outcome") == "unanswered" and was.get("id") is None and now.get("outcome") == "accepted"      # its own later answer
+        return "same" if same and still and answered and (was.get("outcome") == "dispatching" or refined) else None
     done = after.get("done") or []
     if now is not None or not done or not isinstance(done[-1], dict) or done[:-1] != (before.get("done") or [])[-(keep - 1):]:
         return None
@@ -105,7 +110,8 @@ def kind_of(before, after, keep):
     outcome, confirmed, want = closed.get("outcome"), closed.get("confirmed"), was.get("want") or {}
     if before.get("published") == after.get("published") and before.get("rev") == after.get("rev"):
         unsent = isinstance(outcome, str) and (outcome == "never_sent" or outcome.startswith("refused: "))      # closed without a confirmation
-        return "same" if unsent and confirmed is None and was.get("outcome") == "dispatching" else None
+        late = isinstance(outcome, str) and outcome.startswith("refused: ") and not outcome.startswith(f"refused: {never}")      # Route 53's own later refusal
+        return "same" if unsent and confirmed is None and (was.get("outcome") == "dispatching" or (was.get("outcome") == "unanswered" and late)) else None
     proved = (outcome, confirmed) in (("accepted", "insync"), ("unanswered", "servers")) and outcome == was.get("outcome")
     exact = after.get("published") == dict(want, id=was.get("id"), claim=was.get("claim"), confirmed=confirmed) and after.get("rev") == want.get("rev")
     return "same" if proved and exact and isinstance(was.get("claim"), str) else None
@@ -211,7 +217,7 @@ class Step:
     def mover_save(self, version, journal):
         if self.journal is UNKNOWN or self.journal[0] != version or not whole(version):
             return "conflict"                           # not the journal this step last read or wrote
-        kind = kind_of(self.journal[1], journal, self.mover.KEEP)
+        kind = kind_of(self.journal[1], journal, self.mover.KEEP, self.mover.NEVER_SENT)
         if kind is None:
             return "conflict"                           # not a write the mover makes for the owner: nothing is sent
         values = {":j": {"S": json.dumps(journal, sort_keys=True)}, ":n": {"N": str(version + 1)}, ":v": {"N": str(version)}}

@@ -251,7 +251,7 @@ def test_no_step_is_begun_while_a_change_left_behind_has_not_returned(monkeypatc
     monkeypatch.setattr(fmod, "SETTLE_SECONDS", 0.05)
     thread = threading.Thread(target=release.wait, args=(5,), daemon=True)
     thread.start()
-    rig.world.behind.append(thread)
+    rig.world.behind.append(wmod.Left(thread, {}, None))      # as the world keeps a call it went on without (since #600)
     reads = rig.cloud.table.reads
     answer = rig.invoke()
     assert answer["steps"] == 0 and "has not returned" in answer["ended"] and rig.cloud.table.reads == reads

@@ -83,6 +83,10 @@ def card(address=IP, **more):
     return {"NetworkInterfaces": [{"NetworkInterfaceId": CARD, **({"Association": {"PublicIp": address}} if address else {}), **more}]}
 
 
+def credential(stubs):
+    stubs["ssm"].add_response("get_parameter", {"Parameter": {"Name": "/testrobin/CONTROL", "Value": "f" * 64}}, {"Name": "/testrobin/CONTROL", "WithDecryption": True})
+
+
 def see(stubs, listed=(TASK,), tasks=None, failures=(), asked=(), svc=None, launch=True, interface=True, only_the_service=False):
     """Queue the answers of one snapshot, each with the exact request it must be the answer to."""
     ecs, every = stubs["ecs"], list(listed) + [arn for arn in asked if arn not in listed]
@@ -110,7 +114,7 @@ def test_the_settings_are_all_there_or_the_function_stops():
 def test_one_running_task_is_read_with_its_definition_its_address_and_the_deploys_record(cloud):
     world, stubs = cloud
     see(stubs)
-    assert world.service([TASK], RECORD) == {"task": TASK, "definition": DEFINITION, "address": IP, "running": 1, "pending": 0, "desired": 1, "selected": DEFINITION,
+    assert world.service([TASK], RECORD) == {"task": TASK, "definition": DEFINITION, "address": IP, "listed": [TASK], "running": 1, "pending": 0, "desired": 1, "selected": DEFINITION,
                                              "closed_at_start": True, "restartable": False, "unadoptable": None, "stopped": []}
     see(stubs, launch=False)                         # a revision does not change: its definition is read once per container
     snap = world.service([TASK, TASK], RECORD)
@@ -129,6 +133,7 @@ def test_not_exactly_one_running_task_is_never_a_task_and_only_an_empty_service_
     see(stubs, listed=listed, tasks=tasks, svc=svc, launch=False, interface=False)
     snap = world.service([], RECORD)
     assert {key: snap[key] for key in shows} == shows and snap["definition"] is None and snap["address"] is None
+    assert snap["listed"] == list(listed)                # every listed identity is given, also when no single task is named
     assert owner.empty(snap) is (what == "no task at all") and (owner.settled(snap) is not None)
 
 
@@ -274,6 +279,22 @@ def test_a_task_is_the_reviewed_launch_only_by_its_definition_and_the_deploys_re
     assert (owner.acceptable(snap) is None) is (what in ("the reviewed launch", "a restart policy that is off"))
 
 
+@pytest.mark.parametrize("what, override, problem", [
+    ("a command", {"command": ["supervisord", "-n"]}, "a command of its own"),
+    ("an environment that opens the start", {"environment": [{"name": "ADMISSION_AT_START", "value": "open"}]}, "an environment of its own"),
+    ("environment files", {"environmentFiles": [{"value": "arn:aws:s3:::bucket/app.env", "type": "s3"}]}, "environment files of its own"),
+    ("only the container's name", {}, None),
+    ("empty lists", {"command": [], "environment": []}, None),
+])
+def test_a_running_task_that_overrides_its_container_is_not_the_reviewed_launch(cloud, what, override, problem):
+    """The definition is the reviewed one, and the task itself replaces what runs or how it starts."""
+    world, stubs = cloud
+    see(stubs, tasks=[task(overrides={"containerOverrides": [{"name": "app", **override}], "inferenceAcceleratorOverrides": []})])
+    snap = world.service([], RECORD)
+    assert snap["closed_at_start"] is (problem is None) and (owner.acceptable(snap) is None) is (problem is None)
+    assert snap["unadoptable"] is None if problem is None else snap["unadoptable"] == f"the running task overrides its container with {problem}"
+
+
 def test_a_closed_start_beside_an_injected_value_of_that_name_is_not_closed(cloud):
     world, stubs = cloud
     hidden = {"secrets": [{"name": "ADMISSION_AT_START", "valueFrom": "arn:aws:ssm:x"}]}
@@ -304,6 +325,7 @@ def test_a_definition_that_does_not_read_as_the_one_asked_is_unreadable_and_is_n
 # --- the task count ---------------------------------------------------------------------------------------------------
 
 SCALE = {"cluster": "testrobin", "service": "testrobin", "desiredCount": 0}
+OP, CLAIM = "op-1", "c" * 32                         # the owner's operation and the mover's claim a change is bound to
 
 
 def scaled(count=0, **more):
@@ -313,9 +335,9 @@ def scaled(count=0, **more):
 def test_the_task_count_is_one_request_with_the_cluster_the_service_and_the_count(cloud):
     world, stubs = cloud
     stubs["ecs"].add_response("update_service", scaled(0), SCALE)
-    assert world.scale(0) == ("accepted", "the service answered with the desired count 0")
+    assert world.scale(0, OP) == ("accepted", "the service answered with the desired count 0")
     stubs["ecs"].add_response("update_service", scaled(1), dict(SCALE, desiredCount=1))
-    assert world.scale(1)[0] == "accepted"
+    assert world.scale(1, OP)[0] == "accepted"
 
 
 @pytest.mark.parametrize("code", wmod.SCALE_REFUSED)
@@ -326,14 +348,14 @@ def test_a_refusal_is_the_services_own_exception_of_that_call(cloud, code):
     with pytest.raises(getattr(REAL["ecs"].exceptions, code)):
         REAL["ecs"].update_service(**SCALE)
     stubs["ecs"].add_client_error("update_service", service_error_code=code, expected_params=SCALE)
-    assert world.scale(0) == ("refused", code)
+    assert world.scale(0, OP) == ("refused", code)
 
 
 @pytest.mark.parametrize("code", ["ThrottlingException", "ServerException", "ClientException", "UnsupportedFeatureException", "InternalFailure"])
 def test_every_other_error_of_the_task_count_is_unknown(cloud, code):
     world, stubs = cloud
     stubs["ecs"].add_client_error("update_service", service_error_code=code)
-    assert world.scale(0) == ("unknown", code)
+    assert world.scale(0, OP) == ("unknown", code)
     if code == "ThrottlingException":                # the ECS client models no such class: it comes as a plain ClientError
         stubs["ecs"].add_client_error("update_service", service_error_code=code)
         with pytest.raises(ClientError) as raised:
@@ -345,7 +367,7 @@ def test_every_other_error_of_the_task_count_is_unknown(cloud, code):
 def test_a_success_that_does_not_name_this_service_with_the_count_asked_is_unknown(cloud, answer):
     world, stubs = cloud
     stubs["ecs"].add_response("update_service", answer, SCALE)
-    assert world.scale(0) == ("unknown", "the answer does not name this service with the count asked")
+    assert world.scale(0, OP) == ("unknown", "the answer does not name this service with the count asked")
 
 
 def test_a_refusal_is_read_from_the_structured_error_and_not_from_a_name(cloud):
@@ -355,46 +377,242 @@ def test_a_refusal_is_read_from_the_structured_error_and_not_from_a_name(cloud):
     def fail(**asked):
         raise named("no such cluster")
     world.ecs = type("Ecs", (), {"update_service": staticmethod(fail)})()
-    assert world.scale(0) == ("unknown", "ClusterNotFoundException")
+    assert world.scale(0, OP) == ("unknown", "ClusterNotFoundException")
     for count in (2, -1, True, "0", None):
-        assert world.scale(count)[0] == "unsent"
+        assert world.scale(count, OP)[0] == "unsent"
 
 
 def test_without_room_for_the_change_and_its_receipt_nothing_is_sent(cloud):
-    world, _ = cloud                                 # nothing is stubbed: a request would fail the case
+    world, stubs = cloud                             # no change is stubbed: a request would fail the case
     world.remaining = lambda: wmod.CHANGE_SECONDS + world.reserve - 0.1
-    assert world.scale(0) == ("unsent", "the invocation's time is too short for the change and its receipt")
-    assert world.names.send({"Changes": []}) == ("unsent", "the invocation's time is too short for the change and its receipt")
+    assert world.scale(0, OP) == ("unsent", "the invocation's time is too short for the change and its receipt")
+    assert world.names.send({"Changes": []}, CLAIM) == ("unsent", "the invocation's time is too short for the change and its receipt")
     world.remaining = lambda: wmod.HTTP_SECONDS + world.reserve - 0.1
-    assert world.gate({"admission": "closed", "task": TASK, "start": "s1", "seq": 3}) == ("unanswered", "not sent: the invocation's time is too short for it")
+    credential(stubs)
+    command = {"admission": "closed", "task": TASK, "start": "s1", "seq": 3}
+    assert world.gate(command) == ("unanswered", "not sent: the invocation's time is too short for it")
+    world.fresh()                                    # the credential's read itself uses time, and the check comes after it
+    left = [wmod.HTTP_SECONDS + world.reserve + 1]
+    world.remaining = lambda: left[0]
+    world.ssm = type("Ssm", (), {"get_parameter": lambda self, **asked: left.__setitem__(0, world.reserve - 1) or {"Parameter": {"Value": "f" * 64}}})()
+    assert world.gate(command) == ("unanswered", "not sent: the invocation's time is too short for it") and left == [world.reserve - 1]
 
 
 def test_a_change_the_world_went_on_without_is_unknown_and_nothing_new_is_sent_until_it_has_returned(cloud, monkeypatch):
     world, stubs = cloud
     monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
-    world.reserve, release, calls = 0.0, threading.Event(), []
+    world.reserve, world.remaining, release, calls = 0.0, (lambda: 0.05), threading.Event(), []
 
     def slow(**asked):
         calls.append(asked)
         release.wait(5)
         return scaled(0)
     real, world.ecs = world.ecs, type("Ecs", (), {"update_service": staticmethod(slow)})()
-    assert world.scale(0) == ("unknown", "no answer within 0.05 s") and world.outstanding() == 1
-    assert world.scale(1) == ("unsent", "an earlier change of this function has not returned") and len(calls) == 1
-    assert world.names.send({"Changes": []})[0] == "unsent"
+    assert world.scale(0, OP) == ("unknown", "no answer within 0.05 s") and world.outstanding() == 1
+    assert world.scale(1, "op-2") == ("unsent", "an earlier change of this function has not returned") and len(calls) == 1
+    assert world.names.send({"Changes": []}, CLAIM)[0] == "unsent"
+    credential(stubs)
     assert world.gate({"admission": "open", "task": TASK, "start": "s1", "seq": 4}) == ("unanswered", "not sent: an earlier change of this function has not returned")
     assert world.settle(0.05) == 1                    # the handler waits for it, within what it has
     release.set()
     assert world.settle(2) == 0 and world.outstanding() == 0
     world.ecs = real
     stubs["ecs"].add_response("update_service", scaled(1), dict(SCALE, desiredCount=1))
-    assert world.scale(1)[0] == "accepted"
+    assert world.scale(1, "op-2")[0] == "accepted"
     release.clear()                                  # and the same for a change of the name that is left behind
     world.r53 = type("Names", (), {"change_resource_record_sets": staticmethod(slow)})()
-    assert world.names.send({"Changes": []}) == ("unknown", "no answer within 0.05 s") and world.outstanding() == 1 and len(calls) == 2
-    assert world.scale(0) == ("unsent", "an earlier change of this function has not returned")
+    assert world.names.send({"Changes": []}, CLAIM) == ("unknown", "no answer within 0.05 s") and world.outstanding() == 1 and len(calls) == 2
+    assert world.scale(0, "op-3") == ("unsent", "an earlier change of this function has not returned")
     release.set()
     assert world.settle(2) == 0
+
+
+def test_a_change_is_waited_for_until_the_invocations_one_deadline_and_begun_only_with_its_least_time(cloud, monkeypatch):
+    """The bound named for a change is the least time it is BEGUN with, never its longest. It is
+    waited for as long as the invocation has beyond the receipt's path, read immediately before the request."""
+    world, _ = cloud
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.1)
+    release, calls = threading.Event(), []
+
+    def slow(**asked):
+        calls.append(asked)
+        release.wait(5)
+        return scaled(0)
+    world.ecs, world.r53 = type("Ecs", (), {"update_service": staticmethod(slow)})(), type("Names", (), {"change_resource_record_sets": staticmethod(slow)})()
+    world.remaining = lambda: world.reserve + 0.09    # less than the least time: not begun
+    assert world.scale(0, OP)[0] == "unsent" and world.names.send(BATCH, CLAIM)[0] == "unsent" and calls == []
+    world.remaining = lambda: world.reserve + 0.35    # begun, and then waited for until the deadline, not for the least time
+    began = time.monotonic()
+    assert world.scale(0, OP) == ("unknown", "no answer within 0.35 s") and 0.3 <= time.monotonic() - began < 1.5 and len(calls) == 1
+    release.set()
+    assert world.settle(2) == 0
+    release.clear()
+    began = time.monotonic()
+    assert world.names.send(BATCH, CLAIM) == ("unknown", "no answer within 0.35 s") and 0.3 <= time.monotonic() - began < 1.5 and len(calls) == 2
+    release.set()
+    assert world.settle(2) == 0
+    left = [world.reserve + 5.0]                      # the remaining time is read AFTER every preparation: here the look at what is outstanding
+    world.remaining, looked = (lambda: left[0]), world.outstanding
+    world.outstanding = lambda: left.__setitem__(0, world.reserve + 0.05) or looked()
+    assert world.scale(1, "op-2")[0] == "unsent" and world.names.send(BATCH, CLAIM)[0] == "unsent" and len(calls) == 2
+
+
+def failure(client, code, operation):
+    """The SDK's own exception for that code, as the client raises it (a modeled class where the service models one)."""
+    kind = getattr(REAL[client].exceptions, code, ClientError)
+    return kind({"Error": {"Code": code, "Message": "said the service"}}, operation)
+
+
+LATE_COUNTS = [
+    ("its success", lambda: scaled(1), {"op": "op-7", "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}),
+    ("the service's own refusal", lambda: failure("ecs", "ServiceNotActiveException", "UpdateService"), {"op": "op-7", "kind": "scale", "outcome": "refused", "detail": "ServiceNotActiveException"}),
+    ("a throttling", lambda: failure("ecs", "ThrottlingException", "UpdateService"), None),
+    ("a success for another count", lambda: scaled(0), None),
+    ("a success that names no service", lambda: {}, None),
+]
+
+
+@pytest.mark.parametrize("what, ends, receipt", LATE_COUNTS, ids=[row[0] for row in LATE_COUNTS])
+def test_a_task_counts_late_answer_is_kept_as_the_receipt_of_the_operation_it_was_sent_for(cloud, monkeypatch, what, ends, receipt):
+    """D1: the request is bound to its operation before its worker starts. What it answers after the world went on is
+    classified by the same table; a terminal answer is that operation's receipt, anything else settles nothing."""
+    world, _ = cloud
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.reserve, world.remaining, release = 0.0, (lambda: 0.05), threading.Event()
+
+    def slow(**asked):
+        if not release.is_set():
+            release.wait(5)
+        got = ends()
+        if isinstance(got, Exception):
+            raise got
+        return got
+    world.ecs = type("Ecs", (), {"update_service": staticmethod(slow)})()
+    assert world.scale(1, "op-7") == ("unknown", "no answer within 0.05 s") and world.late() == [] and world.outstanding() == 1
+    release.set()
+    assert world.settle(2) == 0
+    world.remaining = lambda: 5.0                    # a LATER operation gets its own answer, and never the old one's
+    later = world.scale(1, "op-8")
+    assert later[0] == ("accepted" if what == "its success" else "refused" if receipt else "unknown")
+    assert world.late() == ([receipt] if receipt else []) and world.late() == []      # given out once: the caller's from there on
+
+
+LATE_NAMES = [
+    ("its success", lambda: {"ChangeInfo": {"Id": "/change/C9", "Status": "PENDING"}}, {"claim": CLAIM, "outcome": "accepted", "detail": "/change/C9"}),
+    ("Route 53's own refusal", lambda: failure("route53", "InvalidChangeBatch", "ChangeResourceRecordSets"), {"claim": CLAIM, "outcome": "refused", "detail": "InvalidChangeBatch"}),
+    ("a throttling", lambda: failure("route53", "Throttling", "ChangeResourceRecordSets"), None),
+    ("a success without a change id", lambda: {"ChangeInfo": {"Status": "PENDING"}}, None),
+]
+
+
+@pytest.mark.parametrize("what, ends, receipt", LATE_NAMES, ids=[row[0] for row in LATE_NAMES])
+def test_a_name_changes_late_answer_is_kept_as_the_receipt_of_the_claim_it_was_sent_for(cloud, monkeypatch, what, ends, receipt):
+    world, _ = cloud
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.reserve, world.remaining, release = 0.0, (lambda: 0.05), threading.Event()
+
+    def slow(**asked):
+        release.wait(5)
+        got = ends()
+        if isinstance(got, Exception):
+            raise got
+        return got
+    world.r53 = type("Names", (), {"change_resource_record_sets": staticmethod(slow)})()
+    assert world.names.send(BATCH, CLAIM) == ("unknown", "no answer within 0.05 s") and world.late() == []
+    release.set()
+    for left in list(world.behind):                  # it returns by itself; nobody has asked what is outstanding
+        left.thread.join(2)
+    assert world.late() == ([receipt] if receipt else []) and world.late() == [] and world.outstanding() == 0
+
+
+def test_a_change_is_sent_only_bound_to_the_operation_journalled_for_it(cloud):
+    """D1: the identity is fixed before the request. The task count takes its operation from the owner's state as the
+    step last wrote it; the name takes its claim from the step's journal, for exactly the batch journalled there."""
+    world, stubs = cloud                             # only the two last requests are stubbed: any other would fail the case
+    for nobody in (None, "", 7):
+        assert world.scale(0, nobody) == ("unsent", "the change is not bound to an operation of the owner")
+        assert world.names.send(BATCH, nobody) == ("unsent", "the change is not bound to a claim of the mover")
+    env, journalled = world.step(), dict(kind="scale", id=OP, count=0, outcome="dispatching")
+    for state in (None, {}, {"open": None}, {"open": {"kind": "gate", "id": OP, "commands": []}}, {"open": dict(journalled, kind="gate")}, {"open": dict(journalled, count=1)},
+                  {"open": dict(journalled, outcome="accepted")}, {"open": dict(journalled, outcome="unknown")}, {"open": dict(journalled, id="")}, {"open": dict(journalled, id=None)}):
+        env.item.state = state
+        assert env.scale(0) == ("unsent", "the owner's state as this step wrote it journals no such change of the task count")
+    env.item.state = {"open": journalled}
+    stubs["ecs"].add_response("update_service", scaled(0), SCALE)
+    assert env.scale(0)[0] == "accepted"
+    names, batch = env.item.names, dict(BATCH, Comment=f"REQ-594 origin mover m change 3 claim {CLAIM}")
+    assert isinstance(names, wmod.StepNames) and (names.zone, names.name) == (ZONE, NAME)
+    claimed = {"claim": CLAIM, "batch": batch, "outcome": "dispatching"}
+    for journal in (store.UNKNOWN, (7, None), (7, {"open": None}), (7, {"open": dict(claimed, outcome="unanswered")}), (7, {"open": dict(claimed, outcome="accepted")}),
+                    (7, {"open": dict(claimed, batch=dict(batch, Changes=[]))}), (7, {"open": dict(claimed, claim="d" * 32)}), (7, {"open": dict(claimed, claim="")})):
+        env.item.journal = journal
+        assert names.send(batch) == ("unsent", "the batch is not the one this step journalled for its open claim")
+    env.item.journal = (7, {"open": claimed})
+    assert names.send("no batch")[0] == "unsent" and names.send(dict(batch, Comment="another marker"))[0] == "unsent"
+    stubs["route53"].add_response("change_resource_record_sets", {"ChangeInfo": {"Id": "/change/C7", "Status": "PENDING", "SubmittedAt": WHEN}}, {"HostedZoneId": ZONE, "ChangeBatch": batch})
+    assert names.send(batch) == ("accepted", "/change/C7")
+    with pytest.raises(AttributeError):
+        names.servers
+
+
+def test_reads_left_behind_are_bounded_in_number(cloud, monkeypatch):
+    """D1's last point: repeated late reads must not pile up threads across a container's invocations."""
+    world, stubs = cloud
+    monkeypatch.setattr(wmod, "READ_SECONDS", 0.02)
+    release, begun, real = threading.Event(), [], world.ecs
+    world.ecs = type("Slow", (), {"describe_services": lambda self, **asked: begun.append(1) or release.wait(5)})()
+    for _ in range(wmod.READS_BEHIND):
+        with pytest.raises(owner.Unreadable, match="no answer within 0.02 s"):
+            world.service([], RECORD)
+    for _ in range(3):
+        with pytest.raises(owner.Unreadable, match=f"{wmod.READS_BEHIND} earlier reads of this function have not returned"):
+            world.service([], RECORD)
+    assert len(begun) == wmod.READS_BEHIND and world.outstanding() == 0       # no further thread was begun; and a read is no change
+    assert world.credential() is None and world.names.change_status("/change/C1") is None      # every read is held back by the same bound
+    with pytest.raises(mover.Unreadable, match="have not returned"):
+        world.names.mark_read()
+    with pytest.raises(owner.Unreadable, match="have not returned"):
+        world.wanted()
+    assert world.ready() == ("unanswered", "not sent: the controller's credential could not be read")
+    release.set()
+    for left in list(world.idle):
+        left.thread.join(2)
+    world.ecs = real
+    see(stubs)                                       # they have returned: reads are begun again
+    assert world.service([TASK], RECORD)["task"] == TASK and world.idle == []
+
+
+def test_the_one_deadline_of_a_wait_is_fixed_before_its_worker_is_started(monkeypatch):
+    """Starting the worker is inside the wait, not before it. With 0.04 s spent on the start
+    and 0.05 s allowed, what is waited for afterwards is the 0.01 s that is left, once; and a start that used the whole
+    time up leaves nothing to wait for."""
+    clock, joins = [10.0], []
+
+    class Worker:
+        cost = 0.04
+
+        def __init__(self, **made):
+            pass
+
+        def start(self):
+            clock[0] += self.cost
+
+        def join(self, seconds):
+            joins.append(seconds)
+            clock[0] += seconds
+
+        def is_alive(self):
+            return True
+    monkeypatch.setattr(wmod.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(wmod.threading, "Thread", Worker)
+    behind = []
+    with pytest.raises(wmod.Late, match="no answer within 0.05 s"):
+        wmod.within(0.05, lambda: None, behind)
+    assert len(joins) == 1 and joins[0] == pytest.approx(0.01) and clock[0] == pytest.approx(10.05) and len(behind) == 1
+    Worker.cost = 0.2
+    with pytest.raises(wmod.Late):
+        wmod.within(0.05, lambda: None, behind)
+    assert joins[1:] == [0.0] and len(behind) == 2
 
 
 # --- what is wanted ---------------------------------------------------------------------------------------------------
@@ -428,7 +646,7 @@ WANTED = [
     ("a sleep further ahead", {"seq": 4, "op": op("sleep", at=NOW + 61)}, NOTHING),
     ("an operator's wake", {"wake_pending": 3, "seq": 4, "op": op("wake")}, dict(NOTHING, wake=3)),
     ("the way back", {"seq": 7, "op": op("back", seq=7, at=NOW - 86400)}, dict(NOTHING, back=7)),
-    ("a direct", {"seq": 4, "op": op("direct", seq=3)}, dict(NOTHING, direct=3)),
+    ("a direct", {"seq": 3, "op": op("direct", seq=3)}, dict(NOTHING, direct=3)),
     ("a leave", {"seq": 4, "op": op("leave")}, dict(NOTHING, leave=4)),
     ("a commit with its token", {"seq": 4, "op": dict(op("commit"), token=PROOF, **{"for": 3})}, dict(NOTHING, commit={"seq": 4, "for": 3, "token": PROOF})),
 ]
@@ -453,7 +671,8 @@ MALFORMED = [
     ("a sequence and no intent", {"seq": 4}),
     ("an intent and no sequence", {"op": op("sleep")}),
     ("an intent beyond the item's sequence", {"seq": 3, "op": op("sleep")}),
-    ("a sequence that is no whole number", {"seq": 4, "op": op("sleep", seq=3.5)}),
+    ("an intent older than the item's sequence", {"seq": 9, "op": op("sleep")}),
+    ("a sequence that is no whole number, though it equals the item's", {"seq": 4, "op": op("sleep", seq=4.0)}),
     ("a sequence of 0", {"seq": 4, "op": op("back", seq=0)}),
     ("a time that is no number", {"seq": 4, "op": op("sleep", at="now")}),
     ("a commit without its token", {"seq": 4, "op": dict(op("commit"), **{"for": 3})}),
@@ -518,15 +737,15 @@ def test_a_change_of_the_name_is_one_request_and_only_route_53s_own_refusal_says
     world, stubs = cloud
     asked = {"HostedZoneId": ZONE, "ChangeBatch": BATCH}
     stubs["route53"].add_response("change_resource_record_sets", {"ChangeInfo": {"Id": "/change/C0123456789ABC", "Status": "PENDING", "SubmittedAt": WHEN}}, asked)
-    assert world.names.send(BATCH) == ("accepted", "/change/C0123456789ABC")
+    assert world.names.send(BATCH, CLAIM) == ("accepted", "/change/C0123456789ABC")
     stubs["route53"].add_response("change_resource_record_sets", {"ChangeInfo": {"Id": "not an id", "Status": "PENDING", "SubmittedAt": WHEN}}, asked)
-    assert world.names.send(BATCH) == ("unknown", "an answer without a change id")
+    assert world.names.send(BATCH, CLAIM) == ("unknown", "an answer without a change id")
     for code in wmod.NAME_REFUSED:
         stubs["route53"].add_client_error("change_resource_record_sets", service_error_code=code, expected_params=asked)
-        assert world.names.send(BATCH) == ("refused", code)
+        assert world.names.send(BATCH, CLAIM) == ("refused", code)
     for code in ("Throttling", "ServiceUnavailable", "InternalError"):
         stubs["route53"].add_client_error("change_resource_record_sets", service_error_code=code)
-        assert world.names.send(BATCH) == ("unknown", code)
+        assert world.names.send(BATCH, CLAIM) == ("unknown", code)
 
 
 def test_a_changes_status_and_the_hand_overs_mark(cloud):
@@ -538,6 +757,10 @@ def test_a_changes_status_and_the_hand_overs_mark(cloud):
     assert world.names.change_status("/change/C1") is None
     stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "/change/C1", "Status": "DONE", "SubmittedAt": WHEN}})
     assert world.names.change_status("/change/C1") is None        # only the two states Route 53 documents are states
+    stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "/change/C2", "Status": "INSYNC", "SubmittedAt": WHEN}})
+    assert world.names.change_status("/change/C1") is None        # another change's status proves nothing
+    stubs["route53"].add_response("get_change", {"ChangeInfo": {"Id": "C1", "Status": "INSYNC", "SubmittedAt": WHEN}})
+    assert world.names.change_status("/change/C1") == "INSYNC"    # the same change, named without its prefix
     stubs["ssm"].add_response("get_parameter", {"Parameter": {"Name": MARK, "Value": "a" * 32}}, {"Name": MARK})
     assert world.names.mark_read() == "a" * 32
     stubs["ssm"].add_client_error("get_parameter", service_error_code="ParameterNotFound")

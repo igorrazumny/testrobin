@@ -45,7 +45,24 @@ class World:
         self.stopped, self.ids, self.service_fails = [], 0, 0
         self.ghost, self.alb, self.mover_takes, self.pending, self.selected = None, False, 0.0, 0, "testrobin:66"      # an old process that still answers; the edge back at the load balancer
         self.name_rev, self.journal_version = 8, 20     # what the name's done rests on, as the mover gives it
-        self.crowd, self.unadoptable = 0, None          # running tasks beside the one (then there is no single task); the adapter's reason against a definition
+        self.others, self.unadoptable = [], None         # running tasks beside the one, by ARN (then there is no single task); the adapter's reason against a definition
+        self.crowd_stops, self.crowd_made = True, 0     # a task of the crowd that goes reads as STOPPED; False: ECS does not show it as stopped (yet)
+        self.lagging, self.draining = [], 0             # tasks that are listed while no count shows them yet; tasks that still run and are no longer listed
+
+    @property
+    def crowd(self):
+        return len(self.others)
+
+    @crowd.setter
+    def crowd(self, count):
+        """`count` running tasks beside the one, each with an ARN of its own that is never used again (ECS never uses
+        one twice); those that go read as STOPPED, or are just gone."""
+        gone, self.others = self.others[count:], self.others[:count]
+        while len(self.others) < count:
+            self.crowd_made += 1
+            self.others.append(ARN.format(900 + self.crowd_made))
+        if self.crowd_stops:
+            self.stopped += [arn for arn in gone if arn not in self.stopped]
 
     # the store
     def load(self):
@@ -78,8 +95,9 @@ class World:
         if self.service_fails:
             self.service_fails -= 1
             raise owner.Unreadable("ECS did not answer")
-        t = None if self.crowd else self.task           # as the adapter gives it: a task only when exactly one runs
-        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd,
+        t = None if self.crowd or self.lagging else self.task      # as the adapter gives it: a task only when it is the one task listed, and runs
+        return {"task": t and t["arn"], "definition": t and t["definition"], "address": t and t["address"], "running": (1 if self.task else 0) + self.crowd + self.draining,
+                "listed": ([self.task["arn"]] if self.task else []) + list(self.others) + list(self.lagging),
                 "pending": self.pending, "desired": self.desired, "selected": self.selected, "closed_at_start": self.closed_at_start,
                 "restartable": self.restartable, "unadoptable": self.unadoptable, "stopped": list(self.stopped)}
 
@@ -605,8 +623,8 @@ def test_a_receipt_handed_in_late_resolves_the_unresolved_cycle_and_one_kept_aft
     run(w)
     assert phase(w) == "unresolved"                      # journalled, no receipt: it may have been sent
     other = dict(got["receipt"], op="another-operation")
-    refused = owner.step(w, receipt=other)               # a receipt is for ITS operation, by id
-    assert refused["state"] == "receipt-unsaved" and refused["receipt"] == other and w.state["open"]["outcome"] == "dispatching"
+    refused = owner.step(w, receipt=other)               # a receipt is for ITS operation, by id: one for no operation the state knows is stale
+    assert refused["state"] == "stale" and "receipt" not in refused and w.state["open"]["outcome"] == "dispatching"
     assert owner.step(w, receipt=got["receipt"])["state"] == "recorded" and phase(w) == "stopping" and w.state["why"] is None
     run(w)
     assert phase(w) == "asleep"
@@ -623,6 +641,112 @@ def test_a_receipt_handed_in_late_resolves_the_unresolved_cycle_and_one_kept_aft
     w3.save_mode = ["unknown-kept"]
     got = owner.step(w3)
     assert got["state"] == "store-unknown" and ("scale", 0) not in w3.calls and w3.state["open"] is None and phase(w3) == "waiting"
+
+
+def unanswered(count, applied=True):
+    """A change of the task count that was sent and not answered: the stop (count 0) or the start (count 1)."""
+    if count == 0:
+        w = waiting_world()
+        w.clock += 121
+    else:
+        w = asleep_world()
+        w.want["wake"] = 1
+    w.scale_mode = ["lost-applied" if applied else "lost-not-applied"]
+    run(w)
+    assert phase(w) == "unresolved" and w.state["open"]["outcome"] == "unknown" and w.state["open"]["count"] == count and w.calls.count(("scale", count)) == 1
+    return w
+
+
+def late(w, outcome, detail="the request's own answer, which came late"):
+    return {"op": w.state["open"]["id"], "kind": "scale", "outcome": outcome, "detail": detail}
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_a_late_acceptance_settles_a_change_of_the_task_count_that_was_recorded_as_unanswered(count):
+    """Trace 30 (I3, v .10): the request's own answer comes after the operation was recorded
+    as unanswered. Handed in, it takes the cycle out of unresolved and on; the same receipt again changes nothing; a
+    receipt for another operation is not this one's."""
+    w = unanswered(count)
+    receipt = late(w, "accepted")
+    version, state = w.version, copy.deepcopy(w.state)
+    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))      # no operation the state knows: stale, never handed in for ever
+    assert stray["state"] == "stale" and "no operation with that id" in stray["text"] and "receipt" not in stray and (w.version, w.state) == (version, state)
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == "recorded" and "is in the owner's state" in got["text"] and w.state["open"]["outcome"] == "accepted"
+    assert phase(w) == ("stopping" if count == 0 else "starting") and w.state["why"] is None
+    version, state = w.version, copy.deepcopy(w.state)
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and (w.version, w.state) == (version, state)
+    run(w)
+    assert phase(w) == ("asleep" if count == 0 else "awake") and w.calls.count(("scale", count)) == 1
+    again = owner.step(w, receipt=receipt)               # after its operation completed, the entry it made holds that answer
+    assert again["state"] == "recorded" and "its operation is closed" in again["text"]
+    assert owner.step(w, receipt=dict(receipt, outcome="refused"))["state"] == "stale"      # and no other answer
+
+
+def test_a_receipt_of_a_change_that_was_never_launched_is_held_by_the_entry_it_made():
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["unsent"]
+    run(w)
+    made = w.state["done"][-1]
+    assert made["what"] == "task count never launched" and phase(w) == "waiting"
+    receipt, version = {"op": made["op"], "kind": "scale", "outcome": "unsent", "detail": "never sent by its caller"}, w.version
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and owner.step(w, receipt=dict(receipt, outcome="accepted"))["state"] == "stale" and w.version == version
+
+
+def test_an_unanswered_change_whose_receipt_was_kept_without_an_answer_is_found_by_reading():
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode, w.save_mode = ["lost-applied"], ["ok", "unknown-kept"]
+    got = owner.step(w)
+    assert got["state"] == "unresolved" and "receipt" not in got and w.state["open"]["outcome"] == "unknown" and phase(w) == "unresolved"
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_a_late_refusal_of_an_unanswered_change_halts_as_a_refusal_in_time_does(count):
+    w = unanswered(count, applied=False)
+    receipt = late(w, "refused", "ServiceNotActiveException")
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == "recorded" and phase(w) == "halted" and w.state["open"] is None and w.state["goal"] is None
+    assert "refused the task count" in w.state["why"] and w.state["done"][-1]["what"] == "task count refused" and w.state["done"][-1]["op"] == receipt["op"]
+    version = w.version
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and w.version == version      # the entry that a refusal makes holds it
+    other = owner.step(w, receipt=dict(receipt, outcome="accepted"))                           # closed, and not by an acceptance: stale
+    assert other["state"] == "stale" and "its operation is closed (task count refused)" in other["text"] and w.version == version
+    run(w)
+    assert phase(w) == "halted" and w.calls.count(("scale", count)) == 1      # closed stays closed, and nothing is sent again by itself
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "unsent"])
+def test_a_receipt_that_says_less_settles_nothing_of_an_unanswered_change(outcome):
+    w = unanswered(1)
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=late(w, outcome))
+    assert got["state"] == ("recorded" if outcome == "unknown" else "stale") and (w.version, w.state) == (version, state)      # never applied
+    assert "its operation is recorded as unknown" in got["text"] and ("changes nothing and is not recorded" in got["text"]) == (outcome == "unsent")
+    assert run(w)[1]["state"] == "unresolved" and w.calls.count(("scale", 1)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "unknown", "unsent"])
+def test_no_receipt_changes_an_accepted_change_of_the_task_count(outcome):
+    w = stopping_world()
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=late(w, outcome, "another answer"))
+    assert got["state"] == ("recorded" if outcome == "accepted" else "stale") and (w.version, w.state) == (version, state) and state["open"]["outcome"] == "accepted"
+    assert "its operation is recorded as accepted" in got["text"] and ("receipt" not in got) and got["again"]
+
+
+@pytest.mark.parametrize("saves, said, outcome", [(["unknown-lost"], "recorded", "accepted"), (["unknown-kept"], "recorded", "accepted"), (["conflict"], "recorded", "accepted"),
+                                                  (["raise"], "recorded", "accepted"), (["unknown-lost", "unknown-lost"], "receipt-unsaved", "unknown")])
+def test_a_late_receipt_is_never_called_recorded_while_the_state_read_back_says_unanswered(saves, said, outcome):
+    """A save that is not answered is read back: an unanswered entry with the same id is NOT the receipt. It is written
+    once more; and when that fails too, the receipt goes back to the caller."""
+    w = unanswered(1)
+    receipt = late(w, "accepted")
+    w.save_mode = list(saves)
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == said and w.state["open"]["outcome"] == outcome and (got.get("receipt") == receipt) == (said == "receipt-unsaved")
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and w.state["open"]["outcome"] == "accepted"
 
 
 def test_the_wait_counts_from_after_the_confirming_call():
@@ -846,6 +970,84 @@ def test_every_task_seen_during_an_accepted_stop_must_read_as_stopped():
     w.stopped.append(replacement)
     owner.step(w)
     assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [replacement] and isinstance(w.state["goal"]["since"], float)
+
+
+def stopping_world():
+    """An accepted stop that has not completed: the bound task still runs, and is the one task listed."""
+    w = waiting_world()
+    w.clock += 121
+    w.scale_mode = ["slow"]
+    run(w)
+    assert phase(w) == "stopping" and w.state["open"]["outcome"] == "accepted" and w.service()["listed"] == [w.state["task"]]
+    return w
+
+
+def test_two_tasks_listed_at_once_during_an_accepted_stop_are_both_remembered_and_each_owes_its_stopped_reading():
+    """The bound task has stopped and two replacements are listed at once, so
+    that no single task can be named. Both are remembered in the step that sees them, in ONE write and before anything
+    else; they leave the list before they read as stopped, and asleep is not written until each of them does; then
+    the app is brought up again, with no visitor."""
+    w = stopping_world()
+    bound = w.state["task"]
+    w.stop_task()
+    w.crowd_stops = False                                # a task that leaves the list is not yet shown as stopped
+    w.crowd = 2
+    first, second = w.others
+    version, calls = w.version, list(w.calls)
+    got = owner.step(w)
+    assert (got["state"], got["again"], w.version, w.state["affected"], w.calls) == ("progress", True, version + 1, [first, second], calls)
+    assert w.service()["task"] is None and phase(w) == "stopping"      # no single task was ever named
+    assert run(w)[1]["state"] == "pending" and w.version == version + 1      # nothing new is listed: nothing is written again
+    w.crowd = 0
+    for _ in range(3):
+        assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"      # gone from the list is not stopped
+    w.stopped.append(first)
+    assert run(w)[1]["state"] == "pending" and phase(w) == "stopping"          # one of the two is not both
+    w.stopped.append(second)
+    owner.step(w)
+    assert phase(w) == "asleep" and bare(w.state["goal"]) == {"kind": "recover"} and w.state["done"][-1]["also_stopped"] == [first, second] and w.state["affected"] == []
+    run(w)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and w.state["task"] == w.task["arn"] != bound
+
+
+def test_only_what_is_new_in_the_listing_is_written_and_the_bound_task_is_never_among_the_affected():
+    w = stopping_world()                                 # the bound task still runs and is listed: that is no replacement
+    version = w.version
+    assert run(w)[1]["state"] == "pending" and w.version == version and not w.state.get("affected")
+    w.crowd = 1                                          # another task beside it
+    owner.step(w)
+    assert w.state["affected"] == w.others and w.version == version + 1
+    w.crowd = 2                                          # and one more: only the new one is added
+    real = w.service
+    w.service = lambda: dict(real(), listed=real()["listed"] * 2)      # a list that names a task twice names it once
+    owner.step(w)
+    assert w.state["affected"] == w.others and len(set(w.others)) == 2 and w.version == version + 2
+    assert run(w)[1]["state"] == "pending" and w.version == version + 2 and w.state["task"] not in w.state["affected"]
+
+
+@pytest.mark.parametrize("listed", ["absent", None, "arn", ("arn",), [None], [""], [7], {"arn": 1}])
+@pytest.mark.parametrize("at", ["awake", "stopping", "asleep"])
+def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading(listed, at):
+    """Trace 28: a missing or malformed list is never taken for an empty one, in any phase. With a sleep wanted while
+    awake, a stop completing, and a start wanted while asleep: the call stops, and nothing is written or sent."""
+    w = {"awake": World, "stopping": stopping_world, "asleep": asleep_world}[at]()
+    w.want.update({"awake": {"sleep": w.want["sleep"] + 1}, "stopping": {}, "asleep": {"back": 1}}[at])
+    if at == "stopping":
+        w.stop_task()                                    # with an empty list this reading would complete the stop
+    real = w.service
+
+    def spoiled():
+        snap = real()
+        snap.pop("listed") if listed == "absent" else snap.update(listed=listed)
+        return snap
+    w.service = spoiled
+    version, state, calls = w.version, copy.deepcopy(w.state), list(w.calls)
+    for _ in range(2):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "does not say which tasks it lists" in got["text"] and (w.version, w.state, w.calls) == (version, state, calls)
+    w.service = real
+    run(w)
+    assert w.version > version and phase(w) != state["phase"]
 
 
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
@@ -1106,24 +1308,30 @@ def asleep_world():
     return w
 
 
-@pytest.mark.parametrize("shape", ["two running tasks", "one pending task"])
+SHAPES = {"two running tasks": (2, 0, [], 0), "one pending task": (0, 1, [], 0), "one task listed while every count reads 0": (0, 0, [ARN.format(800)], 0),
+          "one task that still runs and is no longer listed": (0, 0, [], 1)}
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("asked", ["wake", "back"])
 def test_a_start_is_sent_only_to_a_service_that_is_positively_empty(shape, asked):
     """The adapter's contract, section 12.1, from two offline probes of 2026-12-02: no single task is not
-    no task. With two running tasks, or one that is pending, at desired 0, nothing is started and nothing is written,
-    from asleep and on the way back alike; once the service is empty the start goes out, once."""
+    no task. With two running tasks, or one that is pending, or one that is only listed yet (the owner's contract v .9:
+    "no task" is said of the list), or one that ECS is stopping and still counts as running, at desired 0, nothing is
+    started and nothing is written, from asleep and on the way back alike; once the service is empty the start goes
+    out, once."""
     w = asleep_world()
     if asked == "back":                                  # the way back from a phase that is not asleep, with no task and none wanted
         w.state.update(phase="halted", why="a refusal")
         w.alb = True
     w.want[asked] = 1
-    w.crowd, w.pending = (2, 0) if shape == "two running tasks" else (0, 1)
+    w.crowd, w.pending, w.lagging, w.draining = SHAPES[shape]
     run(w)                                               # a wake is latched first; then the call stops
     version, state = w.version, copy.deepcopy(w.state)
     got = run(w)[1]
     assert got["state"] == "stopped" and ("not empty" in got["text"] or "shows desired 0" in got["text"])
     assert ("scale", 1) not in w.calls and (w.version, w.state) == (version, state)
-    w.crowd, w.pending = 0, 0
+    w.crowd, w.pending, w.lagging, w.draining = 0, 0, [], 0
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and not w.app["closed"]
 

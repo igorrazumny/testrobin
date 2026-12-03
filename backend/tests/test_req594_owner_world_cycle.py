@@ -171,6 +171,7 @@ def test_a_body_that_stalls_past_the_total_time_is_unanswered_and_a_gate_command
     assert world.gate(COMMAND) == ("unanswered", "no answer within 0.3 s") and world.outstanding() == 1      # it may still arrive
     assert world.gate(COMMAND) == ("unanswered", "not sent: an earlier change of this function has not returned")
     assert world.settle(5) == 0 and [seen[0] for seen in server.seen] == ["GET", "POST"]
+    assert world.late() == []                        # a gate command's late answer is dropped: the same numbered command is repeated
 
 
 def test_a_certificate_that_does_not_verify_gets_no_request(app):
@@ -327,6 +328,7 @@ def steps(cloud, world, until, most=60, before=None):
         if before:
             before(cloud.table.value(store.OWNER))
         got = owner.step(world.step(), receipt=held)
+        assert got["state"] != "stale", got               # this caller holds what it hands in: its stop is still the open one
         held = got["receipt"] if got.get("receipt") is not None else None if got["state"] == "recorded" else held
         said.append(got["state"])
         cloud.tick()
@@ -397,12 +399,197 @@ def test_a_service_that_is_not_empty_is_never_started_on(cloud_asleep):
     assert said[0] == "latched" and set(said[1:]) == {"stopped"} and cloud.counts == [0] and cloud.commands[-1][0] == "closed"
 
 
+def test_tasks_listed_while_a_stop_completes_each_owe_their_stopped_reading_through_the_world():
+    """The owner's trace 27, through the REAL owner, mover, store and
+    world: after an accepted stop the bound task has stopped and two replacement tasks are listed at once. The world
+    names no single task and still gives both identities; the owner remembers both in that step; they leave the list
+    while ECS is still taking them down, and asleep is not written until each reads STOPPED. Then the app is brought
+    up again with no visitor. (The probe expected "pending" of the step that sees the two; it now records them and
+    says "progress". Its last assertion, that asleep is not written, is the requirement.)"""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    state, _ = steps(cloud, world, lambda s: s["phase"] == "stopping")
+    assert (state["open"]["count"], state["open"]["outcome"]) == (0, "accepted") and cloud.status[TASKS.format(1)] == "STOPPED"
+    extras = [TASKS.format(8), TASKS.format(9)]
+    cloud.wanted = list(extras)
+    for n, arn in zip((8, 9), extras):
+        cloud.status[arn], cloud.cards[arn], cloud.starts[arn] = "RUNNING", (f"eni-{n:016d}", f"18.117.5.{n}"), f"s{n}"
+    snap = world.step()
+    snap.load()
+    snap = snap.service()
+    assert snap["task"] is None and snap["listed"] == extras and snap["running"] == 2 and snap["stopped"] == [TASKS.format(1)]
+    got = owner.step(world.step())
+    seen = cloud.table.value(store.OWNER)
+    assert got["state"] == "progress" and seen["affected"] == extras and seen["phase"] == "stopping"
+    cloud.wanted = []
+    for arn in extras:
+        cloud.status[arn] = "DEPROVISIONING"             # gone from the list, not counted as running, and not stopped yet
+    for _ in range(3):
+        assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[0]] = "STOPPED"
+    assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[1]] = "STOPPED"
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"]["kind"] == "recover" and asleep["done"][-1]["also_stopped"] == extras and asleep["affected"] == []
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and cloud.running() == [TASKS.format(2)]
+    assert state["task"] == TASKS.format(2) and state["goal"] is None and state["wake"] == {"pending": 0, "served": 0} and cloud.gate["admission"] == "open"
+
+
+def stop_with_two_more():
+    """(the cloud, the world, the two): an accepted stop whose bound task has stopped, and two other tasks that the
+    service lists as running at once."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    state, _ = steps(cloud, world, lambda s: s["phase"] == "stopping")
+    assert (state["open"]["count"], state["open"]["outcome"]) == (0, "accepted") and cloud.status[TASKS.format(1)] == "STOPPED"
+    extras = [TASKS.format(8), TASKS.format(9)]
+    cloud.wanted = list(extras)
+    for n, arn in zip((8, 9), extras):
+        cloud.status[arn], cloud.cards[arn], cloud.starts[arn] = "RUNNING", (f"eni-{n:016d}", f"18.117.5.{n}"), f"s{n}"
+    return cloud, world, extras
+
+
+@pytest.mark.parametrize("failure", ["a lost condition", "no answer, not applied", "no answer, applied"])
+def test_an_observation_that_cannot_be_written_is_handed_back_and_never_forgotten_through_the_world(failure):
+    """The owner's trace 29, through the REAL owner, mover, store and world: the write that records the two listed tasks loses its condition, or is not answered; then both leave
+    the list while ECS is still taking them down. The step hands the observation back as a receipt bound to the stop;
+    handed in, it is recorded although neither is listed any more; asleep is not written until each reads STOPPED, and
+    then the app is brought up again. (The probes expected "conflict" or "store-unknown" of the step that sees the two,
+    and their next step handed nothing in. The step now answers "receipt-unsaved" with the receipt, and its caller
+    hands it in before anything else. Their last assertion, that asleep is not written, is the requirement.)"""
+    cloud, world, extras = stop_with_two_more()
+    stop, version = cloud.table.value(store.OWNER)["open"]["id"], cloud.table.number(store.OWNER_VERSION)
+    if failure == "a lost condition":                    # another writer was first: the version moved under this step
+        real = cloud.update_item
+
+        def lose(**asked):
+            cloud.update_item = real
+            cloud.table.item[store.OWNER_VERSION] = {"N": str(version + 1)}
+            return real(**asked)
+        cloud.update_item = lose
+    else:
+        cloud.table.mode = ["raise-before" if failure == "no answer, not applied" else "lost-after"]
+    got = owner.step(world.step())
+    receipt, kept = got.get("receipt"), failure == "no answer, applied"
+    assert got["state"] == "receipt-unsaved" and receipt == {"stop": stop, "kind": "seen", "tasks": extras} and cloud.counts == [0]
+    assert cloud.table.value(store.OWNER).get("affected", []) == (extras if kept else [])
+    cloud.wanted = []
+    for arn in extras:
+        cloud.status[arn] = "DEPROVISIONING"             # gone from the list, not counted as running, and not stopped yet
+    if not kept:
+        cloud.table.mode = ["raise-before"]              # the hand-in's own write is not answered either: given back again
+        again = owner.step(world.step(), receipt=receipt)
+        assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and "affected" not in cloud.table.value(store.OWNER)
+        cloud.table.mode = ["lost-after"] if failure == "a lost condition" else []      # and once applied without an answer: found by reading
+    writes = len(cloud.table.writes)
+    assert owner.step(world.step(), receipt=receipt)["state"] == "recorded" and cloud.table.value(store.OWNER)["affected"] == extras
+    assert len(cloud.table.writes) == writes + (0 if kept else 1)      # what is there already is found by reading, and not written again
+    for _ in range(3):
+        assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[0]] = "STOPPED"
+    assert owner.step(world.step())["state"] == "pending" and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.status[extras[1]] = "STOPPED"
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"]["kind"] == "recover" and asleep["done"][-1]["also_stopped"] == extras
+    late = owner.step(world.step(), receipt=receipt)     # handed in once more after its stop completed with both read as stopped
+    assert late["state"] == "recorded" and "complete" in late["text"]
+    other = owner.step(world.step(), receipt=dict(receipt, tasks=[TASKS.format(7)]))      # and one the stop never read: stale, never recorded
+    assert other["state"] == "stale" and TASKS.format(7) in other["text"] and "receipt" not in other and cloud.table.value(store.OWNER) == asleep
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and state["goal"] is None and cloud.gate["admission"] == "open"
+
+
+def test_a_stop_is_not_complete_while_the_service_still_lists_the_stopped_task_through_the_world():
+    """The owner's trace 32: the bound task reads STOPPED and
+    ListTasks still names it, every count 0. The stop's completion rests on the same empty service as every start."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    steps(cloud, world, lambda s: s["phase"] == "stopping")
+    bound = TASKS.format(1)
+    cloud.wanted = [bound]
+    assert cloud.status[bound] == "STOPPED"
+    env = world.step()
+    env.load()
+    snap = env.service()
+    assert snap["listed"] == [bound] and snap["stopped"] == [bound] and snap["task"] is None and not owner.empty(snap)
+    assert (snap["running"], snap["pending"], snap["desired"]) == (0, 0, 0)
+    for _ in range(3):
+        got = owner.step(world.step())
+        assert got["state"] == "pending" and "1 listed" in got["text"] and cloud.table.value(store.OWNER)["phase"] == "stopping"
+    cloud.wanted = []
+    owner.step(world.step())
+    asleep = cloud.table.value(store.OWNER)
+    assert asleep["phase"] == "asleep" and asleep["goal"] is None and asleep["done"][-1]["also_stopped"] == []
+
+
 @pytest.fixture
 def cloud_asleep():
     cloud, world = living()
     cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
     steps(cloud, world, lambda s: s["phase"] == "asleep")
     return cloud, world
+
+
+def test_a_start_that_answers_after_the_world_went_on_is_settled_by_its_own_late_receipt(cloud_asleep, monkeypatch):
+    """The start's answer comes after the world
+    went on without the call. The operation is journalled as unanswered and nothing else is sent; when the call returns,
+    its validated success is kept as the receipt of exactly that operation, by its id; handed in, it takes the owner
+    out of unresolved and the wake goes on to the task that start made (the owner's contract, I3, trace 30)."""
+    cloud, world = cloud_asleep
+    cloud.intent["wake_pending"] = 1
+    release, real = threading.Event(), cloud.update_service
+    cloud.update_service = lambda **asked: release.wait(5) and real(**asked)
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.remaining = lambda: world.reserve + 0.05
+    said = [owner.step(world.step())["state"] for _ in range(2)]      # the wake is latched; then the start is journalled and sent
+    state = cloud.table.value(store.OWNER)
+    assert said == ["latched", "unresolved"] and state["open"]["outcome"] == "unknown" and world.outstanding() == 1 and cloud.counts == [0]
+    assert owner.step(world.step())["state"] == "unresolved" and world.late() == []
+    release.set()
+    assert world.settle(2) == 0 and cloud.counts == [0, 1]
+    receipts = world.late()
+    assert receipts == [{"op": state["open"]["id"], "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}]
+    assert cloud.table.value(store.OWNER)["phase"] == "unresolved" and world.late() == []      # held by its caller, it has settled nothing yet
+    world.remaining = lambda: 300.0
+    got = owner.step(world.step(), receipt=receipts[0])
+    after = cloud.table.value(store.OWNER)
+    assert got["state"] == "recorded" and (after["phase"], after["open"]["outcome"], after["why"]) == ("starting", "accepted", None)
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and state["task"] == TASKS.format(2) and state["wake"]["served"] == 1
+
+
+def test_a_name_change_that_answers_after_the_world_went_on_is_recorded_by_its_own_late_receipt(monkeypatch):
+    """Trace 31 through the real owner, mover, store and world: the park's one request is answered after the world went
+    on. The claim is recorded as unanswered, which the insync rule can never settle; the late acceptance, bound to that
+    claim, is recorded with its change id, and the change is then confirmed by that id. One request went out."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    steps(cloud, world, lambda s: s["phase"] == "parking")
+    release, real = threading.Event(), cloud.change_resource_record_sets
+    cloud.change_resource_record_sets = lambda **asked: release.wait(5) and real(**asked)
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.remaining = lambda: world.reserve + 0.05
+    for _ in range(6):
+        got = owner.step(world.step())
+        if got["state"] == "unresolved":
+            break
+    journal = cloud.table.value(store.JOURNAL)
+    assert got["state"] == "unresolved" and (journal["open"]["outcome"], journal["open"]["id"]) == ("unanswered", None) and world.outstanding() == 1 and cloud.changes == []
+    assert owner.step(world.step())["state"] == "unresolved" and world.late() == []      # the insync rule settles no change without an id
+    release.set()
+    assert world.settle(2) == 0 and len(cloud.changes) == 1
+    receipts = world.late()
+    assert receipts == [{"claim": journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0001"}]
+    world.remaining = lambda: 300.0
+    got = owner.step(world.step(), receipt=receipts[0])
+    journal = cloud.table.value(store.JOURNAL)
+    assert got["state"] == "recorded" and (journal["open"]["outcome"], journal["open"]["id"]) == ("accepted", "/change/C0001")
+    state, said = steps(cloud, world, lambda s: s["phase"] == "asleep")
+    assert "stopped" not in said and len(cloud.changes) == 1 and mover.canonical(NAME, cloud.sets)["mode"] == "parked"
+    assert cloud.table.value(store.JOURNAL)["published"]["id"] == "/change/C0001" and cloud.counts == [0]
 
 
 def test_a_refused_task_count_is_said_from_the_real_exception_through_the_owner(cloud_asleep):
