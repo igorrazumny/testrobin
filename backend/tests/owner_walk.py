@@ -9,8 +9,9 @@ them in seconds (the third needs somebody else changing the task count, which th
 What it does: from a seed it draws a sequence of events (operators' sleep and back intents, visitors' wakes, a
 replaced task, a task gone, a pending task, a second running task and a task that is listed while no count shows it
 (each also while no task is wanted), another selected definition, work starting and ending, the clock, lost
-gate answers, every answer the task count and the store can give, the mover's result labels with and without a
-receipt) and, between them, invokes the owner as its caller must: again while it says so, a receipt handed in before
+gate answers, every answer the task count and the store can give, the late answer of a change of the task count that
+was not answered in time, the mover's result labels with and without a receipt) and, between them, invokes the owner
+as its caller must: again while it says so, a receipt handed in before
 anything else and again until it is recorded. Every other stop takes its time, as a stop at ECS does: the task runs
 on until the event that completes the stop, or until the quiet end; so the walk spends time where a stop drains and
 other tasks can be listed beside it. Then the world goes quiet and the owner is given time to come to rest.
@@ -33,8 +34,10 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
     a task the owner forgot is exactly what this rule must find. A reading taken in a step whose write was not
     confirmed is the one exception, as the contract's limit says: the next reading decides
  S8 the wake's numbers never go back; S9 a sleep intent begins at most once (section 5)
+ S10 when the owner answers "recorded" for a TERMINAL receipt of the task count (accepted, refused), the state it leaves
+    holds that answer or a settled one: never an unanswered entry with the same id (I3, section 4a.1)
  L  at rest, with the world quiet, the owner is awake or asleep with nothing owed, or blocked for a stated reason
-    (an unanswered change of the task count, or halted)
+    (an unanswered change of the task count whose own answer never came, or halted)
 
 Its limits, said plainly: the name's mover is the suite's script of result labels, not the real mover (the suite's
 two real-mover cases stay); nobody else changes the task count; a replaced task, and a task of the crowd that goes,
@@ -45,7 +48,7 @@ Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-eight planted defects, so that a walk that finds nothing means something.
+ten planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -67,7 +70,7 @@ suite = load_suite()
 RECEIPT = {"claim": "c" * 32, "outcome": "accepted", "detail": "/change/C0009"}
 QUIET_INVOCATIONS = 40
 EVENTS = [("sleep", 5), ("wake", 4), ("back", 2), ("replace", 4), ("vanish", 1), ("pending", 2), ("crowd", 2), ("listed-only", 1), ("selected", 1), ("work", 3), ("work-ends", 3),
-          ("clock", 8), ("gate-lost", 4), ("scale-says", 4), ("save-says", 4), ("mover-says", 4), ("service-fails", 1), ("stop-completes", 4), ("db", 1)]
+          ("clock", 8), ("gate-lost", 4), ("scale-says", 4), ("save-says", 4), ("mover-says", 4), ("service-fails", 1), ("stop-completes", 4), ("db", 1), ("late-answer", 3)]
 
 
 class Violation(Exception):
@@ -85,6 +88,7 @@ class Probe(suite.World):
         self.holding = None                              # the receipt the caller holds, as invoke() last left it (for the display)
         self.crowd_stops, self.lag_made, self.stops = False, 0, 0      # a task of the crowd that goes reads as STOPPED a little later, like a replaced one
         self.owed, self.glimpsed = [], []                # S7's own record: the tasks listed while an accepted stop completes; this step's reading
+        self.unheard, self.arrived, self.heard = None, None, None      # the true answer of a change not answered in time; that answer once it has come; the operation it was handed in for
 
     def service(self):
         snap = super().service()
@@ -141,6 +145,11 @@ class Probe(suite.World):
         stop = new.get("open") or {}
         if not (stop.get("kind") == "scale" and stop.get("count") == 0):
             self.owed = []                               # no stop is open: nothing is owed to it
+        was = old.get("open") or {}
+        if was.get("kind") == "scale" and was.get("outcome") == "unknown" and not (stop.get("id") == was["id"] and stop.get("outcome") == "unknown"):
+            self.lost_scale = False                      # its own late answer settled it: accepted, or refused and closed
+            if any(d.get("what") == "task count refused" and d.get("op") == was["id"] for d in new.get("done") or []):
+                self.refused_at = self.want["back"]
         if new["phase"] == "closing" and old["phase"] == "awake":
             seq = (new.get("cycle") or {}).get("seq")
             if seq in self.begun:
@@ -206,7 +215,8 @@ class Probe(suite.World):
                 self.scale_mode.append("slow")
         got = super().scale(count)
         if got[0] == "unknown":
-            self.lost_scale = True
+            self.lost_scale = True                       # and what the service really answered, which may still arrive (the late-answer event)
+            self.unheard = {"op": (self.state.get("open") or {}).get("id"), "kind": "scale", "outcome": "accepted" if mode == "lost-applied" else "refused", "detail": "its own answer, late"}
         if got[0] == "refused":
             self.refused_at = self.want["back"]
         return got
@@ -274,6 +284,9 @@ def event(rng, w):
             w.stop_task()
     elif kind == "db":
         w.db_ready = not w.db_ready
+    elif kind == "late-answer":                          # the request's own answer comes after all; its caller hands it in at the next invocation
+        if w.unheard is not None:
+            w.arrived, w.unheard = w.unheard, None
     return f"{kind} {said}".strip()
 
 
@@ -287,6 +300,9 @@ def invoke(w, held, limit=60):
         seen.append(got["state"])
         if held is not None:
             if got["state"] == "recorded":
+                op = w.state.get("open") or {}
+                if held.get("outcome") in ("accepted", "refused") and op.get("id") == held.get("op") and op.get("outcome") in ("dispatching", "unknown"):
+                    raise Violation(f"S10 a {held['outcome']} receipt is called recorded while its operation is still recorded as {op['outcome']}")
                 held = None
                 continue
             w.holding = got.get("receipt", held)
@@ -312,11 +328,15 @@ def rest(w, held, note=None):
         if w.task is not None and w.desired == 0:
             w.stop_task()                                # and stops what is not wanted
         w.settle_dying()
+        if held is None and w.arrived is not None:       # a late answer that has come is handed in; one that has not come stays unheard
+            held, w.arrived, w.heard = w.arrived, None, w.arrived["op"]
         seen, held = invoke(w, held)
         if note:
             note(f"quiet: {seen[-3:]}")
         w.clock += 61
     s, op = w.state, w.state.get("open")
+    if op and op["kind"] == "scale" and op["outcome"] in ("dispatching", "unknown") and op["id"] == w.heard:
+        raise Violation(f"L at rest: the change's own answer came and was handed in, and its operation is still recorded as {op['outcome']}")
     if (op and op["kind"] == "scale" and op["outcome"] in ("dispatching", "unknown")) or s["phase"] == "halted":
         return "blocked"
     wake = s.get("wake") or {"pending": 0, "served": 0}
@@ -344,6 +364,8 @@ def one(seed, owner=None, show=None):
         for _ in range(rng.randint(4, 28)):
             for _ in range(rng.choice([0, 1, 1, 2, 3])):
                 note("event: " + event(rng, w))
+            if held is None and w.arrived is not None:   # a late answer is a receipt like any other: handed in before anything else
+                held, w.arrived, w.heard = w.arrived, None, w.arrived["op"]
             seen, held = invoke(w, held)
             note(f"invoked: {seen[-4:]}")
         note("the world goes quiet")

@@ -643,6 +643,87 @@ def test_a_receipt_handed_in_late_resolves_the_unresolved_cycle_and_one_kept_aft
     assert got["state"] == "store-unknown" and ("scale", 0) not in w3.calls and w3.state["open"] is None and phase(w3) == "waiting"
 
 
+def unanswered(count, applied=True):
+    """A change of the task count that was sent and not answered: the stop (count 0) or the start (count 1)."""
+    if count == 0:
+        w = waiting_world()
+        w.clock += 121
+    else:
+        w = asleep_world()
+        w.want["wake"] = 1
+    w.scale_mode = ["lost-applied" if applied else "lost-not-applied"]
+    run(w)
+    assert phase(w) == "unresolved" and w.state["open"]["outcome"] == "unknown" and w.state["open"]["count"] == count and w.calls.count(("scale", count)) == 1
+    return w
+
+
+def late(w, outcome, detail="the request's own answer, which came late"):
+    return {"op": w.state["open"]["id"], "kind": "scale", "outcome": outcome, "detail": detail}
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_a_late_acceptance_settles_a_change_of_the_task_count_that_was_recorded_as_unanswered(count):
+    """Trace 30 (I3, v .10): the request's own answer comes after the operation was recorded
+    as unanswered. Handed in, it takes the cycle out of unresolved and on; the same receipt again changes nothing; a
+    receipt for another operation is not this one's."""
+    w = unanswered(count)
+    receipt = late(w, "accepted")
+    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))
+    assert stray["state"] == "receipt-unsaved" and w.state["open"]["outcome"] == "unknown"
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == "recorded" and "is in the owner's state" in got["text"] and w.state["open"]["outcome"] == "accepted"
+    assert phase(w) == ("stopping" if count == 0 else "starting") and w.state["why"] is None
+    version, state = w.version, copy.deepcopy(w.state)
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and (w.version, w.state) == (version, state)
+    run(w)
+    assert phase(w) == ("asleep" if count == 0 else "awake") and w.calls.count(("scale", count)) == 1
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_a_late_refusal_of_an_unanswered_change_halts_as_a_refusal_in_time_does(count):
+    w = unanswered(count, applied=False)
+    receipt = late(w, "refused", "ServiceNotActiveException")
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == "recorded" and phase(w) == "halted" and w.state["open"] is None and w.state["goal"] is None
+    assert "refused the task count" in w.state["why"] and w.state["done"][-1]["what"] == "task count refused" and w.state["done"][-1]["op"] == receipt["op"]
+    version = w.version
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and owner.step(w, receipt=dict(receipt, outcome="accepted"))["state"] == "recorded" and w.version == version
+    run(w)
+    assert phase(w) == "halted" and w.calls.count(("scale", count)) == 1      # closed stays closed, and nothing is sent again by itself
+
+
+@pytest.mark.parametrize("outcome", ["unknown", "unsent"])
+def test_a_receipt_that_says_less_settles_nothing_of_an_unanswered_change(outcome):
+    w = unanswered(1)
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=late(w, outcome))
+    assert got["state"] == "recorded" and (w.version, w.state) == (version, state)      # let go, and never applied
+    assert ("changes nothing: its operation is recorded as unknown" in got["text"]) == (outcome == "unsent")
+    assert run(w)[1]["state"] == "unresolved" and w.calls.count(("scale", 1)) == 1
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "refused", "unknown", "unsent"])
+def test_no_receipt_changes_an_accepted_change_of_the_task_count(outcome):
+    w = stopping_world()
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=late(w, outcome, "another answer"))
+    assert got["state"] == "recorded" and (w.version, w.state) == (version, state) and state["open"]["outcome"] == "accepted"
+    assert ("changes nothing: its operation is recorded as accepted" in got["text"]) == (outcome != "accepted")
+
+
+@pytest.mark.parametrize("saves, said, outcome", [(["unknown-lost"], "recorded", "accepted"), (["unknown-kept"], "recorded", "accepted"), (["conflict"], "recorded", "accepted"),
+                                                  (["raise"], "recorded", "accepted"), (["unknown-lost", "unknown-lost"], "receipt-unsaved", "unknown")])
+def test_a_late_receipt_is_never_called_recorded_while_the_state_read_back_says_unanswered(saves, said, outcome):
+    """A save that is not answered is read back: an unanswered entry with the same id is NOT the receipt. It is written
+    once more; and when that fails too, the receipt goes back to the caller."""
+    w = unanswered(1)
+    receipt = late(w, "accepted")
+    w.save_mode = list(saves)
+    got = owner.step(w, receipt=receipt)
+    assert got["state"] == said and w.state["open"]["outcome"] == outcome and (got.get("receipt") == receipt) == (said == "receipt-unsaved")
+    assert owner.step(w, receipt=receipt)["state"] == "recorded" and w.state["open"]["outcome"] == "accepted"
+
+
 def test_the_wait_counts_from_after_the_confirming_call():
     """Invariant I8."""
     w = World()

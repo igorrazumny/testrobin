@@ -1,6 +1,6 @@
 """REQ-594 step 6 part 4 (b): the owner's random walk (backend/tests/owner_walk.py), TC-REQ-594-79.
 
-The suite runs a small fixed range of seeds, and eight planted defects that the walk must find at seeds that are fixed
+The suite runs a small fixed range of seeds, and ten planted defects that the walk must find at seeds that are fixed
 here: a walk that finds nothing says something only if it finds what is there. Larger searches are run by hand
 (`python backend/tests/owner_walk.py 40000 0`); they are a search, not a proof.
 """
@@ -42,17 +42,21 @@ def test_the_walk_finds_nothing_in_a_fixed_range_of_seeds_and_every_kind_of_end_
 
 # (what is planted, the owner's text, its replacement, the rules that must report it, the seeds that do)
 PLANTED = [
-    ("a third gate command over an unanswered open", '            if before and before[-1]["admission"] == "open":', '            if False:', {"S4"}, [112, 153]),
-    ("a refused start sent again by itself", 'phase="halted", open=None, goal=None,', 'phase="halted", open=None,', {"S2"}, [1731, 9461]),
+    ("a third gate command over an unanswered open", '            if before and before[-1]["admission"] == "open":', '            if False:', {"S4"}, [12, 112]),
+    ("a refused start sent again by itself", 'phase="halted", open=None, goal=None,', 'phase="halted", open=None,', {"S2"}, [720, 1688]),
     ("effects on a service that is not settled", '        if settled(snap):                                                  # bound or not',
-     '        if False:                                                  # bound or not', {"S1", "S3"}, [4, 7]),
+     '        if False:                                                  # bound or not', {"S1", "S3"}, [0, 17]),
     ("the back intent taken only after the stop", 'if (back_new or (goal.get("kind") == "back" and phase not in ("starting", "proving", "opening"))) and phase != "asleep":',
      'if back_new and phase in ("unresolved", "halted"):', {"S1", "L"}, [5, 9]),
-    ("asleep without every task read as stopped", 'if not gone or snap["running"]', 'if snap["running"]', {"S7"}, [175, 626]),
-    ("a goal dropped by a start that was never launched", '            if wake_due or back_new or goal:', '            if wake_due or back_new:', {"L"}, [675, 1338]),
-    ("a start sent to a service that is not empty", '            if not empty(snap):', '            if snap["task"] is not None or snap["desired"] != 0:', {"S2"}, [982, 2164]),
+    ("asleep without every task read as stopped", 'if not gone or snap["running"]', 'if snap["running"]', {"S7"}, [387, 558]),
+    ("a goal dropped by a start that was never launched", '            if wake_due or back_new or goal:', '            if wake_due or back_new:', {"L"}, [84, 657]),
+    ("a start sent to a service that is not empty", '            if not empty(snap):', '            if snap["task"] is not None or snap["desired"] != 0:', {"S2"}, [270, 1915]),
     ("a task listed during an accepted stop is forgotten", '                if seen:                                # EVERY listed task', '                if False:                                # EVERY listed task',
-     {"S7"}, [1141, 1526]),
+     {"S7"}, [1074, 1526]),
+    ("a terminal receipt called recorded over an unanswered entry", 'return op["outcome"] == "accepted" or (op["outcome"] == "unknown" and receipt["outcome"] not in ("accepted", "refused"))',
+     'return op["outcome"] != "dispatching"', {"S10"}, [937, 2315]),
+    ("a late acceptance that an unanswered operation does not take", 'if op["outcome"] != "dispatching" and not (op["outcome"] == "unknown" and outcome in ("accepted", "refused")):',
+     'if op["outcome"] != "dispatching":', {"L"}, [186, 270]),
 ]
 
 

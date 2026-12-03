@@ -28,7 +28,8 @@ Every call goes the same way:
 
 The rules behind it:
 - One gate or task-count operation is open at a time (`open`), with an id, written before it is sent and never sent
-  again unanswered. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
+  again unanswered. A change of the task count that is recorded as unanswered is settled by its own request's later
+  terminal answer, handed in as its receipt, and by nothing else; an accepted one takes no other outcome. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
   CONFIRMED busy close. The ONE higher-numbered command over an unanswered one is the open of the way back or of a
   recovery on the same process (I3's exception): the unanswered command is carried in full into that open's envelope
   and is recorded as superseded only when the open is confirmed. An open that is journalled for the same process and
@@ -204,11 +205,16 @@ def write(env, version, state, done, text, again=True, **more):
 
 
 def with_receipt(state, receipt, now):
-    """The owner's state once a task-count receipt is in it; None when it names no open, unrecorded operation of this state."""
+    """The owner's state once a task-count receipt is in it; None when the receipt changes nothing of this state: it
+    names no open operation, or its operation cannot take it. An operation with no receipt yet takes any. One that is
+    recorded as unanswered takes only its own request's later TERMINAL answer, accepted or refused (I3): a receipt that
+    says less (not answered, never sent) settles nothing of it. One that is accepted takes nothing more."""
     op = state.get("open")
-    if not op or op.get("kind") != "scale" or op.get("id") != receipt["op"] or op["outcome"] != "dispatching":
+    if not op or op.get("kind") != "scale" or op.get("id") != receipt["op"]:
         return None
     count, outcome, detail = op["count"], receipt["outcome"], receipt.get("detail")
+    if op["outcome"] != "dispatching" and not (op["outcome"] == "unknown" and outcome in ("accepted", "refused")):
+        return None
     if outcome == "accepted":                                              # also out of "unresolved", when the receipt came late
         return dict(state, phase=op["to"], why=None, open=dict(op, outcome="accepted", detail=detail))
     if outcome == "refused":                                               # a refusal ends what the request was for, whatever that was: it is
@@ -222,10 +228,13 @@ def with_receipt(state, receipt, now):
 
 
 def recorded(state, receipt):
-    """Whether the owner's state shows that this task-count receipt is in it already."""
+    """Whether nothing is left to write for this task-count receipt: its operation is closed (among the completed
+    entries); or it is open and accepted, which no receipt changes; or it is open, recorded as unanswered, and the
+    receipt says no more than that. An unanswered entry never makes a TERMINAL receipt recorded (I3): that one is
+    written."""
     op = state.get("open") or {}
     if op.get("id") == receipt["op"]:
-        return op["outcome"] != "dispatching"
+        return op["outcome"] == "accepted" or (op["outcome"] == "unknown" and receipt["outcome"] not in ("accepted", "refused"))
     return any(d.get("op") == receipt["op"] for d in state.get("done") or [])
 
 
@@ -292,6 +301,9 @@ def hand_in(env, version, state, receipt, own):
         why, kept = keep(env, version, state, receipt)
         if why:
             return result("receipt-unsaved", f"the task-count receipt could not be written ({why}); hand it in again", phase, False, receipt=receipt)
+        op = kept.get("open") or {}
+        if op.get("id") == receipt["op"] and op["outcome"] != receipt["outcome"]:      # let go, and never applied (section 4a.1)
+            return result("recorded", f"the task-count receipt ({receipt['outcome']}) changes nothing: its operation is recorded as {op['outcome']}", kept["phase"], True)
         return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state", kept["phase"], True)
     got = env.mover(None, receipt)
     if got.get("receipt") is not None:
