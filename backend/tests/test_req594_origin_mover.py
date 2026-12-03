@@ -597,6 +597,65 @@ def test_under_the_insync_rule_a_change_without_an_id_is_never_settled_by_the_li
     assert settled["state"] == ("done" if mode == "lost-applied" else "unresolved") and len(w.sent) == 1
 
 
+def unanswered(mode="lost-applied"):
+    """A change under the insync rule whose one request was sent and not answered: recorded as that, without an id."""
+    w = deaf(World())
+    w.send_mode = mode
+    for _ in range(3):
+        last = mover.step(w, ("live", IP), proof="insync")
+    assert last["state"] == "unresolved" and (w.journal["open"]["outcome"], w.journal["open"]["id"]) == ("unanswered", None) and len(w.sent) == 1
+    return w
+
+
+def test_a_change_recorded_as_unanswered_takes_its_own_requests_later_acceptance_and_is_then_confirmed_by_its_id():
+    """The owner's contract, I3 in v .10 (trace 31): the request's own answer comes late."""
+    w = unanswered()
+    claim = w.journal["open"]["claim"]
+    receipt = {"claim": claim, "outcome": "accepted", "detail": "/change/C0001"}
+    assert mover.step(w, None, receipt=dict(receipt, claim="f" * 32), proof="insync")["state"] == "stopped" and w.journal["open"]["outcome"] == "unanswered"
+    got = mover.step(w, None, receipt=receipt, proof="insync")
+    assert got["state"] == "recorded" and (w.journal["open"]["outcome"], w.journal["open"]["id"]) == ("accepted", "/change/C0001")
+    version, journal = w.version, copy.deepcopy(w.journal)
+    for other in (receipt, dict(receipt, detail="/change/C9999"), dict(receipt, outcome="refused", detail="InvalidChangeBatch"), dict(receipt, outcome="unanswered", detail="late")):
+        assert mover.step(w, None, receipt=other, proof="insync")["state"] == "stopped" and (w.version, w.journal) == (version, journal)      # accepted takes nothing more
+    done = mover.step(w, ("live", IP), proof="insync")
+    assert done["state"] == "done" and (done["evidence"]["id"], done["evidence"]["claim"], done["evidence"]["confirmed"]) == ("/change/C0001", claim, "insync") and len(w.sent) == 1
+
+
+def test_a_change_recorded_as_unanswered_takes_route_53s_later_refusal_and_is_closed_with_nothing_published():
+    w = unanswered("lost-not-applied")
+    published, claim = copy.deepcopy(w.journal["published"]), w.journal["open"]["claim"]
+    got = mover.step(w, None, receipt={"claim": claim, "outcome": "refused", "detail": "InvalidChangeBatch"}, proof="insync")
+    assert got["state"] == "recorded" and w.journal["open"] is None and w.journal["published"] == published
+    assert (w.journal["done"][-1]["claim"], w.journal["done"][-1]["outcome"], w.journal["done"][-1]["confirmed"]) == (claim, "refused: InvalidChangeBatch", None)
+    w.send_mode = "ok"                                   # nothing is open any more: the change can be asked anew, as a new claim
+    states = [mover.step(w, ("live", IP), proof="insync")["state"] for _ in range(2)]
+    assert states == ["sent", "done"] and len(w.sent) == 2 and w.journal["published"]["claim"] != claim
+
+
+@pytest.mark.parametrize("says", [{"outcome": "unanswered", "detail": "TimeoutExpired"}, {"outcome": "refused", "detail": "never sent by its caller"},
+                                  {"outcome": "refused", "detail": "never sent by its caller: the budget was over"}])
+def test_a_receipt_that_says_less_settles_nothing_of_a_change_recorded_as_unanswered(says):
+    """"Not answered" again is nothing new, and "never sent" is no answer of a request that is recorded as sent."""
+    assert mover.NEVER_SENT == "never sent by its caller"
+    w = unanswered()
+    version, journal = w.version, copy.deepcopy(w.journal)
+    got = mover.step(w, None, receipt=dict(says, claim=journal["open"]["claim"]), proof="insync")
+    assert got["state"] == "stopped" and (w.version, w.journal) == (version, journal)
+
+
+@pytest.mark.parametrize("saves, said, outcome", [(["unknown-lost"], "recorded", "accepted"), (["unknown-kept"], "recorded", "accepted"), (["conflict"], "recorded", "accepted"),
+                                                  (["unknown-lost", "unknown-lost"], "receipt-unsaved", "unanswered")])
+def test_a_late_receipt_whose_write_is_not_answered_is_read_back_and_written_again(saves, said, outcome):
+    """The read-back does not take an unanswered entry of the same claim for the receipt: it writes it once more."""
+    w = unanswered()
+    receipt = {"claim": w.journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0001"}
+    w.save_mode = list(saves)
+    got = mover.step(w, None, receipt=receipt, proof="insync")
+    assert got["state"] == said and w.journal["open"]["outcome"] == outcome and (got.get("receipt") == receipt) == (said == "receipt-unsaved")
+    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == ("stopped" if said == "recorded" else "recorded") and w.journal["open"]["id"] == "/change/C0001"
+
+
 def test_a_published_state_without_a_recorded_id_is_not_recognised_under_the_insync_rule():
     """A state published before this rule existed, or confirmed by the name servers alone, carries no id."""
     w = World()

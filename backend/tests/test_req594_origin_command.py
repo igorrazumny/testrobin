@@ -275,7 +275,7 @@ def test_a_receipt_still_unsaved_at_the_end_is_kept_in_a_file_and_handed_in_late
     code, out = go(world, capsys, "--receipt", str(files[0]))
     assert code == 0 and "  recorded: " in out and "  settled: change 2 is confirmed (insync)" in out and world.journal()["open"] is None
     code, out = go(world, capsys, "--receipt", str(files[0]))
-    assert code == 1 and "the receipt names no open, unrecorded change" in out
+    assert code == 1 and "the receipt names no open change of this journal that it could settle" in out
 
 
 def test_a_change_that_is_not_confirmed_within_the_budget_says_so_and_a_later_run_finishes_it(world, capsys):

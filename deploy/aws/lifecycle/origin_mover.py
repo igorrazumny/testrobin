@@ -16,7 +16,9 @@ The rules it keeps (the plan's section 2):
   authoritative name server giving exactly the pair it wanted, which carries a revision nobody else has; or Route 53's
   own refusal of that one request; or this very call knowing that it did not send. The OLD state proves nothing: a
   request can still be on its way. Such a change stays open, and while one is open nothing else is changed.
-- What became of the request (accepted with its id, refused, not answered) is the request's receipt. A change whose
+- What became of the request (accepted with its id, refused, not answered) is the request's receipt. A change that is
+  recorded as not answered still takes its own request's later answer, accepted with its id or refused, and nothing
+  else: not "never sent", and never a second answer over an accepted one. A change whose
   receipt is not in the journal ("dispatching") is never closed by the name servers: Route 53 may have given it an id,
   and an id is settled only by its own INSYNC. When the receipt cannot be written, step() returns it and the caller
   hands it in again; a call never treats a change as its own because of its owner and number: every claim has an
@@ -47,6 +49,7 @@ BOOT = re.compile(r'"v=1 rev=0 owner=setup-[0-9a-f]{16} mode=parked target=none"
 FORM = re.compile(r'"v=1 rev=(0|[1-9][0-9]*) owner=(setup-[0-9a-f]{16}|[0-9a-f]{32}) mode=(parked|live) target=(none|[0-9]{1,3}(?:\.[0-9]{1,3}){3})"')
 ADDRESS = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])")
 ID = re.compile(r"[0-9a-f]{32}")
+NEVER_SENT = "never sent by its caller"             # how a receipt says that its request was not launched at all
 UNRESOLVED = ("UNRESOLVED: the old state does not prove this request cannot still apply; no new change will be sent. "
               "It closes by itself when Route 53 and every name server give the wanted pair, or when its change id reads INSYNC")
 
@@ -121,12 +124,24 @@ def is_want(op, want):
     return want is not None and (op["want"]["mode"], op["want"]["address"]) == tuple(want)
 
 
+def takes(op, receipt):
+    """Whether the open change takes this receipt. It must carry this very claim. A change of whose request nothing is
+    recorded yet ("dispatching") takes any receipt. One that is RECORDED as unanswered takes only its own request's
+    later terminal answer: accepted, or Route 53's refusal (the owner's contract, I3). "Not answered" again says
+    nothing new, "never sent" is no answer of a request that is recorded as sent, and an accepted change takes
+    nothing more: neither another outcome nor another id."""
+    if not op or op.get("claim") != receipt["claim"]:
+        return False
+    late = receipt["outcome"] == "accepted" or (receipt["outcome"] == "refused" and not str(receipt.get("detail")).startswith(NEVER_SENT))
+    return op["outcome"] == "dispatching" or (op["outcome"] == "unanswered" and late)
+
+
 def record(env, version, journal, receipt):
     """Write what became of the one request into the open change: the save's answer, or "stopped". The receipt is
     {"claim", "outcome": accepted | unanswered | refused, "detail"}. It is written only into the open change that
-    carries this very claim and is still "dispatching"; anything else in the journal is left as it is."""
+    takes it (takes); anything else in the journal is left as it is."""
     op = (journal or {}).get("open")
-    if not op or op.get("claim") != receipt["claim"] or op["outcome"] != "dispatching":
+    if not takes(op, receipt):
         return "stopped"
     if receipt["outcome"] == "refused":
         new = close(journal, op, f"refused: {receipt['detail']}", None, env.now())
@@ -150,8 +165,8 @@ def keep(env, version, journal, receipt):
         op = (kept or {}).get("open")
         if (not op or op.get("claim") != receipt["claim"]) and any(d.get("claim") == receipt["claim"] for d in (kept or {}).get("done") or []):
             return None                               # the closing was kept
-        if op and op.get("claim") == receipt["claim"] and op["outcome"] != "dispatching":
-            return None
+        if op and op.get("claim") == receipt["claim"] and not takes(op, receipt):
+            return None                               # it holds this receipt, or one that this receipt cannot change
         saved = record(env, again, kept, receipt)
         return None if saved == "ok" else f"the journal's write answered {saved}"
     except Unreadable as failed:
@@ -259,8 +274,8 @@ def step(env, want=None, receipt=None, proof="servers"):
             raise Unreadable("the journal's hand-over is for another zone or name than this caller's; nothing is changed")
         if receipt is not None:
             op = (journal or {}).get("open")
-            if not op or op.get("claim") != receipt["claim"] or op["outcome"] != "dispatching":
-                return result("stopped", "the receipt names no open, unrecorded change of this journal; nothing was written")
+            if not takes(op, receipt):
+                return result("stopped", "the receipt names no open change of this journal that it could settle; nothing was written")
             why = keep(env, version, journal, receipt)
             if why:
                 return result("receipt-unsaved", f"the receipt could not be written ({why}); hand it in again", receipt=receipt)
@@ -313,7 +328,7 @@ def step(env, want=None, receipt=None, proof="servers"):
         claimed = dict(journal, open=op, seq=seq)
         # From here this call knows something nobody else can: whether it sent. That knowledge is a receipt, made before
         # any further store call, and it is handed back whenever the store cannot take it, whatever the store does.
-        unsent = {"claim": claim, "outcome": "refused", "detail": "never sent by its caller"}
+        unsent = {"claim": claim, "outcome": "refused", "detail": NEVER_SENT}
         try:
             saved = env.save(version, claimed)
         except Unreadable as failed:
@@ -338,7 +353,7 @@ def step(env, want=None, receipt=None, proof="servers"):
         except Unreadable as failed:                  # the adapter could not say: the request may have gone out
             outcome, detail = "unknown", str(failed)
         if outcome == "unsent":                       # the adapter's word that it did not launch the request at all
-            outcome, detail, unsent = "refused", f"never sent by its caller: {detail}", True
+            outcome, detail, unsent = "refused", f"{NEVER_SENT}: {detail}", True
         else:
             unsent = False
         receipt = {"claim": claim, "outcome": {"accepted": "accepted", "refused": "refused"}.get(outcome, "unanswered"), "detail": detail}

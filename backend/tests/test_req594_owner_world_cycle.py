@@ -444,11 +444,11 @@ def cloud_asleep():
     return cloud, world
 
 
-def test_a_start_that_answers_after_the_world_went_on_is_kept_as_that_operations_receipt(cloud_asleep, monkeypatch):
+def test_a_start_that_answers_after_the_world_went_on_is_settled_by_its_own_late_receipt(cloud_asleep, monkeypatch):
     """The start's answer comes after the world
-    went on without the call. The operation is journalled as unknown and nothing else is sent; when the call returns,
-    its validated success is kept as the receipt of exactly that operation, by its id. What the owner does with such a
-    receipt is a later change (the owner's contract, I3 in its v .9): until then it settles nothing."""
+    went on without the call. The operation is journalled as unanswered and nothing else is sent; when the call returns,
+    its validated success is kept as the receipt of exactly that operation, by its id; handed in, it takes the owner
+    out of unresolved and the wake goes on to the task that start made (the owner's contract, I3, trace 30)."""
     cloud, world = cloud_asleep
     cloud.intent["wake_pending"] = 1
     release, real = threading.Event(), cloud.update_service
@@ -461,8 +461,46 @@ def test_a_start_that_answers_after_the_world_went_on_is_kept_as_that_operations
     assert owner.step(world.step())["state"] == "unresolved" and world.late() == []
     release.set()
     assert world.settle(2) == 0 and cloud.counts == [0, 1]
-    assert world.late() == [{"op": state["open"]["id"], "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}]
-    assert cloud.table.value(store.OWNER)["phase"] == "unresolved" and world.late() == []
+    receipts = world.late()
+    assert receipts == [{"op": state["open"]["id"], "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}]
+    assert cloud.table.value(store.OWNER)["phase"] == "unresolved" and world.late() == []      # held by its caller, it has settled nothing yet
+    world.remaining = lambda: 300.0
+    got = owner.step(world.step(), receipt=receipts[0])
+    after = cloud.table.value(store.OWNER)
+    assert got["state"] == "recorded" and (after["phase"], after["open"]["outcome"], after["why"]) == ("starting", "accepted", None)
+    state, said = steps(cloud, world, lambda s: s["phase"] == "awake")
+    assert "stopped" not in said and "halted" not in said and cloud.counts == [0, 1] and state["task"] == TASKS.format(2) and state["wake"]["served"] == 1
+
+
+def test_a_name_change_that_answers_after_the_world_went_on_is_recorded_by_its_own_late_receipt(monkeypatch):
+    """Trace 31 through the real owner, mover, store and world: the park's one request is answered after the world went
+    on. The claim is recorded as unanswered, which the insync rule can never settle; the late acceptance, bound to that
+    claim, is recorded with its change id, and the change is then confirmed by that id. One request went out."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    steps(cloud, world, lambda s: s["phase"] == "parking")
+    release, real = threading.Event(), cloud.change_resource_record_sets
+    cloud.change_resource_record_sets = lambda **asked: release.wait(5) and real(**asked)
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.remaining = lambda: world.reserve + 0.05
+    for _ in range(6):
+        got = owner.step(world.step())
+        if got["state"] == "unresolved":
+            break
+    journal = cloud.table.value(store.JOURNAL)
+    assert got["state"] == "unresolved" and (journal["open"]["outcome"], journal["open"]["id"]) == ("unanswered", None) and world.outstanding() == 1 and cloud.changes == []
+    assert owner.step(world.step())["state"] == "unresolved" and world.late() == []      # the insync rule settles no change without an id
+    release.set()
+    assert world.settle(2) == 0 and len(cloud.changes) == 1
+    receipts = world.late()
+    assert receipts == [{"claim": journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0001"}]
+    world.remaining = lambda: 300.0
+    got = owner.step(world.step(), receipt=receipts[0])
+    journal = cloud.table.value(store.JOURNAL)
+    assert got["state"] == "recorded" and (journal["open"]["outcome"], journal["open"]["id"]) == ("accepted", "/change/C0001")
+    state, said = steps(cloud, world, lambda s: s["phase"] == "asleep")
+    assert "stopped" not in said and len(cloud.changes) == 1 and mover.canonical(NAME, cloud.sets)["mode"] == "parked"
+    assert cloud.table.value(store.JOURNAL)["published"]["id"] == "/change/C0001" and cloud.counts == [0]
 
 
 def test_a_refused_task_count_is_said_from_the_real_exception_through_the_owner(cloud_asleep):
