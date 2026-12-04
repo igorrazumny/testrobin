@@ -379,11 +379,21 @@ def expected(account, zone):
             "rule": f"arn:aws:events:{REGION}:{account}:rule/{FUNCTION}"}
 
 
-def identity(clients):
-    """(account, zone id): the account of this command's credentials, and the ONE public zone named ZONE, read whole."""
+def account_of(clients):
+    """The account of this command's credentials (a read of the caller: no gate, no credential of the app)."""
     account = asked("the account", lambda: clients["sts"].get_caller_identity()).get("Account")
     if not isinstance(account, str) or not account.isdigit() or len(account) != 12:
         raise Refused("the account did not read as one")
+    return account
+
+
+def identity(clients):
+    """(account, zone id): the account of this command's credentials, and the ONE public zone named ZONE, read whole."""
+    return account_of(clients), zone_of(clients)
+
+
+def zone_of(clients):
+    """The id of the ONE public zone named ZONE, from the list of hosted zones read whole."""
     answer = asked("the hosted zones", lambda: clients["route53"].list_hosted_zones())
     zones = answer.get("HostedZones")
     if not isinstance(zones, list) or answer.get("IsTruncated") or answer.get("NextMarker"):
@@ -392,7 +402,7 @@ def identity(clients):
     found = re.fullmatch(r"/hostedzone/(Z[A-Z0-9]+)", str(named[0].get("Id", ""))) if len(named) == 1 else None
     if not found or (named[0].get("Config") or {}).get("PrivateZone") is not False:
         raise Refused(f"{len(named)} hosted zone(s) are named {ZONE}; exactly one public zone with an id is expected")
-    return account, found.group(1)
+    return found.group(1)
 
 
 def empty_vpc(vpc):
@@ -652,14 +662,18 @@ def record_attempt(line, path=None):
             os.close(folder)
 
 
-def sent_epochs(path=None):
-    """The epochs this command has recorded as sent; a line that does not read as one is no epoch."""
-    epochs = set()
+def sent_epochs(account, path=None):
+    """The epochs this command recorded as sent for exactly this account, region, table, key and function: the scoped,
+    parsed records (#617's answer 8). A line that does not read as one such record is none of them, and the record's
+    other lines are never taken for this account's or this function's."""
+    scope, epochs = {"account": account, "region": REGION, "table": TABLE, "key": "app", "function": FUNCTION}, set()
     for line in (path or EPOCHS).read_text().splitlines() if (path or EPOCHS).exists() else []:
         try:
-            epochs.add(json.loads(line)["epoch"])
-        except (ValueError, TypeError, KeyError):
+            row = json.loads(line)
+        except ValueError:
             continue
+        if isinstance(row, dict) and all(row.get(key) == value for key, value in scope.items()) and text(row.get("epoch")):
+            epochs.add(row["epoch"])
     return epochs
 
 
@@ -721,18 +735,29 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
     now, clock, sleep = now or time.time, clock or time.monotonic, sleep or time.sleep
     new_epoch, store = new_epoch or (lambda: secrets.token_hex(16)), load("owner_store")
     try:
+        account = account_of(clients)
+    except Refused as refused:                     # an owner that is there is still shown, its attribution not known
+        account, unread = None, refused
+    try:
         there = found(clients)
     except store.Problem as problem:
         say(f"REFUSED, nothing was sent: the item does not read as one activation or none ({problem}); its status follows")
         show()
         return 1
     if there is not None:                          # the read-only path, before any credential, gate or setup is read
-        mine = there in sent_epochs()
-        say(f"an owner is active already: epoch {there}, {'one this command sent' if mine else 'NOT one this command sent'}; nothing was sent; its status follows")
+        mine = None if account is None else there in sent_epochs(account)
+        if mine is None:
+            said = f"whether this command sent it is NOT KNOWN ({unread})"
+        else:
+            said = "one this command sent" if mine else "NOT one this command sent"
+        say(f"an owner is active already: epoch {there}, {said}; nothing was sent; its status follows")
         show()
         return 0 if mine else 1
+    if account is None:
+        say(f"REFUSED, nothing was sent: {unread}")
+        return 1
     try:
-        account, zone = identity(clients)
+        zone = zone_of(clients)
         want = expected(account, zone)
         world = activation_world(clients, account, zone)
         ready_setup(clients, want, fetch)
@@ -776,7 +801,7 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
         say(f"ACTIVATED: epoch {epoch}; the write's answer was lost and the epoch is found on the item")
         return 0
     if there is not None:
-        mine = there in sent_epochs()
+        mine = there in sent_epochs(account)
         say(f"not activated by this write: the item holds the owner {there}, {'one this command sent earlier' if mine else 'NOT one this command sent'}")
         return 0 if mine else 1
     if said == "conflict":

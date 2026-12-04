@@ -440,6 +440,11 @@ EPOCH = "e" * 32
 OWNER = cli.load("owner")
 
 
+def ours(epoch, **other):
+    """A line of the attempts' record as this command writes it for this account and function."""
+    return dict({"epoch": epoch, "account": ACCOUNT, "region": "us-east-2", "table": "testrobin-lifecycle", "key": "app", "function": "testrobin-owner"}, **other)
+
+
 @pytest.fixture
 def record(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "EPOCHS", tmp_path / "testrobin" / "owner_epochs.jsonl")
@@ -449,11 +454,11 @@ def record(tmp_path, monkeypatch):
 def test_the_attempt_is_one_complete_line_forced_to_disk_in_a_private_folder(record, monkeypatch):
     synced, real = [], os.fsync
     monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
-    cli.record_attempt({"epoch": EPOCH, "cutoff": 7})
-    assert record.read_text() == json.dumps({"cutoff": 7, "epoch": EPOCH}, sort_keys=True) + "\n" and len(synced) == 2      # the file, and its new folder
+    cli.record_attempt(ours(EPOCH, cutoff=7))
+    assert record.read_text() == json.dumps(ours(EPOCH, cutoff=7), sort_keys=True) + "\n" and len(synced) == 2      # the file, and its new folder
     assert oct(record.parent.stat().st_mode & 0o777) == "0o700" and oct(record.stat().st_mode & 0o777) == "0o600"
-    cli.record_attempt({"epoch": "f" * 32})
-    assert len(synced) == 3 and cli.sent_epochs() == {EPOCH, "f" * 32}
+    cli.record_attempt(ours("f" * 32))
+    assert len(synced) == 3 and cli.sent_epochs(ACCOUNT) == {EPOCH, "f" * 32}
 
 
 def test_concurrent_attempts_each_leave_one_whole_line(record):
@@ -471,8 +476,18 @@ def test_an_attempt_written_in_part_raises_and_a_broken_line_is_no_epoch(record,
         planted.setattr(os, "write", lambda fd, data: len(data) - 1)
         with pytest.raises(OSError, match="in part"):
             cli.record_attempt({"epoch": EPOCH})
-    record.write_text('{"epoch": "' + EPOCH + '"}\n{"epo\nnot json\n[1]\n')
-    assert cli.sent_epochs() == {EPOCH}
+    record.write_text(json.dumps(ours(EPOCH)) + '\n{"epo\nnot json\n[1]\n')
+    assert cli.sent_epochs(ACCOUNT) == {EPOCH}
+
+
+@pytest.mark.parametrize("other", [{"account": "999999999999"}, {"region": "us-west-2"}, {"table": "other"}, {"key": "intent#live"},
+                                   {"function": "testrobin-lifecycle"}, {"epoch": ""}, {"epoch": 5}])
+def test_only_this_accounts_records_for_this_function_count_as_sent(record, other):
+    """#617's answer 8: the local record is scoped and parsed; another account's or function's line is never ours."""
+    cli.record_attempt(ours("a" * 32))
+    cli.record_attempt(dict(ours("b" * 32), **other))
+    record.write_text(record.read_text() + '{"epoch": "' + "c" * 32 + '"}\n')      # an unscoped line, as a raw diagnostic would show it
+    assert cli.sent_epochs(ACCOUNT) == {"a" * 32}
 
 
 BOUND = {"task": TASK, "definition": DEFN, "address": ADDRESS, "start": "s-1", "seq": None, "version": 12, "journal": JOURNAL,
@@ -518,9 +533,10 @@ def owned(epoch=EPOCH, journal=JOURNAL):
 class Activation:
     """--activate's world for the outcomes: the setup and the two passes as given, the item read and written in turn."""
 
-    def __init__(self, monkeypatch, before=None, after=(), write=None, reads=None, refused=None):
+    def __init__(self, monkeypatch, before=None, after=(), write=None, reads=None, refused=None, account_fails=False):
         self.setups, self.fresh, self.shown = [], 0, []
-        monkeypatch.setattr(cli, "identity", lambda clients: (ACCOUNT, ZONE_ID))
+        monkeypatch.setattr(cli, "account_of", lambda clients: ACCOUNT if not account_fails else (_ for _ in ()).throw(cli.Refused("the account could not be read (Throttling)")))
+        monkeypatch.setattr(cli, "zone_of", lambda clients: ZONE_ID)
         monkeypatch.setattr(cli, "ready_setup", lambda clients, want, fetch: self.setups.append(want) if refused is None else (_ for _ in ()).throw(cli.Refused(refused)))
         world = World(gates=[("answered", 200, {"gate": GATE})])
         world.fresh = lambda: setattr(self, "fresh", self.fresh + 1)
@@ -529,7 +545,7 @@ class Activation:
         self.stub = stub = Stubber(ddb)
         key = lambda name: {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": name}}, "ConsistentRead": True}      # noqa: E731
         stub.add_response("get_item", {"Item": before if before is not None else item()}, key("app"))
-        if before is None and refused is None:
+        if before is None and refused is None and not account_fails:
             for _ in range(reads if reads is not None else 2):
                 stub.add_response("get_item", {"Item": item()}, key("app"))
                 stub.add_response("get_item", {"Item": {"pk": {"S": "intent#live"}, "seq": {"N": "7"}, "op": {"M": {"kind": {"S": "back"}, "seq": {"N": "7"}, "at": {"N": "10"}}}}},
@@ -577,7 +593,7 @@ def test_a_confirmed_write_whose_status_cannot_be_read_says_so_and_ends_with_0(m
     ([item(dict(JOURNAL, rev=6))], False, 1, "REFUSED by the item's condition")])
 def test_a_failed_condition_reads_what_is_there_and_never_writes_again(monkeypatch, record, capsys, after, earlier, code, said):
     if earlier:
-        cli.record_attempt({"epoch": "f" * 32})
+        cli.record_attempt(ours("f" * 32))
     assert Activation(monkeypatch, write="ConditionalCheckFailedException", after=after).run() == code
     assert said in capsys.readouterr().out
 
@@ -598,7 +614,8 @@ def test_a_write_never_found_is_not_known_within_a_monotonic_budget_and_is_never
 @pytest.mark.parametrize("before, earlier, code", [(owned(), True, 0), (owned(), False, 1)])
 def test_an_item_that_holds_an_owner_only_shows_its_status_before_anything_else_is_read(monkeypatch, record, capsys, before, earlier, code):
     if earlier:
-        cli.record_attempt({"epoch": EPOCH})
+        cli.record_attempt(ours(EPOCH))
+    cli.record_attempt(ours(EPOCH, account="999999999999") if not earlier else ours("0" * 32))      # never ours: another account's line
     act = Activation(monkeypatch, before=before)
     assert act.run() == code and act.shown == ["status"] and act.setups == []
     assert "an owner is active already: epoch " + EPOCH in capsys.readouterr().out
@@ -695,3 +712,16 @@ def test_the_activation_clients_try_once_and_wait_briefly():
     assert set(made) == {"sts", "route53", "lambda", "events", "ecs", "ec2", "dynamodb", "ssm"}
     for name, c in made.items():
         assert c.meta.config.retries.get("total_max_attempts") == 1 and c.meta.config.read_timeout <= 10 and c.meta.config.connect_timeout <= 5
+
+
+def test_an_owner_whose_attribution_cannot_be_read_is_shown_and_never_claimed(monkeypatch, record, capsys):
+    cli.record_attempt(ours(EPOCH))
+    act = Activation(monkeypatch, before=owned(), account_fails=True)
+    assert act.run() == 1 and act.shown == ["status"] and act.setups == []
+    assert "whether this command sent it is NOT KNOWN (the account could not be read (Throttling))" in capsys.readouterr().out
+
+
+def test_an_account_that_cannot_be_read_refuses_an_activation_before_anything_else(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, account_fails=True)
+    assert act.run() == 1 and act.setups == [] and not record.exists()
+    assert "REFUSED, nothing was sent: the account could not be read (Throttling)" in capsys.readouterr().out
