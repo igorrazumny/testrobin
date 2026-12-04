@@ -669,8 +669,9 @@ def test_a_late_acceptance_settles_a_change_of_the_task_count_that_was_recorded_
     w = unanswered(count)
     receipt = late(w, "accepted")
     version, state = w.version, copy.deepcopy(w.state)
-    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))      # no operation the state knows: stale, never handed in for ever
-    assert stray["state"] == "stale" and "no operation with that id" in stray["text"] and "receipt" not in stray and (w.version, w.state) == (version, state)
+    stray = owner.step(w, receipt=dict(receipt, op="another-operation"))      # no operation the state knows: stale, behind the fence (trace 34)
+    assert stray["state"] == "stale" and "no operation with that id" in stray["text"] and "none can appear any more" in stray["text"] and "receipt" not in stray
+    assert (w.version, w.state) == (version + 1, state)                      # the fence: the state as it was, one version further
     got = owner.step(w, receipt=receipt)
     assert got["state"] == "recorded" and "is in the owner's state" in got["text"] and w.state["open"]["outcome"] == "accepted"
     assert phase(w) == ("stopping" if count == 0 else "starting") and w.state["why"] is None

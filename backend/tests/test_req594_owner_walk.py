@@ -1,9 +1,9 @@
 """REQ-594 step 6 part 4 (b): the owner's random walk (backend/tests/owner_walk.py), TC-REQ-594-79.
 
-The suite runs a small fixed range of seeds, and twelve planted defects that the walk must find at seeds that are fixed
+The suite runs a small fixed range of seeds, and fifteen planted defects that the walk must find at seeds that are fixed
 here: a walk that finds nothing says something only if it finds what is there. Larger searches are run by hand
 (`python backend/tests/owner_walk.py 40000 0`); they are a search, not a proof. A defect that needs a failed write at the
-very step of an observation is rare in a random sequence, and its seeds are large.
+very step of an observation, or several failed writes in one step, is rare in a random sequence, and its seeds are large.
 """
 import importlib.util
 import types
@@ -63,16 +63,23 @@ PLANTED = [
      '                if False:                                # EVERY listed task', {'S7'}, [3139, 3724]),
     ('an observation that could not be written is dropped', 'state["phase"], False,\n                  receipt={"stop": op["id"], "kind": "seen", "tasks": seen})',
      'state["phase"], False)', {'S7'}, [195769, 235244]),
-    ('a terminal receipt called recorded over an unanswered entry', 'return op["outcome"] == "accepted" or (op["outcome"] == "unknown" and receipt["outcome"] not in ("accepted", "refused"))',
-     'return op["outcome"] != "dispatching"', {'S10'}, [937, 2315]),
+    ('a terminal receipt called recorded although its write was not kept', 'if saved == "ok":\n            return "recorded", None, new',
+     'if saved != "conflict":\n            return "recorded", None, new', {'S10'}, [937, 3293]),
     ('a late acceptance that an unanswered operation does not take', 'if op["outcome"] != "dispatching" and not (op["outcome"] == "unknown" and outcome in ("accepted", "refused")):',
      'if op["outcome"] != "dispatching":', {'L', 'S10'}, [186, 270]),
+    ('an operation that is not there taken for one that cannot appear, without a fence', 'return said, why\n    saved = env.save(version, state)',
+     'return said, why\n    saved = "ok"', {'S11'}, [1814, 2708]),
+    ('the never-sent receipt dropped while its fence is not confirmed', 'if said in ("recorded", "gone"):',
+     'if said != "stale":', {'S11'}, [17095, 18466]),
+    ('a fence that was not answered taken for confirmed', 'if saved == "ok":\n        return "gone"',
+     'if saved != "conflict":\n        return "gone"', {'S11'}, [120764, 139614]),
 ]
 
 
 @pytest.mark.parametrize("what, old, new, rules, seeds", PLANTED, ids=[p[0] for p in PLANTED])
 def test_the_walk_finds_a_planted_defect(what, old, new, rules, seeds):
     faulty = planted(old, new)
+    assert len(seeds) == 2, what                         # an entry without its seeds would pass by showing nothing
     for seed in seeds:
         end, trace = walk.one(seed, faulty)
         assert end.startswith("VIOLATION") and end.split()[1] in rules, (what, seed, end)
