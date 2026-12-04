@@ -224,6 +224,7 @@ def test_a_repeat_makes_nothing_twice_and_brings_the_code(fake):
     ({"FAKE_NO_CREDENTIAL": "1"}, "make setup-lifecycle makes it"), ({"FAKE_NO_TABLE": "1"}, "the lifecycle table testrobin-lifecycle is not there"),
     ({"FAKE_SERVICE": "DRAINING"}, "reads DRAINING, not ACTIVE"), ({"FAKE_SERVICE": "None"}, "not ACTIVE"), ({"FAKE_ITEM": OWNED}, "ownership is ACTIVE"),
     ({"FAKE_ITEM": json.dumps({"Item": {"owner": {"S": "{}"}}})}, "ownership is ACTIVE"), ({"FAKE_ITEM": "[]"}, "the item app could not be read"),
+    ({"FAKE_ITEM": json.dumps({"Item": ["owner"]})}, "the item app could not be read"),
     ({"FAKE_READ_FAIL": "ssm get-parameter"}, "could not read whether it exists"), ({"FAKE_READ_FAIL": "dynamodb describe-table"}, "could not read whether it exists"),
     ({"FAKE_READ_FAIL": "ecs describe-services"}, "could not be read"), ({"FAKE_READ_FAIL": "dynamodb get-item"}, "the item app could not be read"),
     ({"FAKE_READ_FAIL": "route53 list-hosted-zones"}, "the hosted zones could not be read"),
