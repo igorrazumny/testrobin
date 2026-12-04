@@ -379,7 +379,6 @@ if wrong or not isinstance(got.get("FunctionArn"), str) or not got["FunctionArn"
     sys.exit("the function as read back: " + ("; ".join(wrong) or "no ARN"))
 print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE") \
   || die "the function does not read back as it was set; this run made no reservation and no schedule"
-need "$FUNCTION_ARN" "the function's ARN"
 echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment and the package just built"
 
 EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule and enabled none (a reservation or a schedule of an earlier run can be there: --status shows them); ownership is INACTIVE"
@@ -414,9 +413,10 @@ echo "set and read back"
 
 echo "### the schedule, every minute ###"
 RULE_ARN="arn:aws:events:${REGION}:${ACCOUNT}:rule/${NAME}"
-# The rule with ALL its targets, as this command makes them: this schedule on the default bus, and no target but this
-# function under the one id (put-targets adds and removes nothing, so an extra target of somebody else would stay and
-# be enabled with the rule). Read whole; anything else is said and refused, and nothing of it is removed here.
+# The rule with ALL its targets, as this command makes them: its ARN as AWS gives it is the very one the permission
+# names, its schedule is this one, and it has no target but this function under the one id (put-targets adds and
+# removes nothing, so an extra target of somebody else would stay and be enabled with the rule). Read whole; anything
+# else is said and refused, and nothing of it is removed here.
 scheduled() {  # $1: the state the rule must read, or "any"; $2: "ours" (the one target), or "none-or-ours"
   aws events describe-rule --name "$NAME" --region "$REGION" --output json > "$WORK/rule.json" || return 1
   aws events list-targets-by-rule --rule "$NAME" --region "$REGION" --output json > "$WORK/targets.json" || return 1
@@ -427,8 +427,8 @@ ours = [{"Id": "1", "Arn": function}]
 if not isinstance(rule, dict) or not isinstance(listing, dict) or not isinstance(listing.get("Targets"), list) or listing.get("NextToken"):
     sys.exit("the rule, or the list of its targets, did not read as one whole answer")
 wrong = []
-if (rule.get("Arn"), rule.get("ScheduleExpression"), rule.get("EventPattern"), rule.get("EventBusName", "default")) != (arn, "rate(1 minute)", None, "default"):
-    wrong.append("it is not this rule with its schedule of one minute on the default bus")
+if (rule.get("Arn"), rule.get("ScheduleExpression"), rule.get("EventPattern")) != (arn, "rate(1 minute)", None):
+    wrong.append("it is not this rule, by its ARN, with its schedule of one minute and no event pattern")
 if rule.get("State") not in (("ENABLED", "DISABLED") if state == "any" else (state,)):
     wrong.append("its state reads " + repr(rule.get("State")))
 if listing["Targets"] not in ([ours] if targets == "ours" else [[], ours]):

@@ -139,6 +139,7 @@ elif cmd == "lambda get-function-configuration":
     else: print(json.dumps(dict(state.get("config") or json.loads(E("FAKE_FUNCTION_NOW", "{}")), **json.loads(E("FAKE_FUNCTION_READS", "{}")))))
 elif cmd == "lambda get-function-concurrency":
     if not state.get("function"): gone("ResourceNotFoundException")
+    if state.get("reserved") and E("FAKE_RESERVED_READS") == "unreadable": denied()      # the read after the put fails
     print(E("FAKE_RESERVED_READS") if state.get("reserved") and E("FAKE_RESERVED_READS") else state.get("reserved", E("FAKE_RESERVED_NOW", "None")))
 elif cmd == "lambda get-account-settings":
     assert arg("--query") == "AccountLimit.UnreservedConcurrentExecutions", a
@@ -156,14 +157,15 @@ elif cmd == "lambda get-function-event-invoke-config":
 elif cmd == "events put-rule":   # the rule, its targets and the function's policy keep what the calls gave them, or what a case says was there
     state["rule"] = {"State": arg("--state"), "ScheduleExpression": arg("--schedule-expression")}; state.setdefault("targets", []); save()
     print(f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-owner")
-elif cmd == "events enable-rule":
-    state["rule"] = dict(state.get("rule") or json.loads(E("FAKE_RULE_NOW")), State="ENABLED"); save()
-elif cmd == "events list-targets-by-rule":
-    print(json.dumps(dict({"Targets": state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]")))}, **({"NextToken": "more"} if E("FAKE_TARGETS_CUT") else {}))))
+elif cmd == "events enable-rule":   # FAKE_RULE_STAYS: the call is answered and the rule reads as before
+    if not E("FAKE_RULE_STAYS"): state["rule"] = dict(state.get("rule") or json.loads(E("FAKE_RULE_NOW")), State="ENABLED"); save()
+elif cmd == "events list-targets-by-rule":   # FAKE_TARGETS_AFTER: what is there by the time the put is read back, whoever left it
+    targets = json.loads(E("FAKE_TARGETS_AFTER")) if state.get("put") and E("FAKE_TARGETS_AFTER") else state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]")))
+    print(json.dumps(dict({"Targets": targets}, **({"NextToken": "more"} if E("FAKE_TARGETS_CUT") else {}))))
 elif cmd == "events put-targets":
     given = dict(part.split("=", 1) for part in arg("--targets").split(","))
     if E("FAKE_TARGETS_FAILED", "0") == "0":
-        state["targets"] = [x for x in state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]"))) if x["Id"] != given["Id"]] + [given]; save()
+        state["targets"] = [x for x in state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]"))) if x["Id"] != given["Id"]] + [given]; state["put"] = True; save()
     print(E("FAKE_TARGETS_FAILED", "0"))
 elif cmd == "lambda add-permission":
     assert arg("--statement-id") == "testrobin-owner-schedule" and arg("--principal") == "events.amazonaws.com", a
@@ -309,6 +311,7 @@ def test_the_role_may_do_what_the_owner_does_and_nothing_else(fake):
                   ["ssm:GetParameter", MARK, {}], ["ssm:GetParameter", CREDENTIAL.replace("CONTROL_SECRET", "DATABASE_URL"), {}],
                   ["ecs:ListTasks", "*", {"ecs:cluster": [f"arn:aws:ecs:{REGION}:{ACCOUNT}:cluster/testrobin"]}], ["ecs:ListTasks", "*", {"ecs:cluster": [f"arn:aws:ecs:{REGION}:{ACCOUNT}:cluster/another"]}],
                   ["ecs:ListTasks", "*", {}], ["ecs:DescribeTasks", f"arn:aws:ecs:{REGION}:{ACCOUNT}:task/another/0123456789abcdef0123456789abcdef", {}],
+                  ["ecs:DescribeTasks", f"arn:aws:ecs:{REGION}:{ACCOUNT}:task/testrobin/0123456789abcdef0123456789abcdef", {}],
                   ["ecs:DescribeTaskDefinition", "*", {}], ["ec2:DescribeNetworkInterfaces", "*", {}], ["s3:GetObject", "*", {}]):
         assert proof in asked, proof
 
@@ -326,6 +329,8 @@ def there(**role):
     (there(inline=["extra"]), 'its PolicyNames are ["extra"]'), (there(attached=[{"PolicyName": "AdministratorAccess"}]), "its AttachedPolicies are"),
     (there(boundary=True), "it has a permissions boundary"), (dict(there(), FAKE_ATTACHED_CUT="1"), "AttachedPolicies did not read as one whole list"),
     (dict(there(), FAKE_INLINE_READS=json.dumps({"PolicyNames": [], "IsTruncated": True})), "PolicyNames did not read as one whole list"),
+    (dict(there(), FAKE_INLINE_READS=json.dumps({"PolicyNames": ["testrobin-owner"], "Marker": "more"})), "PolicyNames did not read as one whole list"),
+    (dict(there(), FAKE_INLINE_READS="{}"), "PolicyNames did not read as one whole list"),
     (dict(there(), FAKE_INLINE_READS="[]"), "did not read as one"), (dict(there(), FAKE_READ_FAIL="iam list-role-policies"), "could not be read whole"),
     (dict(there(), FAKE_READ_FAIL="iam list-attached-role-policies"), "could not be read whole")])
 def test_a_role_that_is_there_and_is_not_this_commands_role_is_refused_and_not_changed(fake, env, said):
@@ -341,6 +346,19 @@ def test_a_role_that_is_there_as_this_command_makes_it_is_used_and_read_again_af
     assert len(listed) == 2 and listed[0] < names(calls(fake)).index("iam put-role-policy") < listed[1] < names(calls(fake)).index("lambda create-function")
 
 
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_INLINE_READS": json.dumps({"PolicyNames": [], "IsTruncated": False})}, "its PolicyNames are []"),
+    ({"FAKE_INLINE_READS": json.dumps({"PolicyNames": ["testrobin-owner", "extra"], "IsTruncated": False})}, 'its PolicyNames are ["testrobin-owner", "extra"]'),
+    ({"FAKE_ATTACHED_CUT": "1"}, "AttachedPolicies did not read as one whole list")])
+def test_a_role_this_run_made_is_read_whole_after_its_policy_too(fake, env, said):
+    """The read after the policy is put is no formality: a role this run made is refused as well when its own policy is
+    not listed, when another one is, or when a listing is cut. No function is made for it."""
+    r = run(fake, **env)
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "no function was made" in r.stderr, r.stderr
+    assert "iam create-role" in made and not {"lambda create-function", "logs create-log-group"} & set(made)
+
+
 @pytest.mark.parametrize("env, said", [({"FAKE_TAMPER": "1"}, "the role's policy is not the one just set"), ({"FAKE_SIM_ALLOW": "1"}, "IAM's simulator does not show"),
                                        ({"FAKE_SIM_FAIL": "1"}, "IAM's simulator does not show")])
 def test_a_policy_that_reads_back_different_and_a_simulator_that_proves_nothing_stop_before_the_function(fake, env, said):
@@ -352,6 +370,7 @@ def test_a_policy_that_reads_back_different_and_a_simulator_that_proves_nothing_
     ({"FAKE_UNRESERVED": "100"}, "the account has 100 unreserved and must keep 100", False), ({"FAKE_UNRESERVED": "None"}, "did not read as a number", False),
     ({"FAKE_READ_FAIL": "lambda get-account-settings"}, "unreserved concurrency could not be read", False), ({"FAKE_NO_CONCURRENCY": "1"}, "was refused", True),
     ({"FAKE_RESERVED_READS": "2"}, "reads 2, not 1", True), ({"FAKE_READ_FAIL": "lambda get-function-concurrency"}, "reservation could not be read", False),
+    ({"FAKE_RESERVED_READS": "unreadable"}, "reservation could not be read back", True),
     ({"FAKE_RESERVED_NOW": "two"}, "neither none nor a whole number", False), ({"FAKE_RESERVED_NOW": "-1"}, "neither none nor a whole number", False),
     ({"FAKE_RESERVED_NOW": "2", "FAKE_UNRESERVED": "98"}, "the account has 98 unreserved and must keep 100 (the function has 2 reserved now)", False)])
 def test_a_function_that_is_not_reserved_gets_no_schedule_and_the_words_say_what_exists(fake, env, said, put):
@@ -390,6 +409,8 @@ def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inac
 
 OLD = {"Architectures": ["x86_64"], "Runtime": "python3.12", "Handler": "old.handler", "Role": "arn:aws:iam::123456789012:role/other", "Timeout": 30, "MemorySize": 128,
        "Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}, "CodeSha256": "b2xk"}
+SET = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_SERVICE_ARN": SERVICE, "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
+       "ORIGIN_ZONE_ID": ZONE, "ORIGIN_NAME": "origin.app.testrobin.ai.", "HANDOVER_MARK_PARAM": "/testrobin/origin/handed-over"}      # the environment the setup gives the function
 
 
 def test_a_function_that_is_there_is_brought_to_the_whole_configuration_and_read_back(fake):
@@ -408,12 +429,22 @@ def test_a_function_that_is_there_is_brought_to_the_whole_configuration_and_read
                                          ({"Timeout": 30}, "Timeout reads 30"), ({"MemorySize": 128}, "MemorySize reads 128"), ({"CodeSha256": "b2xk"}, "CodeSha256 reads"),
                                          ({"State": "Pending"}, "State reads 'Pending'"), ({"LastUpdateStatus": "Failed"}, "LastUpdateStatus reads 'Failed'"),
                                          ({"Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}}, "its environment is not the one just set"),
-                                         ({"Environment": {"Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"), ({"FunctionArn": None}, "no ARN")])
+                                         ({"Environment": {"Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"),
+                                         ({"Environment": {"Variables": SET, "Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"),
+                                         ({"Environment": None}, "its environment is not the one just set"), ({"FunctionArn": None}, "no ARN")])
 def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_and_no_schedule(fake, reads, said):
     r = run(fake, FAKE_FUNCTION_READS=json.dumps(reads))
     made = names(calls(fake))
     assert r.returncode == 1 and said in r.stderr and "this run made no reservation and no schedule" in r.stderr, r.stderr
     assert not {"lambda put-function-concurrency", "lambda get-account-settings", "events put-rule", "lambda add-permission", "lambda invoke"} & set(made)
+
+
+def test_the_environment_as_it_was_set_reads_back_and_a_function_that_cannot_be_read_gets_nothing_more(fake):
+    assert run(fake, FAKE_FUNCTION_READS=json.dumps({"Environment": {"Variables": SET}})).returncode == 0      # the control of the cases above: these are the variables
+    since = len(calls(fake))
+    r = run(fake, FAKE_READ_FAIL="lambda get-function-configuration")
+    assert r.returncode == 1 and "the function could not be read back; this run made no reservation and no schedule" in r.stderr, r.stderr
+    assert not {"lambda put-function-concurrency", "events put-rule", "events put-targets", "lambda invoke"} & set(names(calls(fake, since)))
 
 
 FUNCTION = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"
@@ -427,7 +458,8 @@ ELSEWHERE = dict(GRANT, Condition={"ArnLike": {"AWS:SourceArn": RULE + "-other"}
     ({"FAKE_POLICY_NOW": json.dumps([ELSEWHERE])}, "the function's policy holds"), ({"FAKE_POLICY_NOW": json.dumps([GRANT, dict(ELSEWHERE, Sid="another")])}, "the function's policy holds"),
     ({"FAKE_POLICY_NOW": json.dumps([dict(GRANT, Principal={"Service": "s3.amazonaws.com"})])}, "the function's policy holds"),
     ({"FAKE_POLICY_NOW": json.dumps([dict(GRANT, Principal={"AWS": "*"})])}, "the function's policy holds"), ({"FAKE_POLICY_READS": json.dumps({"Policy": "{"})}, "did not read as a policy"),
-    ({"FAKE_POLICY_READS": "[]"}, "did not read as a policy"), ({"FAKE_READ_FAIL": "lambda get-policy"}, "the function's policy could not be read")])
+    ({"FAKE_POLICY_READS": "[]"}, "did not read as a policy"), ({"FAKE_POLICY_READS": "{}"}, "did not read as a policy"),
+    ({"FAKE_POLICY_READS": json.dumps({"Policy": "{}"})}, "did not read as a policy"), ({"FAKE_READ_FAIL": "lambda get-policy"}, "the function's policy could not be read")])
 def test_a_permission_that_is_there_already_is_read_and_anything_but_the_one_statement_is_refused(fake, env, said):
     """A statement of that id can name another rule, principal or action, and another
     statement can let somebody else in. The conflict is only a reason to read; the rule is not enabled and gets no target."""
@@ -449,6 +481,8 @@ OURS = [{"Id": "1", "Arn": FUNCTION}]
     ({"State": "DISABLED", "ScheduleExpression": "rate(1 minute)"}, [{"Id": "1", "Arn": FUNCTION.replace("testrobin-owner", "other")}], {}),
     ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, [dict(OURS[0], Input="{}")], {}), ({"State": "ENABLED", "ScheduleExpression": "rate(5 minutes)"}, OURS, {}),
     ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)", "EventPattern": "{}"}, OURS, {}), ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, OURS, {"FAKE_TARGETS_CUT": "1"}),
+    ({"State": "ENABLED_WITH_ALL_CLOUDTRAIL_MANAGEMENT_EVENTS", "ScheduleExpression": "rate(1 minute)"}, OURS, {}),
+    ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)", "Arn": RULE.replace("rule/", "rule/custom-bus/")}, OURS, {}),
     ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, OURS, {"FAKE_READ_FAIL": "events list-targets-by-rule"})])
 def test_a_rule_that_is_there_with_anything_but_this_schedule_and_its_one_target_is_not_enabled_or_changed(fake, rule, targets, more):
     """Put-targets removes nothing, so a rule that is there is read with ALL
@@ -464,6 +498,23 @@ def test_a_rule_of_an_interrupted_run_is_taken_up_and_enabled_last(fake):
     r = run(fake, FAKE_RULE_NOW=json.dumps({"State": "DISABLED", "ScheduleExpression": "rate(1 minute)"}))
     made = names(calls(fake))
     assert r.returncode == 0 and "events put-rule" not in made and made.index("lambda get-policy") < made.index("events put-targets") < made.index("events enable-rule") < made.index("lambda invoke")
+
+
+@pytest.mark.parametrize("after", [[], OURS + [{"Id": "2", "Arn": FUNCTION.replace("testrobin-owner", "other")}]])
+def test_a_target_that_does_not_read_back_alone_after_it_was_put_leaves_the_rule_disabled(fake, after):
+    """A put can report no failure and leave nothing, and somebody else's target can appear beside this one: the rule
+    is enabled only when the list of its targets reads back as this function alone."""
+    r = run(fake, FAKE_TARGETS_AFTER=json.dumps(after))
+    made = names(calls(fake))
+    assert r.returncode == 1 and "one target does not read back as this function; this run enabled no schedule" in r.stderr, r.stderr
+    assert "events put-targets" in made and not {"events enable-rule", "lambda invoke"} & set(made) and json.loads((fake / "state.json").read_text())["rule"]["State"] == "DISABLED"
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_READ_FAIL": "events enable-rule"}, "the schedule could not be enabled"),
+                                       ({"FAKE_RULE_STAYS": "1"}, "the schedule does not read back enabled with its one target")])
+def test_a_rule_that_cannot_be_enabled_or_does_not_read_back_enabled_fails_the_setup_before_its_one_run(fake, env, said):
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr and "lambda invoke" not in names(calls(fake)), r.stderr
 
 
 def test_lambda_that_cannot_assume_the_new_role_yet_is_tried_again(fake):
