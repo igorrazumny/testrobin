@@ -417,6 +417,7 @@ def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inac
 
 
 LOGS = {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}      # a function's own log, as Lambda gives it by default
+UNCHANGED = "nothing was changed (not the role or its policy, not the function, its rule or its targets)"      # a function that is there and is refused
 OLD = {"Architectures": ["x86_64"], "Runtime": "python3.12", "Handler": "old.handler", "Role": "arn:aws:iam::123456789012:role/other", "Timeout": 30, "MemorySize": 128,
        "Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}, "CodeSha256": "b2xk", "LoggingConfig": LOGS}
 SET = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_SERVICE_ARN": SERVICE, "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
@@ -445,7 +446,8 @@ def test_a_function_that_is_there_is_brought_to_the_whole_configuration_and_read
                                          ({"Layers": [{"Arn": "arn:aws:lambda:us-east-2:123456789012:layer:other:1", "CodeSize": 1}]}, "it has layers"),
                                          ({"LoggingConfig": dict(LOGS, LogGroup="/aws/lambda/other")}, "its log is not its own log group in text form"),
                                          ({"LoggingConfig": dict(LOGS, LogFormat="JSON")}, "its log is not its own log group in text form"),
-                                         ({"LoggingConfig": None}, "its log is not its own log group in text form")])
+                                         ({"LoggingConfig": None}, "its log is not its own log group in text form"),
+                                         ({"VpcConfig": {"VpcId": "vpc-1", "SubnetIds": ["subnet-1"], "SecurityGroupIds": ["sg-1"]}}, "it is attached to a VPC")])
 def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_and_no_schedule(fake, reads, said):
     r = run(fake, FAKE_FUNCTION_READS=json.dumps(reads))
     made = names(calls(fake))
@@ -456,9 +458,9 @@ def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_an
 def test_the_environment_as_it_was_set_reads_back_and_a_function_that_cannot_be_read_gets_nothing_more(fake):
     assert run(fake, FAKE_FUNCTION_READS=json.dumps({"Environment": {"Variables": SET}})).returncode == 0      # the control of the cases above: these are the variables
     since = len(calls(fake))
-    r = run(fake, FAKE_READ_FAIL="lambda get-function-configuration")      # a repeat: the function is there and cannot be read before it is changed
-    assert r.returncode == 1 and "the function testrobin-owner is there and could not be read; nothing of it was changed" in r.stderr, r.stderr
-    assert not {"lambda update-function-code", "lambda update-function-configuration", "lambda put-function-concurrency", "events put-rule", "lambda invoke"} & set(names(calls(fake, since)))
+    r = run(fake, FAKE_READ_FAIL="lambda get-function-configuration")      # a repeat: the function is there and cannot be read before anything is changed
+    assert r.returncode == 1 and "the function testrobin-owner is there and could not be read; " + UNCHANGED in r.stderr, r.stderr
+    assert writes(fake, since) == [], writes(fake, since)
 
 
 def test_a_new_function_that_cannot_be_read_back_gets_no_reservation_and_no_schedule(fake):
@@ -468,16 +470,32 @@ def test_a_new_function_that_cannot_be_read_back_gets_no_reservation_and_no_sche
     assert "lambda create-function" in made and not {"lambda put-function-concurrency", "events put-rule", "events put-targets", "lambda invoke"} & set(made)
 
 
-@pytest.mark.parametrize("before, said", [
-    (dict(OLD, Layers=[{"Arn": "arn:aws:lambda:us-east-2:123456789012:layer:other:1", "CodeSize": 1}]), "it has layers"),
-    (dict(OLD, LoggingConfig=dict(LOGS, LogGroup="/aws/lambda/other")), "its log is not its own log group in text form"),
-    ({key: value for key, value in OLD.items() if key != "LoggingConfig"}, "its log is not its own log group in text form")])
-def test_a_function_that_is_there_and_carries_what_this_command_never_sets_is_not_changed(fake, before, said):
-    """Updating it would give this command's role to code it did not put: it is read first, and refused unchanged."""
-    r = run(fake, FAKE_FUNCTION_NOW=json.dumps(before))
-    made = names(calls(fake))
-    assert r.returncode == 1 and said in r.stderr and "nothing of it was changed (its role, code and settings included)" in r.stderr, r.stderr
-    assert not {"lambda update-function-code", "lambda update-function-configuration", "lambda put-function-concurrency", "events put-rule", "lambda invoke"} & set(made)
+LAYERED = dict(OLD, Role="arn:aws:iam::123456789012:role/testrobin-owner", Layers=[{"Arn": "arn:aws:lambda:us-east-2:123456789012:layer:other:1", "CodeSize": 1}])
+VPC = {"VpcId": "vpc-0123456789abcdef0", "SubnetIds": ["subnet-0123456789abcdef0"], "SecurityGroupIds": ["sg-0123456789abcdef0"]}
+
+
+@pytest.mark.parametrize("before, env, said", [
+    (LAYERED, there(), "it has layers"), (LAYERED, {}, "it has layers"),      # naming this command's role, which is there, or which is not there yet
+    (LAYERED, dict(there(), FAKE_RULE_NOW=json.dumps({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}),
+                   FAKE_TARGETS_NOW=json.dumps([{"Id": "1", "Arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"}])),
+     "it has layers"),      # its enabled rule ticks on as it did: nothing of it is touched
+    (dict(OLD, LoggingConfig=dict(LOGS, LogGroup="/aws/lambda/other")), there(), "its log is not its own log group in text form"),
+    ({key: value for key, value in OLD.items() if key != "LoggingConfig"}, there(), "its log is not its own log group in text form"),
+    (dict(OLD, VpcConfig=VPC), there(), "it is attached to a VPC"), (dict(OLD, VpcConfig=dict(VPC, SubnetIds=[], SecurityGroupIds=[])), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig=[]), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig={"SubnetIds": ["subnet-1"], "SecurityGroupIds": [], "VpcId": ""}), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": ["sg-1"], "VpcId": ""}), there(), "it is attached to a VPC")])
+def test_a_function_that_is_there_and_carries_what_this_command_never_sets_is_refused_before_anything_is_changed(fake, before, env, said):
+    """The function may already name this command's role, so it is read BEFORE
+    the role is made or its policy is put, and a layer, a log elsewhere or a VPC attachment refuses with nothing changed."""
+    r = run(fake, FAKE_FUNCTION_NOW=json.dumps(before), **env)
+    assert r.returncode == 1 and said in r.stderr and "carries what this command never sets; " + UNCHANGED in r.stderr, r.stderr
+    assert writes(fake) == [], writes(fake)
+
+
+def test_the_empty_vpc_form_aws_gives_a_function_without_one_is_accepted(fake):
+    empty = {"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Ipv6AllowedForDualStack": False}
+    assert run(fake, FAKE_FUNCTION_NOW=json.dumps(dict(OLD, VpcConfig=empty)), FAKE_FUNCTION_READS=json.dumps({"VpcConfig": empty})).returncode == 0
 
 
 FUNCTION = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"
