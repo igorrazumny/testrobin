@@ -493,16 +493,17 @@ def test_a_receipt_the_mover_could_not_write_is_kept_and_handed_in_before_anythi
     assert last["state"] == "receipt-unsaved" and last["receipt"] == receipt and w3.state["held"] == receipt
     looks = []
 
-    def not_recorded(want, given):                       # the mover cannot take it, and still shows that claim open and unrecorded
+    def unread(want, given):                             # the mover could not read the journal: its answer says nothing about that claim
         looks.append((want, bool(given)))
-        return {"state": "stopped", "text": "the journal could not be read"} if given else {"state": "unresolved", "text": "claimed", "claim": receipt["claim"]}
-    w3.mover = not_recorded
+        return {"state": "stopped", "text": "the journal could not be read"}
+    w3.mover = unread
     again = owner.step(w3)
-    assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and w3.state["held"] == receipt and looks == [(None, True), (None, False)]
-    w3.mover = lambda want, given: {"state": "stopped", "text": "the journal could not be read"}      # nothing can be read: no evidence, so it is kept
-    assert owner.step(w3)["receipt"] == receipt and w3.state["held"] == receipt
-    w3.mover = lambda want, given: {"state": "stopped", "text": "names no open, unrecorded change"} if given else {"state": "pending", "text": "its id reads PENDING"}
-    assert owner.step(w3)["state"] == "recorded" and not w3.state.get("held")      # the journal was read and that claim is not open and unrecorded any more
+    assert again["state"] == "receipt-unsaved" and again["receipt"] == receipt and w3.state["held"] == receipt and looks == [(None, True)]      # no evidence: it is kept
+    seen = {"where": "open", "outcome": "accepted", "id": "/change/C0001"}      # the journal was read: it holds another answer for that claim
+    w3.mover = lambda want, given: {"state": "stopped", "text": "names no open change that it could settle", "journal": seen}
+    let_go = owner.step(w3)                              # let go by the paired write, as stale, and given to the caller for its record (v .12)
+    assert let_go["state"] == "stale" and let_go["released"] == receipt and "receipt" not in let_go and not w3.state.get("held")
+    assert "the journal holds accepted for that claim" in let_go["text"]
 
 
 def test_the_way_back_goes_through_this_owner_and_not_through_the_name():
