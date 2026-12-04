@@ -210,8 +210,35 @@ cat > "$WORK/policy.json" <<JSON
   {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
    "Resource": "arn:aws:logs:${REGION}:${ACCOUNT}:log-group:${LOG_GROUP}:*"}]}
 JSON
+# The role's whole inventory, of a role that is there and of one this run made alike: its trust is exactly Lambda's
+# (compared as JSON), its inline policies are none (before the policy is put) or the one this command names, it has no
+# attached policy and no permissions boundary. Each listing is read whole: one that is cut, malformed or not readable
+# is never an empty one. Anything else is somebody else's doing: it is said and refused, never repaired here.
+inventory() {  # $1: "before" the policy is put, or "after"
+  aws iam get-role --role-name "$NAME" --output json > "$WORK/role.json" || return 1
+  aws iam list-role-policies --role-name "$NAME" --output json > "$WORK/inline.json" || return 1
+  aws iam list-attached-role-policies --role-name "$NAME" --output json > "$WORK/attached.json" || return 1
+  python3 -I -c 'import json, sys
+role, inline, attached, trust = (json.load(open(path)) for path in sys.argv[1:5])
+name, when, wrong = sys.argv[5], sys.argv[6], []
+role = role.get("Role") if isinstance(role, dict) else None
+if not isinstance(role, dict) or not isinstance(inline, dict) or not isinstance(attached, dict):
+    sys.exit("the role, or a listing of its policies, did not read as one")
+if role.get("AssumeRolePolicyDocument") != trust:
+    wrong.append("its trust is not Lambda alone: " + json.dumps(role.get("AssumeRolePolicyDocument"), sort_keys=True))
+if "PermissionsBoundary" in role:
+    wrong.append("it has a permissions boundary")
+for listing, key, allowed in ((inline, "PolicyNames", [[name]] if when == "after" else [[], [name]]), (attached, "AttachedPolicies", [[]])):
+    if not isinstance(listing.get(key), list) or listing.get("IsTruncated") or listing.get("Marker"):
+        sys.exit(f"the role\x27s {key} did not read as one whole list")
+    if listing[key] not in allowed:
+        wrong.append(f"its {key} are {json.dumps(listing[key])}")
+if wrong:
+    sys.exit("the role as read: " + "; ".join(wrong))' "$WORK/role.json" "$WORK/inline.json" "$WORK/attached.json" "$WORK/trust.json" "$NAME" "$1"
+}
 if present GetRole aws iam get-role --role-name "$NAME"; then
-  echo "present"
+  inventory before || die "the role ${NAME} is there and is not the role this command makes, or could not be read whole; nothing of it was changed"
+  echo "present, and exactly this command's role"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
     --description "TestRobin lifecycle owner (REQ-594)" >/dev/null
@@ -224,6 +251,7 @@ aws iam get-role-policy --role-name "$NAME" --policy-name "$NAME" --query Policy
   || die "could not read the role's policy back"
 python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' \
   "$WORK/policy.json" "$WORK/got.json" || die "the role's policy is not the one just set; no function was made"
+inventory after || die "the role does not read back as this command makes it; no function was made"
 
 # The proof: what the role may do, as IAM's simulator evaluates it. Only a decision IAM gave counts; a failed call or
 # any other answer fails, so an error never passes as a denial.
@@ -267,6 +295,14 @@ for _ in $(seq 1 "$TRIES"); do
      && denies dynamodb:DeleteItem "$TABLE_ARN" "${KEY}=[app]" \
      && allows ecs:DescribeServices "$SERVICE_ARN" \
      && allows ecs:UpdateService "$SERVICE_ARN" \
+     && allows ecs:ListTasks '*' "ecs:cluster=${CLUSTER_ARN}" \
+     && denies ecs:ListTasks '*' "ecs:cluster=arn:aws:ecs:${REGION}:${ACCOUNT}:cluster/another" \
+     && denies ecs:ListTasks '*' \
+     && allows ecs:DescribeTasks "arn:aws:ecs:${REGION}:${ACCOUNT}:task/${CLUSTER}/0123456789abcdef0123456789abcdef" \
+     && denies ecs:DescribeTasks "arn:aws:ecs:${REGION}:${ACCOUNT}:task/another/0123456789abcdef0123456789abcdef" \
+     && allows ecs:DescribeTaskDefinition '*' \
+     && allows ec2:DescribeNetworkInterfaces '*' \
+     && denies s3:GetObject '*' \
      && denies ecs:UpdateService "arn:aws:ecs:${REGION}:${ACCOUNT}:service/${CLUSTER}/another" \
      && denies lambda:InvokeFunction "arn:aws:lambda:${REGION}:${ACCOUNT}:function:${NAME}" \
      && denies lambda:InvokeFunction "arn:aws:lambda:${REGION}:${ACCOUNT}:function:testrobin-lifecycle" \

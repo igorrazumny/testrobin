@@ -85,11 +85,26 @@ elif cmd == "ecs describe-services": print(E("FAKE_SERVICE", "ACTIVE"))
 elif cmd == "dynamodb get-item":   # the AWS CLI prints nothing at all for a missing item
     assert "--consistent-read" in a and arg("--projection-expression") == "#o, owner_version" and json.loads(arg("--expression-attribute-names")) == {"#o": "owner"}, a
     if E("FAKE_ITEM"): print(E("FAKE_ITEM"))
-elif cmd == "iam get-role":
-    if not state.get("role"): gone("NoSuchEntity")
-    print(f"arn:aws:iam::{ACCT}:role/testrobin-owner")
-elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
+elif cmd == "iam get-role":   # the role keeps what create-role gave it, or what FAKE_ROLE_NOW says was there before
+    role = state.get("role") or json.loads(E("FAKE_ROLE_NOW", "null"))
+    if not role: gone("NoSuchEntity")
+    if arg("--output") == "json" and not arg("--query"):
+        print(json.dumps({"Role": dict({"Arn": f"arn:aws:iam::{ACCT}:role/testrobin-owner", "AssumeRolePolicyDocument": role["trust"]},
+                                       **({"PermissionsBoundary": {"PermissionsBoundaryArn": "arn:aws:iam::aws:policy/Other"}} if role.get("boundary") else {}))}))
+    else: print(f"arn:aws:iam::{ACCT}:role/testrobin-owner")
+elif cmd == "iam create-role":
+    copy("--assume-role-policy-document", "file://", "trust.json")
+    state["role"] = {"trust": json.load(open(os.path.join(D, "trust.json"))), "inline": [], "attached": []}; save()
+elif cmd == "iam list-role-policies":
+    role = state.get("role") or json.loads(E("FAKE_ROLE_NOW", "null"))
+    print(E("FAKE_INLINE_READS") or json.dumps({"PolicyNames": role["inline"], "IsTruncated": False}))
+elif cmd == "iam list-attached-role-policies":
+    role = state.get("role") or json.loads(E("FAKE_ROLE_NOW", "null"))
+    print(json.dumps({"AttachedPolicies": role["attached"], "IsTruncated": bool(E("FAKE_ATTACHED_CUT"))}))
 elif cmd == "iam put-role-policy":
+    state.setdefault("role", json.loads(E("FAKE_ROLE_NOW", "null")))
+    if arg("--policy-name") not in state["role"]["inline"]: state["role"]["inline"].append(arg("--policy-name"))
+    save()
     copy("--policy-document", "file://", "policy.json")
     doc = json.load(open(os.path.join(D, "policy.json")))
     if E("FAKE_TAMPER"):      # IAM holds something else than what was sent
@@ -158,7 +173,7 @@ elif cmd in ("logs put-retention-policy", "lambda wait", "events remove-targets"
 else: gone("UnexpectedCall", "unexpected aws call: " + cmd)
 '''
 
-READS = {"sts get-caller-identity", "route53 list-hosted-zones", "ssm get-parameter", "dynamodb describe-table", "ecs describe-services", "dynamodb get-item",
+READS = {"iam list-role-policies", "iam list-attached-role-policies", "sts get-caller-identity", "route53 list-hosted-zones", "ssm get-parameter", "dynamodb describe-table", "ecs describe-services", "dynamodb get-item",
          "iam get-role", "iam get-role-policy", "iam simulate-principal-policy", "lambda get-function", "lambda get-function-configuration",
          "lambda get-function-concurrency", "lambda get-account-settings", "lambda get-function-event-invoke-config", "events describe-rule", "lambda wait"}
 OWNED = json.dumps({"Item": {"owner_version": {"N": "3"}}})
@@ -271,8 +286,39 @@ def test_the_role_may_do_what_the_owner_does_and_nothing_else(fake):
                   ["route53:ChangeResourceRecordSets", ZONE_ARN, {**name, TYPES: ["A", "TXT"], ACTIONS: ["UPSERT"]}],
                   ["route53:ChangeResourceRecordSets", ZONE_ARN, {NAMES: ["app.testrobin.ai"], TYPES: ["A", "TXT"], ACTIONS: ["CREATE", "DELETE"]}],
                   ["route53:ChangeResourceRecordSets", "arn:aws:route53:::hostedzone/ZOTHERZONE000", {**name, TYPES: ["A", "TXT"], ACTIONS: ["CREATE", "DELETE"]}],
-                  ["ssm:GetParameter", MARK, {}], ["ssm:GetParameter", CREDENTIAL.replace("CONTROL_SECRET", "DATABASE_URL"), {}]):
+                  ["ssm:GetParameter", MARK, {}], ["ssm:GetParameter", CREDENTIAL.replace("CONTROL_SECRET", "DATABASE_URL"), {}],
+                  ["ecs:ListTasks", "*", {"ecs:cluster": [f"arn:aws:ecs:{REGION}:{ACCOUNT}:cluster/testrobin"]}], ["ecs:ListTasks", "*", {"ecs:cluster": [f"arn:aws:ecs:{REGION}:{ACCOUNT}:cluster/another"]}],
+                  ["ecs:ListTasks", "*", {}], ["ecs:DescribeTasks", f"arn:aws:ecs:{REGION}:{ACCOUNT}:task/another/0123456789abcdef0123456789abcdef", {}],
+                  ["ecs:DescribeTaskDefinition", "*", {}], ["ec2:DescribeNetworkInterfaces", "*", {}], ["s3:GetObject", "*", {}]):
         assert proof in asked, proof
+
+
+LAMBDA = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
+BOTH = {"Version": "2012-10-17", "Statement": LAMBDA["Statement"] + [{"Effect": "Allow", "Principal": {"AWS": "arn:aws:iam::999999999999:root"}, "Action": "sts:AssumeRole"}]}
+
+
+def there(**role):
+    return {"FAKE_ROLE_NOW": json.dumps(dict({"trust": LAMBDA, "inline": ["testrobin-owner"], "attached": []}, **role))}
+
+
+@pytest.mark.parametrize("env, said", [
+    (there(trust=BOTH), "its trust is not Lambda alone"), (there(inline=["testrobin-owner", "extra"]), 'its PolicyNames are ["testrobin-owner", "extra"]'),
+    (there(inline=["extra"]), 'its PolicyNames are ["extra"]'), (there(attached=[{"PolicyName": "AdministratorAccess"}]), "its AttachedPolicies are"),
+    (there(boundary=True), "it has a permissions boundary"), (dict(there(), FAKE_ATTACHED_CUT="1"), "AttachedPolicies did not read as one whole list"),
+    (dict(there(), FAKE_INLINE_READS=json.dumps({"PolicyNames": [], "IsTruncated": True})), "PolicyNames did not read as one whole list"),
+    (dict(there(), FAKE_INLINE_READS="[]"), "did not read as one"), (dict(there(), FAKE_READ_FAIL="iam list-role-policies"), "could not be read whole"),
+    (dict(there(), FAKE_READ_FAIL="iam list-attached-role-policies"), "could not be read whole")])
+def test_a_role_that_is_there_and_is_not_this_commands_role_is_refused_and_not_changed(fake, env, said):
+    """A reused role with another trust, another inline or attached policy, a boundary, or a
+    listing that is cut or cannot be read. It is said and refused before anything of the role is put."""
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr and "nothing of it was changed" in r.stderr and writes(fake) == [], (r.stderr, writes(fake))
+
+
+def test_a_role_that_is_there_as_this_command_makes_it_is_used_and_read_again_after_the_policy(fake):
+    assert run(fake, **there(inline=[])).returncode == 0 and "iam create-role" not in names(calls(fake))
+    listed = [i for i, name in enumerate(names(calls(fake))) if name == "iam list-role-policies"]
+    assert len(listed) == 2 and listed[0] < names(calls(fake)).index("iam put-role-policy") < listed[1] < names(calls(fake)).index("lambda create-function")
 
 
 @pytest.mark.parametrize("env, said", [({"FAKE_TAMPER": "1"}, "the role's policy is not the one just set"), ({"FAKE_SIM_ALLOW": "1"}, "IAM's simulator does not show"),
