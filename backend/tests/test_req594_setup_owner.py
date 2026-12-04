@@ -132,10 +132,11 @@ elif cmd == "lambda create-function":
     copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
     state["config"] = {"LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}}      # what Lambda itself gives a new function: its own log, in text form, and no layer
     state["function"] = True; function(code=True, settings=True)
-elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip"); state["function"] = True; function(code=True)
+elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip"); state["function"] = state["updated"] = True; function(code=True)
 elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json"); function(settings=True)
 elif cmd == "lambda get-function-configuration":
     if not state.get("function") and not E("FAKE_FUNCTION_NOW"): gone("ResourceNotFoundException")
+    if E("FAKE_INSTALLED_UNREADABLE") and state.get("updated"): denied()      # the read after the package was installed fails
     if arg("--query"): print("Active")           # --status asks for the state alone
     else: print(json.dumps(dict(state.get("config") or json.loads(E("FAKE_FUNCTION_NOW", "{}")), **json.loads(E("FAKE_FUNCTION_READS", "{}")))))
 elif cmd == "lambda get-function-concurrency":
@@ -484,7 +485,11 @@ VPC = {"VpcId": "vpc-0123456789abcdef0", "SubnetIds": ["subnet-0123456789abcdef0
     (dict(OLD, VpcConfig=VPC), there(), "it is attached to a VPC"), (dict(OLD, VpcConfig=dict(VPC, SubnetIds=[], SecurityGroupIds=[])), there(), "it is attached to a VPC"),
     (dict(OLD, VpcConfig=[]), there(), "it is attached to a VPC"),
     (dict(OLD, VpcConfig={"SubnetIds": ["subnet-1"], "SecurityGroupIds": [], "VpcId": ""}), there(), "it is attached to a VPC"),
-    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": ["sg-1"], "VpcId": ""}), there(), "it is attached to a VPC")])
+    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": ["sg-1"], "VpcId": ""}), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig=None), there(), "it is attached to a VPC"), (dict(OLD, VpcConfig={"SubnetIds": None, "SecurityGroupIds": [], "VpcId": ""}), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": []}), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Other": 1}), there(), "it is attached to a VPC"),
+    (dict(OLD, VpcConfig={"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Ipv6AllowedForDualStack": True}), there(), "it is attached to a VPC")])
 def test_a_function_that_is_there_and_carries_what_this_command_never_sets_is_refused_before_anything_is_changed(fake, before, env, said):
     """The function may already name this command's role, so it is read BEFORE
     the role is made or its policy is put, and a layer, a log elsewhere or a VPC attachment refuses with nothing changed."""
@@ -493,9 +498,35 @@ def test_a_function_that_is_there_and_carries_what_this_command_never_sets_is_re
     assert writes(fake) == [], writes(fake)
 
 
-def test_the_empty_vpc_form_aws_gives_a_function_without_one_is_accepted(fake):
-    empty = {"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Ipv6AllowedForDualStack": False}
+@pytest.mark.parametrize("empty", [{"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Ipv6AllowedForDualStack": False}, {"SubnetIds": [], "SecurityGroupIds": [], "VpcId": ""}])
+def test_the_empty_vpc_form_aws_gives_a_function_without_one_is_accepted(fake, empty):
     assert run(fake, FAKE_FUNCTION_NOW=json.dumps(dict(OLD, VpcConfig=empty)), FAKE_FUNCTION_READS=json.dumps({"VpcConfig": empty})).returncode == 0
+
+
+@pytest.mark.parametrize("role", [there(inline=[]), {}])
+def test_a_function_that_is_there_gets_this_runs_package_verified_before_the_role_is_made_or_its_permissions_change(fake, role):
+    """The answer to #613's second fix design: code first. The function may already name this role, so the role's
+    permissions change only after the function runs this run's package, read back by its hash."""
+    assert run(fake, FAKE_FUNCTION_NOW=json.dumps(OLD), **role).returncode == 0
+    made = names(calls(fake))
+    first_role_change = min(made.index(name) for name in ("iam create-role", "iam put-role-policy") if name in made)
+    installed = [i for i, name in enumerate(made) if name == "lambda get-function-configuration"][1]      # the read after the package, after the one before anything
+    assert made.index("lambda update-function-code") < installed < first_role_change < made.index("lambda update-function-configuration"), made
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_READ_FAIL": "lambda update-function-code"}, "this run's package could not be installed on the function testrobin-owner"),
+    ({"FAKE_READ_FAIL": "lambda wait"}, "did not finish its update to this run's package"),
+    ({"FAKE_INSTALLED_UNREADABLE": "1"}, "could not be read after its package was installed"),
+    ({"FAKE_FUNCTION_READS": json.dumps({"CodeSha256": "b2xk"})}, "does not read back with this run's package on arm64"),
+    ({"FAKE_FUNCTION_READS": json.dumps({"Architectures": ["x86_64"]})}, "does not read back with this run's package on arm64"),
+    ({"FAKE_FUNCTION_READS": json.dumps({"LastUpdateStatus": "Failed"})}, "does not read back with this run's package on arm64")])
+def test_a_package_that_cannot_be_installed_and_verified_stops_with_the_role_unchanged(fake, env, said):
+    """No authority is added to make the verification possible: the role is neither made nor given its policy."""
+    r = run(fake, FAKE_FUNCTION_NOW=json.dumps(OLD), **env)
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "the role and its permissions were not changed" in r.stderr, r.stderr
+    assert not {"iam create-role", "iam put-role-policy", "lambda update-function-configuration", "lambda put-function-concurrency", "events put-rule"} & set(made), made
 
 
 FUNCTION = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"

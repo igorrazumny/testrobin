@@ -187,9 +187,12 @@ if got.get("Layers"):
 log = got.get("LoggingConfig")
 if not isinstance(log, dict) or (log.get("LogFormat"), log.get("LogGroup")) != ("Text", sys.argv[2]):
     wrong.append("its log is not its own log group in text form: " + json.dumps(log, sort_keys=True))
-vpc = got.get("VpcConfig")                  # absent, or the empty form AWS gives a function that has none
-if vpc is not None and (not isinstance(vpc, dict) or any(vpc.get(key) for key in ("SubnetIds", "SecurityGroupIds", "VpcId"))):
-    wrong.append("it is attached to a VPC: " + json.dumps(vpc, sort_keys=True))
+if "VpcConfig" in got:                      # no attachment: no VpcConfig at all, or exactly the empty form AWS gives
+    vpc = got["VpcConfig"]
+    empty = (isinstance(vpc, dict) and set(vpc) - {"Ipv6AllowedForDualStack"} == {"SubnetIds", "SecurityGroupIds", "VpcId"}
+             and (vpc["SubnetIds"], vpc["SecurityGroupIds"], vpc["VpcId"]) == ([], [], "") and vpc.get("Ipv6AllowedForDualStack", False) is False)
+    if not empty:
+        wrong.append("it is attached to a VPC, or its VPC form is not the empty one: " + json.dumps(vpc, sort_keys=True))
 if wrong:
     sys.exit("; ".join(wrong))' "$1" "$LOG_GROUP"
 }
@@ -199,9 +202,9 @@ if present GetFunction aws lambda get-function --function-name "$NAME" --region 
     || die "the function ${NAME} is there and could not be read; ${UNCHANGED}"
   carried "$WORK/before.json" \
     || die "the function ${NAME} is there and carries what this command never sets; ${UNCHANGED}"
-  echo "present, and it carries nothing that this command does not set"
+  FUNCTION_THERE=yes; echo "present, and it carries nothing that this command does not set"
 else
-  echo "not there yet"
+  FUNCTION_THERE=no; echo "not there yet"
 fi
 
 echo "### the function's role (${NAME}) ###"
@@ -267,13 +270,42 @@ for listing, key, allowed in ((inline, "PolicyNames", [[name]] if when == "after
 if wrong:
     sys.exit("the role as read: " + "; ".join(wrong))' "$WORK/role.json" "$WORK/inline.json" "$WORK/attached.json" "$WORK/trust.json" "$NAME" "$1"
 }
-if present GetRole aws iam get-role --role-name "$NAME"; then
+if present GetRole aws iam get-role --role-name "$NAME"; then      # read and accepted, still changing nothing
   inventory before || die "the role ${NAME} is there and is not the role this command makes, or could not be read whole; nothing of it was changed"
-  echo "present, and exactly this command's role"
+  ROLE_THERE=yes; echo "present, and exactly this command's role"
 else
+  ROLE_THERE=no; echo "not there yet"
+fi
+
+echo "### this run's package ###"
+(cd "$HERE/lifecycle" && python3 -I -m zipfile -c "$WORK/owner.zip" "${MODULES[@]}") || die "the function's package could not be made; nothing was changed"
+CODE=$(python3 -I -c 'import base64, hashlib, sys
+print(base64.b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode())' "$WORK/owner.zip") || die "the package's hash could not be made; nothing was changed"
+if [ "$FUNCTION_THERE" = yes ]; then
+  # The function that is there may already name this role: it gets this run's package, and its hash is read back,
+  # BEFORE the role is made or its permissions change, so that no new authority goes to code this run did not install.
+  # It stays invocable meanwhile: this orders this command's own changes, and ends nothing that is already running.
+  INSTALL="the role and its permissions were not changed; this run made no reservation and no schedule"
+  aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/owner.zip" --architectures arm64 \
+    --region "$REGION" >/dev/null || die "this run's package could not be installed on the function ${NAME}; ${INSTALL}"
+  aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION" \
+    || die "the function ${NAME} did not finish its update to this run's package; ${INSTALL}"
+  aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output json > "$WORK/installed.json" \
+    || die "the function ${NAME} could not be read after its package was installed; ${INSTALL}"
+  python3 -I -c 'import json, sys
+got = json.load(open(sys.argv[1]))
+seen = (got.get("CodeSha256"), got.get("Architectures"), got.get("LastUpdateStatus"))
+if seen != (sys.argv[2], ["arm64"], "Successful"):
+    sys.exit("the function as read after its package was installed: " + json.dumps(seen))' "$WORK/installed.json" "$CODE" \
+    || die "the function ${NAME} does not read back with this run's package on arm64; ${INSTALL}"
+  echo "the function that is there runs this run's package on arm64, read back by its hash, before the role is changed"
+fi
+
+echo "### the role's permissions ###"
+if [ "$ROLE_THERE" = no ]; then
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
     --description "TestRobin lifecycle owner (REQ-594)" >/dev/null
-  echo "created"
+  echo "the role: created"
 fi
 aws iam put-role-policy --role-name "$NAME" --policy-name "$NAME" --policy-document "file://${WORK}/policy.json"
 ROLE_ARN=$(aws iam get-role --role-name "$NAME" --query Role.Arn --output text)
@@ -362,7 +394,6 @@ if ! aws logs create-log-group --log-group-name "$LOG_GROUP" --region "$REGION" 
   error_code_is "$WORK/log.err" ResourceAlreadyExistsException CreateLogGroup || { cat "$WORK/log.err" >&2; die "the function's log could not be made"; }
 fi
 aws logs put-retention-policy --log-group-name "$LOG_GROUP" --retention-in-days "$RETENTION" --region "$REGION"
-(cd "$HERE/lifecycle" && python3 -I -m zipfile -c "$WORK/owner.zip" "${MODULES[@]}") || die "the function's package could not be made"
 cat > "$WORK/env.json" <<JSON
 {"Variables": {"LIFECYCLE_TABLE": "${TABLE}", "ECS_SERVICE_ARN": "${SERVICE_ARN}", "APP_URL": "${APP_URL}",
                "CONTROL_CREDENTIAL_PARAM": "${CREDENTIAL_PARAM}", "ORIGIN_ZONE_ID": "${ORIGIN_ZONE_ID}",
@@ -370,13 +401,10 @@ cat > "$WORK/env.json" <<JSON
 JSON
 SETTINGS=(--runtime python3.13 --handler owner_function.handler --role "$ROLE_ARN" --timeout 300 --memory-size 256
           --environment "file://${WORK}/env.json")
-if present GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION"; then      # read and accepted above, before the role
-  aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/owner.zip" \
-    --architectures arm64 --region "$REGION" >/dev/null
-  aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
+if [ "$FUNCTION_THERE" = yes ]; then      # read and accepted, and given this run's package, before the role's permissions changed
   aws lambda update-function-configuration --function-name "$NAME" "${SETTINGS[@]}" --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
-  echo "updated"
+  echo "its configuration updated"
 else
   made=""
   for _ in $(seq 1 "$TRIES"); do
@@ -395,8 +423,6 @@ fi
 # included, as the SHA-256 of the very package that was sent (base64, as Lambda gives it), and two things this command
 # never sets and a function that is there can carry: a layer, and a log that goes elsewhere or filters its lines.
 # Nothing is reserved or scheduled for a function that does not read back so.
-CODE=$(python3 -I -c 'import base64, hashlib, sys
-print(base64.b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode())' "$WORK/owner.zip") || die "the package's hash could not be made"
 aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output json > "$WORK/function.json" \
   || die "the function could not be read back; this run made no reservation and no schedule"
 FUNCTION_ARN=$(python3 -I -c 'import json, sys
