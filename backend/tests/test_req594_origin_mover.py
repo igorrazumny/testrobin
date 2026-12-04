@@ -914,10 +914,158 @@ def test_only_a_never_sent_receipt_of_a_journal_of_this_mover_is_fenced_and_only
     assert mover.step(fresh, None, receipt=receipt)["state"] == "stopped" and fresh.saves == 0 and fresh.journal is None
 
 
-@pytest.mark.parametrize("shown", ["the claim closed by another writer", "a journal without its hand-over"])
-def test_the_claim_branch_fences_only_a_journal_of_its_own_that_does_not_have_the_claim(shown):
-    """The read-back after an unanswered claim write shows something that is not "this journal, without the claim": no
-    fence is written, and the receipt that says nothing was sent goes back to the caller."""
+# --- what a fence and every fact about a claim rest on: this mover's whole journal (the owner's contract v .13, I3, trace 40;
+# --- more cases ---
+NINE = "9" * 32
+ENTRY = {"seq": 9, "claim": "c" * 32, "outcome": "unanswered", "id": None}      # a change, as far as the check reads one
+
+
+def bent(j, path, value="gone"):
+    """A copy of the journal with the member at `path` taken out, or replaced."""
+    j = copy.deepcopy(j)
+    at = j
+    for key in path[:-1]:
+        at = at[key]
+    if value == "gone":
+        del at[path[-1]]
+    else:
+        at[path[-1]] = value
+    return j
+
+
+def publishing(j, **change):
+    """The journal with its published state changed and the text that goes with the change: only the members differ."""
+    state = dict(j["published"], **change)
+    return dict(j, published=dict(state, txt=mover.txt(state["rev"], j["owner"], state["mode"], state["address"])))
+
+
+def another_hand_over(j):
+    """The same zone and name taken over by somebody else: another identity with its own owner, whole in itself."""
+    published = j["published"] and dict(j["published"], txt=mover.txt(j["published"]["rev"], NINE, j["published"]["mode"], j["published"]["address"]))
+    return dict(j, owner=NINE, handover=dict(j["handover"], id=NINE), published=published)
+
+
+NOT_WHOLE = {
+    "only a hand-over": lambda j: {"handover": {"zone": ZONE, "name": NAME}},
+    "no mapping": lambda j: [j],
+    "a hand-over that is no mapping": lambda j: bent(j, ("handover",), "mine"),
+    "a hand-over for another zone": lambda j: bent(j, ("handover", "zone"), "ZOTHER"),
+    "a hand-over for another name": lambda j: bent(j, ("handover", "name"), "origin.other.example."),
+    "no identity of the hand-over": lambda j: bent(j, ("handover", "id")),
+    "an identity of the hand-over that is none": lambda j: bent(j, ("handover", "id"), "mine"),
+    "no setup value": lambda j: bent(j, ("handover", "setup")),
+    "a setup value that is none": lambda j: bent(j, ("handover", "setup"), j["published"]["txt"]),
+    "no time of the hand-over": lambda j: bent(j, ("handover", "at"), ""),
+    "a time of the hand-over that is no text": lambda j: bent(j, ("handover", "at"), 7),
+    "no owner": lambda j: bent(j, ("owner",)),
+    "an owner that is not the hand-over's identity": lambda j: bent(j, ("owner",), NINE),
+    "a boolean for the sequence": lambda j: bent(j, ("seq",), True),
+    "a negative revision": lambda j: bent(j, ("rev",), -1),
+    "the revision as a text": lambda j: bent(j, ("rev",), "1"),
+    "no published": lambda j: bent(j, ("published",)),
+    "published that is no mapping": lambda j: bent(j, ("published",), "parked"),
+    "a published state of another owner": lambda j: bent(j, ("published", "txt"), mover.txt(j["published"]["rev"], NINE, "parked", None)),
+    "a published revision that is no number": lambda j: publishing(j, rev=True),
+    "a published mode the plan does not have": lambda j: publishing(j, mode="asleep"),
+    "a published state that is live without an address": lambda j: publishing(j, mode="live"),
+    "a published address that is none": lambda j: publishing(j, mode="live", address="999.1.1.1"),
+    "a published address that is no text": lambda j: publishing(j, mode="live", address=7),
+    "no open": lambda j: bent(j, ("open",)),
+    "an open change that is no mapping": lambda j: dict(j, open="c" * 32),
+    "an open change without its claim": lambda j: dict(j, open={k: v for k, v in ENTRY.items() if k != "claim"}),
+    "an open change whose claim is no identity": lambda j: dict(j, open=dict(ENTRY, claim="mine")),
+    "an open change with the outcome of a closed one": lambda j: dict(j, open=dict(ENTRY, outcome="never_sent")),
+    "an open change that says refused": lambda j: dict(j, open=dict(ENTRY, outcome="refused: InvalidChangeBatch")),
+    "an open change that is accepted without its id": lambda j: dict(j, open=dict(ENTRY, outcome="accepted")),
+    "an open change that is accepted with an empty id": lambda j: dict(j, open=dict(ENTRY, outcome="accepted", id="")),
+    "an open change that is accepted with an id that is no text": lambda j: dict(j, open=dict(ENTRY, outcome="accepted", id=7)),
+    "an open change that is not accepted and has an id": lambda j: dict(j, open=dict(ENTRY, id="/change/C0009")),
+    "no done": lambda j: bent(j, ("done",)),
+    "done that is no list": lambda j: dict(j, done={}),
+    "a closed change without its claim": lambda j: dict(j, done=j["done"] + [{"outcome": "never_sent", "id": None}]),
+    "a closed change with the outcome of an open one": lambda j: dict(j, done=j["done"] + [dict(ENTRY, outcome="dispatching")]),
+    "a closed change whose outcome is no text": lambda j: dict(j, done=j["done"] + [dict(ENTRY, outcome=7)]),
+}
+
+
+@pytest.mark.parametrize("bend", sorted(NOT_WHOLE))
+def test_a_reading_that_is_not_this_movers_whole_journal_is_evidence_for_no_receipt(bend):
+    """A never-sent receipt whose claim is not there is handed in while the journal as read is not this mover's whole
+    journal: it is not void, no fence is written, and the answer says nothing of where the claim is. The same for a
+    receipt of a request that was sent: no `journal` that the owner could let go on. On the journal as it was the same
+    receipt is fenced and void, so the bend was the only reason."""
+    w, held, got, (version, journal, sent) = claiming(["unknown-lost"])
+    receipt = got["receipt"]
+    w.journal = NOT_WHOLE[bend](copy.deepcopy(journal))
+    shown, saves = copy.deepcopy(w.journal), w.saves
+    for handed in (receipt, dict(receipt, outcome="accepted", detail="/change/C0001"), dict(receipt, detail="InvalidChangeBatch")):
+        answer = mover.step(w, None, receipt=handed)
+        assert answer["state"] == "stopped" and "not this mover's whole journal" in answer["text"] and "journal" not in answer and "receipt" not in answer, (bend, answer)
+        assert (w.version, w.journal, w.saves) == (version, shown, saves)
+    w.journal = journal
+    assert mover.step(w, None, receipt=receipt)["state"] == "void" and held.arrive() == "conflict" and len(w.sent) == sent
+
+
+@pytest.mark.parametrize("version", [0, True, "3", None])
+def test_a_version_that_is_no_whole_number_of_at_least_one_is_no_reading_of_a_journal(version):
+    w, held, got, (real, journal, sent) = claiming(["unknown-lost"])
+    w.version, saves = version, w.saves
+    answer = mover.step(w, None, receipt=got["receipt"])
+    assert answer["state"] == "stopped" and "not this mover's whole journal" in answer["text"] and "journal" not in answer and (w.saves, w.journal) == (saves, journal)
+    w.version = real
+    assert mover.step(w, None, receipt=got["receipt"])["state"] == "void"
+
+
+FORMS = {
+    "a state published before the mover kept its id and claim": lambda j: dict(j, published={k: j["published"][k] for k in ("txt", "address", "rev", "mode")}),
+    "the owner's marker, which the mover does not know": lambda j: dict(j, active={"epoch": "e1", "at": "t"}),
+    "a change that Route 53 refused": lambda j: dict(j, done=j["done"] + [dict(ENTRY, outcome="refused: InvalidChangeBatch")]),
+    "an accepted change of another claim that is open": lambda j: dict(j, open=dict(ENTRY, outcome="accepted", id="/change/C0009")),
+}
+
+
+@pytest.mark.parametrize("form", sorted(FORMS))
+def test_a_form_the_mover_wrote_and_a_member_it_does_not_know_are_its_whole_journal(form):
+    """Trace 40, the other side: nothing is migrated and nothing is asked that the mover did not always write. The
+    never-sent receipt is void behind its fence, as before, and the fence is the journal as read, unchanged."""
+    w, held, got, (version, journal, sent) = claiming(["unknown-lost"])
+    w.journal = FORMS[form](copy.deepcopy(journal))
+    shown = copy.deepcopy(w.journal)
+    answer = mover.step(w, None, receipt=got["receipt"])
+    assert answer["state"] == "void" and answer["journal"] == {"where": "absent", "outcome": None, "id": None} and (w.version, w.journal) == (version + 1, shown)
+    assert held.arrive() == "conflict" and len(w.sent) == sent
+
+
+def test_the_first_claim_of_a_journal_with_nothing_published_yet_is_fenced_at_version_one():
+    """The smallest whole journal: version 1, sequence and revision 0, nothing published, nothing open or closed."""
+    w = World()
+    assert [mover.step(w, ("parked", None))["state"] for _ in range(2)] == ["prepared", "marked"]
+    assert (w.version, w.journal["published"], w.journal["seq"], w.journal["rev"]) == (1, None, 0, 0)
+    held = HeldClaim(w)
+    w.save_mode = ["unknown-lost"]
+    got = mover.step(w, ("parked", None))
+    assert got["state"] == "never-sent" and held.write is not None and w.version == 1
+    assert mover.step(w, None, receipt=got["receipt"])["state"] == "void" and w.version == 2 and held.arrive() == "conflict" and w.sent == []
+
+
+READ_BACK = {
+    "the claim closed by another writer": lambda j, op: mover.close(dict(j, open=op), op, "never_sent", None, "meanwhile"),
+    "a journal without its hand-over": lambda j, op: {k: v for k, v in j.items() if k != "handover"},
+    "another zone's journal": lambda j, op: bent(j, ("handover", "zone"), "ZOTHER"),
+    "a journal without its owner": lambda j, op: bent(j, ("owner",)),
+    "another hand-over's journal for the same zone and name": lambda j, op: another_hand_over(j),
+    "a journal with a closed change that has no claim": lambda j, op: dict(j, done=j["done"] + [{"outcome": "never_sent", "id": None}]),
+    "the claim kept in a journal without its owner": lambda j, op: bent(dict(j, open=op, seq=op["seq"]), ("owner",)),
+}
+
+
+@pytest.mark.parametrize("shown", sorted(READ_BACK))
+def test_the_claim_branch_fences_only_the_journal_it_began_with_whole_and_without_the_claim(shown):
+    """The read-back after an unanswered claim write shows something that is not "the journal this call began with,
+    whole, without the claim": the claim closed there, a journal that is not whole, another zone's, or ANOTHER
+    hand-over's journal for the same zone and name (the journal the call began with supplies the
+    identity). No fence and no closing is written on it, and the receipt that says nothing was sent goes back to the
+    caller."""
     w = World()
     w.run(("parked", None))
     held, real, reads, saves = HeldClaim(w), w.load, [], w.saves
@@ -925,11 +1073,40 @@ def test_the_claim_branch_fences_only_a_journal_of_its_own_that_does_not_have_th
     def load():
         reads.append(1)
         version, journal = real()
-        if len(reads) == 2:                              # the read-back
-            op = dict(held.write[1]["open"])
-            journal = mover.close(dict(journal, open=op), op, "never_sent", None, "meanwhile") if shown.startswith("the claim closed") else {k: v for k, v in journal.items() if k != "handover"}
-        return version, journal
+        return (version, READ_BACK[shown](journal, dict(held.write[1]["open"]))) if len(reads) == 2 else (version, journal)      # the second read is the read-back
     w.load = load
     got = mover.step(w, ("live", IP))
     w.load = real
     assert got["state"] == "never-sent" and got["receipt"]["detail"] == mover.NEVER_SENT and len(reads) == 2 and w.saves == saves      # no write was made
+    assert ("as this call found it" in got["text"]) == (shown != "the claim closed by another writer") and w.sent == w.sent[:1]
+    assert mover.step(w, None, receipt=got["receipt"])["state"] == "void" and held.arrive() == "conflict"      # on the journal that is really there
+
+
+SWAPPED = {"another hand-over's journal for the same zone and name": another_hand_over, "a journal without its owner": lambda j: bent(j, ("owner",)),
+           "a journal whose open change has no claim": lambda j: dict(j, open={k: v for k, v in j["open"].items() if k != "claim"})}
+
+
+@pytest.mark.parametrize("shown", sorted(SWAPPED))
+def test_a_receipts_read_back_that_is_not_the_journal_the_call_began_with_gives_the_receipt_back(shown):
+    """Trace 40, the read-back after a receipt's unanswered write (precisions 3 and 4): the journal read back is
+    another hand-over's, or not whole. It is neither written, nor is the receipt called recorded, nor stopped with what
+    that journal holds for its claim: the caller gets the receipt back, and no `journal`."""
+    w = unanswered()
+    receipt = {"claim": w.journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0001"}
+    reads, saves = moved_at_the_read_back(w, SWAPPED[shown]), w.saves
+    w.save_mode = ["unknown-lost"]
+    got = mover.step(w, None, receipt=receipt, proof="insync")
+    assert got["state"] == "receipt-unsaved" and got["receipt"] == receipt and "journal" not in got and "as this call found it" in got["text"]
+    assert len(reads) == 2 and w.saves == saves + 1 and len(w.sent) == 1 and (w.journal.get("open") or {}).get("outcome") == "unanswered"      # the one write that was not answered, and none after the read-back
+
+
+def test_the_call_that_sent_a_change_hands_its_receipt_back_when_the_journal_read_back_is_anothers():
+    """The same in the mover's own send path: what Route 53 answered goes to the caller and into no other journal."""
+    w = deaf(World())
+    for _ in range(2):
+        mover.step(w, ("live", IP), proof="insync")      # the hand-over's two steps
+    reads = moved_at_the_read_back(w, another_hand_over)
+    w.save_mode = ["ok", "unknown-lost"]                 # the claim is kept; the receipt's write is not answered
+    got = mover.step(w, ("live", IP), proof="insync")
+    assert got["state"] == "receipt-unsaved" and (got["receipt"]["outcome"], got["receipt"]["detail"]) == ("accepted", "/change/C0001") and "journal" not in got
+    assert len(reads) == 2 and len(w.sent) == 1 and (w.journal["owner"], w.journal["open"]["outcome"]) == (NINE, "dispatching")      # nothing was written into the other journal
