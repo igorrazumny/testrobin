@@ -22,6 +22,7 @@ is bound to one account, region, table and function.
 """
 import importlib.util
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -240,6 +241,166 @@ def status(clients, journal=journal_view, now=None):
         say(f"journal:     UNREADABLE ({type(unread).__name__}: {unread})")
         failed = True
     return 1 if failed else 0
+
+
+# --- --activate (the contract's section 9, v .16; b2.3b) ---------------------------------------------------------
+
+ZONE = "testrobin.ai."                 # the one public zone that holds the origin name
+CLUSTER = SERVICE = "testrobin"
+LOG_GROUP = f"/aws/lambda/{FUNCTION}"
+STATEMENT = f"{FUNCTION}-schedule"     # the one permission make setup-owner gives the schedule
+MODULES = ("owner_function.py", "owner_world.py", "owner_store.py", "owner.py", "origin_mover.py")
+PACKAGE_BYTES = 2 * 1024 * 1024        # the archive's bound: five modules of text
+PACKAGE_SECONDS = 20.0                 # the whole download, on this command's own clock
+
+
+class Refused(Exception):
+    """Activation is refused before anything was sent; the text says why."""
+
+
+def asked(what, call):
+    """One read's answer as a mapping, or Refused that says what could not be read (the service's code, never a text
+    this command does not control)."""
+    try:
+        answer = call()
+    except Exception as failed:  # noqa: BLE001 - whatever the client raised: nothing was read
+        raise Refused(f"{what} could not be read ({load('owner_world').said(failed)})") from None
+    if not isinstance(answer, dict):
+        raise Refused(f"{what} did not read as an answer")
+    return answer
+
+
+def expected(account, zone):
+    """What make setup-owner leaves (deploy/aws/setup-owner.sh), as THIS command expects it: values of its own, never
+    taken from the configuration they are compared with (section 9, v .16)."""
+    env = {"LIFECYCLE_TABLE": TABLE, "ECS_SERVICE_ARN": f"arn:aws:ecs:{REGION}:{account}:service/{CLUSTER}/{SERVICE}",
+           "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET", "ORIGIN_ZONE_ID": zone,
+           "ORIGIN_NAME": "origin.app.testrobin.ai.", "HANDOVER_MARK_PARAM": "/testrobin/origin/handed-over"}
+    return {"FunctionName": FUNCTION, "FunctionArn": f"arn:aws:lambda:{REGION}:{account}:function:{FUNCTION}", "Runtime": "python3.13",
+            "Handler": "owner_function.handler", "Role": f"arn:aws:iam::{account}:role/{FUNCTION}", "Timeout": 300, "MemorySize": 256,
+            "Architectures": ["arm64"], "PackageType": "Zip", "State": "Active", "LastUpdateStatus": "Successful", "Environment": {"Variables": env},
+            "rule": f"arn:aws:events:{REGION}:{account}:rule/{FUNCTION}"}
+
+
+def identity(clients):
+    """(account, zone id): the account of this command's credentials, and the ONE public zone named ZONE, read whole."""
+    account = asked("the account", lambda: clients["sts"].get_caller_identity()).get("Account")
+    if not isinstance(account, str) or not account.isdigit() or len(account) != 12:
+        raise Refused("the account did not read as one")
+    answer = asked("the hosted zones", lambda: clients["route53"].list_hosted_zones())
+    zones = answer.get("HostedZones")
+    if not isinstance(zones, list) or answer.get("IsTruncated") or answer.get("NextMarker"):
+        raise Refused("the hosted zones did not read as one whole list")
+    named = [z for z in zones if isinstance(z, dict) and z.get("Name") == ZONE]
+    found = re.fullmatch(r"/hostedzone/(Z[A-Z0-9]+)", str(named[0].get("Id", ""))) if len(named) == 1 else None
+    if not found or (named[0].get("Config") or {}).get("PrivateZone") is not False:
+        raise Refused(f"{len(named)} hosted zone(s) are named {ZONE}; exactly one public zone with an id is expected")
+    return account, found.group(1)
+
+
+def empty_vpc(vpc):
+    """make setup-owner's one accepted form of "no VPC": exactly empty lists and empty text, dual stack off or absent."""
+    return (isinstance(vpc, dict) and set(vpc) - {"Ipv6AllowedForDualStack"} == {"SubnetIds", "SecurityGroupIds", "VpcId"}
+            and (vpc["SubnetIds"], vpc["SecurityGroupIds"], vpc["VpcId"]) == ([], [], "") and vpc.get("Ipv6AllowedForDualStack", False) is False)
+
+
+def setup_problems(conf, want):
+    """Every way the function's configuration differs from what make setup-owner leaves; empty when it does not."""
+    wrong = [f"its {key} is {conf.get(key)!r}, not {value!r}" for key, value in want.items() if key not in ("Environment", "rule") and conf.get(key) != value]
+    environment = conf.get("Environment")
+    if not isinstance(environment, dict) or environment.get("Error") is not None or environment.get("Variables") != want["Environment"]["Variables"]:
+        wrong.append("its environment is not the one make setup-owner gives it")
+    log = conf.get("LoggingConfig")
+    if not isinstance(log, dict) or (log.get("LogFormat"), log.get("LogGroup")) != ("Text", LOG_GROUP):
+        wrong.append("its log is not its own log group in text form")
+    if conf.get("Layers"):
+        wrong.append("it has layers")
+    if "VpcConfig" in conf and not empty_vpc(conf["VpcConfig"]):
+        wrong.append("it is attached to a VPC, or its VPC form is not the empty one")
+    return wrong
+
+
+def download(location):
+    """The archive at the code's location over HTTPS (TLS verified, no redirect, no proxy), within PACKAGE_SECONDS on
+    this command's clock; None when it is longer than PACKAGE_BYTES. The address is never printed."""
+    import urllib.request
+    world = load("owner_world")
+    if not location.startswith("https://"):
+        raise ValueError("the code's location is not an HTTPS address")
+
+    def get():
+        with world.opener().open(urllib.request.Request(location, headers={"User-Agent": world.USER_AGENT}), timeout=world.HTTP_TIMEOUT) as answer:
+            return answer.read(PACKAGE_BYTES + 1)
+    raw = world.within(PACKAGE_SECONDS, get)
+    return None if len(raw) > PACKAGE_BYTES else raw
+
+
+def package_problem(location, code_sha, fetch=download):
+    """Why the deployed package is not exactly this checkout's five modules; None when it is (the package's identity,
+    v .16): downloaded, verified against the hash of the SAME GetFunction answer, then read entry by entry, never
+    extracted or executed. A zip built here is never compared by its hash: its metadata differs with equal contents."""
+    import base64
+    import hashlib
+    import io
+    import zipfile
+    try:
+        raw = fetch(location)
+    except Exception as failed:  # noqa: BLE001 - the address is never said: only what kind of failure it was
+        return f"the package could not be downloaded ({load('owner_world').said(failed)})"
+    if raw is None:
+        return f"the package is longer than {PACKAGE_BYTES} bytes"
+    if not isinstance(code_sha, str) or base64.b64encode(hashlib.sha256(raw).digest()).decode() != code_sha:
+        return "the package downloaded is not the one the function names by its hash"
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                return "the package holds an entry twice"
+            if sorted(names) != sorted(MODULES):
+                return f"the package holds {sorted(names)}, not exactly the five modules"
+            for name in MODULES:
+                if archive.read(name) != (LIFE / name).read_bytes():
+                    return f"the package's {name} is not this checkout's"
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, KeyError, EOFError, RuntimeError) as failed:
+        return f"the package does not read as a zip ({type(failed).__name__})"
+    return None
+
+
+def ready_setup(clients, want, fetch=download):
+    """Raises Refused with EVERY way the function is not the ready setup make setup-owner leaves: its configuration and
+    its package from ONE GetFunction answer, its reservation, its asynchronous settings, and its schedule enabled with
+    its one target and its one permission (section 9, v .16). Returns nothing when it is."""
+    lam, events, fn, rule = clients["lambda"], clients["events"], want["FunctionArn"], want["rule"]
+    got = asked("the function", lambda: lam.get_function(FunctionName=FUNCTION))
+    conf, code = got.get("Configuration"), got.get("Code")
+    if not isinstance(conf, dict) or not isinstance(code, dict) or code.get("RepositoryType") != "S3" or not isinstance(code.get("Location"), str):
+        raise Refused("the function did not read with its configuration and its code's location")
+    wrong = setup_problems(conf, want)
+    problem = package_problem(code["Location"], conf.get("CodeSha256"), fetch)
+    wrong += [problem] if problem else []
+    reserved = asked("the function's reservation", lambda: lam.get_function_concurrency(FunctionName=FUNCTION)).get("ReservedConcurrentExecutions")
+    if reserved != 1:
+        wrong.append(f"its reservation reads {reserved!r}, not 1")
+    tries = asked("the function's asynchronous settings", lambda: lam.get_function_event_invoke_config(FunctionName=FUNCTION))
+    goes = tries.get("DestinationConfig") or {}
+    if (tries.get("MaximumRetryAttempts"), tries.get("MaximumEventAgeInSeconds")) != (0, 60) or not isinstance(goes, dict) \
+            or any(isinstance(where, dict) and where.get("Destination") for where in goes.values()):
+        wrong.append("its asynchronous settings are not 0 retries and 60 s with no destination")
+    rule_read = asked("the schedule", lambda: events.describe_rule(Name=FUNCTION))
+    if (rule_read.get("Arn"), rule_read.get("ScheduleExpression"), rule_read.get("EventPattern"), rule_read.get("State")) != (rule, "rate(1 minute)", None, "ENABLED"):
+        wrong.append("its schedule is not this rule, every minute, with no event pattern, ENABLED")
+    listing = asked("the schedule's targets", lambda: events.list_targets_by_rule(Rule=FUNCTION))
+    if listing.get("NextToken") or listing.get("Targets") != [{"Id": "1", "Arn": fn}]:
+        wrong.append("its schedule's targets are not exactly the function under the id 1")
+    try:
+        statements = json.loads(asked("the function's policy", lambda: lam.get_policy(FunctionName=FUNCTION))["Policy"])["Statement"]
+    except (KeyError, TypeError, ValueError):
+        statements = None
+    if statements != [{"Sid": STATEMENT, "Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "lambda:InvokeFunction",
+                       "Resource": fn, "Condition": {"ArnLike": {"AWS:SourceArn": rule}}}]:
+        wrong.append("its policy is not exactly the one permission of its schedule")
+    if wrong:
+        raise Refused("the function is not the ready setup make setup-owner leaves: " + "; ".join(wrong))
 
 
 def main(argv, client=None, clients=None, journal=journal_view):
