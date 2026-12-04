@@ -272,6 +272,7 @@ CLAIM = {"seq": 9, "claim": "c" * 32, "marker": "m", "batch": {}, "before": {}, 
 OPEN = dict(J, seq=9, open=CLAIM)
 DONE = dict(CLAIM, outcome="accepted", id="/change/C1", confirmed="insync", closed="t")
 ACCEPTED = dict(OPEN, open=dict(CLAIM, outcome="accepted", id="/change/C1"))
+UNANSWERED = dict(OPEN, open=dict(CLAIM, outcome="unanswered"))
 
 
 def closing(entry=None, published=None):
@@ -309,6 +310,17 @@ KINDS = [
     ("a closing that publishes another change id", ACCEPTED, closing(published={"id": "/change/C2"}), None),
     ("a closing with an invented confirmation", ACCEPTED, closing(entry={"confirmed": "trust me"}, published={"confirmed": "trust me"}), None),
     ("the hand-over changed", J, dict(OPEN, handover={}), None),
+    ("its later acceptance, over a receipt that said unanswered", UNANSWERED, ACCEPTED, "same"),
+    ("a later acceptance without an id", UNANSWERED, dict(OPEN, open=dict(CLAIM, outcome="accepted", id=None)), None),
+    ("a later acceptance that changes what the claim wanted", UNANSWERED, dict(OPEN, open=dict(CLAIM, outcome="accepted", id="/change/C1", want={})), None),
+    ("a later refusal that closes an unanswered claim", UNANSWERED, dict(OPEN, open=None, done=[dict(CLAIM, outcome="refused: InvalidChangeBatch", confirmed=None, closed="t")]), "same"),
+    ("an unanswered claim closed as never sent", UNANSWERED, dict(OPEN, open=None, done=[dict(CLAIM, outcome="never_sent", confirmed=None, closed="t")]), None),
+    ("an unanswered claim closed as refused because never sent", UNANSWERED,
+     dict(OPEN, open=None, done=[dict(CLAIM, outcome="refused: never sent by its caller: late", confirmed=None, closed="t")]), None),
+    ("an unanswered claim made unrecorded again", UNANSWERED, OPEN, None),
+    ("an unanswered receipt written again", UNANSWERED, dict(OPEN, open=dict(CLAIM, outcome="unanswered"), rev=J["rev"]), None),
+    ("an accepted claim given another id", ACCEPTED, dict(OPEN, open=dict(CLAIM, outcome="accepted", id="/change/C2")), None),
+    ("an accepted claim closed as refused", ACCEPTED, dict(OPEN, open=None, done=[dict(CLAIM, outcome="refused: X", id="/change/C1", confirmed=None, closed="t")]), None),
     ("nothing", J, J, None),
 ]
 

@@ -7,8 +7,12 @@ step(env, receipt=None) takes AT MOST one external action and returns {"state", 
 "again" says that the caller should call once more at once (I11); otherwise the next tick, a nudge or `until` decides.
 A result that carries "receipt" hands the caller what this call learned and could not write down: the caller gives it
 back with step(env, receipt=...) until the answer is "recorded". Nothing a call learned is ever dropped. An observation
-of tasks seen while a stop completed ({"stop", "kind": "seen", "tasks"}) has one more final answer, "stale": its stop
-is no longer the open one, nothing can apply it, and its caller lets go of it only with that answer in its own record.
+of tasks seen while a stop completed ({"stop", "kind": "seen", "tasks"}) and a receipt of the task count have one
+more final answer, "stale": nothing can apply it and the state does not hold it (its stop or its operation is no
+longer the open one, or is settled otherwise), and its caller lets go of it only with that answer in its own record.
+An operation of the task count that is merely NOT THERE at one reading is not that yet: the write that journals it can
+be unanswered and still land. The owner first writes the state again at the version read (settle), and says "stale"
+only when that fence is confirmed; otherwise the receipt goes back.
 
 Every call goes the same way:
 1. A receipt, the caller's or one the owner holds for the name, is handed in before anything else.
@@ -30,7 +34,8 @@ Every call goes the same way:
 
 The rules behind it:
 - One gate or task-count operation is open at a time (`open`), with an id, written before it is sent and never sent
-  again unanswered. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
+  again unanswered. A change of the task count that is recorded as unanswered is settled by its own request's later
+  terminal answer, handed in as its receipt, and by nothing else; an accepted one takes no other outcome. The gate's exact command is repeated with its own number; within a sleep a reopen follows only a
   CONFIRMED busy close. The ONE higher-numbered command over an unanswered one is the open of the way back or of a
   recovery on the same process (I3's exception): the unanswered command is carried in full into that open's envelope
   and is recorded as superseded only when the open is confirmed. An open that is journalled for the same process and
@@ -206,11 +211,16 @@ def write(env, version, state, done, text, again=True, **more):
 
 
 def with_receipt(state, receipt, now):
-    """The owner's state once a task-count receipt is in it; None when it names no open, unrecorded operation of this state."""
+    """The owner's state once a task-count receipt is in it; None when the receipt changes nothing of this state: it
+    names no open operation, or its operation cannot take it. An operation with no receipt yet takes any. One that is
+    recorded as unanswered takes only its own request's later TERMINAL answer, accepted or refused (I3): a receipt that
+    says less (not answered, never sent) settles nothing of it. One that is accepted takes nothing more."""
     op = state.get("open")
-    if not op or op.get("kind") != "scale" or op.get("id") != receipt["op"] or op["outcome"] != "dispatching":
+    if not op or op.get("kind") != "scale" or op.get("id") != receipt["op"]:
         return None
     count, outcome, detail = op["count"], receipt["outcome"], receipt.get("detail")
+    if op["outcome"] != "dispatching" and not (op["outcome"] == "unknown" and outcome in ("accepted", "refused")):
+        return None
     if outcome == "accepted":                                              # also out of "unresolved", when the receipt came late
         return dict(state, phase=op["to"], why=None, open=dict(op, outcome="accepted", detail=detail))
     if outcome == "refused":                                               # a refusal ends what the request was for, whatever that was: it is
@@ -223,38 +233,68 @@ def with_receipt(state, receipt, now):
                 why=f"the change of the task count to {count} was sent and not answered ({detail})")
 
 
-def recorded(state, receipt):
-    """Whether the owner's state shows that this task-count receipt is in it already."""
+CLOSED_AS = {"accepted": ("started", "asleep", "start not adopted"), "refused": ("task count refused",), "unsent": ("task count never launched",)}
+
+
+def standing(state, receipt):
+    """What `state` says of a task-count receipt that with_receipt does not apply to it (section 4a.1): ("recorded",
+    why) when it holds that very answer already (the operation open with the same outcome, or closed by the entry that
+    outcome makes); ("stale", why) when the operation is there and settled otherwise, or the receipt says less than
+    what is recorded: no later write makes it take that receipt; ("absent", why) when no operation with that id is
+    open or among the completed entries kept, which ONE reading does not make final (settle)."""
     op = state.get("open") or {}
     if op.get("id") == receipt["op"]:
-        return op["outcome"] != "dispatching"
-    return any(d.get("op") == receipt["op"] for d in state.get("done") or [])
+        return ("recorded" if op.get("outcome") == receipt["outcome"] else "stale"), f"its operation is recorded as {op.get('outcome')}"
+    closed = [d.get("what") for d in state.get("done") or [] if d.get("op") == receipt["op"]]
+    if not closed:
+        return "absent", "no operation with that id is open or among the completed entries kept"
+    return ("recorded" if closed[-1] in CLOSED_AS.get(receipt["outcome"], ()) else "stale"), f"its operation is closed ({closed[-1]})"
+
+
+def settle(env, version, state, receipt):
+    """What becomes of a task-count receipt that with_receipt does not apply to `state`, read at `version`: (said,
+    why). "recorded" and "stale" are standing's. An operation that is NOT THERE is no evidence that it never will be:
+    the write that journals an operation can be unanswered and still land (I3). So the state is written once more, as
+    it was read and at the version read: the save is conditional on that version and versions only grow, and once this
+    write is confirmed no earlier one can apply. Then the operation is "gone": it cannot appear any more. A fence that
+    is not confirmed settles nothing: (None, why), and the receipt goes back to its caller; so does one that raises,
+    which is its caller's (keep) to answer."""
+    said, why = standing(state, receipt)
+    if said != "absent":
+        return said, why
+    saved = env.save(version, state)
+    if saved == "ok":
+        return "gone", why + ", and none can appear any more: the state was written again at the version read, so that no earlier write can still land"
+    return None, why + f" at this reading, and that none can appear any more could not be written ({saved})"
 
 
 def keep(env, version, state, receipt):
-    """Write a task-count receipt into the owner's state: save; when that is not confirmed, READ and decide by the
-    operation's id (it is there; or write once more with the version read; or it cannot be kept). Never raises.
-    Returns (None, state as kept) or (why not, None): then the caller is given the receipt."""
+    """Write a task-count receipt into the owner's state, or say what the state makes of it: (said, why, the state as
+    kept or read). "recorded": the state holds this answer, written now and confirmed, or found there. "stale" and
+    "gone": nothing can apply it (settle). None: not settled, and the caller is given the receipt. A save that is not
+    confirmed is READ BACK, and the state read is asked the same question as the state at entry: it takes the receipt,
+    which is written once more with the version read, or settle judges it; an unanswered entry with the same id never
+    makes a terminal receipt recorded, and neither does another answer for that operation. Never raises."""
     try:
         new = with_receipt(state, receipt, env.now())
         if new is None:
-            return (None, state) if recorded(state, receipt) else ("it names no open operation of the owner's state", None)
+            return (*settle(env, version, state, receipt), state)
         try:
             saved = env.save(version, new)
         except Unreadable:
             saved = "unknown"                                              # a write that raised may have been kept: read
         if saved == "ok":
-            return None, new
+            return "recorded", None, new
         again, kept = env.load()
-        if kept is not None and recorded(kept, receipt):
-            return None, kept
-        newer = with_receipt(kept, receipt, env.now()) if kept is not None else None
+        if kept is None:
+            return None, "the owner's state is not there as read", None
+        newer = with_receipt(kept, receipt, env.now())
         if newer is None:
-            return ("the operation is not in the owner's state as read" if receipt["outcome"] != "unsent" else None), kept
+            return (*settle(env, again, kept, receipt), kept)
         saved = env.save(again, newer)
-        return (None, newer) if saved == "ok" else (f"the owner's write answered {saved}", None)
+        return ("recorded", None, newer) if saved == "ok" else (None, f"the owner's write answered {saved}", None)
     except Unreadable as failed:
-        return f"the owner's state could not be read or written ({failed})", None
+        return None, f"the owner's state could not be read or written ({failed})", None
 
 
 def begin_scale(env, version, state, count, phase):
@@ -268,18 +308,19 @@ def begin_scale(env, version, state, count, phase):
         saved = f"unknown ({failed})"
     if saved == "conflict":
         return result("conflict", "another writer changed the lifecycle's journals first; nothing was sent: read again", state["phase"], True)
-    if saved != "ok":                                                      # only this call knows that it sent nothing
-        why, _ = keep(env, version, journalled, unsent)
-        return result("store-unknown" if why is None else "receipt-unsaved",
-                      "the change of the task count was not journalled for certain; nothing was sent" + (f"; that could not be written either ({why})" if why else ""),
-                      state["phase"], False, **({"receipt": unsent} if why else {}))
+    if saved != "ok":                                                      # only this call knows that it sent nothing: that is a receipt
+        said, why, _ = keep(env, version, journalled, unsent)
+        if said in ("recorded", "gone"):                                   # closed as never launched; or never journalled, and now it cannot be
+            return result("store-unknown", "the change of the task count was not journalled for certain; nothing was sent", state["phase"], False)
+        return result("receipt-unsaved", f"the change of the task count was not journalled for certain; nothing was sent; that could not be written either ({why})",
+                      state["phase"], False, receipt=unsent)                # absence at one reading lets go of nothing (I3)
     try:
         outcome, detail = env.scale(count)
     except Unreadable as failed:                                           # the adapter could not say: it may have gone out
         outcome, detail = "unknown", str(failed)
     receipt = {"op": op["id"], "kind": "scale", "outcome": outcome if outcome in ("accepted", "refused", "unsent") else "unknown", "detail": detail}
-    why, kept = keep(env, (version or 0) + 1, journalled, receipt)
-    if why:
+    said, why, kept = keep(env, (version or 0) + 1, journalled, receipt)
+    if said != "recorded":                                                 # also when the state read back holds another answer: said at its hand-in
         return result("receipt-unsaved", f"the task count {count} was {receipt['outcome']} ({detail}) and that could not be written ({why}); hand its receipt in",
                       phase, False, receipt=receipt)
     words = {"accepted": "progress", "refused": "halted", "unsent": "progress", "unknown": "unresolved"}[receipt["outcome"]]
@@ -364,10 +405,12 @@ def hand_in(env, version, state, receipt, own):
     if "stop" in receipt or receipt.get("kind") == "seen":
         return hand_in_seen(env, version, state, receipt)
     if "op" in receipt:
-        why, kept = keep(env, version, state, receipt)
-        if why:
-            return result("receipt-unsaved", f"the task-count receipt could not be written ({why}); hand it in again", phase, False, receipt=receipt)
-        return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state", kept["phase"], True)
+        said, why, kept = keep(env, version, state, receipt)              # written, or one of three answers (section 4a.1)
+        if said == "recorded":
+            return result("recorded", f"the task-count receipt ({receipt['outcome']}) is in the owner's state" + (f" already: {why}" if why else ""), kept["phase"], True)
+        if said in ("stale", "gone"):
+            return result("stale", f"the task-count receipt ({receipt['outcome']}) for the operation {receipt['op']} changes nothing and is not recorded: {why}", kept["phase"], True)
+        return result("receipt-unsaved", f"the task-count receipt could not be written ({why}); hand it in again", phase, False, receipt=receipt)
     got = env.mover(None, receipt)
     if got.get("receipt") is not None:
         return result("receipt-unsaved", got["text"], phase, False, receipt=got["receipt"])
