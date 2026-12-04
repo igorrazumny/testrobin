@@ -318,3 +318,128 @@ def test_a_back_intent_that_the_refused_start_was_for_is_not_tried_again_by_itse
     w.want["back"] = 6
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 2
+
+
+# --- a receipt of the NAME that the mover does not record (the contract's v .12, section 4a.1, traces 38 and 39) ---
+NAME = {"claim": "c" * 32, "outcome": "refused", "detail": "never sent by its caller"}
+NOT_THERE = {"where": "absent", "outcome": None, "id": None}
+
+
+def says(state, **more):
+    """A mover that answers every call with one result, as origin_mover.step gives it."""
+    return lambda want, given: {"state": state, "text": "the mover's words", **more}
+
+
+@pytest.mark.parametrize("seen, words", [(NOT_THERE, "that claim is not in the journal, and it can no longer be written"),
+                                         ({"where": "open", "outcome": "accepted", "id": "/change/C0001"}, "the journal holds accepted for that claim"),
+                                         ({"where": "closed", "outcome": "refused: AccessDenied", "id": None}, "that claim is closed in the journal (refused: AccessDenied)")])
+def test_a_callers_name_receipt_is_let_go_only_behind_the_owners_fence_and_for_the_actual_reason(seen, words):
+    """Trace 38: the mover cannot take the receipt and says what the
+    journal as read holds for its claim. The owner writes its state again, as read, before it lets go; the answer is
+    stale, never recorded, and says what is true: absence only where the claim is absent."""
+    w = suite.World()
+    w.mover = says("stopped", journal=seen)
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=NAME)
+    assert got["state"] == "stale" and words in got["text"] and "receipt" not in got and "released" not in got and got["again"]
+    assert (w.version, w.state) == (version + 1, state)                    # the fence: the state as it was, one version further
+    assert ("can no longer be written" in got["text"]) == (seen is NOT_THERE)
+
+
+@pytest.mark.parametrize("mode", BAD + ["unknown-kept"])
+def test_a_name_receipt_stays_with_its_caller_while_the_owners_fence_is_not_confirmed(mode):
+    w = suite.World()
+    w.mover, w.save_mode = says("stopped", journal=NOT_THERE), [mode]
+    got = owner.step(w, receipt=NAME)
+    assert got["state"] == "receipt-unsaved" and got["receipt"] == NAME and not got["again"]
+    assert owner.step(w, receipt=NAME)["state"] == "stale"
+
+
+@pytest.mark.parametrize("answer", [says("stopped"), says("stopped", journal="open"), says("stopped", journal={"where": "somewhere"}),
+                                    says("pending", journal=NOT_THERE), says("unresolved", claim="c" * 32)])
+def test_a_name_receipt_is_kept_when_the_movers_answer_is_no_reading_of_the_journal_for_it(answer):
+    """No evidence either way: the journal was not read, or the answer does not say what it holds for that claim. Nothing
+    is written and the receipt stays with its caller."""
+    w = suite.World()
+    w.mover = answer
+    version, state = w.version, copy.deepcopy(w.state)
+    got = owner.step(w, receipt=NAME)
+    assert got["state"] == "receipt-unsaved" and got["receipt"] == NAME and (w.version, w.state) == (version, state)
+
+
+def test_the_movers_void_is_passed_on_as_stale_and_recorded_is_said_only_when_the_mover_said_it():
+    w = suite.World()
+    version = w.version
+    w.mover = says("void", journal=NOT_THERE)
+    got = owner.step(w, receipt=NAME)
+    assert got["state"] == "stale" and "can no longer be written" in got["text"] and w.version == version      # the mover's own fence settled it
+    w.mover = says("recorded")
+    assert owner.step(w, receipt=NAME)["state"] == "recorded" and w.version == version
+
+
+@pytest.mark.parametrize("said", ["stopped", "void"])
+def test_a_held_receipt_that_the_mover_does_not_record_is_released_as_stale_by_the_write_that_clears_it(said):
+    """Trace 39: `held` is cleared by the paired write; the step answers stale and carries the receipt under released,
+    for a caller that may never have seen it. While that write is not confirmed the receipt stays held."""
+    w = suite.World()
+    w.state["held"] = dict(NAME)
+    w.mover, w.save_mode = says(said, journal=NOT_THERE), ["conflict"]
+    kept = owner.step(w)
+    assert kept["state"] == "receipt-unsaved" and kept["receipt"] == NAME and w.state["held"] == NAME
+    got = owner.step(w)
+    assert got["state"] == "stale" and got["released"] == NAME and "receipt" not in got and w.state["held"] is None
+    w.state["held"] = dict(NAME)
+    w.mover = says("recorded")
+    recorded = owner.step(w)
+    assert recorded["state"] == "recorded" and "released" not in recorded and w.state["held"] is None
+
+
+# --- the REAL mover on a journal that is not its whole journal (the contract's v .13, trace 40: no fact of such a reading may reach the owner's letting go) ---
+def load_names():
+    spec = importlib.util.spec_from_file_location("mover_suite_for_late", HERE / "test_req594_origin_mover.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+names = load_names()
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_the_real_mover_on_a_journal_that_is_not_whole_gives_the_owner_nothing_to_let_go_on(own):
+    """The journal as the mover reads it at the hand-in is not this mover's whole journal. Its answer carries no
+    reading for the claim, so the owner writes no fence, clears nothing and gives the receipt back: its caller's, and
+    one it holds itself. On the whole journal the same hand-in is let go as stale."""
+    j, held, got, (version, journal, sent) = names.claiming(["unknown-lost"])
+    receipt = got["receipt"]
+    w = suite.World()
+    w.mover = lambda want, given: names.mover.step(j, want, receipt=given, proof="insync")
+    if own:
+        w.state["held"] = dict(receipt)
+    j.journal = {k: v for k, v in journal.items() if k != "owner"}
+    before = (w.version, copy.deepcopy(w.state), j.version, j.saves)
+    kept = owner.step(w) if own else owner.step(w, receipt=receipt)
+    assert kept["state"] == "receipt-unsaved" and kept["receipt"] == receipt and "released" not in kept and "the journal was not read for it" in kept["text"]
+    assert (w.version, w.state, j.version, j.saves) == before
+    j.journal = journal
+    got = owner.step(w) if own else owner.step(w, receipt=receipt)
+    assert got["state"] == "stale" and "can no longer be written" in got["text"] and (got.get("released") == receipt) == own and w.state.get("held") is None
+
+
+@pytest.mark.parametrize("own", [False, True])
+def test_the_real_movers_read_back_of_another_journal_reaches_the_owner_as_a_receipt_to_keep(own):
+    """The read-back: the receipt's write is not answered and the journal read back is another hand-over's for the same
+    zone and name. The mover gives the receipt back with no reading for its claim; the owner keeps it and writes
+    nothing, and nothing is written into that other journal."""
+    j = names.unanswered()
+    receipt = {"claim": j.journal["open"]["claim"], "outcome": "accepted", "detail": "/change/C0001"}
+    w = suite.World()
+    w.mover = lambda want, given: names.mover.step(j, want, receipt=given, proof="insync")
+    if own:
+        w.state["held"] = dict(receipt)
+    reads = names.moved_at_the_read_back(j, names.another_hand_over)
+    j.save_mode = ["unknown-lost"]
+    before = (w.version, copy.deepcopy(w.state))
+    kept = owner.step(w) if own else owner.step(w, receipt=receipt)
+    assert kept["state"] == "receipt-unsaved" and kept["receipt"] == receipt and "released" not in kept and len(reads) == 2
+    assert (w.version, w.state) == before and (j.journal["owner"], j.journal["open"]["outcome"]) == (names.NINE, "unanswered")

@@ -274,8 +274,8 @@ def test_a_receipt_still_unsaved_at_the_end_is_kept_in_a_file_and_handed_in_late
     assert code == 1 and "closed only with its receipt" in out and len(world.sent()) == 2
     code, out = go(world, capsys, "--receipt", str(files[0]))
     assert code == 0 and "  recorded: " in out and "  settled: change 2 is confirmed (insync)" in out and world.journal()["open"] is None
-    code, out = go(world, capsys, "--receipt", str(files[0]))
-    assert code == 1 and "the receipt names no open change of this journal that it could settle" in out
+    code, out = go(world, capsys, "--receipt", str(files[0]))                        # handed in again: the journal holds it, and its file is left alone
+    assert code == 0 and "is in the journal already" in out and files[0].exists()
 
 
 def test_a_change_that_is_not_confirmed_within_the_budget_says_so_and_a_later_run_finishes_it(world, capsys):
@@ -437,3 +437,71 @@ def test_every_aws_call_of_the_command_goes_through_the_one_function_a_stand_in_
     assert changes <= {s[0] for s in seen} and len(world.sent()) == 2
     assert all((attempts, mode) == (("1", "standard") if call in changes else ("4", None)) for call, attempts, mode in seen)
     assert os.environ.get("AWS_MAX_ATTEMPTS") == "4" and "AWS_RETRY_MODE" not in os.environ      # as it was, afterwards
+
+
+def test_a_claim_that_reads_back_absent_is_fenced_by_the_command_and_a_void_receipt_ends_nothing_but_itself(world, capsys):
+    """The owner's contract v .12, traces 36 and 37, through the command's own World and the aws stand-in. The claim's
+    write is not answered and the journal reads back without it: the journal is written again unchanged, nothing goes
+    to Route 53, and no receipt is left. With that fence unanswered too, the run holds the never-sent receipt, hands it
+    in, gets void, and GOES ON to the target it was started for: no file is written, and the name ends live."""
+    go(world, capsys, "--park")
+    sent, journal = len(world.sent()), world.journal()
+    world.fail["dynamodb update-item"] = [said("InternalServerError", "UpdateItem")]      # the claim's own write: not answered, not applied
+    code, out = go(world, capsys, "--live")
+    assert code == 1 and "  store-unknown: " in out and "can no longer be written; nothing was sent" in out and "A RECEIPT" not in out
+    assert len(world.sent()) == sent and world.journal() == journal and not list(world.receipts.iterdir())
+    world.fail["dynamodb update-item"] = [said("InternalServerError", "UpdateItem")] * 2     # and the fence is not answered either
+    code, out = go(world, capsys, "--live")
+    assert code == 0 and "  never-sent: " in out and "  void: " in out and out.index("  void: ") < out.index("  sent: ") and "  done: " in out
+    assert "A RECEIPT" not in out and not list(world.receipts.iterdir()) and len(world.sent()) == sent + 1 and world.journal()["open"] is None
+
+
+VOID = {"claim": "e" * 32, "outcome": "refused", "detail": mover.NEVER_SENT}      # a never-sent receipt whose claim is in no journal
+
+
+def test_a_run_for_a_receipt_alone_ends_when_that_receipt_is_void_whatever_else_is_open(world, capsys, tmp_path):
+    """The owner's contract v .13, trace 37: make origin ARGS="--receipt FILE" was started
+    for the receipt and for nothing else. Once the receipt is void the run ends with 0: another change that is open and
+    not answered is not looked at. The fence is the one write, and the file is left as it was."""
+    go(world, capsys, "--park")
+    world.fail["route53 change-resource-record-sets"] = [(1, "", "TimeoutExpired")]
+    assert go(world, capsys, "--live")[0] == 1 and world.journal()["open"]["outcome"] == "unanswered"
+    journal, sent, version = world.journal(), len(world.sent()), int(world.item["origin_version"]["N"])
+    path = tmp_path / "handed.json"
+    path.write_text(json.dumps(VOID))
+    text = path.read_text()
+    code, out = go(world, capsys, "--receipt", str(path))
+    assert code == 0 and "  void: " in out and "unresolved" not in out and "NOT CONFIRMED" not in out and "A RECEIPT" not in out
+    assert world.journal() == journal and len(world.sent()) == sent and int(world.item["origin_version"]["N"]) == version + 1
+    assert path.read_text() == text and [p.name for p in world.receipts.iterdir()] == [path.name]
+
+
+def test_a_run_for_a_receipt_alone_is_not_failed_by_its_budget_once_the_receipt_is_void(world, capsys, tmp_path, monkeypatch):
+    """The fence is confirmed after the run's time for new steps is over: the receipt is settled, and that is the end."""
+    go(world, capsys, "--park")
+    real = world.aws
+
+    def slow(*args):
+        result = real(*args)
+        if args[:2] == ("dynamodb", "update-item") and result[0] == 0:
+            world.clock += origin.BUDGET + 1
+        return result
+    monkeypatch.setattr(origin, "once", slow)
+    path = tmp_path / "handed.json"
+    path.write_text(json.dumps(VOID))
+    code, out = go(world, capsys, "--receipt", str(path))
+    assert code == 0 and "  void: " in out and "NOT CONFIRMED" not in out and [p.name for p in world.receipts.iterdir()] == [path.name]
+
+
+def test_a_recorded_receipt_still_goes_on_to_the_change_it_belongs_to(world, capsys):
+    """The control: `recorded` is not the end of a run for a receipt alone. The change the receipt belongs to is looked
+    at, and one that was sent and has no answer leaves the run unresolved, as before."""
+    go(world, capsys, "--park")
+    world.fail["route53 change-resource-record-sets"] = [(1, "", "TimeoutExpired")]
+    world.fail["dynamodb update-item"] = [None] + [said("InternalServerError", "UpdateItem")] * 400      # the claim is written, its receipt never
+    assert go(world, capsys, "--live")[0] == 1
+    (path,) = list(world.receipts.iterdir())
+    assert json.loads(path.read_text())["outcome"] == "unanswered" and world.journal()["open"]["outcome"] == "dispatching"
+    world.fail["dynamodb update-item"] = []
+    code, out = go(world, capsys, "--receipt", str(path))
+    assert code == 1 and "  recorded: " in out and "  unresolved: " in out and world.journal()["open"]["outcome"] == "unanswered"

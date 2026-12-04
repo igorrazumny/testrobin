@@ -389,7 +389,7 @@ def test_a_log_line_that_cannot_be_written_fails_the_invocation_with_the_whole_r
         rig.invoke()
     said = str(failed.value)
     receipt = rig.function.receipts[0]
-    assert json.dumps(receipt, sort_keys=True) in said and "COULD NOT BE WRITTEN" in said and "NOT IN THE STATE ITEM" in said and fmod.HAND_IN in said
+    assert json.dumps(receipt, sort_keys=True) in said and "COULD NOT BE WRITTEN" in said and "NOT CONFIRMED RECORDED" in said and fmod.HAND_IN in said
     assert any(isinstance(error, wmod.Unlogged) and error.receipt == receipt for error in chain(failed.value))      # what ended the step: its own kind of error
     assert receipt["outcome"] == "accepted" and stored == [] and rig.state()["open"]["outcome"] == "dispatching"      # the store was not asked with an answer that has no copy
     assert rig.function.logged == [] and [entry[0] for entry in rig.function.owed] == [receipt] and rig.cloud.counts == [0, 1] and rig.exits == []
@@ -848,6 +848,21 @@ def test_a_receipt_that_says_less_than_a_terminal_answer_gets_its_line_when_the_
     assert answer["receipts"] == [written[0]["owner_receipt"]] and answer["state"] == "receipt-unsaved" and at_the_wait and set(at_the_wait) == {1}
 
 
+def test_a_receipt_the_owner_let_go_by_itself_is_put_on_record_by_a_function_that_never_held_it():
+    """The adapter's contract v .9, section 6, point 6 (the owner's trace 39): the owner dealt with its own `held` in a
+    step with no receipt handed in, and answers stale with that receipt under released. A function that started cold
+    and holds nothing writes the stale line and names the receipt in its answer; it is not handed in and not kept."""
+    rig = Rig()
+    answers = [{"state": "stale", "text": "that claim is not in the journal, and it can no longer be written", "phase": "parking", "again": True, "released": dict(NAME)},
+               {"state": "idle", "text": "nothing is wanted", "phase": "awake", "again": False}]
+    handed = scripted(rig, lambda r: answers.pop(0))
+    answer = rig.invoke()
+    assert handed == [None, None] and rig.function.receipts == [] and answer["stale"] == [NAME] and "receipts" not in answer
+    stale = [json.loads(line) for line in rig.lines if "owner_receipt_stale" in line]
+    assert len(stale) == 1 and stale[0]["owner_receipt_stale"] == NAME and "can no longer be written" in stale[0]["text"] and stale[0]["request"] == "r1"
+    assert "owner_receipt_stale" not in rig.lines[-1] and json.loads(rig.lines[-1])["owner"] == answer      # its line comes before the answer's
+
+
 def test_a_line_is_one_write_with_its_end_and_is_flushed(monkeypatch):
     calls = []
     monkeypatch.setattr(fmod.sys, "stdout", types.SimpleNamespace(write=lambda value: calls.append(("write", value)), flush=lambda: calls.append(("flush",))))
@@ -904,3 +919,100 @@ def test_a_copy_that_its_worker_writes_while_the_handler_waits_for_the_writer_is
     rig.function.copy()                              # the handler wants the same line: it waits for the writer and then finds it written
     worker.join(2)
     assert len(copies(rig)) == 1 and rig.function.logged == [COUNT] and rig.function.owed == [] and rig.function.receipts == []
+
+
+# --- a receipt the owner let go by itself, whose line cannot be written (the adapter's contract v .10, section 6 point 6,
+# --- trace 24) ---
+RELEASED = {"claim": "e" * 32, "outcome": "refused", "detail": mover.NEVER_SENT}
+IDLE = {"state": "idle", "text": "nothing is wanted", "phase": "awake", "again": False}
+
+
+def deaf_to(rig, broken):
+    """A log that takes no line of which `broken` says so; every other line is written."""
+    def log(line):
+        if broken(line):
+            raise OSError("the log takes no such line")
+        rig.lines.append(line)
+    rig.function.log = log
+
+
+def stale_lines(rig, since=0):
+    return [json.loads(line) for line in rig.lines[since:] if "owner_receipt_stale" in line]
+
+
+def test_a_released_receipt_whose_line_fails_keeps_its_record_until_a_later_invocation_writes_it():
+    """Through the REAL owner, in a runtime that starts cold with `held` in the state. The owner clears `held`; the
+    stale line fails while the answer line is written. The record was kept before the line was tried: the invocation
+    fails with it whole in its error, the answer names the receipt, nothing hands it in; and the next invocation writes
+    the line once, first thing, with the first invocation's text, epoch and request id."""
+    rig = Rig()
+    state = rig.state()
+    state["held"] = dict(RELEASED)
+    rig.cloud.table.put(store.OWNER, store.OWNER_VERSION, state, int(rig.cloud.table.item[store.OWNER_VERSION]["N"]))
+    deaf_to(rig, lambda line: "owner_receipt_stale" in line)
+    with pytest.raises(fmod.LineLost) as lost:
+        rig.invoke(request="r1")
+    (record,) = rig.function.disposed
+    assert rig.state()["held"] is None and rig.function.receipts == [] and (record[0], record[2], record[3]) == (RELEASED, "e1", "r1") and rig.exits == []
+    assert isinstance(lost.value, OSError) and fmod.stale_line(*record) in str(lost.value) and "not to be handed in" in str(lost.value)
+    answer = json.loads(rig.lines[-1])["owner"]
+    assert answer["stale"] == [RELEASED] and "receipts" not in answer and answer["ended"] == "the invocation failed (LineLost)" and stale_lines(rig) == []
+    rig.function.log, since = rig.lines.append, len(rig.lines)
+    again = rig.invoke(request="r2")
+    assert rig.lines[since] == fmod.stale_line(*record) and len(stale_lines(rig)) == 1 and (stale_lines(rig)[0]["request"], stale_lines(rig)[0]["epoch"]) == ("r1", "e1")
+    assert rig.function.disposed == [] and rig.function.receipts == [] and "stale" not in again and rig.state()["held"] is None
+
+
+def test_a_record_that_is_owed_its_line_comes_before_any_further_step_and_is_named_while_it_is_owed():
+    """With every line failing the error carries the record whole. While the record is owed no step is taken; an
+    invocation that ends with it still owed names it in its answer; and it is written once, with what it was to say."""
+    rig = Rig()
+    answers = [dict(IDLE, state="stale", text="why it is let go", phase="parking", again=True, released=dict(NAME))]
+    handed = scripted(rig, lambda r: answers.pop(0) if answers else IDLE)
+    deaf_to(rig, lambda line: True)                               # nothing can be written: neither the stale line nor the answer
+    with pytest.raises(fmod.LineLost) as lost:
+        rig.invoke(request="r1")
+    assert handed == [None] and json.dumps(NAME, sort_keys=True) in str(lost.value) and "why it is let go" in str(lost.value) and rig.lines == []
+    assert [record[0] for record in rig.function.disposed] == [NAME] and rig.function.receipts == []
+    deaf_to(rig, lambda line: "owner_receipt_stale" in line)      # the answer can be written again, the stale line still not
+    with pytest.raises(fmod.LineLost):
+        rig.invoke(request="r2")
+    carried = json.loads(rig.lines[-1])["owner"]
+    assert handed == [None] and carried["stale"] == [NAME] and carried["steps"] == 0 and len(rig.function.disposed) == 1      # no step while it is owed
+    rig.function.log, since = rig.lines.append, len(rig.lines)
+    done = rig.invoke(request="r3")
+    assert handed == [None, None] and "stale" not in done and rig.function.disposed == [] and rig.function.receipts == [] and rig.exits == []
+    assert [(line["owner_receipt_stale"], line["text"], line["request"]) for line in stale_lines(rig)] == [(NAME, "why it is let go", "r1")]
+    assert "owner_receipt_stale" in rig.lines[since]              # before the invocation's first step
+
+
+def test_two_holders_of_one_receipt_are_two_records_also_when_the_second_line_fails():
+    """Point 6: the caller's copy is answered stale at its hand-in, the owner's own copy when the owner lets go of it.
+    They are two records of one receipt; the second one's failed line does not merge it with the first."""
+    rig = Rig()
+    rig.function.receipts = [dict(NAME)]
+    answers = [dict(IDLE, state="stale", text="the caller's copy", phase="parking", again=True),
+               dict(IDLE, state="stale", text="the owner's own copy", phase="parking", again=True, released=dict(NAME))]
+    handed = scripted(rig, lambda r: answers.pop(0) if answers else IDLE)
+    deaf_to(rig, lambda line: "owner_receipt_stale" in line and "the owner's own copy" in line)
+    with pytest.raises(fmod.LineLost):
+        rig.invoke(request="r1")
+    answer = json.loads(rig.lines[-1])["owner"]
+    assert handed == [NAME, None] and answer["stale"] == [NAME, NAME] and rig.function.receipts == [] and [line["text"] for line in stale_lines(rig)] == ["the caller's copy"]
+    assert [record[:2] for record in rig.function.disposed] == [(NAME, "the owner's own copy")]
+    rig.function.log = rig.lines.append
+    rig.invoke(request="r2")
+    assert [(line["text"], line["request"]) for line in stale_lines(rig)] == [("the caller's copy", "r1"), ("the owner's own copy", "r1")] and rig.function.disposed == []
+
+
+def test_a_record_whose_line_waits_behind_an_occupied_writer_fails_the_invocation_and_stays_owed(monkeypatch):
+    rig = Rig()
+    monkeypatch.setattr(fmod, "LOG_SECONDS", 0.01)
+    answers = [dict(IDLE, state="stale", text="why", phase="parking", again=True, released=dict(NAME))]
+    scripted(rig, lambda r: answers.pop(0) if answers else IDLE)
+    rig.function.writer.acquire()                                 # a worker is writing and does not finish
+    with pytest.raises(fmod.LineLost, match="the log's writer is occupied"):
+        rig.invoke()
+    assert len(rig.function.disposed) == 1 and rig.lines == []
+    rig.function.writer.release()
+    assert "stale" not in rig.invoke(request="r2") and len(stale_lines(rig)) == 1 and rig.function.disposed == []

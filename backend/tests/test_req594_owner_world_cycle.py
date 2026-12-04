@@ -365,6 +365,55 @@ def test_the_real_owner_and_mover_sleep_and_wake_through_the_world(lost_claim):
     assert spoiled == ([True] if lost_claim else []) and (not lost_claim or any(done["outcome"] == "never_sent" for done in cloud.table.value(store.JOURNAL)["done"]))
 
 
+@pytest.mark.parametrize("lands", ["after the owner's write of held", "before it"])
+def test_a_claim_whose_write_is_delivered_late_is_never_left_open_without_its_receipt(lands):
+    """Trace 36, the function's side, through the REAL owner, mover and store. The park's claim is written and not
+    answered, and the journal reads back without it. The store refuses the mover's fence, so the never-sent receipt
+    goes to the owner, whose write of `held` is the fence. A claim that is delivered after that write is refused by
+    its own condition, and the receipt is then let go as stale, behind the owner's write. A claim that lands before
+    it makes that write fail: the caller keeps the receipt, and its hand-in closes the claim as never sent. Either
+    way one change of the name goes out, by a new claim, and the app sleeps."""
+    cloud, world = living()
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    real, pending, landed = cloud.update_item, [], []
+
+    def table(**asked):
+        journals = asked["UpdateExpression"].startswith("SET #j")
+        if journals and not pending and (json.loads(asked["ExpressionAttributeValues"][":j"]["S"]).get("open") or {}).get("outcome") == "dispatching":
+            pending.append(copy.deepcopy(asked))        # the claim's own write: on its way, and not answered
+            raise TimeoutError("no answer")
+        if lands == "before it" and pending and not landed and not journals:
+            landed.append(real(**pending[0]) or True)   # it lands now, before the owner's write of held
+        return real(**asked)
+    cloud.update_item = table
+    held, said, late = None, [], []
+    for _ in range(80):
+        got = owner.step(world.step(), receipt=held)
+        said.append(got)
+        held = got["receipt"] if got.get("receipt") is not None else None if got["state"] in ("recorded", "stale") else held
+        cloud.tick()
+        state = cloud.table.value(store.OWNER)
+        if lands != "before it" and pending and not late and state.get("held"):
+            with pytest.raises(ClientError) as refused:  # delivered after the owner's write of held: its own condition refuses it
+                real(**pending[0])
+            late.append(refused.value.response["Error"]["Code"])
+        if state["phase"] == "waiting":
+            cloud.clock = state["deadline"] + 1
+        if state["phase"] == "asleep":
+            break
+    claim = json.loads(pending[0]["ExpressionAttributeValues"][":j"]["S"])["open"]["claim"]
+    closed = [done for done in cloud.table.value(store.JOURNAL)["done"] if done.get("claim") == claim]
+    released = [got["released"] for got in said if got.get("released")]
+    assert state["phase"] == "asleep" and state["held"] is None and len(cloud.changes) == 1 and cloud.counts == [0]
+    if lands == "before it":
+        assert landed == [True] and late == [] and released == [] and len(closed) == 1 and closed[0]["outcome"].startswith("refused: never sent")
+        assert any(got["state"] == "recorded" for got in said) and not any(got["state"] == "stale" for got in said)
+    else:
+        assert late == ["ConditionalCheckFailedException"] and closed == [] and len(released) == 1
+        assert released[0] == {"claim": claim, "outcome": "refused", "detail": mover.NEVER_SENT}
+        assert [bool(got.get("released")) for got in said if got["state"] == "stale"] == [False, True]      # the caller's copy first, then the one the owner held
+
+
 def test_the_note_of_each_change_carries_the_owners_epoch_as_its_step_read_it():
     """The adapter's contract, section 6 (v .8): the worker of a change gives its terminal receipt to the handler's
     note with the owner's epoch as THAT step read it and the invocation's request id, for the name's change (the

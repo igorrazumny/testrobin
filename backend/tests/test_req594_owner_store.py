@@ -109,7 +109,7 @@ class Names:
 
 def journal(mode="parked", address=None, rev=8, **more):
     txt = mover.txt(rev, MOVER_ID, mode, address)
-    return {"handover": {"id": MOVER_ID, "zone": ZONE, "name": NAME, "setup": "x", "at": "t"}, "owner": MOVER_ID, "seq": 8, "rev": rev,
+    return {"handover": {"id": MOVER_ID, "zone": ZONE, "name": NAME, "setup": '"v=1 rev=0 owner=setup-04b930b44f77aeb0 mode=parked target=none"', "at": "t"}, "owner": MOVER_ID, "seq": 8, "rev": rev,
             "active": {"epoch": "e1", "at": "t"}, "open": None, "done": [],
             "published": {"txt": txt, "address": address, "rev": rev, "mode": mode, "id": "/change/C0000", "claim": "b" * 32, "confirmed": "insync"}, **more}
 

@@ -397,8 +397,11 @@ def hand_in_seen(env, version, state, receipt):
 
 def hand_in(env, version, state, receipt, own):
     """A receipt comes first (I3). A task-count receipt goes into the owner's state by its operation's id; an
-    observation of tasks seen during a stop goes into that stop's `affected`; a receipt of the name goes to the mover,
-    and the owner lets go of it only on evidence about its claim."""
+    observation of tasks seen during a stop goes into that stop's `affected`; a receipt of the name goes to the mover.
+    One the mover does not record is let go only for the actual reason (what the journal as read holds for its claim)
+    and behind the owner's own conditional write: absence at one reading is no evidence for a claim either (I3). The
+    answer is then "stale"; a receipt the owner held itself is carried in it under "released", for its caller's record
+    (section 4a.1)."""
     phase = state["phase"]
     if not isinstance(receipt, dict):
         raise Unreadable("what was handed in is no receipt; nothing is done")
@@ -414,14 +417,26 @@ def hand_in(env, version, state, receipt, own):
     got = env.mover(None, receipt)
     if got.get("receipt") is not None:
         return result("receipt-unsaved", got["text"], phase, False, receipt=got["receipt"])
-    if got["state"] != "recorded":
-        look = env.mover(None, None)                                       # only looks: is that claim still open and unrecorded?
-        cannot_tell = look["state"] in ("stopped", "store-unknown", "conflict", "retry")      # the journal was not read: no evidence either way
-        if cannot_tell or (look["state"] == "unresolved" and look.get("claim") == receipt.get("claim")):
-            return result("receipt-unsaved", f"the name's receipt is not recorded yet ({got['state']}: {got['text']}); hand it in again", phase, False, receipt=receipt)
-    if own:
-        return write(env, version, dict(state, held=None), "recorded", f"the name's receipt was handed in ({got['state']})")
-    return result("recorded", f"the name's receipt was handed in ({got['state']})", phase, True)
+    if got["state"] == "recorded":                                         # said of a name's receipt only when the mover said it
+        if own:
+            return write(env, version, dict(state, held=None), "recorded", "the name's receipt was handed in (recorded)")
+        return result("recorded", "the name's receipt was handed in (recorded)", phase, True)
+    seen = got.get("journal")                                              # what the journal AS READ holds for that claim (the mover's where())
+    if got["state"] not in ("stopped", "void") or not isinstance(seen, dict) or seen.get("where") not in ("open", "closed", "absent"):
+        return result("receipt-unsaved", f"the name's receipt is not recorded, and the journal was not read for it ({got['state']}: {got['text']}); hand it in again",
+                      phase, False, receipt=receipt)                       # no evidence either way: it stays
+    why = {"open": f"the journal holds {seen.get('outcome')} for that claim", "closed": f"that claim is closed in the journal ({seen.get('outcome')})",
+           "absent": "that claim is not in the journal, and it can no longer be written"}[seen["where"]]
+    if own or got["state"] != "void":                                      # let go only behind the owner's own conditional write, which in the store carries
+        try:                                                               # the journal's version as read; the mover's void is its journal's fence already
+            saved = env.save(version, dict(state, held=None) if own else state)
+        except Unreadable as failed:
+            saved = f"unknown ({failed})"
+        if saved != "ok":
+            return result("receipt-unsaved", f"the name's receipt cannot be let go yet (the write that makes it final answered {saved}); hand it in again",
+                          phase, False, receipt=receipt)
+    return result("stale", f"the name's receipt for the claim {receipt.get('claim')} is not recorded and settles nothing: {why}", phase, True,
+                  **({"released": receipt} if own else {}))
 
 
 def send_gate(env, state, command):
