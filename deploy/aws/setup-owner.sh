@@ -382,7 +382,7 @@ print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$
 need "$FUNCTION_ARN" "the function's ARN"
 echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment and the package just built"
 
-EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule (--status shows whether an earlier one did); ownership is INACTIVE"
+EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule and enabled none (a reservation or a schedule of an earlier run can be there: --status shows them); ownership is INACTIVE"
 echo "### one run at a time, reserved ###"
 RESERVED=$(reserved) || die "the function's reservation could not be read; ${EXISTS}"
 if [ "$RESERVED" != 1 ]; then
@@ -413,18 +413,66 @@ ASYNC=$(asynchronous) || die "the function's asynchronous settings could not be 
 echo "set and read back"
 
 echo "### the schedule, every minute ###"
-RULE_ARN=$(aws events put-rule --name "$NAME" --schedule-expression "rate(1 minute)" --state ENABLED \
-  --description "TestRobin lifecycle owner (REQ-594)" --region "$REGION" --query RuleArn --output text)
-need "$RULE_ARN" "the schedule's ARN"
+RULE_ARN="arn:aws:events:${REGION}:${ACCOUNT}:rule/${NAME}"
+# The rule with ALL its targets, as this command makes them: this schedule on the default bus, and no target but this
+# function under the one id (put-targets adds and removes nothing, so an extra target of somebody else would stay and
+# be enabled with the rule). Read whole; anything else is said and refused, and nothing of it is removed here.
+scheduled() {  # $1: the state the rule must read, or "any"; $2: "ours" (the one target), or "none-or-ours"
+  aws events describe-rule --name "$NAME" --region "$REGION" --output json > "$WORK/rule.json" || return 1
+  aws events list-targets-by-rule --rule "$NAME" --region "$REGION" --output json > "$WORK/targets.json" || return 1
+  python3 -I -c 'import json, sys
+rule, listing = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+arn, function, state, targets = sys.argv[3:7]
+ours = [{"Id": "1", "Arn": function}]
+if not isinstance(rule, dict) or not isinstance(listing, dict) or not isinstance(listing.get("Targets"), list) or listing.get("NextToken"):
+    sys.exit("the rule, or the list of its targets, did not read as one whole answer")
+wrong = []
+if (rule.get("Arn"), rule.get("ScheduleExpression"), rule.get("EventPattern"), rule.get("EventBusName", "default")) != (arn, "rate(1 minute)", None, "default"):
+    wrong.append("it is not this rule with its schedule of one minute on the default bus")
+if rule.get("State") not in (("ENABLED", "DISABLED") if state == "any" else (state,)):
+    wrong.append("its state reads " + repr(rule.get("State")))
+if listing["Targets"] not in ([ours] if targets == "ours" else [[], ours]):
+    wrong.append("its targets are " + json.dumps(listing["Targets"], sort_keys=True))
+if wrong:
+    sys.exit("the schedule as read: " + "; ".join(wrong))' "$WORK/rule.json" "$WORK/targets.json" "$RULE_ARN" "$FUNCTION_ARN" "$1" "$2"
+}
+if present DescribeRule aws events describe-rule --name "$NAME" --region "$REGION"; then
+  scheduled any none-or-ours || die "the schedule ${NAME} is there and is not this command's rule with at most its one target, or could not be read whole; nothing of it was changed; ${EXISTS}"
+  echo "present, and exactly this command's rule"
+else   # made DISABLED: it is enabled last, when its permission and its target are verified
+  aws events put-rule --name "$NAME" --schedule-expression "rate(1 minute)" --state DISABLED \
+    --description "TestRobin lifecycle owner (REQ-594)" --region "$REGION" >/dev/null || die "the schedule could not be made; ${EXISTS}"
+  echo "made, disabled until its permission and its target are verified"
+fi
 if ! aws lambda add-permission --function-name "$NAME" --statement-id "${NAME}-schedule" \
     --action lambda:InvokeFunction --principal events.amazonaws.com --source-arn "$RULE_ARN" \
     --region "$REGION" >/dev/null 2>"$WORK/permission.err"; then
   error_code_is "$WORK/permission.err" ResourceConflictException AddPermission \
     || { cat "$WORK/permission.err" >&2; die "the schedule may not invoke the function"; }
 fi
+# "It is there already" is only a reason to read. The function's policy, parsed, must be exactly ONE statement: this
+# rule, as the events service, invoking this function. A statement of that id for another rule, another statement, a
+# policy that cannot be read or does not parse: the rule is not enabled by this run and no target is put.
+aws lambda get-policy --function-name "$NAME" --region "$REGION" --output json > "$WORK/granted.json" \
+  || die "the function's policy could not be read, so its permission is not known; this run enabled no schedule and put no target"
+python3 -I -c 'import json, sys
+try:
+    policy = json.loads(json.load(open(sys.argv[1]))["Policy"])
+    statements = policy["Statement"]
+except (ValueError, KeyError, TypeError):
+    sys.exit("the function\x27s policy did not read as a policy")
+want = {"Sid": sys.argv[2], "Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "lambda:InvokeFunction",
+        "Resource": sys.argv[3], "Condition": {"ArnLike": {"AWS:SourceArn": sys.argv[4]}}}
+if statements != [want]:
+    sys.exit("the function\x27s policy holds: " + json.dumps(statements, sort_keys=True))' "$WORK/granted.json" "${NAME}-schedule" "$FUNCTION_ARN" "$RULE_ARN" \
+  || die "the function's policy is not exactly the one permission of its schedule; this run enabled no schedule and put no target"
 FAILED=$(aws events put-targets --rule "$NAME" --targets "Id=1,Arn=${FUNCTION_ARN}" --region "$REGION" \
   --query FailedEntryCount --output text)
 [ "$FAILED" = "0" ] || die "the schedule's target was refused (${FAILED} failed)"
+scheduled any ours || die "the schedule's one target does not read back as this function; this run enabled no schedule"
+aws events enable-rule --name "$NAME" --region "$REGION" || die "the schedule could not be enabled"
+scheduled ENABLED ours || die "the schedule does not read back enabled with its one target"
+echo "enabled, with its one target and its one permission, each read back"
 
 echo "### one run, checked ###"
 ERROR=$(aws lambda invoke --function-name "$NAME" --payload '{}' --cli-binary-format raw-in-base64-out \

@@ -153,27 +153,44 @@ elif cmd == "lambda put-function-event-invoke-config":
 elif cmd == "lambda get-function-event-invoke-config":
     if not state.get("async"): gone("ResourceNotFoundException")
     print(state["async"])
-elif cmd == "events put-rule": state["rule"] = True; save(); print(f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-owner")
+elif cmd == "events put-rule":   # the rule, its targets and the function's policy keep what the calls gave them, or what a case says was there
+    state["rule"] = {"State": arg("--state"), "ScheduleExpression": arg("--schedule-expression")}; state.setdefault("targets", []); save()
+    print(f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-owner")
+elif cmd == "events enable-rule":
+    state["rule"] = dict(state.get("rule") or json.loads(E("FAKE_RULE_NOW")), State="ENABLED"); save()
+elif cmd == "events list-targets-by-rule":
+    print(json.dumps(dict({"Targets": state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]")))}, **({"NextToken": "more"} if E("FAKE_TARGETS_CUT") else {}))))
+elif cmd == "events put-targets":
+    given = dict(part.split("=", 1) for part in arg("--targets").split(","))
+    if E("FAKE_TARGETS_FAILED", "0") == "0":
+        state["targets"] = [x for x in state.get("targets", json.loads(E("FAKE_TARGETS_NOW", "[]"))) if x["Id"] != given["Id"]] + [given]; save()
+    print(E("FAKE_TARGETS_FAILED", "0"))
 elif cmd == "lambda add-permission":
     assert arg("--statement-id") == "testrobin-owner-schedule" and arg("--principal") == "events.amazonaws.com", a
     if E("FAKE_PERMISSION_DENIED"): denied()
-    if state.get("permission"): gone("ResourceConflictException", "The statement id provided already exists.")
-    state["permission"] = True; save()
-elif cmd == "events put-targets": print(E("FAKE_TARGETS_FAILED", "0"))
+    if state.get("permission") or E("FAKE_POLICY_NOW"): gone("ResourceConflictException", "The statement id provided already exists.")
+    state["permission"] = [{"Sid": arg("--statement-id"), "Effect": "Allow", "Principal": {"Service": arg("--principal")}, "Action": arg("--action"),
+                            "Resource": f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-owner", "Condition": {"ArnLike": {"AWS:SourceArn": arg("--source-arn")}}}]; save()
+elif cmd == "lambda get-policy":
+    statements = state.get("permission") or json.loads(E("FAKE_POLICY_NOW", "null"))
+    if not statements: gone("ResourceNotFoundException")
+    print(E("FAKE_POLICY_READS") or json.dumps({"Policy": json.dumps({"Version": "2012-10-17", "Id": "default", "Statement": statements}), "RevisionId": "r1"}))
 elif cmd == "lambda invoke":
     open(a[a.index("--cli-binary-format") + 2], "w").write(E("FAKE_ANSWER", '{"phase": null, "state": "inactive", "steps": 1}'))
     print(E("FAKE_INVOKE_ERROR", "None"))
 elif cmd == "events describe-rule":
-    if not state.get("rule"): gone("ResourceNotFoundException")
-    print("ENABLED")
-elif cmd == "events delete-rule": state.pop("rule", None); save()
+    rule = state.get("rule") or json.loads(E("FAKE_RULE_NOW", "null"))
+    if not rule: gone("ResourceNotFoundException")
+    if arg("--query"): print(rule["State"])        # --status asks for the state alone
+    else: print(json.dumps(dict({"Name": "testrobin-owner", "Arn": f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-owner", "EventBusName": "default"}, **rule)))
+elif cmd == "events delete-rule": state.pop("rule", None); state.pop("targets", None); save()
 elif cmd == "lambda delete-function": state.pop("function", None); state.pop("reserved", None); state.pop("async", None); save()
 elif cmd == "iam delete-role": state.pop("role", None); save()
 elif cmd in ("logs put-retention-policy", "lambda wait", "events remove-targets", "iam delete-role-policy"): pass
 else: gone("UnexpectedCall", "unexpected aws call: " + cmd)
 '''
 
-READS = {"iam list-role-policies", "iam list-attached-role-policies", "sts get-caller-identity", "route53 list-hosted-zones", "ssm get-parameter", "dynamodb describe-table", "ecs describe-services", "dynamodb get-item",
+READS = {"events list-targets-by-rule", "lambda get-policy", "iam list-role-policies", "iam list-attached-role-policies", "sts get-caller-identity", "route53 list-hosted-zones", "ssm get-parameter", "dynamodb describe-table", "ecs describe-services", "dynamodb get-item",
          "iam get-role", "iam get-role-policy", "iam simulate-principal-policy", "lambda get-function", "lambda get-function-configuration",
          "lambda get-function-concurrency", "lambda get-account-settings", "lambda get-function-event-invoke-config", "events describe-rule", "lambda wait"}
 OWNED = json.dumps({"Item": {"owner_version": {"N": "3"}}})
@@ -218,7 +235,7 @@ def test_the_first_setup_reads_first_makes_each_thing_in_its_order_and_leaves_ow
     made = names(calls(fake))
     order = ["dynamodb get-item", "iam create-role", "iam put-role-policy", "iam simulate-principal-policy", "logs create-log-group", "lambda create-function",
              "lambda get-account-settings", "lambda put-function-concurrency", "lambda put-function-event-invoke-config", "events put-rule", "lambda add-permission",
-             "events put-targets", "lambda invoke"]
+             "lambda get-policy", "events put-targets", "events enable-rule", "lambda invoke"]
     assert [made.index(step) for step in order] == sorted(made.index(step) for step in order), made
     assert max(i for i, name in enumerate(made) if name == "iam simulate-principal-policy") < made.index("lambda create-function")      # proved before the function exists
     assert made.index("lambda put-function-concurrency") < [i for i, name in enumerate(made) if name == "lambda get-function-concurrency"][-1] < made.index("events put-rule")
@@ -227,7 +244,10 @@ def test_the_first_setup_reads_first_makes_each_thing_in_its_order_and_leaves_ow
     for flag, value in (("--runtime", "python3.13"), ("--architectures", "arm64"), ("--handler", "owner_function.handler"), ("--timeout", "300"), ("--memory-size", "256")):
         assert create[create.index(flag) + 1] == value
     rule = call(fake, "events put-rule")
-    assert rule[rule.index("--schedule-expression") + 1] == "rate(1 minute)"
+    assert rule[rule.index("--schedule-expression") + 1] == "rate(1 minute)" and rule[rule.index("--state") + 1] == "DISABLED"      # enabled last, when all is verified
+    final = json.loads((fake / "state.json").read_text())
+    assert final["rule"]["State"] == "ENABLED" and final["targets"] == [{"Id": "1", "Arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"}]
+    assert [s["Condition"] for s in final["permission"]] == [{"ArnLike": {"AWS:SourceArn": f"arn:aws:events:{REGION}:{ACCOUNT}:rule/testrobin-owner"}}]
     with zipfile.ZipFile(fake / "function.zip") as z:
         assert z.namelist() == MODULES and all(z.read(name) == (LIFE / name).read_bytes() for name in MODULES)
     env = json.loads((fake / "env.json").read_text())["Variables"]
@@ -394,6 +414,56 @@ def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_an
     made = names(calls(fake))
     assert r.returncode == 1 and said in r.stderr and "this run made no reservation and no schedule" in r.stderr, r.stderr
     assert not {"lambda put-function-concurrency", "lambda get-account-settings", "events put-rule", "lambda add-permission", "lambda invoke"} & set(made)
+
+
+FUNCTION = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"
+RULE = f"arn:aws:events:{REGION}:{ACCOUNT}:rule/testrobin-owner"
+GRANT = {"Sid": "testrobin-owner-schedule", "Effect": "Allow", "Principal": {"Service": "events.amazonaws.com"}, "Action": "lambda:InvokeFunction", "Resource": FUNCTION,
+         "Condition": {"ArnLike": {"AWS:SourceArn": RULE}}}
+ELSEWHERE = dict(GRANT, Condition={"ArnLike": {"AWS:SourceArn": RULE + "-other"}})
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_POLICY_NOW": json.dumps([ELSEWHERE])}, "the function's policy holds"), ({"FAKE_POLICY_NOW": json.dumps([GRANT, dict(ELSEWHERE, Sid="another")])}, "the function's policy holds"),
+    ({"FAKE_POLICY_NOW": json.dumps([dict(GRANT, Principal={"Service": "s3.amazonaws.com"})])}, "the function's policy holds"),
+    ({"FAKE_POLICY_NOW": json.dumps([dict(GRANT, Principal={"AWS": "*"})])}, "the function's policy holds"), ({"FAKE_POLICY_READS": json.dumps({"Policy": "{"})}, "did not read as a policy"),
+    ({"FAKE_POLICY_READS": "[]"}, "did not read as a policy"), ({"FAKE_READ_FAIL": "lambda get-policy"}, "the function's policy could not be read")])
+def test_a_permission_that_is_there_already_is_read_and_anything_but_the_one_statement_is_refused(fake, env, said):
+    """A statement of that id can name another rule, principal or action, and another
+    statement can let somebody else in. The conflict is only a reason to read; the rule is not enabled and gets no target."""
+    r = run(fake, **env)
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "this run enabled no schedule and put no target" in r.stderr, r.stderr
+    assert not {"events put-targets", "events enable-rule", "lambda invoke"} & set(made) and json.loads((fake / "state.json").read_text())["rule"]["State"] == "DISABLED"
+
+
+def test_a_permission_that_is_there_exactly_as_this_command_makes_it_is_accepted(fake):
+    assert run(fake, FAKE_POLICY_NOW=json.dumps([GRANT])).returncode == 0
+
+
+OURS = [{"Id": "1", "Arn": FUNCTION}]
+
+
+@pytest.mark.parametrize("rule, targets, more", [
+    ({"State": "DISABLED", "ScheduleExpression": "rate(1 minute)"}, OURS + [{"Id": "2", "Arn": FUNCTION.replace("testrobin-owner", "other")}], {}),
+    ({"State": "DISABLED", "ScheduleExpression": "rate(1 minute)"}, [{"Id": "1", "Arn": FUNCTION.replace("testrobin-owner", "other")}], {}),
+    ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, [dict(OURS[0], Input="{}")], {}), ({"State": "ENABLED", "ScheduleExpression": "rate(5 minutes)"}, OURS, {}),
+    ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)", "EventPattern": "{}"}, OURS, {}), ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, OURS, {"FAKE_TARGETS_CUT": "1"}),
+    ({"State": "ENABLED", "ScheduleExpression": "rate(1 minute)"}, OURS, {"FAKE_READ_FAIL": "events list-targets-by-rule"})])
+def test_a_rule_that_is_there_with_anything_but_this_schedule_and_its_one_target_is_not_enabled_or_changed(fake, rule, targets, more):
+    """Put-targets removes nothing, so a rule that is there is read with ALL
+    its targets before it is enabled or changed; a second target, another target under the id, another schedule, a
+    listing that is cut or cannot be read: refused, and neither enabled nor given a target by this run."""
+    r = run(fake, FAKE_RULE_NOW=json.dumps(rule), FAKE_TARGETS_NOW=json.dumps(targets), **more)
+    made = names(calls(fake))
+    assert r.returncode == 1 and "nothing of it was changed" in r.stderr and "ownership is INACTIVE" in r.stderr, r.stderr
+    assert not {"events put-rule", "events put-targets", "events enable-rule", "lambda add-permission", "lambda invoke"} & set(made)
+
+
+def test_a_rule_of_an_interrupted_run_is_taken_up_and_enabled_last(fake):
+    r = run(fake, FAKE_RULE_NOW=json.dumps({"State": "DISABLED", "ScheduleExpression": "rate(1 minute)"}))
+    made = names(calls(fake))
+    assert r.returncode == 0 and "events put-rule" not in made and made.index("lambda get-policy") < made.index("events put-targets") < made.index("events enable-rule") < made.index("lambda invoke")
 
 
 def test_lambda_that_cannot_assume_the_new_role_yet_is_tried_again(fake):
