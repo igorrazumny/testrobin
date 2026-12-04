@@ -125,8 +125,8 @@ def test_the_invoking_client_waits_longer_than_the_function_may_run_and_tries_on
     assert c.meta.config.read_timeout > 300 and c.meta.config.retries.get("total_max_attempts") == 1 and c.meta.region_name == "us-east-2"
 
 
-@pytest.mark.parametrize("argv", [[], ["--receipt"], ["--receipt", "a", "b"], ["--live"], ["--activate"]])
-def test_other_arguments_and_modes_not_built_send_nothing(capsys, argv):
+@pytest.mark.parametrize("argv", [[], ["--receipt"], ["--receipt", "a", "b"], ["--live"], ["--activate", "now"], ["--status", "--activate"]])
+def test_other_arguments_send_nothing(capsys, argv):
     assert cli.main(argv, client=Untouchable()) == 1
 
 

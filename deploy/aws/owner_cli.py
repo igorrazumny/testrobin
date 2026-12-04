@@ -19,6 +19,13 @@ is bound to one account, region, table and function.
                 waits for and what an operator can do; what is wanted; the reservation; the activation attempts'
                 record; and the name's journal as make origin ARGS=--status shows it. A part it cannot read, or a
                 state of another form, is said as unreadable, and the command then ends with 1.
+--activate      (section 9; with approval) on an item without an owner: the ready setup make setup-owner leaves
+                (its configuration and package from one GetFunction answer, compared with values of its own; the
+                package by its hash and module by module), then two passes that must agree (the service settled on
+                one adoptable task, the app's gate of that task, the name's journal published live for it with its
+                change id INSYNC, what is wanted and the cutoff), then ONE complete, fsynced line in the attempts'
+                record, then ONE conditional write. 0 activated; 1 refused, nothing sent, or another owner; 2 NOT
+                KNOWN (never sent again). On an item that holds an owner it only shows the status.
 """
 import importlib.util
 import json
@@ -122,6 +129,14 @@ def readers():
     from botocore.config import Config
     once = Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=10)
     return {name: boto3.client(name, region_name=REGION, config=once) for name in ("dynamodb", "lambda")}
+
+
+def activators():
+    """The clients of --activate: one attempt each, bounded socket times, bound to this account's region."""
+    import boto3
+    from botocore.config import Config
+    once = Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=10)
+    return {name: boto3.client(name, region_name=REGION, config=once) for name in ("sts", "route53", "lambda", "events", "ecs", "ec2", "dynamodb", "ssm")}
 
 
 def journal_view():
@@ -527,6 +542,169 @@ def agreed(first, second):
         raise Refused(f"the two readings differ in {', '.join(differ)}: something changed while activation read; nothing was sent")
 
 
+POLL_SECONDS, POLL_BUDGET = 3.0, 60.0          # after a write whose answer is not known: reads 3 s apart, none begun past 60 s
+
+
+def record_attempt(line, path=None):
+    """Append ONE complete line to the attempts' record, serialized against other appends (an exclusive lock) and forced
+    to disk (fsync of the file, and of its folder when the file is new): OSError when that is not done. The line is an
+    attempt, not that it applied; it holds no credential (section 9, v .16)."""
+    import fcntl
+    import os
+    path = path or EPOCHS
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    new, data = not path.exists(), (json.dumps(line, sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.write(fd, data) != len(data):
+            raise OSError("the attempt's record was written in part")
+        os.fsync(fd)
+    finally:
+        os.close(fd)                               # and with it the lock
+    if new:
+        folder = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+
+def sent_epochs(path=None):
+    """The epochs this command has recorded as sent; a line that does not read as one is no epoch."""
+    epochs = set()
+    for line in (path or EPOCHS).read_text().splitlines() if (path or EPOCHS).exists() else []:
+        try:
+            epochs.add(json.loads(line)["epoch"])
+        except (ValueError, TypeError, KeyError):
+            continue
+    return epochs
+
+
+def owner_state(epoch, bound, at):
+    """The owner's first state (section 9): proving, the route at the load balancer, the task bound without its start
+    id, seq_floor the gate's sequence (0 for null), the producer's wake pending and unserved, the intents through the
+    cutoff seen."""
+    return {"epoch": epoch, "phase": "proving", "route": "alb", "task": bound["task"], "definition": bound["definition"], "address": bound["address"],
+            "start": None, "seq_floor": bound["seq"] or 0, "wake": {"pending": bound["wake"], "served": 0}, "back_seen": bound["cutoff"],
+            "sleep_seen": bound["cutoff"], "done": [{"what": "activated", "at": at, "cutoff": bound["cutoff"]}]}
+
+
+def written(ddb, bound, epoch, state, at):
+    """The ONE activation write: "ok" | "conflict" (the service's own failed condition) | "unknown" (it may apply).
+    Conditional on no owner and no owner_version and on the journal's version as read; every other attribute of the
+    item is left as it is."""
+    import time
+    store = load("owner_store")
+    journal = dict(bound["journal"], active={"epoch": epoch, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))})
+    values = {":o": {"S": json.dumps(state, sort_keys=True)}, ":one": {"N": "1"}, ":j": {"S": json.dumps(journal, sort_keys=True)},
+              ":jn": {"N": str(bound["version"] + 1)}, ":jv": {"N": str(bound["version"])}}
+    try:
+        ddb.update_item(TableName=TABLE, Key=store.KEY, UpdateExpression="SET #o = :o, #ov = :one, #j = :j, #jv = :jn",
+                        ConditionExpression="attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv",
+                        ExpressionAttributeNames=dict(store.NAMES), ExpressionAttributeValues=values, ReturnValues="NONE")
+    except Exception as failed:  # noqa: BLE001 - only the service's own failed condition says "not applied"
+        return "conflict" if store.code_of(failed) == store.CONFLICT else "unknown"
+    return "ok"
+
+
+def found(clients):
+    """The owner's epoch on the item, None when there is none; the store's Problem when it does not read as one
+    activation or none (a malformed or partial activation is no inactive item)."""
+    store = load("owner_store")
+    (_, state), _ = store.Step(clients["dynamodb"], TABLE, None, load("owner"), load("origin_mover")).read()
+    return None if state is None else state.get("epoch")
+
+
+def settled_by(clients, epoch, clock, sleep):
+    """After a write whose answer is not known: consistent reads POLL_SECONDS apart, none begun past POLL_BUDGET on a
+    monotonic clock (one begun inside it may overrun it). The epoch found, another owner's, or None: not found."""
+    store, end = load("owner_store"), clock() + POLL_BUDGET
+    while clock() < end:
+        try:
+            there = found(clients)
+        except store.Problem:
+            there = None
+        if there is not None:
+            return there
+        sleep(POLL_SECONDS)
+    return None
+
+
+def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, new_epoch=None):
+    """make owner ARGS=--activate (section 9, v .16). 0: activated, or the owner there is one this command sent; 1:
+    refused, nothing sent, or another owner; 2: whether the write applied is NOT KNOWN."""
+    import secrets
+    import time
+    now, clock, sleep = now or time.time, clock or time.monotonic, sleep or time.sleep
+    new_epoch, store = new_epoch or (lambda: secrets.token_hex(16)), load("owner_store")
+    try:
+        there = found(clients)
+    except store.Problem as problem:
+        say(f"REFUSED, nothing was sent: the item does not read as one activation or none ({problem}); its status follows")
+        show()
+        return 1
+    if there is not None:                          # the read-only path, before any credential, gate or setup is read
+        mine = there in sent_epochs()
+        say(f"an owner is active already: epoch {there}, {'one this command sent' if mine else 'NOT one this command sent'}; nothing was sent; its status follows")
+        show()
+        return 0 if mine else 1
+    try:
+        account, zone = identity(clients)
+        want = expected(account, zone)
+        world = activation_world(clients, account, zone)
+        ready_setup(clients, want, fetch)
+        first = one_pass(clients, world, now())
+        ready_setup(clients, want, fetch)          # R2: everything read fresh again, the credential included
+        world.fresh()
+        second = one_pass(clients, world, now())
+        agreed(first, second)
+    except Refused as refused:
+        say(f"REFUSED, nothing was sent: {refused}")
+        return 1
+    epoch, at = new_epoch(), now()
+    try:
+        record_attempt({"epoch": epoch, "account": account, "region": REGION, "table": TABLE, "key": "app", "function": FUNCTION, "at": at,
+                        "task": second["task"], "definition": second["definition"], "address": second["address"], "start": second["start"],
+                        "cutoff": second["cutoff"], "wake": second["wake"]})
+    except OSError as failed:
+        say(f"REFUSED, nothing was sent: the attempt could not be recorded durably in {EPOCHS} ({type(failed).__name__})")
+        return 1
+    said = written(clients["dynamodb"], second, epoch, owner_state(epoch, second, at), at)
+    if said == "ok":
+        try:
+            there = found(clients)
+        except store.Problem:
+            say(f"ACTIVATED: epoch {epoch}; the write is confirmed, and the status is unavailable: make owner ARGS=--status")
+            return 0
+        if there == epoch:
+            say(f"ACTIVATED: epoch {epoch}; the owner proves task {second['task']} and opens it at its next step (the cutoff of the intents: {second['cutoff']})")
+        else:
+            say(f"ACTIVATED: epoch {epoch}; the write is confirmed, and the item now reads {'no owner' if there is None else 'the owner ' + there}: make owner ARGS=--status")
+        return 0
+    there = None
+    if said == "conflict":
+        try:
+            there = found(clients)
+        except store.Problem:
+            pass
+    else:
+        there = settled_by(clients, epoch, clock, sleep)
+    if there == epoch:
+        say(f"ACTIVATED: epoch {epoch}; the write's answer was lost and the epoch is found on the item")
+        return 0
+    if there is not None:
+        mine = there in sent_epochs()
+        say(f"not activated by this write: the item holds the owner {there}, {'one this command sent earlier' if mine else 'NOT one this command sent'}")
+        return 0 if mine else 1
+    if said == "conflict":
+        say("REFUSED by the item's condition: the name's journal moved, or an owner came and is not readable now; nothing was applied")
+        return 1
+    say(f"NOT KNOWN whether the write of epoch {epoch} applied: it was not found within {POLL_BUDGET:g} s; it is never sent again by this command; "
+        "make owner ARGS=--status shows the item, and --activate again only reads while an owner is there")
+    return 2
+
+
 def main(argv, client=None, clients=None, journal=journal_view):
     if argv == ["--status"]:
         return status(clients or readers(), journal)
@@ -540,8 +718,8 @@ def main(argv, client=None, clients=None, journal=journal_view):
         say(text)
         return code
     if argv == ["--activate"]:
-        say("--activate is not built yet (b2.3b); nothing was read or sent")
-        return 1
+        given = clients or activators()
+        return activate(given, show=lambda: status(given, journal))
     say(USAGE)
     return 1
 

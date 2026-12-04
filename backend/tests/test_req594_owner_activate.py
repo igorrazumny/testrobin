@@ -428,3 +428,269 @@ def test_two_passes_that_differ_in_anything_the_write_binds_are_refused(key, oth
     with pytest.raises(cli.Refused, match=f"differ in {key}"):
         cli.agreed(first, dict(first, **{key: other}))
     assert cli.agreed(first, dict(first, cutoff=99, wake=5)) is None      # an intent or a wake after R1 is the bootstrap's cutoff, not a difference
+
+
+# --- part 3: the attempt's record, the one write, its outcomes; and the real owner from the state it writes ---
+
+import os
+import threading
+
+EPOCH = "e" * 32
+OWNER = cli.load("owner")
+
+
+@pytest.fixture
+def record(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "EPOCHS", tmp_path / "testrobin" / "owner_epochs.jsonl")
+    return cli.EPOCHS
+
+
+def test_the_attempt_is_one_complete_line_forced_to_disk_in_a_private_folder(record, monkeypatch):
+    synced, real = [], os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
+    cli.record_attempt({"epoch": EPOCH, "cutoff": 7})
+    assert record.read_text() == json.dumps({"cutoff": 7, "epoch": EPOCH}, sort_keys=True) + "\n" and len(synced) == 2      # the file, and its new folder
+    assert oct(record.parent.stat().st_mode & 0o777) == "0o700" and oct(record.stat().st_mode & 0o777) == "0o600"
+    cli.record_attempt({"epoch": "f" * 32})
+    assert len(synced) == 3 and cli.sent_epochs() == {EPOCH, "f" * 32}
+
+
+def test_concurrent_attempts_each_leave_one_whole_line(record):
+    threads = [threading.Thread(target=cli.record_attempt, args=({"epoch": f"{n:032x}", "pad": "x" * 3000},)) for n in range(16)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    lines = record.read_text().splitlines()
+    assert len(lines) == 16 and {json.loads(line)["epoch"] for line in lines} == {f"{n:032x}" for n in range(16)}
+
+
+def test_an_attempt_written_in_part_raises_and_a_broken_line_is_no_epoch(record, monkeypatch):
+    with monkeypatch.context() as planted:
+        planted.setattr(os, "write", lambda fd, data: len(data) - 1)
+        with pytest.raises(OSError, match="in part"):
+            cli.record_attempt({"epoch": EPOCH})
+    record.write_text('{"epoch": "' + EPOCH + '"}\n{"epo\nnot json\n[1]\n')
+    assert cli.sent_epochs() == {EPOCH}
+
+
+BOUND = {"task": TASK, "definition": DEFN, "address": ADDRESS, "start": "s-1", "seq": None, "version": 12, "journal": JOURNAL,
+         "published": {"rev": 5, "address": ADDRESS, "id": CHANGE, "claim": CLAIM}, "cutoff": 7, "wake": 2}
+
+
+def test_the_first_state_is_proving_at_the_load_balancer_with_the_cutoff_and_the_wake_unserved():
+    state = cli.owner_state(EPOCH, dict(BOUND, seq=41), 2000.0)
+    assert state == {"epoch": EPOCH, "phase": "proving", "route": "alb", "task": TASK, "definition": DEFN, "address": ADDRESS, "start": None,
+                     "seq_floor": 41, "wake": {"pending": 2, "served": 0}, "back_seen": 7, "sleep_seen": 7,
+                     "done": [{"what": "activated", "at": 2000.0, "cutoff": 7}]}
+    assert cli.owner_state(EPOCH, BOUND, 2000.0)["seq_floor"] == 0
+
+
+def write_params(bound=BOUND, epoch=EPOCH, at=2000.0):
+    journal = dict(bound["journal"], active={"epoch": epoch, "at": "1970-01-01T00:33:20Z"})
+    return {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "UpdateExpression": "SET #o = :o, #ov = :one, #j = :j, #jv = :jn",
+            "ConditionExpression": "attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv",
+            "ExpressionAttributeNames": {"#o": "owner", "#ov": "owner_version", "#j": "origin_journal", "#jv": "origin_version"},
+            "ExpressionAttributeValues": {":o": {"S": json.dumps(cli.owner_state(epoch, bound, at), sort_keys=True)}, ":one": {"N": "1"},
+                                          ":j": {"S": json.dumps(journal, sort_keys=True)}, ":jn": {"N": "13"}, ":jv": {"N": "12"}},
+            "ReturnValues": "NONE"}
+
+
+@pytest.mark.parametrize("error, said", [(None, "ok"), ("ConditionalCheckFailedException", "conflict"), ("ProvisionedThroughputExceededException", "unknown")])
+def test_the_one_write_sets_four_attributes_on_its_conditions_and_says_only_a_failed_condition_is_not_applied(error, said):
+    ddb = client("dynamodb")
+    stub = Stubber(ddb)
+    if error:
+        stub.add_client_error("update_item", service_error_code=error, http_status_code=400, expected_params=write_params())
+    else:
+        stub.add_response("update_item", {}, write_params())
+    stub.activate()
+    assert cli.written(ddb, BOUND, EPOCH, cli.owner_state(EPOCH, BOUND, 2000.0), 2000.0) == said
+    stub.assert_no_pending_responses()
+
+
+def owned(epoch=EPOCH, journal=JOURNAL):
+    return item(dict(journal, active={"epoch": epoch, "at": "1970-01-01T00:33:20Z"}), 13, owner={"S": json.dumps(cli.owner_state(epoch, BOUND, 2000.0))},
+                owner_version={"N": "1"})
+
+
+class Activation:
+    """--activate's world for the outcomes: the setup and the two passes as given, the item read and written in turn."""
+
+    def __init__(self, monkeypatch, before=None, after=(), write=None, reads=None, refused=None):
+        self.setups, self.fresh, self.shown = [], 0, []
+        monkeypatch.setattr(cli, "identity", lambda clients: (ACCOUNT, ZONE_ID))
+        monkeypatch.setattr(cli, "ready_setup", lambda clients, want, fetch: self.setups.append(want) if refused is None else (_ for _ in ()).throw(cli.Refused(refused)))
+        world = World(gates=[("answered", 200, {"gate": GATE})])
+        world.fresh = lambda: setattr(self, "fresh", self.fresh + 1)
+        monkeypatch.setattr(cli, "activation_world", lambda clients, account, zone: world)
+        ddb = client("dynamodb")
+        self.stub = stub = Stubber(ddb)
+        key = lambda name: {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": name}}, "ConsistentRead": True}      # noqa: E731
+        stub.add_response("get_item", {"Item": before if before is not None else item()}, key("app"))
+        if before is None and refused is None:
+            for _ in range(reads if reads is not None else 2):
+                stub.add_response("get_item", {"Item": item()}, key("app"))
+                stub.add_response("get_item", {"Item": {"pk": {"S": "intent#live"}, "seq": {"N": "7"}, "op": {"M": {"kind": {"S": "back"}, "seq": {"N": "7"}, "at": {"N": "10"}}}}},
+                                  key("intent#live"))
+            if write is not None:
+                if write == "ok":
+                    stub.add_response("update_item", {}, write_params(dict(BOUND, wake=0)))
+                else:
+                    stub.add_client_error("update_item", service_error_code=write, http_status_code=400, expected_params=write_params(dict(BOUND, wake=0)))
+            for answer in after:
+                if answer == "fails":
+                    stub.add_client_error("get_item", service_error_code="InternalServerError", http_status_code=500, expected_params=key("app"))
+                else:
+                    stub.add_response("get_item", {"Item": answer}, key("app"))
+        stub.activate()
+        self.clients, self.clock, self.slept = {"dynamodb": ddb}, [0.0], []
+
+    def run(self):
+        def sleep(seconds):
+            self.slept.append(seconds)
+            self.clock[0] += seconds
+        said = cli.activate(self.clients, show=lambda: self.shown.append("status"), fetch=None, now=lambda: 2000.0, clock=lambda: self.clock[0],
+                            sleep=sleep, new_epoch=lambda: EPOCH)
+        self.stub.assert_no_pending_responses()
+        return said
+
+
+def test_an_activation_reads_the_setup_and_both_passes_records_the_attempt_writes_once_and_finds_its_epoch(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, write="ok", after=[owned()])
+    assert act.run() == 0
+    out = capsys.readouterr().out
+    assert "ACTIVATED: epoch " + EPOCH in out and "cutoff of the intents: 7" in out and len(act.setups) == 2 and act.fresh == 1
+    line = json.loads(record.read_text())
+    assert (line["epoch"], line["task"], line["start"], line["cutoff"], line["wake"], line["key"], line["function"]) == (EPOCH, TASK, "s-1", 7, 0, "app", "testrobin-owner")
+    assert "secret" not in record.read_text().lower() and "credential" not in record.read_text().lower()
+
+
+def test_a_confirmed_write_whose_status_cannot_be_read_says_so_and_ends_with_0(monkeypatch, record, capsys):
+    assert Activation(monkeypatch, write="ok", after=["fails"]).run() == 0
+    assert "the write is confirmed, and the status is unavailable" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("after, earlier, code, said", [
+    ([owned("f" * 32)], True, 0, "one this command sent earlier"), ([owned("f" * 32)], False, 1, "NOT one this command sent"),
+    ([item(dict(JOURNAL, rev=6))], False, 1, "REFUSED by the item's condition")])
+def test_a_failed_condition_reads_what_is_there_and_never_writes_again(monkeypatch, record, capsys, after, earlier, code, said):
+    if earlier:
+        cli.record_attempt({"epoch": "f" * 32})
+    assert Activation(monkeypatch, write="ConditionalCheckFailedException", after=after).run() == code
+    assert said in capsys.readouterr().out
+
+
+def test_a_write_whose_answer_is_lost_is_found_by_reads_three_seconds_apart(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, write="InternalServerError", after=[item(), item(), owned()])
+    assert act.run() == 0 and act.slept == [3.0, 3.0]
+    assert "the write's answer was lost and the epoch is found on the item" in capsys.readouterr().out
+
+
+def test_a_write_never_found_is_not_known_within_a_monotonic_budget_and_is_never_sent_again(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, write="InternalServerError", after=[item()] * 20)
+    assert act.run() == 2 and act.slept == [3.0] * 20 and act.clock[0] == 60.0      # no read begun at 60 s; the Stubber holds no second write
+    out = capsys.readouterr().out
+    assert "NOT KNOWN whether the write of epoch " + EPOCH + " applied" in out and "never sent again" in out
+
+
+@pytest.mark.parametrize("before, earlier, code", [(owned(), True, 0), (owned(), False, 1)])
+def test_an_item_that_holds_an_owner_only_shows_its_status_before_anything_else_is_read(monkeypatch, record, capsys, before, earlier, code):
+    if earlier:
+        cli.record_attempt({"epoch": EPOCH})
+    act = Activation(monkeypatch, before=before)
+    assert act.run() == code and act.shown == ["status"] and act.setups == []
+    assert "an owner is active already: epoch " + EPOCH in capsys.readouterr().out
+
+
+def test_an_item_that_does_not_read_as_one_activation_or_none_is_refused_with_its_status(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, before=item(origin_journal={"S": json.dumps(dict(JOURNAL, active={"epoch": EPOCH}))}))
+    assert act.run() == 1 and act.shown == ["status"] and act.setups == []
+    assert "REFUSED, nothing was sent: the item does not read as one activation" in capsys.readouterr().out
+
+
+def test_a_setup_that_is_not_ready_is_refused_and_nothing_is_recorded_or_written(monkeypatch, record, capsys):
+    assert Activation(monkeypatch, refused="its reservation reads 0, not 1").run() == 1
+    assert "REFUSED, nothing was sent: its reservation reads 0" in capsys.readouterr().out and not record.exists()
+
+
+def test_two_passes_that_differ_are_refused_and_nothing_is_recorded_or_written(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, reads=2)
+    act_world = cli.activation_world(None, ACCOUNT, ZONE_ID)
+    act_world.gates = [("answered", 200, {"gate": GATE}), ("answered", 200, {"gate": dict(GATE, seq=3)})]
+    assert act.run() == 1 and not record.exists()
+    assert "differ in seq" in capsys.readouterr().out
+
+
+def test_an_attempt_that_cannot_be_recorded_is_never_written(monkeypatch, record, capsys):
+    act = Activation(monkeypatch)
+    monkeypatch.setattr(cli, "record_attempt", lambda line: (_ for _ in ()).throw(PermissionError(13, "denied")))
+    assert act.run() == 1 and "could not be recorded durably" in capsys.readouterr().out
+
+
+class Run:
+    """owner.step's env, from the state activation writes: the bound task ready and its gate confirming each command."""
+
+    def __init__(self, state, want):
+        self.version, self.state, self.want, self.commands = 1, json.loads(json.dumps(state)), want, []
+
+    def load(self):
+        return self.version, json.loads(json.dumps(self.state))
+
+    def save(self, version, state):
+        assert version == self.version
+        self.version, self.state = version + 1, json.loads(json.dumps(state))
+        return "ok"
+
+    def wanted(self):
+        return dict(self.want)
+
+    def service(self):
+        return dict(SNAP)
+
+    def ready(self):
+        return "answered", 200, {"ready": True, "task": TASK, "start": "s-1"}
+
+    def gate(self, command):
+        self.commands.append(command)
+        return "answered", 200, dict(command, work=WORK, busy=False)
+
+    def now(self):
+        return 2100.0
+
+    def new_id(self):
+        return f"op-{len(self.commands)}"
+
+
+@pytest.mark.parametrize("seq, wake", [(None, 0), (41, 3)])
+def test_the_real_owner_goes_from_the_written_state_through_proving_and_opening_to_awake(seq, wake):
+    run = Run(cli.owner_state(EPOCH, dict(BOUND, seq=seq, wake=wake), 2000.0), {"sleep": 7, "wake": wake, "back": 7})
+    phases = []
+    while run.state["phase"] != "awake" and len(phases) < 6:
+        OWNER.step(run)
+        phases.append(run.state["phase"])
+    assert phases == ["opening", "awake"] and run.commands[-1]["admission"] == "open" and run.commands[-1]["seq"] > (seq or 0)
+    assert run.state["wake"] == {"pending": wake, "served": wake} and run.state["start"] == "s-1" and run.state["gate"]["admission"] == "open"
+    assert run.state["sleep_seen"] == 7 and run.state["back_seen"] == 7      # the intents through the cutoff were not executed
+
+
+def test_an_intent_written_after_the_cutoff_is_acted_on_as_usual():
+    run = Run(cli.owner_state(EPOCH, BOUND, 2000.0), {"sleep": 0, "wake": 2, "back": 8})
+    OWNER.step(run)
+    assert run.state["back_seen"] == 8 and run.state["goal"]["kind"] == "back"
+
+
+def test_main_hands_activate_its_clients_and_the_status_as_its_read_only_path(monkeypatch):
+    seen, journal = {}, (lambda: [])
+    monkeypatch.setattr(cli, "activate", lambda clients, show: seen.update(clients=clients, show=show) or 7)
+    monkeypatch.setattr(cli, "status", lambda clients, journal: seen.update(status=(clients, journal)) or 0)
+    assert cli.main(["--activate"], clients={"dynamodb": "d"}, journal=journal) == 7
+    seen["show"]()
+    assert seen["clients"] == {"dynamodb": "d"} and seen["status"] == ({"dynamodb": "d"}, journal)
+
+
+def test_the_activation_clients_try_once_and_wait_briefly():
+    made = cli.activators()
+    assert set(made) == {"sts", "route53", "lambda", "events", "ecs", "ec2", "dynamodb", "ssm"}
+    for name, c in made.items():
+        assert c.meta.config.retries.get("total_max_attempts") == 1 and c.meta.config.read_timeout <= 10 and c.meta.config.connect_timeout <= 5
