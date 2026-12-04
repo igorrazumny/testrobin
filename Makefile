@@ -180,6 +180,14 @@ hold:
 sleep:
 	bash deploy/aws/lifecycle.sh sleep $(ARGS)
 
+# REQ-594 step 6 part 4 (b), b2.2: the lifecycle owner's function, its role, its one reserved run and its schedule
+# (deploy/aws/setup-owner.sh; contract: the step 6 adapter design, sections 2 and 8). It reads first,
+# proves the role before the function exists, and LEAVES OWNERSHIP INACTIVE: the function does nothing until make owner
+# ARGS=--activate. Safe to repeat while no owner is on the item. ARGS=--status reads only; the way back: make setup-owner
+# ARGS=--remove (refused while the item holds an owner; the table, the credential and the log stay).
+setup-owner:
+	bash deploy/aws/setup-owner.sh $(ARGS)
+
 # REQ-594 phase 2 step 3: the wake function behind /_wake*, a read-only preview in dry run (deploy/aws/setup-wake.sh;
 # the wake plan). Then make setup-edge routes /_wake* to it. Safe to repeat.
 # ARGS=--status reads only; the way back: make setup-wake ARGS=--remove (the route goes first).
