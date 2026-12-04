@@ -525,6 +525,100 @@ def test_a_name_changes_late_answer_is_kept_as_the_receipt_of_the_claim_it_was_s
     assert world.late() == ([receipt] if receipt else []) and world.late() == [] and world.outstanding() == 0
 
 
+ACCEPTED = {"op": OP, "kind": "scale", "outcome": "accepted", "detail": "the service answered with the desired count 1"}
+C9 = type("Names", (), {"change_resource_record_sets": staticmethod(lambda **asked: {"ChangeInfo": {"Id": "/change/C9", "Status": "PENDING"}})})
+
+
+def test_the_worker_that_gets_a_terminal_answer_gives_its_receipt_to_the_handlers_note_first(cloud):
+    """The contract's section 6 (v .8): the worker's own thread gives the terminal receipt to the handler's note before
+    the answer is returned; the classifier, the owner's epoch and the request id are bound before the worker starts;
+    an answer that is not terminal is not noted."""
+    world, stubs = cloud
+    noted, world.request = [], "req-9"
+    world.note = lambda receipt, epoch, request: noted.append((receipt, epoch, request, threading.current_thread().name)) or True
+    stubs["ecs"].add_response("update_service", scaled(1), dict(SCALE, desiredCount=1))
+    assert world.scale(1, OP, "e7")[0] == "accepted" and noted == [(ACCEPTED, "e7", "req-9", "owner-world")] and world.behind == []
+    stubs["ecs"].add_client_error("update_service", service_error_code="ServiceNotActiveException")
+    assert world.scale(1, OP, "e7") == ("refused", "ServiceNotActiveException") and noted[1][0] == dict(ACCEPTED, outcome="refused", detail="ServiceNotActiveException")
+    stubs["ecs"].add_client_error("update_service", service_error_code="ThrottlingException")
+    assert world.scale(1, OP, "e7")[0] == "unknown" and len(noted) == 2      # not terminal: there is nothing to copy
+    world.r53 = C9()
+    assert world.names.send(BATCH, CLAIM, "e7") == ("accepted", "/change/C9") and noted[2][:3] == ({"claim": CLAIM, "outcome": "accepted", "detail": "/change/C9"}, "e7", "req-9")
+
+    def later(**asked):
+        world.request = "a later invocation's"       # what the world holds changes while the worker runs
+        return scaled(1)
+    world.ecs, world.request = type("Ecs", (), {"update_service": staticmethod(later)})(), "req-10"
+    assert world.scale(1, OP, "e8")[0] == "accepted" and noted[3][1:3] == ("e8", "req-10")      # bound before it started
+
+
+def test_a_terminal_answer_whose_copy_cannot_be_written_is_not_given_to_its_caller(cloud, monkeypatch):
+    """The answer to #607's fix design, A: the handler's note says that the copy is not written. scale() and send()
+    then raise Unlogged with the receipt, in place of the answer and past the catches that classify what a service
+    said. When the caller has gone on meanwhile, that receipt is what late() gives."""
+    world, stubs = cloud
+    world.note = lambda receipt, epoch, request: False
+    stubs["ecs"].add_response("update_service", scaled(1), dict(SCALE, desiredCount=1))
+    with pytest.raises(wmod.Unlogged) as failed:
+        world.scale(1, OP)
+    assert failed.value.receipt == ACCEPTED and world.behind == [] and world.late() == []
+    stubs["ecs"].add_client_error("update_service", service_error_code="ServiceNotActiveException")
+    with pytest.raises(wmod.Unlogged) as failed:
+        world.scale(1, OP)
+    assert failed.value.receipt["outcome"] == "refused"
+    stubs["ecs"].add_client_error("update_service", service_error_code="ThrottlingException")
+    assert world.scale(1, OP)[0] == "unknown"        # nothing terminal: nothing was to be copied, and nothing is raised
+    world.r53 = C9()
+    with pytest.raises(wmod.Unlogged) as failed:
+        world.names.send(BATCH, CLAIM)
+    assert failed.value.receipt == {"claim": CLAIM, "outcome": "accepted", "detail": "/change/C9"}
+    monkeypatch.setattr(wmod, "CHANGE_SECONDS", 0.05)
+    world.reserve, world.remaining, release = 0.0, (lambda: 0.05), threading.Event()
+    world.ecs = type("Ecs", (), {"update_service": staticmethod(lambda **asked: release.wait(5) and scaled(1))})()
+    assert world.scale(1, "op-7")[0] == "unknown" and world.alive() and world.late() == []      # the caller went on; the look only looks
+    release.set()
+    world.behind[0].thread.join(2)
+    assert not world.alive() and len(world.behind) == 1      # finished, and not taken yet: the look takes nothing
+    assert world.late() == [dict(ACCEPTED, op="op-7")] and world.late() == [] and world.behind == []
+
+
+def test_a_changing_worker_is_registered_from_before_it_runs_until_its_result_is_taken(monkeypatch):
+    """The answer to #607's fix design, C: a worker is in `behind` whatever happens between its start and its end, so
+    that the look at what still lives misses none. A result that is taken in time takes it out; a late one leaves it;
+    and a wait that is interrupted leaves it too."""
+    behind, seen, gate = [], [], threading.Event()
+    assert wmod.within(1, lambda: seen.append((len(behind), behind[0].thread is threading.current_thread())) or "x", behind) == "x"
+    assert seen == [(1, True)] and behind == []
+    with pytest.raises(ValueError):
+        wmod.within(1, lambda: int("no"), behind)
+    assert behind == []
+    with pytest.raises(wmod.Late):
+        wmod.within(0.01, lambda: gate.wait(2), behind)
+    assert len(behind) == 1 and behind[0].thread.is_alive()
+    gate.set()
+    behind[0].thread.join(2)
+    real, behind, gate = threading.Thread, [], threading.Event()
+
+    class Interrupted(real):
+        def join(self, timeout=None):
+            raise KeyboardInterrupt()
+    monkeypatch.setattr(wmod, "threading", type("Threading", (), {"Thread": Interrupted}))
+    with pytest.raises(KeyboardInterrupt):
+        wmod.within(1, lambda: gate.wait(2), behind)
+    assert len(behind) == 1 and behind[0].thread.is_alive()      # launched, and still known
+    gate.set()
+    real.join(behind[0].thread, 2)
+
+    class Unstartable(real):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+    behind = []
+    monkeypatch.setattr(wmod, "threading", type("Threading", (), {"Thread": Unstartable}))
+    with pytest.raises(RuntimeError, match="can't start"):
+        wmod.within(1, lambda: "x", behind)
+    assert behind == []                              # never started: nothing of it is behind
+
+
 def test_a_change_is_sent_only_bound_to_the_operation_journalled_for_it(cloud):
     """D1: the identity is fixed before the request. The task count takes its operation from the owner's state as the
     step last wrote it; the name takes its claim from the step's journal, for exactly the batch journalled there."""
