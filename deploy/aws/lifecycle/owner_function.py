@@ -1,5 +1,5 @@
 """REQ-594 step 6 part 4 (b), b2.1c: the function that runs the owner, its loop and its Lambda entry.
-Its contract is the step 6 adapter design, sections 5 and 6 (v .8).
+Its contract is the step 6 adapter design, sections 5 and 6 (v .9).
 
 owner.step decides; owner_store and owner_world give it its env for one step. This module only loops: it begins a step
 when the invocation's remaining time covers what a step is allowed, hands receipts in first, waits where the contract
@@ -142,7 +142,7 @@ class Function:
         self.copy()
 
     def unwritten(self, receipt, why):
-        return RuntimeError(f"A RECEIPT COULD NOT BE WRITTEN TO THE LOG ({why}) AND IS NOT IN THE STATE ITEM. This is it, whole: "
+        return RuntimeError(f"A RECEIPT COULD NOT BE WRITTEN TO THE LOG ({why}) AND IS NOT CONFIRMED RECORDED. This is it, whole: "
                             f"{json.dumps(receipt, sort_keys=True)} Hand it in with {HAND_IN}")
 
     def copy(self):
@@ -226,6 +226,9 @@ class Function:
             phase = told["phase"] = seen if seen in self.owner.PHASES else told["phase"]
             self.epoch = (env.item.state or {}).get("epoch") or self.epoch
             final = receipt is not None and got["state"] in ("recorded", "stale")
+            if got.get("released") is not None:         # a receipt the owner held itself and let go as stale: on record here, also in a
+                self.say(json.dumps({"owner_receipt_stale": got["released"], "text": got["text"], "epoch": self.epoch, "request": request}, sort_keys=True))
+                told["stale"].append(got["released"])   # runtime that never held it; it is not handed in again and not kept (section 6, point 6)
             if mine:                                    # the operator's: answered, never held by this runtime
                 told["said"] = {"state": got["state"], "text": got["text"]}
                 handed = None if final else handed

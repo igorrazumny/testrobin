@@ -389,7 +389,7 @@ def test_a_log_line_that_cannot_be_written_fails_the_invocation_with_the_whole_r
         rig.invoke()
     said = str(failed.value)
     receipt = rig.function.receipts[0]
-    assert json.dumps(receipt, sort_keys=True) in said and "COULD NOT BE WRITTEN" in said and "NOT IN THE STATE ITEM" in said and fmod.HAND_IN in said
+    assert json.dumps(receipt, sort_keys=True) in said and "COULD NOT BE WRITTEN" in said and "NOT CONFIRMED RECORDED" in said and fmod.HAND_IN in said
     assert any(isinstance(error, wmod.Unlogged) and error.receipt == receipt for error in chain(failed.value))      # what ended the step: its own kind of error
     assert receipt["outcome"] == "accepted" and stored == [] and rig.state()["open"]["outcome"] == "dispatching"      # the store was not asked with an answer that has no copy
     assert rig.function.logged == [] and [entry[0] for entry in rig.function.owed] == [receipt] and rig.cloud.counts == [0, 1] and rig.exits == []
@@ -846,6 +846,21 @@ def test_a_receipt_that_says_less_than_a_terminal_answer_gets_its_line_when_the_
     written = copies(rig, since, kind="op")
     assert len(written) == 1 and written[0]["owner_receipt"]["outcome"] == "unknown" and (written[0]["epoch"], written[0]["request"]) == ("e1", "req-3")
     assert answer["receipts"] == [written[0]["owner_receipt"]] and answer["state"] == "receipt-unsaved" and at_the_wait and set(at_the_wait) == {1}
+
+
+def test_a_receipt_the_owner_let_go_by_itself_is_put_on_record_by_a_function_that_never_held_it():
+    """The adapter's contract v .9, section 6, point 6 (the owner's trace 39): the owner dealt with its own `held` in a
+    step with no receipt handed in, and answers stale with that receipt under released. A function that started cold
+    and holds nothing writes the stale line and names the receipt in its answer; it is not handed in and not kept."""
+    rig = Rig()
+    answers = [{"state": "stale", "text": "that claim is not in the journal, and it can no longer be written", "phase": "parking", "again": True, "released": dict(NAME)},
+               {"state": "idle", "text": "nothing is wanted", "phase": "awake", "again": False}]
+    handed = scripted(rig, lambda r: answers.pop(0))
+    answer = rig.invoke()
+    assert handed == [None, None] and rig.function.receipts == [] and answer["stale"] == [NAME] and "receipts" not in answer
+    stale = [json.loads(line) for line in rig.lines if "owner_receipt_stale" in line]
+    assert len(stale) == 1 and stale[0]["owner_receipt_stale"] == NAME and "can no longer be written" in stale[0]["text"] and stale[0]["request"] == "r1"
+    assert "owner_receipt_stale" not in rig.lines[-1] and json.loads(rig.lines[-1])["owner"] == answer      # its line comes before the answer's
 
 
 def test_a_line_is_one_write_with_its_end_and_is_flushed(monkeypatch):
