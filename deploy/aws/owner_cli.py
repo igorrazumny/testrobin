@@ -29,6 +29,7 @@ is bound to one account, region, table and function.
 """
 import importlib.util
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -86,12 +87,22 @@ def hand_in(receipt, client):
     except Exception as unknown:  # noqa: BLE001 - a timeout or a broken connection: whether it ran is not known
         return 1, (f"the invocation ended without an answer ({type(unknown).__name__}): whether the function ran is NOT KNOWN; it is not invoked "
                    "again by this command; the file stays where it is; make owner ARGS=--status shows what the owner holds")
+    error = got.get("FunctionError")         # the header: known before the body is read
     try:
-        answer = json.loads(got["Payload"].read())
-    except (KeyError, ValueError, TypeError):
+        body = got["Payload"].read()
+    except KeyError:                          # an answer without a body: not final (below)
+        body = None
+    except Exception as lost:  # noqa: BLE001 - a body that does not arrive whole: the function ran, and its answer is lost
+        if error:
+            return 1, f"the function failed ({error}), and its body could not be read ({type(lost).__name__}): the receipt is not known to be handed in; the file stays where it is"
+        return 1, (f"the function was invoked and its answer did not arrive whole ({type(lost).__name__}): what the owner did with this receipt is NOT KNOWN; "
+                   "it is not invoked again by this command; the file stays where it is; make owner ARGS=--status shows what the owner holds")
+    try:
+        answer = json.loads(body)
+    except (ValueError, TypeError):
         answer = None
-    if got.get("FunctionError"):
-        return 1, f"the function failed ({got['FunctionError']}): the receipt is not known to be handed in; the file stays where it is\n{json.dumps(answer, sort_keys=True)}"
+    if error:
+        return 1, f"the function failed ({error}): the receipt is not known to be handed in; the file stays where it is\n{json.dumps(answer, sort_keys=True)}"
     handed = answer.get("handed") if isinstance(answer, dict) else None
     state = handed.get("state") if isinstance(handed, dict) else None
     shown = json.dumps(answer, sort_keys=True)
@@ -152,32 +163,96 @@ def load_origin():
     return module
 
 
+def finite(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def whole(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def text(value):
+    return isinstance(value, str) and bool(value)
+
+
 def age(at, now):
-    return f"{max(0, int(now - at))} s ago" if isinstance(at, (int, float)) and not isinstance(at, bool) else "unknown"
+    return f"{max(0, int(now - at))} s ago" if finite(at) else "unknown"
 
 
 def until(deadline, now):
-    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
-        return "unknown"
+    """The deadline against now; form_problems has admitted only a finite one."""
     left = int(deadline - now)
     return f"in {left} s" if left > 0 else f"passed {-left} s ago"
+
+
+OPTIONAL = {   # a member --status renders: its test when present, and what it is not when that fails; absent or null is its documented form
+    "cycle": (lambda v: isinstance(v, dict) and text(v.get("kind")) and (v.get("seq") is None or whole(v["seq"])) and (v.get("began") is None or finite(v["began"])),
+              "a mapping with its kind, its intent's sequence and a finite beginning"),
+    "goal": (lambda v: isinstance(v, dict) and text(v.get("kind")) and (v.get("since") is None or finite(v["since"])), "a mapping with its kind and a finite time"),
+    "wake": (lambda v: isinstance(v, dict) and whole(v.get("pending")) and whole(v.get("served")), "a mapping of whole numbers pending and served"),
+    "affected": (lambda v: isinstance(v, list) and all(text(arn) for arn in v), "a list of task ARNs"),
+    "held": (lambda v: isinstance(v, dict) and text(v.get("claim")) and text(v.get("outcome")), "a receipt of the name with its claim and its outcome"),
+    "done": (lambda v: isinstance(v, list) and all(isinstance(d, dict) and text(d.get("what")) and (d.get("at") is None or finite(d["at"])) for d in v),
+             "a list of completed entries, each with what and a finite time"),
+    "deadline": (finite, "a finite time"), "back_seen": (whole, "a whole number"), "sleep_seen": (whole, "a whole number"), "route": (text, "text"),
+    "task": (text, "text"), "definition": (text, "text"), "address": (text, "text"), "start": (text, "text"), "why": (text, "text"),
+    "gate": (lambda v: isinstance(v, dict) and set(v) == {"admission", "seq"} and v["admission"] in ("closed", "open") and whole(v["seq"]),
+             "the persisted gate: its admission, closed or open, and its whole sequence"),
+}
+
+
+def form_problems(state):
+    """Every member --status renders that is not of its form; empty when all are. A present member must be
+    of its type, and a time a finite number; formatting a value is no proof of it."""
+    wrong, op = [], state.get("open")
+    if not text(state.get("phase")):                 # a text the owner does not know is shown, with what it waits for UNREADABLE
+        wrong.append("its phase is not text")
+    if op is not None and not isinstance(op, dict):
+        wrong.append("open is neither null nor a mapping")
+    elif op is not None and op.get("kind") == "scale":
+        if not (text(op.get("id")) and op.get("count") in (0, 1) and not isinstance(op.get("count"), bool)
+                and op.get("outcome") in ("dispatching", "unknown", "accepted") and finite(op.get("at"))):
+            wrong.append("open, a change of the task count, lacks its id, its count of 0 or 1, an outcome it is kept with, or a finite time")
+    elif op is not None and op.get("kind") == "gate":
+        commands = op.get("commands")
+        if not (text(op.get("id")) and isinstance(commands, list) and commands
+                and all(isinstance(c, dict) and c.get("admission") in ("closed", "open") and whole(c.get("seq")) for c in commands)):
+            wrong.append("open, a gate operation, lacks its id or its commands with their admission and sequence")
+    elif op is not None:
+        wrong.append(f"open is of a kind the owner does not know ({op.get('kind')!r})")
+    return wrong + [f"{member} is not {what}" for member, (ok, what) in OPTIONAL.items() if state.get(member) is not None and not ok(state[member])]
+
+
+def waiting(state):
+    """(what the owner waits for, what an operator can do) in the owner's own order (owner.step): a phase it
+    does not know stops it first (None); a held receipt of the name is handed in before anything else; a change of the
+    task count with no recorded terminal answer is the barrier before every phase (I3); then the phase (section 4)."""
+    if state["phase"] not in WAITS:
+        return None
+    op = state.get("open") or {}
+    if state.get("held"):
+        return "the mover's answer for the held receipt of the name, which is handed in first at every step", NOTHING + "; the name's journal is shown below"
+    if op.get("kind") == "scale" and op.get("outcome") in ("dispatching", "unknown"):
+        how = "journalled, and it may have been sent" if op["outcome"] == "dispatching" else "sent and not answered"
+        return (f"the answer of the change of the task count to {op['count']}, which has no recorded terminal answer ({op['outcome']}: {how}): only its own "
+                "receipt settles it, and nothing opposite is sent meanwhile, the way back included",
+                "if the function's log holds that change's receipt, hand it in with make owner ARGS=\"--receipt FILE\"; no switch clears an unknown")
+    return WAITS[state["phase"]]
 
 
 def opened(op, now):
     """The open operation in words: its kind, id, outcome and age. A gate command keeps no time: none is shown for it."""
     if not op:
         return "nothing"
-    if op["kind"] == "scale":
+    if op["kind"] == "scale":                    # form_problems has admitted only these two kinds
         return f"scale {op['id']}: the task count {op['count']}, outcome {op['outcome']}, journalled {age(op.get('at'), now)}"
-    if op["kind"] == "gate":
-        last = op["commands"][-1]
-        return f"gate {op['id']}: {len(op['commands'])} command(s), the last {last['admission']} with seq {last['seq']}, not confirmed; no time is kept for it"
-    raise ValueError(f"an open operation of a kind the owner does not know: {op['kind']!r}")
+    last = op["commands"][-1]
+    return f"gate {op['id']}: {len(op['commands'])} command(s), the last {last['admission']} with seq {last['seq']}, not confirmed; no time is kept for it"
 
 
 def described(state, version, jversion, now):
-    """The owner's state for a person (section 7): its lines, and whether its phase is one the owner knows. Raises for
-    a state of another form, which is then said as unreadable and never shown in part."""
+    """The owner's state for a person (section 7), once form_problems has found none: its lines, and whether its phase
+    is one the owner knows (an unknown one is shown, with what it waits for said as UNREADABLE)."""
     op, goal, wake, cycle, held = (state.get(key) or {} for key in ("open", "goal", "wake", "cycle", "held"))
     lines = [f"ownership:   ACTIVE: epoch {state['epoch']}, phase {state['phase']}, owner_version {version}, journal version {jversion}"]
     if cycle:
@@ -186,7 +261,9 @@ def described(state, version, jversion, now):
     else:
         lines.append("cycle:       none")
     lines.append(f"bound:       task {state.get('task')}, definition {state.get('definition')}, address {state.get('address')}, start {state.get('start')}")
-    lines.append(f"gate:        {state.get('gate')} (the owner's persisted observation, not a current reading)")
+    gate = state.get("gate")
+    lines.append(f"gate:        {gate['admission']} at seq {gate['seq']}" if gate else "gate:        none confirmed yet")
+    lines[-1] += " (the owner's persisted observation, not a current reading)"
     lines.append(f"open:        {opened(op, now)}")
     if state.get("affected"):
         stop = op if (op.get("kind"), op.get("count")) == ("scale", 0) else {}
@@ -200,7 +277,7 @@ def described(state, version, jversion, now):
     lines.extend(f"done:        {entry['what']} ({age(entry.get('at'), now)})" for entry in (state.get("done") or [])[-3:])
     if state.get("why"):
         lines.append(f"why:         {state['why']}")
-    waits = WAITS.get(state["phase"])
+    waits = waiting(state)
     if waits is None:
         return lines + [f"waits for:   UNREADABLE: the phase {state['phase']!r} is none the owner knows"], False
     return lines + [f"waits for:   {waits[0]}", f"operator:    {waits[1]}"], True
@@ -221,10 +298,14 @@ def status(clients, journal=journal_view, now=None):
         if state is None:
             say("ownership:   INACTIVE (no owner on the item)")
         else:
-            try:
-                lines, known = described(state, version, jversion, now)
-            except (AttributeError, TypeError, ValueError, KeyError, IndexError) as bad:
-                lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
+            problems = form_problems(state)
+            if problems:                               # not rendered at all: a malformed member is never shown as a value
+                lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form: {'; '.join(problems)}"], False
+            else:
+                try:
+                    lines, known = described(state, version, jversion, now)
+                except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError) as bad:      # a form the check does not know
+                    lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
             say("\n".join(lines))
             failed = not known
     try:
@@ -242,7 +323,8 @@ def status(clients, journal=journal_view, now=None):
         failed = True
     try:
         attempts = EPOCHS.read_text().splitlines() if EPOCHS.exists() else []
-        say(f"activation attempts recorded: {len(attempts)}" + (f"; the last: {attempts[-1]}" if attempts else ""))
+        say(f"activation attempts in this machine's local record (unfiltered, not attributed to an account or function): {len(attempts)}"
+            + (f"; the last: {attempts[-1]}" if attempts else ""))
     except OSError as unread:
         say(f"activation attempts: UNREADABLE ({type(unread).__name__})")
         failed = True
