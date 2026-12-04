@@ -158,6 +158,7 @@ def test_download_refuses_an_address_that_is_not_https():
     ({"LoggingConfig": {"LogFormat": "Text", "LogGroup": "/elsewhere"}}, "its log"),
     ({"Layers": [{"Arn": f"arn:aws:lambda:us-east-2:{ACCOUNT}:layer:x:1", "CodeSize": 10}]}, "layers"),
     ({"VpcConfig": {"SubnetIds": ["subnet-1"], "SecurityGroupIds": [], "VpcId": "vpc-1"}}, "VPC"),
+    ({"VpcConfig": {"SubnetIds": [], "SecurityGroupIds": [], "VpcId": "", "Ipv6AllowedForDualStack": True}}, "VPC"),
 ])
 def test_a_function_configured_otherwise_than_make_setup_owner_leaves_it_is_refused(more, said):
     with pytest.raises(cli.Refused, match=said):
