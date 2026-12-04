@@ -130,6 +130,7 @@ elif cmd == "lambda create-function":
     if state["tries"] <= int(E("FAKE_ASSUME_FAILS", "0")):
         gone("InvalidParameterValueException", "The role defined for the function cannot be assumed by Lambda.")
     copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
+    state["config"] = {"LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}}      # what Lambda itself gives a new function: its own log, in text form, and no layer
     state["function"] = True; function(code=True, settings=True)
 elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip"); state["function"] = True; function(code=True)
 elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json"); function(settings=True)
@@ -398,17 +399,26 @@ def test_asynchronous_settings_that_do_not_read_back_stop_before_the_schedule(fa
     assert r.returncode == 1 and said in r.stderr and "events put-rule" not in names(calls(fake))
 
 
-@pytest.mark.parametrize("env, said", [({"FAKE_PERMISSION_DENIED": "1"}, "the schedule may not invoke the function"), ({"FAKE_TARGETS_FAILED": "1"}, "target was refused"),
-                                       ({"FAKE_INVOKE_ERROR": "Unhandled"}, "first run failed (Unhandled)"), ({"FAKE_ANSWER": '{"state": "progress"}'}, 'answered "progress"'),
-                                       ({"FAKE_ANSWER": "[]"}, "it must answer inactive"), ({"FAKE_LOG_DENIED": "1"}, "log could not be made")])
-def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inactive_fails(fake, env, said):
-    """The permission's refusal holds the words "ResourceConflictException" in its text: only the code at its place counts."""
+NOT_ENABLED = "which this run has not enabled"                                    # every stop between a rule's existence and its enabling says so
+TICKING = "is ENABLED and invokes the function every minute; ownership is INACTIVE"      # and every stop after it
+
+
+@pytest.mark.parametrize("env, said, words", [
+    ({"FAKE_PERMISSION_DENIED": "1"}, "the schedule may not invoke the function", NOT_ENABLED), ({"FAKE_TARGETS_FAILED": "1"}, "target was refused (1 failed)", NOT_ENABLED),
+    ({"FAKE_READ_FAIL": "events put-targets"}, "the schedule's target could not be put", NOT_ENABLED), ({"FAKE_INVOKE_ERROR": "Unhandled"}, "first run failed (Unhandled)", TICKING),
+    ({"FAKE_ANSWER": '{"state": "progress"}'}, 'answered "progress"', TICKING), ({"FAKE_ANSWER": "[]"}, "it must answer inactive", TICKING),
+    ({"FAKE_ANSWER": "{"}, "the function's answer did not read as one", TICKING),
+    ({"FAKE_READ_FAIL": "lambda invoke"}, "the function could not be invoked", TICKING), ({"FAKE_LOG_DENIED": "1"}, "log could not be made", "")])
+def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inactive_fails(fake, env, said, words):
+    """The permission's refusal holds the words "ResourceConflictException" in its text: only the code at its place counts.
+    And a stop says what exists by then: a rule this run has not enabled, or a schedule that is enabled and ticking."""
     r = run(fake, **env)
-    assert r.returncode == 1 and said in r.stderr, r.stderr
+    assert r.returncode == 1 and said in r.stderr and words in r.stderr, r.stderr
 
 
+LOGS = {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}      # a function's own log, as Lambda gives it by default
 OLD = {"Architectures": ["x86_64"], "Runtime": "python3.12", "Handler": "old.handler", "Role": "arn:aws:iam::123456789012:role/other", "Timeout": 30, "MemorySize": 128,
-       "Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}, "CodeSha256": "b2xk"}
+       "Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}, "CodeSha256": "b2xk", "LoggingConfig": LOGS}
 SET = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_SERVICE_ARN": SERVICE, "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/CONTROL_SECRET",
        "ORIGIN_ZONE_ID": ZONE, "ORIGIN_NAME": "origin.app.testrobin.ai.", "HANDOVER_MARK_PARAM": "/testrobin/origin/handed-over"}      # the environment the setup gives the function
 
@@ -431,7 +441,11 @@ def test_a_function_that_is_there_is_brought_to_the_whole_configuration_and_read
                                          ({"Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}}, "its environment is not the one just set"),
                                          ({"Environment": {"Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"),
                                          ({"Environment": {"Variables": SET, "Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"),
-                                         ({"Environment": None}, "its environment is not the one just set"), ({"FunctionArn": None}, "no ARN")])
+                                         ({"Environment": None}, "its environment is not the one just set"), ({"FunctionArn": None}, "no ARN"),
+                                         ({"Layers": [{"Arn": "arn:aws:lambda:us-east-2:123456789012:layer:other:1", "CodeSize": 1}]}, "it has layers"),
+                                         ({"LoggingConfig": dict(LOGS, LogGroup="/aws/lambda/other")}, "its log is not its own log group in text form"),
+                                         ({"LoggingConfig": dict(LOGS, LogFormat="JSON")}, "its log is not its own log group in text form"),
+                                         ({"LoggingConfig": None}, "its log is not its own log group in text form")])
 def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_and_no_schedule(fake, reads, said):
     r = run(fake, FAKE_FUNCTION_READS=json.dumps(reads))
     made = names(calls(fake))
@@ -465,7 +479,7 @@ def test_a_permission_that_is_there_already_is_read_and_anything_but_the_one_sta
     statement can let somebody else in. The conflict is only a reason to read; the rule is not enabled and gets no target."""
     r = run(fake, **env)
     made = names(calls(fake))
-    assert r.returncode == 1 and said in r.stderr and "this run enabled no schedule and put no target" in r.stderr, r.stderr
+    assert r.returncode == 1 and said in r.stderr and "this run enabled no schedule and put no target" in r.stderr and NOT_ENABLED in r.stderr, r.stderr
     assert not {"events put-targets", "events enable-rule", "lambda invoke"} & set(made) and json.loads((fake / "state.json").read_text())["rule"]["State"] == "DISABLED"
 
 
@@ -506,12 +520,12 @@ def test_a_target_that_does_not_read_back_alone_after_it_was_put_leaves_the_rule
     is enabled only when the list of its targets reads back as this function alone."""
     r = run(fake, FAKE_TARGETS_AFTER=json.dumps(after))
     made = names(calls(fake))
-    assert r.returncode == 1 and "one target does not read back as this function; this run enabled no schedule" in r.stderr, r.stderr
+    assert r.returncode == 1 and "one target does not read back as this function; this run enabled no schedule" in r.stderr and NOT_ENABLED in r.stderr, r.stderr
     assert "events put-targets" in made and not {"events enable-rule", "lambda invoke"} & set(made) and json.loads((fake / "state.json").read_text())["rule"]["State"] == "DISABLED"
 
 
-@pytest.mark.parametrize("env, said", [({"FAKE_READ_FAIL": "events enable-rule"}, "the schedule could not be enabled"),
-                                       ({"FAKE_RULE_STAYS": "1"}, "the schedule does not read back enabled with its one target")])
+@pytest.mark.parametrize("env, said", [({"FAKE_READ_FAIL": "events enable-rule"}, "the call to enable the schedule failed, and whether it applied is not known: --status shows the rule's state"),
+                                       ({"FAKE_RULE_STAYS": "1"}, "the schedule does not read back enabled with its one target after this run asked for it: --status shows what it is; ownership is INACTIVE")])
 def test_a_rule_that_cannot_be_enabled_or_does_not_read_back_enabled_fails_the_setup_before_its_one_run(fake, env, said):
     r = run(fake, **env)
     assert r.returncode == 1 and said in r.stderr and "lambda invoke" not in names(calls(fake)), r.stderr

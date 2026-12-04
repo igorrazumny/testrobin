@@ -361,8 +361,9 @@ else
   echo "created"
 fi
 # ONE read-back, of a function this run made and of one it updated alike: everything section 2 says of it, the code
-# included, as the SHA-256 of the very package that was sent (base64, as Lambda gives it). Nothing is reserved or
-# scheduled for a function that does not read back so.
+# included, as the SHA-256 of the very package that was sent (base64, as Lambda gives it), and two things this command
+# never sets and a function that is there can carry: a layer, and a log that goes elsewhere or filters its lines.
+# Nothing is reserved or scheduled for a function that does not read back so.
 CODE=$(python3 -I -c 'import base64, hashlib, sys
 print(base64.b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode())' "$WORK/owner.zip") || die "the package's hash could not be made"
 aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output json > "$WORK/function.json" \
@@ -375,11 +376,16 @@ wrong = [f"{key} reads {got.get(key)!r}, not {value!r}" for key, value in want.i
 environment = got.get("Environment")
 if not isinstance(environment, dict) or environment.get("Error") is not None or environment.get("Variables") != env:
     wrong.append("its environment is not the one just set, or has an error")
+if got.get("Layers"):                       # code beside the package, which this command did not put
+    wrong.append("it has layers: " + json.dumps(got["Layers"], sort_keys=True))
+log = got.get("LoggingConfig")              # where its lines go: the recovery copies of a receipt are lines of this log
+if not isinstance(log, dict) or (log.get("LogFormat"), log.get("LogGroup")) != ("Text", sys.argv[5]):
+    wrong.append("its log is not its own log group in text form: " + json.dumps(log, sort_keys=True))
 if wrong or not isinstance(got.get("FunctionArn"), str) or not got["FunctionArn"]:
     sys.exit("the function as read back: " + ("; ".join(wrong) or "no ARN"))
-print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE") \
+print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE" "$LOG_GROUP") \
   || die "the function does not read back as it was set; this run made no reservation and no schedule"
-echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment and the package just built"
+echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment, the package just built, no layer, and its own log in text form"
 
 EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule and enabled none (a reservation or a schedule of an earlier run can be there: --status shows them); ownership is INACTIVE"
 echo "### one run at a time, reserved ###"
@@ -444,17 +450,19 @@ else   # made DISABLED: it is enabled last, when its permission and its target a
     --description "TestRobin lifecycle owner (REQ-594)" --region "$REGION" >/dev/null || die "the schedule could not be made; ${EXISTS}"
   echo "made, disabled until its permission and its target are verified"
 fi
+# From here on a rule exists: one this run made, disabled, or one it found. Every stop until it is enabled says so.
+RULE_IS="what exists now: the role and the function ${NAME}, reserved, and the schedule ${NAME}, which this run has not enabled (if it reads ENABLED, an earlier run enabled it: --status shows it); ownership is INACTIVE"
 if ! aws lambda add-permission --function-name "$NAME" --statement-id "${NAME}-schedule" \
     --action lambda:InvokeFunction --principal events.amazonaws.com --source-arn "$RULE_ARN" \
     --region "$REGION" >/dev/null 2>"$WORK/permission.err"; then
   error_code_is "$WORK/permission.err" ResourceConflictException AddPermission \
-    || { cat "$WORK/permission.err" >&2; die "the schedule may not invoke the function"; }
+    || { cat "$WORK/permission.err" >&2; die "the schedule may not invoke the function; ${RULE_IS}"; }
 fi
 # "It is there already" is only a reason to read. The function's policy, parsed, must be exactly ONE statement: this
 # rule, as the events service, invoking this function. A statement of that id for another rule, another statement, a
 # policy that cannot be read or does not parse: the rule is not enabled by this run and no target is put.
 aws lambda get-policy --function-name "$NAME" --region "$REGION" --output json > "$WORK/granted.json" \
-  || die "the function's policy could not be read, so its permission is not known; this run enabled no schedule and put no target"
+  || die "the function's policy could not be read, so its permission is not known; this run enabled no schedule and put no target; ${RULE_IS}"
 python3 -I -c 'import json, sys
 try:
     policy = json.loads(json.load(open(sys.argv[1]))["Policy"])
@@ -465,22 +473,25 @@ want = {"Sid": sys.argv[2], "Effect": "Allow", "Principal": {"Service": "events.
         "Resource": sys.argv[3], "Condition": {"ArnLike": {"AWS:SourceArn": sys.argv[4]}}}
 if statements != [want]:
     sys.exit("the function\x27s policy holds: " + json.dumps(statements, sort_keys=True))' "$WORK/granted.json" "${NAME}-schedule" "$FUNCTION_ARN" "$RULE_ARN" \
-  || die "the function's policy is not exactly the one permission of its schedule; this run enabled no schedule and put no target"
+  || die "the function's policy is not exactly the one permission of its schedule; this run enabled no schedule and put no target; ${RULE_IS}"
 FAILED=$(aws events put-targets --rule "$NAME" --targets "Id=1,Arn=${FUNCTION_ARN}" --region "$REGION" \
-  --query FailedEntryCount --output text)
-[ "$FAILED" = "0" ] || die "the schedule's target was refused (${FAILED} failed)"
-scheduled any ours || die "the schedule's one target does not read back as this function; this run enabled no schedule"
-aws events enable-rule --name "$NAME" --region "$REGION" || die "the schedule could not be enabled"
-scheduled ENABLED ours || die "the schedule does not read back enabled with its one target"
+  --query FailedEntryCount --output text) || die "the schedule's target could not be put; ${RULE_IS}"
+[ "$FAILED" = "0" ] || die "the schedule's target was refused (${FAILED} failed); ${RULE_IS}"
+scheduled any ours || die "the schedule's one target does not read back as this function; this run enabled no schedule; ${RULE_IS}"
+aws events enable-rule --name "$NAME" --region "$REGION" \
+  || die "the call to enable the schedule failed, and whether it applied is not known: --status shows the rule's state; the role and the function ${NAME}, reserved, exist; ownership is INACTIVE"
+scheduled ENABLED ours || die "the schedule does not read back enabled with its one target after this run asked for it: --status shows what it is; ownership is INACTIVE"
 echo "enabled, with its one target and its one permission, each read back"
 
 echo "### one run, checked ###"
+# From here on the schedule is enabled: a stop says so, and that the function, with no owner on the item, must do nothing.
+ENABLED_IS="the schedule ${NAME} is ENABLED and invokes the function every minute; ownership is INACTIVE (no owner is on the item), so it must do nothing: read its log"
 ERROR=$(aws lambda invoke --function-name "$NAME" --payload '{}' --cli-binary-format raw-in-base64-out \
-  "$WORK/out.json" --region "$REGION" --query FunctionError --output text) || die "the function could not be invoked"
-[ "$ERROR" = "None" ] || { cat "$WORK/out.json" >&2; die "the function's first run failed (${ERROR})"; }
+  "$WORK/out.json" --region "$REGION" --query FunctionError --output text) || die "the function could not be invoked; ${ENABLED_IS}"
+[ "$ERROR" = "None" ] || { cat "$WORK/out.json" >&2; die "the function's first run failed (${ERROR}); ${ENABLED_IS}"; }
 SAID=$(python3 -I -c 'import json, sys
 answer = json.load(open(sys.argv[1]))
-print(answer.get("state") if isinstance(answer, dict) else None)' "$WORK/out.json") || die "the function's answer did not read as one"
-[ "$SAID" = inactive ] || die "the function answered \"${SAID}\" while the item holds no owner: it must answer inactive and do nothing"
+print(answer.get("state") if isinstance(answer, dict) else None)' "$WORK/out.json") || die "the function's answer did not read as one; ${ENABLED_IS}"
+[ "$SAID" = inactive ] || die "the function answered \"${SAID}\" while the item holds no owner: it must answer inactive and do nothing; ${ENABLED_IS}"
 echo "it answers: inactive"
 echo "Ownership is INACTIVE: the function runs every minute and does nothing. Next, each with approval: the deploy with admission closed at start, make origin ARGS=--live for the new task, then make owner ARGS=--activate."
