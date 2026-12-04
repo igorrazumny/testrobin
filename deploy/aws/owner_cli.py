@@ -179,6 +179,9 @@ OPTIONAL = {   # a member --status renders: its test when present, and what it i
     "done": (lambda v: isinstance(v, list) and all(isinstance(d, dict) and text(d.get("what")) and (d.get("at") is None or finite(d["at"])) for d in v),
              "a list of completed entries, each with what and a finite time"),
     "deadline": (finite, "a finite time"), "back_seen": (whole, "a whole number"), "sleep_seen": (whole, "a whole number"), "route": (text, "text"),
+    "task": (text, "text"), "definition": (text, "text"), "address": (text, "text"), "start": (text, "text"), "why": (text, "text"),
+    "gate": (lambda v: isinstance(v, dict) and set(v) == {"admission", "seq"} and v["admission"] in ("closed", "open") and whole(v["seq"]),
+             "the persisted gate: its admission, closed or open, and its whole sequence"),
 }
 
 
@@ -186,11 +189,14 @@ def form_problems(state):
     """Every member --status renders that is not of its form; empty when all are. A present member must be
     of its type, and a time a finite number; formatting a value is no proof of it."""
     wrong, op = [], state.get("open")
+    if not text(state.get("phase")):                 # a text the owner does not know is shown, with what it waits for UNREADABLE
+        wrong.append("its phase is not text")
     if op is not None and not isinstance(op, dict):
         wrong.append("open is neither null nor a mapping")
     elif op is not None and op.get("kind") == "scale":
-        if not (text(op.get("id")) and op.get("count") in (0, 1) and not isinstance(op.get("count"), bool) and text(op.get("outcome")) and finite(op.get("at"))):
-            wrong.append("open, a change of the task count, lacks its id, its count, its outcome or a finite time")
+        if not (text(op.get("id")) and op.get("count") in (0, 1) and not isinstance(op.get("count"), bool)
+                and op.get("outcome") in ("dispatching", "unknown", "accepted") and finite(op.get("at"))):
+            wrong.append("open, a change of the task count, lacks its id, its count of 0 or 1, an outcome it is kept with, or a finite time")
     elif op is not None and op.get("kind") == "gate":
         commands = op.get("commands")
         if not (text(op.get("id")) and isinstance(commands, list) and commands
@@ -239,7 +245,9 @@ def described(state, version, jversion, now):
     else:
         lines.append("cycle:       none")
     lines.append(f"bound:       task {state.get('task')}, definition {state.get('definition')}, address {state.get('address')}, start {state.get('start')}")
-    lines.append(f"gate:        {state.get('gate')} (the owner's persisted observation, not a current reading)")
+    gate = state.get("gate")
+    lines.append(f"gate:        {gate['admission']} at seq {gate['seq']}" if gate else "gate:        none confirmed yet")
+    lines[-1] += " (the owner's persisted observation, not a current reading)"
     lines.append(f"open:        {opened(op, now)}")
     if state.get("affected"):
         stop = op if (op.get("kind"), op.get("count")) == ("scale", 0) else {}

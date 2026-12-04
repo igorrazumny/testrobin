@@ -135,7 +135,7 @@ def test_other_arguments_and_modes_not_built_send_nothing(capsys, argv):
 APP = {"pk": {"S": "app"}}
 INTENT = {"pk": {"S": "intent#live"}}
 STATE = {"epoch": "e" * 32, "phase": "proving", "route": "alb", "task": "arn:t", "definition": "arn:d", "address": "10.0.0.1",
-         "gate": {"state": "closed", "seq": 4}, "wake": {"pending": 2, "served": 0}, "back_seen": 7, "sleep_seen": 7,
+         "gate": {"admission": "closed", "seq": 4}, "wake": {"pending": 2, "served": 0}, "back_seen": 7, "sleep_seen": 7,
          "goal": {"kind": "wake", "since": 1000}, "done": [{"what": "started", "at": 1500}]}
 JOURNAL = {"handover": {"id": "a" * 32}, "owner": "a" * 32, "active": {"epoch": "e" * 32, "at": 900}}
 
@@ -263,17 +263,18 @@ def test_status_names_a_held_receipt_of_the_name(capsys, record):
     assert f"held:        the mover's receipt for claim {'c' * 32}, outcome unanswered; it is handed in first at the next step" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("phase", ["dozing", 7, None])
+@pytest.mark.parametrize("phase", ["dozing", "Awake"])
 def test_a_phase_the_owner_does_not_know_is_shown_with_what_it_waits_for_unreadable(capsys, record, phase):
     assert cli.status(readers_for(typed(dict(STATE, phase=phase), JOURNAL)), journal=lambda: [], now=2000) == 1
     out = capsys.readouterr().out
     assert "bound:       task arn:t" in out and f"waits for:   UNREADABLE: the phase {phase!r} is none the owner knows" in out
 
 
-def test_a_phase_of_a_form_no_check_names_is_still_said_unreadable_never_a_crash(capsys, record):
-    assert cli.status(readers_for(typed(dict(STATE, phase=[1]), JOURNAL)), journal=lambda: [], now=2000) == 1
-    out = capsys.readouterr().out
-    assert "ownership:   ACTIVE, and the owner's state is UNREADABLE in its form (TypeError" in out and "reservation: 1" in out
+@pytest.mark.parametrize("more", [{"held": {"claim": "c" * 32, "outcome": "unanswered"}},
+                                  {"open": {"id": "op", "kind": "scale", "count": 1, "outcome": "dispatching", "at": 1500}}])
+def test_an_unknown_phase_is_unreadable_also_when_a_held_receipt_or_a_barrier_would_say_more(capsys, record, more):
+    assert cli.status(readers_for(typed(dict(STATE, phase="dozing", **more), JOURNAL)), journal=lambda: [], now=2000) == 1
+    assert "waits for:   UNREADABLE: the phase 'dozing' is none the owner knows" in capsys.readouterr().out
 
 
 def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_receipt(capsys, record):
@@ -291,7 +292,13 @@ def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_rec
                                   {"open": {"id": "g", "kind": "gate", "commands": [{"admission": "half", "seq": 3}]}},
                                   {"cycle": {"kind": "sleep", "began": float("inf")}}, {"goal": {"kind": "wake", "since": "x"}},
                                   {"wake": {"pending": 1, "served": -1}}, {"held": {"outcome": "unanswered"}}, {"done": [{"what": "started", "at": "x"}]},
-                                  {"back_seen": "7"}, {"sleep_seen": -1}, {"route": 5}])
+                                  {"back_seen": "7"}, {"sleep_seen": -1}, {"route": 5},
+                                  # the precisions of its design answer (20:35Z): the phase, the bound fields, why, the gate, the persisted outcomes
+                                  {"phase": 7}, {"phase": None}, {"phase": [1]}, {"phase": ""}, {"task": 5}, {"definition": ["d"]}, {"address": ""}, {"start": False},
+                                  {"why": 0}, {"gate": {"state": "closed", "seq": 4}}, {"gate": {"admission": "shut", "seq": 4}}, {"gate": {"admission": "open", "seq": True}},
+                                  {"gate": []}, {"route": ""}, {"open": {"id": "op", "kind": "scale", "count": 0, "outcome": "refused", "at": 1}},
+                                  {"open": {"id": "", "kind": "scale", "count": 0, "outcome": "accepted", "at": 1}}, {"wake": 0}, {"cycle": False}, {"done": ""},
+                                  {"affected": {}}, {"held": False}, {"back_seen": True}, {"open": {"id": "g", "kind": "gate", "commands": [{"admission": "open", "seq": False}]}}])
 def test_status_says_an_owner_state_of_another_form_as_unreadable_never_in_part(capsys, record, more):
     assert cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: [], now=2000) == 1
     out = capsys.readouterr().out
