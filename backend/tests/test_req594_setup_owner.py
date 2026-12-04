@@ -112,7 +112,7 @@ elif cmd == "lambda get-function-configuration":
     print(f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-owner" if "FunctionArn" in arg("--query") else "Active")
 elif cmd == "lambda get-function-concurrency":
     if not state.get("function"): gone("ResourceNotFoundException")
-    print(E("FAKE_RESERVED_READS") if state.get("reserved") and E("FAKE_RESERVED_READS") else state.get("reserved", "None"))
+    print(E("FAKE_RESERVED_READS") if state.get("reserved") and E("FAKE_RESERVED_READS") else state.get("reserved", E("FAKE_RESERVED_NOW", "None")))
 elif cmd == "lambda get-account-settings":
     assert arg("--query") == "AccountLimit.UnreservedConcurrentExecutions", a
     print(E("FAKE_UNRESERVED", "1000"))
@@ -273,7 +273,9 @@ def test_a_policy_that_reads_back_different_and_a_simulator_that_proves_nothing_
 @pytest.mark.parametrize("env, said, put", [
     ({"FAKE_UNRESERVED": "100"}, "the account has 100 unreserved and must keep 100", False), ({"FAKE_UNRESERVED": "None"}, "did not read as a number", False),
     ({"FAKE_READ_FAIL": "lambda get-account-settings"}, "unreserved concurrency could not be read", False), ({"FAKE_NO_CONCURRENCY": "1"}, "was refused", True),
-    ({"FAKE_RESERVED_READS": "2"}, "reads 2, not 1", True), ({"FAKE_READ_FAIL": "lambda get-function-concurrency"}, "reservation could not be read", False)])
+    ({"FAKE_RESERVED_READS": "2"}, "reads 2, not 1", True), ({"FAKE_READ_FAIL": "lambda get-function-concurrency"}, "reservation could not be read", False),
+    ({"FAKE_RESERVED_NOW": "two"}, "neither none nor a whole number", False), ({"FAKE_RESERVED_NOW": "-1"}, "neither none nor a whole number", False),
+    ({"FAKE_RESERVED_NOW": "2", "FAKE_UNRESERVED": "98"}, "the account has 98 unreserved and must keep 100 (the function has 2 reserved now)", False)])
 def test_a_function_that_is_not_reserved_gets_no_schedule_and_the_words_say_what_exists(fake, env, said, put):
     r = run(fake, **env)
     made = names(calls(fake))
@@ -284,6 +286,13 @@ def test_a_function_that_is_not_reserved_gets_no_schedule_and_the_words_say_what
 def test_the_last_unreserved_run_the_account_may_give_is_taken(fake):
     r = run(fake, FAKE_UNRESERVED="101")
     assert r.returncode == 0 and "reserved: 1" in r.stdout
+
+
+def test_a_larger_reservation_of_the_function_is_reduced_to_one_and_counted_as_what_comes_back(fake):
+    """With 2 reserved and 100 unreserved, reserving 1 gives one back and leaves 101."""
+    r = run(fake, FAKE_RESERVED_NOW="2", FAKE_UNRESERVED="100")
+    assert r.returncode == 0 and "reserved: 1" in r.stdout and "lambda put-function-concurrency" in names(calls(fake))
+    assert run(fake, FAKE_RESERVED_NOW="2", FAKE_UNRESERVED="99").returncode == 0      # reserved already: it reads 1, and nothing is asked of the account
 
 
 @pytest.mark.parametrize("env, said", [({"FAKE_ASYNC": "2\t21600"}, "read 2 21600, not 0 retries and 60 s"), ({"FAKE_READ_FAIL": "lambda get-function-event-invoke-config"}, "could not be read back")])

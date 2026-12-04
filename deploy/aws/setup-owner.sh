@@ -332,11 +332,17 @@ EXISTS="what exists now: the role and the function ${NAME}; this run made no sch
 echo "### one run at a time, reserved ###"
 RESERVED=$(reserved) || die "the function's reservation could not be read; ${EXISTS}"
 if [ "$RESERVED" != 1 ]; then
+  # What the account keeps is counted after the REPLACEMENT: what the function has reserved now comes back to it.
+  NOW=0
+  if [ "$RESERVED" != None ]; then
+    [[ "$RESERVED" =~ ^[0-9]+$ ]] || die "the function's reservation reads ${RESERVED}, neither none nor a whole number; ${EXISTS}"
+    NOW=$RESERVED
+  fi
   UNRESERVED=$(aws lambda get-account-settings --region "$REGION" \
     --query AccountLimit.UnreservedConcurrentExecutions --output text) || die "the account's unreserved concurrency could not be read; ${EXISTS}"
   [[ "$UNRESERVED" =~ ^[0-9]+$ ]] || die "the account's unreserved concurrency did not read as a number (${UNRESERVED}); ${EXISTS}"
-  [ $((UNRESERVED - 1)) -ge "$KEEP_UNRESERVED" ] \
-    || die "one run at a time cannot be reserved: the account has ${UNRESERVED} unreserved and must keep ${KEEP_UNRESERVED}; ${EXISTS}"
+  [ $((UNRESERVED + NOW - 1)) -ge "$KEEP_UNRESERVED" ] \
+    || die "one run at a time cannot be reserved: the account has ${UNRESERVED} unreserved and must keep ${KEEP_UNRESERVED} (the function has ${NOW} reserved now); ${EXISTS}"
   aws lambda put-function-concurrency --function-name "$NAME" --reserved-concurrent-executions 1 \
     --region "$REGION" >/dev/null 2>"$WORK/reserve.err" \
     || { cat "$WORK/reserve.err" >&2; die "the reservation of one run at a time was refused; ${EXISTS}"; }
