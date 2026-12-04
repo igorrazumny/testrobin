@@ -270,6 +270,12 @@ def test_a_phase_the_owner_does_not_know_is_shown_with_what_it_waits_for_unreada
     assert "bound:       task arn:t" in out and f"waits for:   UNREADABLE: the phase {phase!r} is none the owner knows" in out
 
 
+def test_a_phase_of_a_form_no_check_names_is_still_said_unreadable_never_a_crash(capsys, record):
+    assert cli.status(readers_for(typed(dict(STATE, phase=[1]), JOURNAL)), journal=lambda: [], now=2000) == 1
+    out = capsys.readouterr().out
+    assert "ownership:   ACTIVE, and the owner's state is UNREADABLE in its form (TypeError" in out and "reservation: 1" in out
+
+
 def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_receipt(capsys, record):
     assert cli.status(readers_for(typed(dict(STATE, phase="unresolved"), JOURNAL)), journal=lambda: [], now=2000) == 0
     assert "operator:    hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"" in capsys.readouterr().out

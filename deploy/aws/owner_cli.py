@@ -164,8 +164,7 @@ def age(at, now):
 
 
 def until(deadline, now):
-    if not finite(deadline):
-        return "unknown"
+    """The deadline against now; form_problems has admitted only a finite one."""
     left = int(deadline - now)
     return f"in {left} s" if left > 0 else f"passed {-left} s ago"
 
