@@ -414,6 +414,18 @@ def test_a_claim_whose_write_is_delivered_late_is_never_left_open_without_its_re
         assert [bool(got.get("released")) for got in said if got["state"] == "stale"] == [False, True]      # the caller's copy first, then the one the owner held
 
 
+def test_the_note_of_each_change_carries_the_owners_epoch_as_its_step_read_it():
+    """The adapter's contract, section 6 (v .8): the worker of a change gives its terminal receipt to the handler's
+    note with the owner's epoch as THAT step read it and the invocation's request id, for the name's change (the
+    park) and for the task count (the stop) alike."""
+    cloud, world = living()
+    noted, world.request = [], "req-1"
+    world.note = lambda receipt, epoch, request: noted.append((sorted(receipt), receipt["outcome"], epoch, request)) or True
+    cloud.intent = {"seq": 1, "op": base.op("sleep", seq=1, at=NOW)}
+    steps(cloud, world, lambda s: s["phase"] == "asleep")
+    assert noted == [(["claim", "detail", "outcome"], "accepted", "e1", "req-1"), (["detail", "kind", "op", "outcome"], "accepted", "e1", "req-1")]
+
+
 def test_a_snapshot_refused_once_stops_that_step_alone_and_sends_nothing(cloud_asleep):
     """Trace 15's part in the world: while a task starts, the service counts a running task that no task read shows."""
     cloud, world = cloud_asleep
