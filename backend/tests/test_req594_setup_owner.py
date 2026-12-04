@@ -57,6 +57,17 @@ def denied():   # a refusal whose text holds every word a careless reader takes 
     gone("AccessDeniedException", "User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource "
          "ResourceNotFoundException-ParameterNotFound-ResourceConflictException-ResourceAlreadyExistsException")
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+def function(code=False, settings=False):   # the function keeps what the calls GAVE it: nothing reads as set that no call set
+    import base64, hashlib
+    f = state.setdefault("config", json.loads(E("FAKE_FUNCTION_NOW", "{}")))
+    if code:
+        f["CodeSha256"] = base64.b64encode(hashlib.sha256(open(arg("--zip-file")[len("fileb://"):], "rb").read()).digest()).decode()
+        if arg("--architectures"): f["Architectures"] = [arg("--architectures")]
+    if settings:
+        f.update(Runtime=arg("--runtime"), Handler=arg("--handler"), Role=arg("--role"), Timeout=int(arg("--timeout")), MemorySize=int(arg("--memory-size")),
+                 Environment=json.load(open(arg("--environment")[len("file://"):])))
+    f.update(State="Active", LastUpdateStatus="Successful", FunctionArn=f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-owner")
+    save()
 if cmd in E("FAKE_READ_FAIL", "").split(","): denied()
 if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "route53 list-hosted-zones":
@@ -98,18 +109,19 @@ elif cmd == "logs create-log-group":
     if state.get("log"): gone("ResourceAlreadyExistsException")
     state["log"] = True; save()
 elif cmd == "lambda get-function":
-    if not state.get("function"): gone("ResourceNotFoundException")
+    if not state.get("function") and not E("FAKE_FUNCTION_NOW"): gone("ResourceNotFoundException")
 elif cmd == "lambda create-function":
     state["tries"] = state.get("tries", 0) + 1; save()
     if state["tries"] <= int(E("FAKE_ASSUME_FAILS", "0")):
         gone("InvalidParameterValueException", "The role defined for the function cannot be assumed by Lambda.")
     copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
-    state["function"] = True; save()
-elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip")
-elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json")
+    state["function"] = True; function(code=True, settings=True)
+elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip"); state["function"] = True; function(code=True)
+elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json"); function(settings=True)
 elif cmd == "lambda get-function-configuration":
-    if not state.get("function"): gone("ResourceNotFoundException")
-    print(f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-owner" if "FunctionArn" in arg("--query") else "Active")
+    if not state.get("function") and not E("FAKE_FUNCTION_NOW"): gone("ResourceNotFoundException")
+    if arg("--query"): print("Active")           # --status asks for the state alone
+    else: print(json.dumps(dict(state.get("config") or json.loads(E("FAKE_FUNCTION_NOW", "{}")), **json.loads(E("FAKE_FUNCTION_READS", "{}")))))
 elif cmd == "lambda get-function-concurrency":
     if not state.get("function"): gone("ResourceNotFoundException")
     print(E("FAKE_RESERVED_READS") if state.get("reserved") and E("FAKE_RESERVED_READS") else state.get("reserved", E("FAKE_RESERVED_NOW", "None")))
@@ -308,6 +320,34 @@ def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inac
     """The permission's refusal holds the words "ResourceConflictException" in its text: only the code at its place counts."""
     r = run(fake, **env)
     assert r.returncode == 1 and said in r.stderr, r.stderr
+
+
+OLD = {"Architectures": ["x86_64"], "Runtime": "python3.12", "Handler": "old.handler", "Role": "arn:aws:iam::123456789012:role/other", "Timeout": 30, "MemorySize": 128,
+       "Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}, "CodeSha256": "b2xk"}
+
+
+def test_a_function_that_is_there_is_brought_to_the_whole_configuration_and_read_back(fake):
+    """An existing function of another architecture and other settings. The update sets the
+    architecture with the code, and ONE read-back shows everything section 2 says, the package's hash included."""
+    r = run(fake, FAKE_FUNCTION_NOW=json.dumps(OLD))
+    assert r.returncode == 0 and "read back: arm64" in r.stdout, r.stderr
+    update = call(fake, "lambda update-function-code")
+    assert update[update.index("--architectures") + 1] == "arm64" and "lambda create-function" not in names(calls(fake))
+    config = json.loads((fake / "state.json").read_text())["config"]
+    assert (config["Architectures"], config["Runtime"], config["Timeout"], config["MemorySize"]) == (["arm64"], "python3.13", 300, 256) and config["CodeSha256"] != "b2xk"
+
+
+@pytest.mark.parametrize("reads, said", [({"Architectures": ["x86_64"]}, "Architectures reads ['x86_64']"), ({"Architectures": ["arm64", "x86_64"]}, "Architectures reads"),
+                                         ({"Runtime": "python3.12"}, "Runtime reads"), ({"Handler": "owner.handler"}, "Handler reads"), ({"Role": "arn:aws:iam::123456789012:role/other"}, "Role reads"),
+                                         ({"Timeout": 30}, "Timeout reads 30"), ({"MemorySize": 128}, "MemorySize reads 128"), ({"CodeSha256": "b2xk"}, "CodeSha256 reads"),
+                                         ({"State": "Pending"}, "State reads 'Pending'"), ({"LastUpdateStatus": "Failed"}, "LastUpdateStatus reads 'Failed'"),
+                                         ({"Environment": {"Variables": {"LIFECYCLE_TABLE": "other"}}}, "its environment is not the one just set"),
+                                         ({"Environment": {"Error": {"ErrorCode": "KMSAccessDeniedException"}}}, "its environment is not the one just set"), ({"FunctionArn": None}, "no ARN")])
+def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_and_no_schedule(fake, reads, said):
+    r = run(fake, FAKE_FUNCTION_READS=json.dumps(reads))
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "this run made no reservation and no schedule" in r.stderr, r.stderr
+    assert not {"lambda put-function-concurrency", "lambda get-account-settings", "events put-rule", "lambda add-permission", "lambda invoke"} & set(made)
 
 
 def test_lambda_that_cannot_assume_the_new_role_yet_is_tried_again(fake):

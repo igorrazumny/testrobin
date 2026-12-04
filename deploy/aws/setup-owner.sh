@@ -305,7 +305,7 @@ SETTINGS=(--runtime python3.13 --handler owner_function.handler --role "$ROLE_AR
           --environment "file://${WORK}/env.json")
 if present GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION"; then
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/owner.zip" \
-    --region "$REGION" >/dev/null
+    --architectures arm64 --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
   aws lambda update-function-configuration --function-name "$NAME" "${SETTINGS[@]}" --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
@@ -324,9 +324,27 @@ else
   aws lambda wait function-active-v2 --function-name "$NAME" --region "$REGION"
   echo "created"
 fi
-FUNCTION_ARN=$(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" \
-  --query FunctionArn --output text)
+# ONE read-back, of a function this run made and of one it updated alike: everything section 2 says of it, the code
+# included, as the SHA-256 of the very package that was sent (base64, as Lambda gives it). Nothing is reserved or
+# scheduled for a function that does not read back so.
+CODE=$(python3 -I -c 'import base64, hashlib, sys
+print(base64.b64encode(hashlib.sha256(open(sys.argv[1], "rb").read()).digest()).decode())' "$WORK/owner.zip") || die "the package's hash could not be made"
+aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output json > "$WORK/function.json" \
+  || die "the function could not be read back; this run made no reservation and no schedule"
+FUNCTION_ARN=$(python3 -I -c 'import json, sys
+got, env = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))["Variables"]
+want = {"Architectures": ["arm64"], "Runtime": "python3.13", "Handler": "owner_function.handler", "Role": sys.argv[3], "Timeout": 300,
+        "MemorySize": 256, "CodeSha256": sys.argv[4], "State": "Active", "LastUpdateStatus": "Successful"}
+wrong = [f"{key} reads {got.get(key)!r}, not {value!r}" for key, value in want.items() if got.get(key) != value]
+environment = got.get("Environment")
+if not isinstance(environment, dict) or environment.get("Error") is not None or environment.get("Variables") != env:
+    wrong.append("its environment is not the one just set, or has an error")
+if wrong or not isinstance(got.get("FunctionArn"), str) or not got["FunctionArn"]:
+    sys.exit("the function as read back: " + ("; ".join(wrong) or "no ARN"))
+print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE") \
+  || die "the function does not read back as it was set; this run made no reservation and no schedule"
 need "$FUNCTION_ARN" "the function's ARN"
+echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment and the package just built"
 
 EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule (--status shows whether an earlier one did); ownership is INACTIVE"
 echo "### one run at a time, reserved ###"
