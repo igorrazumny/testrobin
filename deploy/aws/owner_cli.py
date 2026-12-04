@@ -13,6 +13,12 @@ is bound to one account, region, table and function.
                 recorded or stale; the answer's top-level state is the last step's and its `stale` can name another
                 receipt. Anything else is no success (exit 1); the file stays where it is and the function is never
                 invoked again by this command. It never runs owner.step and never writes the item.
+--status        reads only (section 7): no credential, no request to the app. The item by the store's own reading
+                as one activation; the owner's phase, cycle, bound process, its gate as a persisted observation, the
+                open operation with its age where the state keeps one, the tasks seen during a stop, what the owner
+                waits for and what an operator can do; what is wanted; the reservation; the activation attempts'
+                record; and the name's journal as make origin ARGS=--status shows it. A part it cannot read, or a
+                state of another form, is said as unreadable, and the command then ends with 1.
 """
 import importlib.util
 import json
@@ -89,6 +95,24 @@ def hand_in(receipt, client):
 TABLE = "testrobin-lifecycle"
 INTENT_KEY = {"pk": {"S": "intent#live"}}
 EPOCHS = Path.home() / ".testrobin" / "owner_epochs.jsonl"      # the activation attempts' record (b2.3b writes it)
+NOTHING = "nothing is needed"
+WAITS = {   # per phase: what the owner waits for, and what an operator can do (the owner's contract: I3, I8, I9 and section 4)
+    "awake": ("a sleep intent (refused while the way back is in force) or the way back; a wake asked of an awake app is served at once", NOTHING),
+    "closing": ("the app's confirmation of the gate's journalled close; the same command is repeated until it comes", NOTHING),
+    "reopening": ("the app's confirmation of the gate's journalled reopen (the app counted work: the sleep is given up); then awake", NOTHING),
+    "parking": ("the name parked and confirmed by the mover; then the wait", NOTHING + "; the name's journal is shown below"),
+    "waiting": ("the deadline after the confirmed parking; then the stop is sent", NOTHING),
+    "stopping": ("the accepted stop to finish: the bound task and every task seen read as stopped, none running or pending, desired 0", NOTHING),
+    "asleep": ("a wake, the way back, or a recovery it still owes; then a start is sent", NOTHING),
+    "starting": ("the accepted start to finish: exactly one task of the service's selected definition running", NOTHING),
+    "publishing": ("the name live for the bound task's address and confirmed by the mover; then proving", NOTHING + "; the name's journal is shown below"),
+    "proving": ("the public readiness answer: ready, from the bound task, with its start id; then the gate's open", NOTHING),
+    "opening": ("the app's confirmation of the gate's journalled open; then awake", NOTHING),
+    "unresolved": ("the answer of the open change of the task count (why, above): only that change's own answer settles it, and nothing "
+                   "opposite is sent meanwhile, the way back included",
+                   "hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"; no switch clears an unknown"),
+    "halted": ("nothing: nothing is sent and nothing is tried again by itself (why, above)", "read the reason; only a new back intent takes it up"),
+}
 
 
 def readers():
@@ -116,6 +140,56 @@ def age(at, now):
     return f"{max(0, int(now - at))} s ago" if isinstance(at, (int, float)) and not isinstance(at, bool) else "unknown"
 
 
+def until(deadline, now):
+    if not isinstance(deadline, (int, float)) or isinstance(deadline, bool):
+        return "unknown"
+    left = int(deadline - now)
+    return f"in {left} s" if left > 0 else f"passed {-left} s ago"
+
+
+def opened(op, now):
+    """The open operation in words: its kind, id, outcome and age. A gate command keeps no time: none is shown for it."""
+    if not op:
+        return "nothing"
+    if op["kind"] == "scale":
+        return f"scale {op['id']}: the task count {op['count']}, outcome {op['outcome']}, journalled {age(op.get('at'), now)}"
+    if op["kind"] == "gate":
+        last = op["commands"][-1]
+        return f"gate {op['id']}: {len(op['commands'])} command(s), the last {last['admission']} with seq {last['seq']}, not confirmed; no time is kept for it"
+    raise ValueError(f"an open operation of a kind the owner does not know: {op['kind']!r}")
+
+
+def described(state, version, jversion, now):
+    """The owner's state for a person (section 7): its lines, and whether its phase is one the owner knows. Raises for
+    a state of another form, which is then said as unreadable and never shown in part."""
+    op, goal, wake, cycle, held = (state.get(key) or {} for key in ("open", "goal", "wake", "cycle", "held"))
+    lines = [f"ownership:   ACTIVE: epoch {state['epoch']}, phase {state['phase']}, owner_version {version}, journal version {jversion}"]
+    if cycle:
+        intent = "" if cycle.get("seq") is None else f" (intent {cycle['seq']})"
+        lines.append(f"cycle:       {cycle['kind']}{intent}, began {age(cycle.get('began'), now)}")
+    else:
+        lines.append("cycle:       none")
+    lines.append(f"bound:       task {state.get('task')}, definition {state.get('definition')}, address {state.get('address')}, start {state.get('start')}")
+    lines.append(f"gate:        {state.get('gate')} (the owner's persisted observation, not a current reading)")
+    lines.append(f"open:        {opened(op, now)}")
+    if state.get("affected"):
+        stop = op if (op.get("kind"), op.get("count")) == ("scale", 0) else {}
+        lines.append(f"affected:    {len(state['affected'])} task(s) seen while the accepted stop completes: {', '.join(state['affected'])}"
+                     + (f"; the stop {stop['id']} was journalled {age(stop.get('at'), now)}" if stop else ""))
+    if state.get("deadline") is not None:
+        lines.append(f"deadline:    {until(state['deadline'], now)}; then the stop is sent")
+    lines.append(f"held:        the mover's receipt for claim {held['claim']}, outcome {held['outcome']}; it is handed in first at the next step" if held else "held:        nothing")
+    lines.append(f"route:       {state.get('route')}; " + (f"goal {goal['kind']} since {age(goal.get('since'), now)}" if goal else "no goal"))
+    lines.append(f"wake:        pending {wake.get('pending', 0)}, served {wake.get('served', 0)}; back_seen {state.get('back_seen', 0)}, sleep_seen {state.get('sleep_seen', 0)}")
+    lines.extend(f"done:        {entry['what']} ({age(entry.get('at'), now)})" for entry in (state.get("done") or [])[-3:])
+    if state.get("why"):
+        lines.append(f"why:         {state['why']}")
+    waits = WAITS.get(state["phase"])
+    if waits is None:
+        return lines + [f"waits for:   UNREADABLE: the phase {state['phase']!r} is none the owner knows"], False
+    return lines + [f"waits for:   {waits[0]}", f"operator:    {waits[1]}"], True
+
+
 def status(clients, journal=journal_view, now=None):
     """Reads only (the contract's section 7, v .16): no credential, no request to the app. 0, or 1 when a part could
     not be read: that part is said as unreadable, never as absent."""
@@ -131,16 +205,12 @@ def status(clients, journal=journal_view, now=None):
         if state is None:
             say("ownership:   INACTIVE (no owner on the item)")
         else:
-            say(f"ownership:   ACTIVE: epoch {state.get('epoch')}, phase {state.get('phase')}, owner_version {version}, journal version {jversion}")
-            op, goal, wake = state.get("open") or {}, state.get("goal") or {}, state.get("wake") or {}
-            say(f"bound:       task {state.get('task')}, definition {state.get('definition')}, address {state.get('address')}, start {state.get('start')}")
-            say(f"gate:        {state.get('gate')} (the owner's persisted observation, not a current reading)")
-            say(f"open:        {op.get('kind')} {op.get('id')} outcome {op.get('outcome')}" if op else "open:        nothing")
-            say(f"held:        {'a receipt of the name is held' if state.get('held') else 'nothing'}")
-            say(f"route:       {state.get('route')}; goal {goal.get('kind')} since {age(goal.get('since'), now)}" if goal else f"route:       {state.get('route')}; no goal")
-            say(f"wake:        pending {wake.get('pending', 0)}, served {wake.get('served', 0)}; back_seen {state.get('back_seen', 0)}, sleep_seen {state.get('sleep_seen', 0)}")
-            for entry in (state.get("done") or [])[-3:]:
-                say(f"done:        {entry.get('what')} ({age(entry.get('at'), now)})")
+            try:
+                lines, known = described(state, version, jversion, now)
+            except (AttributeError, TypeError, ValueError, KeyError, IndexError) as bad:
+                lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
+            say("\n".join(lines))
+            failed = not known
     try:
         answer = clients["dynamodb"].get_item(TableName=TABLE, Key=INTENT_KEY, ConsistentRead=True)
         item = {key: world.plain(value) for key, value in (answer.get("Item") or {}).items() if key != "pk"}
@@ -161,7 +231,11 @@ def status(clients, journal=journal_view, now=None):
         say(f"activation attempts: UNREADABLE ({type(unread).__name__})")
         failed = True
     try:
-        say("\n".join(journal()))
+        lines = list(journal())
+        say("\n".join(lines))
+        if any(line.startswith("could not be read") for line in lines):       # make origin's view says a reading it could not make so
+            say("journal:     UNREADABLE (said above)")
+            failed = True
     except Exception as unread:  # noqa: BLE001
         say(f"journal:     UNREADABLE ({type(unread).__name__}: {unread})")
         failed = True

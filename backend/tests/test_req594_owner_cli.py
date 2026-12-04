@@ -2,8 +2,10 @@
 point 5, v .16). The command runs against boto3's real Lambda client under botocore's Stubber, so the request it sends
 and the answers it reads have the service's own shapes; a timeout is a client of its own that raises."""
 import importlib.util
+import inspect
 import io
 import json
+import types
 from pathlib import Path
 
 import boto3
@@ -184,6 +186,8 @@ def test_status_on_a_coherent_owner_labels_persisted_observations_and_ages_from_
     assert "ACTIVE: epoch " + "e" * 32 + ", phase proving, owner_version 3, journal version 25" in out and "persisted observation, not a current reading" in out
     assert "goal wake since 1000 s ago" in out and "started (500 s ago)" in out and "pending 2, served 0; back_seen 7, sleep_seen 7" in out
     assert "activation attempts recorded: 2; the last: {\"epoch\": \"y\"}" in out
+    assert "bound:       task arn:t, definition arn:d, address 10.0.0.1, start None" in out and "cycle:       none" in out
+    assert "open:        nothing" in out and "held:        nothing" in out and "affected:" not in out and "deadline:" not in out
 
 
 @pytest.mark.parametrize("app, error", [(typed(STATE), None), (typed(journal=JOURNAL), None), (typed(dict(STATE, epoch="f" * 32), JOURNAL), None), (None, "ProvisionedThroughputExceededException")])
@@ -202,3 +206,102 @@ def test_status_says_each_part_it_cannot_read_and_ends_with_1(capsys, record, in
         return []
     assert cli.status(readers_for(typed(), intent, reserved_error=reserved_error), journal=journal) == 1
     assert "UNREADABLE" in capsys.readouterr().out
+
+
+# --- the rest of section 7: what the owner waits for, the open operation's and the stop's ages, the journal's own view ---
+
+OWNER = cli.load("owner")
+
+
+def test_every_phase_of_the_owner_has_its_plain_words():
+    assert set(cli.WAITS) == set(OWNER.PHASES) and all(waits and can for waits, can in cli.WAITS.values())
+
+
+@pytest.mark.parametrize("phase", OWNER.PHASES)
+def test_status_says_in_every_phase_what_the_owner_waits_for_and_what_an_operator_can_do(capsys, record, phase):
+    assert cli.status(readers_for(typed(dict(STATE, phase=phase), JOURNAL)), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert f"phase {phase}," in out and f"waits for:   {cli.WAITS[phase][0]}\noperator:    {cli.WAITS[phase][1]}" in out
+
+
+def test_status_shows_an_unanswered_change_of_the_task_count_with_its_age_and_the_one_way_out(capsys, record):
+    op = {"id": "op-9", "kind": "scale", "count": 0, "outcome": "unknown", "from": "waiting", "to": "stopping", "at": 1200, "detail": "read timeout"}
+    why = "the change of the task count to 0 was sent and not answered; no count that reads as asked settles it"
+    assert cli.status(readers_for(typed(dict(STATE, phase="unresolved", open=op, why=why), JOURNAL)), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert "open:        scale op-9: the task count 0, outcome unknown, journalled 800 s ago" in out and f"why:         {why}" in out
+    assert "only that change's own answer settles it" in out and 'with make owner ARGS="--receipt FILE"; no switch clears an unknown' in out
+
+
+def test_status_shows_the_tasks_seen_during_an_accepted_stop_with_the_stops_age(capsys, record):
+    op = {"id": "op-7", "kind": "scale", "count": 0, "outcome": "accepted", "from": "waiting", "to": "stopping", "at": 1700}
+    state = dict(STATE, phase="stopping", open=op, affected=["arn:t2", "arn:t3"], cycle={"kind": "sleep", "seq": 3, "began": 1400})
+    assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert "affected:    2 task(s) seen while the accepted stop completes: arn:t2, arn:t3; the stop op-7 was journalled 300 s ago" in out
+    assert "cycle:       sleep (intent 3), began 600 s ago" in out and "open:        scale op-7: the task count 0, outcome accepted, journalled 300 s ago" in out
+
+
+def test_status_shows_an_open_gate_command_and_invents_no_age_for_it(capsys, record):
+    commands = [{"task": "arn:t", "start": "s-1", "admission": "closed", "seq": 5}, {"task": "arn:t", "start": "s-1", "admission": "open", "seq": 6}]
+    state = dict(STATE, phase="reopening", open={"id": "g-1", "kind": "gate", "commands": commands})
+    assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0
+    shown = [line for line in capsys.readouterr().out.splitlines() if line.startswith("open:")]
+    assert shown == ["open:        gate g-1: 2 command(s), the last open with seq 6, not confirmed; no time is kept for it"]
+
+
+@pytest.mark.parametrize("deadline, said", [(2100, "in 100 s"), (1950, "passed 50 s ago"), ("soon", "unknown")])
+def test_status_shows_when_the_wait_after_parking_ends(capsys, record, deadline, said):
+    assert cli.status(readers_for(typed(dict(STATE, phase="waiting", deadline=deadline), JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert f"deadline:    {said}; then the stop is sent" in capsys.readouterr().out
+
+
+def test_status_names_a_held_receipt_of_the_name(capsys, record):
+    held = {"claim": "c" * 32, "outcome": "unanswered", "detail": "the write was not answered"}
+    assert cli.status(readers_for(typed(dict(STATE, phase="publishing", held=held), JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert f"held:        the mover's receipt for claim {'c' * 32}, outcome unanswered; it is handed in first at the next step" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("more", [{"phase": "dozing"}, {"open": "op-1"}, {"open": {"id": "g", "kind": "gate", "commands": []}}, {"open": {"id": "x", "kind": "repair"}},
+                                  {"affected": [1]}, {"done": ["started"]}, {"held": "c"}, {"cycle": {"seq": 3}}])
+def test_status_says_an_owner_state_of_another_form_as_unreadable_never_in_part(capsys, record, more):
+    assert cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: [], now=2000) == 1
+    out = capsys.readouterr().out
+    assert "UNREADABLE" in out and "reservation: 1" in out and ("waits for:   UNREADABLE" in out or "bound:" not in out)
+
+
+def test_the_journal_is_make_origins_own_read_only_view_and_never_the_movers_step(monkeypatch):
+    made = []
+
+    class World:
+        def __init__(self, changing=False):
+            made.append(changing)
+
+    class Mover:
+        def view(self, env):
+            assert isinstance(env, World)
+            return ["journal: version 25"]
+
+        def __getattr__(self, name):
+            raise AssertionError("the journal's view asked the mover for " + name)
+
+    monkeypatch.setattr(cli, "load_origin", lambda: types.SimpleNamespace(World=World, mover=Mover()))
+    assert cli.journal_view() == ["journal: version 25"] and made == [False]
+
+
+def test_the_journal_view_is_make_origins_own_module():
+    origin = cli.load_origin()
+    assert origin.mover.view.__name__ == "view" and "changing" in inspect.signature(origin.World).parameters
+    assert Path(inspect.getsourcefile(origin.main)) == ROOT / "deploy" / "aws" / "origin.py"
+
+
+def test_status_says_a_journal_make_origin_could_not_read_and_ends_with_1(capsys, record):
+    lines = ["journal: version 25", "could not be read: the zone could not be listed"]
+    assert cli.status(readers_for(typed()), journal=lambda: lines) == 1
+    assert "could not be read: the zone could not be listed\njournal:     UNREADABLE (said above)" in capsys.readouterr().out
+
+
+def test_the_status_readers_try_once_and_wait_briefly():
+    for name, c in cli.readers().items():
+        assert c.meta.service_model.service_name == name and c.meta.region_name == "us-east-2"
+        assert c.meta.config.retries.get("total_max_attempts") == 1 and c.meta.config.read_timeout <= 10 and c.meta.config.connect_timeout <= 5
