@@ -330,7 +330,8 @@ def test_a_receipt_that_cannot_be_written_is_handed_back_and_the_change_is_never
         assert world.run(("live", IP)) == ["done"] and world.journal["done"][-1]["confirmed"] == "servers"
     else:
         assert world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "refused: InvalidChangeBatch"
-    assert mover.step(world, None, receipt=answer["receipt"])["state"] == "stopped"      # a receipt is taken once
+    version, journal = world.version, copy.deepcopy(world.journal)                     # handed in again: the journal holds exactly it, and nothing is written
+    assert mover.step(world, None, receipt=answer["receipt"])["state"] == "recorded" and (world.version, world.journal) == (version, journal)
 
 
 def test_insync_with_the_name_changed_since_is_drift_and_stays_open(world):
@@ -506,7 +507,7 @@ def test_a_store_that_raises_around_a_claim_never_costs_the_caller_its_knowledge
     if kept:
         assert handed["state"] == "recorded" and world.journal["open"] is None and world.journal["done"][-1]["outcome"] == "refused: never sent by its caller"
     else:
-        assert handed["state"] == "stopped" and world.journal["open"] is None       # the claim was never kept: nothing to close
+        assert handed["state"] == "void" and world.journal["open"] is None          # the claim was never kept, and behind the fence it cannot be: settled without a change
     assert world.run(("live", IP)) == ["sent", "done"]
 
 
@@ -616,8 +617,10 @@ def test_a_change_recorded_as_unanswered_takes_its_own_requests_later_acceptance
     got = mover.step(w, None, receipt=receipt, proof="insync")
     assert got["state"] == "recorded" and (w.journal["open"]["outcome"], w.journal["open"]["id"]) == ("accepted", "/change/C0001")
     version, journal = w.version, copy.deepcopy(w.journal)
-    for other in (receipt, dict(receipt, detail="/change/C9999"), dict(receipt, outcome="refused", detail="InvalidChangeBatch"), dict(receipt, outcome="unanswered", detail="late")):
-        assert mover.step(w, None, receipt=other, proof="insync")["state"] == "stopped" and (w.version, w.journal) == (version, journal)      # accepted takes nothing more
+    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == "recorded" and (w.version, w.journal) == (version, journal)      # the same receipt again: it is there
+    for other in (dict(receipt, detail="/change/C9999"), dict(receipt, outcome="refused", detail="InvalidChangeBatch"), dict(receipt, outcome="unanswered", detail="late")):
+        got = mover.step(w, None, receipt=other, proof="insync")                              # accepted takes nothing more, and the answer says what is there
+        assert got["state"] == "stopped" and got["journal"] == {"where": "open", "outcome": "accepted", "id": "/change/C0001"} and (w.version, w.journal) == (version, journal)
     done = mover.step(w, ("live", IP), proof="insync")
     assert done["state"] == "done" and (done["evidence"]["id"], done["evidence"]["claim"], done["evidence"]["confirmed"]) == ("/change/C0001", claim, "insync") and len(w.sent) == 1
 
@@ -641,7 +644,8 @@ def test_a_receipt_that_says_less_settles_nothing_of_a_change_recorded_as_unansw
     w = unanswered()
     version, journal = w.version, copy.deepcopy(w.journal)
     got = mover.step(w, None, receipt=dict(says, claim=journal["open"]["claim"]), proof="insync")
-    assert got["state"] == "stopped" and (w.version, w.journal) == (version, journal)
+    assert got["state"] == ("recorded" if says["outcome"] == "unanswered" else "stopped") and (w.version, w.journal) == (version, journal)      # "not answered" is what the journal holds
+    assert got["state"] == "recorded" or got["journal"] == {"where": "open", "outcome": "unanswered", "id": None}
 
 
 @pytest.mark.parametrize("saves, said, outcome", [(["unknown-lost"], "recorded", "accepted"), (["unknown-kept"], "recorded", "accepted"), (["conflict"], "recorded", "accepted"),
@@ -653,7 +657,7 @@ def test_a_late_receipt_whose_write_is_not_answered_is_read_back_and_written_aga
     w.save_mode = list(saves)
     got = mover.step(w, None, receipt=receipt, proof="insync")
     assert got["state"] == said and w.journal["open"]["outcome"] == outcome and (got.get("receipt") == receipt) == (said == "receipt-unsaved")
-    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == ("stopped" if said == "recorded" else "recorded") and w.journal["open"]["id"] == "/change/C0001"
+    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == "recorded" and w.journal["open"]["id"] == "/change/C0001"
 
 
 def moved_at_the_read_back(w, change):
