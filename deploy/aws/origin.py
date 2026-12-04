@@ -230,7 +230,10 @@ def run(env, want, receipt=None, bound=None):
     is started except one more try to hand in a receipt that is held.
     `bound` is the (task, address) --live proved: it is read again before EVERY step towards the wanted state, whatever
     the step before answered, because any of them can be the one that sends. A hand-in of
-    a receipt needs no such proof: it records what already happened. A receipt is held until the mover says "recorded"."""
+    a receipt needs no such proof: it records what already happened. A receipt is held until the mover says "recorded"
+    or "void". A run that was started for a receipt alone (no wanted state) ends with 0 as soon as that receipt is void:
+    it is settled without a change, and what else is open was not asked. After "recorded" such a run looks at the
+    change the receipt belongs to, as before."""
     end, held = time.monotonic() + BUDGET, receipt
     env.deadline = end
     try:
@@ -247,6 +250,8 @@ def run(env, want, receipt=None, bound=None):
             say(f"  {state}: {answer['text']}")
             if held is not None and state in ("recorded", "void"):      # the receipt is settled: in the journal, or void (its claim can no
                 held = None                                             # longer be written). That is the receipt's end, never the target's:
+                if state == "void" and want is None:                    # a run for the receipt alone has done what it was started for, and
+                    return 0                                            # nothing else that is open is its business, the budget neither
                 continue                                                # the run goes on with what it was started for
             if answer.get("receipt") is not None:
                 held = answer["receipt"]
