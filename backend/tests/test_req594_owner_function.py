@@ -429,3 +429,18 @@ def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_container
     assert all(config.retries == {"total_max_attempts": 1} and (config.connect_timeout, config.read_timeout) == (fmod.CONNECT_SECONDS, fmod.SOCKET_SECONDS) for _, config in made)
     fmod.handler({"nudge": 1}, context)
     assert len(made) == 5                            # the second invocation of the container builds nothing
+
+
+def test_a_receipt_the_owner_let_go_by_itself_is_put_on_record_by_a_function_that_never_held_it():
+    """The adapter's contract v .8, section 6, point 6 (the owner's trace 39): the owner dealt with its own `held` in a
+    step with no receipt handed in, and answers stale with that receipt under released. A function that started cold
+    and holds nothing writes the stale line and names the receipt in its answer; it is not handed in and not kept."""
+    rig = Rig()
+    answers = [{"state": "stale", "text": "that claim is not in the journal, and it can no longer be written", "phase": "parking", "again": True, "released": dict(NAME)},
+               {"state": "idle", "text": "nothing is wanted", "phase": "awake", "again": False}]
+    handed = scripted(rig, lambda r: answers.pop(0))
+    answer = rig.invoke()
+    assert handed == [None, None] and rig.function.receipts == [] and answer["stale"] == [NAME] and "receipts" not in answer
+    stale = [json.loads(line) for line in rig.lines if "owner_receipt_stale" in line]
+    assert len(stale) == 1 and stale[0]["owner_receipt_stale"] == NAME and "can no longer be written" in stale[0]["text"] and stale[0]["request"] == "r1"
+    assert "owner_receipt_stale" not in rig.lines[-1] and json.loads(rig.lines[-1])["owner"] == answer      # its line comes before the answer's

@@ -134,6 +134,9 @@ class Function:
             phase = seen if seen in self.owner.PHASES else phase
             self.epoch = (env.item.state or {}).get("epoch") or self.epoch
             final = receipt is not None and got["state"] in ("recorded", "stale")
+            if got.get("released") is not None:         # a receipt the owner held itself and let go as stale: on record here, also in a
+                self.log(json.dumps({"owner_receipt_stale": got["released"], "text": got["text"], "epoch": self.epoch, "request": request}, sort_keys=True))
+                stale.append(got["released"])           # function that never held it; it is not handed in again and not kept (section 6, point 6)
             if mine:                                    # the operator's: answered, never held by this container
                 said = {"state": got["state"], "text": got["text"]}
                 handed = None if final else handed
