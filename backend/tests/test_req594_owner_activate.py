@@ -252,3 +252,179 @@ def test_download_reads_through_the_reviewed_reader_within_its_bound(monkeypatch
     assert seen == [("https://a.example/p.zip", world.USER_AGENT, world.HTTP_TIMEOUT), cli.PACKAGE_BYTES + 1]
     monkeypatch.setattr(world, "opener", lambda: Reader(b"x" * (cli.PACKAGE_BYTES + 1)))
     assert cli.download("https://a.example/p.zip") is None
+
+
+# --- part 2: one pass, and the two passes' agreement (section 9: the service, the gate, the journal, the intents) ---
+
+MOVER = cli.load("origin_mover")
+TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/0123456789abcdef0123456789abcdef"
+DEFN = "arn:aws:ecs:us-east-2:123456789012:task-definition/testrobin:66"
+ADDRESS, NAME, HANDED, CLAIM, CHANGE = "3.15.1.2", "origin.app.testrobin.ai.", "a" * 32, "c" * 32, "/change/C0123ABC"
+TXT = MOVER.txt(5, HANDED, "live", ADDRESS)
+PUBLISHED = {"txt": TXT, "rev": 5, "owner": HANDED, "mode": "live", "address": ADDRESS, "id": CHANGE, "claim": CLAIM, "confirmed": "insync"}
+JOURNAL = {"handover": {"zone": ZONE_ID, "name": NAME, "id": HANDED, "setup": '"v=1 rev=0 owner=setup-0123456789abcdef mode=parked target=none"',
+                        "at": "2026-12-01T13:32:00Z"}, "owner": HANDED, "seq": 4, "rev": 5, "open": None, "done": [], "published": PUBLISHED}
+SNAP = {"task": TASK, "definition": DEFN, "address": ADDRESS, "listed": [TASK], "running": 1, "pending": 0, "desired": 1, "selected": DEFN,
+        "closed_at_start": True, "restartable": False, "unadoptable": None, "stopped": []}
+WORK = {"admission_held": False, "browser_reserved": False, "run_tasks": 0}
+GATE = {"admission": "closed", "seq": None, "error": None, "task": TASK, "start": "s-1", "work": WORK, "busy": False}
+
+
+class Names:
+    zone, name = ZONE_ID, NAME
+
+    def __init__(self, status="INSYNC", sets=None):
+        self.status, self.sets = status, MOVER.pair(NAME, TXT, ADDRESS) if sets is None else sets
+
+    def change_status(self, change):
+        assert change == CHANGE
+        return self.status
+
+    def listing(self):
+        return self.sets
+
+
+class World:
+    """The function's World as one pass asks it: the service's snapshot, the app's quiescence answer, the name's side."""
+
+    def __init__(self, snaps=None, gates=None, names=None):
+        self.snaps, self.gates, self.names = list(snaps or [SNAP]), list(gates or [("answered", 200, {"quiescent": False, "gate": GATE})]), names or Names()
+
+    def service(self, asked, record):
+        assert asked == [] and record == {"definition": DEFN, "image": "x@sha256:" + "0" * 64, "at": "2026-12-04T20:00:00Z"}
+        snap = self.snaps.pop(0) if len(self.snaps) > 1 else self.snaps[0]
+        if isinstance(snap, Exception):
+            raise snap
+        return snap
+
+    def ask(self, method, path):
+        assert (method, path) == ("GET", "/_control/quiescence")
+        return self.gates.pop(0) if len(self.gates) > 1 else self.gates[0]
+
+
+DEPLOY = {"definition": DEFN, "image": "x@sha256:" + "0" * 64, "at": "2026-12-04T20:00:00Z"}
+
+
+def item(journal=JOURNAL, version=12, **more):
+    found = {"pk": {"S": "app"}, "deploy": {"S": json.dumps(DEPLOY)}}
+    if journal is not None:
+        found.update(origin_journal={"S": json.dumps(journal)}, origin_version={"N": str(version)})
+    found.update(more)
+    return found
+
+
+def table(*answers):
+    """A DynamoDB client that answers the item and intent#live in turn: each answer an Item (or None for no item)."""
+    ddb = client("dynamodb")
+    stub = Stubber(ddb)
+    for key, found in answers:
+        stub.add_response("get_item", {"Item": found} if found is not None else {}, {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": key}}, "ConsistentRead": True})
+    stub.activate()
+    return {"dynamodb": ddb}
+
+
+def passed(app=None, intent=None, world=None, now=2000.0):
+    return cli.one_pass(table(("app", item() if app is None else app), ("intent#live", intent)), world or World(), now)
+
+
+def test_one_pass_binds_the_task_its_start_the_gates_raw_sequence_the_journal_and_the_cutoff():
+    got = passed()
+    assert (got["task"], got["definition"], got["address"], got["start"], got["seq"], got["version"]) == (TASK, DEFN, ADDRESS, "s-1", None, 12)
+    assert got["published"] == {"rev": 5, "address": ADDRESS, "id": CHANGE, "claim": CLAIM} and (got["cutoff"], got["wake"]) == (0, 0)
+
+
+@pytest.mark.parametrize("seq", [0, 41])
+def test_a_gate_that_applied_commands_gives_its_raw_sequence(seq):
+    assert passed(world=World(gates=[("answered", 200, {"gate": dict(GATE, seq=seq)})]))["seq"] == seq
+
+
+@pytest.mark.parametrize("gate, said", [
+    ({k: v for k, v in GATE.items() if k != "seq"}, "sequence is missing"), (dict(GATE, seq=True), "sequence"), (dict(GATE, seq=-1), "sequence"),
+    (dict(GATE, seq="3"), "sequence"), (dict(GATE, task=TASK.replace("0123", "9999")), "not the service's one task"), (dict(GATE, start=""), "no start id"),
+    (dict(GATE, admission="open"), "admission is not closed"), (dict(GATE, error="ADMISSION_AT_START is not closed or open"), "configuration error"),
+    (dict(GATE, work={"admission_held": False, "browser_reserved": False}), "shape"), (dict(GATE, work=dict(WORK, run_tasks=True)), "shape"),
+    (dict(GATE, work=dict(WORK, run_tasks=2)), "shape"), (dict(GATE, work=dict(WORK, run_tasks=2), busy=True, seq=None), None),
+])
+def test_a_gate_that_is_not_the_closed_gate_of_that_task_is_refused(gate, said):
+    world = World(gates=[("answered", 200, {"gate": gate})])
+    if said is None:                                   # busy is no reason to refuse: admission closed is not "quiescent"
+        assert passed(world=world)["seq"] is None
+    else:
+        with pytest.raises(cli.Refused, match=said):
+            passed(world=world)
+
+
+@pytest.mark.parametrize("answer, said", [(("unanswered", "Late"), r"could not be read \(Late\)"), (("answered", 403, {"detail": "no"}), "status 403"),
+                                          (("answered", 200, {"quiescent": True}), "carries no gate")])
+def test_a_gate_that_cannot_be_read_is_refused(answer, said):
+    with pytest.raises(cli.Refused, match=said):
+        passed(world=World(gates=[answer]))
+
+
+@pytest.mark.parametrize("snap, said", [
+    (dict(SNAP, desired=2), "desired 2"), (dict(SNAP, running=2, listed=[TASK, TASK + "2"]), "between tasks"), (dict(SNAP, pending=1), "between tasks"),
+    (dict(SNAP, task=None, definition=None, address=None), "between tasks"), (dict(SNAP, selected=DEFN.replace(":66", ":67")), "replacement"),
+    (dict(SNAP, unadoptable="no deploy has recorded what it registered"), "not the reviewed launch"), (dict(SNAP, closed_at_start=False), "admission closed"),
+    (dict(SNAP, restartable=True), "restart"), (dict(SNAP, address=None), "no public address"),
+])
+def test_a_service_that_is_not_settled_on_one_adoptable_task_is_refused(snap, said):
+    with pytest.raises(cli.Refused, match=said):
+        passed(world=World(snaps=[snap]))
+
+
+def test_a_service_that_cannot_be_read_is_refused():
+    with pytest.raises(cli.Refused, match="the service: the service did not read"):
+        passed(world=World(snaps=[cli.load("owner").Unreadable("the service did not read as the one ACTIVE service of the settings")]))
+
+
+@pytest.mark.parametrize("journal, names, said", [
+    (dict(JOURNAL, handover=dict(JOURNAL["handover"], zone="ZOTHER")), None, "not the mover's whole journal"),
+    (dict(JOURNAL, open={"claim": "d" * 32, "outcome": "dispatching", "id": None, "seq": 5}), None, "a change of the name is open"),
+    (dict(JOURNAL, published=dict(PUBLISHED, mode="parked", address=None, txt=MOVER.txt(5, HANDED, "parked", None))), None, "not published live"),
+    (dict(JOURNAL, published=dict(PUBLISHED, address="3.15.1.9", txt=MOVER.txt(5, HANDED, "live", "3.15.1.9"))), None, "not published live"),
+    (dict(JOURNAL, published={k: v for k, v in PUBLISHED.items() if k not in ("id", "claim")}), None, "no recorded change id and claim"),
+    (JOURNAL, Names(status="PENDING"), "does not read INSYNC"), (JOURNAL, Names(status=None), "does not read INSYNC"),
+    (JOURNAL, Names(sets=MOVER.pair(NAME, MOVER.txt(5, HANDED, "live", "3.15.1.9"), "3.15.1.9")), "not the published pair"),
+    (JOURNAL, Names(sets=MOVER.pair(NAME, TXT, ADDRESS) + [{"Name": NAME, "Type": "AAAA", "TTL": 60, "ResourceRecords": [{"Value": "::1"}]}]), "record sets"),
+])
+def test_a_journal_that_is_not_the_published_hand_over_activation_takes_is_refused(journal, names, said):
+    with pytest.raises(cli.Refused, match=said):
+        passed(app=item(journal), world=World(names=names))
+
+
+@pytest.mark.parametrize("app, said", [
+    (item(owner={"S": json.dumps({"epoch": "e" * 32})}, owner_version={"N": "1"}, origin_journal={"S": json.dumps(dict(JOURNAL, active={"epoch": "e" * 32}))}),
+     "holds an owner"),
+    (item(origin_journal={"S": json.dumps(dict(JOURNAL, active={"epoch": "e" * 32}))}), "do not name one activation"),
+    (item(journal=None), "never handed over"), (item(origin_version={"N": "x"}), "does not read as a value"),
+])
+def test_an_item_with_an_owner_a_marker_alone_or_no_journal_is_refused(app, said):
+    with pytest.raises(cli.Refused, match=said):
+        cli.one_pass(table(("app", app)), World(), 2000.0)
+
+
+@pytest.mark.parametrize("intent, cutoff, wake", [
+    (None, 0, 0), ({"pk": {"S": "intent#live"}, "wake_pending": {"N": "3"}}, 0, 3),
+    ({"pk": {"S": "intent#live"}, "seq": {"N": "7"}, "op": {"M": {"kind": {"S": "back"}, "seq": {"N": "7"}, "at": {"N": "10"}}}}, 7, 0),
+    ({"pk": {"S": "intent#live"}, "seq": {"N": "9"}, "op": {"M": {"kind": {"S": "sleep"}, "seq": {"N": "9"}, "at": {"N": "1990"}}}}, 9, 0),
+    ({"pk": {"S": "intent#live"}, "seq": {"N": "9"}, "op": {"M": {"kind": {"S": "sleep"}, "seq": {"N": "9"}, "at": {"N": "10"}}}}, 9, 0),
+])
+def test_the_cutoff_is_the_raw_sequence_of_intent_live_never_a_value_derived_from_what_is_wanted(intent, cutoff, wake):
+    got = passed(intent=intent)
+    assert (got["cutoff"], got["wake"]) == (cutoff, wake)
+
+
+@pytest.mark.parametrize("intent", [{"pk": {"S": "intent#live"}, "wake_pending": {"S": "two"}}, {"pk": {"S": "intent#live"}, "seq": {"N": "3"}},
+                                    {"pk": {"S": "intent#live"}, "seq": {"N": "3"}, "op": {"M": {"kind": {"S": "sleep"}, "seq": {"N": "3"}, "at": {"N": "10"}, "force": {"BOOL": True}}}}])
+def test_what_is_wanted_that_does_not_read_is_refused(intent):
+    with pytest.raises(cli.Refused, match="what is wanted"):
+        passed(intent=intent)
+
+
+@pytest.mark.parametrize("key, other", [("task", TASK + "x"), ("definition", DEFN + "x"), ("address", "3.15.1.9"), ("start", "s-2"), ("seq", 5),
+                                        ("version", 13), ("published", dict(PUBLISHED, id="/change/COTHER"))])
+def test_two_passes_that_differ_in_anything_the_write_binds_are_refused(key, other):
+    first = passed()
+    with pytest.raises(cli.Refused, match=f"differ in {key}"):
+        cli.agreed(first, dict(first, **{key: other}))
+    assert cli.agreed(first, dict(first, cutoff=99, wake=5)) is None      # an intent or a wake after R1 is the bootstrap's cutoff, not a difference

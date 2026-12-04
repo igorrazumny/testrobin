@@ -403,6 +403,130 @@ def ready_setup(clients, want, fetch=download):
         raise Refused("the function is not the ready setup make setup-owner leaves: " + "; ".join(wrong))
 
 
+AGREE = ("task", "definition", "address", "start", "seq", "version", "published")      # what R1 and R2 must agree on
+MISSING = object()
+
+
+def activation_world(clients, account, zone):
+    """The function's own World on the settings this command expects (never the function's own), for reads only."""
+    world = load("owner_world")
+    cfg = world.config(expected(account, zone)["Environment"]["Variables"])
+    return world.World(clients, cfg, load("owner"), load("origin_mover"), load("owner_store"), lambda: 300.0, 0.0)
+
+
+def gate_of(answer, task):
+    """(seq, start) of the app's gate as GET /_control/quiescence gives it (nested under "gate"), for exactly `task`;
+    Refused with every way it is not that. seq is the explicit null of a process that has applied no command yet, or a
+    whole number of at least 0; a missing seq is never taken for null."""
+    owner_ = load("owner")
+    said, *rest = answer
+    if said != "answered":
+        raise Refused(f"the app's gate could not be read ({rest[0]})")
+    status, body = rest
+    gate = body.get("gate") if status == 200 and isinstance(body, dict) else None
+    if not isinstance(gate, dict):
+        raise Refused(f"the app's quiescence answer (status {status}) carries no gate")
+    work, seq, wrong = gate.get("work"), gate.get("seq", MISSING), []
+    if gate.get("task") != task:
+        wrong.append("it is not the service's one task that answers")
+    if not isinstance(gate.get("start"), str) or not gate["start"]:
+        wrong.append("it names no start id")
+    if gate.get("admission") != "closed":
+        wrong.append("its admission is not closed")
+    if gate.get("error") is not None:
+        wrong.append("it reports a gate configuration error")
+    if not (seq is None or (isinstance(seq, int) and not isinstance(seq, bool) and seq >= 0)):      # a missing one reads MISSING, never None
+        wrong.append("its sequence is missing, or neither null nor a whole number of at least 0")
+    shaped = isinstance(work, dict) and set(work) == set(owner_.WORK) and all(
+        isinstance(work[key], bool) == (kind is bool) and isinstance(work[key], kind) and not (kind is int and work[key] < 0) for key, kind in owner_.WORK.items())
+    if not shaped or gate.get("busy") is not any(bool(value) for value in work.values()):
+        wrong.append("its work and busy do not have the shape the owner's gate proof reads")
+    if wrong:
+        raise Refused("the app's gate: " + "; ".join(wrong))
+    return seq, gate["start"]
+
+
+def journal_problems(names, version, journal, address):
+    """Every way the name's journal is not the hand-over activation takes (section 9); empty when it is."""
+    mover = load("origin_mover")
+    why = mover.unsound(names, version, journal)
+    if why:
+        return [f"the name's journal is not the mover's whole journal: {why}"]
+    published, wrong = journal["published"] or {}, []
+    if journal.get("active") is not None:
+        wrong.append("the journal carries an active marker")
+    if journal["open"] is not None:
+        wrong.append("a change of the name is open")
+    if published.get("mode") != "live" or published.get("address") != address:
+        wrong.append(f"the name is not published live for the task's address {address}")
+    if not (isinstance(published.get("id"), str) and re.fullmatch(r"/change/[A-Z0-9]+", published["id"])
+            and isinstance(published.get("claim"), str) and re.fullmatch(r"[0-9a-f]{32}", published["claim"])):
+        wrong.append("the published state has no recorded change id and claim (make origin ARGS=--live records them for a change it made)")
+    if wrong:
+        return wrong
+    if names.change_status(published["id"]) != "INSYNC":
+        wrong.append(f"its change {published['id']} does not read INSYNC")
+    try:
+        held = mover.canonical(names.name, names.listing())
+    except mover.Unreadable as failed:
+        return wrong + [f"the name's record sets: {failed}"]
+    if (held["txt"], held["address"]) != (published.get("txt"), address):
+        wrong.append("the name's record sets are not the published pair")
+    return wrong
+
+
+def intents(ddb, now):
+    """(what is wanted, S): intent#live by the function's own reading, and S, its RAW operator sequence (0 for a
+    valid item without one): the cutoff of the intents the bootstrap does not execute (section 9, v .16)."""
+    world = load("owner_world")
+    answer = asked("what is wanted", lambda: ddb.get_item(TableName=TABLE, Key=INTENT_KEY, ConsistentRead=True))
+    try:
+        item = {key: world.plain(value) for key, value in (answer.get("Item") or {}).items() if key != "pk"}
+    except (ValueError, TypeError, AttributeError):
+        raise Refused("what is wanted did not read as an item") from None
+    want = world.wanted_of(item, now, Refused)
+    return want, item.get("seq") or 0
+
+
+def one_pass(clients, world, now):
+    """ONE fresh reading of everything activation rests on (section 9): the item without an owner, the service settled
+    on one adoptable task, the app's gate of that task, the name's journal and what is wanted. Refused with every way it
+    is not that; else what it binds and what the two passes must agree on."""
+    store, owner_ = load("owner_store"), load("owner")
+    step = store.Step(clients["dynamodb"], TABLE, None, owner_, load("origin_mover"))
+    try:
+        (_, state), (version, journal) = step.read()
+    except store.Problem as problem:
+        raise Refused(f"the lifecycle's state item: {problem}") from None
+    if state is not None:
+        raise Refused("the item holds an owner")
+    if journal is None:
+        raise Refused("the item holds no journal of the name: the name was never handed over")
+    try:
+        snap = world.service([], step.deploy)
+        owner_.wants_one(snap, "activation")
+    except owner_.Unreadable as failed:
+        raise Refused(f"the service: {failed}") from None
+    problem = owner_.settled(snap) or owner_.acceptable(snap)
+    if problem:
+        raise Refused(f"the service: {problem}")
+    seq, start = gate_of(world.ask("GET", "/_control/quiescence"), snap["task"])
+    wrong = journal_problems(world.names, version, journal, snap["address"])
+    if wrong:
+        raise Refused("; ".join(wrong))
+    want, cutoff = intents(clients["dynamodb"], now)
+    published = journal["published"]
+    return {"task": snap["task"], "definition": snap["definition"], "address": snap["address"], "start": start, "seq": seq, "version": version,
+            "published": {key: published.get(key) for key in ("rev", "address", "id", "claim")}, "journal": journal, "cutoff": cutoff, "wake": want["wake"]}
+
+
+def agreed(first, second):
+    """Refused unless the two passes agree on everything the write binds (section 9, v .16)."""
+    differ = [key for key in AGREE if first[key] != second[key]]
+    if differ:
+        raise Refused(f"the two readings differ in {', '.join(differ)}: something changed while activation read; nothing was sent")
+
+
 def main(argv, client=None, clients=None, journal=journal_view):
     if argv == ["--status"]:
         return status(clients or readers(), journal)
