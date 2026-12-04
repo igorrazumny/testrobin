@@ -656,6 +656,87 @@ def test_a_late_receipt_whose_write_is_not_answered_is_read_back_and_written_aga
     assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == ("stopped" if said == "recorded" else "recorded") and w.journal["open"]["id"] == "/change/C0001"
 
 
+def moved_at_the_read_back(w, change):
+    """Make the world's SECOND read of a call show a journal that `change` altered meanwhile; the reads made, to be counted."""
+    real, reads = w.load, []
+
+    def load():
+        reads.append(1)
+        if len(reads) == 2:
+            w.journal, w.version = change(copy.deepcopy(w.journal)), w.version + 1
+        return real()
+    w.load = load
+    return reads
+
+
+MEANWHILE = {"accepted with another id": lambda j: dict(j, open=dict(j["open"], outcome="accepted", id="/change/C9999")),
+             "closed by another refusal": lambda j: mover.close(j, j["open"], "refused: AccessDenied", None, "meanwhile")}
+
+
+@pytest.mark.parametrize("meanwhile", sorted(MEANWHILE))
+@pytest.mark.parametrize("incoming", [{"outcome": "accepted", "detail": "/change/C0001"}, {"outcome": "refused", "detail": "InvalidChangeBatch"}])
+def test_a_receipt_is_not_called_recorded_when_the_journal_read_back_holds_another_answer(incoming, meanwhile):
+    """The owner's contract, trace 35, the name's side: the receipt's write is not answered,
+    and the journal read back holds ANOTHER answer for that claim: an acceptance with another id, or a closing this
+    receipt did not make. That is not this receipt: stopped, as at the hand-in's entry, nothing written, and an
+    accepted id stays as it is."""
+    w = unanswered()
+    receipt = dict(incoming, claim=w.journal["open"]["claim"])
+    reads, saves = moved_at_the_read_back(w, MEANWHILE[meanwhile]), w.saves
+    w.save_mode = ["unknown-lost"]
+    got = mover.step(w, None, receipt=receipt, proof="insync")
+    version, journal = w.version, copy.deepcopy(w.journal)
+    assert got["state"] == "stopped" and "receipt" not in got and "nothing was written" in got["text"] and len(reads) == 2 and w.saves == saves + 1
+    if meanwhile == "accepted with another id":
+        assert (journal["open"]["outcome"], journal["open"]["id"]) == ("accepted", "/change/C9999")
+    else:
+        assert journal["open"] is None and journal["done"][-1]["outcome"] == "refused: AccessDenied"
+    assert not mover.holds(journal, receipt)
+    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == "stopped" and (w.version, w.journal) == (version, journal) and len(w.sent) == 1
+
+
+def test_a_refusal_whose_write_was_kept_without_an_answer_is_found_closed_by_the_entry_it_made():
+    """The control: the write applied and only its answer was lost. The journal read back holds exactly this receipt."""
+    w = unanswered("lost-not-applied")
+    receipt = {"claim": w.journal["open"]["claim"], "outcome": "refused", "detail": "InvalidChangeBatch"}
+    w.save_mode = ["unknown-kept"]
+    assert mover.step(w, None, receipt=receipt, proof="insync")["state"] == "recorded" and w.journal["open"] is None
+    assert (w.journal["done"][-1]["claim"], w.journal["done"][-1]["outcome"]) == (receipt["claim"], "refused: InvalidChangeBatch") and mover.holds(w.journal, receipt)
+
+
+def test_the_journal_holds_a_receipt_only_as_exactly_that_answer():
+    """holds(): the claim open with that very outcome, and for an acceptance that id; or closed by the entry that
+    answer makes. "Closed" alone, or "cannot take it", is not the receipt."""
+    w = unanswered()
+    j, claim = w.journal, w.journal["open"]["claim"]
+    accepted, refused = {"claim": claim, "outcome": "accepted", "detail": "/change/C0001"}, {"claim": claim, "outcome": "refused", "detail": "InvalidChangeBatch"}
+    unheard = {"claim": claim, "outcome": "unanswered", "detail": "TimeoutExpired"}
+    assert mover.holds(j, unheard) and not mover.holds(j, accepted) and not mover.holds(j, refused)        # open, recorded as unanswered
+    assert not mover.holds(dict(j, open=dict(j["open"], claim="e" * 32)), unheard)                         # another claim's open change, with the same outcome
+    taken = dict(j, open=dict(j["open"], outcome="accepted", id="/change/C0001"))
+    assert mover.holds(taken, accepted) and not mover.holds(taken, dict(accepted, detail="/change/C9999")) and not mover.holds(taken, refused) and not mover.holds(taken, unheard)
+    confirmed = mover.close(taken, taken["open"], "accepted", "insync", "later")                            # closed as confirmed, with that id
+    assert mover.holds(confirmed, accepted) and not mover.holds(confirmed, dict(accepted, detail="/change/C9999")) and not mover.holds(confirmed, refused)
+    closed = mover.close(j, j["open"], "refused: InvalidChangeBatch", None, "later")
+    assert mover.holds(closed, refused) and not mover.holds(closed, dict(refused, detail="AccessDenied")) and not mover.holds(closed, accepted) and not mover.holds(closed, unheard)
+    assert not mover.holds(closed, dict(refused, claim="f" * 32)) and not mover.holds(None, refused) and not mover.holds({}, accepted)
+
+
+def test_the_call_that_sent_a_change_hands_its_receipt_back_when_the_journal_read_back_holds_another_answer():
+    """Trace 35 in the mover's own send path: what Route 53 answered goes to the caller, and is not called written,
+    when the journal read back shows another answer for that claim; handed in, it is stopped, and the id there stays."""
+    w = deaf(World())
+    for _ in range(2):
+        mover.step(w, ("live", IP), proof="insync")      # the hand-over's two steps
+    reads = moved_at_the_read_back(w, MEANWHILE["accepted with another id"])
+    w.save_mode = ["ok", "unknown-lost"]                 # the claim is kept; the receipt's write is not answered
+    got = mover.step(w, ("live", IP), proof="insync")
+    claim = w.journal["open"]["claim"]
+    assert got["state"] == "receipt-unsaved" and got["receipt"] == {"claim": claim, "outcome": "accepted", "detail": "/change/C0001"} and len(reads) == 2 and len(w.sent) == 1
+    assert w.journal["open"]["id"] == "/change/C9999"
+    assert mover.step(w, None, receipt=got["receipt"], proof="insync")["state"] == "stopped" and w.journal["open"]["id"] == "/change/C9999"
+
+
 def test_a_published_state_without_a_recorded_id_is_not_recognised_under_the_insync_rule():
     """A state published before this rule existed, or confirmed by the name servers alone, carries no id."""
     w = World()

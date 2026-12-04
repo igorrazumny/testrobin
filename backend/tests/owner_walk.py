@@ -37,7 +37,13 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
     owner hands back is its caller's until it is recorded: a caller that holds one is never answered "stale"
  S8 the wake's numbers never go back; S9 a sleep intent begins at most once (section 5)
  S10 when the owner answers "recorded" for a TERMINAL receipt of the task count (accepted, refused), the state it leaves
-    holds that answer or a settled one: never an unanswered entry with the same id (I3, section 4a.1)
+    holds that answer or a settled one: never an unanswered entry with the same id (I3, section 4a.1). And a receipt of
+    the task count that its caller holds is answered "stale" only when it says "never sent" of an operation that was
+    never in the state, by the walk's own record of every state kept
+ S11 while the write that journals a change of the task count has no answer and could still apply (the store is still
+    at the version it was conditional on), the caller holds that operation's never-sent receipt: the owner lets go of
+    what it knows only behind a closing or a fence that moved the version (I3, trace 34). The walk does not deliver
+    such a write late; it asks, after every step, that none could still land unheld
  L  at rest, with the world quiet, the owner is awake or asleep with nothing owed, or blocked for a stated reason
     (an unanswered change of the task count whose own answer never came, or halted)
 
@@ -52,7 +58,7 @@ Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-twelve planted defects, so that a walk that finds nothing means something.
+fifteen planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -93,6 +99,7 @@ class Probe(suite.World):
         self.crowd_stops, self.lag_made, self.stops = False, 0, 0      # a task of the crowd that goes reads as STOPPED a little later, like a replaced one
         self.owed, self.glimpsed = [], []                # S7's own record: the tasks listed while an accepted stop completes; this step's reading
         self.unheard, self.arrived, self.heard = None, None, None      # the true answer of a change not answered in time; that answer once it has come; the operation it was handed in for
+        self.claims, self.journalled = {}, set()         # S11's own record: unanswered journalling writes by operation, with their version; every operation a kept state held
 
     def service(self):
         snap = super().service()
@@ -117,20 +124,48 @@ class Probe(suite.World):
         self.dying = []
 
     def save(self, version, state):
-        old = copy.deepcopy(self.state)
+        old, at = copy.deepcopy(self.state), self.version
         try:
             got = super().save(version, state)
         except suite.owner.Unreadable:
             self.bad_save = True
+            self.claim(version, state, at)
             raise
         if got != "ok":
             self.bad_save = True
+        if got == "unknown" and self.version == at:      # not answered, and not applied: it may still be on its way
+            self.claim(version, state, at)
         if old is not None and self.state != old:        # kept, whatever the answer said
             self.kept(old, self.state)
         return got
 
+    def claim(self, version, state, at):
+        """An unanswered write that would journal a NEW change of the task count, conditional on the version the store
+        is at: it could still apply. Its operation is the walk's to watch (S11)."""
+        op = state.get("open") or {}
+        if version == at and op.get("kind") == "scale" and op.get("outcome") == "dispatching" and op.get("id") not in self.journalled:
+            self.claims[op["id"]] = version
+
+    def unheld(self, held):
+        """S11, asked after every step with what the caller holds now."""
+        self.claims = {op: version for op, version in self.claims.items() if version == self.version}      # a version that moved on is dead for good
+        for op, version in self.claims.items():
+            if (held or {}).get("op") != op:
+                raise Violation(f"S11 the write that journals the operation {op} was not answered and can still land (the store is still at version {version}), "
+                                "and its caller does not hold the receipt that says it was never sent")
+
+    def stale(self, held, text):
+        """A stale answer lets go for good: it is the contract's only for a never-sent receipt of an operation that was
+        never in the state. Everything else its caller holds is live."""
+        if "stop" in (held or {}):
+            raise Violation(f"S7 an observation its caller holds is answered as stale: {text}")
+        if (held or {}).get("outcome") != "unsent" or held.get("op") in self.journalled:
+            raise Violation(f"S10 a receipt of the task count its caller holds is answered as stale: {text}")
+
     def kept(self, old, new):
         zero = {"pending": 0, "served": 0}
+        if (new.get("open") or {}).get("kind") == "scale":
+            self.journalled.add(new["open"]["id"])
         was, now = old.get("wake") or zero, new.get("wake") or zero
         if now["pending"] < was["pending"] or now["served"] < was["served"] or now["served"] > now["pending"]:
             raise Violation(f"S8 the wake's numbers: {was} -> {now}")
@@ -304,12 +339,14 @@ def invoke(w, held, limit=60):
         got = w.owner.step(w, receipt=held) if held is not None else w.owner.step(w)
         w.step_ended()
         seen.append(got["state"])
-        if got["state"] == "stale":                      # said only of what nothing can apply any more: here its caller holds a live one
-            raise Violation(("S7 an observation" if "stop" in (held or {}) else "S10 a receipt of the task count") + f" its caller holds is answered as stale: {got['text']}")
+        if got["state"] == "stale":                      # said only of what nothing can apply any more
+            w.stale(held, got["text"])
+        final = held is not None and got["state"] in ("recorded", "stale")
+        w.unheld(None if final else got.get("receipt", held))      # S11, with what the caller holds after this step
         if held is not None:
-            if got["state"] == "recorded":
+            if final:
                 op = w.state.get("open") or {}
-                if held.get("outcome") in ("accepted", "refused") and op.get("id") == held.get("op") and op.get("outcome") in ("dispatching", "unknown"):
+                if got["state"] == "recorded" and held.get("outcome") in ("accepted", "refused") and op.get("id") == held.get("op") and op.get("outcome") in ("dispatching", "unknown"):
                     raise Violation(f"S10 a {held['outcome']} receipt is called recorded while its operation is still recorded as {op['outcome']}")
                 held = None
                 continue
