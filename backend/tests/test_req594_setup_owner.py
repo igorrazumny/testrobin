@@ -1,0 +1,335 @@
+"""REQ-594 step 6 part 4 (b), b2.2: deploy/aws/setup-owner.sh sets up the owner's function and leaves it inactive
+(TC-REQ-594-83; the adapter's contract, section 2 and trace 25).
+
+The script runs as itself against a stand-in aws that records every call and keeps what exists in a state file, so a
+first run, a repeat, --status and --remove can be told apart. The stand-in evaluates the role's policy with the IAM
+operators that policy uses, so the simulator's proofs are decided by the policy that was sent.
+"""
+import importlib.util
+import json
+import os
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+LIFE = ROOT / "deploy" / "aws" / "lifecycle"
+SCRIPT = ROOT / "deploy" / "aws" / "setup-owner.sh"
+_SPEC = importlib.util.spec_from_file_location("owner_world_for_setup", LIFE / "owner_world.py")
+world = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(world)
+ACCOUNT, REGION, ZONE = "123456789012", "us-east-2", "Z0ORIGIN0ZONE"
+MODULES = ["owner_function.py", "owner_world.py", "owner_store.py", "owner.py", "origin_mover.py"]
+TABLE = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/testrobin-lifecycle"
+SERVICE = f"arn:aws:ecs:{REGION}:{ACCOUNT}:service/testrobin/testrobin"
+ZONE_ARN = f"arn:aws:route53:::hostedzone/{ZONE}"
+CREDENTIAL = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/testrobin/CONTROL_SECRET"
+MARK = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/testrobin/origin/handed-over"
+NAMES, TYPES, ACTIONS = ("route53:ChangeResourceRecordSets" + key for key in ("NormalizedRecordNames", "RecordTypes", "Actions"))
+
+_FAKE_AWS = r'''#!/usr/bin/env python3
+import fnmatch, json, os, shutil, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"; E = os.environ.get
+def listify(v): return v if isinstance(v, list) else [v]
+def condition(op, key, want, ctx):  # the IAM operators the role's policy uses
+    have = ctx.get(key)
+    if op == "ForAllValues:StringEquals": return have is None or all(h in listify(want) for h in have)
+    if op in ("StringEquals", "ArnEquals"): return have is not None and any(h in listify(want) for h in have)
+    if op == "StringEqualsIfExists": return have is None or any(h in listify(want) for h in have)
+    if op == "Null": return (have is None) == (want == "true")
+    raise SystemExit("unknown operator " + op)
+def grants(s, action, resource, ctx):
+    return (s["Effect"] == "Allow" and action in listify(s["Action"])
+            and any(fnmatch.fnmatchcase(resource, r) for r in listify(s["Resource"]))
+            and all(condition(op, k, v, ctx) for op, block in s.get("Condition", {}).items() for k, v in block.items()))
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(a) + "\n")
+P = os.path.join(D, "state.json")
+state = json.load(open(P)) if os.path.exists(P) else {}
+def save(): json.dump(state, open(P, "w"))
+def arg(flag): return a[a.index(flag) + 1] if flag in a else None
+OPERATION = "".join(word.capitalize() for word in cmd.split()[1].split("-"))
+def gone(code, text="refused"):   # as the AWS CLI writes a failed call: a blank line, then the code and the operation asked
+    sys.stderr.write("\naws: [ERROR]: An error occurred (%s) when calling the %s operation: %s\n" % (code, OPERATION, text)); sys.exit(254)
+def denied():   # a refusal whose text holds every word a careless reader takes for "not there" or "already there"
+    gone("AccessDeniedException", "User: arn:aws:iam::123456789012:user/NoSuchEntity is not authorized to perform it on resource "
+         "ResourceNotFoundException-ParameterNotFound-ResourceConflictException-ResourceAlreadyExistsException")
+def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+if cmd in E("FAKE_READ_FAIL", "").split(","): denied()
+if cmd == "sts get-caller-identity": print(ACCT)
+elif cmd == "route53 list-hosted-zones":
+    print(E("FAKE_ZONES") or json.dumps({"HostedZones": [
+        {"Id": "/hostedzone/Z0ORIGIN0ZONE", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}},
+        {"Id": "/hostedzone/Z0OTHER", "Name": "example.org.", "Config": {"PrivateZone": False}}]}))
+elif cmd == "ssm get-parameter":
+    assert arg("--query") == "Parameter.Name" and "--with-decryption" not in a, a   # the value never passes through
+    if E("FAKE_NO_CREDENTIAL"): gone("ParameterNotFound")
+    print(arg("--name"))
+elif cmd == "dynamodb describe-table":
+    if E("FAKE_NO_TABLE"): gone("ResourceNotFoundException")
+    print("ACTIVE")
+elif cmd == "ecs describe-services": print(E("FAKE_SERVICE", "ACTIVE"))
+elif cmd == "dynamodb get-item":   # the AWS CLI prints nothing at all for a missing item
+    assert "--consistent-read" in a and arg("--projection-expression") == "#o, owner_version" and json.loads(arg("--expression-attribute-names")) == {"#o": "owner"}, a
+    if E("FAKE_ITEM"): print(E("FAKE_ITEM"))
+elif cmd == "iam get-role":
+    if not state.get("role"): gone("NoSuchEntity")
+    print(f"arn:aws:iam::{ACCT}:role/testrobin-owner")
+elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
+elif cmd == "iam put-role-policy":
+    copy("--policy-document", "file://", "policy.json")
+    doc = json.load(open(os.path.join(D, "policy.json")))
+    if E("FAKE_TAMPER"):      # IAM holds something else than what was sent
+        for s in doc["Statement"]: s.pop("Condition", None)
+    json.dump(doc, open(os.path.join(D, "stored.json"), "w"))
+elif cmd == "iam get-role-policy": print(open(os.path.join(D, "stored.json")).read())
+elif cmd == "iam simulate-principal-policy":
+    if E("FAKE_SIM_FAIL"): gone("Throttling")
+    if E("FAKE_SIM_ALLOW"): print("allowed"); sys.exit(0)
+    ctx = {e["ContextKeyName"]: e["ContextKeyValues"] for e in json.loads(arg("--context-entries") or "[]")}
+    doc = json.load(open(os.path.join(D, "stored.json")))
+    with open(os.path.join(D, "simulated.jsonl"), "a") as f:
+        f.write(json.dumps([arg("--action-names"), arg("--resource-arns"), ctx]) + "\n")
+    print("allowed" if any(grants(s, arg("--action-names"), arg("--resource-arns"), ctx) for s in doc["Statement"]) else "implicitDeny")
+elif cmd == "logs create-log-group":
+    if E("FAKE_LOG_DENIED"): denied()
+    if state.get("log"): gone("ResourceAlreadyExistsException")
+    state["log"] = True; save()
+elif cmd == "lambda get-function":
+    if not state.get("function"): gone("ResourceNotFoundException")
+elif cmd == "lambda create-function":
+    state["tries"] = state.get("tries", 0) + 1; save()
+    if state["tries"] <= int(E("FAKE_ASSUME_FAILS", "0")):
+        gone("InvalidParameterValueException", "The role defined for the function cannot be assumed by Lambda.")
+    copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
+    state["function"] = True; save()
+elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip")
+elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json")
+elif cmd == "lambda get-function-configuration":
+    if not state.get("function"): gone("ResourceNotFoundException")
+    print(f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-owner" if "FunctionArn" in arg("--query") else "Active")
+elif cmd == "lambda get-function-concurrency":
+    if not state.get("function"): gone("ResourceNotFoundException")
+    print(E("FAKE_RESERVED_READS") if state.get("reserved") and E("FAKE_RESERVED_READS") else state.get("reserved", "None"))
+elif cmd == "lambda get-account-settings":
+    assert arg("--query") == "AccountLimit.UnreservedConcurrentExecutions", a
+    print(E("FAKE_UNRESERVED", "1000"))
+elif cmd == "lambda put-function-concurrency":
+    assert arg("--reserved-concurrent-executions") == "1", a
+    if E("FAKE_NO_CONCURRENCY"): gone("InvalidParameterValueException", "it decreases the account's UnreservedConcurrentExecution below its minimum value of [100]")
+    state["reserved"] = "1"; save()
+elif cmd == "lambda put-function-event-invoke-config":
+    assert (arg("--maximum-retry-attempts"), arg("--maximum-event-age-in-seconds")) == ("0", "60"), a
+    state["async"] = E("FAKE_ASYNC", "0\t60"); save()
+elif cmd == "lambda get-function-event-invoke-config":
+    if not state.get("async"): gone("ResourceNotFoundException")
+    print(state["async"])
+elif cmd == "events put-rule": state["rule"] = True; save(); print(f"arn:aws:events:us-east-2:{ACCT}:rule/testrobin-owner")
+elif cmd == "lambda add-permission":
+    assert arg("--statement-id") == "testrobin-owner-schedule" and arg("--principal") == "events.amazonaws.com", a
+    if E("FAKE_PERMISSION_DENIED"): denied()
+    if state.get("permission"): gone("ResourceConflictException", "The statement id provided already exists.")
+    state["permission"] = True; save()
+elif cmd == "events put-targets": print(E("FAKE_TARGETS_FAILED", "0"))
+elif cmd == "lambda invoke":
+    open(a[a.index("--cli-binary-format") + 2], "w").write(E("FAKE_ANSWER", '{"phase": null, "state": "inactive", "steps": 1}'))
+    print(E("FAKE_INVOKE_ERROR", "None"))
+elif cmd == "events describe-rule":
+    if not state.get("rule"): gone("ResourceNotFoundException")
+    print("ENABLED")
+elif cmd == "events delete-rule": state.pop("rule", None); save()
+elif cmd == "lambda delete-function": state.pop("function", None); state.pop("reserved", None); state.pop("async", None); save()
+elif cmd == "iam delete-role": state.pop("role", None); save()
+elif cmd in ("logs put-retention-policy", "lambda wait", "events remove-targets", "iam delete-role-policy"): pass
+else: gone("UnexpectedCall", "unexpected aws call: " + cmd)
+'''
+
+READS = {"sts get-caller-identity", "route53 list-hosted-zones", "ssm get-parameter", "dynamodb describe-table", "ecs describe-services", "dynamodb get-item",
+         "iam get-role", "iam get-role-policy", "iam simulate-principal-policy", "lambda get-function", "lambda get-function-configuration",
+         "lambda get-function-concurrency", "lambda get-account-settings", "lambda get-function-event-invoke-config", "events describe-rule", "lambda wait"}
+OWNED = json.dumps({"Item": {"owner_version": {"N": "3"}}})
+
+
+@pytest.fixture
+def fake(tmp_path):
+    folder = tmp_path / "aws"
+    (folder / "bin").mkdir(parents=True)
+    aws = folder / "bin" / "aws"
+    aws.write_text(_FAKE_AWS)
+    aws.chmod(0o755)
+    return folder
+
+
+def run(fake, *args, **env):
+    e = dict(os.environ, FAKE_DIR=str(fake), PATH=f"{fake / 'bin'}:{os.environ['PATH']}", OWNER_PAUSE="0", OWNER_TRIES="3")
+    e.update(env)
+    return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e, timeout=120)
+
+
+def calls(fake, since=0):
+    path = fake / "calls.jsonl"
+    return [json.loads(line) for line in path.read_text().splitlines()][since:] if path.exists() else []
+
+
+def names(entries):
+    return [" ".join(c[:2]) for c in entries]
+
+
+def call(fake, name):
+    return next(c for c in calls(fake) if " ".join(c[:2]) == name)
+
+
+def writes(fake, since=0):
+    return [name for name in names(calls(fake, since)) if name not in READS]
+
+
+def test_the_first_setup_reads_first_makes_each_thing_in_its_order_and_leaves_ownership_inactive(fake):
+    r = run(fake)
+    assert r.returncode == 0, r.stderr
+    made = names(calls(fake))
+    order = ["dynamodb get-item", "iam create-role", "iam put-role-policy", "iam simulate-principal-policy", "logs create-log-group", "lambda create-function",
+             "lambda get-account-settings", "lambda put-function-concurrency", "lambda put-function-event-invoke-config", "events put-rule", "lambda add-permission",
+             "events put-targets", "lambda invoke"]
+    assert [made.index(step) for step in order] == sorted(made.index(step) for step in order), made
+    assert max(i for i, name in enumerate(made) if name == "iam simulate-principal-policy") < made.index("lambda create-function")      # proved before the function exists
+    assert made.index("lambda put-function-concurrency") < [i for i, name in enumerate(made) if name == "lambda get-function-concurrency"][-1] < made.index("events put-rule")
+    assert "ssm put-parameter" not in made and "dynamodb create-table" not in made      # the credential and the table are never made here
+    create = call(fake, "lambda create-function")
+    for flag, value in (("--runtime", "python3.13"), ("--architectures", "arm64"), ("--handler", "owner_function.handler"), ("--timeout", "300"), ("--memory-size", "256")):
+        assert create[create.index(flag) + 1] == value
+    rule = call(fake, "events put-rule")
+    assert rule[rule.index("--schedule-expression") + 1] == "rate(1 minute)"
+    with zipfile.ZipFile(fake / "function.zip") as z:
+        assert z.namelist() == MODULES and all(z.read(name) == (LIFE / name).read_bytes() for name in MODULES)
+    env = json.loads((fake / "env.json").read_text())["Variables"]
+    cfg = world.config(env)                              # the function's own reading of its environment: nothing missing, nothing malformed
+    assert set(env) == set(world.SETTINGS.values()) and env["ECS_SERVICE_ARN"] == SERVICE and (cfg["zone"], cfg["name"]) == (ZONE, "origin.app.testrobin.ai.")
+    assert (env["CONTROL_CREDENTIAL_PARAM"], env["HANDOVER_MARK_PARAM"], env["LIFECYCLE_TABLE"]) == ("/testrobin/CONTROL_SECRET", "/testrobin/origin/handed-over", "testrobin-lifecycle")
+    assert "it answers: inactive" in r.stdout and r.stdout.rstrip().splitlines()[-1].startswith("Ownership is INACTIVE")
+
+
+def test_a_repeat_makes_nothing_twice_and_brings_the_code(fake):
+    assert run(fake).returncode == 0
+    since = len(calls(fake))
+    r = run(fake)
+    again = names(calls(fake, since))
+    assert r.returncode == 0, r.stderr
+    assert not {"iam create-role", "lambda create-function", "lambda put-function-concurrency", "lambda get-account-settings"} & set(again)      # reserved already: it reads 1
+    assert "lambda update-function-code" in again and "lambda update-function-configuration" in again and "lambda add-permission" in again      # the permission is there: a conflict, read by its code
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_NO_CREDENTIAL": "1"}, "make setup-lifecycle makes it"), ({"FAKE_NO_TABLE": "1"}, "the lifecycle table testrobin-lifecycle is not there"),
+    ({"FAKE_SERVICE": "DRAINING"}, "reads DRAINING, not ACTIVE"), ({"FAKE_SERVICE": "None"}, "not ACTIVE"), ({"FAKE_ITEM": OWNED}, "ownership is ACTIVE"),
+    ({"FAKE_ITEM": json.dumps({"Item": {"owner": {"S": "{}"}}})}, "ownership is ACTIVE"), ({"FAKE_ITEM": "[]"}, "the item app could not be read"),
+    ({"FAKE_READ_FAIL": "ssm get-parameter"}, "could not read whether it exists"), ({"FAKE_READ_FAIL": "dynamodb describe-table"}, "could not read whether it exists"),
+    ({"FAKE_READ_FAIL": "ecs describe-services"}, "could not be read"), ({"FAKE_READ_FAIL": "dynamodb get-item"}, "the item app could not be read"),
+    ({"FAKE_READ_FAIL": "route53 list-hosted-zones"}, "the hosted zones could not be read"),
+    ({"FAKE_ZONES": json.dumps({"HostedZones": [{"Id": "/hostedzone/Z1", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}] * 2})}, "zone could not be told")])
+def test_what_is_missing_unreadable_or_already_owned_stops_the_setup_before_anything_is_made(fake, env, said):
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr and writes(fake) == [], (r.stderr, writes(fake))
+
+
+def test_the_role_may_do_what_the_owner_does_and_nothing_else(fake):
+    assert run(fake).returncode == 0
+    policy = {s["Sid"]: s for s in json.loads((fake / "policy.json").read_text())["Statement"]}
+    assert json.loads((fake / "trust.json").read_text())["Statement"][0]["Principal"] == {"Service": "lambda.amazonaws.com"}
+    assert policy["ReadOwnItems"]["Condition"] == {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app", "intent#live"]}, "Null": {"dynamodb:LeadingKeys": "false"}}
+    assert policy["WriteOwnJournals"]["Condition"] == {
+        "ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["pk", "owner", "owner_version", "origin_journal", "origin_version"]},
+        "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"}, "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}}
+    assert (policy["TheService"]["Action"], policy["TheService"]["Resource"]) == (["ecs:DescribeServices", "ecs:UpdateService"], SERVICE)
+    assert policy["ChangeOriginName"]["Resource"] == ZONE_ARN and policy["ChangeOriginName"]["Condition"] == {
+        "ForAllValues:StringEquals": {NAMES: ["origin.app.testrobin.ai"], TYPES: ["A", "TXT"], ACTIONS: ["CREATE", "DELETE"]}, "Null": {NAMES: "false", TYPES: "false", ACTIONS: "false"}}
+    assert policy["CredentialAndMark"]["Resource"] == [CREDENTIAL, MARK] and policy["DecryptCredential"]["Condition"]["StringEquals"]["kms:EncryptionContext:PARAMETER_ARN"] == CREDENTIAL
+    actions = sorted(action for s in policy.values() for action in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]]))
+    assert actions == sorted(["dynamodb:GetItem", "dynamodb:UpdateItem", "ecs:DescribeServices", "ecs:UpdateService", "ecs:ListTasks", "ecs:DescribeTasks", "ecs:DescribeTaskDefinition",
+                              "ec2:DescribeNetworkInterfaces", "route53:ListResourceRecordSets", "route53:ChangeResourceRecordSets", "route53:GetChange", "ssm:GetParameter",
+                              "kms:Decrypt", "logs:CreateLogStream", "logs:PutLogEvents"])
+    asked = [json.loads(line) for line in (fake / "simulated.jsonl").read_text().splitlines()]
+    name = {NAMES: ["origin.app.testrobin.ai"]}
+    for proof in (["dynamodb:GetItem", TABLE, {"dynamodb:LeadingKeys": ["intent#dry-run"]}], ["dynamodb:UpdateItem", TABLE, {"dynamodb:LeadingKeys": ["app"], "dynamodb:Attributes": ["owner", "dry_run"]}],
+                  ["dynamodb:DeleteItem", TABLE, {"dynamodb:LeadingKeys": ["app"]}], ["ecs:UpdateService", SERVICE.replace("/testrobin/testrobin", "/testrobin/another"), {}],
+                  ["lambda:InvokeFunction", f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner", {}], ["route53:ChangeResourceRecordSets", ZONE_ARN, {}],
+                  ["route53:ChangeResourceRecordSets", ZONE_ARN, {**name, TYPES: ["CNAME"], ACTIONS: ["CREATE", "DELETE"]}],
+                  ["route53:ChangeResourceRecordSets", ZONE_ARN, {**name, TYPES: ["A", "TXT"], ACTIONS: ["UPSERT"]}],
+                  ["route53:ChangeResourceRecordSets", ZONE_ARN, {NAMES: ["app.testrobin.ai"], TYPES: ["A", "TXT"], ACTIONS: ["CREATE", "DELETE"]}],
+                  ["route53:ChangeResourceRecordSets", "arn:aws:route53:::hostedzone/ZOTHERZONE000", {**name, TYPES: ["A", "TXT"], ACTIONS: ["CREATE", "DELETE"]}],
+                  ["ssm:GetParameter", MARK, {}], ["ssm:GetParameter", CREDENTIAL.replace("CONTROL_SECRET", "DATABASE_URL"), {}]):
+        assert proof in asked, proof
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_TAMPER": "1"}, "the role's policy is not the one just set"), ({"FAKE_SIM_ALLOW": "1"}, "IAM's simulator does not show"),
+                                       ({"FAKE_SIM_FAIL": "1"}, "IAM's simulator does not show")])
+def test_a_policy_that_reads_back_different_and_a_simulator_that_proves_nothing_stop_before_the_function(fake, env, said):
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr and not {"lambda create-function", "logs create-log-group", "events put-rule"} & set(names(calls(fake)))
+
+
+@pytest.mark.parametrize("env, said, put", [
+    ({"FAKE_UNRESERVED": "100"}, "the account has 100 unreserved and must keep 100", False), ({"FAKE_UNRESERVED": "None"}, "did not read as a number", False),
+    ({"FAKE_READ_FAIL": "lambda get-account-settings"}, "unreserved concurrency could not be read", False), ({"FAKE_NO_CONCURRENCY": "1"}, "was refused", True),
+    ({"FAKE_RESERVED_READS": "2"}, "reads 2, not 1", True), ({"FAKE_READ_FAIL": "lambda get-function-concurrency"}, "reservation could not be read", False)])
+def test_a_function_that_is_not_reserved_gets_no_schedule_and_the_words_say_what_exists(fake, env, said, put):
+    r = run(fake, **env)
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "ownership is INACTIVE" in r.stderr and "this run made no schedule" in r.stderr, r.stderr
+    assert ("lambda put-function-concurrency" in made) == put and not {"events put-rule", "lambda add-permission", "events put-targets", "lambda invoke"} & set(made)
+
+
+def test_the_last_unreserved_run_the_account_may_give_is_taken(fake):
+    r = run(fake, FAKE_UNRESERVED="101")
+    assert r.returncode == 0 and "reserved: 1" in r.stdout
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_ASYNC": "2\t21600"}, "read 2 21600, not 0 retries and 60 s"), ({"FAKE_READ_FAIL": "lambda get-function-event-invoke-config"}, "could not be read back")])
+def test_asynchronous_settings_that_do_not_read_back_stop_before_the_schedule(fake, env, said):
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr and "events put-rule" not in names(calls(fake))
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_PERMISSION_DENIED": "1"}, "the schedule may not invoke the function"), ({"FAKE_TARGETS_FAILED": "1"}, "target was refused"),
+                                       ({"FAKE_INVOKE_ERROR": "Unhandled"}, "first run failed (Unhandled)"), ({"FAKE_ANSWER": '{"state": "progress"}'}, 'answered "progress"'),
+                                       ({"FAKE_ANSWER": "[]"}, "it must answer inactive"), ({"FAKE_LOG_DENIED": "1"}, "log could not be made")])
+def test_a_refusal_is_read_by_its_code_and_a_first_run_that_does_not_answer_inactive_fails(fake, env, said):
+    """The permission's refusal holds the words "ResourceConflictException" in its text: only the code at its place counts."""
+    r = run(fake, **env)
+    assert r.returncode == 1 and said in r.stderr, r.stderr
+
+
+def test_lambda_that_cannot_assume_the_new_role_yet_is_tried_again(fake):
+    assert run(fake, FAKE_ASSUME_FAILS="2").returncode == 0 and names(calls(fake)).count("lambda create-function") == 3
+    assert "function:    Active" in run(fake, "--status").stdout
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_ITEM": OWNED}, "ownership is ACTIVE"), ({"FAKE_READ_FAIL": "dynamodb get-item"}, "it is not known whether an owner is active")])
+def test_remove_refuses_while_an_owner_is_on_the_item_or_the_item_cannot_be_read(fake, env, said):
+    assert run(fake).returncode == 0
+    since = len(calls(fake))
+    r = run(fake, "--remove", **env)
+    assert r.returncode == 1 and said in r.stderr and "nothing was removed" in r.stderr and writes(fake, since) == []
+
+
+def test_remove_takes_the_schedule_the_function_and_the_role_and_status_only_reads(fake):
+    nothing = run(fake, "--status")
+    assert nothing.returncode == 0 and nothing.stdout.count("missing") == 5 and "INACTIVE" in nothing.stdout and writes(fake) == []
+    assert run(fake).returncode == 0
+    since = len(calls(fake))
+    everything = run(fake, "--status")
+    assert everything.returncode == 0 and writes(fake, since) == [] and "missing" not in everything.stdout
+    for line in ("reservation: 1", "asynchronous (retries, oldest event in s): 0 60", "schedule:    ENABLED", "ownership:   INACTIVE"):
+        assert line in everything.stdout, everything.stdout
+    assert "ACTIVE (the item holds an owner)" in run(fake, "--status", FAKE_ITEM=OWNED).stdout and "unreadable" in run(fake, "--status", FAKE_READ_FAIL="dynamodb get-item").stdout
+    since = len(calls(fake))
+    r = run(fake, "--remove")
+    assert r.returncode == 0 and writes(fake, since) == ["events remove-targets", "events delete-rule", "lambda delete-function", "iam delete-role-policy", "iam delete-role"]
+    assert "kept: the table testrobin-lifecycle" in r.stdout and run(fake, "--status").stdout.count("missing") == 5
+
+
+def test_other_arguments_change_nothing(fake):
+    for args in (["--live"], ["--status", "--remove"]):
+        r = run(fake, *args)
+        assert r.returncode == 1 and calls(fake) == []
