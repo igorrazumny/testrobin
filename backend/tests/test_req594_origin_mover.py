@@ -800,3 +800,98 @@ def test_under_the_insync_rule_a_published_state_without_its_claim_is_not_recogn
     assert got["state"] == "stopped" and "has no claim recorded with it" in got["text"] and len(deaf_w.sent) == len(w.sent)
     plain = mover.step(w, ("live", IP))
     assert plain["state"] == "done" and plain["evidence"]["claim"] is None and plain["evidence"]["confirmed"] == "servers"
+
+
+class HeldClaim:
+    """The world's store with ONE write on its way: the first write that claims a new change is not answered and not
+    applied. arrive() delivers it: like every conditional write it applies only while the journal is at its version."""
+
+    def __init__(self, w):
+        self.real, self.write = w.save, None
+        w.save = self.save
+
+    def save(self, version, journal):
+        if self.write is None and (journal.get("open") or {}).get("outcome") == "dispatching":
+            self.write = (version, copy.deepcopy(journal))
+            return "unknown"
+        return self.real(version, journal)
+
+    def arrive(self):
+        return self.real(*self.write)
+
+
+def claiming(saves=()):
+    """(the world, its held claim, what the step answered, the journal before): a change to live whose claim's own write
+    is not answered and stays on its way; `saves` are the answers of the writes the step makes after it."""
+    w = World()
+    w.run(("parked", None))
+    before, held = (w.version, copy.deepcopy(w.journal), len(w.sent)), HeldClaim(w)
+    w.save_mode = list(saves)
+    got = mover.step(w, ("live", IP))
+    assert held.write is not None and held.write[0] == before[0] and len(w.sent) == before[2]      # nothing went to Route 53
+    return w, held, got, before
+
+
+def test_a_claim_that_reads_back_absent_is_fenced_before_the_call_says_that_nothing_is_owed():
+    """The owner's contract v .12, I3 and trace 36: the claim's own
+    write is not answered and the journal reads back without it. That is no evidence: the journal as read is written
+    again, unchanged; then nothing is owed, and the claim's write, delivered late, is refused by its condition."""
+    w, held, got, (version, journal, sent) = claiming()
+    assert got["state"] == "store-unknown" and "can no longer be written" in got["text"] and "receipt" not in got
+    assert (w.version, w.journal) == (version + 1, journal) and len(w.sent) == sent      # the fence: the same journal, one version further
+    assert held.arrive() == "conflict" and w.journal == journal
+    assert w.run(("live", IP)) == ["sent", "done"]
+
+
+@pytest.mark.parametrize("fence", ["unknown-lost", "conflict", "unknown-kept"])
+@pytest.mark.parametrize("lands", [False, True])
+def test_a_fence_that_is_not_confirmed_hands_the_never_sent_receipt_back_and_void_is_said_only_behind_one(fence, lands):
+    """Trace 36 and 37: with the fence not confirmed the call hands back the receipt that says nothing was sent. Handed
+    in while the claim is still not there, the journal is fenced again and the receipt is void: settled without a
+    change. A claim that landed meanwhile is closed by the receipt as never sent."""
+    w, held, got, (version, journal, sent) = claiming([fence])
+    receipt = got["receipt"]
+    assert got["state"] == "never-sent" and (receipt["outcome"], receipt["detail"]) == ("refused", mover.NEVER_SENT) and w.journal == journal
+    if lands and fence != "unknown-kept":
+        assert held.arrive() == "ok" and w.journal["open"]["outcome"] == "dispatching"
+        handed = mover.step(w, None, receipt=receipt)
+        assert handed["state"] == "recorded" and w.journal["open"] is None and w.journal["done"][-1]["outcome"] == "refused: never sent by its caller"
+    else:
+        handed = mover.step(w, None, receipt=receipt)
+        assert handed["state"] == "void" and handed["journal"]["where"] == "absent" and w.journal == journal and held.arrive() == "conflict"
+    assert len(w.sent) == sent and w.run(("live", IP)) == ["sent", "done"]
+
+
+def test_a_fence_that_loses_to_the_claim_stops_and_the_receipt_then_closes_the_claim():
+    """Trace 37, the order claim before fence: the hand-in reads the journal without the claim, and the claim's write
+    lands before the fence. The fence loses its condition: stopped, not void; the next hand-in finds the claim."""
+    w, held, got, (version, journal, sent) = claiming(["unknown-lost"])
+    receipt, real = got["receipt"], w.load
+
+    def read_and_then_it_lands():
+        read = real()
+        w.load = real
+        assert held.arrive() == "ok"
+        return read
+    w.load = read_and_then_it_lands
+    judged = mover.step(w, None, receipt=receipt)
+    assert judged["state"] == "stopped" and "not settled" in judged["text"] and judged["journal"]["where"] == "absent" and w.journal["open"]["outcome"] == "dispatching"
+    assert mover.step(w, None, receipt=receipt)["state"] == "recorded" and w.journal["open"] is None and len(w.sent) == sent
+
+
+def test_a_never_sent_closing_whose_answer_was_lost_is_the_receipts_record_and_other_receipts_get_no_fence():
+    """Trace 37: the claim was kept, its closing as never sent was kept too, and both answers
+    were lost. The receipt handed in is recorded by that closing, with no fence and no write. A receipt of a request
+    that WAS sent, whose claim is not there, is stopped, and nothing is written for it either."""
+    w = World()
+    w.run(("parked", None))
+    sent = len(w.sent)
+    w.save_mode = ["unknown-kept", "unknown-kept"]
+    got = mover.step(w, ("live", IP))
+    assert got["state"] == "never-sent" and w.journal["open"] is None and w.journal["done"][-1]["outcome"] == "never_sent"
+    version, journal = w.version, copy.deepcopy(w.journal)
+    assert mover.step(w, None, receipt=got["receipt"])["state"] == "recorded" and (w.version, w.journal) == (version, journal)
+    stray = mover.step(w, None, receipt={"claim": "f" * 32, "outcome": "accepted", "detail": "/change/C0007"})
+    assert stray["state"] == "stopped" and stray["journal"] == {"where": "absent", "outcome": None, "id": None} and (w.version, w.journal) == (version, journal)
+    refusal = mover.step(w, None, receipt={"claim": got["receipt"]["claim"], "outcome": "refused", "detail": "InvalidChangeBatch"})      # Route 53's refusal is not that closing
+    assert refusal["state"] == "stopped" and refusal["journal"]["outcome"] == "never_sent" and len(w.sent) == sent
