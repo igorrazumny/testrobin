@@ -126,3 +126,79 @@ def test_the_invoking_client_waits_longer_than_the_function_may_run_and_tries_on
 @pytest.mark.parametrize("argv", [[], ["--receipt"], ["--receipt", "a", "b"], ["--live"], ["--activate"]])
 def test_other_arguments_and_modes_not_built_send_nothing(capsys, argv):
     assert cli.main(argv, client=Untouchable()) == 1
+
+
+# --- --status (the contract's section 7, v .16): reads only, says what it cannot read, labels persisted observations ---
+
+APP = {"pk": {"S": "app"}}
+INTENT = {"pk": {"S": "intent#live"}}
+STATE = {"epoch": "e" * 32, "phase": "proving", "route": "alb", "task": "arn:t", "definition": "arn:d", "address": "10.0.0.1",
+         "gate": {"state": "closed", "seq": 4}, "wake": {"pending": 2, "served": 0}, "back_seen": 7, "sleep_seen": 7,
+         "goal": {"kind": "wake", "since": 1000}, "done": [{"what": "started", "at": 1500}]}
+JOURNAL = {"handover": {"id": "a" * 32}, "owner": "a" * 32, "active": {"epoch": "e" * 32, "at": 900}}
+
+
+def typed(owner=None, journal=None):
+    item = dict(APP)
+    if owner is not None:
+        item.update(owner={"S": json.dumps(owner)}, owner_version={"N": "3"})
+    if journal is not None:
+        item.update(origin_journal={"S": json.dumps(journal)}, origin_version={"N": "25"})
+    return item
+
+
+def readers_for(app=None, intent=None, reserved=1, app_error=None, reserved_error=None):
+    ddb = boto3.client("dynamodb", region_name="us-east-2", **NO_KEYS)
+    lam = client()
+    d, l = Stubber(ddb), Stubber(lam)
+    if app_error:
+        d.add_client_error("get_item", service_error_code=app_error, expected_params={"TableName": "testrobin-lifecycle", "Key": APP, "ConsistentRead": True})
+    else:
+        d.add_response("get_item", {"Item": app} if app else {}, {"TableName": "testrobin-lifecycle", "Key": APP, "ConsistentRead": True})
+    d.add_response("get_item", {"Item": intent} if intent else {}, {"TableName": "testrobin-lifecycle", "Key": INTENT, "ConsistentRead": True})
+    if reserved_error:
+        l.add_client_error("get_function_concurrency", service_error_code=reserved_error)
+    else:
+        l.add_response("get_function_concurrency", {"ReservedConcurrentExecutions": reserved} if reserved is not None else {}, {"FunctionName": "testrobin-owner"})
+    d.activate(), l.activate()
+    return {"dynamodb": ddb, "lambda": lam}
+
+
+@pytest.fixture
+def record(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "EPOCHS", tmp_path / "owner_epochs.jsonl")
+    return tmp_path / "owner_epochs.jsonl"
+
+
+def test_status_on_an_item_without_owner_reads_and_says_inactive(capsys, record):
+    assert cli.main(["--status"], clients=readers_for(typed(journal={"handover": {"id": "a" * 32}})), journal=lambda: ["journal: as make origin shows it"]) == 0
+    out = capsys.readouterr().out
+    assert "ownership:   INACTIVE" in out and "reservation: 1" in out and '"wake": 0' in out and "activation attempts recorded: 0" in out and "as make origin shows it" in out
+
+
+def test_status_on_a_coherent_owner_labels_persisted_observations_and_ages_from_their_source(capsys, record):
+    record.write_text('{"epoch": "x"}\n{"epoch": "y"}\n')
+    intent = {"pk": {"S": "intent#live"}, "wake_pending": {"N": "2"}}
+    assert cli.status(readers_for(typed(STATE, JOURNAL), intent), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert "ACTIVE: epoch " + "e" * 32 + ", phase proving, owner_version 3, journal version 25" in out and "persisted observation, not a current reading" in out
+    assert "goal wake since 1000 s ago" in out and "started (500 s ago)" in out and "pending 2, served 0; back_seen 7, sleep_seen 7" in out
+    assert "activation attempts recorded: 2; the last: {\"epoch\": \"y\"}" in out
+
+
+@pytest.mark.parametrize("app, error", [(typed(STATE), None), (typed(journal=JOURNAL), None), (typed(dict(STATE, epoch="f" * 32), JOURNAL), None), (None, "ProvisionedThroughputExceededException")])
+def test_status_says_an_item_it_cannot_read_as_one_activation_unreadable_never_inactive(capsys, record, app, error):
+    assert cli.status(readers_for(app, app_error=error), journal=lambda: []) == 1
+    out = capsys.readouterr().out
+    assert "ownership:   UNREADABLE" in out and "INACTIVE" not in out and "reservation: 1" in out      # the other parts are still read and shown
+
+
+@pytest.mark.parametrize("intent, reserved_error, journal_fails", [
+    ({"pk": {"S": "intent#live"}, "wake_pending": {"S": "two"}}, None, False), (None, "ServiceException", False), (None, None, True)])
+def test_status_says_each_part_it_cannot_read_and_ends_with_1(capsys, record, intent, reserved_error, journal_fails):
+    def journal():
+        if journal_fails:
+            raise RuntimeError("the name servers did not answer")
+        return []
+    assert cli.status(readers_for(typed(), intent, reserved_error=reserved_error), journal=journal) == 1
+    assert "UNREADABLE" in capsys.readouterr().out

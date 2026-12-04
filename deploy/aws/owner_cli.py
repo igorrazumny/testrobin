@@ -86,7 +86,91 @@ def hand_in(receipt, client):
     return 1, f"the owner's answer for this receipt is not final ({state!r}); the file stays where it is\n{shown}"
 
 
-def main(argv, client=None):
+TABLE = "testrobin-lifecycle"
+INTENT_KEY = {"pk": {"S": "intent#live"}}
+EPOCHS = Path.home() / ".testrobin" / "owner_epochs.jsonl"      # the activation attempts' record (b2.3b writes it)
+
+
+def readers():
+    """The read-only clients of --status: one attempt each, bound to this account's region."""
+    import boto3
+    from botocore.config import Config
+    once = Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=10)
+    return {name: boto3.client(name, region_name=REGION, config=once) for name in ("dynamodb", "lambda")}
+
+
+def journal_view():
+    """The name's journal exactly as make origin ARGS=--status shows it: its own rendering, which reads and never writes."""
+    origin = load_origin()
+    return origin.mover.view(origin.World(changing=False))
+
+
+def load_origin():
+    spec = importlib.util.spec_from_file_location("origin_for_owner_cli", HERE / "origin.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def age(at, now):
+    return f"{max(0, int(now - at))} s ago" if isinstance(at, (int, float)) and not isinstance(at, bool) else "unknown"
+
+
+def status(clients, journal=journal_view, now=None):
+    """Reads only (the contract's section 7, v .16): no credential, no request to the app. 0, or 1 when a part could
+    not be read: that part is said as unreadable, never as absent."""
+    import time
+    store, world, owner_ = load("owner_store"), load("owner_world"), load("owner")
+    now, failed = time.time() if now is None else now, False
+    try:
+        (version, state), (jversion, _) = store.Step(clients["dynamodb"], TABLE, None, owner_, load("origin_mover")).read()
+    except store.Problem as problem:
+        say(f"ownership:   UNREADABLE ({problem}); nothing is concluded from it")
+        failed, state = True, None
+    else:
+        if state is None:
+            say("ownership:   INACTIVE (no owner on the item)")
+        else:
+            say(f"ownership:   ACTIVE: epoch {state.get('epoch')}, phase {state.get('phase')}, owner_version {version}, journal version {jversion}")
+            op, goal, wake = state.get("open") or {}, state.get("goal") or {}, state.get("wake") or {}
+            say(f"bound:       task {state.get('task')}, definition {state.get('definition')}, address {state.get('address')}, start {state.get('start')}")
+            say(f"gate:        {state.get('gate')} (the owner's persisted observation, not a current reading)")
+            say(f"open:        {op.get('kind')} {op.get('id')} outcome {op.get('outcome')}" if op else "open:        nothing")
+            say(f"held:        {'a receipt of the name is held' if state.get('held') else 'nothing'}")
+            say(f"route:       {state.get('route')}; goal {goal.get('kind')} since {age(goal.get('since'), now)}" if goal else f"route:       {state.get('route')}; no goal")
+            say(f"wake:        pending {wake.get('pending', 0)}, served {wake.get('served', 0)}; back_seen {state.get('back_seen', 0)}, sleep_seen {state.get('sleep_seen', 0)}")
+            for entry in (state.get("done") or [])[-3:]:
+                say(f"done:        {entry.get('what')} ({age(entry.get('at'), now)})")
+    try:
+        answer = clients["dynamodb"].get_item(TableName=TABLE, Key=INTENT_KEY, ConsistentRead=True)
+        item = {key: world.plain(value) for key, value in (answer.get("Item") or {}).items() if key != "pk"}
+        say(f"wanted:      {json.dumps(world.wanted_of(item, now, owner_.Unreadable), sort_keys=True)}")
+    except Exception as unread:  # noqa: BLE001 - any failure of this read is said, never taken for "nothing wanted"
+        say(f"wanted:      UNREADABLE ({type(unread).__name__}: {unread})")
+        failed = True
+    try:
+        reserved = clients["lambda"].get_function_concurrency(FunctionName=FUNCTION).get("ReservedConcurrentExecutions")
+        say(f"reservation: {reserved if reserved is not None else 'none'}")
+    except Exception as unread:  # noqa: BLE001
+        say(f"reservation: UNREADABLE ({type(unread).__name__})")
+        failed = True
+    try:
+        attempts = EPOCHS.read_text().splitlines() if EPOCHS.exists() else []
+        say(f"activation attempts recorded: {len(attempts)}" + (f"; the last: {attempts[-1]}" if attempts else ""))
+    except OSError as unread:
+        say(f"activation attempts: UNREADABLE ({type(unread).__name__})")
+        failed = True
+    try:
+        say("\n".join(journal()))
+    except Exception as unread:  # noqa: BLE001
+        say(f"journal:     UNREADABLE ({type(unread).__name__}: {unread})")
+        failed = True
+    return 1 if failed else 0
+
+
+def main(argv, client=None, clients=None, journal=journal_view):
+    if argv == ["--status"]:
+        return status(clients or readers(), journal)
     if argv[:1] == ["--receipt"] and len(argv) == 2:
         try:
             receipt = receipt_from(argv[1])
@@ -96,8 +180,8 @@ def main(argv, client=None):
         code, text = hand_in(receipt, client or invoker())
         say(text)
         return code
-    if argv in (["--status"], ["--activate"]):
-        say(f"{argv[0]} is not built yet (b2.3a builds --status, b2.3b --activate); nothing was read or sent")
+    if argv == ["--activate"]:
+        say("--activate is not built yet (b2.3b); nothing was read or sent")
         return 1
     say(USAGE)
     return 1
