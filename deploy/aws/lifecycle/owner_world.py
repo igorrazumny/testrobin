@@ -13,22 +13,29 @@ readiness over HTTPS, the task count, what is wanted (the item intent#live), and
   a connect and each wait for bytes, not a whole call. A read left behind changes nothing and its answer is never used;
   such reads are bounded in number. A CHANGE left behind (the task count, a name change, a gate command) may still be
   on its way: it is "unknown" ("unanswered" for the gate), and until it has returned no further change is launched from
-  this container. The handler waits for it before its next step (settle).
+  this runtime. The handler waits for it before its next step (settle).
 - A change of the task count or of the name is bound, BEFORE its worker starts, to the operation it is for (the owner's
   operation id with its count; the mover's claim with exactly the batch journalled for it), and it is waited for until
-  ONE deadline: the end of the invocation's remaining time less the path that keeps its receipt, read immediately
-  before the request and renewed by nothing. An answer or error that comes after that is classified by the same table
+  ONE deadline: the end of the invocation's remaining time less what is kept back for its receipt (an allowance, not a
+  bound: the store's calls are not bounded), read immediately before the request and renewed by nothing. An answer or error that comes after that is classified by the same table
   as one in time and, when it is terminal (accepted or refused), kept as that very operation's receipt (late): it
   refines an unknown and is never anybody else's. A gate command's late answer is dropped: the same numbered command
   is repeated.
-- A change is launched only when the invocation's remaining time covers the least time a change is begun with and the
-  path that keeps its receipt; otherwise it is "unsent", said BEFORE the request.
+- A change is launched only when the invocation's remaining time covers the least time a change is begun with and what
+  is kept back for its receipt; otherwise it is "unsent", said BEFORE the request.
+- The worker that receives the answer of a change of the task count or of the name classifies it, and when it is
+  terminal gives its receipt to the handler's `note` BEFORE the answer is anybody's (the contract's section 6, v .8):
+  the recovery copy is written before the owner or the mover can make a store call with that answer. The operation, the
+  classifier, the owner's epoch and the invocation's request id are bound before the worker starts. When the copy
+  cannot be written the answer is not given to the step at all: Unlogged is raised in its place.
+- A change's worker is in `behind` from before its thread starts until its result is taken, so that a look at what
+  still lives (alive) misses none, also not one that is classifying its answer or writing its copy.
 - What the service refused is said only from the structured error of that very call; every other failure is unknown.
 - The controller's credential is read once per invocation (fresh) and is never part of a result, a receipt or a text.
 
 It has no client of its own: its caller gives it boto3's clients for ecs, ec2, dynamodb, ssm and route53, each built
 with exactly one attempt and bounded socket times, the settings (config), the three sibling modules, and two things
-only the handler knows: the invocation's remaining seconds and the reserve that a receipt's path needs.
+only the handler knows: the invocation's remaining seconds and what is kept back of them for a receipt.
 """
 import ipaddress
 import json
@@ -46,7 +53,7 @@ READ_SECONDS = 8.0          # one read, at most, on this module's own clock
 CHANGE_SECONDS = 10.0       # the least time a change of the task count or of the name is BEGUN with; it is waited for until the invocation's one deadline
 HTTP_SECONDS = 8.0          # one request to the app, at most; HTTP_TIMEOUT bounds each single wait on its socket
 HTTP_TIMEOUT = 5.0
-READS_BEHIND = 4            # reads this container went on without that may be unanswered at once; a further read is then not begun
+READS_BEHIND = 4            # reads this runtime went on without that may be unanswered at once; a further read is then not begun
 BODY_LIMIT = 64 * 1024      # of an answer's body that is read; a longer one is not taken as the answer's object
 COMMAND_LIMIT = 1024        # what the app takes as an admission command (backend/control.py)
 TASKS_PER_READ = 100        # DescribeTasks takes at most 100 tasks
@@ -92,6 +99,18 @@ class Late(Exception):
     """A call did not answer within its time on this module's clock; it stays behind in its thread."""
 
 
+class Unlogged(Exception):
+    """The terminal answer of a change came and its recovery copy could not be written. The answer is NOT given to the
+    step that waits for it, so that no store call is tried with a receipt that has no copy; this is raised in its
+    place, past every catch that classifies what a service said. It carries the receipt, which the handler retained
+    before the write was tried."""
+
+    def __init__(self, receipt):
+        super().__init__("the recovery copy of a change's terminal answer could not be written; the step is ended before any store call, and the handler holds "
+                         f"its receipt: {json.dumps(receipt, sort_keys=True)}")
+        self.receipt = receipt
+
+
 class Left:
     """A call this module went on without: its thread, where its answer or error arrives (`box`), and for a change
     `receipt`: the function, made BEFORE the worker was started, that turns that answer or error into the receipt of
@@ -104,8 +123,10 @@ class Left:
 def within(seconds, call, behind=None, receipt=None):
     """call()'s answer, waited for until ONE deadline on this thread's own clock: `seconds` from now, fixed BEFORE the
     worker is started, so that starting it is inside the wait, and renewed by nothing. A call that has not returned by
-    then stays in its daemon thread and Late is raised; `behind`, when given, then gets it as a Left (with `receipt`).
-    An exception of the call is raised here as it was."""
+    then stays in its daemon thread and Late is raised. `behind`, when given, holds the call as a Left (with `receipt`)
+    from BEFORE its thread starts until its result is taken here: a worker that was launched is in that list whatever
+    happens between its start and its end, and one that did not return in time simply stays there. An exception of the
+    call is raised here as it was."""
     box = {}
 
     def work():
@@ -115,12 +136,20 @@ def within(seconds, call, behind=None, receipt=None):
             box["failure"] = failed
     end = time.monotonic() + seconds
     thread = threading.Thread(target=work, name="owner-world", daemon=True)
-    thread.start()
+    left = Left(thread, box, receipt)
+    if behind is not None:
+        behind.append(left)                              # registered before it runs
+    try:
+        thread.start()
+    except BaseException:                                # never started: nothing of it is behind
+        if behind is not None:
+            behind.remove(left)
+        raise
     thread.join(max(0.0, end - time.monotonic()))        # only what is left of the wait once the worker runs
     if thread.is_alive():
-        if behind is not None:
-            behind.append(Left(thread, box, receipt))
         raise Late(f"no answer within {seconds:g} s")
+    if behind is not None:
+        behind.remove(left)                              # it has returned, and its result is taken here
     if "failure" in box:
         raise box["failure"]
     return box["answer"]
@@ -312,13 +341,14 @@ def wanted_of(item, now, bad):
 # --- the world ------------------------------------------------------------------------------------------------------
 
 class World:
-    """Everything one container's steps ask of AWS and of the app, outside the state item. Make ONE per container: it
+    """Everything one runtime's steps ask of AWS and of the app, outside the state item. Make ONE per runtime: it
     keeps the task definitions it has read (a revision does not change) and the changes it went on without."""
 
     def __init__(self, clients, cfg, owner, mover, store, remaining, reserve, open_=None, clock=time.time):
         self.ecs, self.ec2, self.ddb, self.ssm, self.r53 = (clients[name] for name in ("ecs", "ec2", "dynamodb", "ssm", "route53"))
         self.cfg, self.owner, self.mover, self.store = cfg, owner, mover, store
-        self.remaining, self.reserve = remaining, reserve       # seconds left in the invocation (a call); seconds a receipt's path needs
+        self.remaining, self.reserve = remaining, reserve       # seconds left in the invocation (a call); seconds kept back of them for a receipt (an allowance)
+        self.note, self.request = None, None                    # the handler's: note(receipt, epoch, request) -> whether the copy is written; the invocation's request id
         self.open, self.clock = open_ or opener().open, clock
         self.definitions, self.cached = {}, None
         self.behind, self.idle, self.lates = [], [], []      # changes left behind; reads left behind; receipts of changes that answered late
@@ -345,18 +375,46 @@ class World:
             if left.thread.is_alive():
                 still.append(left)
             elif left.receipt is not None:
-                found = left.receipt(left.box.get("answer"), left.box.get("failure"))
+                failure = left.box.get("failure")         # Unlogged carries the terminal receipt whose copy the worker could not write
+                found = failure.receipt if isinstance(failure, Unlogged) else left.receipt(left.box.get("answer"), failure)
                 if found is not None:
                     self.lates.append(found)
         self.behind[:] = still
 
     def outstanding(self):
-        """How many changes this container went on without have still not returned."""
+        """How many changes this runtime went on without have still not returned."""
         self.harvest()
         return len(self.behind)
 
+    def alive(self):
+        """Whether a change this runtime launched is still in its worker, also one that is classifying its answer or
+        writing its copy. It only looks: it takes no result, writes nothing and waits for nothing."""
+        return any(left.thread.is_alive() for left in list(self.behind))
+
+    def noted(self, call, receipt, epoch):
+        """The worker's body for a change of the task count or of the name: call(), and when what came back is terminal
+        for the operation the request was bound to, its recovery copy through the handler's `note`, BEFORE the answer
+        is anybody's (the contract's section 6). The classifier (`receipt`), the owner's epoch as this step read it
+        and the invocation's request id are bound here, before the worker starts. When the copy cannot be written the
+        answer is not returned: Unlogged is raised with the receipt, which the handler has retained."""
+        note, request = self.note, self.request
+
+        def work():
+            answer = failed = None
+            try:
+                answer = call()
+            except Exception as error:  # noqa: BLE001 - classified like an answer, and raised again below as it was
+                failed = error
+            found = receipt(answer, failed) if note is not None else None
+            if found is not None and not note(found, epoch, request):
+                raise Unlogged(found)
+            if failed is not None:
+                raise failed
+            return answer
+        return work
+
     def settle(self, seconds):
-        """Wait at most `seconds` for the changes this container went on without; how many have still not returned."""
+        """Wait at most `seconds` for the changes this runtime went on without; how many have still not returned."""
         end = time.monotonic() + seconds
         for left in list(self.behind):
             left.thread.join(max(0.0, end - time.monotonic()))
@@ -371,12 +429,12 @@ class World:
         return found
 
     def room(self, bound):
-        """Whether the invocation's remaining time covers a gate command of that bound and the path that keeps a receipt."""
+        """Whether the invocation's remaining time covers a gate command of that bound and what is kept back for a receipt."""
         return self.remaining() >= bound + self.reserve
 
     def change_wait(self):
         """How long a change that is begun NOW is waited for: until the ONE deadline of this invocation, the end of its
-        remaining time less the path that keeps the receipt. None when not even the least time a change is begun with
+        remaining time less what is kept back for the receipt. None when not even the least time a change is begun with
         is left. It is asked immediately before the request, after every preparation, and nothing renews it."""
         left = self.remaining() - self.reserve
         return left if left >= CHANGE_SECONDS else None
@@ -534,10 +592,11 @@ class World:
             return "accepted", f"the service answered with the desired count {count}"
         return "unknown", "the answer does not name this service with the count asked"
 
-    def scale(self, count, op):
+    def scale(self, count, op, epoch=None):
         """UpdateService with the cluster, the service and the count, once. The request is bound, before it is sent, to
         the owner's operation `op` and to its count: an answer that comes after this module went on without the call
-        is that operation's receipt (late) and nobody else's."""
+        is that operation's receipt (late) and nobody else's. `epoch` is the owner's, as the step that asks read it:
+        the worker writes it into the recovery copy of a terminal answer (noted)."""
         cfg = self.cfg
         if count not in (0, 1) or not whole(count):
             return "unsent", f"{count!r} is not a task count the owner asks"
@@ -553,7 +612,10 @@ class World:
         if wait is None:
             return "unsent", "the invocation's time is too short for the change and its receipt"
         try:
-            answer = within(wait, lambda: self.ecs.update_service(cluster=cfg["cluster"], service=cfg["service"], desiredCount=count), self.behind, receipt)
+            answer = within(wait, self.noted(lambda: self.ecs.update_service(cluster=cfg["cluster"], service=cfg["service"], desiredCount=count), receipt, epoch),
+                            self.behind, receipt)
+        except Unlogged:                              # its copy could not be written: never a refusal, never "no answer"
+            raise
         except Exception as failed:  # noqa: BLE001 - classified by the table; a call left behind is unknown
             return self.scale_said(count, None, failed)
         return self.scale_said(count, answer, None)
@@ -600,10 +662,11 @@ class Names:
             return "accepted", change
         return "unknown", "an answer without a change id"
 
-    def send(self, batch, claim):
+    def send(self, batch, claim, epoch=None):
         """ONE ChangeResourceRecordSets: ("accepted", id) | ("refused", code) | ("unknown", why) | ("unsent", why). The
         request is bound, before it is sent, to the mover's `claim` (StepNames has checked that the batch is the one
-        journalled for it): an answer that comes after this module went on without the call is that claim's receipt."""
+        journalled for it): an answer that comes after this module went on without the call is that claim's receipt.
+        `epoch` is the owner's, as the step that asks read it, for the recovery copy of a terminal answer (noted)."""
         world = self.world
         if not text(claim):
             return "unsent", "the change is not bound to a claim of the mover"
@@ -617,7 +680,10 @@ class Names:
         if wait is None:
             return "unsent", "the invocation's time is too short for the change and its receipt"
         try:
-            answer = within(wait, lambda: world.r53.change_resource_record_sets(HostedZoneId=self.zone, ChangeBatch=batch), world.behind, receipt)
+            answer = within(wait, world.noted(lambda: world.r53.change_resource_record_sets(HostedZoneId=self.zone, ChangeBatch=batch), receipt, epoch),
+                            world.behind, receipt)
+        except Unlogged:                              # its copy could not be written: never a refusal, never "no answer"
+            raise
         except Exception as failed:  # noqa: BLE001 - classified like an answer; a call left behind is unknown
             return self.send_said(None, failed)
         return self.send_said(answer, None)
@@ -666,7 +732,7 @@ class StepNames:
         if not (isinstance(op, dict) and op.get("outcome") == "dispatching" and text(op.get("claim")) and isinstance(batch, dict)
                 and op.get("batch") == batch and op["claim"] in str(batch.get("Comment"))):
             return "unsent", "the batch is not the one this step journalled for its open claim"
-        return self.names.send(batch, op["claim"])
+        return self.names.send(batch, op["claim"], (getattr(self.step, "state", None) or {}).get("epoch"))
 
     def __getattr__(self, name):
         if name in ("listing", "change_status", "mark_read", "new_id", "now"):
@@ -688,7 +754,7 @@ class Env:
         op = (self.item.state or {}).get("open")
         if not (isinstance(op, dict) and op.get("kind") == "scale" and op.get("outcome") == "dispatching" and op.get("count") == count and text(op.get("id"))):
             return "unsent", "the owner's state as this step wrote it journals no such change of the task count"
-        return self.world.scale(count, op["id"])
+        return self.world.scale(count, op["id"], (self.item.state or {}).get("epoch"))
 
     def service(self):
         """The tasks asked about are those of the owner's state as this step last read or wrote it."""

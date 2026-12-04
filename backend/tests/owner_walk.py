@@ -49,8 +49,10 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
 
 Its limits, said plainly: the name's mover is the suite's script of result labels, not the real mover (the suite's
 two real-mover cases stay); nobody else changes the task count; a replaced task, and a task of the crowd that goes,
-reads as STOPPED a little later, as ECS shows it, which the suite's World does not do by itself. A clean walk is a
-search that found nothing, not a proof.
+reads as STOPPED a little later, as ECS shows it, which the suite's World does not do by itself. Its world can also show
+one running task while it names no task; that is deliberately broader than a snapshot the function's world admits
+(owner_world names the task whenever exactly one listed task runs). A clean walk is a search that found nothing, not a
+proof.
 
 Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
