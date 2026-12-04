@@ -175,7 +175,7 @@ def record(tmp_path, monkeypatch):
 def test_status_on_an_item_without_owner_reads_and_says_inactive(capsys, record):
     assert cli.main(["--status"], clients=readers_for(typed(journal={"handover": {"id": "a" * 32}})), journal=lambda: ["journal: as make origin shows it"]) == 0
     out = capsys.readouterr().out
-    assert "ownership:   INACTIVE" in out and "reservation: 1" in out and '"wake": 0' in out and "activation attempts recorded: 0" in out and "as make origin shows it" in out
+    assert "ownership:   INACTIVE" in out and "reservation: 1" in out and '"wake": 0' in out and "activation attempts in this machine's local record (unfiltered, not attributed to an account or function): 0" in out and "as make origin shows it" in out
 
 
 def test_status_on_a_coherent_owner_labels_persisted_observations_and_ages_from_their_source(capsys, record):
@@ -185,7 +185,7 @@ def test_status_on_a_coherent_owner_labels_persisted_observations_and_ages_from_
     out = capsys.readouterr().out
     assert "ACTIVE: epoch " + "e" * 32 + ", phase proving, owner_version 3, journal version 25" in out and "persisted observation, not a current reading" in out
     assert "goal wake since 1000 s ago" in out and "started (500 s ago)" in out and "pending 2, served 0; back_seen 7, sleep_seen 7" in out
-    assert "activation attempts recorded: 2; the last: {\"epoch\": \"y\"}" in out
+    assert "activation attempts in this machine's local record (unfiltered, not attributed to an account or function): 2; the last: {\"epoch\": \"y\"}" in out
     assert "bound:       task arn:t, definition arn:d, address 10.0.0.1, start None" in out and "cycle:       none" in out
     assert "open:        nothing" in out and "held:        nothing" in out and "affected:" not in out and "deadline:" not in out
 
@@ -230,7 +230,8 @@ def test_status_shows_an_unanswered_change_of_the_task_count_with_its_age_and_th
     assert cli.status(readers_for(typed(dict(STATE, phase="unresolved", open=op, why=why), JOURNAL)), journal=lambda: [], now=2000) == 0
     out = capsys.readouterr().out
     assert "open:        scale op-9: the task count 0, outcome unknown, journalled 800 s ago" in out and f"why:         {why}" in out
-    assert "only that change's own answer settles it" in out and 'with make owner ARGS="--receipt FILE"; no switch clears an unknown' in out
+    assert "has no recorded terminal answer (unknown: sent and not answered): only its own receipt settles it" in out
+    assert 'hand it in with make owner ARGS="--receipt FILE"; no switch clears an unknown' in out
 
 
 def test_status_shows_the_tasks_seen_during_an_accepted_stop_with_the_stops_age(capsys, record):
@@ -250,7 +251,7 @@ def test_status_shows_an_open_gate_command_and_invents_no_age_for_it(capsys, rec
     assert shown == ["open:        gate g-1: 2 command(s), the last open with seq 6, not confirmed; no time is kept for it"]
 
 
-@pytest.mark.parametrize("deadline, said", [(2100, "in 100 s"), (1950, "passed 50 s ago"), ("soon", "unknown")])
+@pytest.mark.parametrize("deadline, said", [(2100, "in 100 s"), (1950, "passed 50 s ago"), (2000.0, "passed 0 s ago")])
 def test_status_shows_when_the_wait_after_parking_ends(capsys, record, deadline, said):
     assert cli.status(readers_for(typed(dict(STATE, phase="waiting", deadline=deadline), JOURNAL)), journal=lambda: [], now=2000) == 0
     assert f"deadline:    {said}; then the stop is sent" in capsys.readouterr().out
@@ -262,12 +263,33 @@ def test_status_names_a_held_receipt_of_the_name(capsys, record):
     assert f"held:        the mover's receipt for claim {'c' * 32}, outcome unanswered; it is handed in first at the next step" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("more", [{"phase": "dozing"}, {"open": "op-1"}, {"open": {"id": "g", "kind": "gate", "commands": []}}, {"open": {"id": "x", "kind": "repair"}},
-                                  {"affected": [1]}, {"done": ["started"]}, {"held": "c"}, {"cycle": {"seq": 3}}])
+@pytest.mark.parametrize("phase", ["dozing", 7, None])
+def test_a_phase_the_owner_does_not_know_is_shown_with_what_it_waits_for_unreadable(capsys, record, phase):
+    assert cli.status(readers_for(typed(dict(STATE, phase=phase), JOURNAL)), journal=lambda: [], now=2000) == 1
+    out = capsys.readouterr().out
+    assert "bound:       task arn:t" in out and f"waits for:   UNREADABLE: the phase {phase!r} is none the owner knows" in out
+
+
+def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_receipt(capsys, record):
+    assert cli.status(readers_for(typed(dict(STATE, phase="unresolved"), JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert "operator:    hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("more", [{"open": "op-1"}, {"open": {"id": "g", "kind": "gate", "commands": []}}, {"open": {"id": "x", "kind": "repair"}},
+                                  {"affected": [1]}, {"done": ["started"]}, {"held": "c"}, {"cycle": {"seq": 3}},
+                                  # what formatting alone would have shown as a value, and times that are not finite
+                                  {"open": []}, {"wake": {"pending": "two", "served": 0}}, {"affected": "arn:t2"}, {"deadline": "soon"}, {"deadline": float("inf")},
+                                  {"open": {"id": "op", "kind": "scale", "count": 0, "outcome": "accepted", "at": float("inf")}},
+                                  {"open": {"id": "op", "kind": "scale", "count": 0, "outcome": "accepted", "at": float("nan")}},
+                                  {"open": {"id": "op", "kind": "scale", "count": True, "outcome": "accepted", "at": 1}},
+                                  {"open": {"id": "g", "kind": "gate", "commands": [{"admission": "half", "seq": 3}]}},
+                                  {"cycle": {"kind": "sleep", "began": float("inf")}}, {"goal": {"kind": "wake", "since": "x"}},
+                                  {"wake": {"pending": 1, "served": -1}}, {"held": {"outcome": "unanswered"}}, {"done": [{"what": "started", "at": "x"}]},
+                                  {"back_seen": "7"}, {"sleep_seen": -1}, {"route": 5}])
 def test_status_says_an_owner_state_of_another_form_as_unreadable_never_in_part(capsys, record, more):
     assert cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: [], now=2000) == 1
     out = capsys.readouterr().out
-    assert "UNREADABLE" in out and "reservation: 1" in out and ("waits for:   UNREADABLE" in out or "bound:" not in out)
+    assert "ownership:   ACTIVE, and the owner's state is UNREADABLE in its form: " in out and "bound:" not in out and "reservation: 1" in out
 
 
 def test_the_journal_is_make_origins_own_read_only_view_and_never_the_movers_step(monkeypatch):
@@ -305,3 +327,95 @@ def test_the_status_readers_try_once_and_wait_briefly():
     for name, c in cli.readers().items():
         assert c.meta.service_model.service_name == name and c.meta.region_name == "us-east-2"
         assert c.meta.config.retries.get("total_max_attempts") == 1 and c.meta.config.read_timeout <= 10 and c.meta.config.connect_timeout <= 5
+
+
+# --- further cases of this suite ---
+
+import copy
+
+from botocore.exceptions import IncompleteReadError
+
+
+@pytest.mark.parametrize("kind", ["truncated", "timeout"])
+def test_an_answer_whose_body_does_not_arrive_whole_is_not_known_and_never_invoked_again(tmp_path, capsys, kind):
+    """invoke() returned, and its body's read failed: the function ran, and what the owner did is not known."""
+    path = write(tmp_path, COUNT)
+    original = path.read_bytes()
+    raw = json.dumps({"handed": {"state": "recorded", "text": "kept"}}).encode()
+
+    class Broken:
+        def read(self, *args):
+            raise ReadTimeoutError(endpoint_url="https://lambda.us-east-2.amazonaws.com")
+    payload = StreamingBody(io.BytesIO(raw[:len(raw) // 2]), len(raw)) if kind == "truncated" else Broken()
+    c, stub = stubbed({"StatusCode": 200, "ExecutedVersion": "$LATEST", "Payload": payload}, COUNT)
+    assert cli.main(["--receipt", str(path)], client=c) == 1
+    stub.assert_no_pending_responses()
+    out = capsys.readouterr().out
+    assert "did not arrive whole" in out and "NOT KNOWN" in out and "not invoked again" in out and "was not invoked" not in out
+    assert path.read_bytes() == original
+
+
+def test_a_function_error_whose_body_does_not_read_is_still_said_as_a_function_error(tmp_path, capsys):
+    path = write(tmp_path, COUNT)
+    raw = b'{"errorMessage": "boom"}'
+    c, _ = stubbed({"StatusCode": 200, "FunctionError": "Unhandled", "Payload": StreamingBody(io.BytesIO(raw[:5]), len(raw))}, COUNT)
+    assert cli.main(["--receipt", str(path)], client=c) == 1
+    out = capsys.readouterr().out
+    assert "the function failed (Unhandled), and its body could not be read (IncompleteReadError)" in out and path.exists()
+    assert issubclass(IncompleteReadError, Exception)
+
+
+@pytest.mark.parametrize("count, phase", [(1, "starting"), (0, "stopping")])
+def test_a_change_the_real_owner_journalled_and_did_not_send_is_never_said_as_accepted(capsys, record, count, phase):
+    """begin_scale journals the phase WITH its open operation before the request; a process can end right there."""
+    owner, stored = cli.load("owner"), []
+
+    class Crash(BaseException):
+        pass
+
+    class Env:
+        def new_id(self):
+            return "the-real-claim"
+
+        def now(self):
+            return 1200
+
+        def save(self, version, state):
+            stored.append(copy.deepcopy(state))
+            return "ok"
+
+        def scale(self, count):
+            raise Crash()
+    with pytest.raises(Crash):
+        owner.begin_scale(Env(), 3, dict(STATE, phase="asleep" if count else "waiting"), count, phase)
+    state = stored[-1]
+    assert (state["phase"], state["open"]["outcome"]) == (phase, "dispatching")
+    assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert "accepted start" not in out and "accepted stop" not in out and f"phase {phase}," in out
+    assert f"the answer of the change of the task count to {count}, which has no recorded terminal answer (dispatching: journalled, and it may have been sent)" in out
+    assert 'hand it in with make owner ARGS="--receipt FILE"; no switch clears an unknown' in out
+
+
+def test_a_held_receipt_of_the_name_comes_before_the_phase(capsys, record):
+    held = {"claim": "c" * 32, "outcome": "unanswered", "detail": "x"}
+    assert cli.status(readers_for(typed(dict(STATE, phase="publishing", held=held), JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert "waits for:   the mover's answer for the held receipt of the name, which is handed in first at every step" in capsys.readouterr().out
+
+
+def test_an_accepted_stop_keeps_the_words_of_its_phase(capsys, record):
+    op = {"id": "op-7", "kind": "scale", "count": 0, "outcome": "accepted", "from": "waiting", "to": "stopping", "at": 1700}
+    assert cli.status(readers_for(typed(dict(STATE, phase="stopping", open=op), JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert f"waits for:   {cli.WAITS['stopping'][0]}" in capsys.readouterr().out
+
+
+def test_the_real_origin_views_own_failure_line_is_detected(capsys, record):
+    """The integration contract of the journal's failure line (decision 4): make origin's REAL view, given a reading
+    that raises its Unreadable, says it in a line, and --status says the journal UNREADABLE and ends with 1."""
+    origin = cli.load_origin()
+
+    class Bad:
+        def load(self):
+            raise origin.Unreadable("controlled journal failure")
+    assert cli.status(readers_for(typed(STATE, JOURNAL)), journal=lambda: origin.mover.view(Bad()), now=2000) == 1
+    assert "could not be read: controlled journal failure\njournal:     UNREADABLE (said above)" in capsys.readouterr().out
