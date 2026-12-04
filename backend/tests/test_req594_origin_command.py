@@ -437,3 +437,20 @@ def test_every_aws_call_of_the_command_goes_through_the_one_function_a_stand_in_
     assert changes <= {s[0] for s in seen} and len(world.sent()) == 2
     assert all((attempts, mode) == (("1", "standard") if call in changes else ("4", None)) for call, attempts, mode in seen)
     assert os.environ.get("AWS_MAX_ATTEMPTS") == "4" and "AWS_RETRY_MODE" not in os.environ      # as it was, afterwards
+
+
+def test_a_claim_that_reads_back_absent_is_fenced_by_the_command_and_a_void_receipt_ends_nothing_but_itself(world, capsys):
+    """The owner's contract v .12, traces 36 and 37, through the command's own World and the aws stand-in. The claim's
+    write is not answered and the journal reads back without it: the journal is written again unchanged, nothing goes
+    to Route 53, and no receipt is left. With that fence unanswered too, the run holds the never-sent receipt, hands it
+    in, gets void, and GOES ON to the target it was started for: no file is written, and the name ends live."""
+    go(world, capsys, "--park")
+    sent, journal = len(world.sent()), world.journal()
+    world.fail["dynamodb update-item"] = [said("InternalServerError", "UpdateItem")]      # the claim's own write: not answered, not applied
+    code, out = go(world, capsys, "--live")
+    assert code == 1 and "  store-unknown: " in out and "can no longer be written; nothing was sent" in out and "A RECEIPT" not in out
+    assert len(world.sent()) == sent and world.journal() == journal and not list(world.receipts.iterdir())
+    world.fail["dynamodb update-item"] = [said("InternalServerError", "UpdateItem")] * 2     # and the fence is not answered either
+    code, out = go(world, capsys, "--live")
+    assert code == 0 and "  never-sent: " in out and "  void: " in out and out.index("  void: ") < out.index("  sent: ") and "  done: " in out
+    assert "A RECEIPT" not in out and not list(world.receipts.iterdir()) and len(world.sent()) == sent + 1 and world.journal()["open"] is None

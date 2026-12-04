@@ -20,7 +20,7 @@ The rules are the mover's (deploy/aws/lifecycle/origin_mover.py); this file only
   change, task and address are read again; a difference stops it. This is an observation, not a lock: a task that
   restarts later leaves the name pointing at nothing, which the check in part 3 would show and stop on.
 - A receipt the mover hands back because the journal could not take it is held until the mover says it is recorded,
-  and handed in again; if the run ends with it unsaved it is written whole to a file under ~/.testrobin/ and the
+  or void (a never-sent receipt whose claim can no longer be written), and handed in again; if the run ends with it unsaved it is written whole to a file under ~/.testrobin/ and the
   command says how to hand it in; if that file cannot be written, the whole receipt is printed.
 - Once the owner is active, every reading a changing run makes refuses, not only the first.
 Standard library only; it calls the aws command and dig, for which the tests put stand-ins.
@@ -245,9 +245,9 @@ def run(env, want, receipt=None, bound=None):
             answer = mover.step(env, None if held is not None else want, receipt=held)
             state = answer["state"]
             say(f"  {state}: {answer['text']}")
-            if held is not None and state == "recorded":
-                held = None
-                continue
+            if held is not None and state in ("recorded", "void"):      # the receipt is settled: in the journal, or void (its claim can no
+                held = None                                             # longer be written). That is the receipt's end, never the target's:
+                continue                                                # the run goes on with what it was started for
             if answer.get("receipt") is not None:
                 held = answer["receipt"]
             if held is not None:
