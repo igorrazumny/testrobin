@@ -959,7 +959,7 @@ def test_a_released_receipt_whose_line_fails_keeps_its_record_until_a_later_invo
     assert answer["stale"] == [RELEASED] and "receipts" not in answer and answer["ended"] == "the invocation failed (LineLost)" and stale_lines(rig) == []
     rig.function.log, since = rig.lines.append, len(rig.lines)
     again = rig.invoke(request="r2")
-    assert rig.lines[since] == fmod.stale_line(*record) and len(stale_lines(rig)) == 1 and json.loads(rig.lines[since])["request"] == "r1"
+    assert rig.lines[since] == fmod.stale_line(*record) and len(stale_lines(rig)) == 1 and (stale_lines(rig)[0]["request"], stale_lines(rig)[0]["epoch"]) == ("r1", "e1")
     assert rig.function.disposed == [] and rig.function.receipts == [] and "stale" not in again and rig.state()["held"] is None
 
 

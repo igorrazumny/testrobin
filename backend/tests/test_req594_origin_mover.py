@@ -1110,3 +1110,41 @@ def test_the_call_that_sent_a_change_hands_its_receipt_back_when_the_journal_rea
     got = mover.step(w, ("live", IP), proof="insync")
     assert got["state"] == "receipt-unsaved" and (got["receipt"]["outcome"], got["receipt"]["detail"]) == ("accepted", "/change/C0001") and "journal" not in got
     assert len(reads) == 2 and len(w.sent) == 1 and (w.journal["owner"], w.journal["open"]["outcome"]) == (NINE, "dispatching")      # nothing was written into the other journal
+
+
+def test_an_identity_that_is_none_is_no_hand_over_also_when_the_owner_agrees_with_it():
+    """The owner is the identity form the mover writes, 32 hex digits, and not any text that equals the
+    hand-over's. With nothing published yet nothing else would show it."""
+    w = World()
+    assert [mover.step(w, ("parked", None))["state"] for _ in range(2)] == ["prepared", "marked"]
+    HeldClaim(w)
+    w.save_mode = ["unknown-lost"]
+    receipt = mover.step(w, ("parked", None))["receipt"]
+    journal = copy.deepcopy(w.journal)
+    w.journal = dict(journal, owner="mine", handover=dict(journal["handover"], id="mine"))
+    answer = mover.step(w, None, receipt=receipt)
+    assert answer["state"] == "stopped" and "not this mover's whole journal" in answer["text"] and "journal" not in answer and w.version == 1
+    w.journal = journal
+    assert mover.step(w, None, receipt=receipt)["state"] == "void"
+
+
+@pytest.mark.parametrize("shown", ["the hand-over it began with, under that hand-over's own owner", "the owner it began with, under that owner's own hand-over"])
+def test_a_read_back_is_the_journal_the_call_began_with_only_with_the_same_hand_over_and_the_same_owner(shown):
+    """The call begins with a journal whose owner (NINE) is not its hand-over's identity. A
+    read-back that agrees with only one of the two is not that journal, also when it is whole in itself: no fence."""
+    w = World()
+    assert [mover.step(w, ("parked", None))["state"] for _ in range(2)] == ["prepared", "marked"]
+    as_it_was = copy.deepcopy(w.journal)
+    w.journal["owner"] = NINE
+    held, real, reads, saves = HeldClaim(w), w.load, [], w.saves
+
+    def load():
+        reads.append(1)
+        version, journal = real()
+        if len(reads) == 2:                              # the read-back
+            journal = as_it_was if shown.startswith("the hand-over") else another_hand_over(as_it_was)
+        return version, journal
+    w.load = load
+    got = mover.step(w, ("parked", None))
+    assert got["state"] == "never-sent" and got["receipt"]["detail"] == mover.NEVER_SENT and "as this call found it" in got["text"]
+    assert held.write is not None and len(reads) == 2 and w.saves == saves and w.sent == []

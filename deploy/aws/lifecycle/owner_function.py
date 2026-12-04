@@ -162,11 +162,11 @@ class Function:
     def dispose(self, receipt, text, told):
         """A receipt the owner let go by itself (`released`): the owner has cleared it, so nothing else holds it. Its
         record is retained and named in the invocation's answer BEFORE its line is tried, with the owner's text, the
-        epoch and the request id of this moment; copy() writes the line and lets go of the record only then. It never
-        enters the receipts that are handed in (the contract's section 6, point 6)."""
+        epoch and the request id of this moment; copy() writes the line, before any further step and at the
+        invocation's end, and lets go of the record only then. It never enters the receipts that are handed in (the
+        contract's section 6, point 6)."""
         self.disposed.append((receipt, text, self.epoch, self.request))
         told["stale"].append(receipt)
-        self.copy()
 
     def unrecorded(self, record, why):
         return LineLost(f"THE RECORD OF A RECEIPT THE OWNER LET GO AS STALE COULD NOT BE WRITTEN TO THE LOG ({why}). The receipt is not held and is not to be "
@@ -207,7 +207,7 @@ class Function:
                     self.log(stale_line(*record))
                 except Exception as failed:  # noqa: BLE001 - whatever stopped the line: the record itself must reach somebody
                     raise self.unrecorded(record, type(failed).__name__) from None
-                self.disposed[:] = [waiting for waiting in self.disposed if waiting is not record]      # two holders of one receipt are two records
+                self.disposed.pop(0)                    # that record and no other: two holders of one receipt are two records
             finally:
                 self.writer.release()
 

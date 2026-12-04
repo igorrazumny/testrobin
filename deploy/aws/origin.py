@@ -248,11 +248,11 @@ def run(env, want, receipt=None, bound=None):
             answer = mover.step(env, None if held is not None else want, receipt=held)
             state = answer["state"]
             say(f"  {state}: {answer['text']}")
-            if held is not None and state in ("recorded", "void"):      # the receipt is settled: in the journal, or void (its claim can no
-                held = None                                             # longer be written). That is the receipt's end, never the target's:
-                if state == "void" and want is None:                    # a run for the receipt alone has done what it was started for, and
-                    return 0                                            # nothing else that is open is its business, the budget neither
-                continue                                                # the run goes on with what it was started for
+            if state in ("recorded", "void"):                           # only a hand-in is answered so. The receipt is settled: in the journal, or
+                held = None                                             # void (its claim can no longer be written). That is the receipt's end,
+                if state == "void" and want is None:                    # never the target's: a run for the receipt alone has done what it was
+                    return 0                                            # started for, and nothing else that is open is its business
+                continue                                                # every other run goes on with what it was started for
             if answer.get("receipt") is not None:
                 held = answer["receipt"]
             if held is not None:
