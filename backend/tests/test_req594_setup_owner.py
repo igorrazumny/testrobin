@@ -456,9 +456,28 @@ def test_a_function_that_does_not_read_back_as_it_was_set_gets_no_reservation_an
 def test_the_environment_as_it_was_set_reads_back_and_a_function_that_cannot_be_read_gets_nothing_more(fake):
     assert run(fake, FAKE_FUNCTION_READS=json.dumps({"Environment": {"Variables": SET}})).returncode == 0      # the control of the cases above: these are the variables
     since = len(calls(fake))
+    r = run(fake, FAKE_READ_FAIL="lambda get-function-configuration")      # a repeat: the function is there and cannot be read before it is changed
+    assert r.returncode == 1 and "the function testrobin-owner is there and could not be read; nothing of it was changed" in r.stderr, r.stderr
+    assert not {"lambda update-function-code", "lambda update-function-configuration", "lambda put-function-concurrency", "events put-rule", "lambda invoke"} & set(names(calls(fake, since)))
+
+
+def test_a_new_function_that_cannot_be_read_back_gets_no_reservation_and_no_schedule(fake):
     r = run(fake, FAKE_READ_FAIL="lambda get-function-configuration")
+    made = names(calls(fake))
     assert r.returncode == 1 and "the function could not be read back; this run made no reservation and no schedule" in r.stderr, r.stderr
-    assert not {"lambda put-function-concurrency", "events put-rule", "events put-targets", "lambda invoke"} & set(names(calls(fake, since)))
+    assert "lambda create-function" in made and not {"lambda put-function-concurrency", "events put-rule", "events put-targets", "lambda invoke"} & set(made)
+
+
+@pytest.mark.parametrize("before, said", [
+    (dict(OLD, Layers=[{"Arn": "arn:aws:lambda:us-east-2:123456789012:layer:other:1", "CodeSize": 1}]), "it has layers"),
+    (dict(OLD, LoggingConfig=dict(LOGS, LogGroup="/aws/lambda/other")), "its log is not its own log group in text form"),
+    ({key: value for key, value in OLD.items() if key != "LoggingConfig"}, "its log is not its own log group in text form")])
+def test_a_function_that_is_there_and_carries_what_this_command_never_sets_is_not_changed(fake, before, said):
+    """Updating it would give this command's role to code it did not put: it is read first, and refused unchanged."""
+    r = run(fake, FAKE_FUNCTION_NOW=json.dumps(before))
+    made = names(calls(fake))
+    assert r.returncode == 1 and said in r.stderr and "nothing of it was changed (its role, code and settings included)" in r.stderr, r.stderr
+    assert not {"lambda update-function-code", "lambda update-function-configuration", "lambda put-function-concurrency", "events put-rule", "lambda invoke"} & set(made)
 
 
 FUNCTION = f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:testrobin-owner"

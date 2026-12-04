@@ -339,7 +339,25 @@ cat > "$WORK/env.json" <<JSON
 JSON
 SETTINGS=(--runtime python3.13 --handler owner_function.handler --role "$ROLE_ARN" --timeout 300 --memory-size 256
           --environment "file://${WORK}/env.json")
+# What this command never sets and a function can carry: a layer (code beside the package, which runs with the role
+# the function is given) and a log that goes elsewhere or filters its lines. Asked of a function that is there BEFORE
+# anything of it is changed, as the role is read before its policy is put; the one read-back below asks again.
+carried() {  # $1: the function's configuration as read (JSON); prints what it carries and fails, or prints nothing
+  python3 -I -c 'import json, sys
+got, wrong = json.load(open(sys.argv[1])), []
+if got.get("Layers"):
+    wrong.append("it has layers: " + json.dumps(got["Layers"], sort_keys=True))
+log = got.get("LoggingConfig")
+if not isinstance(log, dict) or (log.get("LogFormat"), log.get("LogGroup")) != ("Text", sys.argv[2]):
+    wrong.append("its log is not its own log group in text form: " + json.dumps(log, sort_keys=True))
+if wrong:
+    sys.exit("; ".join(wrong))' "$1" "$LOG_GROUP"
+}
 if present GetFunction aws lambda get-function --function-name "$NAME" --region "$REGION"; then
+  aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output json > "$WORK/before.json" \
+    || die "the function ${NAME} is there and could not be read; nothing of it was changed, and this run made no reservation and no schedule"
+  carried "$WORK/before.json" \
+    || die "the function ${NAME} is there and carries what this command never sets; nothing of it was changed (its role, code and settings included), and this run made no reservation and no schedule"
   aws lambda update-function-code --function-name "$NAME" --zip-file "fileb://${WORK}/owner.zip" \
     --architectures arm64 --region "$REGION" >/dev/null
   aws lambda wait function-updated-v2 --function-name "$NAME" --region "$REGION"
@@ -376,15 +394,11 @@ wrong = [f"{key} reads {got.get(key)!r}, not {value!r}" for key, value in want.i
 environment = got.get("Environment")
 if not isinstance(environment, dict) or environment.get("Error") is not None or environment.get("Variables") != env:
     wrong.append("its environment is not the one just set, or has an error")
-if got.get("Layers"):                       # code beside the package, which this command did not put
-    wrong.append("it has layers: " + json.dumps(got["Layers"], sort_keys=True))
-log = got.get("LoggingConfig")              # where its lines go: the recovery copies of a receipt are lines of this log
-if not isinstance(log, dict) or (log.get("LogFormat"), log.get("LogGroup")) != ("Text", sys.argv[5]):
-    wrong.append("its log is not its own log group in text form: " + json.dumps(log, sort_keys=True))
 if wrong or not isinstance(got.get("FunctionArn"), str) or not got["FunctionArn"]:
     sys.exit("the function as read back: " + ("; ".join(wrong) or "no ARN"))
-print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE" "$LOG_GROUP") \
+print(got["FunctionArn"])' "$WORK/function.json" "$WORK/env.json" "$ROLE_ARN" "$CODE") \
   || die "the function does not read back as it was set; this run made no reservation and no schedule"
+carried "$WORK/function.json" || die "the function does not read back as it was set; this run made no reservation and no schedule"
 echo "read back: arm64, python3.13, 256 MB, 300 s, its role, its environment, the package just built, no layer, and its own log in text form"
 
 EXISTS="what exists now: the role and the function ${NAME}; this run made no schedule and enabled none (a reservation or a schedule of an earlier run can be there: --status shows them); ownership is INACTIVE"
