@@ -29,6 +29,10 @@ lifecycle. Its rules:
   the invocation fails with an error that carries the whole receipt and never says that it was kept.
 - A receipt an operator hands in with the event (make owner ARGS="--receipt FILE") is validated, comes first, and is
   never retained: it is the operator's, and what the owner answered for it is in the invocation's answer.
+- A receipt the owner held itself and let go as stale (`released`) is nobody's any more, so its record is RETAINED
+  before its line is tried (the receipt whole, the owner's text, the epoch and the request id of that moment) and the
+  answer names it. A line that fails fails the invocation with that record whole in its error (LineLost); the line
+  stays owed, with what it was to say, before any further step, until its write returned. It is never handed in.
 """
 import json
 import os
@@ -77,6 +81,15 @@ def copy_line(receipt, epoch, request):
     return json.dumps({"owner_receipt": receipt, "id": receipt.get("op") or receipt.get("claim") or receipt.get("stop"), "epoch": epoch, "request": request, "hand_in": HAND_IN}, sort_keys=True)
 
 
+def stale_line(receipt, text, epoch, request):
+    """The one line of a receipt that is let go as stale: the receipt whole, the owner's text, the epoch, the request id."""
+    return json.dumps({"owner_receipt_stale": receipt, "text": text, "epoch": epoch, "request": request}, sort_keys=True)
+
+
+class LineLost(OSError):
+    """A line of this function's own could not be written to the log, and what it was to say is in this error, whole."""
+
+
 def receipt_of(event, seen):
     """The receipt an event hands in, or None when it carries none. `seen` is the owner's own check of an observation
     of tasks seen while a stop completed. One that is none of the three kinds is a ValueError: the invocation fails,
@@ -98,6 +111,7 @@ class Function:
     def __init__(self, world, owner, bounds, log=out, sleep=time.sleep, exit=os._exit):
         self.world, self.owner, self.bounds, self.log, self.sleep, self.exit = world, owner, bounds, log, sleep, exit
         self.receipts, self.logged, self.owed = [], [], []      # to hand in, in order; those whose recovery copy is written; (receipt, epoch, request) still owed one
+        self.disposed = []                              # (receipt, text, epoch, request): let go by the owner itself, each owed its one line; the handler's thread alone has this list
         self.epoch, self.request = None, None           # the owner's epoch as the last step read it, and this invocation's request id, for the lines
         self.writer, self.book = threading.Lock(), threading.Lock()      # one whole line at a time; the three lists. A thread takes writer, then book, never the reverse
         world.note = self.note                          # a change's worker writes the copy of its terminal answer through this
@@ -145,14 +159,28 @@ class Function:
         return RuntimeError(f"A RECEIPT COULD NOT BE WRITTEN TO THE LOG ({why}) AND IS NOT CONFIRMED RECORDED. This is it, whole: "
                             f"{json.dumps(receipt, sort_keys=True)} Hand it in with {HAND_IN}")
 
+    def dispose(self, receipt, text, told):
+        """A receipt the owner let go by itself (`released`): the owner has cleared it, so nothing else holds it. Its
+        record is retained and named in the invocation's answer BEFORE its line is tried, with the owner's text, the
+        epoch and the request id of this moment; copy() writes the line and lets go of the record only then. It never
+        enters the receipts that are handed in (the contract's section 6, point 6)."""
+        self.disposed.append((receipt, text, self.epoch, self.request))
+        told["stale"].append(receipt)
+        self.copy()
+
+    def unrecorded(self, record, why):
+        return LineLost(f"THE RECORD OF A RECEIPT THE OWNER LET GO AS STALE COULD NOT BE WRITTEN TO THE LOG ({why}). The receipt is not held and is not to be "
+                        f"handed in. This is its record, whole: {stale_line(*record)}")
+
     def copy(self):
-        """Write the recovery copy of every receipt that is owed one. A line that cannot be written fails the
-        invocation with the whole receipt in its error; the copy stays owed and is the first thing the next one does.
-        The log's writer is waited for at most LOG_SECONDS: a worker that is writing has it."""
+        """Write the recovery copy of every receipt that is owed one, then the line of every disposition that is owed
+        its own. A line that cannot be written fails the invocation with the whole receipt, or the whole record, in
+        its error; it stays owed and is the first thing the next copy does. The log's writer is waited for at most
+        LOG_SECONDS: a worker that is writing has it."""
         while True:
             with self.book:
                 if not self.owed:
-                    return
+                    break
                 receipt, epoch, request = self.owed[0]
             if not self.writer.acquire(timeout=LOG_SECONDS):
                 raise self.unwritten(receipt, "the log's writer is occupied")
@@ -170,6 +198,18 @@ class Function:
                     self.owed[:] = [entry for entry in self.owed if entry[0] != receipt]
             finally:
                 self.writer.release()
+        while self.disposed:
+            record = self.disposed[0]                   # with what it was to say when the owner let go of it, whichever invocation writes it
+            if not self.writer.acquire(timeout=LOG_SECONDS):
+                raise self.unrecorded(record, "the log's writer is occupied")
+            try:
+                try:
+                    self.log(stale_line(*record))
+                except Exception as failed:  # noqa: BLE001 - whatever stopped the line: the record itself must reach somebody
+                    raise self.unrecorded(record, type(failed).__name__) from None
+                self.disposed[:] = [waiting for waiting in self.disposed if waiting is not record]      # two holders of one receipt are two records
+            finally:
+                self.writer.release()
 
     def say(self, line):
         """One line of the handler's own, whole. The log's writer is waited for at most LOG_SECONDS."""
@@ -184,7 +224,7 @@ class Function:
         """One invocation: step until nothing is to be done at once, and answer what was done. Whatever the stepping
         did, a return and an exception alike, the invocation ends through close() and then through the decision below,
         which no failure before it can skip: the process is ended when a changing worker lives."""
-        told = {"phase": None, "got": None, "steps": 0, "ended": None, "said": None, "stale": []}
+        told = {"phase": None, "got": None, "steps": 0, "ended": None, "said": None, "stale": [], "carried": list(self.disposed)}
         self.request = self.world.request = request
         living, answer = None, None
         try:
@@ -226,9 +266,8 @@ class Function:
             phase = told["phase"] = seen if seen in self.owner.PHASES else told["phase"]
             self.epoch = (env.item.state or {}).get("epoch") or self.epoch
             final = receipt is not None and got["state"] in ("recorded", "stale")
-            if got.get("released") is not None:         # a receipt the owner held itself and let go as stale: on record here, also in a
-                self.say(json.dumps({"owner_receipt_stale": got["released"], "text": got["text"], "epoch": self.epoch, "request": request}, sort_keys=True))
-                told["stale"].append(got["released"])   # runtime that never held it; it is not handed in again and not kept (section 6, point 6)
+            if got.get("released") is not None:         # a receipt the owner held itself and let go as stale: its record is kept and named
+                self.dispose(got["released"], got["text"], told)        # before its line is tried; never handed in again (section 6, point 6)
             if mine:                                    # the operator's: answered, never held by this runtime
                 told["said"] = {"state": got["state"], "text": got["text"]}
                 handed = None if final else handed
@@ -236,7 +275,7 @@ class Function:
                 self.keep(got["receipt"])
             elif final:
                 if got["state"] == "stale":             # nothing can apply it: its own line first, then it is let go
-                    self.say(json.dumps({"owner_receipt_stale": receipt, "text": got["text"], "epoch": self.epoch, "request": request}, sort_keys=True))
+                    self.say(stale_line(receipt, got["text"], self.epoch, request))
                     told["stale"].append(receipt)
                 with self.book:
                     self.receipts.remove(receipt)
@@ -282,8 +321,9 @@ class Function:
             answer["receipts"] = held                   # still held: a synchronous caller gets them whole
         if told["said"] is not None:
             answer["handed"] = told["said"]             # what the owner answered last for the event's receipt
-        if told["stale"]:
-            answer["stale"] = told["stale"]
+        waiting = [record[0] for record in told["carried"] if any(record is still for still in self.disposed)]
+        if told["stale"] or waiting:
+            answer["stale"] = told["stale"] + waiting       # let go in this invocation; and let go in an earlier one, their line still owed
         try:
             self.say(json.dumps({"owner": answer}, sort_keys=True))
         except BaseException:  # noqa: BLE001 - the first failure is the one that is raised
