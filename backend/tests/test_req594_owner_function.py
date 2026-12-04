@@ -347,3 +347,560 @@ def test_an_events_receipt_comes_first_and_is_never_held_by_the_container():
     assert rig.invoke()["steps"] == 2 and handed == [COUNT, None] and rig.function.receipts == []
     with pytest.raises(ValueError, match="nor an observation"):
         rig.invoke({"receipt": dict(SEEN, tasks=[])})      # the owner's own check: an empty list is no observation
+
+
+# --- the end of an invocation, and the recovery copy (the contract's v .8) ---------------
+
+def chain(error):
+    """An exception and everything it was raised during."""
+    while error is not None:
+        yield error
+        error = error.__context__
+
+
+def after_the_start(rig):
+    """Count the store's writes that come AFTER the start's request went out: (sent, stored)."""
+    sent, stored, send, store = [], [], rig.cloud.update_service, rig.cloud.update_item
+
+    def sending(**asked):
+        sent.append(1)
+        return send(**asked)
+
+    def storing(**asked):
+        if sent:
+            stored.append(1)
+        return store(**asked)
+    rig.cloud.update_service, rig.cloud.update_item = sending, storing
+    return sent, stored
+
+
+def test_a_log_line_that_cannot_be_written_fails_the_invocation_with_the_whole_receipt_and_claims_nothing():
+    """The terminal answer's copy cannot be written, by the worker that got the answer or at the invocation's end. The
+    step does not get the answer and makes no store call with it; the invocation fails with the receipt whole; the
+    receipt is held and still owed its line, which is the first thing the next invocation writes."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    sent, stored = after_the_start(rig)
+
+    def broken(line):
+        raise OSError("the log is gone")
+    rig.function.log = broken
+    with pytest.raises(RuntimeError) as failed:
+        rig.invoke()
+    said = str(failed.value)
+    receipt = rig.function.receipts[0]
+    assert json.dumps(receipt, sort_keys=True) in said and "COULD NOT BE WRITTEN" in said and "NOT IN THE STATE ITEM" in said and fmod.HAND_IN in said
+    assert any(isinstance(error, wmod.Unlogged) and error.receipt == receipt for error in chain(failed.value))      # what ended the step: its own kind of error
+    assert receipt["outcome"] == "accepted" and stored == [] and rig.state()["open"]["outcome"] == "dispatching"      # the store was not asked with an answer that has no copy
+    assert rig.function.logged == [] and [entry[0] for entry in rig.function.owed] == [receipt] and rig.cloud.counts == [0, 1] and rig.exits == []
+    reads = rig.cloud.table.reads
+    with pytest.raises(RuntimeError, match="COULD NOT BE WRITTEN"):       # the next invocation: the copy first, and while it fails nothing is handed in
+        rig.invoke()
+    assert rig.cloud.table.reads == reads and stored == []
+    rig.function.log, before = rig.lines.append, len(rig.lines)
+    assert rig.invoke()["phase"] == "awake" and json.loads(rig.lines[before])["owner_receipt"] == receipt and len(copies(rig, before, kind="op")) == 1      # written first, then handed in
+    assert rig.function.receipts == [] and rig.function.logged == [] and rig.function.owed == []
+
+
+def test_a_terminal_answer_whose_copy_fails_once_is_not_given_to_the_step_and_is_written_at_the_invocations_end():
+    """The answer to the fix design, A. The worker's line fails once. The step ends with Unlogged INSTEAD of the answer,
+    before the owner can ask the store with it; the invocation's end writes the line and names the receipt in the
+    answer line; and the next invocation hands it in."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    (sent, stored), since, fails = after_the_start(rig), len(rig.lines), [1]
+
+    def log(line):
+        if '"owner_receipt"' in line and '"scale"' in line and fails:
+            fails.pop()
+            raise OSError("the log did not take it")
+        rig.lines.append(line)
+    rig.function.log = log
+    with pytest.raises(wmod.Unlogged) as failed:
+        rig.invoke()
+    receipt, said = failed.value.receipt, json.loads(rig.lines[-1])["owner"]
+    assert receipt["outcome"] == "accepted" and stored == [] and rig.state()["open"]["outcome"] == "dispatching" and rig.exits == []
+    assert [line["owner_receipt"] for line in copies(rig, since, kind="op")] == [receipt] and said["receipts"] == [receipt] and said["ended"] == "the invocation failed (Unlogged)"
+    assert rig.function.receipts == [receipt] and rig.function.owed == []
+    assert rig.invoke()["phase"] == "awake" and rig.function.receipts == [] and len(copies(rig, since, kind="op")) == 1 and rig.cloud.counts == [0, 1]
+
+
+def test_a_terminal_answer_has_its_copy_before_the_store_is_asked_to_record_it():
+    """Trace 23. The start is accepted in time, and the store call that should record
+    that never returns. What the log holds is read INSIDE that call: the receipt's copy is there, written by the
+    worker that got the answer. A new runtime records it from that copy."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    since, sent, inside, send, store = len(rig.lines), [], [], rig.cloud.update_service, rig.cloud.update_item
+
+    def sending(**asked):
+        sent.append(1)
+        return send(**asked)
+
+    def never(**asked):
+        if sent and not inside:                      # the first store call after the start's answer
+            inside.append(copies(rig, since, kind="op"))
+            raise Killed()
+        return store(**asked)
+    rig.cloud.update_service, rig.cloud.update_item = sending, never
+    with pytest.raises(Killed):
+        rig.invoke()
+    op = rig.state()["open"]
+    assert len(inside[0]) == 1 and inside[0][0]["owner_receipt"]["outcome"] == "accepted" and inside[0][0]["id"] == op["id"]
+    assert op["outcome"] == "dispatching" and rig.cloud.counts == [0, 1] and rig.exits == []
+    fresh = Rig(rig.cloud)                           # a new function and world: nothing in memory
+    assert fresh.invoke()["state"] == "unresolved" and fresh.cloud.counts == [0, 1]
+    answer = fresh.invoke({"receipt": inside[0][0]["owner_receipt"]})
+    assert answer["handed"]["state"] == "recorded" and answer["phase"] == "awake" and fresh.cloud.counts == [0, 1] and fresh.exits == []
+
+
+def slow_start(rig, monkeypatch, late="accepted", last=1.0):
+    """A wake whose start does not answer until `release` is set, with every allowance short: the world goes on without
+    the change and the step journals it as not answered. `cancelled` makes the stand-in give up WITHOUT dispatching: a
+    worker of a process that has ended sends nothing. -> (release, cancelled, the worker threads that were seen)"""
+    rig.cloud.intent["wake_pending"] = 1
+    release, cancelled, workers, real = threading.Event(), threading.Event(), [], rig.cloud.update_service
+    refusal = cyc.ClientError({"Error": {"Code": "ServiceNotActiveException", "Message": "inactive"}}, "UpdateService")
+
+    def slow(**asked):
+        workers.append(threading.current_thread())
+        release.wait(30)
+        if cancelled.is_set():
+            raise RuntimeError("the process this worker belonged to has ended; nothing is dispatched")
+        time.sleep(0.02)                             # the answer needs a moment: a wait of no length does not find it
+        if late == "refused":
+            raise refusal
+        return real(**asked)
+    rig.cloud.update_service = slow
+    for module, bounds in ((wmod, {"READ_SECONDS": 0.02, "CHANGE_SECONDS": 0.05, "HTTP_SECONDS": 0.02}),
+                           (fmod, {"STORE_SECONDS": 0.01, "RECEIPT_SECONDS": 0.2, "SETTLE_SECONDS": 0.05, "LAST_SECONDS": last, "LOG_SECONDS": 0.05})):
+        for name, value in bounds.items():
+            monkeypatch.setattr(module, name, value)
+    return release, cancelled, workers
+
+
+@pytest.mark.parametrize("late, ends", [("accepted", "awake"), ("refused", "halted")])
+@pytest.mark.parametrize("runtime", ["the same", "a new one"])
+def test_a_start_that_answers_in_the_last_wait_is_logged_answered_and_handed_in(monkeypatch, late, ends, runtime):
+    """Trace 23 through the REAL owner, mover, store and world. The start's own answer comes after the world went on
+    and before the invocation has ended: the step journals the change as not answered; the last wait finds its worker
+    returned; the receipt is taken, has its line (the worker's own) and is in the answer, and the invocation returns
+    normally. The same runtime's next invocation hands it in first. A NEW runtime knows nothing of it and records the
+    logged copy when an operator hands it in. A late acceptance goes on to awake, a late refusal halts."""
+    rig = Rig().asleep()
+    release, cancelled, workers = slow_start(rig, monkeypatch, late)
+    settle, since = rig.world.settle, len(rig.lines)
+
+    def last(seconds):
+        if (rig.state().get("open") or {}).get("outcome") == "unknown":      # journalled as not answered: now its answer comes, inside the last wait
+            release.set()
+        return settle(seconds)
+    rig.world.settle = last
+    first = rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)      # the change is waited for until only what is kept back is left
+    op = rig.state()["open"]
+    assert (first["phase"], first["state"], op["outcome"], op["count"]) == ("unresolved", "unresolved", "unknown", 1) and rig.exits == []
+    logged = copies(rig, since, kind="op")
+    assert len(logged) == 1 and logged[0]["id"] == op["id"] and logged[0]["owner_receipt"]["outcome"] == late and (logged[0]["epoch"], logged[0]["request"]) == ("e1", "r1")
+    assert first["receipts"] == [logged[0]["owner_receipt"]] and json.loads(rig.lines[-1])["owner"] == first and rig.world.behind == []
+    rig.world.settle = settle
+    if runtime == "the same":
+        second = rig.invoke()                        # nothing ended: the same function and world, which hold the receipt
+        assert second["phase"] == ends and rig.function.receipts == [] and "stale" not in second
+    else:
+        fresh = Rig(rig.cloud)                       # a new function and world: nothing in memory
+        stuck = fresh.invoke()
+        assert (stuck["phase"], stuck["state"]) == ("unresolved", "unresolved") and "receipts" not in stuck
+        second = fresh.invoke({"receipt": logged[0]["owner_receipt"]})
+        assert second["phase"] == ends and second["handed"]["state"] == "recorded" and fresh.function.receipts == [] and fresh.exits == []
+    assert rig.cloud.counts == ([0, 1] if late == "accepted" else [0]) and rig.state()["wake"]["served"] == (1 if late == "accepted" else 0)
+    assert len(copies(rig, since, kind="op")) == 1 and rig.exits == []
+    for worker in workers:
+        worker.join(2)
+
+
+def test_a_process_that_ends_before_the_answer_came_leaves_the_operation_not_answered_for_a_new_runtime(monkeypatch):
+    """Trace 23, the other half. The start has not answered when the invocation ends,
+    so the process is ended. Nothing of it is a source afterwards: not its heap, and not its worker, which sends
+    nothing once its process is gone. A NEW runtime finds the operation not answered, sends nothing and stays there."""
+    rig = Rig().asleep()
+    release, cancelled, workers = slow_start(rig, monkeypatch, last=0.05)
+    since = len(rig.lines)
+    try:
+        with pytest.raises(Ended):
+            rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)
+        said = json.loads(rig.lines[-2])["owner"]
+        assert (said["phase"], said["state"]) == ("unresolved", "unresolved") and "receipts" not in said and not copies(rig, since, kind="op")
+        assert rig.exits == [1] and "the process is ended" in json.loads(rig.lines[-1])["owner"]
+        fresh = Rig(rig.cloud)                       # nothing of the ended runtime is used from here on
+        for _ in range(2):
+            stuck = fresh.invoke()
+            assert (stuck["phase"], stuck["state"], stuck["steps"]) == ("unresolved", "unresolved", 1) and "receipts" not in stuck
+        assert fresh.cloud.counts == [0] and fresh.state()["open"]["outcome"] == "unknown" and fresh.state()["wake"]["served"] == 0 and fresh.exits == []
+    finally:
+        cancelled.set()                              # the old worker gives up without dispatching: its process is gone
+        release.set()
+        for worker in workers:
+            worker.join(2)
+    assert rig.cloud.counts == [0]
+
+
+def held_in_the_store(rig, workers, release, since, until):
+    """The first store call after the world went on without the start is HELD: inside it the start's answer is let
+    come, and what the function then shows is read there, before the call goes on. -> what was read"""
+    inside, store = [], rig.cloud.update_item
+
+    def held(**asked):
+        if workers and not inside:
+            release.set()
+            end = time.monotonic() + 2
+            while time.monotonic() < end and not until():
+                time.sleep(0.005)
+            inside.append({"copies": copies(rig, since, kind="op"), "receipts": list(rig.function.receipts),
+                           "owed": [entry[0] for entry in rig.function.owed], "logged": list(rig.function.logged)})
+            if inside[0]["owed"]:
+                raise Killed()                       # this call never returns; what the function showed was read above
+        return store(**asked)
+    rig.cloud.update_item = held
+    return inside
+
+
+def test_a_late_terminal_answer_gets_its_copy_while_the_handler_is_inside_a_store_call(monkeypatch):
+    """Trace 23 (the late half). The handler's thread is inside a store call when the start's own answer comes.
+    Its copy is written by the worker that got it, while that call is held, and once only."""
+    rig = Rig().asleep()
+    release, cancelled, workers = slow_start(rig, monkeypatch)
+    since = len(rig.lines)
+    inside = held_in_the_store(rig, workers, release, since, lambda: copies(rig, since, kind="op"))
+    first = rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)
+    assert len(inside[0]["copies"]) == 1 and inside[0]["copies"][0]["owner_receipt"]["outcome"] == "accepted" and inside[0]["owed"] == []
+    assert first["receipts"] == [inside[0]["copies"][0]["owner_receipt"]] and len(copies(rig, since, kind="op")) == 1 and rig.exits == []
+    assert rig.invoke()["phase"] == "awake" and rig.function.receipts == [] and rig.cloud.counts == [0, 1]
+    for worker in workers:
+        worker.join(2)
+
+
+def test_a_late_answer_whose_copy_fails_while_the_handler_is_inside_a_store_call_stays_owed_in_memory(monkeypatch):
+    """The limit as it is (the answer to the fix design, A): the handler is inside a store call that does not return
+    when the late answer comes and its line fails. The receipt is held and owed while that memory lives; nothing says
+    that it was written, and nothing more is promised."""
+    rig = Rig().asleep()
+    release, cancelled, workers = slow_start(rig, monkeypatch)
+    since, good = len(rig.lines), rig.function.log
+
+    def log(line):
+        if '"owner_receipt"' in line and '"scale"' in line:
+            raise OSError("the log did not take it")
+        good(line)
+    rig.function.log = log
+    inside = held_in_the_store(rig, workers, release, since, lambda: rig.function.receipts)
+    with pytest.raises(RuntimeError, match="COULD NOT BE WRITTEN"):      # a Python finally runs after the call that never returns; it says so loudly, and a real kill says nothing
+        rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)
+    assert len(inside[0]["receipts"]) == 1 and inside[0]["receipts"][0]["outcome"] == "accepted" and inside[0]["owed"] == inside[0]["receipts"]
+    assert inside[0]["logged"] == [] and inside[0]["copies"] == [] and not copies(rig, since, kind="op")
+    assert rig.function.receipts == inside[0]["receipts"] and [entry[0] for entry in rig.function.owed] == inside[0]["receipts"]      # held once, owed once
+    for worker in workers:
+        worker.join(2)
+
+
+def test_a_worker_whose_line_stalls_is_alive_for_the_end_which_does_not_wait_behind_the_writer(monkeypatch):
+    """The answer to the fix design, C. A worker that has its answer and is still writing its copy is a live changing
+    worker. The handler's own lines wait for the writer no longer than their allowance, the termination line does not
+    wait at all, and the process is ended."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    for module, bounds in ((wmod, {"READ_SECONDS": 0.02, "CHANGE_SECONDS": 0.05, "HTTP_SECONDS": 0.02}),
+                           (fmod, {"STORE_SECONDS": 0.01, "RECEIPT_SECONDS": 0.2, "SETTLE_SECONDS": 0.05, "LAST_SECONDS": 0.05, "LOG_SECONDS": 0.05})):
+        for name, value in bounds.items():
+            monkeypatch.setattr(module, name, value)
+    stall, writers, good, since = threading.Event(), [], rig.function.log, len(rig.lines)
+
+    def log(line):
+        if '"owner_receipt"' in line and '"scale"' in line:
+            writers.append(threading.current_thread())
+            stall.wait(10)                           # standard output does not take the worker's line
+        good(line)
+    rig.function.log = log
+    try:
+        with pytest.raises(Ended):
+            rig.invoke(budget=fmod.step_reserve(wmod) + 0.1)
+        assert rig.exits == [1] and len(writers) == 1 and writers[0].is_alive() and writers[0] is not threading.current_thread()
+        assert not any("the process is ended" in line or '"steps"' in line for line in rig.lines[since:])      # neither line waited for the occupied writer
+        assert rig.state()["open"]["outcome"] == "unknown" and rig.cloud.counts == [0, 1]      # the answer was never the step's: journalled as not answered
+    finally:
+        stall.set()
+        for writer in writers:
+            writer.join(2)
+
+
+def test_no_step_is_begun_while_a_change_left_behind_has_not_returned_and_the_process_is_then_ended(monkeypatch):
+    rig = Rig()
+    monkeypatch.setattr(fmod, "SETTLE_SECONDS", 0.05)
+    monkeypatch.setattr(fmod, "LAST_SECONDS", 0.05)
+    thread, release = left_behind(rig)               # as the world keeps a call it went on without
+    reads = rig.cloud.table.reads
+    try:
+        with pytest.raises(Ended):
+            rig.invoke()
+        said = json.loads(rig.lines[-2])["owner"]    # the answer line, then the line of the end, then the end
+        assert said["steps"] == 0 and "has not returned" in said["ended"] and rig.cloud.table.reads == reads
+        assert rig.exits == [1] and "the process is ended" in json.loads(rig.lines[-1])["owner"]
+    finally:
+        release.set()
+        thread.join(2)
+
+
+def test_a_change_left_behind_that_returns_before_a_step_lets_the_step_begin_and_the_invocation_return():
+    rig = Rig()
+    thread, release = left_behind(rig)
+    threading.Timer(0.05, release.set).start()
+    assert rig.invoke()["steps"] == 1 and rig.exits == [] and rig.world.behind == []
+    thread.join(2)
+
+
+UNKNOWN = dict(COUNT, outcome="unknown", detail="no answer")
+
+
+@pytest.mark.parametrize("fails", ["the step", "a recovery line", "the answer line", "the termination line"])
+def test_no_failure_keeps_a_live_changing_worker_from_being_ended(monkeypatch, fails):
+    """Trace 23. A changing worker lives, and the step raises after its dispatch, or a
+    line cannot be written: the process is ended all the same, and what could be logged was. A Python exception alone
+    ends no runtime."""
+    rig, threads = Rig(), []
+    monkeypatch.setattr(fmod, "SETTLE_SECONDS", 0.01)
+    monkeypatch.setattr(fmod, "LAST_SECONDS", 0.01)
+
+    def step(env, receipt=None):
+        threads.append(left_behind(rig))             # the change this step sent, which does not return
+        if fails == "the step":
+            raise RuntimeError("after the dispatch")
+        if fails == "a recovery line":
+            return {"state": "receipt-unsaved", "text": "not answered", "phase": "starting", "again": False, "receipt": dict(UNKNOWN)}
+        return {"state": "unresolved", "text": "not answered", "phase": "unresolved", "again": False}
+    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=step)
+    wrong = {"a recovery line": '"owner_receipt"', "the answer line": '"steps"', "the termination line": "the process is ended"}.get(fails)
+
+    def log(line):
+        if wrong and wrong in line:
+            raise OSError("the log did not take it")
+        rig.lines.append(line)
+    rig.function.log = log
+    try:
+        with pytest.raises(Ended):
+            rig.invoke()
+        answered = [json.loads(line)["owner"] for line in rig.lines if '"steps"' in line]
+        assert rig.exits == [1] and sum("the process is ended" in line for line in rig.lines) == (0 if fails == "the termination line" else 1)
+        if fails == "the step":
+            assert answered[-1]["ended"] == "the invocation failed (RuntimeError)"
+        if fails == "a recovery line":               # its own line could not be written; the answer line still names it whole
+            assert answered[-1]["receipts"] == [UNKNOWN] and answered[-1]["ended"] == "the invocation failed (RuntimeError)"
+        if fails == "the answer line":
+            assert answered == []
+    finally:
+        for thread, release in threads:
+            release.set()
+            thread.join(2)
+
+
+@pytest.mark.parametrize("fails, error", [("the step", RuntimeError), ("a recovery line", RuntimeError), ("the answer line", OSError)])
+def test_the_same_failures_with_no_worker_alive_are_the_invocations_error_and_end_no_process(fails, error):
+    """An error of an invocation ends nothing by itself: the runtime goes on, the receipts stay held, and a line that
+    is still owed is the first thing the next invocation writes."""
+    rig = Rig()
+
+    def step(env, receipt=None):
+        if fails == "the step":
+            raise RuntimeError("a failure of the step")
+        if fails == "a recovery line":
+            return {"state": "receipt-unsaved", "text": "not answered", "phase": "starting", "again": False, "receipt": dict(UNKNOWN)}
+        return {"state": "idle", "text": "x", "phase": "awake", "again": False}
+    rig.function.owner = types.SimpleNamespace(PHASES=owner.PHASES, seen_receipt=owner.seen_receipt, step=step)
+    wrong = {"a recovery line": '"owner_receipt"', "the answer line": '"steps"'}.get(fails)
+
+    def log(line):
+        if wrong and wrong in line:
+            raise OSError("the log did not take it")
+        rig.lines.append(line)
+    rig.function.log = log
+    with pytest.raises(error):
+        rig.invoke()
+    held = [UNKNOWN] if fails == "a recovery line" else []
+    assert rig.exits == [] and rig.function.receipts == held and [entry[0] for entry in rig.function.owed] == held
+    if fails == "the step":
+        assert json.loads(rig.lines[-1])["owner"]["ended"] == "the invocation failed (RuntimeError)"
+    rig.function.log, before = rig.lines.append, len(rig.lines)
+    handed = scripted(rig, lambda r: {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
+    answer = rig.invoke()                            # the same runtime, which was not ended
+    assert handed == held + [None] and rig.function.receipts == [] and "receipts" not in answer and rig.exits == []
+    assert [line["owner_receipt"] for line in copies(rig, before)] == held and (not held or "owner_receipt" in json.loads(rig.lines[before]))
+
+
+def test_a_receipt_that_finishes_during_the_last_wait_is_logged_and_answered_before_a_normal_return():
+    """A worker that completes during the last wait."""
+    rig = Rig()
+
+    class Worker:
+        alive = True
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, seconds):
+            if seconds <= fmod.LAST_SECONDS + 0.001:
+                self.alive = False
+    rig.world.behind.append(wmod.Left(Worker(), {"answer": "done"}, lambda answer, failed: dict(COUNT)))
+    answer = rig.invoke()
+    assert [line["owner_receipt"] for line in copies(rig)] == [COUNT] and answer["receipts"] == [COUNT] and json.loads(rig.lines[-1])["owner"] == answer
+    assert rig.exits == [] and rig.world.behind == [] and rig.world.lates == []
+
+
+def test_a_steps_admission_is_checked_again_after_the_recovery_lines():
+    """A recovery line takes the time a step would need."""
+    rig, need, started = Rig(), fmod.step_reserve(wmod), []
+    rig.function.hold(dict(COUNT))
+
+    def log(line):
+        rig.lines.append(line)
+        if '"owner_receipt"' in line:
+            rig.cloud.clock += fmod.LOG_SECONDS
+    rig.function.log = log
+    scripted(rig, lambda r: started.append(rig.world.remaining()) or {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
+    answer = rig.invoke(budget=need + 0.5)
+    assert started == [] and answer["steps"] == 0 and "time is used up" in answer["ended"] and answer["receipts"] == [COUNT]      # ended cleanly, the receipt still held
+    assert rig.invoke(budget=need + 0.5)["steps"] == 2 and rig.function.receipts == []      # its line is written: the next one has the time
+
+
+def test_a_batch_of_late_receipts_is_held_whole_before_its_first_line_is_written():
+    """Trace 22: what the world gives for changes that answered late is held as a batch; a log line that fails midway
+    loses none of them and the invocation fails with that receipt whole. Its end tries the lines again (v .8), and the
+    next invocation hands both in."""
+    rig, batches, fails, lines = Rig(), [[dict(COUNT), dict(NAME)]], [1], []
+    rig.world.late = lambda: batches.pop() if batches else []
+
+    def log(line):
+        if '"owner_receipt"' in line and '"op1"' in line and fails:      # the FIRST line of the batch fails: the second receipt must be held all the same
+            fails.pop()
+            raise OSError("the log did not take it")
+        lines.append(line)
+    rig.function.log = log
+    handed = scripted(rig, lambda r: {"state": "recorded" if r else "idle", "text": "x", "phase": "awake", "again": bool(r)})
+    with pytest.raises(RuntimeError, match="A RECEIPT COULD NOT BE WRITTEN TO THE LOG") as failed:
+        rig.invoke()
+    written = lambda: [json.loads(line) for line in lines if '"owner_receipt"' in line]      # noqa: E731
+    assert '"op1"' in str(failed.value) and handed == [] and rig.function.receipts == [COUNT, NAME]
+    assert [c["id"] for c in written()] == ["op1", NAME["claim"]] and rig.function.owed == [] and rig.function.logged == [COUNT, NAME]      # written at that invocation's end
+    answer = rig.invoke()
+    assert [c["id"] for c in written()] == ["op1", NAME["claim"]] and all(c["hand_in"] == fmod.HAND_IN for c in written())      # once each
+    assert handed == [COUNT, NAME, None] and rig.function.receipts == [] and "receipts" not in answer
+    late, batches = Rig(), [[dict(COUNT)]]               # and what has answered is taken, logged and answered although no step can be begun any more
+    late.world.late = lambda: batches.pop() if batches else []
+    answer = late.invoke(budget=0.0)
+    assert answer["steps"] == 0 and answer["receipts"] == [COUNT] and json.loads(late.lines[-2])["owner_receipt"] == COUNT and json.loads(late.lines[-1])["owner"] == answer
+
+
+def test_the_lambda_entry_builds_each_client_with_one_attempt_once_per_runtime(monkeypatch, capsys):
+    cloud, made = Timed(), []
+    boto3 = types.SimpleNamespace(client=lambda name, config: made.append((name, config)) or cloud)
+    monkeypatch.setitem(sys.modules, "boto3", boto3)
+    monkeypatch.syspath_prepend(str(LIFE))
+    for name in ("owner", "origin_mover", "owner_store", "owner_world"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    for name, value in base.ENVIRON.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(fmod, "_FUNCTION", None)
+    context = types.SimpleNamespace(get_remaining_time_in_millis=lambda: 300_000, aws_request_id="req-1")
+    cloud.open = None                                # at rest the app is not asked; the world's own opener is never used here
+    first = fmod.handler({}, context)
+    assert first["phase"] == "awake" and first["steps"] == 1 and sorted(name for name, _ in made) == ["dynamodb", "ec2", "ecs", "route53", "ssm"]
+    assert all(config.retries == {"total_max_attempts": 1} and (config.connect_timeout, config.read_timeout) == (fmod.CONNECT_SECONDS, fmod.SOCKET_SECONDS) for _, config in made)
+    second = fmod.handler({"nudge": 1}, context)
+    assert len(made) == 5                            # the second invocation of the runtime builds nothing
+    assert [json.loads(line)["owner"] for line in capsys.readouterr().out.splitlines()] == [first, second]      # each answer line whole, with its end, on standard output
+
+
+def test_the_last_wait_is_inside_what_is_left_less_the_allowance_of_a_line():
+    rig, waits = Rig(), []
+    rig.world.settle = lambda seconds: waits.append(seconds) or 0
+    scripted(rig, lambda r: {"state": "idle", "text": "x", "phase": "awake", "again": False})
+    for budget in (300.0, fmod.LOG_SECONDS + 0.5, fmod.LOG_SECONDS - 0.4, 0.0):
+        rig.invoke(budget=budget)
+    assert waits[1::2] == [fmod.LAST_SECONDS, 0.5, 0.0, 0.0] and waits[0] == fmod.SETTLE_SECONDS and waits[2::2] == [0.0, 0.0, 0.0]
+
+
+def test_a_receipt_that_says_less_than_a_terminal_answer_gets_its_line_when_the_step_hands_it_back():
+    """The contract's section 6, point 1: a not-answered receipt is the owner's own, made behind the store. It has its
+    line as soon as the step hands it back, before the function waits and before any hand-in, with the owner's epoch
+    and the request id."""
+    rig = Rig().asleep()
+    rig.cloud.intent["wake_pending"] = 1
+    since, at_the_wait, nap = len(rig.lines), [], rig.nap
+
+    def unanswered(count, op, epoch=None):           # no terminal answer: there is nothing for a worker to copy
+        rig.cloud.table.mode = ["raise-before"] * 10_000
+        return "unknown", "a connection error"
+
+    def waiting(seconds):
+        at_the_wait.append(len(copies(rig, since, kind="op")))
+        nap(seconds)
+    rig.world.scale, rig.function.sleep = unanswered, waiting
+    answer = rig.invoke(request="req-3")
+    written = copies(rig, since, kind="op")
+    assert len(written) == 1 and written[0]["owner_receipt"]["outcome"] == "unknown" and (written[0]["epoch"], written[0]["request"]) == ("e1", "req-3")
+    assert answer["receipts"] == [written[0]["owner_receipt"]] and answer["state"] == "receipt-unsaved" and at_the_wait and set(at_the_wait) == {1}
+
+
+def test_a_line_is_one_write_with_its_end_and_is_flushed(monkeypatch):
+    calls = []
+    monkeypatch.setattr(fmod.sys, "stdout", types.SimpleNamespace(write=lambda value: calls.append(("write", value)), flush=lambda: calls.append(("flush",))))
+    fmod.out("a line")
+    assert calls == [("write", "a line\n"), ("flush",)]
+
+
+def test_a_worker_that_finishes_between_the_two_looks_of_the_drain_is_taken_before_a_normal_return():
+    """The answer to the fix design, C: a look that says "none alive" never ends the drain while a result that came is
+    not taken. The worker is alive when the drain takes what has come, and has finished when it looks at what lives."""
+    rig, looks = Rig(), []
+
+    class Worker:
+        def is_alive(self):
+            looks.append(1)
+            return len(looks) <= 3                   # alive for the settle before the step, the last wait and the drain's first take; then finished
+
+        def join(self, seconds):
+            pass
+    rig.world.behind.append(wmod.Left(Worker(), {"answer": "done"}, lambda answer, failed: dict(COUNT)))
+    answer = rig.invoke()
+    assert answer["receipts"] == [COUNT] and [line["owner_receipt"] for line in copies(rig)] == [COUNT] and rig.exits == [] and rig.world.behind == []
+
+
+def test_a_line_that_fails_only_at_the_invocations_end_fails_the_invocation_and_the_answer_line_names_the_receipt():
+    rig, asked = Rig(), []
+    rig.world.late = lambda: [dict(COUNT)] if asked.append(1) or len(asked) == 2 else []      # nothing before the admission; one receipt at the drain
+
+    def log(line):
+        if '"owner_receipt"' in line:
+            raise OSError("the log did not take it")
+        rig.lines.append(line)
+    rig.function.log = log
+    with pytest.raises(RuntimeError, match="A RECEIPT COULD NOT BE WRITTEN TO THE LOG"):
+        rig.invoke(budget=0.0)                       # no step is begun: the stepping ends for its time, and the receipt comes at the end
+    said = json.loads(rig.lines[-1])["owner"]
+    assert said["receipts"] == [COUNT] and said["ended"] == "the invocation failed (RuntimeError)" and said["steps"] == 0
+    assert rig.function.receipts == [COUNT] and [entry[0] for entry in rig.function.owed] == [COUNT] and rig.exits == []
+
+
+def test_a_copy_that_its_worker_writes_while_the_handler_waits_for_the_writer_is_written_once(monkeypatch):
+    rig, gate, entered = Rig(), threading.Event(), threading.Event()
+    monkeypatch.setattr(fmod, "LOG_SECONDS", 5.0)
+
+    def log(line):
+        entered.set()
+        gate.wait(5)                                 # the worker has the writer, and its write takes a moment
+        rig.lines.append(line)
+    rig.function.log = log
+    worker = threading.Thread(target=rig.function.note, args=(dict(COUNT), "e1", "r1"), daemon=True)
+    worker.start()
+    assert entered.wait(2) and [entry[0] for entry in rig.function.owed] == [COUNT]      # retained, its line owed, before the write has returned
+    threading.Timer(0.05, gate.set).start()
+    rig.function.copy()                              # the handler wants the same line: it waits for the writer and then finds it written
+    worker.join(2)
+    assert len(copies(rig)) == 1 and rig.function.logged == [COUNT] and rig.function.owed == [] and rig.function.receipts == []
