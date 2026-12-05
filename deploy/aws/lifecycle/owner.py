@@ -348,12 +348,12 @@ def adopt(state, snap, cycle, now, why):
     carried = (state.get("carried") or []) + [c for c in (state.get("open") or {}).get("commands") or [] if (state.get("open") or {}).get("kind") == "gate"]
     new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, carried=carried),
                 {"what": "abandoned", "phase": state["phase"], "why": why}, now)
-    problem = acceptable(snap)
-    if problem:
-        return halt_state(new, "not-adoptable", snap["task"], now, f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
     if snap["task"] != state.get("task"):
         new["carried"] = []                              # another process: its gate was never sent anything of the old one's
-        new = rebind(new)
+        new = rebind(new)                                # rule 6 also when that process is not adopted: no witness or token of the old one stays,
+    problem = acceptable(snap)                           # and a completed leave's work is back, so that a retry can take the halt up (trace 46)
+    if problem:
+        return halt_state(new, "not-adoptable", snap["task"], now, f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
     return dict(new, phase=route_after(new), task=snap["task"], definition=snap["definition"], address=snap["address"])
 
 
@@ -671,13 +671,13 @@ def step(env, receipt=None):
             wants_one(snap, "the start is accepted")
             if settled(snap):
                 return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
-            problem = acceptable(snap)
+            problem, bound_ = acceptable(snap), rebind(state) if snap["task"] != state.get("task") else state      # rule 6, adopted or not
             if problem:
-                stopped = entry(halt_state(dict(state, open=None), "not-adoptable", snap["task"], now, f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
+                stopped = entry(halt_state(dict(bound_, open=None), "not-adoptable", snap["task"], now, f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
                                 {"what": "start not adopted", "op": op["id"]}, now)
                 return write(env, version, stopped, "halted", stopped["why"], False)
             after = route_after(state)
-            new = entry(dict(rebind(state) if snap["task"] != state.get("task") else state, phase=after, open=None, task=snap["task"], start=None,
+            new = entry(dict(bound_, phase=after, open=None, task=snap["task"], start=None,
                              definition=snap["definition"], address=snap["address"], gate=None, carried=[]),
                         {"what": "started", "op": op["id"], "task": snap["task"]}, now)
             return write(env, version, new, "progress", f"one task runs ({snap['task']}); next: {after}")
