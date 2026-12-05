@@ -352,7 +352,14 @@ def test_a_default_file_is_kept_and_the_bundle_never_read(monkeypatch, tmp_path,
     monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(b["root"]))
     shake(cli.tls(), a["server"])
     with pytest.raises(ssl.SSLCertVerificationError):
-        shake(cli.tls(), b["server"])
+        shake(cli.tls(), b["server"])                                    # the bundle's root was not added
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(tmp_path / "missing.pem"))
+    assert cli.tls().cert_store_stats()["x509_ca"] == 1                  # nor read: a missing bundle changes nothing
+    empty = tmp_path / "empty-default.pem"
+    empty.write_bytes(b"")
+    trust(monkeypatch, tmp_path, file=empty)                             # a default that resolves but holds nothing is kept
+    with pytest.raises(ssl.SSLCertVerificationError):
+        shake(cli.tls(), a["server"])
 
 
 def test_with_no_default_trust_the_bundle_alone_verifies_with_name_and_chain(monkeypatch, tmp_path, roots_ab):
