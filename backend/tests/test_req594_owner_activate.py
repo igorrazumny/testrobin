@@ -304,6 +304,8 @@ class World:
 
 
 DEPLOY = {"definition": DEFN, "image": "x@sha256:" + "0" * 64, "at": "2026-12-04T20:00:00Z"}
+DEPLOY_CLAIM = {"at": "2026-12-05T02:00:00Z", "id": "c" * 32, "outcome": None, "phase": "claimed", "target": None}      # b2.4's claim
+CLAIMED = {"deploy_claim": {"S": json.dumps(DEPLOY_CLAIM, sort_keys=True)}}
 
 
 def item(journal=JOURNAL, version=12, **more):
@@ -505,8 +507,8 @@ def test_the_first_state_is_proving_at_the_load_balancer_with_the_cutoff_and_the
 def write_params(bound=BOUND, epoch=EPOCH, at=2000.0):
     journal = dict(bound["journal"], active={"epoch": epoch, "at": "1970-01-01T00:33:20Z"})
     return {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "UpdateExpression": "SET #o = :o, #ov = :one, #j = :j, #jv = :jn",
-            "ConditionExpression": "attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv",
-            "ExpressionAttributeNames": {"#o": "owner", "#ov": "owner_version", "#j": "origin_journal", "#jv": "origin_version"},
+            "ConditionExpression": "attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv AND attribute_not_exists(#c)",
+            "ExpressionAttributeNames": {"#o": "owner", "#ov": "owner_version", "#j": "origin_journal", "#jv": "origin_version", "#c": "deploy_claim"},
             "ExpressionAttributeValues": {":o": {"S": json.dumps(cli.owner_state(epoch, bound, at), sort_keys=True)}, ":one": {"N": "1"},
                                           ":j": {"S": json.dumps(journal, sort_keys=True)}, ":jn": {"N": "13"}, ":jv": {"N": "12"}},
             "ReturnValues": "NONE"}
@@ -590,7 +592,8 @@ def test_a_confirmed_write_whose_status_cannot_be_read_says_so_and_ends_with_0(m
 
 @pytest.mark.parametrize("after, earlier, code, said", [
     ([owned("f" * 32)], True, 0, "one this command sent earlier"), ([owned("f" * 32)], False, 1, "NOT one this command sent"),
-    ([item(dict(JOURNAL, rev=6))], False, 1, "REFUSED by the item's condition")])
+    ([item(dict(JOURNAL, rev=6))], False, 1, "REFUSED by the item's condition"),
+    ([item(**CLAIMED)], False, 1, "a bootstrap deploy claimed the item")])      # a claim that landed after R2 (b2.4)
 def test_a_failed_condition_reads_what_is_there_and_never_writes_again(monkeypatch, record, capsys, after, earlier, code, said):
     if earlier:
         cli.record_attempt(ours("f" * 32))
@@ -812,3 +815,30 @@ def test_every_append_syncs_the_file_its_folder_and_their_parent_and_a_failed_sy
         with pytest.raises(OSError, match=f"controlled {failing} sync failure"):
             cli.record_attempt(ours(EPOCH))
     assert seen == (["file", "folder"] if failing == "folder" else ["file", "folder", "parent"]) * 2
+
+
+# --- b2.4: a bootstrap deploy's claim excludes activation (the adapter's contract, section 9, v .17) ------------------
+
+SENT_TARGET = {"definition": DEFN, "image": DEPLOY["image"]}
+
+
+@pytest.mark.parametrize("held", [DEPLOY_CLAIM, dict(DEPLOY_CLAIM, phase="recorded", target=SENT_TARGET), dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET),
+                                  dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET, outcome={"said": "refused", "code": "AccessDeniedException"})])
+def test_one_pass_refuses_an_item_that_a_bootstrap_deploy_holds_in_every_phase(held):
+    with pytest.raises(cli.Refused, match=r"a bootstrap deploy holds the item \(" + held["phase"]):
+        passed(app=item(deploy_claim={"S": json.dumps(held, sort_keys=True)}))
+
+
+@pytest.mark.parametrize("raw", [{"S": "{"}, {"N": "1"}, {"S": json.dumps(dict(DEPLOY_CLAIM, phase="done"), sort_keys=True)},
+                                 {"S": json.dumps(dict(reversed(list(DEPLOY_CLAIM.items()))))}])
+def test_one_pass_refuses_a_deploy_claim_that_does_not_read_as_unreadable_never_as_absent(raw):
+    with pytest.raises(cli.Refused, match="the deploy's claim on the item is UNREADABLE"):
+        passed(app=item(deploy_claim=raw))
+
+
+def test_a_claim_acquired_between_the_two_passes_refuses_activation_before_any_attempt_or_write(monkeypatch, record, capsys):
+    act = Activation(monkeypatch, reads=1)
+    act.stub.add_response("get_item", {"Item": item(**CLAIMED)}, {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "ConsistentRead": True})
+    assert act.run() == 1
+    assert "REFUSED, nothing was sent: a bootstrap deploy holds the item (claimed, id " + "c" * 32 in capsys.readouterr().out
+    assert not record.exists()

@@ -156,6 +156,18 @@ def journal_view():
     return origin.mover.view(origin.World(changing=False))
 
 
+def claims():
+    """deploy/aws/deploy_claim.py from this checkout: the bootstrap deploy's claim, which --activate refuses and --status
+    shows (section 9, v .17)."""
+    name = "deploy_claim_of_owner_cli"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE / "deploy_claim.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
 def load_origin():
     spec = importlib.util.spec_from_file_location("origin_for_owner_cli", HERE / "origin.py")
     module = importlib.util.module_from_spec(spec)
@@ -294,9 +306,9 @@ def status(clients, journal=journal_view, now=None):
     not be read: that part is said as unreadable, never as absent."""
     import time
     store, world, owner_ = load("owner_store"), load("owner_world"), load("owner")
-    now, failed = time.time() if now is None else now, False
+    now, failed, seen = time.time() if now is None else now, False, claims().Seen(clients["dynamodb"])
     try:
-        (version, state), (jversion, _) = store.Step(clients["dynamodb"], TABLE, None, owner_, load("origin_mover")).read()
+        (version, state), (jversion, _) = store.Step(seen, TABLE, None, owner_, load("origin_mover")).read()
     except store.Problem as problem:
         say(f"ownership:   UNREADABLE ({problem}); nothing is concluded from it")
         failed, state = True, None
@@ -314,6 +326,14 @@ def status(clients, journal=journal_view, now=None):
                 lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
             say("\n".join(lines))
             failed = not known
+    try:                                               # the same answer as the ownership's (section 9, v .17)
+        if not seen.answered:
+            raise claims().Unreadable("the item could not be read")
+        held, _ = claims().claim_of(seen.item)
+        say(f"deploy claim: {claims().line(held)}" if held else "deploy claim: none")
+    except claims().Unreadable as unread:
+        say(f"deploy claim: UNREADABLE ({unread})")
+        failed = True
     try:
         answer = clients["dynamodb"].get_item(TableName=TABLE, Key=INTENT_KEY, ConsistentRead=True)
         item = {key: world.plain(value) for key, value in (answer.get("Item") or {}).items() if key != "pk"}
@@ -603,14 +623,21 @@ def one_pass(clients, world, now):
     """ONE fresh reading of everything activation rests on (section 9): the item without an owner, the service settled
     on one adoptable task, the app's gate of that task, the name's journal and what is wanted. Refused with every way it
     is not that; else what it binds and what the two passes must agree on."""
-    store, owner_ = load("owner_store"), load("owner")
-    step = store.Step(clients["dynamodb"], TABLE, None, owner_, load("origin_mover"))
+    store, owner_, seen = load("owner_store"), load("owner"), claims().Seen(clients["dynamodb"])
+    step = store.Step(seen, TABLE, None, owner_, load("origin_mover"))
     try:
         (_, state), (version, journal) = step.read()
     except store.Problem as problem:
         raise Refused(f"the lifecycle's state item: {problem}") from None
     if state is not None:
         raise Refused("the item holds an owner")
+    try:                                               # the same answer: a bootstrap deploy's claim excludes activation (v .17)
+        held, _ = claims().claim_of(seen.item)
+    except claims().Unreadable as unread:
+        raise Refused(f"the deploy's claim on the item is UNREADABLE ({unread}); activation waits") from None
+    if held is not None:
+        raise Refused(f"a bootstrap deploy holds the item ({claims().line(held)}); activation waits: make deploy-app ARGS=--settle settles "
+                      "or cancels it")
     if journal is None:
         raise Refused("the item holds no journal of the name: the name was never handed over")
     try:
@@ -713,8 +740,9 @@ def owner_state(epoch, bound, at):
 
 def written(ddb, bound, epoch, state, at):
     """The ONE activation write: "ok" | "conflict" (the service's own failed condition) | "unknown" (it may apply).
-    Conditional on no owner and no owner_version and on the journal's version as read; every other attribute of the
-    item is left as it is."""
+    Conditional on no owner, no owner_version and no deploy claim (v .17: whichever of a bootstrap deploy's claim and
+    this write lands first excludes the other) and on the journal's version as read; every other attribute of the item
+    is left as it is."""
     import time
     store = load("owner_store")
     journal = dict(bound["journal"], active={"epoch": epoch, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))})
@@ -722,8 +750,8 @@ def written(ddb, bound, epoch, state, at):
               ":jn": {"N": str(bound["version"] + 1)}, ":jv": {"N": str(bound["version"])}}
     try:
         ddb.update_item(TableName=TABLE, Key=store.KEY, UpdateExpression="SET #o = :o, #ov = :one, #j = :j, #jv = :jn",
-                        ConditionExpression="attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv",
-                        ExpressionAttributeNames=dict(store.NAMES), ExpressionAttributeValues=values, ReturnValues="NONE")
+                        ConditionExpression="attribute_not_exists(#o) AND attribute_not_exists(#ov) AND #jv = :jv AND attribute_not_exists(#c)",
+                        ExpressionAttributeNames=dict(store.NAMES, **{"#c": "deploy_claim"}), ExpressionAttributeValues=values, ReturnValues="NONE")
     except Exception as failed:  # noqa: BLE001 - only the service's own failed condition says "not applied"
         return "conflict" if store.code_of(failed) == store.CONFLICT else "unknown"
     return "ok"
@@ -832,7 +860,8 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
         say(f"not activated by this write: the item holds the owner {there}, {said[mine]}")
         return 0 if mine else 1
     if said == "conflict":
-        say("REFUSED by the item's condition: the name's journal moved, or an owner came and is not readable now; nothing was applied")
+        say("REFUSED by the item's condition: the name's journal moved, a bootstrap deploy claimed the item, or an owner came and is not "
+            "readable now; nothing was applied (make owner ARGS=--status shows the item)")
         return 1
     say(f"NOT KNOWN whether the write of epoch {epoch} applied: it was not found within {POLL_BUDGET:g} s; it is never sent again by this command; "
         "make owner ARGS=--status shows the item, and --activate again only reads while an owner is there")
