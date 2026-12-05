@@ -1,0 +1,426 @@
+"""REQ-594 step 6: make owner ARGS=--update, its run and its recovery (deploy/aws/owner_update.py; the adapter's
+contract, section 15, v .23). The traces of section 15 on stand-ins for Lambda (a completion gives the function a NEW
+RevisionId, as production does), the item, the two clocks and the record. No AWS, no network."""
+import base64
+import copy
+import hashlib
+import importlib.util
+import json
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+up = _load("owner_update_for_run", ROOT / "deploy/aws/owner_update.py")
+cli = _load("owner_cli_for_update_run", ROOT / "deploy/aws/owner_cli.py")
+mover = cli.load("origin_mover")
+MAIN, OLD, ATTEMPT = "a" * 40, "b" * 40, "f" * 32
+NAME, ADDRESS = "origin.app.testrobin.ai.", "18.222.4.254"
+ENV = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_SERVICE_ARN": "arn:aws:ecs:us-east-2:123456789012:service/testrobin/testrobin",
+       "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/control", "ORIGIN_ZONE_ID": "Z1", "ORIGIN_NAME": NAME,
+       "HANDOVER_MARK_PARAM": "/testrobin/origin/handed-over"}
+
+
+class Git:
+    """origin/main is MAIN, this checkout is clean main, OLD an earlier first-parent state; a module's bytes name its commit."""
+
+    def __call__(self, *args):
+        if args[:2] in (("rev-parse", "origin/main"), ("rev-parse", "HEAD")):
+            return MAIN.encode()
+        if args[0] == "status":
+            return b""
+        if args[:2] == ("rev-parse", "--verify"):
+            return args[2].split("^")[0].encode()
+        if args[:2] == ("rev-list", "--first-parent"):
+            return f"{MAIN}\n{OLD}".encode()
+        if args[0] == "show":
+            return f"# {args[1]}\n".encode()
+        raise AssertionError(args)
+
+
+TARGET_RAW, TARGET_SHA, TARGET_FILES = up.package(MAIN, cli.MODULES, Git())
+BASE_RAW, BASE_SHA, _ = up.package(OLD, cli.MODULES, Git())
+
+
+class Refusal(Exception):
+    """A service's own answer: its error code and HTTP status, as botocore's ClientError carries them."""
+
+    def __init__(self, code, status):
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+def digest(raw):
+    return base64.b64encode(hashlib.sha256(raw).digest()).decode()
+
+
+class Lam:
+    """Lambda as the update meets it. An update is InProgress for `polls` reads, then Successful (or Failed) with a NEW
+    RevisionId from `finals` (production, v .23). `modes` plays the next sends: answered | lost (applied, no answer) |
+    dropped (not applied, no answer) | late (applied at the next send) | refused (409) | failed."""
+
+    def __init__(self, finals=("r3",), modes=()):
+        self.raw, self.sha, self.revision, self.status = BASE_RAW, BASE_SHA, "r1", "Successful"
+        self.conf = {"Timeout": 300, "Runtime": "python3.13", "Architectures": ["arm64"], "Handler": "owner_function.handler", "MemorySize": 256,
+                     "Role": "arn:aws:iam::123456789012:role/testrobin-owner", "Environment": {"Variables": dict(ENV)}, "State": "Active",
+                     "LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}, "SnapStart": {"ApplyOn": "None"}}
+        self.finals, self.modes, self.sent, self.late, self.polls, self.final = list(finals), list(modes), [], None, 0, None
+
+    def get_function(self, **asked):
+        if self.status == "InProgress":
+            self.polls -= 1
+            if self.polls < 0:
+                self.status, self.revision = self.final
+        return {"Configuration": dict(self.conf, RevisionId=self.revision, CodeSha256=self.sha, LastUpdateStatus=self.status),
+                "Code": {"Location": "https://package.invalid/" + self.sha}}
+
+    def apply(self, raw, final):
+        self.raw, self.sha, self.revision, self.status, self.polls = raw, digest(raw), "r2", "InProgress", 2
+        self.final = (final, self.finals.pop(0) if self.finals else "r3")
+
+    def update_function_code(self, FunctionName, ZipFile, RevisionId, Publish):
+        self.sent.append(RevisionId)
+        if self.late is not None:                       # an earlier send lands first
+            self.apply(*self.late)
+            self.late = None
+        mode = self.modes.pop(0) if self.modes else "answered"
+        if mode == "refused":
+            raise Refusal("ResourceConflictException", 409)
+        if RevisionId != self.revision:
+            raise Refusal("PreconditionFailedException", 412)
+        if mode == "dropped":
+            raise TimeoutError("read timeout")
+        if mode == "late":
+            self.late = (ZipFile, "Successful")
+            raise TimeoutError("read timeout")
+        self.apply(ZipFile, "Failed" if mode == "failed" else "Successful")
+        if mode == "lost":
+            raise TimeoutError("read timeout")
+        return {"RevisionId": self.revision, "CodeSha256": self.sha, "LastUpdateStatus": "InProgress"}
+
+    def fetch(self, location):
+        return self.raw if location.endswith(self.sha) else b"another package"
+
+    def get_function_concurrency(self, **asked):
+        return {"ReservedConcurrentExecutions": 1}
+
+    def list_provisioned_concurrency_configs(self, **asked):
+        return {"ProvisionedConcurrencyConfigs": []}
+
+    def get_function_event_invoke_config(self, **asked):
+        return {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}
+
+
+class Clock:
+    """The wall clock and this process's monotonic clock; a sleep advances both and runs what is due."""
+
+    def __init__(self, wall=1_800_000_000.0):
+        self.mono, self.wall, self.hooks = 0.0, wall, []
+
+    def monotonic(self):
+        return self.mono
+
+    def now(self):
+        return self.wall + self.mono
+
+    def sleep(self, seconds):
+        self.mono += seconds
+        for due in [hook for hook in self.hooks if hook[0] <= self.mono]:
+            self.hooks.remove(due)
+            due[1]()
+
+
+class Table:
+    """`app` and `intent#live` as DynamoDB holds them. UpdateItem evaluates the "#a = :b AND ..." conditions; `modes`
+    plays the next writes (ok | lost | dropped); `before` runs before the next write is evaluated (another writer)."""
+
+    def __init__(self, clock, state=None, phase="awake"):
+        state = state or at_rest(phase)
+        journal = {"handover": {"id": "a" * 32, "zone": "Z1", "name": NAME, "setup": '"v=1 rev=0 owner=setup-04b930b44f77aeb0 mode=parked target=none"', "at": "t"},
+                   "owner": "a" * 32, "seq": 8, "rev": 9, "active": {"epoch": "e1", "at": "t"}, "open": None, "done": [],
+                   "published": {"txt": mover.txt(9, "a" * 32, "live", ADDRESS), "address": ADDRESS, "rev": 9, "mode": "live", "id": "/change/C0000",
+                                 "claim": "b" * 32, "confirmed": "insync"}}
+        self.items = {"app": {"pk": {"S": "app"}, "owner": {"S": json.dumps(state, sort_keys=True)}, "owner_version": {"N": "7"},
+                              "origin_journal": {"S": json.dumps(journal, sort_keys=True)}, "origin_version": {"N": "29"}},
+                      "intent#live": {"pk": {"S": "intent#live"}, "wake_pending": {"N": "2"}}}
+        self.clock, self.modes, self.before, self.sent = clock, [], [], []
+
+    def get_item(self, TableName, Key, ConsistentRead):
+        item = self.items.get(Key["pk"]["S"])
+        return {"Item": copy.deepcopy(item)} if item is not None else {}
+
+    def update_item(self, **request):
+        self.sent.append((self.clock.mono, request))
+        if self.before:
+            self.before.pop(0)(self)
+        mode = self.modes.pop(0) if self.modes else "ok"
+        if mode == "dropped":
+            raise TimeoutError("read timeout")
+        item, names, values = self.items["app"], request["ExpressionAttributeNames"], request["ExpressionAttributeValues"]
+        for clause in request["ConditionExpression"].split(" AND "):
+            name, value = clause.split(" = ")
+            if item.get(names[name]) != values[value]:
+                raise Refusal("ConditionalCheckFailedException", 400)
+        for part in request["UpdateExpression"][len("SET "):].split(", "):
+            name, value = part.split(" = ")
+            item[names[name]] = values[value]
+        if mode == "lost":
+            raise TimeoutError("read timeout")
+
+    def owner(self):
+        return json.loads(self.items["app"]["owner"]["S"]), int(self.items["app"]["owner_version"]["N"]), int(self.items["app"]["origin_version"]["N"])
+
+
+def at_rest(phase="awake"):
+    state = {"epoch": "e1", "phase": "awake", "task": "arn:task/1", "start": "s1", "definition": "testrobin:66", "address": ADDRESS,
+             "gate": {"admission": "open", "seq": 2}, "seq_floor": 1, "wake": {"pending": 2, "served": 2}, "sleep_seen": 3, "back_seen": 1,
+             "open": None, "cycle": None, "deadline": None, "goal": None, "held": None, "affected": [], "route": "alb", "done": []}
+    if phase == "asleep":
+        state.update(phase="asleep", task=None, start=None, definition=None, address=None, gate=None)
+    return state
+
+
+def owner_steps(table):
+    """A legitimate write of the owner: its version + 1, the journal's version as it is."""
+    state, version, _ = table.owner()
+    table.items["app"]["owner"] = {"S": json.dumps(dict(state, done=[{"what": "a step", "at": 1.0}]), sort_keys=True)}
+    table.items["app"]["owner_version"] = {"N": str(version + 1)}
+
+
+class Crash(BaseException):
+    """The process ends here (a kill): nothing of the run's own handling sees it."""
+
+
+class World:
+    def __init__(self, tmp_path, lam=None, phase="awake"):
+        self.clock, self.lam, self.folder, self.said, self.invoked = Clock(), lam or Lam(), tmp_path, [], []
+        self.table = Table(self.clock, phase=phase)
+
+    def cli(self, crash=None, before=False):
+        """owner_cli as the commands get it, with its lines kept; `crash` ends the process after (or before) that line."""
+        def append(line, path):
+            if crash == line["kind"] and before:
+                raise Crash(line["kind"])
+            cli.record_attempt(line, path)
+            if crash == line["kind"]:
+                raise Crash(line["kind"])
+        given = types.SimpleNamespace(**{key: value for key, value in vars(cli).items() if not key.startswith("__")})
+        given.say, given.record_attempt = self.said.append, append
+        return given
+
+    def kwargs(self):
+        return dict(clients={"dynamodb": self.table, "lambda": self.lam}, git=Git(), folder=self.folder, now=self.clock.now,
+                    monotonic=self.clock.monotonic, sleep=self.clock.sleep, fetch=self.lam.fetch, invoke=lambda: self.invoked.append(1) or "observed")
+
+    def run(self, target=None, crash=None, before=False, checks=None):
+        return up.run(target, self.cli(crash, before), checks=checks or (lambda files, data: []), attempt=ATTEMPT, **self.kwargs())
+
+    def recover(self):
+        self.clock.mono = 0.0                            # a new process: its own monotonic clock
+        return up.recover(self.cli(), **self.kwargs())
+
+    def kinds(self):
+        return [line["kind"] for line in up.Record.read(self.folder / f"{ATTEMPT}.jsonl")]
+
+    def releases(self):
+        return [at for at, request in self.table.sent if ":old" in request["ExpressionAttributeValues"]]
+
+
+WHOLE = ["begin", "freeze", "frozen", "install", "installed", "unfreeze", "released", "check", "done"]
+
+
+def released_after_the_barrier(world, version=9, jversion=31):
+    state, owner_version, origin_version = world.table.owner()
+    assert (state, owner_version, origin_version) == (at_rest(), version, jversion)         # the state read, its own JSON, both versions + 2
+    assert world.lam.sha == TARGET_SHA and world.lam.status == "Successful"
+
+
+def test_a_whole_run_installs_waits_the_whole_barrier_after_the_observed_completion_and_releases(tmp_path):
+    world = World(tmp_path)
+    assert world.run() == 0
+    assert world.kinds() == WHOLE and world.invoked == [1]
+    lines = up.Record.read(tmp_path / f"{ATTEMPT}.jsonl")
+    installed = next(line for line in lines if line["kind"] == "installed")
+    assert (installed["revision"], installed["sha"]) == ("r3", TARGET_SHA)          # the completion's, not the answer's r2 (v .23)
+    assert lines[1]["frozen"] == up.frozen_text(json.dumps(at_rest(), sort_keys=True), ATTEMPT, TARGET_SHA, lines[0]["at"])
+    observed = 2 * up.INSTALL_POLL                                                    # the third read showed it complete
+    assert world.releases() == [observed + up.BARRIER_SECONDS]                        # no earlier than T_c + 685 s, monotonic
+    released_after_the_barrier(world)
+    assert lines[0]["baseline"] == {"revision": "r1", "sha": BASE_SHA} and lines[0]["config"]["Timeout"] == 300
+
+
+def test_an_answer_naming_the_revision_the_completion_keeps_is_accepted(tmp_path):
+    world = World(tmp_path, Lam(finals=["r2"]))                                         # completion keeps the answer's revision
+    assert world.run() == 0
+    assert up.Record.read(tmp_path / f"{ATTEMPT}.jsonl")[4]["revision"] == "r2"
+
+
+def test_a_lost_install_answer_is_proved_by_one_positive_getfunction(tmp_path):
+    world = World(tmp_path, Lam(modes=["lost"]))
+    assert world.run() == 0 and world.lam.sent == ["r1"] and world.kinds() == WHOLE
+
+
+def test_an_install_that_shows_the_old_hash_and_lands_late_counts_only_by_positive_evidence(tmp_path):
+    world = World(tmp_path, Lam(modes=["late"]))
+    assert world.run() == 0
+    assert world.lam.sent == ["r1", "r1"]                    # the bound request again; the first landed first: PreconditionFailed
+    assert world.kinds() == ["begin", "freeze", "frozen", "install", "install", "installed", "unfreeze", "released", "check", "done"]
+
+
+def test_failed_after_a_send_leaves_the_owner_frozen(tmp_path):
+    world = World(tmp_path, Lam(modes=["failed"]))
+    assert world.run() == 2 and world.kinds()[-1] == "install"
+    assert world.table.owner()[0]["phase"] == "updating" and world.releases() == []
+
+
+def test_a_definitive_refusal_of_the_first_send_releases_the_old_code(tmp_path):
+    world = World(tmp_path, Lam(modes=["refused"]))
+    assert world.run() == 1
+    assert world.kinds() == ["begin", "freeze", "frozen", "install", "install-refused", "unfreeze-old", "unfrozen-old"]
+    assert world.table.owner() == (at_rest(), 9, 31) and world.lam.sha == BASE_SHA and world.invoked == []
+
+
+def test_a_refusal_of_a_resend_after_an_unknown_send_is_unresolved(tmp_path):
+    world = World(tmp_path, Lam(modes=["dropped", "refused"]))
+    assert world.run() == 2 and world.table.owner()[0]["phase"] == "updating"
+
+
+@pytest.mark.parametrize("modes", [["lost"], ["dropped"], ["dropped", "lost"]])
+def test_the_freeze_answer_lost_is_settled_by_a_read_and_the_same_write(tmp_path, modes):
+    world = World(tmp_path)
+    world.table.modes = list(modes)
+    assert world.run() == 0 and world.kinds() == WHOLE
+    freezes = [request for _, request in world.table.sent if ":new" in request["ExpressionAttributeValues"]]
+    assert len({json.dumps(request, sort_keys=True) for request in freezes}) == 1          # the SAME conditional write each time
+
+
+def test_an_owner_step_before_the_freeze_means_never_frozen(tmp_path):
+    world = World(tmp_path)
+    world.table.before = [owner_steps]
+    assert world.run() == 1 and world.lam.sent == [] and world.table.owner()[0]["phase"] == "awake"
+
+
+def test_an_old_invocations_save_in_flight_fails_after_the_freeze(tmp_path):
+    world, store = World(tmp_path), cli.load("owner_store")
+    step = store.Step(world.table, cli.TABLE, None, cli.load("owner"), mover)
+    version, state = step.owner_load()                  # an old invocation read before the freeze ...
+    read = up.texts(world.table.items["app"])
+    frozen = up.frozen_text(read[0], ATTEMPT, TARGET_SHA, 1.0)
+    assert up.send(world.table, up.freeze_request(cli.TABLE, store.KEY, read, frozen), store.code_of, store.CONFLICT) == "ok"
+    assert step.owner_save(version, dict(state, wake={"pending": 3, "served": 2})) == "conflict"      # ... its save lands after: refused
+
+
+def test_the_new_code_on_the_frozen_state_does_nothing():
+    owner, frozen = cli.load("owner"), json.loads(up.frozen_text(json.dumps(at_rest(), sort_keys=True), ATTEMPT, TARGET_SHA, 1.0))
+    env = types.SimpleNamespace(load=lambda: (8, frozen))
+    got = owner.step(env)
+    assert got["state"] == "stopped" and got["phase"] == "updating"
+
+
+def test_another_change_of_the_function_before_the_release_keeps_it_frozen(tmp_path):
+    world = World(tmp_path)
+    world.clock.hooks.append((300.0, lambda: setattr(world.lam, "revision", "r9")))
+    assert world.run() == 2 and world.kinds()[-1] == "installed" and world.table.owner()[0]["phase"] == "updating"
+
+
+def test_the_release_answer_lost_then_a_step_of_the_target_is_released_by_test_b(tmp_path):
+    world = World(tmp_path)
+    original = world.table.update_item
+
+    def release_lost_then_a_step(**request):
+        if ":old" not in request["ExpressionAttributeValues"]:
+            return original(**request)
+        original(**request)                               # applied ...
+        owner_steps(world.table)                          # ... the target steps at once ...
+        raise TimeoutError("read timeout")                # ... and the answer is lost
+    world.table.update_item = release_lost_then_a_step
+    assert world.run() == 0 and world.kinds() == WHOLE and world.table.owner()[1] == 10
+
+
+def test_a_release_read_as_another_attempts_freeze_is_c(tmp_path):
+    world = World(tmp_path)
+    world.table.modes = ["ok", "dropped"]
+
+    def other(table):
+        state, version, _ = table.owner()
+        frozen = dict(state, phase="updating", updating={"from": "awake", "attempt": "0" * 32, "target": "X=", "at": 1.0})
+        table.items["app"]["owner"] = {"S": json.dumps(frozen, sort_keys=True)}
+    world.table.before = [lambda table: None, other]
+    assert world.run() == 2 and world.kinds()[-1] == "unfreeze"
+
+
+def test_refusals_before_anything_is_sent(tmp_path):
+    frozen_by_another = up.frozen_text(json.dumps(at_rest(), sort_keys=True), "0" * 32, "X=", 1.0)
+    for change, said in ((lambda w: w.table.items["app"].update(owner={"S": json.dumps(dict(at_rest(), phase="closing"), sort_keys=True)}), "protocol rest"),
+                         (lambda w: w.table.items["app"].update(owner={"S": frozen_by_another}), "--update-recover"),
+                         (lambda w: w.lam.conf.update(Timeout=900), "timeout"),
+                         (lambda w: setattr(w.lam, "sha", TARGET_SHA), "already runs"),
+                         (lambda w: w.table.items["intent#live"].update(wake_pending={"N": "5"}), "not yet latched")):
+        world = World(tmp_path / said.replace(" ", "_"))
+        world.folder.mkdir()
+        change(world)
+        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and not list(world.folder.iterdir())
+        assert said in world.said[-1], world.said
+    world = World(tmp_path / "checks")
+    world.folder.mkdir()
+    assert world.run(checks=lambda files, data: ["(i) a trap: ecs.describe_services"]) == 1 and world.table.sent == []
+    assert "target checks refuse" in world.said[-1]
+
+
+def test_a_rollback_to_an_earlier_first_parent_state(tmp_path):
+    world = World(tmp_path)
+    world.lam.raw, world.lam.sha = TARGET_RAW, TARGET_SHA          # MAIN runs; the target is OLD
+    assert world.run(target=OLD) == 0 and world.lam.sha == BASE_SHA
+
+
+@pytest.mark.parametrize("crash,before", [("begin", False), ("freeze", False), ("frozen", True), ("frozen", False), ("install", False),
+                                          ("installed", True), ("installed", False), ("unfreeze", False), ("released", True),
+                                          ("released", False), ("check", False)])
+def test_a_crash_after_each_line_is_recovered_by_the_last_line(tmp_path, crash, before):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash=crash, before=before)
+    world.clock.wall += 36_000.0                          # the wall clock jumped forward: it proves no elapsed time
+    sent_before = len(world.table.sent)
+    code = world.recover()
+    if crash == "begin":
+        assert code == 1 and world.table.sent == [] and world.table.owner() == (at_rest(), 7, 29)
+        return
+    assert code == 0 and world.kinds()[-1] == "done"
+    released_after_the_barrier(world)
+    if crash in ("frozen", "install", "installed") or (crash == "freeze"):
+        observed = [at for at, request in world.table.sent[sent_before:] if ":old" in request["ExpressionAttributeValues"]]
+        assert observed and observed[0] >= up.BARRIER_SECONDS                  # the WHOLE barrier again, on the new process's clock
+    if crash == "check":
+        assert world.invoked == [] and up.Record.read(tmp_path / f"{ATTEMPT}.jsonl")[-1]["check"] == "check not observed"
+
+
+def test_recovery_of_a_refused_install_and_of_what_fits_no_row(tmp_path):
+    world = World(tmp_path, Lam(modes=["refused"]))
+    with pytest.raises(Crash):
+        world.run(crash="unfreeze-old", before=True)
+    assert world.recover() == 1 and world.kinds()[-1] == "unfrozen-old" and world.table.owner() == (at_rest(), 9, 31)
+    path = tmp_path / f"{ATTEMPT}.jsonl"
+    path.write_text(path.read_text() + json.dumps({"kind": "strange", "attempt": ATTEMPT, "at": 1.0}) + "\n")
+    assert world.recover() == 2 and "fits no row" in world.said[-1]
+
+
+def test_recovery_refuses_a_package_that_is_not_the_recorded_one(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    path = tmp_path / f"{ATTEMPT}.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    lines[0]["package"] = "another="
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert world.recover() == 2 and world.lam.sent == [] and "not the recorded one" in world.said[-1]

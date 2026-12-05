@@ -243,3 +243,35 @@ def test_the_barrier_waits_its_whole_length_on_the_monotonic_clock():
     waits.clear()
     up.barrier(0.0, lambda: now[0], sleep)                                         # already past: no wait
     assert waits == []
+
+
+# --- make owner's routing, and --status on a frozen owner (owner_cli.py) --------------------------------------------
+
+def test_owner_cli_routes_the_update_and_its_recovery():
+    calls = []
+
+    class Stub:
+        def run(self, target, given, clients):
+            calls.append(("run", target, given.FUNCTION))
+            return 0
+
+        def recover(self, given, clients):
+            calls.append(("recover", given.FUNCTION))
+            return 2
+    assert cli.main(["--update"], update=Stub()) == 0 and cli.main(["--update", "--target", OLD], update=Stub()) == 0
+    assert cli.main(["--update-recover"], update=Stub()) == 2
+    assert calls == [("run", None, "testrobin-owner"), ("run", OLD, "testrobin-owner"), ("recover", "testrobin-owner")]
+    for wrong in (["--update", OLD], ["--update", "--target"], ["--update-recover", "x"]):
+        assert cli.main(wrong, update=Stub()) == 1
+    assert len(calls) == 3
+
+
+def test_status_shows_a_frozen_owner_with_its_attempt_target_and_since():
+    frozen = cli.json.loads(up.frozen_text(cli.json.dumps(STATE, sort_keys=True), "f" * 32, "SHA=", 100.0))
+    assert cli.form_problems(frozen) == []
+    lines, known = cli.described(frozen, 8, 30, 160.0)
+    assert known and f"updating:    attempt {'f' * 32}, target SHA=, since 60 s ago (frozen from phase awake)" in lines
+    assert any(line.startswith("waits for:   the release by the code update") for line in lines)
+    assert cli.waiting(dict(frozen, held={"claim": "c", "outcome": "accepted"}))[0].startswith("the release")     # inert: no hand-in first
+    for bad in ({"attempt": "x"}, {"from": "awake", "attempt": "f" * 32, "target": "SHA=", "at": float("inf")}, "updating"):
+        assert any(problem.startswith("updating is not") for problem in cli.form_problems(dict(frozen, updating=bad))), bad
