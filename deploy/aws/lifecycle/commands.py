@@ -302,23 +302,70 @@ def nudge():
         print(f"the owner was not nudged ({guard.first_line(err)}); it reads the intent at its next scheduled run")
 
 
+def sleep_cycle(cycle, what):
+    """Whether a cycle (an asleep entry's, or the state's) is the sleep of some sequence: its (kind, seq) when its kind
+    is "sleep", else None. A null cycle is no evidence; a sleep's cycle without a whole sequence (a boolean is none) is
+    unreadable."""
+    if cycle is None:
+        return None
+    if not (isinstance(cycle, dict) and isinstance(cycle.get("kind"), str)):
+        raise Unknown(f"{what} does not read as a cycle")
+    if cycle["kind"] != "sleep":
+        return None
+    if not rec._whole(cycle.get("seq")):
+        raise Unknown(f"{what} is a sleep without a whole sequence")
+    return cycle["seq"]
+
+
 def of_sleep(seq, state):
     """What the owner's state shows of the sleep intent seq: ("completed" | "acknowledged" | "refused", its entry),
-    ("claimed", None) while the owner's cycle is that sleep, or (None, None). An entry is history, never the present."""
-    for entry in reversed(state.get("done") or []):
+    ("claimed", None) while the owner's cycle is that sleep, or (None, None). An entry is history, never the present.
+    Only evidence of its form counts: a member used as evidence that does not read as one raises Unknown, an unreadable
+    observation, never a completion."""
+    done = state.get("done")
+    if done is None:
+        done = []
+    if not isinstance(done, list):
+        raise Unknown("the owner's done is not a list")
+    for entry in reversed(done):
         if not isinstance(entry, dict):
-            continue
-        cycle = entry.get("cycle") if isinstance(entry.get("cycle"), dict) else {}
-        if entry.get("what") == "asleep" and (cycle.get("kind"), cycle.get("seq")) == ("sleep", seq):
+            raise Unknown("an entry of the owner's done is not a mapping")
+        what = entry.get("what")
+        if what == "asleep" and sleep_cycle(entry.get("cycle"), "an asleep entry's cycle") == seq:
             return "completed", entry
-        if entry.get("what") in ("already asleep", "sleep refused") and entry.get("seq") == seq:
-            return ("acknowledged" if entry["what"] == "already asleep" else "refused"), entry
-    cycle = state.get("cycle") if isinstance(state.get("cycle"), dict) else {}
-    return ("claimed", None) if (cycle.get("kind"), cycle.get("seq")) == ("sleep", seq) else (None, None)
+        if what in ("already asleep", "sleep refused"):
+            if not rec._whole(entry.get("seq")):
+                raise Unknown(f"an entry {what!r} has no whole sequence")
+            if entry["seq"] == seq:
+                return ("acknowledged" if what == "already asleep" else "refused"), entry
+    return ("claimed", None) if sleep_cycle(state.get("cycle"), "the owner's cycle") == seq else (None, None)
 
 
 def at(entry):
-    return rec._when(entry["at"]) if guard.finite(entry.get("at")) else "an unreadable time"
+    """An entry's time for a line, or "an unreadable time": formatting is no validation, and it never raises."""
+    value = entry.get("at")
+    try:
+        if guard.finite(value) and abs(value) < 1e12:
+            return rec._when(value)
+    except (OverflowError, ValueError, TypeError, OSError):
+        pass
+    return "an unreadable time"
+
+
+def observe(kind, seq, state):
+    """One reading's evidence, validated: (phase, found, entry, served). Unknown when a member used as evidence does not
+    read as one: the phase a text; for make wake the owner's wake (absent: served 0) a mapping with a whole served; for
+    make sleep the done entries and the cycle by of_sleep."""
+    phase = state.get("phase")
+    if not (isinstance(phase, str) and phase):
+        raise Unknown("the owner's phase is not a text")
+    if kind == "wake":
+        wake = state.get("wake", {"served": 0})
+        if not (isinstance(wake, dict) and rec._whole(wake.get("served"))):
+            raise Unknown("the owner's wake is not a mapping with a whole served")
+        return phase, None, None, wake["served"]
+    found, entry = of_sleep(seq, state)
+    return phase, found, entry, None
 
 
 def opened(state):
@@ -329,31 +376,33 @@ def opened(state):
 
 def watch(kind, seq, n, written_at, clock=time.time, steady=time.monotonic, wait=time.sleep):
     """What became of THIS command's intent, from the owner's state read every WATCH_EVERY s for at most WATCH_SECONDS
-    of monotonic time, the bound checked before each reading and after each wait (section 5.3). 0: done (completed,
-    acknowledged, or the wake served while awake); 1: the sleep refused; 2: PENDING at the bound, with what is open."""
-    began, said, state, read_at, claimed, latest = steady(), None, None, None, False, None
-    while steady() - began <= WATCH_SECONDS:
+    of monotonic time (section 5.3). The bound is checked immediately before EVERY read (the owner's state, and the
+    latest intent, which is information only and never extends the watch) and no wait begins that would end at or
+    after it; a read begun inside the bound may finish after it. 0: done (completed, acknowledged, or the
+    wake served while awake); 1: the sleep refused; 2: PENDING at the bound, with what is open."""
+    deadline = steady() + WATCH_SECONDS
+    said, state, read_at, last, claimed_at, latest = None, None, None, None, None, None
+    while steady() < deadline:
         try:
             _, now_state = owner_now()
             if now_state is None:
                 raise Unknown("the item app holds no owner at this reading")
-            state, read_at = now_state, clock()
+            observed = observe(kind, seq, now_state)
         except Unknown as exc:
             line = f"the owner's state could not be read ({exc}); the watch goes on"
             if line != said:
                 print(f"{rec._when(clock())}: {line}")
                 said = line
         else:
-            phase, when = state.get("phase"), rec._when(read_at)
+            state, read_at, last = now_state, clock(), observed
+            phase, found, entry, served = observed
+            when = rec._when(read_at)
             if kind == "wake":
-                wake = state.get("wake") if isinstance(state.get("wake"), dict) else {}
-                served = wake.get("served")
-                if phase == "awake" and rec._whole(served) and served >= n:
+                if phase == "awake" and served >= n:
                     print(f"awake (wake {n} served; read {when})")
                     return 0
                 line = f"wake {n}: phase {phase}, served {served}"
             else:
-                found, entry = of_sleep(seq, state)
                 if found == "completed":
                     print(f"intent {seq} completed: asleep at {at(entry)}; current phase {phase} (read {when})")
                     return 0
@@ -363,32 +412,44 @@ def watch(kind, seq, n, written_at, clock=time.time, steady=time.monotonic, wait
                 if found == "refused":
                     print(f"intent {seq} refused at {at(entry)}: {entry.get('why')}; current phase {phase} (read {when})")
                     return 1
-                claimed = claimed or found == "claimed"
                 if found == "claimed":
+                    claimed_at = read_at                        # the CURRENT cycle is this sleep at this reading
                     line = f"intent {seq} is being carried out: phase {phase}"
+                elif claimed_at is not None:                    # history, never the present
+                    line = f"intent {seq} was observed claimed at {rec._when(claimed_at)}; no cycle of it now: phase {phase}"
                 else:
-                    try:
-                        live = get(LIVE_ITEM, sending=True) or {}
-                        latest = live.get("seq") if rec._whole(live.get("seq")) and live["seq"] > seq else latest
-                    except Stop:
-                        pass                                    # the latest intent is information only; the watch goes on
+                    if steady() < deadline:                     # information only: never begun at or after the bound
+                        try:
+                            live = get(LIVE_ITEM, sending=True) or {}
+                            latest = live.get("seq") if rec._whole(live.get("seq")) and live["seq"] > seq else latest
+                        except Stop:
+                            pass                                # the latest intent is information only; the watch goes on
                     line = (f"intent {latest} is the latest; {seq} was not observed claimed" if latest else
                             f"intent {seq} is not taken yet: phase {phase}")
             if line != said:
                 print(f"{line} (read {when})")
                 said = line
+        if steady() + WATCH_EVERY >= deadline:
+            break                                               # no wait that ends at or after the bound
         wait(WATCH_EVERY)
     if state is None:
         print(f"PENDING: the owner's state could not be read in {WATCH_SECONDS // 60} minutes; read make owner ARGS=--status")
         return 2
-    phase, when, why = state.get("phase"), rec._when(read_at), state.get("why")
+    phase, found, _, served = last
+    when, why = rec._when(read_at), state.get("why")
     print(f"PENDING after {WATCH_SECONDS // 60} minutes: the owner's phase {phase}" + (f" ({why})" if why else "")
           + f", its open operation {opened(state)} (read {when})")
     if kind == "wake":
-        wake = state.get("wake") if isinstance(state.get("wake"), dict) else {}
-        print(f"wake {n} is not served yet (served {wake.get('served')}): make owner ARGS=--status")
-    elif claimed:
-        print(f"intent {seq} was claimed and is being carried out; its end is not read yet: make owner ARGS=--status")
+        if served >= n:                                         # the watermark and the phase are two facts
+            print(f"wake {n} was served (served {served}), but the app was not awake at the last reading (phase {phase}): "
+                  "make owner ARGS=--status")
+        else:
+            print(f"wake {n} is not served yet (served {served}): make owner ARGS=--status")
+    elif found == "claimed":
+        print(f"intent {seq} is being carried out at the last reading ({when}); its end is not read yet: make owner ARGS=--status")
+    elif claimed_at is not None:
+        print(f"intent {seq} was observed claimed at {rec._when(claimed_at)}; at the last reading ({when}) no cycle of it is "
+              "under way and no outcome of it is recorded: make owner ARGS=--status")
     else:
         window = rec._when(written_at + SLEEP_WINDOW)
         print(f"intent {seq} was not observed claimed at the last reading ({when}); its window ends at {window}; its outcome is "

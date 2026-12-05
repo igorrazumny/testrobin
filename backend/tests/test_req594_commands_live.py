@@ -194,7 +194,7 @@ def test_at_the_bound_a_claimed_sleep_is_pending_with_what_is_open(world, capsys
     active(world, owner("awake"), owner("closing", cycle=sleeping(), open={"id": "g1", "kind": "gate", "commands": []}))
     code, out, err = main(capsys, "sleep")
     assert code == 2 and "PENDING after" in out and "the owner's phase closing" in out and "its open operation gate g1" in out
-    assert "intent 1 was claimed and is being carried out" in out
+    assert "intent 1 is being carried out at the last reading" in out
 
 
 def test_at_the_bound_a_sleep_not_observed_claimed_is_not_called_expired(world, capsys):
@@ -264,3 +264,103 @@ def test_make_wake_whose_number_cannot_be_read_says_so_and_is_pending(world, cap
     code, out, err = main(capsys, "wake")
     assert code == 2 and "written; its number could not be read: make owner ARGS=--status" in out
     assert len(nudges(world)) == 1 and table(world)["intent#live"]["wake_pending"] == 1
+
+
+# --- the watch's bound and its evidence ----------------------------------------------------
+
+@pytest.fixture
+def clocked(monkeypatch):
+    """The watch in-process against readings of app (the script; the last repeats) and of intent#live as the CLI prints
+    them, on a clock that only the readings and the waits move: (clock, reads, waits, run, script)."""
+    clock, reads, waits, script = [0.0], [], [], []
+    monkeypatch.setattr(cmd, "WATCH_SECONDS", 2.0)
+    monkeypatch.setattr(cmd, "WATCH_EVERY", 1.0)
+
+    def aws(*args):
+        assert args[:2] == ("dynamodb", "get-item"), args
+        pk = json.loads(args[args.index("--key") + 1])["pk"]["S"]
+        reads.append((pk, clock[0]))
+        if pk != "app":
+            return 0, json.dumps({"Item": {"pk": {"S": pk}, "seq": {"N": "2"}}}), ""
+        value = script.pop(0) if len(script) > 1 else script[0]
+        value = value() if callable(value) else value
+        item = {"pk": {"S": "app"}, "owner": {"S": json.dumps(value)}, "owner_version": {"N": "7"},
+                "origin_journal": {"S": json.dumps({"active": {"epoch": EPOCH}})}, "origin_version": {"N": "3"}}
+        return 0, json.dumps({"Item": item}), ""
+    monkeypatch.setattr(cmd.guard, "aws", aws)
+
+    def run(kind="sleep", n=None):
+        return cmd.watch(kind, 1, n, 1000.0, clock=lambda: 1000.0 + clock[0], steady=lambda: clock[0],
+                         wait=lambda seconds: (waits.append(seconds), clock.__setitem__(0, clock[0] + seconds)))
+    return clock, reads, waits, run, script
+
+
+def test_every_read_is_admitted_before_the_bound_and_no_wait_runs_past_it(clocked):
+    clock, reads, waits, run, script = clocked
+    script.append(owner("awake"))
+    assert run() == 2
+    assert reads == [("app", 0.0), ("intent#live", 0.0), ("app", 1.0), ("intent#live", 1.0)] and waits == [1.0]
+
+
+def test_a_slow_read_that_reaches_the_bound_starts_no_further_read(clocked):
+    """The latest intent is information only: it is not read once the bound has come."""
+    clock, reads, waits, run, script = clocked
+
+    def slow():
+        clock[0] = 3.0
+        return owner("awake")
+    script.append(slow)
+    assert run() == 2 and reads == [("app", 0.0)] and waits == []
+
+
+def test_a_claim_given_up_since_is_history_at_the_bound(clocked, capsys):
+    """Claimed, then the way back gave the sleep up (awake, no cycle): never said to be still carried out."""
+    clock, reads, waits, run, script = clocked
+    script.extend([owner("closing", cycle=sleeping()), owner("awake")])
+    assert run() == 2
+    out = capsys.readouterr().out
+    assert "intent 1 is being carried out: phase closing" in out and "is being carried out at the last reading" not in out
+    assert "intent 1 was observed claimed at" in out and "no cycle of it is under way and no outcome of it is recorded" in out
+    assert "was not observed claimed" not in out
+
+
+def test_a_claim_still_under_way_at_the_bound_is_said_as_present(clocked, capsys):
+    clock, reads, waits, run, script = clocked
+    script.append(owner("closing", cycle=sleeping()))
+    assert run() == 2 and "intent 1 is being carried out at the last reading" in capsys.readouterr().out
+
+
+def test_a_wake_served_while_not_awake_is_said_as_served_at_the_bound(clocked, capsys):
+    """The watermark and the phase are two facts: served 1 during a later sleep is not "not served yet"."""
+    clock, reads, waits, run, script = clocked
+    script.append(owner("closing", served=1, pending=1, cycle=sleeping(seq=2)))
+    assert run("wake", 1) == 2
+    out = capsys.readouterr().out
+    assert "not served yet" not in out and "wake 1 was served (served 1), but the app was not awake at the last reading (phase closing)" in out
+
+
+@pytest.mark.parametrize("bad", [{"done": [entry("already asleep", seq=True)]}, {"done": [entry("sleep refused", seq=1.0)]},
+                                 {"done": [entry("asleep", cycle={"kind": "sleep", "seq": True})]}, {"done": 7}, {"done": ["x"]},
+                                 {"cycle": {"kind": "sleep", "seq": True}}, {"cycle": "sleep"}, {"phase": 3}])
+def test_evidence_not_of_its_form_is_an_unreadable_observation(clocked, capsys, bad):
+    """A boolean is no sequence, a done that is no list of mappings is no history: unreadable, never a completion and
+    never a crash."""
+    clock, reads, waits, run, script = clocked
+    script.append(dict(owner("asleep"), **bad))
+    assert run() == 2
+    out = capsys.readouterr().out
+    assert "the owner's state could not be read" in out and "acknowledged" not in out and "refused at" not in out
+
+
+@pytest.mark.parametrize("wake", [{"served": True}, {"served": "1"}, [1], None])
+def test_a_wake_not_of_its_form_is_unreadable_and_never_served(clocked, capsys, wake):
+    clock, reads, waits, run, script = clocked
+    script.append(dict(owner("awake"), wake=wake))
+    assert run("wake", 1) == 2 and "the owner's state could not be read" in capsys.readouterr().out
+
+
+def test_an_unrenderable_time_is_said_and_a_valid_entry_still_ends_the_watch(clocked, capsys):
+    clock, reads, waits, run, script = clocked
+    script.append(owner("asleep", done=[dict(entry("already asleep", seq=1), at=10 ** 400)]))
+    assert run() == 0
+    assert "intent 1 acknowledged: already asleep at an unreadable time" in capsys.readouterr().out
