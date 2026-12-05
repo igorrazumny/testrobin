@@ -619,6 +619,41 @@ def test_a_record_of_another_scope_is_not_replayed(tmp_path):
     assert world.recover() == 2 and world.lam.sent == [] and "another account, function, region or table" in world.said[-1]
 
 
+def test_a_record_of_another_account_or_name_is_not_acted_on(tmp_path, monkeypatch):
+    """v .25: the record's envelope is checked under the attempt's lock BEFORE any early return, appended line or
+    invoke: a completed or abandoned record recovered under another account's credentials, or copied under another
+    attempt's name, is unresolved; nothing is invoked and nothing appended."""
+    def named(world):
+        return up.recover(world.cli(), attempt=ATTEMPT, **world.kwargs())
+    cases = (("released", lambda w: w.run(crash="check", before=True), World.recover, 0),
+             ("check", lambda w: w.run(crash="check"), World.recover, 0),
+             ("done", lambda w: w.run(), named, 0),
+             ("begin", lambda w: w.run(crash="freeze", before=True), named, 1))
+    for last, make, recover, then in cases:
+        world = World(tmp_path / last)
+        world.folder.mkdir()
+        try:
+            make(world)
+        except Crash:
+            pass
+        kinds, invoked = world.kinds(), list(world.invoked)
+        assert kinds[-1] == last
+        monkeypatch.setattr(Sts, "get_caller_identity", lambda self, **asked: {"Account": "210987654321"})
+        assert recover(world) == 2 and world.invoked == invoked and world.kinds() == kinds, (last, world.said[-1])
+        assert "another account" in world.said[-1]
+        monkeypatch.undo()
+        assert recover(world) == then, (last, world.said[-1])
+    world = World(tmp_path / "copied")
+    world.folder.mkdir()
+    with pytest.raises(Crash):
+        world.run(crash="check", before=True)
+    copy = world.folder / f"{'b' * 32}.jsonl"
+    copy.write_text((world.folder / f"{ATTEMPT}.jsonl").read_text())
+    text = copy.read_text()
+    assert up.recover(world.cli(), attempt="b" * 32, **world.kwargs()) == 2 and world.invoked == [] and copy.read_text() == text
+    assert "holds lines of another attempt" in world.said[-1]
+
+
 def test_an_identity_is_a_meaningful_value():
     good = base64.b64encode(bytes(range(32))).decode()
     assert up.meaningful("r1", good) and up.meaningful("r1", TARGET_SHA)
