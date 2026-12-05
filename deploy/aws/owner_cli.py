@@ -455,21 +455,23 @@ def setup_problems(conf, want):
 
 
 def tls():
-    """The TLS context this command verifies the app and the package's location with (section 9, v .20): Python's own
-    default, which verifies against its roots; a Python that holds no root at all (the python.org build on macOS until
-    its certificates are installed) loads the operating system's bundle instead. With neither it refuses: no request is
-    ever sent unverified."""
+    """The TLS context this command verifies the app and the package's location with (section 9, v .21). Python's own
+    trust, kept as it is, whenever Python resolves a default CA file or directory or already holds a root: a CA directory
+    is read only when used, so an empty store of loaded roots proves nothing. Only a Python that resolves neither and
+    holds no root (the python.org build on macOS until its certificates are installed) verifies against the operating
+    system's bundle, in a context of its own holding that bundle alone. A bundle that is missing or unreadable, or holds
+    no CA root, refuses: no request is ever sent unverified."""
     import ssl
-    context = ssl.create_default_context()
-    if context.cert_store_stats()["x509_ca"]:
+    paths, context = ssl.get_default_verify_paths(), ssl.create_default_context()
+    if paths.cafile or paths.capath or context.cert_store_stats()["x509_ca"]:
         return context
     try:
-        context.load_verify_locations(cafile=SYSTEM_ROOTS)
+        bundle = ssl.create_default_context(cafile=SYSTEM_ROOTS)
     except (OSError, ssl.SSLError) as failed:
         raise Refused(f"this machine's Python holds no root certificate and {SYSTEM_ROOTS} gave none ({type(failed).__name__})") from None
-    if not context.cert_store_stats()["x509_ca"]:
+    if not bundle.cert_store_stats()["x509_ca"]:
         raise Refused(f"this machine's Python holds no root certificate, nor does {SYSTEM_ROOTS}")
-    return context
+    return bundle
 
 
 def download(location):

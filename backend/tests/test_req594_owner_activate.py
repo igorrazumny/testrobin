@@ -257,59 +257,125 @@ def test_download_reads_through_the_reviewed_reader_within_its_bound(monkeypatch
     assert cli.download("https://a.example/p.zip") is None
 
 
-# --- the operator's TLS (section 9, v .20: the bootstrap deploy's live run met a Python without any root) ------------
+# --- the operator's TLS (section 9, v .21: the bootstrap deploy's live run met a Python without any root) ----
 
-def roots(folder):
-    """A file with one root of its own, and the root's name."""
+def material(folder, name):
+    """(a root's file, a directory holding that root under its subject hash, a server context with a localhost leaf)."""
     import datetime
+    import ssl
+    import subprocess
     from cryptography import x509
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import ec
-    from cryptography.x509.oid import NameOID
-    key, at = ec.generate_private_key(ec.SECP256R1()), datetime.datetime.now(datetime.timezone.utc)
-    who = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test root")])
-    made = (x509.CertificateBuilder().subject_name(who).issuer_name(who).public_key(key.public_key()).serial_number(x509.random_serial_number())
-            .not_valid_before(at - datetime.timedelta(minutes=5)).not_valid_after(at + datetime.timedelta(hours=1))
-            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
-    path = folder / "roots.pem"
-    path.write_bytes(made.public_bytes(serialization.Encoding.PEM))
-    return path
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    folder.mkdir()
+    at, key, leaf_key = datetime.datetime.now(datetime.timezone.utc), ec.generate_private_key(ec.SECP256R1()), ec.generate_private_key(ec.SECP256R1())
+    who = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    root = (x509.CertificateBuilder().subject_name(who).issuer_name(who).public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(at - datetime.timedelta(days=1)).not_valid_after(at + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False), critical=True)
+            .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False).sign(key, hashes.SHA256()))
+    leaf = (x509.CertificateBuilder().subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])).issuer_name(who)
+            .public_key(leaf_key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(at - datetime.timedelta(days=1)).not_valid_after(at + datetime.timedelta(days=1))
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False)
+            .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False).sign(key, hashes.SHA256()))
+    root_file, leaf_file, key_file = folder / "root.pem", folder / "leaf.pem", folder / "leaf.key"
+    root_file.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+    leaf_file.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(leaf_key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    hashed = subprocess.check_output(["/usr/bin/openssl", "x509", "-subject_hash", "-noout", "-in", str(root_file)], text=True).strip()
+    directory = folder / "capath"
+    directory.mkdir()
+    (directory / f"{hashed}.0").write_bytes(root_file.read_bytes())
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(str(leaf_file), str(key_file))
+    return {"root": root_file, "leaf": leaf_file, "dir": directory, "server": server}
 
 
-def without_roots(monkeypatch):
-    """Python's default context as the python.org build on macOS makes it before its certificates are installed."""
+def shake(context, server, hostname="localhost"):
+    """One real TLS handshake in memory: raises what the client's verification raises."""
     import ssl
-    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+    to_server, to_client, from_server, from_client = (ssl.MemoryBIO() for _ in range(4))
+    client = context.wrap_bio(to_client, from_client, server_hostname=hostname)
+    side = server.wrap_bio(to_server, from_server, server_side=True)
+    done = [False, False]
+    for _ in range(50):
+        for i, end in enumerate((client, side)):
+            if not done[i]:
+                try:
+                    end.do_handshake()
+                    done[i] = True
+                except ssl.SSLWantReadError:
+                    pass
+            if from_client.pending:
+                to_server.write(from_client.read())
+            if from_server.pending:
+                to_client.write(from_server.read())
+        if all(done):
+            return
+    raise AssertionError("the handshake did not complete")
 
 
-def test_a_python_with_roots_verifies_with_its_own(monkeypatch, tmp_path):
+@pytest.fixture
+def roots_ab(tmp_path):
+    return material(tmp_path / "a", "test root A"), material(tmp_path / "b", "test root B")
+
+
+def trust(monkeypatch, tmp_path, file=None, directory=None):
+    """Python's default trust as OpenSSL resolves it: a default CA file and directory, or none."""
+    monkeypatch.setenv("SSL_CERT_FILE", str(file or tmp_path / "no-default-file"))
+    monkeypatch.setenv("SSL_CERT_DIR", str(directory or tmp_path / "no-default-dir"))
+
+
+def test_a_default_directory_is_kept_as_it_is_although_nothing_is_loaded_yet(monkeypatch, tmp_path, roots_ab):
     import ssl
-    own = roots(tmp_path)
-
-    def made(path):
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        context.load_verify_locations(cafile=str(path))
-        return context
-    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: made(own))
-    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(tmp_path / "not-there.pem"))     # never read when Python has its own
+    a, b = roots_ab
+    trust(monkeypatch, tmp_path, directory=a["dir"])
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(b["root"]))            # another root in the bundle: never added
     context = cli.tls()
-    assert context.cert_store_stats()["x509_ca"] == 1 and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.cert_store_stats()["x509_ca"] == 0                    # read only when used
+    shake(context, a["server"])
+    with pytest.raises(ssl.SSLCertVerificationError):
+        shake(cli.tls(), b["server"])
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(tmp_path / "missing.pem"))
+    shake(cli.tls(), a["server"])                                        # a missing bundle does not refuse a working default
 
 
-def test_a_python_without_roots_verifies_with_the_systems_bundle(monkeypatch, tmp_path):
+def test_a_default_file_is_kept_and_the_bundle_never_read(monkeypatch, tmp_path, roots_ab):
     import ssl
-    without_roots(monkeypatch)
-    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(roots(tmp_path)))
+    a, b = roots_ab
+    trust(monkeypatch, tmp_path, file=a["root"])
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(b["root"]))
+    shake(cli.tls(), a["server"])
+    with pytest.raises(ssl.SSLCertVerificationError):
+        shake(cli.tls(), b["server"])
+
+
+def test_with_no_default_trust_the_bundle_alone_verifies_with_name_and_chain(monkeypatch, tmp_path, roots_ab):
+    import ssl
+    a, b = roots_ab
+    trust(monkeypatch, tmp_path)
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(a["root"]))
     context = cli.tls()
-    assert context.cert_store_stats()["x509_ca"] == 1 and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname and context.cert_store_stats()["x509_ca"] == 1
+    shake(context, a["server"])
+    with pytest.raises(ssl.SSLCertVerificationError):
+        shake(cli.tls(), b["server"])                                    # another root
+    with pytest.raises(ssl.SSLCertVerificationError):
+        shake(cli.tls(), a["server"], "wrong.example")                   # another name
 
 
 @pytest.mark.parametrize("bundle, said", [(None, "gave none (FileNotFoundError)"), (b"", "gave none (SSLError)"),
-                                          (b"no certificate here\n", "gave none (SSLError)")])
-def test_with_neither_python_nor_the_system_holding_a_root_it_refuses(monkeypatch, tmp_path, bundle, said):
-    without_roots(monkeypatch)
-    path = tmp_path / "roots.pem"
-    if bundle is not None:
+                                          (b"no certificate here\n", "gave none (SSLError)"), ("leaf", "nor does")])
+def test_with_no_default_trust_and_no_root_in_the_bundle_it_refuses(monkeypatch, tmp_path, roots_ab, bundle, said):
+    a, _ = roots_ab
+    trust(monkeypatch, tmp_path)
+    path = a["leaf"] if bundle == "leaf" else tmp_path / "roots.pem"
+    if isinstance(bundle, bytes):
         path.write_bytes(bundle)
     monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(path))
     with pytest.raises(cli.Refused, match="this machine's Python holds no root certificate") as refused:
