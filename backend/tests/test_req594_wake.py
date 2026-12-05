@@ -28,7 +28,7 @@ ENV = {"WAKE_MODE": "dry-run", "LIFECYCLE_TABLE": "testrobin-lifecycle"}
 
 
 def load(monkeypatch, env):
-    for name in ("WAKE_MODE", "LIFECYCLE_TABLE"):
+    for name in ("WAKE_MODE", "LIFECYCLE_TABLE", "OWNER_FUNCTION"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
@@ -112,12 +112,20 @@ def test_in_dry_run_nothing_is_written_or_invoked_whatever_the_item_holds(wake, 
     assert json.loads(response["body"])["state"] == "awake"   # the preview reads the record, never the state
 
 
-def test_the_source_has_no_call_that_writes_or_invokes():
+def test_only_the_live_mode_writes_or_invokes_and_each_in_one_place(wake):
+    """Dry run's path holds no call that writes or invokes (the stand-in proves it at run time too); the live mode writes in
+    add_wake and invokes in nudge, nowhere else (the wake commands' contract, 3.3); nothing else is ever called."""
+    import inspect
+    for fn in (wake.handle, wake.preview, wake.plain, wake.body, wake.respond, wake.where):
+        for call in (".update_item(", ".put_item(", ".delete_item(", ".transact_write_items(", ".batch_write_item(", ".invoke("):
+            assert call not in inspect.getsource(fn), (fn.__name__, call)
     source = SOURCE.read_text()
-    for call in (".update_item(", ".put_item(", ".delete_item(", ".transact_write_items(", ".batch_write_item(",
-                 ".invoke(", 'client("lambda"', 'client("ecs"', 'client("ssm"', "urllib", "http.client", "socket"):
+    assert source.count(".update_item(") == 1 and ".update_item(" in inspect.getsource(wake.add_wake)
+    assert source.count(".invoke(") == 1 and ".invoke(" in inspect.getsource(wake.nudge)
+    for call in (".put_item(", ".delete_item(", ".transact_write_items(", ".batch_write_item(", 'client("ecs"', 'client("ssm"',
+                 "urllib", "http.client", "socket"):
         assert call not in source, call
-    assert source.count("boto3.client(") == 1 and 'boto3.client("dynamodb"' in source
+    assert source.count("boto3.client(") == 2 and 'boto3.client("dynamodb"' in source       # the read client; the one-attempt clients
 
 
 # --- the preview ------------------------------------------------------------------------------------------------

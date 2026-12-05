@@ -32,14 +32,18 @@ code runs.
 - One structured log line per request: the method, the path when it is one of the three, the state answered and the
   outcome. No header, no body and no address.
 """
+import base64
+import binascii
+import hashlib
+import importlib.util
 import json
 import math
 import os
 import time
 from pathlib import Path
 
-MODE = "dry-run"
-MODE_ENV, TABLE_ENV = "WAKE_MODE", "LIFECYCLE_TABLE"
+MODES = ("dry-run", "live")   # live: REQ-594 step 6 part 4 (c), the step 6 wake commands design
+MODE_ENV, TABLE_ENV, OWNER_ENV = "WAKE_MODE", "LIFECYCLE_TABLE", "OWNER_FUNCTION"
 KEY = {"pk": {"S": "app"}}
 FRESH_SECONDS = 180      # a record older than this is unknown
 SKEW_SECONDS = 60        # a record up to this far ahead still counts (clock skew); further ahead is unknown
@@ -56,17 +60,19 @@ NO_STORE = "no-store"
 
 
 def settings(env=None):
-    """The table's name. WAKE_MODE must be dry-run in step 3, and the table must be named; otherwise the function
-    stops, which Lambda answers with its own 502 (no silent default)."""
+    """(mode, table, owner function). WAKE_MODE must be dry-run or live, the table must be named, and live also names the
+    owner's function; otherwise the function stops, which Lambda answers with its own 502 (no silent default)."""
     env = os.environ if env is None else env
-    if env.get(MODE_ENV) != MODE:
-        raise RuntimeError(f"{MODE_ENV} must be {MODE} in step 3, not {env.get(MODE_ENV)!r} (REQ-594)")
+    if env.get(MODE_ENV) not in MODES:
+        raise RuntimeError(f"{MODE_ENV} must be one of {', '.join(MODES)}, not {env.get(MODE_ENV)!r} (REQ-594)")
     if not env.get(TABLE_ENV):
         raise RuntimeError(f"{TABLE_ENV} is not set (REQ-594)")
-    return env[TABLE_ENV]
+    if env[MODE_ENV] == "live" and not env.get(OWNER_ENV):
+        raise RuntimeError(f"{OWNER_ENV} is not set, and the live mode nudges the owner's function (REQ-594)")
+    return env[MODE_ENV], env[TABLE_ENV], env.get(OWNER_ENV)
 
 
-TABLE = settings()   # at start: a wrong mode stops the function before it serves anything
+MODE, TABLE, OWNER = settings()   # at start: a wrong mode stops the function before it serves anything
 
 
 def plain(value):
@@ -157,7 +163,203 @@ def handle(event, read_item, now, page, time_left=None):
     return respond(status, body(state)), dict(log, outcome=status, state=state, why=why)
 
 
+# --- live (REQ-594 step 6 part 4 (c); the wake commands' contract v .4, sections 2 and 3) ------------------------------
+
+INTENT = {"pk": {"S": "intent#live"}}
+BODY = b'{"wake":"page"}'                # the page's own body: a POST counts only with exactly these bytes (3.1)
+BODY_LIMIT = 64                          # bytes of a body that are looked at
+BODY_HASH = hashlib.sha256(BODY).hexdigest()
+READ_ALLOWANCE = ATTEMPTS * (CONNECT_SECONDS + READ_SECONDS) + BACKOFF_SECONDS   # one read with its two attempts: 7 s
+ONCE_ALLOWANCE = CONNECT_SECONDS + READ_SECONDS                                  # the ADD, or the nudge: one attempt each, 3 s
+LIVE_BUDGET_SECONDS = CLIENT_SECONDS + 2 * READ_ALLOWANCE + 2 * ONCE_ALLOWANCE      # 25 s; allowances, not bounds on a call (P1)
+WAKING = ("starting", "publishing", "proving", "opening", "closing", "reopening", "parking", "waiting", "stopping")
+NUDGE = json.dumps({"nudge": "testrobin-wake"}).encode()      # an event without a receipt: the owner's ordinary step
+REFUSED = ("AccessDenied", "UnrecognizedClient", "ValidationException", "ResourceNotFoundException", "InvalidSignature")
+_PURE = []
+
+
+class Unreadable(Exception):
+    """An item, or a value on it, is not of its form (3.2): never taken for absent or for 0."""
+
+
+def lifecycle():
+    """(owner_store, owner, origin_mover): the owner's own pure modules, bundled beside this file by setup-wake.sh --live
+    (in this repository they are deploy/aws/lifecycle/). An active owner is decided by the store's own reading (2)."""
+    if not _PURE:
+        here = Path(__file__).resolve().parent
+        folder = here if (here / "owner_store.py").exists() else here.parent / "lifecycle"
+        for name in ("owner_store", "owner", "origin_mover"):
+            spec = importlib.util.spec_from_file_location(f"{name}_of_wake", folder / f"{name}.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _PURE.append(module)
+    return tuple(_PURE)
+
+
+def code_of(failed):
+    """The service's error code of a client error, else the exception's kind: only for the log and the refusal table."""
+    error = getattr(failed, "response", None)
+    return str(((error or {}).get("Error") or {}).get("Code") or type(failed).__name__) if isinstance(error, dict) else type(failed).__name__
+
+
+def counted(event):
+    """Whether a POST carries exactly the page's body and that body's hash (3.1). Byte equality; a body that does not
+    decode is no body; nothing here is a secret or an authentication."""
+    try:
+        raw = event.get("body")
+        if event.get("isBase64Encoded") is True:
+            data = base64.b64decode(raw if isinstance(raw, str) else "", validate=True)
+        else:
+            data = raw.encode("utf-8") if isinstance(raw, str) else b""
+        headers = {str(name).lower(): value for name, value in (event.get("headers") or {}).items()}
+    except (ValueError, TypeError, AttributeError, binascii.Error):
+        return False
+    return len(data[:BODY_LIMIT + 1]) <= BODY_LIMIT and data == BODY and headers.get("x-amz-content-sha256") == BODY_HASH
+
+
+def whole(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+class Held:
+    """The DynamoDB client, keeping the item its last GetItem answered: the owner's state and the reconciler's record are
+    read from ONE answer of the item app."""
+
+    def __init__(self, ddb):
+        self.ddb, self.item, self.failed = ddb, None, None
+
+    def get_item(self, **asked):
+        self.item = None
+        try:
+            answer = self.ddb.get_item(**asked)
+        except Exception as failed:  # noqa: BLE001 - kept for the caller: a failed read is no reading
+            self.failed = failed
+            raise
+        self.item = answer.get("Item") if isinstance(answer, dict) else None
+        return answer
+
+
+def observe(ddb):
+    """(owner state, app item, pending, served), the two strongly consistent reads, app first; Unreadable when no owner is
+    active or a value is not of its form (3.2, row 1); the client's own failure is raised as it was (500)."""
+    store, owner, mover = lifecycle()
+    held = Held(ddb)
+    try:
+        (_, state), _ = store.Step(held, TABLE, None, owner, mover).read()
+    except store.Problem as problem:
+        if held.failed is not None:
+            raise held.failed from None
+        raise Unreadable(str(problem)) from None
+    if state is None:
+        raise Unreadable("no owner is active")
+    if not isinstance(state, dict) or state.get("phase") not in owner.PHASES:
+        raise Unreadable("the owner's phase is not one it knows")
+    wake = state.get("wake")
+    if wake is not None and not (isinstance(wake, dict) and all(whole(wake.get(key, 0)) for key in ("pending", "served"))):
+        raise Unreadable("the owner's wake is not a mapping of whole numbers")
+    found = ddb.get_item(TableName=TABLE, Key=INTENT, ConsistentRead=True, ProjectionExpression="wake_pending").get("Item") or {}
+    raw = found.get("wake_pending")
+    if raw is None:
+        pending = 0
+    elif isinstance(raw, dict) and set(raw) == {"N"} and isinstance(raw["N"], str) and raw["N"].isdigit():
+        pending = int(raw["N"])
+    else:
+        raise Unreadable("intent#live's wake_pending is not a whole number")
+    return state, held.item or {}, pending, int((wake or {}).get("served", 0))
+
+
+def recorded_task(item):
+    """(arn, revision, address) of the reconciler's record's ONE observed task, or None."""
+    try:
+        tasks = plain(item["dry_run"])["observed"]["tasks"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
+        return None
+    return tasks[0].get("arn"), tasks[0].get("revision"), tasks[0].get("address")
+
+
+def live_state(state, item, pending, served, wrote, now):
+    """(state, why) by the ordered table's rows 2 to 7 (3.4); row 1 is the caller's (Unreadable)."""
+    phase = state["phase"]
+    if phase in ("unresolved", "halted"):
+        return "unknown", f"the owner is {phase}"
+    if pending > served or wrote:
+        return "waking", "this request's wake was written, or may have been" if wrote else f"a wake is pending (asked {pending}, served {served})"
+    if phase in WAKING:
+        return "waking", f"the owner is {phase}"
+    if phase == "asleep":
+        return "asleep", "the owner is asleep and no wake is pending"
+    if phase == "awake":
+        shown, why = preview(item, now)
+        if shown != "awake":
+            return "unknown", f"the owner is awake, without a fresh positive record ({why})"
+        if recorded_task(item) != (state.get("task"), state.get("definition"), state.get("address")):
+            return "unknown", "the owner is awake, and the record's task is not the owner's bound task"
+        return "awake", "the owner is awake, and a fresh record proves its own task ready"
+    return "unknown", f"the owner's phase {phase}"
+
+
+def add_wake(client):
+    """ONE ADD of 1 to intent#live's wake_pending, sent once: "ok" | "refused" | "unknown" (it may have applied)."""
+    try:
+        client.update_item(TableName=TABLE, Key=INTENT, UpdateExpression="ADD #w :one", ExpressionAttributeNames={"#w": "wake_pending"},
+                           ExpressionAttributeValues={":one": {"N": "1"}}, ReturnValues="NONE")
+    except Exception as failed:  # noqa: BLE001 - only an authorization or validation error says "not applied"
+        return "refused" if code_of(failed).startswith(REFUSED) else "unknown"
+    return "ok"
+
+
+def nudge(client):
+    """ONE asynchronous invocation of the owner's function, sent once; its failure changes nothing (the intent stays)."""
+    try:
+        client.invoke(FunctionName=OWNER, InvocationType="Event", Payload=NUDGE)
+    except Exception as failed:  # noqa: BLE001 - best effort: the owner's scheduled run takes the intent
+        return f"failed ({code_of(failed)})"
+    return "sent"
+
+
+def handle_live(event, reader, writer, invoker, now, page, time_left=None):
+    """(response, log) of one request in live mode (3). reader() makes the read client, writer() and invoker() the one-attempt ones;
+    time_left() is what remains of the invocation, in seconds, or None."""
+    method, path = where(event)
+    log = {"wake": "live", "method": method, "path": path}
+    if path == "other":
+        return respond(404, {"error": "not found"}), dict(log, outcome=404)
+    if path == "/_wake/page":
+        return respond(200, page(), "text/html; charset=utf-8"), dict(log, outcome=200)
+    post = method == "POST"
+    count = post and counted(event)
+
+    def left(allowance):
+        return time_left is None or time_left() >= allowance + MARGIN_SECONDS
+
+    def answer(status, state, why, asked=None, **more):
+        content = dict(body(state), **({"asked": asked} if post else {}))
+        return respond(status, content), dict(log, outcome=status, state=state, why=why, **({"asked": asked} if post else {}), **more)
+    if not left(2 * READ_ALLOWANCE):
+        return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error="no time left")
+    try:
+        state, item, pending, served = observe(reader())
+    except Unreadable as bad:
+        return answer(202 if post else 200, "unknown", str(bad), False if post else None)
+    except Exception as failed:  # noqa: BLE001 - the client's failure: nothing was read, nothing is written
+        return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error=code_of(failed))
+    if not count:
+        return answer(202 if post else 200, *live_state(state, item, pending, served, False, now), False if post else None)
+    if pending > served:                                 # asked and not yet served: coalesced, nothing written (3.3)
+        return answer(202, *live_state(state, item, pending, served, False, now), True)
+    if not left(ONCE_ALLOWANCE):
+        return answer(202, *live_state(state, item, pending, served, False, now), False, add="no time left")
+    added = add_wake(writer())
+    if added == "refused":
+        return respond(500, {"error": "the wake could not be recorded", "asked": False}), dict(log, outcome=500, asked=False, add="refused")
+    sent = nudge(invoker()) if left(ONCE_ALLOWANCE) else "skipped: no time left"
+    return answer(202, *live_state(state, item, pending, served, True, now), True if added == "ok" else "unknown", add=added, nudge=sent)
+
+
 _client = None
+_once = {}
 
 
 def _dynamodb():
@@ -172,14 +374,29 @@ def _dynamodb():
     return _client
 
 
+def _one_attempt(name):
+    """A client of ONE attempt (live): the ADD on DynamoDB, or the nudge on Lambda; made once per container (C3)."""
+    if name not in _once:
+        import boto3                       # provided by the Lambda runtime
+        from botocore.config import Config
+        _once[name] = boto3.client(name, config=Config(connect_timeout=CONNECT_SECONDS, read_timeout=READ_SECONDS,
+                                                       retries={"total_max_attempts": 1, "mode": "standard"}))
+    return _once[name]
+
+
 def handler(event, context):
     """The Lambda entry: one answer and one log line; anything unexpected is a 500, never Lambda's own 502."""
     try:
         def read_item():
             return _dynamodb().get_item(TableName=TABLE, Key=KEY, ConsistentRead=True,
                                         ProjectionExpression="dry_run").get("Item") or {}
-        left = context.get_remaining_time_in_millis() / 1000.0 if context is not None else None
-        response, log = handle(event, read_item, time.time(), lambda: PAGE.read_text(encoding="utf-8"), left)
+        page = lambda: PAGE.read_text(encoding="utf-8")   # noqa: E731
+        if MODE == "live":
+            left = (lambda: context.get_remaining_time_in_millis() / 1000.0) if context is not None else None
+            response, log = handle_live(event, _dynamodb, lambda: _one_attempt("dynamodb"), lambda: _one_attempt("lambda"), time.time(), page, left)
+        else:
+            left = context.get_remaining_time_in_millis() / 1000.0 if context is not None else None
+            response, log = handle(event, read_item, time.time(), page, left)
     except Exception as exc:  # noqa: BLE001 - the last guard: a failure of this code is a 500 too
         method, path = where(event)
         response = respond(500, {"error": "the wake function failed"})
