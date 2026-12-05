@@ -29,7 +29,8 @@ is bound to one account, region, table and function.
 --update [--target COMMIT]   (section 15, v .23; with approval for that run) new code for the LIVE owner's function,
                 from a clean main: the freeze, the install, the barrier, the release, one check; deploy/aws/owner_update.py.
                 0 installed and released; 1 no update (nothing sent, never frozen, or the old code released); 2 unresolved.
---update-recover   takes the last update attempt from its record and the world to its end (section 15's recovery).
+--update-recover [ATTEMPT]   takes an update attempt from its record and the world to its end (section 15's recovery,
+                v .24): the attempt that holds the freeze, or the one named, or the one unfinished record; never by time.
 """
 import importlib.util
 import json
@@ -46,7 +47,7 @@ FUNCTION = "testrobin-owner"
 INVOKE_READ_SECONDS = 360           # well above the function's 300 s: the handler can record the receipt and go on stepping
 INVOKE_CONNECT_SECONDS = 10
 FINAL = ("recorded", "stale")       # the owner's final answers for a receipt (the contract's section 6, point 2)
-USAGE = 'usage: owner_cli.py --status | --receipt FILE | --activate | --update [--target COMMIT] | --update-recover   (make owner ARGS=...)'
+USAGE = 'usage: owner_cli.py --status | --receipt FILE | --activate | --update [--target COMMIT] | --update-recover [ATTEMPT]   (make owner ARGS=...)'
 
 
 def load(name):
@@ -923,8 +924,8 @@ def this():
 def main(argv, client=None, clients=None, journal=journal_view, update=None):
     if argv[:1] == ["--update"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--target")):
         return (update or updater()).run(argv[2] if len(argv) == 3 else None, this(), clients)
-    if argv == ["--update-recover"]:
-        return (update or updater()).recover(this(), clients)
+    if argv[:1] == ["--update-recover"] and len(argv) in (1, 2):
+        return (update or updater()).recover(this(), clients, attempt=argv[1] if len(argv) == 2 else None)
     if argv == ["--status"]:
         return status(clients or readers(), journal)
     if argv[:1] == ["--receipt"] and len(argv) == 2:

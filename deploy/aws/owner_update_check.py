@@ -9,8 +9,9 @@ TRAP, recorded when it is called even if the code catches what it raises, and th
 verdict, {"ok", "why", "traps"}, is written to <verdict.json>; a process that writes none has failed. These checks are
 compatibility guards; the target's own review stays the proof of its behaviour.
 
-- handler (i): the target's owner_function.handler, once, in a stand-in world. boto3 and botocore are stand-ins whose
-  every call is a trap but dynamodb.get_item of `app`, which answers the frozen item exactly as it will be written; the
+- handler (i): the target's handler AS CONFIGURED (the function's Handler, module and attribute, resolved in the target;
+  v .24), once, in a stand-in world. boto3 and botocore are stand-ins whose every call is a trap but dynamodb.get_item
+  of `app` from the configured table, which answers the frozen item exactly as it will be written; the
   app's HTTPS opener is a trap; the event hands in a receipt, and what is wanted is never asked without a trap. It must
   call nothing but that load and answer `stopped`, the receipt answered `stopped` too (not handled, not held).
 - step (ii): the target's owner.step on the frozen state, its load allowed and every other dependency a trap, with a
@@ -84,10 +85,11 @@ class Context:
 
 
 class Client:
-    """boto3's client, every method a trap but the load of `app`, which answers the given item."""
+    """boto3's client, every method a trap but the load of `app` from the configured table, which answers the given
+    item (v .24: a load of any other table or key is a trap)."""
 
-    def __init__(self, name, item):
-        self._name, self._item = name, item
+    def __init__(self, name, item, table):
+        self._name, self._item, self._table = name, item, table
 
     def __getattr__(self, method):
         if method.startswith("__"):
@@ -97,16 +99,16 @@ class Client:
         return trap(f"{self._name}.{method}")
 
     def _load(self, **asked):
-        if asked.get("Key") != APP:
-            return trap(f"dynamodb.get_item of {json.dumps(asked.get('Key'), sort_keys=True)}")()
+        if asked.get("Key") != APP or asked.get("TableName") != self._table:
+            return trap(f"dynamodb.get_item of {asked.get('TableName')!r} {json.dumps(asked.get('Key'), sort_keys=True)}")()
         return {"Item": copy.deepcopy(self._item)}
 
 
-def stand_in_sdk(item):
+def stand_in_sdk(item, table):
     """boto3 and botocore as stand-ins, put where `import` finds them before the target is imported."""
     boto3, botocore = types.ModuleType("boto3"), types.ModuleType("botocore")
     config, exceptions = types.ModuleType("botocore.config"), types.ModuleType("botocore.exceptions")
-    boto3.client = lambda name, **kwargs: Client(name, item)
+    boto3.client = lambda name, **kwargs: Client(name, item, table)
     config.Config = type("Config", (), {"__init__": lambda self, **kwargs: None})
     exceptions.ClientError = type("ClientError", (Exception,), {})
     botocore.config, botocore.exceptions = config, exceptions
@@ -114,14 +116,21 @@ def stand_in_sdk(item):
 
 
 def check_handler(data):
-    """(i): the target's handler on the frozen item."""
+    """(i): the target's handler AS CONFIGURED (its module and attribute from the function's Handler) on the frozen item."""
     os.environ.update({key: value for key, value in data["environment"].items() if isinstance(value, str)})
-    stand_in_sdk(data["frozen_item"])
+    stand_in_sdk(data["frozen_item"], data["table"])
+    import importlib
     import owner_world
     owner_world.opener = lambda context=None: Traps("the app's opener")
-    import owner_function
+    module, _, name = str(data.get("handler") or "").rpartition(".")
+    if not module or not name:
+        return False, f"the configured handler {data.get('handler')!r} names no module and attribute"
+    try:
+        entry = getattr(importlib.import_module(module), name)
+    except (ImportError, AttributeError) as missing:
+        return False, f"the configured handler {data['handler']!r} is not in the target ({type(missing).__name__})"
     with contextlib.redirect_stdout(io.StringIO()):
-        answer = owner_function.handler({"receipt": data["receipt"]}, Context())
+        answer = entry({"receipt": data["receipt"]}, Context())
     handed = answer.get("handed") if isinstance(answer, dict) else None
     if not isinstance(answer, dict) or answer.get("state") != "stopped":
         return False, f"the handler answered {answer.get('state') if isinstance(answer, dict) else answer!r}, not stopped"
@@ -151,7 +160,9 @@ def check_read(data):
     restored = data["restored_item"]
 
     def load(**asked):
-        return {"Item": copy.deepcopy(restored)} if asked.get("Key") == APP else trap("dynamodb.get_item of another item")()
+        if asked.get("Key") != APP or asked.get("TableName") != data["table"]:
+            return trap(f"dynamodb.get_item of {asked.get('TableName')!r} {json.dumps(asked.get('Key'), sort_keys=True)}")()
+        return {"Item": copy.deepcopy(restored)}
     (version, state), (jversion, journal) = owner_store.Step(Traps("dynamodb", get_item=load), data["table"], None, owner, origin_mover).read()
     want = (data["versions"][0] + 2, data["state"], data["versions"][1] + 2, data["journal"])
     if (version, state, jversion, journal) != want:
