@@ -112,9 +112,11 @@ def test_a_settled_deploy_says_that_admission_is_closed_and_what_comes_next(fake
 # --- which stops cancel the claim ----------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("env, code", [({"FAKE_CLAIM": "record:1"}, 1), ({"FAKE_TLS_PROOF": "bad"}, 1), ({"FAKE_CLAIM": "record:2"}, 1),
-                                       ({"FAKE_CLAIM": "record:2;cancel:2"}, 2), ({"FAKE_TLS_META": "2:changed"}, 1)])
+                                       ({"FAKE_CLAIM": "record:2;cancel:2"}, 2), ({"FAKE_TLS_META": "2:changed"}, 1),
+                                       ({"FAKE_CLAIM": "record:1;cancel:2"}, 2), ({"FAKE_TLS_PROOF": "bad", "FAKE_CLAIM": "cancel:2"}, 2)])
 def test_a_stop_before_the_request_cancels_this_runs_claim(fake, env, code):
-    """Pending (2) and then cancelled by this run: nothing was sent, so the deploy ends refused (1)."""
+    """Pending (2) and then cancelled by this run: nothing was sent, so the deploy ends refused (1). A cancel that leaves
+    the claim possibly held ends PENDING (2) whatever the step said."""
     r = deploy(fake, **env)
     assert r.returncode == code and claims(fake)[-1][0] == "cancel" and "claim send" not in names(fake)
 

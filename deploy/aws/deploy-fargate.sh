@@ -398,7 +398,8 @@ on_exit() {
   trap - EXIT
   if [ "$PRESEND" = "1" ]; then
     "${CLAIM[@]}" cancel "$STATE"; kept=$?
-    if [ "$rc" = "2" ] && [ "$kept" = "0" ]; then rc=1; fi       # pending, then cancelled: nothing was sent
+    if [ "$kept" = "2" ]; then rc=2                                # the claim may still be held: PENDING, whatever the step said
+    elif [ "$rc" = "2" ] && [ "$kept" = "0" ]; then rc=1; fi       # pending, then cancelled: nothing was sent
   fi
   rm -rf "$WORK"
   exit "$rc"

@@ -475,4 +475,3 @@ def test_status_shows_a_bootstrap_deploys_claim_from_the_same_answer_or_says_it_
     assert "deploy claim: UNREADABLE (the deploy's claim on the item is not JSON)" in capsys.readouterr().out
     assert cli.status(readers_for(None, app_error="ProvisionedThroughputExceededException"), journal=lambda: []) == 1
     assert "deploy claim: UNREADABLE (the item could not be read)" in capsys.readouterr().out
-
