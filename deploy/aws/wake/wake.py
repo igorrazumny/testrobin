@@ -290,21 +290,22 @@ def observe(ddb, admit=lambda: None):
 
 
 def identity(values):
-    """The three values as one identity only when each is a non-empty text; None otherwise: equal absences are no
+    """The values as one identity only when each is a non-empty text; None otherwise: equal absences are no
     identity."""
     values = tuple(values)
     return values if all(isinstance(v, str) and v for v in values) else None
 
 
 def recorded_task(item):
-    """(arn, revision, address) of the reconciler's record's ONE observed task, each a non-empty text, or None."""
+    """(arn, revision) of the reconciler's record's ONE observed task, each a non-empty text, or None. The record's
+    address is the task's PRIVATE one and the owner's the PUBLIC one the origin name publishes: never compared (v .5)."""
     try:
         tasks = plain(item["dry_run"])["observed"]["tasks"]
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
         return None
-    return identity(tasks[0].get(key) for key in ("arn", "revision", "address"))
+    return identity(tasks[0].get(key) for key in ("arn", "revision"))
 
 
 def live_state(state, item, pending, served, wrote, now):
@@ -322,7 +323,7 @@ def live_state(state, item, pending, served, wrote, now):
         shown, why = preview(item, now)
         if shown != "awake":
             return "unknown", f"the owner is awake, without a fresh positive record ({why})"
-        bound, seen = identity(state.get(key) for key in ("task", "definition", "address")), recorded_task(item)
+        bound, seen = identity(state.get(key) for key in ("task", "definition")), recorded_task(item)
         if bound is None or seen is None:
             return "unknown", "the owner is awake, and its bound task or the record's one task is not a whole identity"
         if seen != bound:
