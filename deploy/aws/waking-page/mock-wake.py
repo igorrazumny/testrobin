@@ -8,12 +8,17 @@ Usage:
                                                [--scenario normal|fail|sleeping]
 
 Contract:
-  POST /_wake         202, {"state", "since", "expected_seconds"}; repeated posts cause one wake. Like the wake
-                      function behind CloudFront's origin access control (REQ-594 step 3), a POST without the
-                      empty body's SHA-256 in x-amz-content-sha256, or with a body, is refused with 403
+  POST /_wake         202, {"state", "since", "expected_seconds", "asked"}; repeated posts cause one wake. Like
+                      CloudFront's origin access control, a POST whose x-amz-content-sha256 is not its own body's
+                      SHA-256 is refused with 403; like the wake function's live mode (REQ-594 step 6, the wake
+                      commands' contract 3.1), only the body {"wake":"page"} asks for a wake ("asked": true); any
+                      other body is answered like the status with "asked": false
   GET  /_wake/status  200, the same JSON, Cache-Control: no-store
 Every other path serves the waking page (no-store) until the app is awake, then a
-stand-in app page that names the path, so a deep link can be followed end to end.
+stand-in app page that names the path, so a deep link can be followed end to end. A POST to
+such a path (an original form POST that met the waking page; TC-REQ-594-89) is answered
+exactly as its GET would be, and counted apart in original_posts with its path, so a browser
+check can see that entry and Retry ask with GET and never send that POST again.
 
 Scenarios: normal wakes after --wake seconds; fail never becomes awake; sleeping starts
 in "going-to-sleep" for 5 s and runs a wake posted meanwhile as soon as the sleep ends.
@@ -22,10 +27,12 @@ like an edge that has not caught up yet.
 --first-status changes only the first status request: hang-headers never answers,
 hang-body sends the headers and part of the body and then stops, late:N answers after
 N seconds with the state at that moment.
-GET /_mock/stats returns counters for tests: posts, wakes, status_checks, waking_pages,
-and page_times (seconds since start at which each waking page was served).
+GET /_mock/stats returns counters for tests: posts (to /_wake), wakes, status_checks,
+waking_pages, original_posts with original_paths, and page_times (seconds since start at
+which each waking page was served).
 """
 import argparse
+import hashlib
 import html
 import json
 import threading
@@ -35,7 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PAGE = (Path(__file__).parent / "index.html").read_bytes()
-EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+WAKE_BODY = b'{"wake":"page"}'      # the page's one body (contract 3.1 and 4.2)
 SLEEP_SECONDS = 5
 HANG_SECONDS = 600
 
@@ -47,8 +54,8 @@ class Wake:
         self.scenario = scenario
         self.wake_seconds = wake_seconds
         self.edge_lag = edge_lag
-        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0, "waking_pages": 0}
-        self.page_times = []
+        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0, "waking_pages": 0, "original_posts": 0}
+        self.page_times, self.original_paths = [], []
         self.queued = False
         self.state = "going-to-sleep" if scenario == "sleeping" else "asleep"
         self.since = self.t0 = time.time()
@@ -74,15 +81,15 @@ class Wake:
             "expected_seconds": None if self.state == "awake" else self.wake_seconds,
         }
 
-    def post(self):
+    def post(self, counted):
         with self.lock:
             self.stats["posts"] += 1
             self._advance()
-            if self.state == "asleep":
+            if counted and self.state == "asleep":
                 self._start(time.time())
-            elif self.state == "going-to-sleep":
+            elif counted and self.state == "going-to-sleep":
                 self.queued = True
-            return self._json()
+            return dict(self._json(), asked=counted)
 
     def take_first_status(self):
         """The --first-status mode for the first status request; None after that."""
@@ -106,9 +113,15 @@ class Wake:
             self.page_times.append(round(time.time() - self.t0, 2))
             return False
 
+    def original_post(self, path):
+        """A POST to a page's path: kept apart from the wake's own POSTs."""
+        with self.lock:
+            self.stats["original_posts"] += 1
+            self.original_paths.append(path)
+
     def counters(self):
         with self.lock:
-            return dict(self.stats, page_times=list(self.page_times))
+            return dict(self.stats, page_times=list(self.page_times), original_paths=list(self.original_paths))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -124,14 +137,27 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data).encode(), "application/json")
 
     def do_POST(self):
-        signed = (self.headers.get("x-amz-content-sha256") == EMPTY_SHA256
-                  and int(self.headers.get("Content-Length") or 0) == 0)
-        if self.path == "/_wake" and not signed:   # Lambda refuses it before the function runs
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b""
+        signed = self.headers.get("x-amz-content-sha256") == hashlib.sha256(body).hexdigest()
+        if self.path == "/_wake" and not signed:   # refused before the function runs, as by the origin access control
             self._json(403, {"message": "Forbidden"})
         elif self.path == "/_wake":
-            self._json(202, WAKE.post())
-        else:
+            self._json(202, WAKE.post(body == WAKE_BODY))
+        elif self.path.startswith("/_"):
             self._send(404, b"not found", "text/plain")
+        else:                                       # an original form POST: answered as its GET would be (TC-REQ-594-89)
+            WAKE.original_post(self.path)
+            self._page()
+
+    def _page(self):
+        """What a page's path serves: the waking page until the app is awake, then a stand-in app page."""
+        if WAKE.serves_app():
+            page = "<!doctype html><title>TestRobin app (mock)</title>" \
+                   f"<h1>TestRobin app (mock)</h1><p id='path'>{html.escape(self.path)}</p>"
+            self._send(200, page.encode(), "text/html; charset=utf-8")
+        else:
+            self._send(200, PAGE, "text/html; charset=utf-8")
 
     def do_GET(self):
         if self.path == "/_wake/status":
@@ -155,12 +181,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, WAKE.status())
         elif self.path == "/_mock/stats":
             self._json(200, WAKE.counters())
-        elif WAKE.serves_app():
-            page = "<!doctype html><title>TestRobin app (mock)</title>" \
-                   f"<h1>TestRobin app (mock)</h1><p id='path'>{html.escape(self.path)}</p>"
-            self._send(200, page.encode(), "text/html; charset=utf-8")
         else:
-            self._send(200, PAGE, "text/html; charset=utf-8")
+            self._page()
 
     def log_message(self, *args):
         pass

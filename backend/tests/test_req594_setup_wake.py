@@ -7,6 +7,7 @@ records that the route was taken out before anything of the function goes.
 import io
 import json
 import os
+import re
 import subprocess
 import zipfile
 from pathlib import Path
@@ -24,9 +25,11 @@ import fnmatch, json, os, shutil, sys
 D = os.environ["FAKE_DIR"]; a = sys.argv[1:]; cmd = " ".join(a[:2]); ACCT = "123456789012"
 FUNCTION = f"arn:aws:lambda:us-east-2:{ACCT}:function:testrobin-wake"
 def listify(v): return v if isinstance(v, list) else [v]
-def condition(op, key, want, ctx):
+def condition(op, key, want, ctx):  # the IAM operators the role's policies use
     have = ctx.get(key)
     if op == "ForAllValues:StringEquals": return have is None or all(h in listify(want) for h in have)
+    if op == "StringEquals": return have is not None and any(h in listify(want) for h in have)
+    if op == "StringEqualsIfExists": return have is None or any(h in listify(want) for h in have)
     if op == "Null": return (have is None) == (want == "true")
     raise SystemExit("unknown operator " + op)
 def grants(s, action, resource, ctx):
@@ -54,6 +57,17 @@ def denied():
          "ResourceNotFoundException-ParameterNotFound-WAFNonexistentItemException"
          % "".join(word.capitalize() for word in cmd.split()[1].split("-")))
 def copy(flag, prefix, name): shutil.copy(arg(flag)[len(prefix):], os.path.join(D, name))
+def nth(variable, default, counter):   # the answer of the nth call, from a comma-separated sequence (the last repeats)
+    seq = os.environ.get(variable, default).split(","); i = state.get(counter, 0); state[counter] = i + 1; save()
+    return seq[min(i, len(seq) - 1)]
+def configured():                      # what the function's configuration now holds, as Lambda keeps it
+    copy("--environment", "file://", "env.json")
+    state["env"] = json.load(open(os.path.join(D, "env.json")))["Variables"]; state["timeout"] = int(arg("--timeout")); save()
+EPOCH = "e" * 32
+OWNER = {"owner": {"S": json.dumps({"epoch": EPOCH, "phase": "asleep", "wake": {"pending": 0, "served": 0}})}, "owner_version": {"N": "7"}}
+JOURNAL = {"origin_journal": {"S": json.dumps({"active": {"epoch": EPOCH}})}, "origin_version": {"N": "3"}}
+APP = {"active": dict(OWNER, **JOURNAL), "none": {}, "partial": dict(OWNER),   # the item app by activation (the store's reading)
+       "foreign": dict(OWNER, origin_journal={"S": json.dumps({"active": {"epoch": "f" * 32}})}, origin_version={"N": "3"})}
 if cmd in os.environ.get("FAKE_OTHER_OPERATION", "").split(","):   # "not found", said of another operation than the one asked
     gone("aws: [ERROR]: An error occurred (ResourceNotFoundException) when calling the AssumeRole operation: not this call's answer")
 if cmd in os.environ.get("FAKE_READ_FAIL", "").split(","):   # a read denied or unreachable, never "not found"
@@ -62,9 +76,28 @@ if cmd == "sts get-caller-identity": print(ACCT)
 elif cmd == "cloudfront list-distributions": print("None" if os.environ.get("FAKE_NO_DIST") else os.environ["FAKE_DIST"])
 elif cmd == "dynamodb describe-table":
     if os.environ.get("FAKE_NO_TABLE"): gone("ResourceNotFoundException")
+elif cmd == "dynamodb get-item":       # the item app: active (default), none, partial, foreign, absent (no output) or garbled
+    kind = nth("FAKE_APP", "active", "app_reads")
+    if kind == "garbled": print("{not json")
+    elif kind != "absent": print(json.dumps({"Item": dict({"pk": {"S": "app"}}, **APP[kind])}))
 elif cmd == "iam get-role":
     if not state.get("role"): gone("NoSuchEntity")
-    print(f"arn:aws:iam::{ACCT}:role/testrobin-wake")
+    if arg("--output") == "json" and arg("--query") is None:     # the whole role, as the inventory reads it
+        trust = json.loads(os.environ["FAKE_TRUST"]) if os.environ.get("FAKE_TRUST") else json.load(open(os.path.join(D, "trust.json")))
+        role = {"RoleName": "testrobin-wake", "Arn": f"arn:aws:iam::{ACCT}:role/testrobin-wake", "AssumeRolePolicyDocument": trust}
+        if os.environ.get("FAKE_BOUNDARY"):
+            role["PermissionsBoundary"] = {"PermissionsBoundaryType": "Policy", "PermissionsBoundaryArn": "arn:aws:iam::aws:policy/PowerUserAccess"}
+        print(json.dumps({"Role": role}))
+    else: print(f"arn:aws:iam::{ACCT}:role/testrobin-wake")
+elif cmd == "iam list-role-policies":    # this command's one policy once it was put, and any other inline policy given
+    if os.environ.get("FAKE_LISTING") == "garbled": print("{not json"); sys.exit(0)
+    named = ["testrobin-wake"] if os.path.exists(os.path.join(D, "stored.json")) else []
+    named += [n for n in os.environ.get("FAKE_EXTRA_INLINE", "").split(",") if n]
+    print(json.dumps({"PolicyNames": named, "IsTruncated": os.environ.get("FAKE_LISTING") == "truncated"}))
+elif cmd == "iam list-attached-role-policies":   # FAKE_ATTACHED: what each read shows, in turn (the last repeats)
+    shown = nth("FAKE_ATTACHED", "", "attached_reads")
+    attached = [{"PolicyName": n, "PolicyArn": "arn:aws:iam::aws:policy/" + n} for n in shown.split("+") if n]
+    print(json.dumps({"AttachedPolicies": attached, "IsTruncated": False}))
 elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
 elif cmd == "iam put-role-policy":
     copy("--policy-document", "file://", "policy.json")
@@ -91,16 +124,36 @@ elif cmd == "lambda create-function":
     state["tries"] = state.get("tries", 0) + 1; save()
     if state["tries"] <= int(os.environ.get("FAKE_ASSUME_FAILS", "0")):
         gone("InvalidParameterValueException: The role defined for the function cannot be assumed by Lambda.")
-    copy("--zip-file", "fileb://", "function.zip"); copy("--environment", "file://", "env.json")
+    copy("--zip-file", "fileb://", "function.zip"); configured()
     state["function"] = True; save()
 elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip")
-elif cmd == "lambda update-function-configuration": copy("--environment", "file://", "env.json")
+elif cmd == "lambda update-function-configuration":
+    fail = os.environ.get("FAKE_CONFIG_FAIL")    # refused: not applied; lost: applied, and its answer lost
+    if os.environ.get("FAKE_GRANT_AT_SWITCH"):   # somebody grants more while the switch is made
+        state.setdefault("statements", {})["late"] = {"Sid": "late", "Effect": "Allow", "Principal": "*", "Action": "lambda:InvokeFunctionUrl",
+                                                      "Resource": FUNCTION}; save()
+    if fail != "refused": configured()
+    if fail: gone("ServiceException")
 elif cmd == "lambda get-function-configuration":
     if not state.get("function"): gone("ResourceNotFoundException")
-    print(FUNCTION if arg("--query") == "FunctionArn" else "Active\tdry-run")
+    env, q = state.get("env", {}), arg("--query")
+    if q == "FunctionArn": print(FUNCTION)
+    elif q == "Environment.Variables.WAKE_MODE": print(env.get("WAKE_MODE", "None"))
+    elif q == "[State,Environment.Variables.WAKE_MODE]": print("Active\t" + env.get("WAKE_MODE", "None"))
+    elif q.startswith("[LastUpdateStatus,"):
+        if os.environ.get("FAKE_READBACK_FAIL"): denied()
+        print("\t".join([os.environ.get("FAKE_CONFIG_STATUS", "Successful"), env.get("WAKE_MODE", "None"),
+                         env.get("OWNER_FUNCTION", "None"), env.get("LIFECYCLE_TABLE", "None"), str(state.get("timeout"))]))
+    else: gone("unexpected query: " + str(q))
 elif cmd == "lambda get-account-settings": print("10\t10")
 elif cmd == "lambda put-function-concurrency":
     if os.environ.get("FAKE_NO_CONCURRENCY"): gone("InvalidParameterValueException: unreserved below 100")
+    state["cap"] = arg("--reserved-concurrent-executions"); save()
+elif cmd == "lambda get-function-concurrency":   # the owner's (a sequence of answers), or this function's as it was put
+    if arg("--function-name") == "testrobin-owner": got = nth("FAKE_OWNER_RESERVED", "1", "owner_reads")
+    else: got = os.environ.get("FAKE_CAP_READ") or state.get("cap") or "none"
+    if got == "unreadable": denied()
+    print("None" if got == "none" else got)
 elif cmd == "lambda get-function-url-config":
     if os.environ.get("FAKE_URL_FAIL"): denied()
     if not state.get("url"): gone("ResourceNotFoundException")
@@ -449,3 +502,335 @@ def test_not_found_said_of_another_operation_is_not_this_reads_answer(fake):
     assert run(fake).returncode == 0
     r = run(fake, "--status", FAKE_OTHER_OPERATION="lambda get-function-url-config,lambda get-policy")
     assert "url:         unreadable" in r.stdout and "permissions: unreadable" in r.stdout and "missing" not in r.stdout
+
+
+# --- make setup-wake ARGS=--live (REQ-594 step 6 part 4 (c): the wake commands' contract v .4, sections 2 and 3.6) -----
+
+LIVE_ENV = {"Variables": {"WAKE_MODE": "live", "LIFECYCLE_TABLE": "testrobin-lifecycle", "OWNER_FUNCTION": "testrobin-owner"}}
+PURE = ("owner_store.py", "owner.py", "origin_mover.py")
+TABLE_ARN = f"arn:aws:dynamodb:us-east-2:{ACCOUNT}:table/testrobin-lifecycle"
+CHANGES = {"iam create-role", "iam put-role-policy", "lambda create-function", "lambda update-function-code",
+           "lambda update-function-configuration", "lambda put-function-concurrency", "lambda add-permission",
+           "lambda remove-permission", "lambda create-function-url-config", "lambda update-function-url-config",
+           "lambda delete-function", "logs create-log-group", "logs put-retention-policy", "lambda invoke"}
+
+
+def live(fake, *, first=True, **env):
+    """The dry run's setup first (the live mode never makes the function), then --live: (result, its own calls)."""
+    if first:
+        assert run(fake).returncode == 0
+    (fake / "simulated.jsonl").unlink(missing_ok=True)
+    before = len(calls(fake))
+    return run(fake, "--live", **env), calls(fake)[before:]
+
+
+def mode(fake):
+    return json.loads((fake / "env.json").read_text())["Variables"]["WAKE_MODE"]
+
+
+def where(made, name, nth=0):
+    return [i for i, c in enumerate(made) if " ".join(c[:2]) == name][nth]
+
+
+def test_live_switches_only_after_the_owner_and_both_reservations_read_back(fake):
+    r, made = live(fake)
+    assert r.returncode == 0, r.stderr
+    assert json.loads((fake / "env.json").read_text()) == LIVE_ENV
+    assert flag(made[where(made, "lambda update-function-configuration")], "--timeout") == "30"
+    reads = [i for i, c in enumerate(made) if " ".join(c[:2]) == "dynamodb get-item"]
+    assert len(reads) == 2 and all("--consistent-read" in made[i] and json.loads(flag(made[i], "--key")) == {"pk": {"S": "app"}}
+                                   for i in reads)
+    owners = [i for i, c in enumerate(made) if " ".join(c[:2]) == "lambda get-function-concurrency"
+              and flag(c, "--function-name") == "testrobin-owner"]
+    caps = [i for i, c in enumerate(made) if " ".join(c[:2]) == "lambda get-function-concurrency"
+            and flag(c, "--function-name") == "testrobin-wake"]
+    policy, code, config = (where(made, n) for n in ("iam put-role-policy", "lambda update-function-code",
+                                                     "lambda update-function-configuration"))
+    assert reads[0] < owners[0] < policy               # the owner and its reservation before any change
+    assert policy < where(made, "lambda put-function-concurrency") < caps[0] < owners[1] < code   # both read back first
+    assert code < reads[1] < config                     # the owner once more, right before the switch
+    assert len(owners) == 2 and len(caps) == 1 and "lambda create-function" not in names(made)
+    assert ("the configuration reads: update Successful, WAKE_MODE live, OWNER_FUNCTION testrobin-owner, "
+            "table testrobin-lifecycle, timeout 30 s") in r.stdout
+    assert "switched: live" in r.stdout and "GET /_wake/status: awake" in r.stdout and "Live: a page's counted POST" in r.stdout
+    assert "function:    Active\tlive" in run(fake, "--status").stdout
+
+
+def test_live_bundles_the_owners_pure_modules_beside_wake_py(fake):
+    assert live(fake)[0].returncode == 0
+    with zipfile.ZipFile(fake / "function.zip") as z:
+        assert sorted(z.namelist()) == sorted(["index.html", "wake.py", *PURE])
+        assert z.read("wake.py") == (ROOT / "deploy" / "aws" / "wake" / "wake.py").read_bytes()
+        for name in PURE:
+            assert z.read(name) == (ROOT / "deploy" / "aws" / "lifecycle" / name).read_bytes()
+
+
+def test_the_live_role_whole(fake):
+    """3.6: read app and intent#live; on intent#live only pk and wake_pending, ReturnValues NONE; invoke the owner only."""
+    assert live(fake)[0].returncode == 0
+    statements = {s["Sid"]: s for s in json.loads((fake / "policy.json").read_text())["Statement"]}
+    assert statements == {
+        "ReadOwnItems": {"Sid": "ReadOwnItems", "Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": TABLE_ARN,
+                         "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["app", "intent#live"]},
+                                       "Null": {"dynamodb:LeadingKeys": "false"}}},
+        "AskForAWake": {"Sid": "AskForAWake", "Effect": "Allow", "Action": "dynamodb:UpdateItem", "Resource": TABLE_ARN,
+                        "Condition": {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": ["intent#live"],
+                                                                    "dynamodb:Attributes": ["pk", "wake_pending"]},
+                                      "Null": {"dynamodb:LeadingKeys": "false", "dynamodb:Attributes": "false"},
+                                      "StringEqualsIfExists": {"dynamodb:ReturnValues": "NONE"}}},
+        "NudgeTheOwner": {"Sid": "NudgeTheOwner", "Effect": "Allow", "Action": "lambda:InvokeFunction",
+                          "Resource": f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:testrobin-owner"},
+        "OwnLog": {"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+                   "Resource": f"arn:aws:logs:us-east-2:{ACCOUNT}:log-group:/aws/lambda/testrobin-wake:*"}}
+
+
+def test_the_live_role_is_simulated_both_ways_with_the_complete_requests(fake):
+    r, _ = live(fake)
+    assert r.returncode == 0 and "invokes only the owner: proved with IAM's simulator" in r.stdout
+    asked = [json.loads(line) for line in (fake / "simulated.jsonl").read_text().splitlines()]
+    decided = {(action, resource.rsplit(":", 1)[-1], json.dumps(ctx, sort_keys=True)): d for action, resource, ctx, d in asked}
+    keys, attrs = "dynamodb:LeadingKeys", "dynamodb:Attributes"
+
+    def request(action, resource, key=None, names=None, returns=None):
+        ctx = dict({keys: [key]} if key else {}, **({attrs: names} if names else {}),
+                   **({"dynamodb:ReturnValues": [returns]} if returns else {}))
+        return (action, resource, json.dumps(ctx, sort_keys=True))
+    table = "table/testrobin-lifecycle"
+    allowed = {request("dynamodb:GetItem", table, "app"), request("dynamodb:GetItem", table, "intent#live"),
+               request("dynamodb:UpdateItem", table, "intent#live", ["wake_pending"], "NONE"),
+               request("dynamodb:UpdateItem", table, "intent#live", ["pk", "wake_pending"], "NONE"),
+               request("lambda:InvokeFunction", "testrobin-owner")}
+    assert {k for k, d in decided.items() if d == "allowed"} == allowed and len(decided) == len(asked) == 24
+    for denied in (request("dynamodb:UpdateItem", table, "intent#live", ["seq"], "NONE"),
+                   request("dynamodb:UpdateItem", table, "intent#live", ["op"], "NONE"),
+                   request("dynamodb:UpdateItem", table, "intent#live", ["wake_pending", "seq"], "NONE"),
+                   request("dynamodb:UpdateItem", table, "intent#live", ["wake_pending"], "ALL_NEW"),
+                   request("dynamodb:UpdateItem", table, "intent#live", None, "NONE"),
+                   request("dynamodb:UpdateItem", table, "app", ["wake_pending"], "NONE"),
+                   request("dynamodb:UpdateItem", table, "receipt#x", ["wake_pending"], "NONE"),
+                   request("dynamodb:PutItem", table, "intent#live"), request("dynamodb:DeleteItem", table, "intent#live"),
+                   request("dynamodb:PutItem", table, "app"), request("dynamodb:DeleteItem", table, "app"),
+                   request("dynamodb:PutItem", table, "receipt#x"), request("dynamodb:GetItem", table, "receipt#x"),
+                   request("dynamodb:GetItem", table, "intent#dry-run"), request("dynamodb:GetItem", table, "other"),
+                   request("lambda:InvokeFunction", "testrobin-lifecycle"), request("lambda:InvokeFunction", "testrobin-wake")):
+        assert decided[denied] == "implicitDeny", denied
+
+
+@pytest.mark.parametrize("broken", ["FAKE_SIM_ALLOW", "FAKE_SIM_FAIL"])
+def test_a_live_role_not_proven_stops_before_the_function_changes(fake, broken):
+    r, made = live(fake, WAKE_TRIES="2", **{broken: "1"})
+    assert r.returncode != 0 and "IAM's simulator does not show the role limited to the live mode's requests" in r.stderr
+    assert not {"lambda put-function-concurrency", "lambda update-function-code", "lambda update-function-configuration"} \
+        & set(names(made))
+    assert mode(fake) == "dry-run"
+
+
+@pytest.mark.parametrize("app, said", [("none", "no owner is active"), ("absent", "no owner is active"),
+                                       ("partial", "does not read as one activation or none"),
+                                       ("foreign", "does not read as one activation or none"),
+                                       ("garbled", "the answer for the item app is not JSON")])
+def test_live_without_one_active_owner_is_refused_before_any_change(fake, app, said):
+    r, made = live(fake, FAKE_APP=app)
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr
+    assert not CHANGES & set(names(made)) and mode(fake) == "dry-run"
+
+
+def test_live_with_the_item_unreadable_is_refused_before_any_change(fake):
+    r, made = live(fake, FAKE_READ_FAIL="dynamodb get-item")
+    assert r.returncode != 0 and "the item app could not be read" in r.stderr and "never taken for one" in r.stderr
+    assert not CHANGES & set(names(made)) and mode(fake) == "dry-run"
+
+
+@pytest.mark.parametrize("reserved, said", [("none", "reads none, not 1"), ("2", "reads 2, not 1"),
+                                            ("unreadable", "could not read the reserved concurrency of testrobin-owner")])
+def test_live_without_the_owners_reservation_of_one_is_refused_before_any_change(fake, reserved, said):
+    r, made = live(fake, FAKE_OWNER_RESERVED=reserved)
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr
+    assert not CHANGES & set(names(made)) and mode(fake) == "dry-run"
+
+
+def test_live_never_makes_the_function(fake):
+    r, made = live(fake, first=False)
+    assert r.returncode != 0 and "make setup-wake first" in r.stderr
+    assert not CHANGES & set(names(made)) and "dynamodb get-item" not in names(made)
+
+
+def test_a_setup_without_live_never_takes_a_live_function_back(fake):
+    assert live(fake)[0].returncode == 0
+    before = len(calls(fake))
+    r = run(fake)
+    assert r.returncode != 0 and "never takes it back to the dry run" in r.stderr and "nothing was changed" in r.stderr
+    assert not CHANGES & set(names(calls(fake)[before:])) and mode(fake) == "live"
+
+
+@pytest.mark.parametrize("args", [(), ("--live",)])
+def test_a_mode_that_cannot_be_read_or_is_not_known_stops_both_setups(fake, args):
+    assert run(fake).returncode == 0
+    before = len(calls(fake))
+    r = run(fake, *args, FAKE_READ_FAIL="lambda get-function-configuration")
+    assert r.returncode != 0 and "could not read the function's mode" in r.stderr
+    s = state(fake)
+    s["env"].pop("WAKE_MODE")                           # a function whose mode is no mode this setup knows
+    (fake / "state.json").write_text(json.dumps(s))
+    r = run(fake, *args)
+    assert r.returncode != 0 and "the function's mode reads None; nothing was changed" in r.stderr
+    assert not CHANGES & set(names(calls(fake)[before:]))
+
+
+@pytest.mark.parametrize("env, said", [({"FAKE_NO_CONCURRENCY": "1"}, "this function's cap of 5 could not be set"),
+                                       ({"FAKE_CAP_READ": "3"}, "this function's cap reads 3, not 5"),
+                                       ({"FAKE_CAP_READ": "unreadable"}, "could not read this function's cap back"),
+                                       ({"FAKE_OWNER_RESERVED": "1,2"}, "the owner's reserved concurrency reads 2, not 1")])
+def test_reservations_that_do_not_read_back_leave_the_code_and_the_configuration(fake, env, said):
+    r, made = live(fake, **env)
+    assert r.returncode != 0 and said in r.stderr and "the function's code and configuration were not changed" in r.stderr
+    assert not {"lambda update-function-code", "lambda update-function-configuration"} & set(names(made))
+    assert mode(fake) == "dry-run"
+
+
+def test_an_owner_gone_before_the_switch_leaves_the_configuration(fake):
+    r, made = live(fake, FAKE_APP="active,none")
+    assert r.returncode != 0 and "no owner reads as active now; the code is updated, the configuration is as it was" in r.stderr
+    assert "lambda update-function-code" in names(made) and "lambda update-function-configuration" not in names(made)
+    assert mode(fake) == "dry-run"
+
+
+@pytest.mark.parametrize("env, ends, said", [
+    ({"FAKE_CONFIG_FAIL": "lost"}, 0, "update Successful, WAKE_MODE live"),          # applied, its answer lost
+    ({"FAKE_CONFIG_FAIL": "refused"}, 1, "update Successful, WAKE_MODE dry-run"),    # not applied
+    ({"FAKE_CONFIG_STATUS": "Failed"}, 1, "update Failed, WAKE_MODE live"),
+    ({"FAKE_READBACK_FAIL": "1"}, 1, None)])
+def test_the_configurations_change_is_read_back_and_said_whatever_its_answer(fake, env, ends, said):
+    """Section 2: an unknown answer after the configuration's change is no proof that it stayed unchanged."""
+    r, made = live(fake, **env)
+    assert r.returncode == ends, r.stderr
+    if "FAKE_CONFIG_FAIL" in env:
+        assert "the change of the configuration was not confirmed" in r.stderr and "it is read back" in r.stderr
+    if said:
+        assert f"the configuration reads: {said}" in r.stdout
+    if ends:
+        assert "switched: live" not in r.stdout and "lambda invoke" not in names(made)
+        assert ("its effect is not known" if said is None else "not the live mode this setup sets") in r.stderr
+
+
+def test_live_again_on_a_live_function_proves_it_all_again_and_makes_nothing(fake):
+    assert live(fake)[0].returncode == 0
+    r, made = live(fake, first=False)
+    assert r.returncode == 0, r.stderr
+    assert "live" in r.stdout.split("### the function's mode now ###")[1].splitlines()[1]
+    assert not {"iam create-role", "lambda create-function", "lambda create-function-url-config"} & set(names(made))
+    assert json.loads((fake / "env.json").read_text()) == LIVE_ENV
+
+
+def test_the_live_timeout_covers_the_wake_functions_live_allowances(monkeypatch):
+    from backend.tests.test_req594_wake import load
+    wake = load(monkeypatch, LIVE_ENV["Variables"])
+    timeout = int(re.search(r"^LIVE_TIMEOUT=(\d+)", SCRIPT.read_text(), re.M).group(1))
+    assert timeout >= wake.LIVE_BUDGET_SECONDS + wake.MARGIN_SECONDS
+
+
+# --- The whole role and the access before any live change -------------------------------
+
+LIVE_ONLY = {"lambda put-function-concurrency", "lambda update-function-code", "lambda update-function-configuration",
+             "iam put-role-policy"}
+
+
+def unchanged(made):
+    return not (CHANGES | LIVE_ONLY) & set(names(made))
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_EXTRA_INLINE": "extra"}, 'its PolicyNames are ["testrobin-wake", "extra"]'),        # an extra grant
+    ({"FAKE_ATTACHED": "PowerUserAccess"}, "its AttachedPolicies are"),
+    ({"FAKE_BOUNDARY": "1"}, "it has a permissions boundary"),
+    ({"FAKE_TRUST": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"},
+                                                                         "Action": "sts:AssumeRole"}]})}, "its trust is not Lambda alone"),
+    ({"FAKE_LISTING": "truncated"}, "did not read as one whole list"),
+    ({"FAKE_LISTING": "garbled"}, "did not read as one"),
+    ({"FAKE_READ_FAIL": "iam list-role-policies"}, "AccessDeniedException"),
+])
+def test_a_role_that_is_not_exactly_this_commands_is_refused_before_it_gets_live_rights(fake, env, said):
+    r, made = live(fake, **env)
+    assert r.returncode != 0 and "is not exactly this command's role" in r.stderr and said in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run"
+    stored = json.loads((fake / "stored.json").read_text())
+    assert sorted(s["Sid"] for s in stored["Statement"]) == ["OwnLog", "ReadOwnItem"]                # the dry run's policy, as it was
+
+
+def test_a_role_that_is_not_whole_after_its_policy_was_put_stops_before_the_code(fake):
+    r, made = live(fake, FAKE_ATTACHED=",AdministratorAccess")
+    assert r.returncode != 0 and "after its policy was put" in r.stderr and "the function's code and configuration were not changed" in r.stderr
+    assert "iam put-role-policy" in names(made) and not {"lambda update-function-code", "lambda update-function-configuration"} & set(names(made))
+    assert mode(fake) == "dry-run"
+
+
+def edit(fake, change):
+    s = state(fake)
+    change(s)
+    (fake / "state.json").write_text(json.dumps(s))
+
+
+PUBLIC = {"Sid": "public", "Effect": "Allow", "Principal": "*", "Action": "lambda:InvokeFunctionUrl",
+          "Resource": f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:testrobin-wake", "Condition": {"StringEquals": {"lambda:FunctionUrlAuthType": "NONE"}}}
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda s: s.update(url="NONE") or s["statements"].update(public=PUBLIC), "is AuthType NONE, not AWS_IAM"),   # a further case
+    (lambda s: s.pop("url"), "the function's URL could not be read, or there is none"),
+    (lambda s: s["statements"].update(public=PUBLIC), "it holds: cloudfront-invoke cloudfront-url public"),
+    (lambda s: s["statements"]["cloudfront-invoke"]["Condition"].pop("Bool"), "it holds: cloudfront-invoke cloudfront-url"),
+    (lambda s: s.pop("statements"), "the function's policy could not be read, or there is none"),
+])
+def test_access_that_is_not_the_distributions_alone_is_refused_before_any_live_change(fake, change, said):
+    assert run(fake).returncode == 0
+    edit(fake, change)
+    before, kept = len(calls(fake)), state(fake).get("statements")
+    r = run(fake, "--live")
+    made = calls(fake)[before:]
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr and "make setup-wake" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run" and state(fake).get("statements") == kept   # nothing repaired, nothing removed
+
+
+@pytest.mark.parametrize("env", [{"FAKE_URL_FAIL": "1"}, {"FAKE_READ_FAIL": "lambda get-policy"}])
+def test_access_that_cannot_be_read_is_refused_before_any_live_change(fake, env):
+    r, made = live(fake, **env)
+    assert r.returncode != 0 and "could not be read" in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run"
+
+
+def test_on_a_live_function_a_failed_access_check_keeps_the_live_setting_and_never_advises_the_dry_run(fake):
+    assert live(fake)[0].returncode == 0
+    edit(fake, lambda s: s["statements"].update(public=PUBLIC))
+    before = len(calls(fake))
+    r = run(fake, "--live")
+    assert r.returncode != 0 and "on a live function" in r.stderr and "the live setting was retained" in r.stderr
+    assert "the dry run's setup" not in r.stderr and unchanged(calls(fake)[before:]) and mode(fake) == "live"
+
+
+def test_after_the_switch_the_access_is_read_again_and_never_repaired(fake):
+    r, made = live(fake)
+    assert r.returncode == 0, r.stderr
+    assert not {"lambda update-function-url-config", "lambda create-function-url-config", "lambda add-permission",
+                "lambda remove-permission"} & set(names(made))
+    assert r.stdout.count("the URL is AuthType AWS_IAM, and the policy is exactly the distribution's two permissions") == 2
+    assert where(made, "lambda get-policy") < where(made, "iam put-role-policy") < where(made, "lambda update-function-configuration") \
+        < where(made, "lambda get-policy", -1)
+
+
+
+
+def test_access_changed_while_the_switch_was_made_is_said_and_the_live_setting_retained(fake):
+    r, made = live(fake, FAKE_GRANT_AT_SWITCH="1")
+    assert r.returncode != 0 and "after the switch the function's access is not this setup's" in r.stderr and "it holds: cloudfront-invoke cloudfront-url late" in r.stderr
+    assert "the live setting was retained" in r.stderr and mode(fake) == "live" and "lambda invoke" not in names(made)
+    assert "late" in state(fake)["statements"] and not {"lambda add-permission", "lambda remove-permission"} & set(names(made))
+
+
+def test_live_with_the_role_gone_is_refused_before_any_change(fake):
+    assert run(fake).returncode == 0
+    edit(fake, lambda s: s.pop("role"))
+    before = len(calls(fake))
+    r = run(fake, "--live")
+    assert r.returncode != 0 and "the role testrobin-wake is gone" in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(calls(fake)[before:]) and mode(fake) == "dry-run"
+
