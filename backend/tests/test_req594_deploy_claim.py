@@ -579,18 +579,24 @@ def test_only_the_state_files_own_failure_is_said_as_the_files_and_the_scripts_c
     assert dc.cancel({"dynamodb": table}, path) == 0 and table.claim() is None
 
 
-@pytest.mark.parametrize("argv, code", [(["cancel", "/nonexistent/claim.json"], 0), ([], 1)])
-def test_the_helper_as_a_process_keeps_its_own_exit_code_when_its_stdout_is_broken(argv, code):
-    """Its stdout's reader is gone: every line goes to stderr, and the interpreter's final flush cannot replace the call's
-    code with 120."""
+@pytest.mark.parametrize("argv, code", [(["cancel", "/nonexistent/claim.json"], 0), ([], 1),
+                                        (["send", "/nonexistent/claim.json", "subnet-0a", "sg-0b"], 2)])
+@pytest.mark.parametrize("broken", ["stdout", "stderr", "both"])
+def test_the_helper_as_a_process_keeps_its_own_exit_code_when_its_output_is_broken(argv, code, broken):
+    """A stream's reader is gone: the words go to the other stream, or nowhere, and the interpreter's final flush of
+    either stream cannot replace the call's code with 120. The send ends PENDING
+    before any AWS call: its STATE does not read."""
     read_end, write_end = os.pipe()
     os.close(read_end)
     try:
-        done = subprocess.run([sys.executable, "-I", str(ROOT / "deploy" / "aws" / "deploy_claim.py"), *argv], stdout=write_end,
-                              stderr=subprocess.PIPE, text=True, timeout=60)
+        done = subprocess.run([sys.executable, "-I", str(ROOT / "deploy" / "aws" / "deploy_claim.py"), *argv],
+                              stdout=write_end if broken in ("stdout", "both") else subprocess.PIPE,
+                              stderr=write_end if broken in ("stderr", "both") else subprocess.PIPE, text=True, timeout=60)
     finally:
         os.close(write_end)
-    assert done.returncode == code and "deploy claim: " in done.stderr, (done.returncode, done.stderr)
+    assert done.returncode == code, (broken, done.returncode, done.stdout, done.stderr)
+    shown = {"stdout": done.stderr, "stderr": done.stdout, "both": "deploy claim: "}[broken]
+    assert "deploy claim: " in shown, (broken, done.stdout, done.stderr)
 
 
 def test_an_acquisition_whose_claim_cannot_be_kept_first_writes_nothing(tmp_path):

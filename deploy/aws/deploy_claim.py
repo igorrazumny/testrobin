@@ -83,9 +83,10 @@ class Stop(Exception):
 
 
 def say(text):
-    """One line of words, best effort: a stream that fails (OSError, or ValueError when it is closed) is never the call's
-    failure. The line goes to stderr instead, or nowhere, and what the call does and how it ends do not change 
-    (a diagnostic that fails after the request was sent must not turn it into a refusal)."""
+    """One line of words, best effort for a broken or closed stream: such a failure (OSError, or ValueError when it is
+    closed) never leaves this function; the line goes to stderr instead, or nowhere, and what the call does and how it
+    ends do not change (a diagnostic that fails after the request was sent must not turn it into a
+    refusal). Any other exception of a stream is not handled here: it takes main's unexpected-error path (PENDING)."""
     for stream in (sys.stdout, sys.stderr):
         try:
             print(f"deploy claim: {text}", file=stream, flush=True)
@@ -798,15 +799,17 @@ def main(argv, given=None):
 
 
 def flushed():
-    """stdout flushed before the exit. When it cannot be (a broken or closed stream), it is pointed at /dev/null, so that
-    the interpreter's own final flush cannot replace the call's exit code with 120."""
-    try:
-        sys.stdout.flush()
-    except (OSError, ValueError):
+    """stdout and stderr flushed before the exit. A stream that cannot be (broken or closed: say() may have left a line
+    in either) is pointed at /dev/null, so that the interpreter's own final flush cannot replace the call's exit code
+    with 120."""
+    for stream in (sys.stdout, sys.stderr):
         try:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            stream.flush()
         except (OSError, ValueError):
-            pass
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+            except (OSError, ValueError):
+                pass
 
 
 if __name__ == "__main__":
