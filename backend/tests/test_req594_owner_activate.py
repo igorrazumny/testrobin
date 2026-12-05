@@ -248,11 +248,95 @@ def test_download_reads_through_the_reviewed_reader_within_its_bound(monkeypatch
         def open(self, request, timeout):
             seen.append((request.full_url, request.get_header("User-agent"), timeout))
             return Answer(self.raw)
-    monkeypatch.setattr(world, "opener", lambda: Reader(b"x" * 10))
+    given = object()                                  # the download verifies with this command's own TLS context (v .20)
+    monkeypatch.setattr(cli, "tls", lambda: given)
+    monkeypatch.setattr(world, "opener", lambda context: Reader(b"x" * 10) if context is given else None)
     assert cli.download("https://a.example/p.zip") == b"x" * 10
     assert seen == [("https://a.example/p.zip", world.USER_AGENT, world.HTTP_TIMEOUT), cli.PACKAGE_BYTES + 1]
-    monkeypatch.setattr(world, "opener", lambda: Reader(b"x" * (cli.PACKAGE_BYTES + 1)))
+    monkeypatch.setattr(world, "opener", lambda context: Reader(b"x" * (cli.PACKAGE_BYTES + 1)) if context is given else None)
     assert cli.download("https://a.example/p.zip") is None
+
+
+# --- the operator's TLS (section 9, v .20: the bootstrap deploy's live run met a Python without any root) ------------
+
+def roots(folder):
+    """A file with one root of its own, and the root's name."""
+    import datetime
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    key, at = ec.generate_private_key(ec.SECP256R1()), datetime.datetime.now(datetime.timezone.utc)
+    who = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test root")])
+    made = (x509.CertificateBuilder().subject_name(who).issuer_name(who).public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(at - datetime.timedelta(minutes=5)).not_valid_after(at + datetime.timedelta(hours=1))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True).sign(key, hashes.SHA256()))
+    path = folder / "roots.pem"
+    path.write_bytes(made.public_bytes(serialization.Encoding.PEM))
+    return path
+
+
+def without_roots(monkeypatch):
+    """Python's default context as the python.org build on macOS makes it before its certificates are installed."""
+    import ssl
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
+
+
+def test_a_python_with_roots_verifies_with_its_own(monkeypatch, tmp_path):
+    import ssl
+    own = roots(tmp_path)
+
+    def made(path):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_verify_locations(cafile=str(path))
+        return context
+    monkeypatch.setattr(ssl, "create_default_context", lambda *a, **k: made(own))
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(tmp_path / "not-there.pem"))     # never read when Python has its own
+    context = cli.tls()
+    assert context.cert_store_stats()["x509_ca"] == 1 and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_a_python_without_roots_verifies_with_the_systems_bundle(monkeypatch, tmp_path):
+    import ssl
+    without_roots(monkeypatch)
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(roots(tmp_path)))
+    context = cli.tls()
+    assert context.cert_store_stats()["x509_ca"] == 1 and context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+@pytest.mark.parametrize("bundle, said", [(None, "gave none (FileNotFoundError)"), (b"", "gave none (SSLError)"),
+                                          (b"no certificate here\n", "gave none (SSLError)")])
+def test_with_neither_python_nor_the_system_holding_a_root_it_refuses(monkeypatch, tmp_path, bundle, said):
+    without_roots(monkeypatch)
+    path = tmp_path / "roots.pem"
+    if bundle is not None:
+        path.write_bytes(bundle)
+    monkeypatch.setattr(cli, "SYSTEM_ROOTS", str(path))
+    with pytest.raises(cli.Refused, match="this machine's Python holds no root certificate") as refused:
+        cli.tls()
+    assert said in str(refused.value)
+
+
+def test_activations_world_reads_the_app_with_this_commands_tls(monkeypatch):
+    world, given, made = cli.load("owner_world"), object(), []
+
+    class Opener:
+        def open(self, request, timeout):
+            return None
+    opener = Opener()
+    monkeypatch.setattr(cli, "tls", lambda: given)
+    monkeypatch.setattr(world, "opener", lambda context=None: made.append(context) or opener)
+    clients = dict.fromkeys(("ecs", "ec2", "dynamodb", "ssm", "route53"))
+    built = cli.activation_world(clients, ACCOUNT, ZONE_ID)
+    assert made == [given] and built.open == opener.open
+
+
+def test_a_refusal_of_the_tls_is_the_gate_readers_refusal(monkeypatch):
+    def refused():
+        raise cli.Refused("this machine's Python holds no root certificate, nor does /etc/ssl/cert.pem")
+    monkeypatch.setattr(cli, "tls", refused)
+    with pytest.raises(cli.Refused, match="holds no root certificate"):
+        cli.activation_world(dict.fromkeys(("ecs", "ec2", "dynamodb", "ssm", "route53")), ACCOUNT, ZONE_ID)
 
 
 # --- part 2: one pass, and the two passes' agreement (section 9: the service, the gate, the journal, the intents) ---

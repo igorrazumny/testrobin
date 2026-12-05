@@ -375,6 +375,7 @@ STATEMENT = f"{FUNCTION}-schedule"     # the one permission make setup-owner giv
 MODULES = ("owner_function.py", "owner_world.py", "owner_store.py", "owner.py", "origin_mover.py")
 PACKAGE_BYTES = 2 * 1024 * 1024        # the archive's bound: five modules of text
 PACKAGE_SECONDS = 20.0                 # the whole download, on this command's own clock
+SYSTEM_ROOTS = "/etc/ssl/cert.pem"    # the operating system's bundle of roots (macOS; most Linux systems)
 
 
 class Refused(Exception):
@@ -453,6 +454,24 @@ def setup_problems(conf, want):
     return wrong
 
 
+def tls():
+    """The TLS context this command verifies the app and the package's location with (section 9, v .20): Python's own
+    default, which verifies against its roots; a Python that holds no root at all (the python.org build on macOS until
+    its certificates are installed) loads the operating system's bundle instead. With neither it refuses: no request is
+    ever sent unverified."""
+    import ssl
+    context = ssl.create_default_context()
+    if context.cert_store_stats()["x509_ca"]:
+        return context
+    try:
+        context.load_verify_locations(cafile=SYSTEM_ROOTS)
+    except (OSError, ssl.SSLError) as failed:
+        raise Refused(f"this machine's Python holds no root certificate and {SYSTEM_ROOTS} gave none ({type(failed).__name__})") from None
+    if not context.cert_store_stats()["x509_ca"]:
+        raise Refused(f"this machine's Python holds no root certificate, nor does {SYSTEM_ROOTS}")
+    return context
+
+
 def download(location):
     """The archive at the code's location over HTTPS (TLS verified, no redirect, no proxy), within PACKAGE_SECONDS on
     this command's clock; None when it is longer than PACKAGE_BYTES. The address is never printed."""
@@ -462,7 +481,7 @@ def download(location):
         raise ValueError("the code's location is not an HTTPS address")
 
     def get():
-        with world.opener().open(urllib.request.Request(location, headers={"User-Agent": world.USER_AGENT}), timeout=world.HTTP_TIMEOUT) as answer:
+        with world.opener(tls()).open(urllib.request.Request(location, headers={"User-Agent": world.USER_AGENT}), timeout=world.HTTP_TIMEOUT) as answer:
             return answer.read(PACKAGE_BYTES + 1)
     raw = world.within(PACKAGE_SECONDS, get)
     return None if len(raw) > PACKAGE_BYTES else raw
@@ -544,7 +563,8 @@ def activation_world(clients, account, zone):
     """The function's own World on the settings this command expects (never the function's own), for reads only."""
     world = load("owner_world")
     cfg = world.config(expected(account, zone)["Environment"]["Variables"])
-    return world.World(clients, cfg, load("owner"), load("origin_mover"), load("owner_store"), lambda: 300.0, 0.0)
+    return world.World(clients, cfg, load("owner"), load("origin_mover"), load("owner_store"), lambda: 300.0, 0.0,
+                       open_=world.opener(tls()).open)
 
 
 def gate_of(answer, task):
