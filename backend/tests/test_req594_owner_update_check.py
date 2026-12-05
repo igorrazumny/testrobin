@@ -1,5 +1,5 @@
 """REQ-594 step 6: the target checks (i) to (iv) of make owner ARGS=--update (deploy/aws/owner_update_check.py, run
-by owner_update.target_checks, each in a process of its own; the adapter's contract, section 15, v .23). The input is
+by owner_update.target_checks, each in a process of its own; the adapter's contract, section 15, v .24). The input is
 what prepare() gives on the update suite's stand-ins; the targets are this checkout's own five modules, and the same
 modules with one planted defect each. No AWS, no network: the checks close it themselves."""
 import importlib.util
@@ -129,3 +129,10 @@ def test_a_handler_that_loads_another_table_fails_i(tmp_path):
                     "        world = owner_world.World(clients, owner_world.config(),")
     problems = up.target_checks(files, prepared(tmp_path))
     assert len(problems) == 1 and problems[0].startswith("(handler)") and "another-lifecycle-table" in problems[0]
+
+
+def test_a_store_that_reads_another_table_fails_iii(tmp_path):
+    files = planted("owner_store.py", "self.ddb.get_item(TableName=self.table, Key=KEY, ConsistentRead=True)",
+                    "self.ddb.get_item(TableName='another-lifecycle-table', Key=KEY, ConsistentRead=True)")
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert any(problem.startswith("(read)") and "another-lifecycle-table" in problem for problem in problems), problems

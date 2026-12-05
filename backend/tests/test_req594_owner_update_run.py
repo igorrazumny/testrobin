@@ -1,5 +1,5 @@
 """REQ-594 step 6: make owner ARGS=--update, its run and its recovery (deploy/aws/owner_update.py; the adapter's
-contract, section 15, v .23). The traces of section 15 on stand-ins for Lambda (a completion gives the function a NEW
+contract, section 15, v .24). The traces of section 15 on stand-ins for Lambda (a completion gives the function a NEW
 RevisionId, as production does), the item, the two clocks and the record. No AWS, no network."""
 import base64
 import copy
@@ -589,11 +589,13 @@ def test_recovery_selects_by_the_item_or_a_name_and_never_guesses(tmp_path):
         (tmp_path / f"{name}.jsonl").write_text(json.dumps(dict(begin, attempt=name)) + "\n" + json.dumps({"kind": "frozen", "attempt": name, "at": 2.0}) + "\n")
     assert world.recover() == 2 and "several update attempts are unfinished" in world.said[-1] and "1" * 32 in world.said[-1]
     assert up.recover(world.cli(), attempt="3" * 32, **world.kwargs()) == 2 and "no record of the update attempt" in world.said[-1]
-    assert up.recover(world.cli(), attempt="nothex", **world.kwargs()) == 2
+    assert up.recover(world.cli(), attempt="nothex", **world.kwargs()) == 2 and "32 hexadecimal characters" in world.said[-1]
     frozen = dict(at_rest(), phase="updating", updating={"from": "awake", "attempt": "9" * 32, "target": "X=", "at": 1.0})
     world.table.items["app"]["owner"] = {"S": json.dumps(frozen, sort_keys=True)}
     assert up.recover(world.cli(), attempt="1" * 32, **world.kwargs()) == 2 and "frozen by the update attempt " + "9" * 32 in world.said[-1]
     assert world.recover() == 2 and "whose record is not on this machine" in world.said[-1]
+    (tmp_path / f"{'9' * 32}.jsonl").write_text(json.dumps(dict(begin, attempt="9" * 32)) + "\n")      # the holder's record is here too
+    assert up.recover(world.cli(), attempt="1" * 32, **world.kwargs()) == 2 and f"frozen by the update attempt {'9' * 32}, not {'1' * 32}" in world.said[-1]
 
 
 def test_a_refused_first_freeze_is_a_terminal_line(tmp_path):
@@ -601,6 +603,9 @@ def test_a_refused_first_freeze_is_a_terminal_line(tmp_path):
     world.table.before = [owner_steps]
     assert world.run() == 1 and world.kinds()[-1] == "freeze-refused"
     assert world.recover() == 1 and "no update attempt is unfinished" in world.said[-1]
+    sent = len(world.table.sent)
+    assert up.recover(world.cli(), attempt=ATTEMPT, **world.kwargs()) == 1 and "NEVER FROZEN" in world.said[-1]      # named: still nothing is sent
+    assert len(world.table.sent) == sent and world.lam.sent == []
 
 
 def test_a_record_of_another_scope_is_not_replayed(tmp_path):
@@ -620,6 +625,37 @@ def test_an_identity_is_a_meaningful_value():
     for revision, sha in ((None, good), ("", good), ("r1", None), ("r1", ""), ("r1", "A" * 44), ("r1", good[:-1] + "x"), ("r1", "not base64 at all"),
                           ("r1", base64.b64encode(bytes(31)).decode()), ("r1", good.rstrip("="))):
         assert not up.meaningful(revision, sha), (revision, sha)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    loose = good[:42] + alphabet[alphabet.index(good[42]) | 1] + "="        # the same 32 bytes, its two unused bits set
+    assert loose != good and base64.b64decode(loose, validate=True) == bytes(range(32))         # Python's decoder ignores them
+    assert not up.meaningful("r1", loose)                                    # not the canonical encoding: no identity
+
+
+def test_section_two_refuses_before_anything_is_sent(tmp_path):
+    """v .24: the function exactly as section 2 sets it up, by owner_cli's own values for this account and zone."""
+    other = dict(ENV, LIFECYCLE_TABLE="another-lifecycle-table")
+    for change, said in ((lambda w: w.lam.conf.update(Handler="owner_function.no_such_handler"), "its Handler is 'owner_function.no_such_handler'"),
+                         (lambda w: w.lam.conf.update(Environment={"Variables": other}), "its environment is not the one"),
+                         (lambda w: setattr(w.lam, "status", "Failed"), "its LastUpdateStatus is 'Failed'")):
+        world = World(tmp_path / said.split()[1])
+        world.folder.mkdir()
+        change(world)
+        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and not list(world.folder.glob("*.jsonl"))
+        assert said in world.said[-1], world.said
+
+
+def test_a_baseline_or_a_completion_without_a_meaningful_identity(tmp_path):
+    """v .24: a baseline without a meaningful RevisionId refuses before anything is sent; a completion answer without
+    one is no evidence: never installed, never released, unresolved at the budget's end with the owner frozen."""
+    for i, revision in enumerate((None, "")):
+        world = World(tmp_path / f"baseline{i}")
+        world.folder.mkdir()
+        world.lam.revision = revision
+        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and "no meaningful value" in world.said[-1]
+    world = World(tmp_path / "completion", Lam(finals=[""]))
+    world.folder.mkdir()
+    assert world.run() == 2 and "installed" not in world.kinds() and world.releases() == []
+    assert world.table.owner()[0]["phase"] == "updating"
 
 
 def test_a_recorded_installed_identity_that_is_no_value_is_not_replayed(tmp_path):
