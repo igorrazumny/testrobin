@@ -255,15 +255,16 @@ def test_owner_cli_routes_the_update_and_its_recovery():
             calls.append(("run", target, given.FUNCTION))
             return 0
 
-        def recover(self, given, clients):
-            calls.append(("recover", given.FUNCTION))
+        def recover(self, given, clients, attempt=None):
+            calls.append(("recover", given.FUNCTION, attempt))
             return 2
     assert cli.main(["--update"], update=Stub()) == 0 and cli.main(["--update", "--target", OLD], update=Stub()) == 0
-    assert cli.main(["--update-recover"], update=Stub()) == 2
-    assert calls == [("run", None, "testrobin-owner"), ("run", OLD, "testrobin-owner"), ("recover", "testrobin-owner")]
-    for wrong in (["--update", OLD], ["--update", "--target"], ["--update-recover", "x"]):
+    assert cli.main(["--update-recover"], update=Stub()) == 2 and cli.main(["--update-recover", "f" * 32], update=Stub()) == 2
+    assert calls == [("run", None, "testrobin-owner"), ("run", OLD, "testrobin-owner"), ("recover", "testrobin-owner", None),
+                     ("recover", "testrobin-owner", "f" * 32)]
+    for wrong in (["--update", OLD], ["--update", "--target"], ["--update-recover", "x", "y"]):
         assert cli.main(wrong, update=Stub()) == 1
-    assert len(calls) == 3
+    assert len(calls) == 4
 
 
 def test_status_shows_a_frozen_owner_with_its_attempt_target_and_since():

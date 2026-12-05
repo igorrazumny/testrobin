@@ -26,9 +26,9 @@ cli = _load("owner_cli_for_update_run", ROOT / "deploy/aws/owner_cli.py")
 mover = cli.load("origin_mover")
 MAIN, OLD, ATTEMPT = "a" * 40, "b" * 40, "f" * 32
 NAME, ADDRESS = "origin.app.testrobin.ai.", "18.222.4.254"
-ENV = {"LIFECYCLE_TABLE": "testrobin-lifecycle", "ECS_SERVICE_ARN": "arn:aws:ecs:us-east-2:123456789012:service/testrobin/testrobin",
-       "APP_URL": "https://app.testrobin.ai", "CONTROL_CREDENTIAL_PARAM": "/testrobin/control", "ORIGIN_ZONE_ID": "Z1", "ORIGIN_NAME": NAME,
-       "HANDOVER_MARK_PARAM": "/testrobin/origin/handed-over"}
+ACCOUNT, ZONE = "123456789012", "Z1"
+WANT = cli.expected(ACCOUNT, ZONE)                       # what section 2 sets up, by owner_cli's own values (v .24)
+ENV = dict(WANT["Environment"]["Variables"])
 
 
 class Git:
@@ -71,9 +71,9 @@ class Lam:
 
     def __init__(self, finals=("r3",), modes=()):
         self.raw, self.sha, self.revision, self.status = BASE_RAW, BASE_SHA, "r1", "Successful"
-        self.conf = {"Timeout": 300, "Runtime": "python3.13", "Architectures": ["arm64"], "Handler": "owner_function.handler", "MemorySize": 256,
-                     "Role": "arn:aws:iam::123456789012:role/testrobin-owner", "Environment": {"Variables": dict(ENV)}, "State": "Active",
-                     "LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}, "SnapStart": {"ApplyOn": "None"}}
+        self.conf = dict({key: value for key, value in WANT.items() if key not in ("Environment", "rule", "LastUpdateStatus")},
+                         Environment={"Variables": dict(ENV)}, LoggingConfig={"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"},
+                         SnapStart={"ApplyOn": "None"})
         self.finals, self.modes, self.sent, self.late, self.polls, self.final = list(finals), list(modes), [], None, 0, None
 
     def get_function(self, **asked):
@@ -124,6 +124,16 @@ class Lam:
 
     def get_function_event_invoke_config(self, **asked):
         return {"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}
+
+
+class Sts:
+    def get_caller_identity(self, **asked):
+        return {"Account": ACCOUNT}
+
+
+class Route53:
+    def list_hosted_zones(self, **asked):
+        return {"HostedZones": [{"Id": f"/hostedzone/{ZONE}", "Name": "testrobin.ai.", "Config": {"PrivateZone": False}}], "IsTruncated": False}
 
 
 class Clock:
@@ -224,7 +234,7 @@ class World:
         return given
 
     def kwargs(self):
-        return dict(clients={"dynamodb": self.table, "lambda": self.lam}, git=Git(), folder=self.folder, now=self.clock.now,
+        return dict(clients={"dynamodb": self.table, "lambda": self.lam, "sts": Sts(), "route53": Route53()}, git=Git(), folder=self.folder, now=self.clock.now,
                     monotonic=self.clock.monotonic, sleep=self.clock.sleep, fetch=self.lam.fetch, invoke=lambda: self.invoked.append(1) or "observed")
 
     def run(self, target=None, crash=None, before=False, checks=None):
@@ -375,7 +385,7 @@ def test_refusals_before_anything_is_sent(tmp_path):
         world = World(tmp_path / said.replace(" ", "_"))
         world.folder.mkdir()
         change(world)
-        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and not list(world.folder.iterdir())
+        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and not list(world.folder.glob("*.jsonl"))      # its lock file stays
         assert said in world.said[-1], world.said
     world = World(tmp_path / "checks")
     world.folder.mkdir()
@@ -464,7 +474,7 @@ def test_an_update_never_seen_complete_stays_frozen_within_its_budget(tmp_path):
     assert "not observed complete" in world.said[-1]
 
 
-def test_recovery_takes_the_newest_attempt(tmp_path):
+def test_recovery_takes_the_freeze_holder_never_a_done_record(tmp_path):
     older = {"kind": "begin", "attempt": "0" * 32, "at": 1.0}
     (tmp_path / ("0" * 32 + ".jsonl")).write_text(json.dumps(older) + "\n" + json.dumps(dict(older, kind="done")) + "\n")
     world = World(tmp_path)
@@ -521,3 +531,103 @@ def test_a_baseline_that_is_not_successful_at_the_install_gets_no_send(tmp_path)
         world.lam.status, world.lam.polls, world.lam.final = "InProgress", 10 ** 6, ("Successful", "r1")
     world.table.before = [another_update_under_way]
     assert world.run() == 2 and world.lam.sent == [] and "neither the baseline nor" in world.said[-1]
+
+
+# --- v .24: one executor per attempt, recovery by the freeze holder, the scope, meaningful identities ------------------
+
+def test_an_attempt_held_by_another_process_is_neither_run_nor_recovered(tmp_path):
+    world = World(tmp_path)
+    held = up.hold(tmp_path, ATTEMPT, world.clock.now)          # another process's lock (another open file description)
+    try:
+        assert world.run() == 1 and world.table.sent == [] and world.lam.sent == [] and "another process holds" in world.said[-1]
+    finally:
+        up.release_hold(held)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    held = up.hold(tmp_path, ATTEMPT, world.clock.now)
+    try:
+        sent = len(world.table.sent)
+        assert world.recover() == 2 and len(world.table.sent) == sent and world.lam.sent == [] and "another process holds" in world.said[-1]
+    finally:
+        up.release_hold(held)
+    assert world.recover() == 0 and world.kinds()[-1] == "done"
+
+
+def test_a_holder_that_changes_between_the_selection_and_the_lock_is_refused(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    taken = up.hold
+
+    def another_freezes_first(folder, attempt, now):          # meanwhile ATTEMPT was released and another attempt froze
+        state = dict(at_rest(), phase="updating", updating={"from": "awake", "attempt": "c" * 32, "target": "X=", "at": 1.0})
+        world.table.items["app"]["owner"] = {"S": json.dumps(state, sort_keys=True)}
+        return taken(folder, attempt, now)
+    monkeypatch.setattr(up, "hold", another_freezes_first)
+    assert world.recover() == 2 and "now frozen by the update attempt " + "c" * 32 in world.said[-1] and world.lam.sent == []
+
+
+def test_the_recovery_of_its_own_install_still_in_progress_waits_for_its_whole_evidence(tmp_path):
+    world = World(tmp_path)
+
+    def dies():
+        raise Crash("the process ends while the update is InProgress")
+    world.clock.hooks.append((1.0, dies))                    # at the completion's first wait
+    with pytest.raises(Crash):
+        world.run()
+    assert world.kinds()[-1] == "install" and world.lam.status == "InProgress"
+    assert world.recover() == 0 and world.lam.sent == ["r1"] and world.kinds()[-1] == "done"      # observed, never sent again
+
+
+def test_recovery_selects_by_the_item_or_a_name_and_never_guesses(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    assert world.recover() == 0
+    begin = {"kind": "begin", "attempt": "1" * 32, "at": 1.0}
+    for name in ("1" * 32, "2" * 32):                         # two unfinished records, the item not frozen
+        (tmp_path / f"{name}.jsonl").write_text(json.dumps(dict(begin, attempt=name)) + "\n" + json.dumps({"kind": "frozen", "attempt": name, "at": 2.0}) + "\n")
+    assert world.recover() == 2 and "several update attempts are unfinished" in world.said[-1] and "1" * 32 in world.said[-1]
+    assert up.recover(world.cli(), attempt="3" * 32, **world.kwargs()) == 2 and "no record of the update attempt" in world.said[-1]
+    assert up.recover(world.cli(), attempt="nothex", **world.kwargs()) == 2
+    frozen = dict(at_rest(), phase="updating", updating={"from": "awake", "attempt": "9" * 32, "target": "X=", "at": 1.0})
+    world.table.items["app"]["owner"] = {"S": json.dumps(frozen, sort_keys=True)}
+    assert up.recover(world.cli(), attempt="1" * 32, **world.kwargs()) == 2 and "frozen by the update attempt " + "9" * 32 in world.said[-1]
+    assert world.recover() == 2 and "whose record is not on this machine" in world.said[-1]
+
+
+def test_a_refused_first_freeze_is_a_terminal_line(tmp_path):
+    world = World(tmp_path)
+    world.table.before = [owner_steps]
+    assert world.run() == 1 and world.kinds()[-1] == "freeze-refused"
+    assert world.recover() == 1 and "no update attempt is unfinished" in world.said[-1]
+
+
+def test_a_record_of_another_scope_is_not_replayed(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    path = tmp_path / f"{ATTEMPT}.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    lines[0]["table"] = "another-lifecycle-table"
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert world.recover() == 2 and world.lam.sent == [] and "another account, function, region or table" in world.said[-1]
+
+
+def test_an_identity_is_a_meaningful_value():
+    good = base64.b64encode(bytes(range(32))).decode()
+    assert up.meaningful("r1", good) and up.meaningful("r1", TARGET_SHA)
+    for revision, sha in ((None, good), ("", good), ("r1", None), ("r1", ""), ("r1", "A" * 44), ("r1", good[:-1] + "x"), ("r1", "not base64 at all"),
+                          ("r1", base64.b64encode(bytes(31)).decode()), ("r1", good.rstrip("="))):
+        assert not up.meaningful(revision, sha), (revision, sha)
+
+
+def test_a_recorded_installed_identity_that_is_no_value_is_not_replayed(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="installed")
+    path = tmp_path / f"{ATTEMPT}.jsonl"
+    lines = [json.loads(line) for line in path.read_text().splitlines()]
+    lines[-1]["revision"] = ""
+    path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+    assert world.recover() == 2 and world.releases() == [] and "no meaningful value" in world.said[-1]

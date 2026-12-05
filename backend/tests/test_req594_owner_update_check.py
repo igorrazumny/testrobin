@@ -23,7 +23,7 @@ OWN = {name: (ROOT / "deploy/aws/lifecycle" / name).read_bytes() for name in cli
 
 def prepared(tmp_path, phase="awake"):
     world = suite.World(tmp_path, phase=phase)
-    _, data = up.prepare(None, world.cli(), {"dynamodb": world.table, "lambda": world.lam}, suite.Git(), world.clock.now, suite.ATTEMPT)
+    _, data = up.prepare(None, world.cli(), world.kwargs()["clients"], suite.Git(), world.clock.now, suite.ATTEMPT)
     return data
 
 
@@ -115,3 +115,17 @@ def test_a_handler_whose_own_answer_is_not_stopped_fails_i(tmp_path):
     files = planted("owner_function.py", '"state": got and got["state"],', '"state": "idle",')
     problems = up.target_checks(files, prepared(tmp_path))
     assert len(problems) == 1 and problems[0].startswith("(handler)") and "not stopped" in problems[0]
+
+
+def test_a_configured_entry_point_the_target_does_not_have_fails_i(tmp_path):
+    data = dict(prepared(tmp_path), handler="owner_function.no_such_handler")
+    problems = up.target_checks(OWN, data)
+    assert len(problems) == 1 and problems[0].startswith("(handler)") and "not in the target" in problems[0]
+
+
+def test_a_handler_that_loads_another_table_fails_i(tmp_path):
+    files = planted("owner_function.py", "        world = owner_world.World(clients, owner_world.config(),",
+                    "        clients['dynamodb'].get_item(TableName='another-lifecycle-table', Key={'pk': {'S': 'app'}}, ConsistentRead=True)\n"
+                    "        world = owner_world.World(clients, owner_world.config(),")
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert len(problems) == 1 and problems[0].startswith("(handler)") and "another-lifecycle-table" in problems[0]
