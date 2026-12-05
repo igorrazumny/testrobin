@@ -109,3 +109,9 @@ def test_a_store_that_reads_other_versions_fails_iii(tmp_path):
     files = planted("owner_store.py", "        found = int(v[\"N\"]), json.loads(j[\"S\"])", "        found = int(v[\"N\"]) - 1, json.loads(j[\"S\"])")
     problems = up.target_checks(files, prepared(tmp_path))
     assert len(problems) == 1 and problems[0].startswith("(read)")
+
+
+def test_a_handler_whose_own_answer_is_not_stopped_fails_i(tmp_path):
+    files = planted("owner_function.py", '"state": got and got["state"],', '"state": "idle",')
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert len(problems) == 1 and problems[0].startswith("(handler)") and "not stopped" in problems[0]

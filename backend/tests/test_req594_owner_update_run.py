@@ -286,6 +286,7 @@ def test_failed_after_a_send_leaves_the_owner_frozen(tmp_path):
     world = World(tmp_path, Lam(modes=["failed"]))
     assert world.run() == 2 and world.kinds()[-1] == "install"
     assert world.table.owner()[0]["phase"] == "updating" and world.releases() == []
+    assert world.clock.mono < up.INSTALL_BUDGET and "'Failed'" in world.said[-1]           # at once, not at the budget's end
 
 
 def test_a_definitive_refusal_of_the_first_send_releases_the_old_code(tmp_path):
@@ -490,3 +491,31 @@ def test_a_lost_freeze_while_the_owner_moved_is_not_sent_again(tmp_path):
     world.table.modes, world.table.before = ["dropped"], [owner_steps]
     assert world.run() == 2 and world.lam.sent == []
     assert len([request for _, request in world.table.sent if ":new" in request["ExpressionAttributeValues"]]) == 1
+
+
+def test_a_completion_that_reads_the_baselines_revision_proves_nothing(tmp_path):
+    world = World(tmp_path, Lam(finals=["r1"]))
+    assert world.run() == 2 and world.kinds()[-1] == "install" and "bound baseline" in world.said[-1]
+
+
+def test_recovery_observes_the_recorded_installed_revision_or_stays_frozen(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="installed")
+    world.lam.revision = "r8"                              # the target's hash, Successful, another revision
+    assert world.recover() == 2 and world.releases() == [] and "not the recorded installed one" in world.said[-1]
+
+
+def test_a_function_that_shows_the_target_before_the_install_is_not_taken_for_this_attempts(tmp_path):
+    world = World(tmp_path)
+
+    def installed_meanwhile(table):
+        world.lam.raw, world.lam.sha, world.lam.revision = TARGET_RAW, TARGET_SHA, "r7"
+    world.table.before = [installed_meanwhile]
+    assert world.run() == 2 and world.lam.sent == [] and world.kinds()[-1] == "frozen"
+
+
+def test_a_baseline_that_is_not_successful_at_the_install_gets_no_send(tmp_path):
+    world = World(tmp_path)
+    world.table.before = [lambda table: setattr(world.lam, "status", "InProgress")]
+    assert world.run() == 2 and world.lam.sent == []
