@@ -273,5 +273,6 @@ def test_status_shows_a_frozen_owner_with_its_attempt_target_and_since():
     assert known and f"updating:    attempt {'f' * 32}, target SHA=, since 60 s ago (frozen from phase awake)" in lines
     assert any(line.startswith("waits for:   the release by the code update") for line in lines)
     assert cli.waiting(dict(frozen, held={"claim": "c", "outcome": "accepted"}))[0].startswith("the release")     # inert: no hand-in first
-    for bad in ({"attempt": "x"}, {"from": "awake", "attempt": "f" * 32, "target": "SHA=", "at": float("inf")}, "updating"):
+    for bad in ({"attempt": "x"}, {"from": "awake", "attempt": "x", "target": "SHA=", "at": 1.0},
+                {"from": "awake", "attempt": "f" * 32, "target": "SHA=", "at": float("inf")}, "updating"):
         assert any(problem.startswith("updating is not") for problem in cli.form_problems(dict(frozen, updating=bad))), bad

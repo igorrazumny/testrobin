@@ -94,7 +94,8 @@ class Lam:
             self.apply(*self.late)
             self.late = None
         mode = self.modes.pop(0) if self.modes else "answered"
-        if mode == "refused":
+        if mode in ("refused", "refused-moved"):
+            self.revision = "r9" if mode == "refused-moved" else self.revision        # another change, made meanwhile
             raise Refusal("ResourceConflictException", 409)
         if RevisionId != self.revision:
             raise Refusal("PreconditionFailedException", 412)
@@ -104,8 +105,12 @@ class Lam:
             self.late = (ZipFile, "Successful")
             raise TimeoutError("read timeout")
         self.apply(ZipFile, "Failed" if mode == "failed" else "Successful")
+        if mode == "stuck":
+            self.polls = 10 ** 6
         if mode == "lost":
             raise TimeoutError("read timeout")
+        if mode == "internal":                          # applied, and the service answers 500: not known, never a refusal
+            raise Refusal("ServiceException", 500)
         return {"RevisionId": self.revision, "CodeSha256": self.sha, "LastUpdateStatus": "InProgress"}
 
     def fetch(self, location):
@@ -424,3 +429,64 @@ def test_recovery_refuses_a_package_that_is_not_the_recorded_one(tmp_path):
     lines[0]["package"] = "another="
     path.write_text("".join(json.dumps(line) + "\n" for line in lines))
     assert world.recover() == 2 and world.lam.sent == [] and "not the recorded one" in world.said[-1]
+
+
+def test_recovery_sends_no_release_again_after_another_change_of_the_function(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="unfreeze")                        # the line written, the release not sent
+    world.lam.revision = "r9"                              # another change of the function since
+    assert world.recover() == 2 and world.releases() == [] and world.table.owner()[0]["phase"] == "updating"
+
+
+def test_a_refusal_while_the_function_moved_keeps_the_owner_frozen(tmp_path):
+    world = World(tmp_path, Lam(modes=["refused-moved"]))
+    assert world.run() == 2 and world.kinds()[-1] == "install-refused" and world.releases() == []
+
+
+def test_recovery_installs_nothing_on_an_item_no_longer_frozen_by_this_attempt(tmp_path):
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    world.table.items["app"]["owner"] = {"S": json.dumps(at_rest(), sort_keys=True)}      # not this attempt's freeze any more
+    assert world.recover() == 2 and world.lam.sent == [] and "not frozen exactly by this attempt" in world.said[-1]
+
+
+def test_an_install_answered_by_a_5xx_is_not_known_and_is_proved_by_evidence(tmp_path):
+    world = World(tmp_path, Lam(modes=["internal"]))
+    assert world.run() == 0 and world.lam.sent == ["r1"] and world.kinds() == WHOLE
+
+
+def test_an_update_never_seen_complete_stays_frozen_within_its_budget(tmp_path):
+    world = World(tmp_path, Lam(modes=["stuck"]))
+    assert world.run() == 2 and world.kinds()[-1] == "install" and world.clock.mono <= up.INSTALL_BUDGET
+    assert "not observed complete" in world.said[-1]
+
+
+def test_recovery_takes_the_newest_attempt(tmp_path):
+    older = {"kind": "begin", "attempt": "0" * 32, "at": 1.0}
+    (tmp_path / ("0" * 32 + ".jsonl")).write_text(json.dumps(older) + "\n" + json.dumps(dict(older, kind="done")) + "\n")
+    world = World(tmp_path)
+    with pytest.raises(Crash):
+        world.run(crash="frozen")
+    assert world.recover() == 0 and world.kinds() == WHOLE
+
+
+def test_an_item_that_is_no_one_activation_after_the_release_is_c(tmp_path):
+    world = World(tmp_path)
+    original = world.table.update_item
+
+    def release_then_another_marker(**request):
+        original(**request)
+        if ":old" in request["ExpressionAttributeValues"]:
+            journal = json.loads(world.table.items["app"]["origin_journal"]["S"])
+            world.table.items["app"]["origin_journal"] = {"S": json.dumps(dict(journal, active={"epoch": "e2", "at": "t"}), sort_keys=True)}
+    world.table.update_item = release_then_another_marker
+    assert world.run() == 2 and world.kinds()[-1] == "unfreeze" and "NOT as one activation" in world.said[-1]
+
+
+def test_a_lost_freeze_while_the_owner_moved_is_not_sent_again(tmp_path):
+    world = World(tmp_path)
+    world.table.modes, world.table.before = ["dropped"], [owner_steps]
+    assert world.run() == 2 and world.lam.sent == []
+    assert len([request for _, request in world.table.sent if ":new" in request["ExpressionAttributeValues"]]) == 1

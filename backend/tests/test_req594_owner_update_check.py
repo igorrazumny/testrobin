@@ -89,3 +89,23 @@ def test_the_network_is_closed_in_a_check(tmp_path):
                     "def step(env, receipt=None):\n    import socket\n    try:\n        socket.create_connection(('example.invalid', 443))\n    except Exception:\n        pass\n    return _step(env, receipt)\n\n\ndef _step(env, receipt=None):\n")
     problems = up.target_checks(files, prepared(tmp_path))
     assert problems and all("the network: create_connection" in problem for problem in problems if not problem.startswith("(read"))
+
+
+def test_a_step_that_answers_anything_but_stopped_on_updating_fails_i_and_ii(tmp_path):
+    files = planted("owner.py", "        phase = state.get(\"phase\")\n",
+                    "        phase = state.get(\"phase\")\n        if phase == \"updating\":\n            return result(\"idle\", \"frozen\", phase)\n")
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert [problem.split(")")[0] for problem in problems] == ["(handler", "(step"]
+
+
+def test_a_step_that_keeps_the_receipt_fails_ii(tmp_path):
+    files = planted("owner.py", "        phase = state.get(\"phase\")\n",
+                    "        phase = state.get(\"phase\")\n        if phase == \"updating\":\n            return result(\"stopped\", \"frozen\", phase)\n")
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert len(problems) == 1 and problems[0].startswith("(step)") and "receipt back" in problems[0]
+
+
+def test_a_store_that_reads_other_versions_fails_iii(tmp_path):
+    files = planted("owner_store.py", "        found = int(v[\"N\"]), json.loads(j[\"S\"])", "        found = int(v[\"N\"]) - 1, json.loads(j[\"S\"])")
+    problems = up.target_checks(files, prepared(tmp_path))
+    assert len(problems) == 1 and problems[0].startswith("(read)")
