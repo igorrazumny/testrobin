@@ -1,0 +1,73 @@
+"""REQ-594 step 6 part 5: the owner's route (the owner's contract section 4b, v .17), on the owner suite's own world
+(backend/tests/test_req594_owner.py, which is near the size a code file may have): the leave, its way up and its
+witness, the back, the retry. deploy/aws/lifecycle/owner.py is loaded as it is."""
+import copy
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+
+
+def load_suite():
+    spec = importlib.util.spec_from_file_location("owner_suite_for_route", HERE / "test_req594_owner.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+suite = load_suite()
+owner, World, run, phase, bare = suite.owner, suite.World, suite.run, suite.phase, suite.bare
+leave, back, return_to_alb = suite.leave, suite.back, suite.return_to_alb
+
+
+def test_the_way_back_asked_of_an_app_that_is_awake_and_unchanged_is_still_proved_and_opened():
+    """A leave and a back are taken from awake too, also when the bound task is still the one that runs: each proves and
+    opens it again (v .17)."""
+    w = World()
+    return_to_alb(w, 3, 3)
+    gates = [c for c in w.calls if c[0] == "gate"]
+    assert phase(w) == "awake" and w.state["back_seen"] == 3 and w.state["route"] == "alb" and w.state["goal"] is None
+    assert [g[1] for g in gates] == ["open", "open"] and gates[0][2] > 1 and not [c for c in w.calls if c[0] == "scale"]
+    calls = len(w.calls)
+    assert run(w)[1]["state"] == "idle" and len(w.calls) == calls      # asked once, done once
+
+
+@pytest.mark.parametrize("task, desired", [(True, 0), (True, 2), (False, 2)])
+def test_the_way_back_stops_like_every_task_phase_when_the_service_wants_another_count(task, desired):
+    """The desired count belongs to the way up's checks too: with a task there the service must want one, and a task
+    is started only when none is there and none is wanted. v .17: the leave is latched at once (2b, before the service
+    is read); after that nothing is written or sent while the count is another."""
+    w = World()
+    if not task:
+        w.task = None
+    leave(w, 3)
+    w.desired = desired
+    owner.step(w)
+    assert w.state["route"] == "leaving" and w.calls == []
+    before = copy.deepcopy(w.state)
+    for _ in range(3):
+        got = owner.step(w)
+        assert got["state"] == "stopped" and "somebody else changed it" in got["text"] and w.state == before and w.calls == []
+    w.desired = 1 if task else 0
+    run(w)
+    assert phase(w) == "awake" and w.state["left"]["seq"] == 3 and not w.app["closed"]
+
+
+def test_the_way_backs_goal_keeps_its_beginning_when_it_is_taken_up_again():
+    """v .17: a leave's goal keeps the latch's time (leaving.since) across starts that were never launched."""
+    w = World()
+    w.want["sleep"] = 5
+    run(w)
+    assert phase(w) == "waiting"
+    leave(w, 1)
+    w.task, w.desired, w.scale_mode = None, 0, ["unsent", "unsent"]
+    run(w)
+    first = w.state["goal"]["since"]
+    assert bare(w.state["goal"]) == {"kind": "leave", "seq": 1} and first == w.clock == w.state["leaving"]["since"] and phase(w) == "waiting"
+    w.clock += 40
+    run(w)                                               # taken up again by its goal; the start is never launched a second time
+    assert w.state["goal"]["since"] == first and ("scale", 1) not in w.calls
+    run(w)
+    assert phase(w) == "awake" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
