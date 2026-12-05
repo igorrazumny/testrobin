@@ -195,11 +195,17 @@ else:
 
 _DOCKER = r'''#!/usr/bin/env python3
 import json, os, sys
-with open(os.path.join(os.environ["FAKE_DIR"], "calls.jsonl"), "a") as f: f.write(json.dumps(["docker"] + sys.argv[1:]) + "\n")
+D = os.environ["FAKE_DIR"]
+with open(os.path.join(D, "calls.jsonl"), "a") as f: f.write(json.dumps(["docker"] + sys.argv[1:]) + "\n")
+if sys.argv[1:2] == ["push"]:                    # REQ-594 b2.4: a push says the digest of what it pushed
+    tag = sys.argv[2].rsplit(":", 1)[1]
+    open(os.path.join(D, "pushed.txt"), "a").write(tag + "\n")
+    print(tag + ": digest: sha256:" + "5a" * 32 + " size: 1")
 '''
 
 CHANGES = {"docker", "ecs register-task-definition", "ecs update-service", "ecs create-service", "logs create-log-group",
-           "ecs create-cluster", "ecs put-cluster-capacity-providers", "ecr get-login-password"}
+           "ecs create-cluster", "ecs put-cluster-capacity-providers", "ecr get-login-password",
+           "claim acquire", "claim record", "claim send"}      # REQ-594 b2.4: the claim and the one update through it
 
 
 @pytest.fixture
@@ -248,7 +254,7 @@ def test_a_positive_fresh_record_goes_on_and_says_the_look_is_no_lock(world):
     assert r.returncode == 0, r.stderr
     assert "shows one task, its quiescence answered, no admission held" in r.stdout
     assert "the look is not a lock" in r.stdout
-    assert names(world).count("lambda invoke") == 1 and "ecs update-service" in names(world)
+    assert names(world).count("lambda invoke") == 1 and "claim send" in names(world)
 
 
 def test_work_refuses_before_anything_changes_even_with_build(world):
@@ -306,9 +312,10 @@ def test_make_deploy_app_is_the_only_way_the_makefile_deploys_and_it_runs_the_sc
     assert lines == ["bash deploy/aws/deploy-fargate.sh $(ARGS)"]
     script = DEPLOY.read_text()
     guard_at = script.index('"${GUARD[@]}" || exit 1')
-    for change in ('docker build', 'docker push', 'aws logs create-log-group', 'aws ecs create-cluster',
-                   'aws ecs register-task-definition', 'aws ecs update-service', 'aws ecs create-service'):
+    for change in ('"${CLAIM[@]}" acquire', 'docker build', 'docker push', 'aws logs create-log-group', 'aws ecs create-cluster',
+                   'aws ecs register-task-definition', '"${CLAIM[@]}" send'):
         assert guard_at < script.index(change), change
+    assert "aws ecs update-service" not in script and "aws ecs create-service" not in script      # REQ-594 b2.4
     assert re.search(r"--end-runs\) END_RUNS=1 ;;", script)
 
 
@@ -401,7 +408,7 @@ def test_without_python3_the_deploy_stops_before_anything_changes(world, tmp_pat
     (world / "guard.json").write_text(json.dumps(state))
     r = run(world, DEPLOY, "--build", ssm=BASE, PATH=f"{world / 'bin'}:{tools}")
     assert r.returncode == 1 and "python3 is needed for the deploy guard" in r.stderr, r.stderr
-    assert changed(world) == [] and "pre-flight OK" in r.stdout
+    assert changed(world) == [] and "pre-flight OK" not in r.stdout      # since b2.4 the pre-flight reads the TLS pair's metadata with python3
 
 
 def test_the_script_runs_the_last_guard_so_its_own_failure_refuses_before_anything_changes(world):

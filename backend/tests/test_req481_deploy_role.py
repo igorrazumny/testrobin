@@ -12,7 +12,7 @@ from backend.tests.test_req597_deploy_keys import BASE, DEPLOY, calls, fake, run
 ROLE = "arn:aws:iam::123456789012:role/testrobin-task-role"
 BUCKET = "testrobin-evidence-123456789012"
 CHANGES = {"ecs register-task-definition", "ecs update-service", "ecs create-service", "ecs create-cluster",
-           "logs create-log-group", "ecr get-login-password"}
+           "logs create-log-group", "ecr get-login-password", "claim acquire", "claim record", "claim send"}
 
 
 def deploy(fake, **env):

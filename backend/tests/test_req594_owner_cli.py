@@ -460,3 +460,18 @@ def test_an_attempts_record_that_does_not_decode_is_said_unreadable_untouched_an
     assert cli.status(readers_for(typed()), journal=lambda: ["journal: as make origin shows it"]) == 1
     out = capsys.readouterr().out
     assert "activation attempts: UNREADABLE (UnicodeDecodeError)\njournal: as make origin shows it" in out and record.read_bytes() == before
+
+
+HANDED_ONLY = {"handover": {"id": "a" * 32}}      # a journal the operator's command owns: no active marker
+
+
+def test_status_shows_a_bootstrap_deploys_claim_from_the_same_answer_or_says_it_unreadable(capsys, record):
+    """b2.4 (the adapter's contract, section 9, v .17): --status shows the claim, its phase, time, target and outcome."""
+    held = {"at": "2026-12-05T02:00:00Z", "attempt": None, "id": "c" * 32, "outcome": None, "phase": "claimed", "target": None}
+    assert cli.status(readers_for(dict(typed(journal=HANDED_ONLY), deploy_claim={"S": json.dumps(held, sort_keys=True)})), journal=lambda: []) == 0
+    assert "deploy claim: claimed, id " + "c" * 32 + ", acquired 2026-12-05T02:00:00Z" in capsys.readouterr().out
+    assert cli.status(readers_for(typed(journal=HANDED_ONLY)), journal=lambda: []) == 0 and "deploy claim: none" in capsys.readouterr().out
+    assert cli.status(readers_for(dict(typed(journal=HANDED_ONLY), deploy_claim={"S": "{"})), journal=lambda: []) == 1
+    assert "deploy claim: UNREADABLE (the deploy's claim on the item is not JSON)" in capsys.readouterr().out
+    assert cli.status(readers_for(None, app_error="ProvisionedThroughputExceededException"), journal=lambda: []) == 1
+    assert "deploy claim: UNREADABLE (the item could not be read)" in capsys.readouterr().out

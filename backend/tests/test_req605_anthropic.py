@@ -13,7 +13,7 @@ from unittest import mock
 import pytest
 
 from backend import execution_config, inference_provider as ip
-from backend.tests.test_req597_deploy_keys import AGENTS, BASE, DEPLOY, fake, run, task_secrets  # noqa: F401
+from backend.tests.test_req597_deploy_keys import AGENTS, BASE, REQUIRED_NOW, DEPLOY, fake, run, task_secrets  # noqa: F401
 
 KEYS = ("AGENT_PROVIDER", "AGENT_MODEL", "COMPILE_PROVIDER", "COMPILE_MODEL", "AGENT_REASONING_EFFORT",
         "COMPILE_REASONING_EFFORT", "OPENAI_API_KEY", "ANTHROPIC_API_KEY")
@@ -93,7 +93,7 @@ def _env(fake):
 
 
 def test_TC05_a_deploy_with_the_agent_on_claude_gives_the_task_anthropics_key_and_the_model(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"],
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"],
             AGENT_PROVIDER="anthropic", AGENT_MODEL="claude-opus-5-5")
     assert r.returncode == 0, r.stderr
     assert "ANTHROPIC_API_KEY" in task_secrets(fake) and "OPENAI_API_KEY" in task_secrets(fake)
@@ -104,7 +104,7 @@ def test_TC05_a_deploy_with_the_agent_on_claude_gives_the_task_anthropics_key_an
 
 
 def test_TC06_a_deploy_with_the_compiler_on_claude(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"],
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"],
             COMPILE_PROVIDER="anthropic", COMPILE_MODEL="claude-sonnet-5-5")
     assert r.returncode == 0, r.stderr
     env = {e["name"]: e["value"] for e in _env(fake)}
@@ -114,7 +114,7 @@ def test_TC06_a_deploy_with_the_compiler_on_claude(fake):
 
 
 def test_TC06b_agent_and_compiler_both_on_claude_carry_the_key_once(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"], AGENT_PROVIDER="anthropic",
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"], AGENT_PROVIDER="anthropic",
             AGENT_MODEL="claude-opus-5-5", COMPILE_PROVIDER="anthropic", COMPILE_MODEL="claude-opus-5-5")
     assert r.returncode == 0, r.stderr
     assert task_secrets(fake).count("ANTHROPIC_API_KEY") == 1
@@ -127,21 +127,21 @@ def test_TC06b_agent_and_compiler_both_on_claude_carry_the_key_once(fake):
     ({"COMPILE_PROVIDER": "claud", "COMPILE_MODEL": "x"}, "not a provider TestRobin knows"),
 ])
 def test_TC07_a_misconfigured_deploy_stops_before_registering_anything(fake, env, needle):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"], **env)
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"], **env)
     assert r.returncode != 0 and needle in r.stderr
     assert not (fake / "taskdef.json").exists()
 
 
 def test_TC07b_claude_chosen_but_its_key_not_in_ssm_stops_the_deploy(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS, AGENT_PROVIDER="anthropic", AGENT_MODEL="claude-opus-5-5")
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS, AGENT_PROVIDER="anthropic", AGENT_MODEL="claude-opus-5-5")
     assert r.returncode != 0 and "ANTHROPIC_API_KEY" in (r.stderr + r.stdout)
     assert not (fake / "taskdef.json").exists()
 
 
 def test_TC08_without_the_choice_the_task_is_as_today(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"])
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ANTHROPIC_API_KEY"])
     assert r.returncode == 0, r.stderr
     env = {e["name"]: e["value"] for e in _env(fake)}
     assert env["AGENT_PROVIDER"] == "openai" and env["AGENT_MODEL"] == "gpt-5.4"
     assert "COMPILE_PROVIDER" not in env and "COMPILE_MODEL" not in env
-    assert task_secrets(fake) == BASE + AGENTS
+    assert task_secrets(fake) == BASE + REQUIRED_NOW + AGENTS      # REQ-594 b2.4: the credential and the pair, required

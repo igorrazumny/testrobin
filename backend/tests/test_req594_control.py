@@ -296,14 +296,14 @@ def test_every_automatic_poll_of_the_dashboard_marks_itself_as_background():
 
 # --- the deploy ---------------------------------------------------------------------------------------------
 
-def test_the_deploy_gives_the_controllers_credential_only_when_it_exists(fake):
-    r = run(fake, DEPLOY, ssm=BASE + AGENTS)
-    assert r.returncode == 0, r.stderr
-    assert "control: off" in r.stdout and "CONTROL_SECRET" not in task_secrets(fake)
-    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["CONTROL_SECRET"])
+def test_the_deploy_requires_the_controllers_credential_and_gives_it(fake):
+    """REQ-594 b2.4 (the adapter's contract, section 9, v .17): the credential is required; without it nothing changes."""
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["ORIGIN_TLS_PAIR"], required=False)
+    assert r.returncode == 1 and "SSM /testrobin/CONTROL_SECRET" in r.stderr and not (fake / "taskdef.json").exists()
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS + ["CONTROL_SECRET", "ORIGIN_TLS_PAIR"])
     assert r.returncode == 0, r.stderr
     assert "control: on" in r.stdout
-    expected = BASE + ["CONTROL_SECRET"] + AGENTS  # the agents' settings stay last
+    expected = BASE + ["CONTROL_SECRET", "ORIGIN_TLS_PAIR"] + AGENTS  # the agents' settings stay last
     assert task_secrets(fake) == expected
 
 

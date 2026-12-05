@@ -13,11 +13,11 @@ import subprocess
 
 import pytest
 
-from backend.tests.test_req597_deploy_keys import BASE, DEPLOY, calls, fake, run  # noqa: F401  (fake is a fixture)
+from backend.tests.test_req597_deploy_keys import BASE, DEPLOY, IMAGE_DIGEST, calls, fake, run  # noqa: F401  (fake is a fixture)
 
 CLUSTER = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/"
-DIGEST = "sha256:" + "c" * 64
-SERVICE = {"ecs update-service", "ecs create-service"}
+DIGEST = IMAGE_DIGEST                     # REQ-594 b2.4: the image is named by this digest; no tag is looked up
+SERVICE = {"claim send", "ecs update-service", "ecs create-service"}       # since b2.4 the one update is the claim's
 
 
 def arn(n):
@@ -44,6 +44,14 @@ def notes(fake):
     return [k for k in everything(fake) if k.startswith("/testrobin/cutover/snapshots/")]
 
 
+PROOF_TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "ab" * 16      # the TLS proof's task (required since b2.4)
+
+
+def cutovers(fake):
+    """The calls of the cutover's record: the TLS pair's proof lists and describes its own task, by family."""
+    return [c for c in calls(fake) if "--family" not in c and PROOF_TASK not in c]
+
+
 def order(fake):
     return [" ".join(c[:2]) for c in calls(fake)]
 
@@ -61,7 +69,7 @@ def test_a_finished_cutover_writes_nothing_down(fake):
     r = deploy(fake, tasks=MIXED)                      # the stand-in's default: the marker exists
     assert r.returncode == 0, r.stdout + r.stderr
     assert "cutover: finished (/testrobin/cutover/finished); no task is written down" in r.stdout
-    assert params(fake) == {} and "ecs list-tasks" not in order(fake) and "make end-legacy-runs" not in r.stdout
+    assert params(fake) == {} and not [c for c in cutovers(fake) if c[:2] == ["ecs", "list-tasks"]] and "make end-legacy-runs" not in r.stdout
 
 
 def test_every_task_not_positively_stopped_is_written_down_before_the_service_changes(fake):
@@ -74,9 +82,9 @@ def test_every_task_not_positively_stopped_is_written_down_before_the_service_ch
     seen = order(fake)
     writes = [i for i, c in enumerate(calls(fake)) if c[:2] == ["ssm", "put-parameter"] and "/old-tasks/" in c[c.index("--name") + 1]]
     note = next(i for i, c in enumerate(calls(fake)) if c[:2] == ["ssm", "put-parameter"] and "/snapshots/" in c[c.index("--name") + 1])
-    assert max(writes) < seen.index("ssm get-parameters-by-path") < note < seen.index("ecs update-service")
+    assert max(writes) < seen.index("ssm get-parameters-by-path") < note < seen.index("claim send")
     assert len(notes(fake)) == 1 and everything(fake)[notes(fake)[0]]["create_only"] is True
-    listed = [c[c.index("--desired-status") + 1] for c in calls(fake) if c[:2] == ["ecs", "list-tasks"]]
+    listed = [c[c.index("--desired-status") + 1] for c in cutovers(fake) if c[:2] == ["ecs", "list-tasks"]]
     assert listed == ["RUNNING", "STOPPED"]            # both: a task told to stop is not in the default listing
     assert f"make end-legacy-runs ARGS={DIGEST}" in r.stdout and "is not finished" in r.stdout
 
@@ -95,9 +103,9 @@ def test_a_second_deploy_adds_and_never_replaces(fake):
     assert all("--no-overwrite" in c and "--overwrite" not in c for c in calls(fake) if c[:2] == ["ssm", "put-parameter"])
 
 
-def test_without_a_readable_digest_the_note_says_where_to_read_it(fake):
-    r = deploy(fake, tasks=MIXED, FAKE_CUTOVER="open")          # the stand-in's digest read answers None
-    assert r.returncode == 0 and "make end-legacy-runs ARGS=<the digest>" in r.stdout and "sha256:" not in r.stdout
+def test_the_note_always_names_the_digest_the_service_runs(fake):
+    r = deploy(fake, tasks=MIXED, FAKE_CUTOVER="open")          # REQ-594 b2.4: the digest is known on every path
+    assert r.returncode == 0 and f"make end-legacy-runs ARGS={DIGEST}" in r.stdout and "<the digest>" not in r.stdout
 
 
 @pytest.mark.parametrize("tasks, said", [
@@ -199,7 +207,7 @@ def test_more_tasks_than_one_description_takes_are_asked_in_parts_and_all_writte
     many.update({arn(n): ["STOPPED", "STOPPED"] for n in range(131, 141)})
     r = deploy(fake, tasks=many, FAKE_CUTOVER="open")
     assert r.returncode == 0, r.stdout + r.stderr
-    asked = [len(c[c.index("--tasks") + 1:c.index("--region")]) for c in calls(fake) if c[:2] == ["ecs", "describe-tasks"]]
+    asked = [len(c[c.index("--tasks") + 1:c.index("--region")]) for c in cutovers(fake) if c[:2] == ["ecs", "describe-tasks"]]
     assert asked == [100, 40] and len(params(fake)) == 130 and "130 task(s) not stopped" in r.stdout
 
 
@@ -242,6 +250,7 @@ case "$*" in *"rev-parse --short=7"*) echo abcdef0 ;; *rev-parse*) echo {"ab" * 
 [ "$1" = login ] && cat >/dev/null
 echo "$*" >> "{fake}/docker.txt"
 case "$*" in {fail or "never-matches"}) exit 1 ;; esac
+if [ "$1" = push ]; then tag="${{2##*:}}"; echo "$tag" >> "{fake}/pushed.txt"; echo "$tag: digest: {DIGEST} size: 1"; fi
 ''')
     for name in ("git", "docker"):
         (fake / "bin" / name).chmod(0o755)
