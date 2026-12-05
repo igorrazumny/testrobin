@@ -521,7 +521,9 @@ def test_the_gate_readers_own_reads_and_its_get_are_each_admitted_by_the_budget(
         seen.append(("GET", clock[0]))
         assert (request.full_url, request.get_method()) == ("https://app.testrobin.ai/_control/quiescence", "GET")
         return Answer(json.dumps(GATE_BODY).encode())
-    monkeypatch.setattr(dc.cli().load("owner_world"), "opener", lambda: types.SimpleNamespace(open=open_))
+    given = object()                                  # the reader verifies with the operator's own TLS context (v .20)
+    monkeypatch.setattr(dc.cli(), "tls", lambda: given)
+    monkeypatch.setattr(dc.cli().load("owner_world"), "opener", lambda context: types.SimpleNamespace(open=open_) if context is given else None)
     table = Table(with_claim(claim("sent")))
     clients = {"dynamodb": table, "ecs": Ecs(), "ec2": None,
                "sts": reader(clock, seen, "get_caller_identity", "account", {"Account": "123456789012"}, slow == "account"),
