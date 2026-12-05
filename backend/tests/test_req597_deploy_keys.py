@@ -169,8 +169,9 @@ elif cmd in ("ecr describe-repositories", "ecr describe-images", "logs create-lo
              "ecs update-service"): pass
 elif cmd == "ssm get-parameter":
     if arg("--name").split("/")[-1] not in ssm: sys.exit(254)
-elif cmd == "ssm get-parameters":
-    print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm))
+elif cmd == "ssm get-parameters":   # FAKE_GONE: names the pre-flight found that are gone by this later read (b2.4)
+    gone = os.environ.get("FAKE_GONE", "").split(",")
+    print("\t".join(n for n in args_after("--names") if n.split("/")[-1] in ssm and n.split("/")[-1] not in gone))
 elif cmd == "ecs describe-clusters": print("FARGATE\tFARGATE_SPOT")
 elif cmd == "iam get-role" and arg("--role-name") == "testrobin-task-role":
     # REQ-481: the app's own role. FAKE_TASK_ROLE: unset or "yes" = it exists, as in the account since 2026-11-16;

@@ -56,6 +56,12 @@ def test_the_controllers_credential_and_the_tls_pair_are_required_before_the_cla
     assert r.returncode == 1 and f"SSM /testrobin/{missing}" in r.stderr and claims(fake) == []
 
 
+def test_a_credential_gone_after_the_pre_flight_is_refused_before_the_registration_and_the_claim_cancelled(fake):
+    r = deploy(fake, FAKE_GONE="CONTROL_SECRET")
+    assert r.returncode == 1 and "SSM holds no /testrobin/CONTROL_SECRET: the controller's credential is required" in r.stderr
+    assert "ecs register-task-definition" not in names(fake) and claims(fake)[-1][0] == "cancel" and "claim send" not in names(fake)
+
+
 # --- the reused image's provenance -----------------------------------------------------------------------------------------
 
 def test_a_reused_image_is_the_named_digest_shown_with_this_commits_clean_tag(fake):
