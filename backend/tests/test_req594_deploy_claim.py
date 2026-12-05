@@ -411,6 +411,16 @@ def test_a_record_whose_claim_was_cancelled_meanwhile_is_refused(tmp_path):
     assert stop.value.code == 1 and "deploy" not in table.item
 
 
+def test_a_record_whose_read_back_shows_another_deploy_record_is_refused(tmp_path):
+    """Its read-back must show both: this run's recorded claim AND the exact deploy's record it wrote."""
+    table = Table(with_claim(claim()))
+    other = text({"at": "2026-12-05T02:01:00Z", "definition": DEFN, "image": IMAGE.replace("a" * 64, "f" * 64)})
+    table.before_read = lambda: table.item.__setitem__("deploy", {"S": other})
+    with pytest.raises(dc.Stop, match="does not show this run's recorded claim with its record") as stop:
+        record(table, tmp_path)
+    assert stop.value.code == 1 and table.claim() == claim("recorded")
+
+
 # --- the run's own cancel ---------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("phase", ["claimed", "recorded"])
