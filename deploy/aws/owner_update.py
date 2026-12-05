@@ -258,6 +258,18 @@ def identity(answer):
     return conf.get("RevisionId"), conf.get("CodeSha256"), conf.get("LastUpdateStatus")
 
 
+def meaningful(revision, sha):
+    """Whether an identity is a meaningful value (v .24): a RevisionId of non-empty text, and a CodeSha256 that
+    decodes strictly from base64 to exactly 32 bytes in its canonical encoding."""
+    if not (isinstance(revision, str) and revision and isinstance(sha, str)):
+        return False
+    try:
+        raw = base64.b64decode(sha, validate=True)
+    except ValueError:
+        return False
+    return len(raw) == 32 and base64.b64encode(raw).decode() == sha
+
+
 def modules_problem(raw, code_sha, files):
     """Why the downloaded package is not exactly the target's five modules; None when it is: verified against the hash
     of the SAME answer, then read entry by entry against the target's bytes, never extracted or executed."""
@@ -307,6 +319,48 @@ def barrier(observed_at, monotonic, sleep, seconds=BARRIER_SECONDS):
         if left <= 0:
             return
         sleep(min(left, 30.0))
+
+
+# --- one executor per attempt (v .24), and the records on this machine --------------------------------------
+
+TERMINAL = ("begin", "done", "unfrozen-old", "freeze-refused")      # a record whose last line is one of these is finished
+
+
+class Busy(Exception):
+    """Another process holds the attempt's lock: nothing was sent and nothing written."""
+
+
+def hold(folder, attempt, now):
+    """Take the attempt's exclusive kernel lock and keep it: the open descriptor, which the caller closes at its end
+    (and the kernel on any exit). The file is created once and never removed, recreated or truncated BEFORE the lock
+    is taken; the holder's pid and time are written after it, as advice only. Busy when another process holds it."""
+    import fcntl
+    import os
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(folder / f"{attempt}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        said = os.pread(fd, 200, 0).decode(errors="replace").strip()
+        os.close(fd)
+        raise Busy(f"another process holds the update attempt {attempt} ({said or 'it has not said who it is'})") from None
+    os.ftruncate(fd, 0)
+    os.pwrite(fd, f"pid {os.getpid()} since {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now()))}\n".encode(), 0)
+    return fd
+
+
+def release_hold(fd):
+    import os
+    if fd is not None:
+        os.close(fd)
+
+
+def records(folder=None):
+    """{attempt: its whole lines} of every record on this machine (a cut last line is no line)."""
+    found = {}
+    for path in sorted((folder or RECORDS).glob("*.jsonl")):
+        found[path.stem] = Record.read(path)
+    return found
 
 
 # --- the target checks (C): each in a process of its own ----------------------------------------------------------------
@@ -375,7 +429,21 @@ def updaters(region):
     import boto3
     from botocore.config import Config
     once = Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=60)
-    return {name: boto3.client(name, region_name=region, config=once) for name in ("dynamodb", "lambda")}
+    return {name: boto3.client(name, region_name=region, config=once) for name in ("dynamodb", "lambda", "sts", "route53")}
+
+
+def section_two(cli, clients, conf, run):
+    """(the account, every way the function is not exactly what section 2 sets up for this account and its one public
+    zone; v .24), compared with owner_cli's own values, never with values taken from the configuration. A run
+    needs State Active and LastUpdateStatus Successful; a recovery leaves LastUpdateStatus to its attempt's phase."""
+    try:
+        account, zone = cli.identity(clients)
+    except cli.Refused as refused:
+        raise Refused(str(refused)) from None
+    want = cli.expected(account, zone)
+    if not run:
+        want = {key: value for key, value in want.items() if key != "LastUpdateStatus"}
+    return account, cli.setup_problems(conf, want)
 
 
 def prepare(target, cli, clients, git, now, attempt=None):
@@ -389,9 +457,11 @@ def prepare(target, cli, clients, git, now, attempt=None):
     except Exception as failed:  # noqa: BLE001 - not read: nothing is concluded and nothing is sent
         raise Refused(f"the function's configuration could not be read ({error_of(failed)[0]})") from None
     conf = before.get("Configuration") or {}
-    revision, current, status = identity(before)
-    if status != "Successful" or conf.get("State") != "Active":
-        wrong.append(f"the function reads {conf.get('State')!r} with its last update {status!r}, not Active and Successful")
+    revision, current, _ = identity(before)
+    if not meaningful(revision, current):                 # before any other read (v .24)
+        raise Refused("the function's RevisionId or CodeSha256 is no meaningful value: there is no identity to bind the install to")
+    account, problems = section_two(cli, clients, conf, run=True)
+    wrong += problems
     if current == sha:
         wrong.append("the function already runs this package")
     if wrong:
@@ -431,9 +501,9 @@ def prepare(target, cli, clients, git, now, attempt=None):
     def at(owner, step):
         return dict(item, owner={"S": owner}, owner_version={"N": str(read[1] + step)}, origin_version={"N": str(read[3] + step)})
     data = {"frozen_item": at(frozen, 1), "restored_item": at(read[0], 2), "state": state, "journal": journal, "versions": [version, jversion],
-            "intent_item": intent, "environment": env, "table": cli.TABLE,
+            "intent_item": intent, "environment": env, "table": cli.TABLE, "handler": conf.get("Handler"),
             "receipt": {"op": attempt, "kind": "scale", "outcome": "accepted", "detail": "the update's target check; nothing was sent"}}
-    facts = {"attempt": attempt, "commit": commit, "sha": sha, "raw": raw, "files": files, "baseline": (revision, current),
+    facts = {"attempt": attempt, "commit": commit, "sha": sha, "raw": raw, "files": files, "baseline": (revision, current), "account": account,
              "config": {field: conf.get(field) for field in MODEL_FIELDS}, "read": read, "frozen": frozen}
     return facts, data
 
@@ -459,6 +529,7 @@ class Attempt:
         self.commit, self.sha, self.raw, self.files = facts["commit"], facts["sha"], facts["raw"], facts["files"]
         self.baseline, self.config, self.read, self.frozen = facts["baseline"], facts["config"], facts["read"], facts["frozen"]
         self.installed, self.t_c = facts.get("installed"), None            # the observed completion's (RevisionId, CodeSha256); T_c
+        self.found_install = facts.get("found_install", False)              # an `install` line was there when this executor took the attempt
         self.epoch = json.loads(self.read[0]).get("epoch")
         store = cli.load("owner_store")
         self.key, self.code_of, self.conflict = store.KEY, store.code_of, store.CONFLICT
@@ -565,8 +636,8 @@ class Attempt:
             if self.monotonic() >= end:
                 return "unresolved", f"the update was not observed complete within {INSTALL_BUDGET:g} s"
             got = self.function()
-            if got is not None:
-                revision, sha, status = identity(got)
+            revision, sha, status = identity(got) if got is not None else (None, None, None)
+            if got is not None and meaningful(revision, sha):    # an answer without a meaningful identity is no evidence (v .24)
                 if sha != self.sha:
                     return "unresolved", "the function does not name this attempt's target"
                 if status == "Successful":
@@ -594,6 +665,8 @@ class Attempt:
         if got is None:
             return "the function could not be read"
         revision, sha, status = identity(got)
+        if not meaningful(revision, sha) or not meaningful(*want):
+            return "an identity is no meaningful value: nothing is released on it"
         if (revision, sha, status) != (want[0], want[1], "Successful"):
             return f"the function reads revision {revision} with {sha} ({status}), not {want[0]} with {want[1]}: another change intervened"
         return None
@@ -636,7 +709,7 @@ class Attempt:
         if last not in ("frozen", "install", "installed", "unfreeze"):
             return self.stop(f"the record's last line {last!r} fits no row; nothing was sent")
         if last in ("frozen", "install"):
-            outcome, why = self.install(sent=last == "install")
+            outcome, why = self.install(sent=self.found_install)      # the history as found under the lock (v .24)
             if outcome == "refused":
                 self.line("install-refused", code=why)
                 return self.old_code("install-refused")
@@ -720,7 +793,22 @@ def check_invoke(cli):
 def run(target, cli, clients=None, git=git, folder=None, now=time.time, monotonic=time.monotonic, sleep=time.sleep,
         fetch=None, checks=None, invoke=None, attempt=None):
     """make owner ARGS="--update [--target COMMIT]" (section 15). 0: installed and released; 1: no update (refused with
-    nothing sent, never frozen, or the old-code path); 2: unresolved (make owner ARGS=--update-recover)."""
+    nothing sent, never frozen, or the old-code path); 2: unresolved (make owner ARGS=--update-recover). The attempt's
+    id is allocated first and its lock taken before any read; the lock is held to the end (v .24)."""
+    attempt = attempt or uuid.uuid4().hex
+    try:
+        lock = hold(folder or RECORDS, attempt, now)
+    except (Busy, OSError) as failed:
+        cli.say(f"REFUSED, nothing was sent: {failed if isinstance(failed, Busy) else 'the attempt lock could not be taken (' + type(failed).__name__ + ')'}")
+        return 1
+    try:
+        return executed(target, cli, clients, git, folder, now, monotonic, sleep, fetch, checks, invoke, attempt)
+    finally:
+        release_hold(lock)
+
+
+def executed(target, cli, clients, git, folder, now, monotonic, sleep, fetch, checks, invoke, attempt):
+    """run()'s body, under its attempt's lock."""
     try:
         clients = clients or updaters(cli.REGION)
         facts, data = prepare(target, cli, clients, git, now, attempt)
@@ -734,7 +822,7 @@ def run(target, cli, clients=None, git=git, folder=None, now=time.time, monotoni
     item = {"owner": facts["read"][0], "owner_version": facts["read"][1], "journal": facts["read"][2], "origin_version": facts["read"][3]}
     try:
         record.line("begin", now, target=facts["commit"], package=facts["sha"], baseline={"revision": facts["baseline"][0], "sha": facts["baseline"][1]},
-                    config=facts["config"], item=item, function=cli.FUNCTION, region=cli.REGION, table=cli.TABLE)
+                    config=facts["config"], item=item, account=facts["account"], function=cli.FUNCTION, region=cli.REGION, table=cli.TABLE)
         record.line("freeze", now, frozen=facts["frozen"])
     except OSError as failed:
         cli.say(f"REFUSED, nothing was sent: the attempt's record could not be written durably ({type(failed).__name__})")
@@ -742,9 +830,14 @@ def run(target, cli, clients=None, git=git, folder=None, now=time.time, monotoni
     cli.say(f"attempt {record.attempt}: target {facts['commit']} ({facts['sha']}); the checks passed; freezing the owner")
     machine = Attempt(cli, clients, record, facts, now, monotonic, sleep, fetch or cli.download, invoke or (lambda: check_invoke(cli)))
     frozen = machine.freeze(resume=False)
-    if frozen == "never":
+    if frozen == "never":                                  # an answer: never frozen; the terminal line (v .24)
+        try:
+            record.line("freeze-refused", now)
+            noted = ""
+        except OSError as failed:
+            noted = f" (its terminal line could not be written: {type(failed).__name__})"
         cli.say("NOT FROZEN (exit 1): the item changed between its reading and the freeze, whose condition refused it; nothing was "
-                "frozen or installed; run it again")
+                f"frozen or installed; run it again{noted}")
         return 1
     if frozen != "frozen":
         return machine.stop("the freeze is not confirmed: the item does not read back exactly as this attempt writes it")
@@ -755,34 +848,73 @@ def run(target, cli, clients=None, git=git, folder=None, now=time.time, monotoni
     return machine.onwards("frozen")
 
 
-def latest(folder=None):
-    """The newest attempt's record by its `begin` line's time: (its path, its lines); (None, []) when there is none."""
-    best = (None, [], None)
-    for path in sorted((folder or RECORDS).glob("*.jsonl")):
-        lines = Record.read(path)
-        at = lines[0].get("at") if lines and lines[0].get("kind") == "begin" else None
-        if isinstance(at, (int, float)) and not isinstance(at, bool) and (best[2] is None or at > best[2]):
-            best = (path, lines, at)
-    return best[0], best[1]
+def holder_state(cli, ddb):
+    """The owner's state on the item by the store's own reading: a POSITIVE, coherent reading (None: no owner), or
+    Refused. An item that cannot be read is never taken for one that is not frozen (v .24)."""
+    store = cli.load("owner_store")
+    try:
+        (_, state), _ = store.Step(ddb, cli.TABLE, None, cli.load("owner"), cli.load("origin_mover")).read()
+    except store.Problem as problem:
+        raise Refused(f"the lifecycle's state item does not read as one activation or none ({problem})") from None
+    return state
 
 
-def recorded(lines, cli, git):
-    """The attempt's facts from its lines, its package rebuilt from the recorded commit and checked against the
-    recorded SHA-256. Refused when they do not read whole."""
+def holder_of(state):
+    """The attempt that holds the freeze, or None when the state is not frozen."""
+    if state is not None and state.get("phase") == "updating":
+        return (state.get("updating") or {}).get("attempt") or "an attempt that does not name itself"
+    return None
+
+
+def select(cli, ddb, folder, named):
+    """The CANDIDATE attempt to recover (v .24), never by wall time: the item's freeze holder; else the attempt
+    named; else the ONE record on this machine whose last line is not terminal; None when there is none. Refused
+    when the item cannot be read, a name contradicts the holder, the holder's record is not here, or several records
+    are unfinished."""
+    holder, found = holder_of(holder_state(cli, ddb)), records(folder)
+    if holder is not None:
+        if named is not None and named != holder:
+            raise Refused(f"the item is frozen by the update attempt {holder}, not {named}")
+        if holder not in found:
+            raise Refused(f"the item is frozen by the update attempt {holder}, whose record is not on this machine")
+        return holder
+    if named is not None:
+        if named not in found:
+            raise Refused(f"no record of the update attempt {named} is on this machine")
+        return named
+    unfinished = sorted(name for name, lines in found.items() if not lines or lines[-1].get("kind") not in TERMINAL)
+    if len(unfinished) > 1:
+        raise Refused("several update attempts are unfinished: " + "; ".join(
+            f"{name} (its last line {found[name][-1].get('kind') if found[name] else 'none'})" for name in unfinished)
+            + "; name one: make owner ARGS=\"--update-recover ATTEMPT\"")
+    return unfinished[0] if unfinished else None
+
+
+def recorded(lines, cli, git, account):
+    """The attempt's facts from its lines, bound to this command's scope and the current credentials' account, its
+    identities meaningful, its package rebuilt from the recorded commit and checked against the recorded SHA-256.
+    Refused when anything of it does not read whole (v .24)."""
     begin = lines[0]
     try:
         item, base = begin["item"], begin["baseline"]
         facts = {"attempt": begin["attempt"], "commit": begin["target"], "sha": begin["package"], "config": dict(begin["config"]),
-                 "baseline": (base["revision"], base["sha"]), "read": (item["owner"], int(item["owner_version"]), item["journal"], int(item["origin_version"]))}
+                 "baseline": (base["revision"], base["sha"]), "read": (item["owner"], int(item["owner_version"]), item["journal"], int(item["origin_version"])),
+                 "account": begin["account"]}
     except (KeyError, TypeError, ValueError):
         raise Refused("the record's begin line does not read whole") from None
+    scope = (facts["account"], begin.get("function"), begin.get("region"), begin.get("table"))
+    if scope != (account, cli.FUNCTION, cli.REGION, cli.TABLE):
+        raise Refused(f"the record is of another account, function, region or table ({scope}), not this command's")
     if any(line.get("attempt") != facts["attempt"] for line in lines):
         raise Refused("the record holds lines of another attempt")
     facts["frozen"] = next((line.get("frozen") for line in lines if line.get("kind") == "freeze"), None)
     installed = [line for line in lines if line.get("kind") == "installed"]
     facts["installed"] = (installed[-1].get("revision"), installed[-1].get("sha")) if installed else None
+    facts["found_install"] = any(line.get("kind") == "install" for line in lines)
     if not isinstance(facts["frozen"], str):
         raise Refused("the record has no freeze line with its frozen text")
+    if not meaningful(*facts["baseline"]) or (facts["installed"] is not None and not meaningful(*facts["installed"])):
+        raise Refused("a recorded identity is no meaningful value")
     raw, sha, files = package(facts["commit"], cli.MODULES, git)
     if sha != facts["sha"]:
         raise Refused("the target's package, rebuilt from the recorded commit, is not the recorded one")
@@ -790,22 +922,63 @@ def recorded(lines, cli, git):
     return facts
 
 
-def recover(cli, clients=None, git=git, folder=None, now=time.time, monotonic=time.monotonic, sleep=time.sleep, fetch=None, invoke=None):
-    """make owner ARGS=--update-recover (section 15, "Recovery"): the last attempt's lines and the world. Every send it
-    may make has its own precondition, read fresh right before it, with the configuration and the target's package
-    rebuilt from the recorded commit. 0, 1 or 2 as a run."""
+def recover(cli, clients=None, git=git, folder=None, now=time.time, monotonic=time.monotonic, sleep=time.sleep, fetch=None, invoke=None,
+            attempt=None):
+    """make owner ARGS="--update-recover [ATTEMPT]" (section 15, "Recovery", v .24): a candidate selected by the item's
+    freeze holder (or named, or the one unfinished record), its lock taken, then its record AND the item read again
+    under it. Every send has its own precondition, read fresh right before it, with the configuration and the target's
+    package rebuilt from the recorded commit. 0, 1 or 2 as a run."""
+    folder = folder or RECORDS
+    if attempt is not None and not (isinstance(attempt, str) and len(attempt) == 32 and all(c in "0123456789abcdef" for c in attempt)):
+        cli.say("UNRESOLVED (exit 2): an attempt is named by its 32 hexadecimal characters; nothing was sent")
+        return 2
     try:
-        path, lines = latest(folder)
+        clients = clients or updaters(cli.REGION)
+        candidate = select(cli, clients["dynamodb"], folder, attempt)
+    except Refused as refused:
+        cli.say(f"UNRESOLVED (exit 2), nothing was sent: {refused}")
+        return 2
     except OSError as failed:
         cli.say(f"UNRESOLVED (exit 2): the attempts' records could not be read ({type(failed).__name__}); nothing was sent")
         return 2
-    if path is None:
-        cli.say("no update attempt is recorded on this machine; nothing was sent")
+    if candidate is None:
+        cli.say("no update attempt is unfinished on this machine; nothing was sent")
         return 1
+    try:
+        lock = hold(folder, candidate, now)
+    except (Busy, OSError) as failed:
+        cli.say(f"UNRESOLVED (exit 2), nothing was sent: {failed if isinstance(failed, Busy) else 'the attempt lock could not be taken (' + type(failed).__name__ + ')'}")
+        return 2
+    try:
+        return recovered(cli, clients, git, folder, now, monotonic, sleep, fetch, invoke, candidate)
+    finally:
+        release_hold(lock)
+
+
+def recovered(cli, clients, git, folder, now, monotonic, sleep, fetch, invoke, candidate):
+    """recover()'s body, under the candidate's lock: the record and the item read AGAIN first."""
+    try:
+        lines = Record.read(folder / f"{candidate}.jsonl")
+        holder = holder_of(holder_state(cli, clients["dynamodb"]))
+    except Refused as refused:
+        cli.say(f"UNRESOLVED (exit 2), nothing was sent: {refused}")
+        return 2
+    except OSError as failed:
+        cli.say(f"UNRESOLVED (exit 2): the record could not be read ({type(failed).__name__}); nothing was sent")
+        return 2
+    if holder is not None and holder != candidate:
+        cli.say(f"UNRESOLVED (exit 2): the item is now frozen by the update attempt {holder}, not {candidate}; nothing was sent")
+        return 2
+    if not lines or lines[0].get("kind") != "begin":
+        cli.say(f"UNRESOLVED (exit 2): the record of {candidate} does not begin with its begin line; nothing was sent")
+        return 2
     last = lines[-1].get("kind")
-    cli.say(f"attempt {lines[0].get('attempt')} ({path.name}): its last line is {last!r}")
+    cli.say(f"attempt {candidate}: its last line is {last!r}")
     if last == "begin":
         cli.say("ABANDONED (exit 1): that attempt sent nothing")
+        return 1
+    if last == "freeze-refused":
+        cli.say("NEVER FROZEN (exit 1): its first freeze was refused by its condition; nothing is sent")
         return 1
     if last == "unfrozen-old":
         cli.say("NOT INSTALLED (exit 1): the owner was released on the code it ran before")
@@ -813,9 +986,9 @@ def recover(cli, clients=None, git=git, folder=None, now=time.time, monotonic=ti
     if last == "done":
         cli.say("COMPLETE (exit 0): nothing is sent")
         return 0
-    record = Record(cli.record_attempt, lines[0].get("attempt"), path.parent)
+    record = Record(cli.record_attempt, candidate, folder)
     if last == "released":                                # test (b) was positive: terminal; the check is an observation
-        return observe(cli, record, now, invoke or (lambda: check_invoke(cli)), f"attempt {record.attempt}, released")
+        return observe(cli, record, now, invoke or (lambda: check_invoke(cli)), f"attempt {candidate}, released")
     if last == "check":                                   # its outcome is not known: no second invoke
         try:
             record.line("done", now, check="check not observed")
@@ -825,14 +998,14 @@ def recover(cli, clients=None, git=git, folder=None, now=time.time, monotonic=ti
         cli.say("COMPLETE (exit 0): the release is established; the check's invoke was begun and its outcome is not known; it is not made again")
         return 0
     try:
-        facts = recorded(lines, cli, git)
-        clients = clients or updaters(cli.REGION)
         try:
-            wrong, _ = configuration_problems(clients["lambda"], cli.FUNCTION, cli.empty_vpc)
+            wrong, before = configuration_problems(clients["lambda"], cli.FUNCTION, cli.empty_vpc)
         except Exception as failed:  # noqa: BLE001
             raise Refused(f"the function's configuration could not be read ({error_of(failed)[0]})") from None
-        if wrong:
-            raise Refused("; ".join(wrong))
+        account, problems = section_two(cli, clients, before.get("Configuration") or {}, run=False)
+        if wrong + problems:
+            raise Refused("; ".join(wrong + problems))
+        facts = recorded(lines, cli, git, account)
     except Refused as refused:
         cli.say(f"UNRESOLVED (exit 2), nothing was sent: {refused}")
         return 2
