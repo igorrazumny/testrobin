@@ -304,7 +304,7 @@ class World:
 
 
 DEPLOY = {"definition": DEFN, "image": "x@sha256:" + "0" * 64, "at": "2026-12-04T20:00:00Z"}
-DEPLOY_CLAIM = {"at": "2026-12-05T02:00:00Z", "id": "c" * 32, "outcome": None, "phase": "claimed", "target": None}      # b2.4's claim
+DEPLOY_CLAIM = {"at": "2026-12-05T02:00:00Z", "attempt": None, "id": "c" * 32, "outcome": None, "phase": "claimed", "target": None}      # b2.4's claim
 CLAIMED = {"deploy_claim": {"S": json.dumps(DEPLOY_CLAIM, sort_keys=True)}}
 
 
@@ -817,13 +817,13 @@ def test_every_append_syncs_the_file_its_folder_and_their_parent_and_a_failed_sy
     assert seen == (["file", "folder"] if failing == "folder" else ["file", "folder", "parent"]) * 2
 
 
-# --- b2.4: a bootstrap deploy's claim excludes activation (the adapter's contract, section 9, v .17) ------------------
+# --- b2.4: a bootstrap deploy's claim excludes activation (the adapter's contract, section 9, v .17 to .19) ------------------
 
 SENT_TARGET = {"definition": DEFN, "image": DEPLOY["image"]}
 
 
-@pytest.mark.parametrize("held", [DEPLOY_CLAIM, dict(DEPLOY_CLAIM, phase="recorded", target=SENT_TARGET), dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET),
-                                  dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET, outcome={"said": "refused", "code": "AccessDeniedException"})])
+@pytest.mark.parametrize("held", [DEPLOY_CLAIM, dict(DEPLOY_CLAIM, phase="recorded", target=SENT_TARGET), dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET, attempt="f" * 32),
+                                  dict(DEPLOY_CLAIM, phase="sent", target=SENT_TARGET, attempt="f" * 32, outcome={"said": "refused", "code": "AccessDeniedException"})])
 def test_one_pass_refuses_an_item_that_a_bootstrap_deploy_holds_in_every_phase(held):
     with pytest.raises(cli.Refused, match=r"a bootstrap deploy holds the item \(" + held["phase"]):
         passed(app=item(deploy_claim={"S": json.dumps(held, sort_keys=True)}))

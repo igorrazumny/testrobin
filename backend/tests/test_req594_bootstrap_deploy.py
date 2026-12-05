@@ -1,5 +1,5 @@
 """REQ-594 step 6 part 4 (b), b2.4: make deploy-app as the BOOTSTRAP deploy (deploy/aws/deploy-fargate.sh; the adapter's
-contract, section 9, v .17 and .18). The script runs as itself against the deploy suites' stand-ins (test_req597's): the
+contract, section 9, v .17 to .19). The script runs as itself against the deploy suites' stand-ins (test_req597's): the
 aws command, git, and the deploy's claim (deploy/aws/deploy_claim.py, whose own suites are test_req594_deploy_claim*.py),
 each call recorded in order. What is checked here is the script's part: what it refuses before any call or any change,
 the image's provenance, where the claim's calls stand among the deploy's own, which stops cancel the claim and which
@@ -119,6 +119,16 @@ def test_a_stop_before_the_request_cancels_this_runs_claim(fake, env, code):
     the claim possibly held ends PENDING (2) whatever the step said."""
     r = deploy(fake, **env)
     assert r.returncode == code and claims(fake)[-1][0] == "cancel" and "claim send" not in names(fake)
+
+
+@pytest.mark.parametrize("env", [{"FAKE_CLAIM": "record:1;cancel:1"}, {"FAKE_CLAIM": "record:2;cancel:3"}, {"FAKE_CLAIM": "acquire:1;cancel:1"},
+                                 {"FAKE_TLS_PROOF": "bad", "FAKE_CLAIM": "cancel:127"}])
+def test_only_a_cancel_that_ends_0_resolves_a_stop_before_the_request(fake, env):
+    """Any other end of the cancel, one that could not run included, is no proof of it: PENDING (2), and the step's own words
+    stay printed with the cancel's (the adapter's contract, section 9, v .19)."""
+    r = deploy(fake, **env)
+    assert r.returncode == 2 and claims(fake)[-1][0] == "cancel" and "claim send" not in names(fake)
+    assert "PENDING: this run's claim is not known to be cancelled (its cancel ended" in r.stderr and "cancel ends" in r.stdout
 
 
 @pytest.mark.parametrize("env, code", [({"FAKE_CLAIM": "acquire:1"}, 1), ({"FAKE_CLAIM": "acquire:2"}, 1), ({"FAKE_CLAIM": "acquire:2;cancel:2"}, 2)])

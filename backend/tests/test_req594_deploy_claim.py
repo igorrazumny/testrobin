@@ -1,5 +1,5 @@
 """REQ-594 step 6 part 4 (b), b2.4: the bootstrap deploy's claim (deploy/aws/deploy_claim.py; the adapter's contract,
-section 9, v .17 and .18). Part 1: the claim's form, its acquisition, its record, the run's own cancel, and --settle's
+section 9, v .17 to .19). Part 1: the claim's form, its acquisition, its record, the run's own cancel, and --settle's
 recovery by what the claim says. Part 2 (test_req594_deploy_claim_send.py): the sent mark, the one request, the outcome,
 the settled-target proof, and the interleavings.
 
@@ -30,12 +30,15 @@ IMAGE = f"{ACCOUNT}.dkr.ecr.us-east-2.amazonaws.com/testrobin@{DIGEST}"
 TARGET = {"definition": DEFN, "image": IMAGE}
 TASK = f"arn:aws:ecs:us-east-2:{ACCOUNT}:task/testrobin/" + "b" * 32
 ID, OTHER = "c" * 32, "d" * 32
+ATTEMPT, ANOTHER = "a1" * 16, "b2" * 16          # the attempts of two invocations of the send
 AT = "2026-12-05T02:00:00Z"
 KEY = {"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "ConsistentRead": True}
 
 
-def claim(phase="claimed", outcome=None, id_=ID, target=None):
-    return {"at": AT, "id": id_, "outcome": outcome, "phase": phase, "target": target if target is not None or phase == "claimed" else TARGET}
+def claim(phase="claimed", outcome=None, id_=ID, target=None, attempt=None):
+    """A claim of its form by its phase: a sent one carries ATTEMPT unless another attempt is named."""
+    return {"at": AT, "attempt": attempt or (ATTEMPT if phase == "sent" else None), "id": id_, "outcome": outcome, "phase": phase,
+            "target": target if target is not None or phase == "claimed" else TARGET}
 
 
 def text(c):
@@ -210,7 +213,7 @@ OWNER = {"owner": {"S": json.dumps({"epoch": "e" * 32})}, "owner_version": {"N":
 
 # --- the claim's form -----------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("c", [claim(), claim("recorded"), claim("sent"), claim("sent", {"said": "accepted"}),
+@pytest.mark.parametrize("c", [claim(), claim("recorded"), claim("sent"), claim("sent", attempt=ANOTHER), claim("sent", {"said": "accepted"}),
                                claim("sent", {"said": "refused", "code": "InvalidParameterException"})])
 def test_a_claim_of_its_form_by_phase_reads_back_exactly(c):
     assert dc.claim_of({"deploy_claim": {"S": text(c)}}) == (c, text(c)) and dc.claim_of({"pk": {"S": "app"}}) == (None, None)
@@ -227,8 +230,13 @@ def test_a_claim_of_its_form_by_phase_reads_back_exactly(c):
     ({"S": text(claim("recorded", target=dict(TARGET, definition="testrobin:99")))}, "task definition's ARN"),
     ({"S": text(claim("sent", {"said": "refused"}))}, "neither accepted nor refused"), ({"S": text(claim("sent", {"said": "unknown"}))}, "neither"),
     ({"S": text(claim("sent", {"said": "refused", "code": ""}))}, "neither"), ({"S": json.dumps(claim(), sort_keys=True, separators=(",", ":"))}, "one text"),
-    ({"S": '{"at": "%s", "id": "%s", "id": "%s", "outcome": null, "phase": "claimed", "target": null}' % (AT, OTHER, ID)}, "one text"),
+    ({"S": '{"at": "%s", "attempt": null, "id": "%s", "id": "%s", "outcome": null, "phase": "claimed", "target": null}' % (AT, OTHER, ID)}, "one text"),
     ({"S": json.dumps(dict(reversed(list(claim().items()))))}, "one text"),
+    ({"S": text({key: value for key, value in claim().items() if key != "attempt"})}, "not a mapping"),       # the form before v .19
+    ({"S": text(dict(claim(), attempt=ATTEMPT))}, "a claimed claim carries an attempt"),
+    ({"S": text(dict(claim("recorded"), attempt=ATTEMPT))}, "a recorded claim carries an attempt"),
+    ({"S": text(dict(claim("sent"), attempt=None))}, "its attempt is not 32 hex"), ({"S": text(dict(claim("sent"), attempt="A1" * 16))}, "attempt is not"),
+    ({"S": text(dict(claim("sent"), attempt=7))}, "attempt is not"),
 ])
 def test_a_malformed_claim_is_unreadable_never_absence(raw, said):
     with pytest.raises(dc.Unreadable, match=said):
@@ -238,6 +246,7 @@ def test_a_malformed_claim_is_unreadable_never_absence(raw, said):
 def test_a_claim_in_words_names_its_phase_id_time_target_and_answer():
     assert dc.line(claim()) == f"claimed, id {ID}, acquired {AT}"
     assert dc.line(claim("sent")).endswith("no terminal answer recorded") and f"target {DEFN} with {IMAGE}" in dc.line(claim("recorded"))
+    assert f"acquired {AT}, attempt {ATTEMPT}, target" in dc.line(claim("sent")) and "attempt" not in dc.line(claim("recorded"))
     assert dc.line(claim("sent", {"said": "refused", "code": "AccessDeniedException"})).endswith("answered refused (AccessDeniedException)")
 
 
@@ -508,3 +517,29 @@ def test_the_command_ends_with_the_stops_code_and_words(tmp_path, capsys):
     assert dc.main(["acquire", str(tmp_path / "s.json")], given={"dynamodb": Table(with_claim(claim(id_=OTHER))), "ecs": Ecs()}) == 1
     assert "deploy claim: REFUSED, nothing was changed: a deploy claim holds the item" in capsys.readouterr().out
     assert dc.main(["cancel", str(tmp_path / "none.json")], given={"dynamodb": Table(), "ecs": Ecs()}) == 0
+
+
+def no_clients():
+    raise RuntimeError("no credentials")
+
+
+def test_a_cancel_with_no_kept_claim_is_resolved_before_any_client_is_made(tmp_path, monkeypatch, capsys):
+    """STATE is kept before the acquisition is sent: without it no claim of this run can exist (v .19)."""
+    monkeypatch.setattr(dc, "clients_of", no_clients)
+    assert dc.main(["cancel", str(tmp_path / "none.json")]) == 0 and "nothing to cancel" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("what, code", [("acquire", 1), ("record", 1), ("recover", 1), ("cancel", 2), ("send", 2)])
+def test_without_clients_a_cancel_or_a_send_is_never_said_resolved(tmp_path, monkeypatch, what, code, capsys):
+    """No client: acquire and record changed nothing (the script cancels after them); a cancel or a send cannot release the
+    claim this run holds, so it is PENDING (2), never 1."""
+    monkeypatch.setattr(dc, "clients_of", no_clients)
+    path = str(held(claim("recorded"), tmp=tmp_path))
+    argv = {"acquire": [path], "record": [path, DEFN, IMAGE], "recover": [], "cancel": [path], "send": [path, "subnet-0a", "sg-0b"]}[what]
+    assert dc.main([what] + argv) == code and "AWS's clients could not be made (RuntimeError)" in capsys.readouterr().out
+
+
+def test_an_error_the_helper_does_not_expect_ends_pending_never_refused(capsys):
+    """recover meets a sent claim with no ECS client: whatever it may have done is not denied (2)."""
+    assert dc.main(["recover"], given={"dynamodb": Table(with_claim(claim("sent")))}) == 2
+    assert "PENDING: the recover ended on an unexpected error (KeyError)" in capsys.readouterr().out
