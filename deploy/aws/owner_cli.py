@@ -148,7 +148,13 @@ def load_origin():
 
 
 def finite(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    """A number that is a finite time: never a boolean; an int too large for a float is not finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def whole(value):
@@ -282,14 +288,14 @@ def status(clients, journal=journal_view, now=None):
         if state is None:
             say("ownership:   INACTIVE (no owner on the item)")
         else:
-            problems = form_problems(state)
-            if problems:                               # not rendered at all: a malformed member is never shown as a value
-                lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form: {'; '.join(problems)}"], False
-            else:
-                try:
+            try:                                       # ONE boundary for the check and the rendering
+                problems = form_problems(state)
+                if problems:                           # not rendered at all: a malformed member is never shown as a value
+                    lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form: {'; '.join(problems)}"], False
+                else:
                     lines, known = described(state, version, jversion, now)
-                except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError) as bad:      # a form the check does not know
-                    lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
+            except (AttributeError, TypeError, ValueError, KeyError, IndexError, OverflowError) as bad:      # a form the check does not know
+                lines, known = [f"ownership:   ACTIVE, and the owner's state is UNREADABLE in its form ({type(bad).__name__}: {bad})"], False
             say("\n".join(lines))
             failed = not known
     try:
@@ -309,7 +315,7 @@ def status(clients, journal=journal_view, now=None):
         attempts = EPOCHS.read_text().splitlines() if EPOCHS.exists() else []
         say(f"activation attempts in this machine's local record (unfiltered, not attributed to an account or function): {len(attempts)}"
             + (f"; the last: {attempts[-1]}" if attempts else ""))
-    except OSError as unread:
+    except (OSError, UnicodeDecodeError) as unread:      # read only, never decoded with replacement
         say(f"activation attempts: UNREADABLE ({type(unread).__name__})")
         failed = True
     try:

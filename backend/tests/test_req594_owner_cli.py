@@ -432,3 +432,31 @@ def test_the_real_origin_views_own_failure_line_is_detected(capsys, record):
             raise origin.Unreadable("controlled journal failure")
     assert cli.status(readers_for(typed(STATE, JOURNAL)), journal=lambda: origin.mover.view(Bad()), now=2000) == 1
     assert "could not be read: controlled journal failure\njournal:     UNREADABLE (said above)" in capsys.readouterr().out
+
+
+# --- a time no float holds; an attempts' record that does not decode ---
+
+HUGE = 10 ** 400            # valid JSON in the owner's string attribute, and no float
+
+
+@pytest.mark.parametrize("more, said", [
+    ({"phase": "stopping", "open": {"id": "op", "kind": "scale", "count": 0, "outcome": "accepted", "at": HUGE}}, "lacks its id, its count of 0 or 1, an outcome it is kept with, or a finite time"),
+    ({"goal": {"kind": "wake", "since": HUGE}}, "goal is not a mapping with its kind and a finite time"),
+    ({"cycle": {"kind": "sleep", "seq": 3, "began": HUGE}}, "cycle is not a mapping with its kind"), ({"deadline": HUGE}, "deadline is not a finite time"),
+    ({"done": [{"what": "started", "at": HUGE}]}, "done is not a list of completed entries"), ({"deadline": 1e308}, None)])
+def test_a_time_no_float_holds_is_said_unreadable_and_the_later_sections_are_still_shown(capsys, record, more, said):
+    code = cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: ["journal: as make origin shows it"], now=2000)
+    out = capsys.readouterr().out
+    assert "reservation: 1" in out and "journal: as make origin shows it" in out
+    if said is None:                                   # a finite float, however far: shown, never a crash
+        assert code == 0 and "deadline:    in " in out
+    else:
+        assert code == 1 and "UNREADABLE in its form: " in out and said in out
+
+
+def test_an_attempts_record_that_does_not_decode_is_said_unreadable_untouched_and_the_journal_is_still_read(capsys, record):
+    record.write_bytes(b'{"epoch": "x"}\n\xff\xfe not text\n')
+    before = record.read_bytes()
+    assert cli.status(readers_for(typed()), journal=lambda: ["journal: as make origin shows it"]) == 1
+    out = capsys.readouterr().out
+    assert "activation attempts: UNREADABLE (UnicodeDecodeError)\njournal: as make origin shows it" in out and record.read_bytes() == before
