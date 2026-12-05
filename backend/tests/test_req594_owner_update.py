@@ -208,3 +208,38 @@ def test_a_send_is_ok_a_failed_condition_or_unknown():
     lost = Exception("Read timeout")
     assert up.send(Table(dict(ITEM), fail=lost), {"x": 1}, code_of, "ConditionalCheckFailedException") == "unknown"
     assert up.texts({"owner": {"S": "x"}}) is None
+
+
+# --- the install's evidence (B) and the barrier (A) ----------------------------------------------------------------
+
+def installed(raw, sha, status="Successful", **conf):
+    return {"Configuration": dict({"RevisionId": "r2", "CodeSha256": sha, "LastUpdateStatus": status, "Timeout": 300}, **conf),
+            "Code": {"Location": "https://example.invalid/package"}}
+
+
+def test_only_positive_evidence_says_installed():
+    raw, sha, files = up.package(MAIN, cli.MODULES, Git())
+    before = {"Configuration": {"RevisionId": "r1", "CodeSha256": "OLD=", "LastUpdateStatus": "Successful", "Timeout": 300}}
+    fetch = lambda location: raw                                                           # noqa: E731
+    assert up.installed_problem(installed(raw, sha), before, sha, files, fetch) is None
+    assert "target's package" in up.installed_problem(installed(raw, "OLD="), before, sha, files, fetch)
+    assert "InProgress" in up.installed_problem(installed(raw, sha, status="InProgress"), before, sha, files, fetch)
+    assert "configuration changed" in up.installed_problem(installed(raw, sha, Timeout=900), before, sha, files, fetch)
+    other, other_sha, _ = up.package(OLD, cli.MODULES, Git())
+    assert "not the one the function names" in up.installed_problem(installed(raw, sha), before, sha, files, lambda location: other)
+    assert "could not be downloaded" in up.installed_problem(installed(raw, sha), before, sha, files, lambda location: 1 / 0)
+    changed = dict(files, **{"owner.py": b"# changed\n"})
+    assert "owner.py is not the target's" in up.modules_problem(raw, sha, changed)
+
+
+def test_the_barrier_waits_its_whole_length_on_the_monotonic_clock():
+    now, waits = [100.0], []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        now[0] += seconds
+    up.barrier(100.0, lambda: now[0], sleep)
+    assert now[0] >= 100.0 + 685 and sum(waits) == 685 and max(waits) <= 30.0
+    waits.clear()
+    up.barrier(0.0, lambda: now[0], sleep)                                         # already past: no wait
+    assert waits == []

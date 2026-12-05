@@ -236,3 +236,65 @@ def released_by(current, read, frozen, attempt, epoch, coherent):
     mine = isinstance(state.get("updating"), dict) and state["updating"].get("attempt") == attempt
     return (state.get("epoch") == epoch and state.get("phase") != "updating" and not mine
             and version >= read[1] + 2 and jversion >= read[3] + 2)
+
+
+# --- the install (B) and the barrier (A) ------------------------------------------------------------------------------
+
+MODEL_FIELDS = ("Timeout", "Runtime", "Architectures", "Handler", "Role", "MemorySize", "Environment", "Layers", "VpcConfig", "LoggingConfig", "SnapStart")
+
+
+def identity(answer):
+    """(RevisionId, CodeSha256, LastUpdateStatus) of one GetFunction answer."""
+    conf = answer.get("Configuration") or {}
+    return conf.get("RevisionId"), conf.get("CodeSha256"), conf.get("LastUpdateStatus")
+
+
+def modules_problem(raw, code_sha, files):
+    """Why the downloaded package is not exactly the target's five modules; None when it is: verified against the hash
+    of the SAME answer, then read entry by entry against the target's bytes, never extracted or executed."""
+    if raw is None:
+        return "the package could not be downloaded"
+    if base64.b64encode(hashlib.sha256(raw).digest()).decode() != code_sha:
+        return "the package downloaded is not the one the function names by its hash"
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = archive.namelist()
+            if sorted(names) != sorted(files) or len(names) != len(set(names)):
+                return f"the package holds {sorted(names)}, not exactly the target's modules"
+            for name, data in files.items():
+                if archive.read(name) != data:
+                    return f"the package's {name} is not the target's"
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, KeyError, EOFError, RuntimeError) as failed:
+        return f"the package does not read as a zip ({type(failed).__name__})"
+    return None
+
+
+def installed_problem(answer, before, target_sha, files, fetch):
+    """Why ONE GetFunction answer is not positive evidence that the target is installed; None when it is: the target's
+    CodeSha256, LastUpdateStatus Successful, the configuration the model needs as it was before, and the module bytes
+    downloaded and equal to the target's. The old hash alone proves nothing (an install can land late)."""
+    revision, sha, status = identity(answer)
+    if sha != target_sha:
+        return "the function does not name the target's package"
+    if status != "Successful":
+        return f"the update reads {status!r}, not Successful"
+    conf = answer.get("Configuration") or {}
+    changed = [field for field in MODEL_FIELDS if conf.get(field) != (before.get("Configuration") or {}).get(field)]
+    if changed:
+        return f"the configuration changed: {', '.join(changed)}"
+    location = (answer.get("Code") or {}).get("Location")
+    try:
+        raw = fetch(location) if location else None
+    except Exception as failed:  # noqa: BLE001 - the address is never said: only what kind of failure it was
+        return f"the package could not be downloaded ({type(failed).__name__})"
+    return modules_problem(raw, sha, files)
+
+
+def barrier(observed_at, monotonic, sleep, seconds=BARRIER_SECONDS):
+    """Wait until `seconds` have passed since `observed_at` (T_c) on THIS process's monotonic clock. A restart never
+    resumes it: the recovering process observes the completion afresh and waits the whole length again."""
+    while True:
+        left = observed_at + seconds - monotonic()
+        if left <= 0:
+            return
+        sleep(min(left, 30.0))
