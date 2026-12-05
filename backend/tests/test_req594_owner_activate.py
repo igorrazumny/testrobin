@@ -455,10 +455,10 @@ def test_the_attempt_is_one_complete_line_forced_to_disk_in_a_private_folder(rec
     synced, real = [], os.fsync
     monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real(fd))
     cli.record_attempt(ours(EPOCH, cutoff=7))
-    assert record.read_text() == json.dumps(ours(EPOCH, cutoff=7), sort_keys=True) + "\n" and len(synced) == 2      # the file, and its new folder
+    assert record.read_text() == json.dumps(ours(EPOCH, cutoff=7), sort_keys=True) + "\n" and len(synced) == 3      # the file, its folder, the folder's parent
     assert oct(record.parent.stat().st_mode & 0o777) == "0o700" and oct(record.stat().st_mode & 0o777) == "0o600"
     cli.record_attempt(ours("f" * 32))
-    assert len(synced) == 3 and cli.sent_epochs(ACCOUNT) == {EPOCH, "f" * 32}
+    assert len(synced) == 6 and cli.sent_epochs(ACCOUNT) == {EPOCH, "f" * 32}      # on EVERY append: an existing file proves no sync
 
 
 def test_concurrent_attempts_each_leave_one_whole_line(record):
@@ -761,3 +761,54 @@ def test_an_append_waits_for_the_lock_another_writer_holds(record):
     os.close(holder)
     writer.join(5)
     assert not writer.is_alive() and json.loads(record.read_text())["epoch"] == EPOCH
+
+
+# --- a torn tail an earlier append left; the durability barrier on every append ---
+
+import stat
+
+
+@pytest.mark.parametrize("cut", ["half", "last_newline"])
+def test_an_attempt_after_bytes_an_earlier_append_really_left_is_a_line_of_its_own(monkeypatch, record, cut):
+    real = os.write
+
+    def partial(fd, data):
+        amount = len(data) // 2 if cut == "half" else len(data) - 1
+        assert real(fd, data[:amount]) == amount
+        return amount
+    with monkeypatch.context() as planted:
+        planted.setattr(os, "write", partial)
+        with pytest.raises(OSError, match="written in part"):
+            cli.record_attempt(ours("f" * 32))
+    left = record.read_bytes()
+    assert left and not left.endswith(b"\n")
+    cli.record_attempt(ours(EPOCH))
+    assert record.read_bytes().startswith(left) and EPOCH in cli.sent_epochs(ACCOUNT)      # the earlier bytes stay; this record parses
+
+
+def test_a_tail_a_lost_process_left_is_kept_and_the_next_record_starts_its_own_line(record):
+    record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record.write_bytes(json.dumps(ours("a" * 32)).encode() + b"\n" + b'{"epoch": "bbbb')
+    cli.record_attempt(ours(EPOCH))
+    assert record.read_bytes().endswith(b'{"epoch": "bbbb\n' + json.dumps(ours(EPOCH), sort_keys=True).encode() + b"\n")
+    assert cli.sent_epochs(ACCOUNT) == {"a" * 32, EPOCH}
+
+
+@pytest.mark.parametrize("failing", ["folder", "parent"])
+def test_every_append_syncs_the_file_its_folder_and_their_parent_and_a_failed_sync_is_never_taken_as_done(monkeypatch, record, failing):
+    record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    real, seen = os.fsync, []
+    folder, parent = os.stat(record.parent).st_ino, os.stat(record.parent.parent).st_ino
+
+    def sync(fd):
+        found = os.fstat(fd)
+        kind = "file" if not stat.S_ISDIR(found.st_mode) else {folder: "folder", parent: "parent"}.get(found.st_ino, "other")
+        seen.append(kind)
+        if kind == failing:
+            raise OSError(f"controlled {kind} sync failure")
+        return real(fd)
+    monkeypatch.setattr(os, "fsync", sync)
+    for _ in range(2):                                  # the file exists the second time: that proves nothing
+        with pytest.raises(OSError, match=f"controlled {failing} sync failure"):
+            cli.record_attempt(ours(EPOCH))
+    assert seen == (["file", "folder"] if failing == "folder" else ["file", "folder", "parent"]) * 2

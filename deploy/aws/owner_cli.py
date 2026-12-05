@@ -642,28 +642,38 @@ POLL_SECONDS, POLL_BUDGET = 3.0, 60.0          # after a write whose answer is n
 
 
 def record_attempt(line, path=None):
-    """Append ONE complete line to the attempts' record, serialized against other appends (an exclusive lock) and forced
-    to disk (fsync of the file, and of its folder when the file is new): OSError when that is not done. The line is an
-    attempt, not that it applied; it holds no credential (section 9, v .16)."""
+    """Append ONE complete, independently readable line to the attempts' record and make it durable before the activation
+    write may follow (section 9, v .16). All under ONE exclusive lock: a record whose last byte is not a
+    newline ends in bytes an earlier append left (cut short, or its process lost; no write was sent for that attempt):
+    they stay, and the new line starts on a line of its own; the bytes are written to the end; then the file, its folder
+    and the folder's parent are fsynced, on EVERY append, since an earlier failed sync is never proved by a file that
+    exists. OSError when any of it is not done: then nothing may be sent. The line is an attempt, not that it applied; it
+    holds no credential."""
     import fcntl
     import os
     path = path or EPOCHS
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    new, data = not path.exists(), (json.dumps(line, sort_keys=True) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    data = (json.dumps(line, sort_keys=True) + "\n").encode()
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        if os.write(fd, data) != len(data):
-            raise OSError("the attempt's record was written in part")
+        size = os.fstat(fd).st_size
+        if size and os.pread(fd, 1, size - 1) != b"\n":
+            data = b"\n" + data                    # an earlier append's bytes stay, as a line of their own
+        while data:
+            written = os.write(fd, data)
+            if written <= 0:
+                raise OSError("the attempt's record was written in part")
+            data = data[written:]
         os.fsync(fd)
+        for folder in (path.parent, path.parent.parent):
+            handle = os.open(folder, os.O_RDONLY)
+            try:
+                os.fsync(handle)
+            finally:
+                os.close(handle)
     finally:
         os.close(fd)                               # and with it the lock
-    if new:
-        folder = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(folder)
-        finally:
-            os.close(folder)
 
 
 def sent_epochs(account, path=None):
