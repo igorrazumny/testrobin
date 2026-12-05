@@ -74,6 +74,57 @@ def test_a_commit_under_route_direct_is_seen_for_the_owners_own_token_and_refuse
     assert {k: v for k, v in w.state.items() if k not in ("commit_seen", "done")} == {k: v for k, v in before.items() if k not in ("commit_seen", "done")}
 
 
+@pytest.mark.parametrize("route", ["alb", "leaving"])
+def test_a_commit_under_route_alb_or_leaving_is_refused_and_its_watermark_moves(route):
+    """Rule 3: a commit that arrives under alb or leaving is seen and refused; it never waits there."""
+    w = World()
+    token = copy.deepcopy(w.state["prepared"])
+    if route == "leaving":
+        leave(w, 1)
+        run(w)
+    else:
+        w.state.update(route="alb", prepared=None)
+    commit(w, 4, token)
+    run(w)
+    assert w.state["commit_seen"] == 4 and w.state["done"][-1]["what"] == "commit refused" and w.state["route"] == route
+
+
+def test_a_first_preparation_from_alb_publishes_the_origin_name_for_the_bound_task():
+    """D2 (v .17): under alb the origin name is left alone, but a direct's first preparation publishes it for the bound
+    task before it proves and opens; the token then names that process."""
+    w = World()
+    w.state.update(route="alb", prepared=None)
+    w.alb, w.name = True, ("parked", None)
+    w.want["route"] = {"kind": "direct", "seq": 1, "epoch": "e1", "gen": 0, "old": False}
+    run(w)
+    assert w.state["route"] == "prepared" and w.name == ("live", w.task["address"]) and ("mover", ("live", w.task["address"]), False) in w.calls
+    assert (w.state["prepared"]["task"], w.state["prepared"]["start"]) == (w.task["arn"], w.task["start"])
+
+
+MALFORMED = {   # 4b, the migration (v .17): an ABSENT member reads as its default; a PRESENT one that is malformed is Unreadable
+    "a leaving without its since": {"route": "leaving", "route_gen": 1, "prepared": None, "leaving": {"seq": 1, "gen": 1, "epoch": "e1", "retry": 0}},
+    "a leaving whose since is a boolean": {"route": "leaving", "route_gen": 1, "prepared": None, "leaving": {"seq": 1, "gen": 1, "epoch": "e1", "since": True, "retry": 0}},
+    "a leaving without its retry": {"route": "leaving", "route_gen": 1, "prepared": None, "leaving": {"seq": 1, "gen": 1, "epoch": "e1", "since": 1.0}},
+    "a leaving outside route leaving": {"leaving": {"seq": 1, "gen": 1, "epoch": "e1", "since": 1.0, "retry": 0}},
+    "route leaving without its leaving": {"route": "leaving", "prepared": None},
+    "a token under alb": {"route": "alb"},
+    "a halt outside phase halted": {"halt": {"kind": "count-refused", "count": 1, "op": "op1", "at": 1.0, "after": 0}},
+    "a route work of another purpose": {"route_work": {"purpose": "dance", "seq": 1, "gen": 0, "epoch": "e1"}},
+    "a route of another name": {"route": "sideways"},
+    "a generation that is no whole number": {"route_gen": -1},
+}
+
+
+@pytest.mark.parametrize("what", list(MALFORMED))
+def test_a_route_member_of_another_form_stops_the_step_before_anything_is_written_or_sent(what):
+    w = World()
+    w.state.update(MALFORMED[what])
+    w.want["sleep"] = 1
+    state, version = copy.deepcopy(w.state), w.version
+    got = owner.step(w)
+    assert got["state"] == "stopped" and (w.state, w.version, w.calls) == (state, version, []), what
+
+
 def test_the_way_backs_goal_keeps_its_beginning_when_it_is_taken_up_again():
     """v .17: a leave's goal keeps the latch's time (leaving.since) across starts that were never launched."""
     w = World()
