@@ -2,13 +2,18 @@
 starts it reads and decrypts TestRobin's own settings only.
 
 deploy/aws/deploy-fargate.sh runs as itself against a stand-in aws (no build), which records the pre-flight's
-SSM reads and the registered task definition. deploy/aws/exec-role-policy.sh runs against a stand-in aws whose
+SSM reads and the registered task definition. Since REQ-594's b2.4 it runs from a copy of deploy/aws in the test's own
+folder, where deploy_claim.py (the deploy's claim, which speaks to AWS through boto3) is a stand-in that records each call
+beside the aws calls and answers by FAKE_CLAIM; git is a stand-in with one fixed commit; and every full deploy names the
+stand-in registry's image (--image) and finds the controller's credential and the TLS pair, which it requires. deploy/aws/exec-role-policy.sh runs against a stand-in aws whose
 simulate-principal-policy evaluates the stored policy as IAM would for these cases (an action, a resource
 pattern, StringEquals and StringLike conditions; a missing context key matches nothing).
 """
 import json
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -22,6 +27,9 @@ AGENTS = ["TESTROBIN_MCP_SECRET", "TESTROBIN_A2A_KEY", "TESTROBIN_MCP_USER_EMAIL
 UNUSED = ["COLDVAULT_API_KEY", "REDPILL_API_KEY", "DASHSCOPE_API_KEY", "MOONSHOT_API_KEY"]
 ACCOUNT = "123456789012"
 OWN = f"arn:aws:ssm:us-east-2:{ACCOUNT}:parameter/testrobin/"
+REQUIRED_NOW = ["CONTROL_SECRET", "ORIGIN_TLS_PAIR"]      # REQ-594 b2.4: required by every deploy, after the app's own
+IMAGE_DIGEST = "sha256:" + "5a" * 32                     # the stand-in registry's image, a clean build of HEAD
+HEAD = "ab" * 20                                         # the stand-in git's one commit
 
 _FAKE_AWS = r'''#!/usr/bin/env python3
 import fnmatch, json, os, sys
@@ -137,6 +145,18 @@ elif cmd == "ssm get-parameters-by-path":
     assert arg("--output") == "json", a   # text output does not keep a value's boundaries: the deploy reads JSON
     print(json.dumps({"Parameters": [{"Name": n, "Type": v["Type"], "Value": v["Value"]} for n, v in stored().items()
                                      if n.startswith(arg("--path") + "/")]}))
+elif cmd == "ecr describe-images" and (arg("--image-ids") or "").startswith("imageDigest="):
+    # REQ-594 b2.4: the image asked by its digest, with its tags. FAKE_ECR: "missing" = not in the registry; "dirty" = its
+    # commit tag says -dirty; "other" = another commit's; "two" = two answers; "untagged" = only the tag arm64-test. After a
+    # stand-in push (and unless "untagged"), the tags it pushed.
+    digest, mode = arg("--image-ids").split("=", 1)[1], os.environ.get("FAKE_ECR", "")
+    assert arg("--output") == "json", a
+    if mode == "missing": refuse("ImageNotFoundException", "DescribeImages")
+    pushed = os.path.join(D, "pushed.txt")
+    tags = (["arm64-test"] if mode == "untagged" else open(pushed).read().split() if os.path.exists(pushed) else
+            ["arm64-test", "commit-" + ("cd" * 20 if mode == "other" else "ab" * 20) + ("-dirty" if mode == "dirty" else "")])
+    one = {"imageDigest": digest, "imageTags": tags, "imagePushedAt": "2026-12-05T02:00:00+01:00"}
+    print(json.dumps({"imageDetails": [one, one] if mode == "two" else [one]}))
 elif cmd == "ecr describe-images" and "imageDigest" in (arg("--query") or "") and os.environ.get("FAKE_DIGEST_THEN"):
     # REQ-594: the tag is pushed again during the deploy: the first asking answers FAKE_DIGEST, later ones this
     asked_ = os.path.join(D, "digest-asked"); n = (int(open(asked_).read()) if os.path.exists(asked_) else 0) + 1
@@ -230,6 +250,35 @@ else:
 '''
 
 
+# REQ-594 b2.4: the deploy's claim (deploy/aws/deploy_claim.py) as a stand-in: each call recorded as ["claim", ...] beside
+# the aws calls, answered by FAKE_CLAIM ("acquire:1;send:2" ends those calls with 1 and 2; unset ends every call with 0).
+_FAKE_CLAIM = r'''import json, os, sys
+D, a = os.environ["FAKE_DIR"], sys.argv[1:]
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["claim"] + a) + "\n")
+code = int(dict(x.split(":", 1) for x in filter(None, os.environ.get("FAKE_CLAIM", "").split(";"))).get(a[0], "0"))
+if a[0] == "acquire" and code != 1:             # the run's kept claim, written before its write as the helper does
+    open(a[1], "w").write(json.dumps({"text": "claimed", "confirmed": code == 0}))
+print("deploy claim (stand-in): %s ends %d" % (a[0], code))
+sys.exit(code)
+'''
+_FAKE_GIT = f'''#!/bin/sh
+case "$*" in *"rev-parse --short=7"*) echo abcdef0 ;; *rev-parse*) echo {HEAD} ;; *status*) printf '' ;; *) exit 2 ;; esac
+'''
+
+
+def tree(fake):
+    """The deploy's own folder, copied into the test's, with the claim's stand-in and the Python that runs it."""
+    root = fake / "root"
+    if not root.exists():
+        shutil.copytree(ROOT / "deploy" / "aws", root / "deploy" / "aws", ignore=shutil.ignore_patterns("__pycache__"))
+        (root / "deploy" / "aws" / "deploy_claim.py").write_text(_FAKE_CLAIM)
+        (root / ".venv" / "bin").mkdir(parents=True)
+        (root / ".venv" / "bin" / "python").symlink_to(sys.executable)
+        (root / "Dockerfile").write_text("FROM scratch\n")
+    return root / "deploy" / "aws" / "deploy-fargate.sh"
+
+
 @pytest.fixture
 def fake(tmp_path):
     d = tmp_path / "fake"
@@ -241,7 +290,18 @@ def fake(tmp_path):
     return d
 
 
-def run(fake, script, *args, ssm=(), **env):
+def run(fake, script, *args, ssm=(), image=True, required=True, **env):
+    """The script against the stand-ins. A full deploy runs from tree(), finds REQUIRED_NOW in SSM (unless required is
+    False) and names the stand-in registry's image (unless it names one itself, settles, or image is False)."""
+    if script == DEPLOY:
+        script = tree(fake)
+        ssm = list(ssm) + ([n for n in REQUIRED_NOW if n not in ssm] if required else [])
+        if image and not {"--build", "--image", "--settle"} & set(args):
+            args = (*args, "--image", IMAGE_DIGEST)
+        env = {"LEGACY_PAUSE": "0", **env}
+        if not (fake / "bin" / "git").exists():
+            (fake / "bin" / "git").write_text(_FAKE_GIT)
+            (fake / "bin" / "git").chmod(0o755)
     e = {"PATH": f"{fake / 'bin'}:/usr/bin:/bin", "FAKE_DIR": str(fake), "FAKE_SSM": ",".join(ssm),
          "HOME": os.environ.get("HOME", "/tmp"), **env}
     return subprocess.run(["bash", str(script), *args], capture_output=True, text=True, env=e)
@@ -264,10 +324,10 @@ def preflight_reads(fake):
 # --- clause 2: the app gets only the secrets it uses ------------------------------------------------------
 
 def test_the_app_gets_openais_key_and_no_unused_provider_key(fake):
-    r = run(fake, DEPLOY, "--spot", ssm=BASE + AGENTS)  # the unused keys are not even in SSM
+    r = run(fake, DEPLOY, ssm=BASE + AGENTS)  # the unused keys are not even in SSM
     assert r.returncode == 0, r.stderr
-    assert task_secrets(fake) == BASE + AGENTS
-    assert preflight_reads(fake) == BASE  # a deploy needs only the secrets it gives
+    assert task_secrets(fake) == BASE + REQUIRED_NOW + AGENTS
+    assert preflight_reads(fake) == BASE + ["CONTROL_SECRET"]  # only what it gives; the TLS pair by its metadata, never its value
     assert not set(UNUSED) & set(task_secrets(fake))
 
 
@@ -276,8 +336,8 @@ def test_the_app_gets_openais_key_and_no_unused_provider_key(fake):
 def test_another_agent_provider_adds_only_its_own_key(fake, provider, key):
     r = run(fake, DEPLOY, ssm=BASE + [key], AGENT_PROVIDER=provider, AGENT_MODEL="some-model")
     assert r.returncode == 0, r.stderr
-    assert task_secrets(fake) == BASE + [key]  # OpenAI's key stays: the vision checks call OpenAI directly
-    assert preflight_reads(fake) == BASE + [key]
+    assert task_secrets(fake) == BASE + [key] + REQUIRED_NOW  # OpenAI's key stays: the vision checks call OpenAI directly
+    assert preflight_reads(fake) == BASE + [key] + ["CONTROL_SECRET"]
 
 
 def test_a_missing_key_of_the_configured_provider_stops_the_deploy(fake):

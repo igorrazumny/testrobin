@@ -1,14 +1,25 @@
 #!/usr/bin/env bash
-# TestRobin AWS deploy (Fargate, ARM) — the frequent build/resize/redeploy step,
-# the AWS analog of deploy-cloudrun.sh. Reuses the existing ECR image unless --build.
-# Usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot] [--end-runs]
+# TestRobin AWS deploy (Fargate, ARM): make deploy-app. Since REQ-594's b2.4 it is the BOOTSTRAP deploy of the lifecycle
+# owner's contract (the step 6 adapter design, section 9, v .17 and .18): it changes the
+# existing service only while ownership is inactive, under a deploy claim on the lifecycle's state item
+# (deploy/aws/deploy_claim.py), and waits up to 15 minutes until the new task has settled with its gate closed.
+# Usage: deploy-fargate.sh [CPU] [MEM] (--build | --image sha256:<digest>) [--end-runs]
+#        deploy-fargate.sh --settle
 #   CPU/MEM are Fargate units (MB). e.g. 256 2048 = 0.25 vCPU / 2 GB ; 1024 2048 = 1 vCPU / 2 GB
 #   Flags may appear in any position; CPU/MEM are taken from the non-flag positional args.
-#   With no arguments the deploy uses the lean shape (REQ-587 as amended by REQ-594):
-#   0.25 vCPU / 2 GB on regular Fargate capacity. --spot uses spot capacity instead.
-#   Spot has no automatic fallback: if AWS takes the capacity back and has none spare,
-#   the service stays down until it returns or a plain deploy moves it to regular capacity.
+#   With no size the deploy uses the lean shape (REQ-587 as amended by REQ-594): 0.25 vCPU / 2 GB, always on regular
+#   Fargate capacity: --spot is refused (REQ-594 clause 9: the owner starts every later task on the service's capacity);
 #   --on-demand is still accepted and means the default.
+#   The image is named by its digest on every path: --build builds and pushes it and takes the digest THIS push reports
+#   (the registry must show it with both tags the push set); --image sha256:<digest> reuses an image that the registry
+#   shows with the tag commit-<the commit being deployed>, a clean build of exactly that commit. Without either, or with
+#   both, nothing is done.
+#   Every task definition it registers starts with admission closed (ADMISSION_AT_START=closed) and carries the
+#   controller's credential and the origin's TLS pair, both required: from the moment the new task has replaced the old
+#   one until the owner opens the gate, the app takes no new runs (the bootstrap's attended interval).
+#   It refuses, before anything changes and with no override, an item with an owner, a partial or malformed activation,
+#   or another run's deploy claim. --settle settles or cancels a claim by what it says (it sends no deployment).
+#   Exit: 0 settled (for --settle also: no claim, or a claim under which nothing was sent cancelled); 1 refused; 2 PENDING.
 #   --end-runs deploys even when the deploy guard (REQ-594) sees a run in progress, or cannot tell: the deploy
 #   replaces the running task, which ends any run on it. Without it, that refuses before anything changes.
 #   AGENT_PROVIDER / AGENT_MODEL (environment) choose the agent's provider and model.
@@ -33,19 +44,22 @@ need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 # Defaults equal the lean shape: the smallest size that holds one headless Chromium run,
 # on regular capacity. REQ-594 parks the app by default, so it is up only when someone
 # wants it and an interruption is the wrong saving. Idle use is about 135 MB.
-CPU=256; MEM=2048; BUILD=0; CAPACITY=FARGATE; CAP_FLAG=""; END_RUNS=0
+CPU=256; MEM=2048; BUILD=0; CAPACITY=FARGATE; END_RUNS=0; SETTLE=0; IMAGE_DIGEST=""
+USAGE="usage: deploy-fargate.sh [CPU] [MEM] (--build | --image sha256:<digest>) [--end-runs]  |  deploy-fargate.sh --settle"
 pos=()
-for a in "$@"; do
-  case "$a" in
+while [ "$#" -gt 0 ]; do
+  case "$1" in
     --build) BUILD=1 ;;
     --end-runs) END_RUNS=1 ;;
-    --spot|--on-demand)
-      [ -z "$CAP_FLAG" ] || [ "$CAP_FLAG" = "$a" ] || die "--spot and --on-demand contradict each other; give one"
-      CAP_FLAG="$a"
-      if [ "$a" = "--spot" ]; then CAPACITY=FARGATE_SPOT; else CAPACITY=FARGATE; fi ;;
-    -*) die "unknown flag: $a (usage: deploy-fargate.sh [CPU] [MEM] [--build] [--spot] [--end-runs])" ;;
-    *) pos+=("$a") ;;
+    --settle) SETTLE=1 ;;
+    --on-demand) ;;   # the default: regular capacity
+    --spot) die "--spot is refused: the service runs on regular capacity (FARGATE); the lifecycle owner starts every later task on it, and REQ-594's clause 9 says regular capacity, not spot" ;;
+    --image) [ "$#" -ge 2 ] || die "--image needs the image's digest: --image sha256:<64 hex digits>"
+             IMAGE_DIGEST="$2"; shift ;;
+    -*) die "unknown flag: $1 ($USAGE)" ;;
+    *) pos+=("$1") ;;
   esac
+  shift
 done
 [ "${#pos[@]}" -ge 1 ] && CPU="${pos[0]}"
 [ "${#pos[@]}" -ge 2 ] && MEM="${pos[1]}"
@@ -87,6 +101,24 @@ for EFFORT_VAR in AGENT_REASONING_EFFORT COMPILE_REASONING_EFFORT; do
       {\"name\": \"${EFFORT_VAR}\", \"value\": \"${EFFORT_VAL}\"}"
 done
 # --- end deploy shape ---
+command -v python3 >/dev/null || die "python3 is needed for the deploy guard and for reading AWS's answers (REQ-594); nothing was changed"
+
+# REQ-594 b2.4: the deploy's claim on the lifecycle's state item is written by deploy/aws/deploy_claim.py, under the
+# repository's own Python (boto3, one attempt per call). --settle does nothing else.
+CLAIM_PY="$ROOT/.venv/bin/python"
+CLAIM=("$CLAIM_PY" -I "$ROOT/deploy/aws/deploy_claim.py")
+[ -x "$CLAIM_PY" ] || die "the repository's Python ($CLAIM_PY, with boto3) is needed for the deploy's claim (REQ-594); nothing was changed"
+if [ "$SETTLE" = "1" ]; then
+  [ "$BUILD" = "0" ] && [ "$END_RUNS" = "0" ] && [ -z "$IMAGE_DIGEST" ] && [ "${#pos[@]}" -eq 0 ] \
+    || die "--settle takes no other argument ($USAGE)"
+  exec "${CLAIM[@]}" recover
+fi
+if [ "$BUILD" = "1" ]; then
+  [ -z "$IMAGE_DIGEST" ] || die "--build and --image name two images; give one ($USAGE)"
+else
+  [ -n "$IMAGE_DIGEST" ] || die "name the image: --build, or --image sha256:<digest> of an image built from this commit ($USAGE); nothing was changed"
+  [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "--image takes a digest, sha256:<64 hex digits>, not '${IMAGE_DIGEST}'"
+fi
 
 # --- provider keys (REQ-597 clause 2) ---
 # The app gets only the secrets it uses. OpenAI's key in every case: the vision checks
@@ -121,26 +153,82 @@ ECR="${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com/${PROJECT}"
 IMAGE="${ECR}:${IMAGE_TAG}"
 
 echo "### pre-flight: ECR repo + required SSM secrets ###"
-REQUIRED=("${SECRET_NAMES[@]}")  # REQ-597 clause 2: exactly what the app gets
+# REQ-597 clause 2: exactly what the app gets; REQ-594 b2.4: the controller's credential too (the TLS pair below)
+REQUIRED=("${SECRET_NAMES[@]}" CONTROL_SECRET)
 missing=()
 aws ecr describe-repositories --repository-names "$PROJECT" --region "$REGION" >/dev/null 2>&1 \
   || missing+=("ECR repo '${PROJECT}' — run setup-aws.sh")
-# without --build we reuse an existing tag; verify it actually exists or the ECS rollout
-# stalls opaquely at runtime (REQ-587).
-if [ "$BUILD" = "0" ]; then
-  aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" >/dev/null 2>&1 \
-    || missing+=("ECR image ${PROJECT}:${IMAGE_TAG} — pass --build to create it")
-fi
 for p in "${REQUIRED[@]}"; do
   aws ssm get-parameter --name "/${PROJECT}/$p" --region "$REGION" >/dev/null 2>&1 \
     || missing+=("SSM /${PROJECT}/$p")
 done
+# REQ-594 b2.4: the origin's TLS pair is required too. Only its metadata is read, never its value: this is the first
+# of the two looks of the rule below (the proof comes after it, the second look right before the service's change).
+tls_pair_meta() {  # prints "absent", or "version N, modified T" for the one parameter of that exact name; fails on anything else
+  local answer
+  answer=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=/${PROJECT}/ORIGIN_TLS_PAIR" \
+    --region "$REGION" --output json) || return 1
+  printf '%s' "$answer" | python3 -I -c '
+import datetime, json, math, sys
+try:
+    answer = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+def a_time(value):   # the two forms the CLI gives a timestamp: ISO 8601 text, or seconds since 1970 as a finite number
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return math.isfinite(value) and value > 0
+    if not isinstance(value, str) or value != value.strip() or "T" not in value:
+        return False
+    try:
+        datetime.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return False
+    return True
+found = answer.get("Parameters") if isinstance(answer, dict) else None
+if not isinstance(found, list) or answer.get("NextToken"):
+    sys.exit(1)                                   # not a whole answer: unknown, never "absent"
+if not found:
+    print("absent"); sys.exit(0)
+one = found[0] if len(found) == 1 and isinstance(found[0], dict) else {}
+version, modified = one.get("Version"), one.get("LastModifiedDate")
+if (one.get("Name") != sys.argv[1] or one.get("Type") != "SecureString" or isinstance(version, bool)
+        or not isinstance(version, int) or version < 1 or not a_time(modified)):
+    sys.exit(1)                                   # a time that does not read as one is unknown metadata, as the rest
+print("version %d, modified %s" % (version, json.dumps(modified)))' "/${PROJECT}/ORIGIN_TLS_PAIR"
+}
+TLS_BEFORE=$(tls_pair_meta) || die "could not read whether SSM holds the TLS pair, or its metadata is not whole; the service was not changed"
+[ "$TLS_BEFORE" != absent ] || missing+=("SSM /${PROJECT}/ORIGIN_TLS_PAIR (the origin's TLS pair, required since REQ-594 b2.4)")
 if [ "${#missing[@]}" -gt 0 ]; then
   echo "FATAL: missing prerequisites — run setup-aws.sh and set the external secrets:" >&2
   for m in "${missing[@]}"; do echo "  - $m" >&2; done
   exit 1
 fi
 echo "pre-flight OK"
+
+# --- the image's provenance without --build (REQ-594 b2.4; the adapter's contract, section 9, v .18) ---
+# The digest named must be in the registry with the tag commit-<the commit being deployed>: a clean build of exactly
+# that commit (a -dirty tag is no such provenance). Its tags and push time are shown. A tag is never looked up.
+DIGEST=""
+if [ "$BUILD" = "0" ]; then
+  HEAD_FULL=$(git -C "$ROOT" rev-parse --verify 'HEAD^{commit}') && [[ "$HEAD_FULL" =~ ^[0-9a-f]{40}$ ]] \
+    || die "could not read the commit being deployed; nothing was changed"
+  SHOWN=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageDigest="$IMAGE_DIGEST" --region "$REGION" --output json) \
+    || die "the registry does not show the image ${IMAGE_DIGEST}, or could not be read; nothing was changed"
+  PROVENANCE=$(printf '%s' "$SHOWN" | python3 -I -c 'import json, sys
+answer = json.load(sys.stdin)
+found = answer.get("imageDetails") if isinstance(answer, dict) else None
+one = found[0] if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else {}
+tags = one.get("imageTags") if isinstance(one.get("imageTags"), list) else []
+if one.get("imageDigest") != sys.argv[1] or "commit-" + sys.argv[2] not in tags:
+    sys.exit(1)
+print("tags %s, pushed %s" % (", ".join(sorted(str(t) for t in tags)), one.get("imagePushedAt")))' "$IMAGE_DIGEST" "$HEAD_FULL") \
+    || die "the image ${IMAGE_DIGEST} is not shown with the tag commit-${HEAD_FULL}: it is no clean build of the commit being deployed; build it with --build. Nothing was changed"
+  DIGEST="$IMAGE_DIGEST"
+  echo "image: ${ECR}@${DIGEST} (${PROVENANCE})"
+fi
+# --- end the image's provenance ---
 
 # --- evidence storage (REQ-481 clause 3; the plan, revision 5, step 1) ---
 # The app's own role and its evidence bucket, made and proved by make setup-evidence and make proof-evidence-role.
@@ -298,6 +386,28 @@ if [ "$END_RUNS" = "1" ]; then GUARD+=(--end-runs); fi
 "${GUARD[@]}" || exit 1
 # --- end deploy guard ---
 
+# --- the deploy's claim (REQ-594 b2.4; the adapter's contract, section 9, v .17 and .18) ---
+# Acquired before the first change: the item read as ONE inactive item without a claim, the service as the one ACTIVE
+# service. Until the deployment's request is sent, every stop of this script cancels the claim this run holds (a sent
+# claim and another run's claim are never removed); from the request on, the helper settles it or ends PENDING.
+WORK="$(mktemp -d)" || die "mktemp failed"
+STATE="$WORK/claim.json"
+PRESEND=0
+on_exit() {
+  local rc=$? kept
+  trap - EXIT
+  if [ "$PRESEND" = "1" ]; then
+    "${CLAIM[@]}" cancel "$STATE"; kept=$?
+    if [ "$rc" = "2" ] && [ "$kept" = "0" ]; then rc=1; fi       # pending, then cancelled: nothing was sent
+  fi
+  rm -rf "$WORK"
+  exit "$rc"
+}
+trap on_exit EXIT
+PRESEND=1
+"${CLAIM[@]}" acquire "$STATE" || exit $?
+# --- end the deploy's claim ---
+
 if [ "$BUILD" = "1" ]; then
   echo "### build + push arm64 image ###"
   aws ecr get-login-password --region "$REGION" | docker login --username AWS --password-stdin "${ACCOUNT}.dkr.ecr.${REGION}.amazonaws.com" >/dev/null \
@@ -309,13 +419,31 @@ if [ "$BUILD" = "1" ]; then
   STAMP="$(date -u +%Y.%m.%d).${SHA}"
   echo "version stamp ${STAMP}"
   docker build --platform linux/arm64 --build-arg "TESTROBIN_VERSION=${STAMP}" -t "$IMAGE" -f "$ROOT/Dockerfile" "$ROOT" || die "docker build failed"
-  docker push "$IMAGE" || die "docker push failed"
+  # REQ-594 b2.4: the digest is the one THIS push reports for the tag it pushed; a tag is never looked up afterwards
+  pushed() {  # $1 the reference pushed, $2 its tag; shows the push's output and prints the digest it reported
+    local out rc
+    out=$(docker push "$1" 2>&1); rc=$?
+    printf '%s\n' "$out" >&2
+    [ "$rc" = "0" ] || return 1
+    printf '%s\n' "$out" | sed -n "s/^${2}: digest: \(sha256:[0-9a-f]\{64\}\) size: [0-9][0-9]*\$/\1/p" | tail -1
+  }
+  DIGEST=$(pushed "$IMAGE" "$IMAGE_TAG") || die "docker push failed; the service was not changed"
+  [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "the push did not report the digest of what it pushed; the service was not changed"
   # REQ-481: the commit this image was built from, where the cutover's step reads it (the state before the build)
   docker tag "$IMAGE" "${ECR}:${COMMIT_TAG}" || die "could not tag the image with its commit; the service was not changed"
-  docker push "${ECR}:${COMMIT_TAG}" || die "could not push the image's commit tag; the service was not changed"
+  PUSHED=$(pushed "${ECR}:${COMMIT_TAG}" "$COMMIT_TAG") || die "could not push the image's commit tag; the service was not changed"
+  [ "$PUSHED" = "$DIGEST" ] || die "the commit tag's push reported another digest than the image's; the service was not changed"
   echo "image tagged ${COMMIT_TAG}"
-else
-  echo "### reusing existing image $IMAGE (pass --build to rebuild) ###"
+  SHOWN=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageDigest="$DIGEST" --region "$REGION" --output json) \
+    || die "the registry could not be read for the pushed digest ${DIGEST}; the service was not changed"
+  printf '%s' "$SHOWN" | python3 -I -c 'import json, sys
+answer = json.load(sys.stdin)
+found = answer.get("imageDetails") if isinstance(answer, dict) else None
+one = found[0] if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else {}
+tags = one.get("imageTags") if isinstance(one.get("imageTags"), list) else []
+sys.exit(0 if one.get("imageDigest") == sys.argv[1] and set(sys.argv[2:]) <= set(tags) else 1)' "$DIGEST" "$IMAGE_TAG" "$COMMIT_TAG" \
+    || die "the registry does not show the pushed digest ${DIGEST} with both tags this push set (${IMAGE_TAG}, ${COMMIT_TAG}); the service was not changed"
+  echo "image: ${ECR}@${DIGEST} (this push, verified in the registry)"
 fi
 
 echo "### CloudWatch log group + ECS cluster ###"
@@ -369,80 +497,33 @@ if has TESTROBIN_A2A_KEY; then echo "A2A: on (key /${PROJECT}/TESTROBIN_A2A_KEY)
 else echo "A2A: off (no /${PROJECT}/TESTROBIN_A2A_KEY in SSM)"; fi
 # --- end MCP and A2A settings ---
 # --- the lifecycle controller's credential (REQ-594 step 3a; REQ-597 clause 2 as clarified 2026-11-10) ---
-# Given to the app only once it exists in SSM; without it the app's /_control/ paths do not exist.
-CONTROL_JSON=""
+# REQUIRED since b2.4 (the owner opens the gate through it): a deploy without it is refused.
 FOUND_CONTROL=$(aws ssm get-parameters --names "/${PROJECT}/CONTROL_SECRET" --region "$REGION" \
-  --query 'Parameters[].Name' --output text) || die "could not read the controller's parameter from SSM"
-if [ "$FOUND_CONTROL" = "/${PROJECT}/CONTROL_SECRET" ]; then
-  CONTROL_JSON=",
+  --query 'Parameters[].Name' --output text) || die "could not read the controller's parameter from SSM; the service was not changed"
+[ "$FOUND_CONTROL" = "/${PROJECT}/CONTROL_SECRET" ] \
+  || die "SSM holds no /${PROJECT}/CONTROL_SECRET: the controller's credential is required (REQ-594 b2.4); the service was not changed"
+CONTROL_JSON=",
       {\"name\": \"CONTROL_SECRET\", \"valueFrom\": \"${P}/CONTROL_SECRET\"}"
-  echo "control: on (/${PROJECT}/CONTROL_SECRET)"
-else
-  echo "control: off (no /${PROJECT}/CONTROL_SECRET in SSM)"
-fi
+echo "control: on (/${PROJECT}/CONTROL_SECRET)"
 # --- end controller's credential ---
 # --- the origin's TLS pair (REQ-594 clause 6; the step 2 cert plan section 5) ---
-# Given to the app when SSM holds it; without it the app has no TLS listener, as before. The rule:
+# REQUIRED since b2.4 (its first look is in the pre-flight, above): every task gets it. The rule:
 #   The disposable task must load the injected pair successfully. The deploy observes the pair's metadata before the
-#   proof and again immediately before creating or updating the service. It proceeds only when both observations are
+#   proof and again immediately before updating the service. It proceeds only when both observations are
 #   complete, readable and unchanged. This detects an observed change during the deploy; it does not lock the
 #   parameter or bind a future task's injected value. Each service task reads the current stored pair when it starts.
 #   A later replacement may therefore be unproved by this deploy. If that value does not load, the app refuses to
 #   start; there is no fallback to serving without the configured TLS.
-# The deploy never reads the pair's value.
-tls_pair_meta() {  # prints "absent", or "version N, modified T" for the one parameter of that exact name; fails on anything else
-  local answer
-  answer=$(aws ssm describe-parameters --parameter-filters "Key=Name,Option=Equals,Values=/${PROJECT}/ORIGIN_TLS_PAIR" \
-    --region "$REGION" --output json) || return 1
-  printf '%s' "$answer" | python3 -I -c '
-import datetime, json, math, sys
-try:
-    answer = json.load(sys.stdin)
-except ValueError:
-    sys.exit(1)
-def a_time(value):   # the two forms the CLI gives a timestamp: ISO 8601 text, or seconds since 1970 as a finite number
-    if isinstance(value, bool):
-        return False
-    if isinstance(value, (int, float)):
-        return math.isfinite(value) and value > 0
-    if not isinstance(value, str) or value != value.strip() or "T" not in value:
-        return False
-    try:
-        datetime.datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
-    except ValueError:
-        return False
-    return True
-found = answer.get("Parameters") if isinstance(answer, dict) else None
-if not isinstance(found, list) or answer.get("NextToken"):
-    sys.exit(1)                                   # not a whole answer: unknown, never "absent"
-if not found:
-    print("absent"); sys.exit(0)
-one = found[0] if len(found) == 1 and isinstance(found[0], dict) else {}
-version, modified = one.get("Version"), one.get("LastModifiedDate")
-if (one.get("Name") != sys.argv[1] or one.get("Type") != "SecureString" or isinstance(version, bool)
-        or not isinstance(version, int) or version < 1 or not a_time(modified)):
-    sys.exit(1)                                   # a time that does not read as one is unknown metadata, as the rest
-print("version %d, modified %s" % (version, json.dumps(modified)))' "/${PROJECT}/ORIGIN_TLS_PAIR"
-}
-TLS_JSON=""
-TASK_IMAGE="$IMAGE"
-TLS_BEFORE=$(tls_pair_meta) || die "could not read whether SSM holds the TLS pair, or its metadata is not whole; the service was not changed"
-if [ "$TLS_BEFORE" != absent ]; then
-  echo "### the TLS pair: proved in a task of its own before the service gets it (REQ-594) ###"
-  # The proof and the service must run the same image: the tag is resolved to its digest once, here, and both name
-  # the image by that digest. A tag can be pushed again between two task starts; a digest cannot change.
-  TLS_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
-    --query 'imageDetails[0].imageDigest' --output text) || die "could not read the image's digest from the registry; the service was not changed"
-  [[ "$TLS_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "the registry's answer for the image's digest was not a digest (${TLS_DIGEST}); the service was not changed"
-  TASK_IMAGE="${ECR}@${TLS_DIGEST}"
-  python3 -I "$(cd "$(dirname "$0")" && pwd)/prove_tls_pair.py" "$TASK_IMAGE" \
-    || die "the TLS pair was not proved in a task of this image; the service was not changed. Read the lines above; make setup-cert ARGS=--status shows the stored pair"
-  TLS_JSON=",
+# The deploy never reads the pair's value. The proof and the service run the same image, named by the one digest this
+# deploy resolved (this push's, or the one named and shown with its provenance): a digest cannot change.
+[[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || die "the image's digest is not known here; the service was not changed"
+TASK_IMAGE="${ECR}@${DIGEST}"
+echo "### the TLS pair: proved in a task of its own before the service gets it (REQ-594) ###"
+python3 -I "$(cd "$(dirname "$0")" && pwd)/prove_tls_pair.py" "$TASK_IMAGE" \
+  || die "the TLS pair was not proved in a task of this image; the service was not changed. Read the lines above; make setup-cert ARGS=--status shows the stored pair"
+TLS_JSON=",
       {\"name\": \"ORIGIN_TLS_PAIR\", \"valueFrom\": \"${P}/ORIGIN_TLS_PAIR\"}"
-  echo "TLS: on (/${PROJECT}/ORIGIN_TLS_PAIR; a task of this image loaded it; metadata observed before the proof: ${TLS_BEFORE})"
-else
-  echo "TLS: off (no /${PROJECT}/ORIGIN_TLS_PAIR in SSM)"
-fi
+echo "TLS: on (/${PROJECT}/ORIGIN_TLS_PAIR; a task of this image loaded it; metadata observed before the proof: ${TLS_BEFORE})"
 # --- end TLS pair ---
 # REQ-594 phase 2 step 2: the load balancer's health checks come from inside the VPC and carry no origin
 # header; the app exempts exactly those (GET /health on 8080 from these ranges), so it is given the VPC's ranges.
@@ -458,8 +539,7 @@ for n in "${SECRET_NAMES[@]}"; do
   SECRETS_JSON="${SECRETS_JSON:+${SECRETS_JSON},}
       {\"name\": \"$n\", \"valueFrom\": \"${P}/$n\"}"
 done
-TASKDEF_JSON="$(mktemp)" || die "mktemp failed"
-trap 'rm -f "$TASKDEF_JSON"' EXIT
+TASKDEF_JSON="$WORK/taskdef.json"
 cat > "$TASKDEF_JSON" <<JSON
 {
   "family": "${PROJECT}",
@@ -488,7 +568,8 @@ cat > "$TASKDEF_JSON" <<JSON
       {"name": "TESTROBIN_ENV", "value": "production"},
       {"name": "TESTROBIN_INTERNAL_CIDRS", "value": "${VPC_CIDRS}"},
       {"name": "TESTROBIN_LOG_LEVEL", "value": "info"},
-      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}${EVIDENCE_ENV}
+      {"name": "ALLOWED_ORIGINS", "value": "https://testrobin.ai,https://testrobin.9robots.ai,https://runrobin.ai"}${EVIDENCE_ENV},
+      {"name": "ADMISSION_AT_START", "value": "closed"}
     ],
     "secrets": [${SECRETS_JSON}${CONTROL_JSON}${TLS_JSON}${AGENT_SECRETS}
     ],
@@ -511,8 +592,6 @@ SUBNETS=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$
 need "$SUBNETS" "ALB subnets (run setup-aws.sh)"
 TASK_SG=$(aws ec2 describe-security-groups --filters Name=group-name,Values="${PROJECT}-task-sg" Name=vpc-id,Values="$VPC" --region "$REGION" --query 'SecurityGroups[0].GroupId' --output text)
 need "$TASK_SG" "task SG (run setup-aws.sh)"
-TG_ARN=$(aws elbv2 describe-target-groups --names "${PROJECT}-tg" --region "$REGION" --query 'TargetGroups[0].TargetGroupArn' --output text)
-need "$TG_ARN" "target group (run setup-aws.sh)"
 ALB_DNS=$(aws elbv2 describe-load-balancers --names "${PROJECT}-alb" --region "$REGION" --query 'LoadBalancers[0].DNSName' --output text)
 need "$ALB_DNS" "ALB (run setup-aws.sh)"
 
@@ -524,62 +603,38 @@ if [ "$CUTOVER_OPEN" = 1 ]; then
     --value "the deploy looked at the cluster's tasks before it changed the service" \
     --description "REQ-481: a deploy took its snapshot of the tasks it replaces" --region "$REGION" >/dev/null \
     || die "the note that the snapshot was taken could not be written; the service was not changed. Run the deploy again"
-  if [ -n "${TLS_DIGEST:-}" ]; then
-    CUTOVER_DIGEST="$TLS_DIGEST"   # the digest the service's definition names: the tag is not asked a second time
-  else
-    CUTOVER_DIGEST=$(aws ecr describe-images --repository-name "$PROJECT" --image-ids imageTag="$IMAGE_TAG" --region "$REGION" \
-      --query 'imageDetails[0].imageDigest' --output text 2>/dev/null) || CUTOVER_DIGEST=""
-  fi
+  CUTOVER_DIGEST="$DIGEST"   # the digest the service's definition names
 fi
 
-# REQ-594: the pair's metadata once more, immediately before the service is created or updated (the rule above).
+# REQ-594 b2.4: the target and the deploy's record, with the claim (the definition is read back first)
+"${CLAIM[@]}" record "$STATE" "$TD_ARN" "$TASK_IMAGE" || exit $?
+
+# REQ-594: the pair's metadata once more, immediately before the service is updated (the rule above).
 TLS_AFTER=$(tls_pair_meta) || die "the TLS pair's metadata could not be read again before the service's change; the service was not changed. Run the deploy again"
 [ "$TLS_AFTER" = "$TLS_BEFORE" ] \
   || die "the stored TLS pair changed during the deploy (before the proof: ${TLS_BEFORE}; now: ${TLS_AFTER}); the service was not changed. Run the deploy again"
 if [ "$TLS_BEFORE" != absent ]; then
   echo "TLS pair: metadata observed before and after the proof: ${TLS_BEFORE}. Each task reads the stored pair when it starts; one stored later is not proved by this deploy"
 fi
-echo "### create or update ECS service ###"
-if aws ecs describe-services --cluster "$PROJECT" --services "$PROJECT" --region "$REGION" --query 'services[0].status' --output text 2>/dev/null | grep -q ACTIVE; then
-  # reassert --network-configuration on update too (not just create): keeps assignPublicIp +
-  # ALB-only SG correct even if the service config was manually drifted (REQ-587).
-  if aws ecs update-service --cluster "$PROJECT" --service "$PROJECT" --task-definition "$TD_ARN" \
-    --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
-    --capacity-provider-strategy "capacityProvider=${CAPACITY},weight=1" \
-    --force-new-deployment --region "$REGION" >/dev/null; then
-    echo "service updated"
-  else die "service update failed"; fi
-else
-  # assignPublicIp=ENABLED is REQUIRED, not a security oversight (REQ-587): the tasks
-  # run in PUBLIC subnets with NO NAT gateway, so they need a public IP for egress to ECR
-  # (image pull), SSM (secret injection) and the agent's model provider. Inbound is already
-  # blocked to ALB-only by the task SG — do NOT disable this or deployments break.
-  if aws ecs create-service --cluster "$PROJECT" --service-name "$PROJECT" \
-    --task-definition "$TD_ARN" --desired-count 1 \
-    --capacity-provider-strategy "capacityProvider=${CAPACITY},weight=1" \
-    --network-configuration "awsvpcConfiguration={subnets=[${SUBNETS}],securityGroups=[${TASK_SG}],assignPublicIp=ENABLED}" \
-    --load-balancers "targetGroupArn=${TG_ARN},containerName=${PROJECT},containerPort=8080" \
-    --health-check-grace-period-seconds 180 --region "$REGION" >/dev/null; then
-    echo "service created"
-  else die "service create failed"; fi
-fi
+echo "### update the existing ECS service under the claim, and wait until it has settled (REQ-594 b2.4) ###"
+# The ONE UpdateService: the target definition on FARGATE, with --network-configuration reasserted (assignPublicIp=ENABLED
+# is REQUIRED, REQ-587: the tasks run in PUBLIC subnets with NO NAT gateway and need a public IP for egress to ECR,
+# SSM and the agent's model provider; inbound stays ALB-only by the task SG). No service is created on this path.
+PRESEND=0   # from here the helper settles the claim or ends PENDING; this script no longer cancels it
+"${CLAIM[@]}" send "$STATE" "$SUBNETS" "$TASK_SG" || exit $?
 
 echo ""
 echo "============================================================"
-echo " TestRobin on AWS Fargate (ARM, ${CPU}cpu/${MEM}mb, ${CAPACITY})"
+echo " TestRobin on AWS Fargate (ARM, ${CPU}cpu/${MEM}mb, ${CAPACITY}), settled: ${TD_ARN}"
+echo " Image:  ${TASK_IMAGE}"
 echo " URL:    http://${ALB_DNS}"
-echo " Health: http://${ALB_DNS}/health"
 echo " Logs:   aws logs tail /ecs/${PROJECT} --region ${REGION} --follow"
-echo " (first start pulls the image + seeds the DB; give it ~2-3 min)"
+echo " Admission is CLOSED: the app takes no new runs until the lifecycle owner opens it. Next, each with approval:"
+echo "   make origin ARGS=--live, then make owner ARGS=--activate"
 echo "============================================================"
 if [ "$CUTOVER_OPEN" = 1 ]; then
   echo ""
   echo " The cutover of REQ-481 is not finished: rows of runs from before run ownership still read \"running\"."
-  if [[ "$CUTOVER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-    echo " Once this deployment has completed and the image is one built from main:"
-    echo "   make end-legacy-runs ARGS=${CUTOVER_DIGEST}"
-  else
-    echo " The image's digest could not be read here; read it from the registry (the tag ${IMAGE_TAG}) and run:"
-    echo "   make end-legacy-runs ARGS=<the digest>"
-  fi
+  echo " Once this deployment has completed and the image is one built from main:"
+  echo "   make end-legacy-runs ARGS=${CUTOVER_DIGEST}"
 fi

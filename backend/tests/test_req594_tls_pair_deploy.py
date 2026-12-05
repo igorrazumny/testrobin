@@ -1,5 +1,6 @@
 """REQ-594 clause 6 (the step 2 cert plan, section 5): the deploy gives the app the TLS
-pair only when SSM holds it and only after one task of the very image has loaded it.
+pair only after one task of the very image has loaded it. Since b2.4 (the adapter's contract, section 9, v .17) the pair
+is REQUIRED: a deploy without it is refused before anything changes, and the image is named by its digest on every path.
 
 deploy/aws/deploy-fargate.sh runs as itself against the deploy suites' stand-in aws; deploy/aws/prove_tls_pair.py
 is the real program, run by the deploy, and its task is the stand-in's.
@@ -31,7 +32,8 @@ def looks(fake):
 
 
 def unchanged(fake):
-    return "ecs update-service" not in cmds(fake) and "ecs create-service" not in cmds(fake)
+    """Nothing was sent to the service: since b2.4 its one update is the claim's, and no service is ever created."""
+    return not {"claim send", "ecs update-service", "ecs create-service"} & set(cmds(fake))
 
 
 def test_the_pair_is_proved_in_a_task_of_the_image_before_the_service_gets_it(fake):
@@ -46,7 +48,7 @@ def test_the_pair_is_proved_in_a_task_of_the_image_before_the_service_gets_it(fa
     assert "receives revision" not in r.stdout and len(looks(fake)) == 2
     order_ = cmds(fake)                                              # the second look comes after the proof, before the service's change
     second = [i for i, c in enumerate(calls(fake)) if c[:2] == ["ssm", "describe-parameters"] and any(PAIR in x for x in c)][1]
-    assert order_.index("ecs run-task") < second < order_.index("ecs update-service")
+    assert order_.index("ecs run-task") < order_.index("claim record") < second < order_.index("claim send")
     proof = json.loads((fake / "proof.json").read_text())
     container = proof["definition"]["containerDefinitions"][0]
     assert container["image"] == IMAGE and "taskRoleArn" not in proof["definition"]
@@ -55,12 +57,12 @@ def test_the_pair_is_proved_in_a_task_of_the_image_before_the_service_gets_it(fa
     assert container["entryPoint"] == ["python", "-u", "-c"] and "serve.tls_files()" in container["command"][0]
     assert proof["status"] == "GONE" and proof["log"] is False       # what the proof made is removed again
     order = cmds(fake)                                               # the proof's task ran before the service's definition and update
-    assert order.index("ecs run-task") < order.index("ecs update-service")
+    assert order.index("ecs run-task") < order.index("claim send")
     registers = [i for i, c in enumerate(order) if c == "ecs register-task-definition"]
     assert len(registers) == 2 and registers[0] < order.index("ecs run-task") < registers[1]
     td = json.loads((fake / "taskdef.json").read_text())
     assert td["containerDefinitions"][0]["image"] == IMAGE           # the service gets the image the proof ran, by digest
-    assert len([c for c in calls(fake) if c[:2] == ["ecr", "describe-images"] and "imageDetails[0].imageDigest" in c]) == 1   # resolved once
+    assert all("imageDigest=" + DIGEST in c for c in calls(fake) if c[:2] == ["ecr", "describe-images"])      # never a tag looked up
     assert {"name": PAIR, "valueFrom": PAIR_ARN} in td["containerDefinitions"][0][INJECTED]
     assert not [c for c in calls(fake) if c[:2] == ["ssm", "get-parameter"] and c[c.index("--name") + 1].endswith(PAIR)]   # never its value
 
@@ -70,7 +72,7 @@ def test_the_pair_is_proved_in_a_task_of_the_image_before_the_service_gets_it(fa
 def test_a_pair_that_is_not_proved_never_reaches_the_service(fake, mode, said):
     r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_PROOF=mode, **QUICK)
     assert r.returncode != 0 and said in r.stdout and "the TLS pair was not proved in a task of this image; the service was not changed" in r.stderr
-    assert "ecs update-service" not in cmds(fake) and not (fake / "taskdef.json").exists()
+    assert unchanged(fake) and not (fake / "taskdef.json").exists() and "claim cancel" in cmds(fake)
     proof = json.loads((fake / "proof.json").read_text())
     if mode == "lost":      # the task may be running: its definition and log stay for the cleanup
         assert proof["status"] == "ACTIVE" and proof["log"] is True and "are KEPT" in r.stdout
@@ -78,20 +80,24 @@ def test_a_pair_that_is_not_proved_never_reaches_the_service(fake, mode, said):
         assert proof["status"] == "GONE" and proof["log"] is False
 
 
-def test_without_a_stored_pair_the_app_gets_none_and_no_task_is_run(fake):
-    r = run(fake, DEPLOY, ssm=BASE, **QUICK)
-    assert r.returncode == 0 and f"TLS: off (no /testrobin/{PAIR} in SSM)" in r.stdout
-    assert PAIR not in task_secrets(fake) and "ecs run-task" not in cmds(fake) and not (fake / "proof.json").exists()
+def test_without_a_stored_pair_the_deploy_is_refused_before_anything_changes(fake):
+    r = run(fake, DEPLOY, ssm=BASE + ["CONTROL_SECRET"], required=False, **QUICK)
+    assert r.returncode == 1 and f"SSM /testrobin/{PAIR}" in r.stderr
+    assert not [c for c in cmds(fake) if c.startswith("claim ")] and "ecs run-task" not in cmds(fake) and not (fake / "proof.json").exists()
 
 
-@pytest.mark.parametrize("stored", [[PAIR], []])
+def test_a_pair_gone_at_the_first_look_is_refused_before_anything_changes(fake):
+    """The first look is part of the pre-flight (b2.4): a pair that reads as absent there is a missing prerequisite."""
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_META="1:gone", **QUICK)
+    assert r.returncode == 1 and f"SSM /testrobin/{PAIR} (the origin's TLS pair, required since REQ-594 b2.4)" in r.stderr
+    assert unchanged(fake) and "ecs run-task" not in cmds(fake) and not [c for c in cmds(fake) if c.startswith("claim ")]
+
+
 @pytest.mark.parametrize("bend", ["fail", "partial", "string", "noversion"])
-def test_metadata_that_is_not_whole_before_the_proof_stops_the_deploy(fake, stored, bend):
+def test_metadata_that_is_not_whole_before_the_proof_stops_the_deploy(fake, bend):
     """A refusal, a partial answer or a parameter that is not the pair is not "there is none" and not "there": the
     deploy neither goes on without TLS nor with it, and no task is run."""
-    if not stored and bend in ("string", "noversion"):
-        pytest.skip("nothing is stored to be malformed")
-    r = run(fake, DEPLOY, ssm=BASE + stored, FAKE_TLS_META=f"1:{bend}", **QUICK)
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_META=f"1:{bend}", **QUICK)
     assert r.returncode != 0 and "could not read whether SSM holds the TLS pair, or its metadata is not whole; the service was not changed" in r.stderr
     assert unchanged(fake) and "ecs run-task" not in cmds(fake) and not (fake / "taskdef.json").exists()
 
@@ -107,6 +113,7 @@ def test_a_pair_that_changed_or_cannot_be_read_again_after_the_proof_stops_the_d
     r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_TLS_META=f"2:{bend}", **QUICK)
     assert r.returncode != 0 and said in r.stderr and "the service was not changed" in r.stderr
     assert unchanged(fake) and "ecs run-task" in cmds(fake) and len(looks(fake)) == 2
+    assert cmds(fake).index("claim record") < cmds(fake).index("claim cancel")       # the recorded claim is cancelled: nothing was sent
 
 
 @pytest.mark.parametrize("look", [1, 2])
@@ -128,20 +135,12 @@ def test_both_forms_of_a_real_time_are_read(fake, time):
 
 
 def test_the_cutovers_command_names_the_digest_the_service_runs(fake):
-    """With the cutover open, the tag was asked a second time for the printed command;
-    a tag pushed again in between made it name another image than the service's definition."""
-    other = "sha256:" + "6b" * 32
-    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_CUTOVER="open", FAKE_DIGEST_THEN=other, **QUICK)
+    """The printed command names the digest of the service's definition; since b2.4 no tag
+    is ever asked for it."""
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_CUTOVER="open", **QUICK)
     assert r.returncode == 0, r.stdout + r.stderr
-    assert f"make end-legacy-runs ARGS={DIGEST}" in r.stdout and other not in r.stdout
+    assert f"make end-legacy-runs ARGS={DIGEST}" in r.stdout
     assert json.loads((fake / "taskdef.json").read_text())["containerDefinitions"][0]["image"] == IMAGE
-
-
-def test_a_pair_that_appears_during_a_deploy_without_one_stops_the_deploy(fake):
-    """It was absent before, so nothing was proved: the deploy does not call that the original state."""
-    r = run(fake, DEPLOY, ssm=BASE, FAKE_TLS_META="2:appears", **QUICK)
-    assert r.returncode != 0 and "the stored TLS pair changed during the deploy (before the proof: absent; now: version 3" in r.stderr
-    assert unchanged(fake) and "ecs run-task" not in cmds(fake)
 
 
 def test_a_pair_replaced_after_the_second_look_is_outside_what_the_deploy_proves(fake):
@@ -165,12 +164,7 @@ def test_the_proof_refuses_anything_but_the_apps_repository_by_digest(fake, imag
     assert "ecs run-task" not in cmds(fake) and "ecs register-task-definition" not in cmds(fake)
 
 
-def test_a_digest_that_cannot_be_read_stops_the_deploy_before_the_proof(fake):
-    r = run(fake, DEPLOY, ssm=BASE + [PAIR], LEGACY_PAUSE="0", FAKE_DIGEST="None")
-    assert r.returncode != 0 and "was not a digest (None); the service was not changed" in r.stderr
-    assert "ecs run-task" not in cmds(fake) and "ecs update-service" not in cmds(fake)
-
-
-def test_without_a_pair_the_service_keeps_the_images_tag(fake):
-    assert run(fake, DEPLOY, ssm=BASE, **QUICK).returncode == 0
-    assert json.loads((fake / "taskdef.json").read_text())["containerDefinitions"][0]["image"] == f"{REPO}:arm64-test"
+def test_an_image_the_registry_does_not_show_stops_the_deploy_before_the_claim_and_the_proof(fake):
+    r = run(fake, DEPLOY, ssm=BASE + [PAIR], FAKE_ECR="missing", **QUICK)
+    assert r.returncode == 1 and "the registry does not show the image" in r.stderr
+    assert "ecs run-task" not in cmds(fake) and not [c for c in cmds(fake) if c.startswith("claim ")]

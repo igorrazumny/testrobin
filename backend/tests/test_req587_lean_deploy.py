@@ -1,9 +1,9 @@
 """REQ-587 lean shape: guards for the AWS deploy scripts.
 
 A plain deploy must use the lean shape of REQ-587 as amended by REQ-594
-(0.25 vCPU / 2 GB on regular capacity, spot only as an explicit flag, agent on
-OpenAI direct while the ColdVault Platform is stopped), and the task must run
-in the load balancer's own availability zones.
+(0.25 vCPU / 2 GB on regular capacity, agent on OpenAI direct while the ColdVault
+Platform is stopped; since REQ-594's b2.4 spot capacity is refused), and the task
+must run in the load balancer's own availability zones.
 
 The behaviour tests evaluate the real marked blocks of the two scripts, not
 copies of them: the "deploy shape" and "capacity providers" blocks of
@@ -93,30 +93,25 @@ def test_size_arguments_override_the_default():
 
 
 def test_flags_work_in_any_position():
-    r = _shape("--spot", "1024", "4096", "--build")
-    assert r.stdout.split()[:4] == ["1024", "4096", "1", "FARGATE_SPOT"]
+    r = _shape("--on-demand", "1024", "4096", "--build")
+    assert r.stdout.split()[:4] == ["1024", "4096", "1", "FARGATE"]
     assert _shape("--build").stdout.split()[2:4] == ["1", "FARGATE"]
+    assert _shape("512", "--image", "sha256:" + "a" * 64, "1024").stdout.split()[:2] == ["512", "1024"]      # --image takes its value
 
 
-def test_spot_is_an_explicit_choice_and_on_demand_means_the_default():
-    assert _shape("--spot").stdout.split()[3] == "FARGATE_SPOT"
+def test_spot_is_refused_and_on_demand_means_the_default():
+    # REQ-594 b2.4 (its clause 9): the lifecycle owner starts every later task on the service's capacity, regular only
     assert _shape("--on-demand").stdout.split()[3] == "FARGATE"
-    # the same flag twice is not a contradiction
-    assert _shape("--spot", "--spot").stdout.split()[3] == "FARGATE_SPOT"
-
-
-def test_contradicting_capacity_flags_stop_the_deploy():
-    for args in (("--spot", "--on-demand"), ("--on-demand", "512", "--spot")):
+    for args in (("--spot",), ("1024", "--spot"), ("--on-demand", "--spot")):
         r = _shape(*args)
-        assert r.returncode == 1, r.stdout
-        assert "--spot and --on-demand contradict each other" in r.stderr
-        assert r.stdout == ""
+        assert r.returncode == 1 and r.stdout == "", r.stdout
+        assert "--spot is refused: the service runs on regular capacity (FARGATE)" in r.stderr
 
 
 def test_unknown_flag_fails_loudly():
     r = _shape("--bogus")
     assert r.returncode == 1
-    assert "unknown flag: --bogus" in r.stderr and "[--spot]" in r.stderr
+    assert "unknown flag: --bogus" in r.stderr and "(--build | --image sha256:<digest>)" in r.stderr
 
 
 def test_agent_provider_and_model_are_overridable():
@@ -152,8 +147,10 @@ def test_task_definition_uses_the_resolved_agent_settings():
 
 def test_service_runs_on_a_capacity_provider_not_a_fixed_launch_type():
     assert "--launch-type FARGATE" not in _DEPLOY
-    # once for create-service, once for update-service
-    assert _DEPLOY.count('--capacity-provider-strategy "capacityProvider=${CAPACITY},weight=1"') == 2
+    # REQ-594 b2.4: the one update goes through the deploy's claim, on FARGATE; no service is created on this path
+    assert "aws ecs update-service" not in _DEPLOY and "aws ecs create-service" not in _DEPLOY
+    claim = (_AWS / "deploy_claim.py").read_text(encoding="utf-8")
+    assert 'capacityProviderStrategy=[{"capacityProvider": CAPACITY, "weight": 1}]' in claim and 'CAPACITY = "FARGATE"' in claim
 
 
 def test_cluster_with_both_providers_is_left_alone():
@@ -229,7 +226,7 @@ def test_make_deploy_app_runs_the_fargate_script_from_a_clean_main_only():
     block = block[:block.index("\n\n")]
     assert 'if [ "$$BRANCH" != "main" ]' in block and 'git status --porcelain' in block
     # -n prints the recipe without running any of it
-    r = subprocess.run(["make", "-n", "deploy-app", "ARGS=--build --spot"], cwd=root,
+    r = subprocess.run(["make", "-n", "deploy-app", "ARGS=--build --end-runs"], cwd=root,
                        capture_output=True, text=True, check=False)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.strip().splitlines()[-1] == "bash deploy/aws/deploy-fargate.sh --build --spot"
+    assert r.stdout.strip().splitlines()[-1] == "bash deploy/aws/deploy-fargate.sh --build --end-runs"
