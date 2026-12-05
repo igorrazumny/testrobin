@@ -652,6 +652,10 @@ def test_a_record_of_another_account_or_name_is_not_acted_on(tmp_path, monkeypat
     text = copy.read_text()
     assert up.recover(world.cli(), attempt="b" * 32, **world.kwargs()) == 2 and world.invoked == [] and copy.read_text() == text
     assert "holds lines of another attempt" in world.said[-1]
+    path = world.folder / f"{ATTEMPT}.jsonl"
+    path.write_text("".join(line + "\n" for line in path.read_text().splitlines()[1:]))          # its begin line lost
+    assert up.recover(world.cli(), attempt=ATTEMPT, **world.kwargs()) == 2 and world.invoked == []
+    assert "does not begin with its begin line" in world.said[-1]
 
 
 def test_an_identity_is_a_meaningful_value():
