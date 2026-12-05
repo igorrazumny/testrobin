@@ -66,7 +66,7 @@ deploy-website:
 	bash deploy/aws/deploy-website.sh
 
 # REQ-587: the app -> AWS ECS Fargate (deploy/aws/deploy-fargate.sh), from a clean main only.
-# ARGS passes the script's options, e.g. make deploy-app ARGS="--build --spot".
+# ARGS passes the script's options, e.g. make deploy-app ARGS=--build; make deploy-app ARGS=--settle (REQ-594 b2.4).
 # (`make deploy` above is the retired Cloud Run path.)
 deploy-app:
 	@BRANCH=$$(git rev-parse --abbrev-ref HEAD); \
