@@ -26,12 +26,17 @@ is bound to one account, region, table and function.
                 change id INSYNC, what is wanted and the cutoff), then ONE complete, fsynced line in the attempts'
                 record, then ONE conditional write. 0 activated; 1 refused, nothing sent, or another owner; 2 NOT
                 KNOWN (never sent again). On an item that holds an owner it only shows the status.
+--update [--target COMMIT]   (section 15, v .23; with approval for that run) new code for the LIVE owner's function,
+                from a clean main: the freeze, the install, the barrier, the release, one check; deploy/aws/owner_update.py.
+                0 installed and released; 1 no update (nothing sent, never frozen, or the old code released); 2 unresolved.
+--update-recover   takes the last update attempt from its record and the world to its end (section 15's recovery).
 """
 import importlib.util
 import json
 import math
 import re
 import sys
+import types
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -41,7 +46,7 @@ FUNCTION = "testrobin-owner"
 INVOKE_READ_SECONDS = 360           # well above the function's 300 s: the handler can record the receipt and go on stepping
 INVOKE_CONNECT_SECONDS = 10
 FINAL = ("recorded", "stale")       # the owner's final answers for a receipt (the contract's section 6, point 2)
-USAGE = 'usage: owner_cli.py --status | --receipt FILE | --activate   (make owner ARGS=...)'
+USAGE = 'usage: owner_cli.py --status | --receipt FILE | --activate | --update [--target COMMIT] | --update-recover   (make owner ARGS=...)'
 
 
 def load(name):
@@ -131,6 +136,8 @@ WAITS = {   # per phase: what the owner waits for, and what an operator can do (
                    "opposite is sent meanwhile, the way back included",
                    "hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"; no switch clears an unknown"),
     "halted": ("nothing: nothing is sent and nothing is tried again by itself (why, above)", "read the reason; only a new back intent takes it up"),
+    "updating": ("the release by the code update that froze it (above): until then the owner is inert, a held receipt and a wake included",
+                 "when that update's command ended without its release: make owner ARGS=--update-recover"),
 }
 
 
@@ -216,6 +223,8 @@ OPTIONAL = {   # a member --status renders: its test when present, and what it i
     "task": (text, "text"), "definition": (text, "text"), "address": (text, "text"), "start": (text, "text"), "why": (text, "text"),
     "gate": (lambda v: isinstance(v, dict) and set(v) == {"admission", "seq"} and v["admission"] in ("closed", "open") and whole(v["seq"]),
              "the persisted gate: its admission, closed or open, and its whole sequence"),
+    "updating": (lambda v: isinstance(v, dict) and text(v.get("from")) and isinstance(v.get("attempt"), str) and re.fullmatch(r"[0-9a-f]{32}", v["attempt"]) is not None
+                 and text(v.get("target")) and finite(v.get("at")), "a code update's freeze: the phase it froze, its 32-hex attempt, its target and a finite time"),
 }
 
 
@@ -247,6 +256,8 @@ def waiting(state):
     task count with no recorded terminal answer is the barrier before every phase (I3); then the phase (section 4)."""
     if state["phase"] not in WAITS:
         return None
+    if state["phase"] == "updating":                   # frozen: the owner acts on nothing, the receipts included (the owner's 4c)
+        return WAITS["updating"]
     op = state.get("open") or {}
     if state.get("held"):
         return "the mover's answer for the held receipt of the name, which is handed in first at every step", NOTHING + "; the name's journal is shown below"
@@ -273,6 +284,9 @@ def described(state, version, jversion, now):
     is one the owner knows (an unknown one is shown, with what it waits for said as UNREADABLE)."""
     op, goal, wake, cycle, held = (state.get(key) or {} for key in ("open", "goal", "wake", "cycle", "held"))
     lines = [f"ownership:   ACTIVE: epoch {state['epoch']}, phase {state['phase']}, owner_version {version}, journal version {jversion}"]
+    if state.get("updating"):
+        update = state["updating"]
+        lines.append(f"updating:    attempt {update['attempt']}, target {update['target']}, since {age(update['at'], now)} (frozen from phase {update['from']})")
     if cycle:
         intent = "" if cycle.get("seq") is None else f" (intent {cycle['seq']})"
         lines.append(f"cycle:       {cycle['kind']}{intent}, began {age(cycle.get('began'), now)}")
@@ -890,7 +904,27 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
     return 2
 
 
-def main(argv, client=None, clients=None, journal=journal_view):
+def updater():
+    """deploy/aws/owner_update.py from this checkout: make owner ARGS=--update and --update-recover (section 15)."""
+    name = "owner_update_of_owner_cli"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, HERE / "owner_update.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        sys.modules[name] = module
+    return sys.modules[name]
+
+
+def this():
+    """This module as one object, whether it runs as the script or was loaded by its path."""
+    return sys.modules.get(__name__) or types.SimpleNamespace(**globals())
+
+
+def main(argv, client=None, clients=None, journal=journal_view, update=None):
+    if argv[:1] == ["--update"] and (len(argv) == 1 or (len(argv) == 3 and argv[1] == "--target")):
+        return (update or updater()).run(argv[2] if len(argv) == 3 else None, this(), clients)
+    if argv == ["--update-recover"]:
+        return (update or updater()).recover(this(), clients)
     if argv == ["--status"]:
         return status(clients or readers(), journal)
     if argv[:1] == ["--receipt"] and len(argv) == 2:

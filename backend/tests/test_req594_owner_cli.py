@@ -214,7 +214,8 @@ OWNER = cli.load("owner")
 
 
 def test_every_phase_of_the_owner_has_its_plain_words():
-    assert set(cli.WAITS) == set(OWNER.PHASES) and all(waits and can for waits, can in cli.WAITS.values())
+    # and `updating`, the phase only an operator's code update writes (the owner's contract, 4c), which the owner does not know
+    assert set(cli.WAITS) == set(OWNER.PHASES) | {"updating"} and all(waits and can for waits, can in cli.WAITS.values())
 
 
 @pytest.mark.parametrize("phase", OWNER.PHASES)
