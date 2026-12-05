@@ -725,3 +725,21 @@ def test_an_account_that_cannot_be_read_refuses_an_activation_before_anything_el
     act = Activation(monkeypatch, account_fails=True)
     assert act.run() == 1 and act.setups == [] and not record.exists()
     assert "REFUSED, nothing was sent: the account could not be read (Throttling)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_an_attempts_record_that_does_not_decode_makes_the_attribution_not_known_never_not_ours(monkeypatch, record, capsys, before):
+    """The bytes are only read; an owner is never called "not ours" on them."""
+    record.parent.mkdir(parents=True, exist_ok=True)
+    record.write_bytes(json.dumps(ours(EPOCH)).encode() + b"\n\xff\xfe\n")
+    kept = record.read_bytes()
+    if before:
+        act = Activation(monkeypatch, before=owned())
+        assert act.run() == 1 and act.shown == ["status"]
+        assert "an owner is active already: epoch " + EPOCH + ", whether this command sent it is NOT KNOWN (the attempts' record could not be read)" in capsys.readouterr().out
+    else:
+        monkeypatch.setattr(cli, "record_attempt", lambda line: None)          # the attempt is recorded elsewhere here; the read is the point
+        act = Activation(monkeypatch, write="ConditionalCheckFailedException", after=[owned("f" * 32)])
+        assert act.run() == 1
+        assert "the item holds the owner " + "f" * 32 + ", whether this command sent it is NOT KNOWN" in capsys.readouterr().out
+    assert record.read_bytes() == kept

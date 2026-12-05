@@ -683,6 +683,17 @@ def sent_epochs(account, path=None):
     return epochs
 
 
+def attributed(there, account):
+    """Whether the owner `there` is one this command sent, by the scoped records: True, False, or None when that is not
+    known: the account or the record could not be read (an undecodable record is never evidence of "not ours")."""
+    if account is None:
+        return None
+    try:
+        return there in sent_epochs(account)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 def owner_state(epoch, bound, at):
     """The owner's first state (section 9): proving, the route at the load balancer, the task bound without its start
     id, seq_floor the gate's sequence (0 for null), the producer's wake pending and unserved, the intents through the
@@ -751,9 +762,10 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
         show()
         return 1
     if there is not None:                          # the read-only path, before any credential, gate or setup is read
-        mine = None if account is None else there in sent_epochs(account)
+        mine = attributed(there, account)
         if mine is None:
-            said = f"whether this command sent it is NOT KNOWN ({unread})"
+            why = unread if account is None else "the attempts' record could not be read"
+            said = f"whether this command sent it is NOT KNOWN ({why})"
         else:
             said = "one this command sent" if mine else "NOT one this command sent"
         say(f"an owner is active already: epoch {there}, {said}; nothing was sent; its status follows")
@@ -807,8 +819,9 @@ def activate(clients, show, fetch=download, now=None, clock=None, sleep=None, ne
         say(f"ACTIVATED: epoch {epoch}; the write's answer was lost and the epoch is found on the item")
         return 0
     if there is not None:
-        mine = there in sent_epochs(account)
-        say(f"not activated by this write: the item holds the owner {there}, {'one this command sent earlier' if mine else 'NOT one this command sent'}")
+        mine = attributed(there, account)
+        said = {True: "one this command sent earlier", False: "NOT one this command sent", None: "whether this command sent it is NOT KNOWN (the attempts' record could not be read)"}
+        say(f"not activated by this write: the item holds the owner {there}, {said[mine]}")
         return 0 if mine else 1
     if said == "conflict":
         say("REFUSED by the item's condition: the name's journal moved, or an owner came and is not readable now; nothing was applied")
