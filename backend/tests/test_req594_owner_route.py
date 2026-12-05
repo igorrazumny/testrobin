@@ -101,6 +101,19 @@ def test_a_first_preparation_from_alb_publishes_the_origin_name_for_the_bound_ta
     assert (w.state["prepared"]["task"], w.state["prepared"]["start"]) == (w.task["arn"], w.task["start"])
 
 
+def test_a_replacement_during_a_first_preparation_from_alb_is_published_before_it_is_proved():
+    """route_after (v .17, D2): under alb with route work under way, the way up of a new process publishes first; the
+    name is the new process's before the token names it."""
+    w = World()
+    w.state.update(route="alb", prepared=None)
+    w.alb, w.name = True, ("parked", None)
+    w.want["route"] = {"kind": "direct", "seq": 1, "epoch": "e1", "gen": 0, "old": False}
+    assert owner.step(w)["state"] == "progress" and phase(w) == "publishing" and w.name == ("parked", None)
+    w.replace()
+    run(w)
+    assert w.state["route"] == "prepared" and w.state["prepared"]["task"] == w.task["arn"] and w.name == ("live", w.task["address"])
+
+
 MALFORMED = {   # 4b, the migration (v .17): an ABSENT member reads as its default; a PRESENT one that is malformed is Unreadable
     "a leaving without its since": {"route": "leaving", "route_gen": 1, "prepared": None, "leaving": {"seq": 1, "gen": 1, "epoch": "e1", "retry": 0}},
     "a leaving whose since is a boolean": {"route": "leaving", "route_gen": 1, "prepared": None, "leaving": {"seq": 1, "gen": 1, "epoch": "e1", "since": True, "retry": 0}},
