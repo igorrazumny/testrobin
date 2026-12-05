@@ -386,10 +386,12 @@ if [ "$END_RUNS" = "1" ]; then GUARD+=(--end-runs); fi
 "${GUARD[@]}" || exit 1
 # --- end deploy guard ---
 
-# --- the deploy's claim (REQ-594 b2.4; the adapter's contract, section 9, v .17 and .18) ---
+# --- the deploy's claim (REQ-594 b2.4; the adapter's contract, section 9, v .17 to .19) ---
 # Acquired before the first change: the item read as ONE inactive item without a claim, the service as the one ACTIVE
 # service. Until the deployment's request is sent, every stop of this script cancels the claim this run holds (a sent
 # claim and another run's claim are never removed); from the request on, the helper settles it or ends PENDING.
+# Only a cancel that ends 0 is a resolved cancel (v .19): any other end, one that could not run included, leaves the
+# claim possibly held, and the run ends PENDING (2) whatever the step said; both explanations stay printed.
 WORK="$(mktemp -d)" || die "mktemp failed"
 STATE="$WORK/claim.json"
 PRESEND=0
@@ -398,8 +400,10 @@ on_exit() {
   trap - EXIT
   if [ "$PRESEND" = "1" ]; then
     "${CLAIM[@]}" cancel "$STATE"; kept=$?
-    if [ "$kept" = "2" ]; then rc=2                                # the claim may still be held: PENDING, whatever the step said
-    elif [ "$rc" = "2" ] && [ "$kept" = "0" ]; then rc=1; fi       # pending, then cancelled: nothing was sent
+    if [ "$kept" != "0" ]; then                                    # no proof of a cancel: the claim may still be held
+      echo "deploy: PENDING: this run's claim is not known to be cancelled (its cancel ended ${kept}); make deploy-app ARGS=--settle settles or cancels it" >&2
+      rc=2
+    elif [ "$rc" = "2" ]; then rc=1; fi                            # pending, then cancelled: nothing was sent
   fi
   rm -rf "$WORK"
   exit "$rc"
