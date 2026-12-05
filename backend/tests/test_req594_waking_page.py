@@ -580,3 +580,22 @@ def test_the_mock_refuses_a_wrong_hash_and_counts_only_the_pages_body(mock):
     assert status == 202 and answer["asked"] is True and answer["state"] == "waking"
     stats = json.loads(urllib.request.urlopen(mock + "/_mock/stats", timeout=5).read())
     assert stats["posts"] == 2 and stats["wakes"] == 1
+
+
+def test_an_original_form_post_is_answered_as_its_get_and_kept_apart(mock):
+    """TC-REQ-594-89's original form POST meets the waking document, and the mock keeps it apart
+    from the wake's POSTs, so a browser check can see that entry and Retry ask with GET and never send it again."""
+    request = urllib.request.Request(mock + "/runs/new?x=1", data=b"name=a", method="POST",
+                                     headers={"content-type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(request, timeout=5) as r:
+        assert r.status == 200 and r.read() == PAGE.read_bytes() and r.headers["Cache-Control"] == "no-store"
+    with urllib.request.urlopen(mock + "/runs/new?x=1", timeout=5) as r:
+        assert r.status == 200 and r.read() == PAGE.read_bytes()
+    stats = json.loads(urllib.request.urlopen(mock + "/_mock/stats", timeout=5).read())
+    assert stats["original_posts"] == 1 and stats["original_paths"] == ["/runs/new?x=1"] and stats["posts"] == 0 and stats["wakes"] == 0
+    request = urllib.request.Request(mock + "/_other", data=b"", method="POST")
+    try:
+        urllib.request.urlopen(request, timeout=5)
+        raise AssertionError("a POST to another control path was answered")
+    except urllib.error.HTTPError as e:
+        assert e.code == 404
