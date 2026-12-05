@@ -108,6 +108,10 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
 
   var STATUS_URL = "/_wake/status";
   var WAKE_URL = "/_wake";
+  // The wake's one body and that body's SHA-256 (REQ-594 step 6, the wake commands' contract, 3.1 and 4.2): the wake
+  // function counts a POST only with exactly these bytes and this hash, which CloudFront's signing of a body relies on.
+  var WAKE_BODY = "{\"wake\":\"page\"}";
+  var WAKE_BODY_SHA256 = "9cb8c2195b65e1a67c55d422cd4c733e8bb9e95ff23243ad4e890057c428a1e4";
   var POLL_MS = 3000;
   // REQ-594 clause 4: give up after 3 minutes, whatever the network does. Tests may
   // shorten it by setting window.__WAKE_FAIL_AFTER_MS before this script runs.
@@ -130,19 +134,23 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
   function el(id) { return document.getElementById(id); }
   function fill(s, vars) { return s.replace(/\{(\w+)\}/g, function (_, k) { return vars[k] || ""; }); }
   function now() { return Date.now(); }
+  // The visitor's own address: path and query, never the fragment (contract 4.3).
+  function here() { return location.pathname + location.search; }
+  // A time up to 60 s ahead of now still counts: the device clock can be set back a little between loads.
+  function time(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= now() + 60000; }
+  function count(v) { return typeof v === "number" && v >= 0 && v <= 1000 && Math.floor(v) === v; }
 
   // The attempt lives in sessionStorage, or in window.name when storage is
   // blocked (it survives reloads in the same tab), so the deadline and the
-  // pacing hold either way.
-  // A stored attempt is used only if its times and count make sense; anything else
-  // (edited, truncated, from another version) starts a new attempt. A time up to 60 s
-  // ahead of now still counts: the device clock can be set back a little between loads.
+  // pacing hold either way. It keeps its id (new for each attempt), its start,
+  // its last sign of life, the pacing of entries, and its current wake episode:
+  // the episode's number, whether its wake is recorded, and when (contract 4.1).
+  // A stored attempt is used only if all of that makes sense; anything else
+  // (edited, truncated, from another version) starts a new attempt.
   function valid(a) {
-    var t = now();
-    function time(v) { return typeof v === "number" && isFinite(v) && v >= 0 && v <= t + 60000; }
-    return !!a && typeof a === "object" && time(a.start) && time(a.seen) && time(a.lastReload) &&
-      a.start <= a.seen && typeof a.reloads === "number" && a.reloads >= 0 && a.reloads <= 1000 &&
-      Math.floor(a.reloads) === a.reloads;
+    return !!a && typeof a === "object" && typeof a.id === "string" && /^[0-9a-f]{16}$/.test(a.id) &&
+      time(a.start) && time(a.seen) && time(a.lastReload) && a.start <= a.seen && count(a.reloads) &&
+      count(a.episode) && (a.asked === true ? time(a.askedAt) : a.asked === false && a.askedAt === null);
   }
   function load() {
     var a = null;
@@ -162,10 +170,45 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
     try { sessionStorage.removeItem(KEY); } catch (e) { /* nothing stored */ }
     try { if (window.name.indexOf(NAME_PREFIX) === 0) window.name = ""; } catch (e) { /* nothing stored */ }
   }
+  function newId() {
+    var bytes = new Uint8Array(8);
+    try { window.crypto.getRandomValues(bytes); } catch (e) {
+      for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+    }
+    return Array.prototype.map.call(bytes, function (b) { return ("0" + b.toString(16)).slice(-2); }).join("");
+  }
+  function fresh() {
+    var t = now();
+    return { id: newId(), start: t, seen: t, reloads: 0, lastReload: 0, episode: 0, asked: false, askedAt: null, mark: null };
+  }
+  // When this document's own navigation began, on the wall clock of the attempt's
+  // deadline: the time now less the time this document's clock has run since its
+  // navigation began (contract 4.1). null when it cannot be read, or when it is not
+  // a finite time between the mark's own time less 5 s and now.
+  function begun(mark) {
+    try {
+      var ran = window.performance && typeof window.performance.now === "function" ? window.performance.now() : NaN;
+      var at = now() - ran;
+      return isFinite(at) && at >= mark.at - 5000 && at <= now() ? at : null;
+    } catch (e) { return null; }
+  }
 
+  // A load with a handoff mark of this attempt and of this address is the
+  // attempt's own navigation to enter: judged by when it BEGAN, it keeps the
+  // attempt (also past SAME_ATTEMPT_MS) when it began before the deadline, and
+  // starts a new attempt when it began at or after it. Every load consumes the
+  // mark. Any other load: the same attempt within SAME_ATTEMPT_MS of its last
+  // sign of life, else a new one.
   var attempt = load();
-  if (!attempt || now() - attempt.seen > SAME_ATTEMPT_MS) {
-    attempt = { start: now(), seen: now(), reloads: 0, lastReload: 0 };
+  var mark = attempt ? attempt.mark : null;
+  var ambiguous = false;
+  if (attempt) attempt.mark = null;
+  if (attempt && mark && typeof mark === "object" && mark.id === attempt.id && mark.target === here() && time(mark.at)) {
+    var started = begun(mark);
+    if (started === null) ambiguous = true;
+    else if (started >= attempt.start + FAIL_AFTER_MS) attempt = fresh();
+  } else if (!attempt || now() - attempt.seen > SAME_ATTEMPT_MS) {
+    attempt = fresh();
   }
   save(attempt);
 
@@ -242,11 +285,10 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
     el("status").textContent = fill(line, { elapsed: elapsed });
   }
 
-  function wake() {
-    try {
-      var req = send(WAKE_URL, { method: "POST", cache: "no-store", headers: { "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" } });
-      req.response.then(req.done, req.done);
-    } catch (e) { /* the next poll retries */ }
+  // The visit's wake request: the page's one body with its hash (contract 4.2).
+  function ask() {
+    return send(WAKE_URL, { method: "POST", cache: "no-store", body: WAKE_BODY,
+                            headers: { "content-type": "application/json", "x-amz-content-sha256": WAKE_BODY_SHA256 } });
   }
 
   function fail() {
@@ -262,21 +304,35 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
     el("failed-title").focus();
   }
 
+  // Entering and Retry both take a fresh GET of the visitor's own address,
+  // replacing this page in the history: never reload() (which can send a form
+  // again) and never a fragment-only navigation (which fetches nothing).
   function enter() {
     if (failed || expired()) { fail(); return; }
     attempt.reloads += 1;
     attempt.lastReload = now();
     attempt.seen = now();
+    attempt.mark = { id: attempt.id, target: here(), at: now() };
     save(attempt);
-    location.reload();
+    location.replace(here());
   }
 
-  function poll(first) {
+  function later(ms) { timer = setTimeout(poll, ms); }
+
+  // While the current episode's wake is not recorded, every poll asks for it with
+  // the POST, whatever the status shows; once it is recorded, polls read the
+  // status. Entering needs that record AND a status read begun after it, in the
+  // same episode, saying "awake". "asleep" after the record starts a new episode
+  // (the deadline is kept); an answer of an earlier episode is ignored.
+  function poll() {
     if (failed) return;
     attempt.seen = now();
     save(attempt);
     if (expired()) { fail(); return; }
-    var req = send(STATUS_URL, { cache: "no-store" });
+    var episode = attempt.episode;
+    var asking = !attempt.asked;
+    var sent = now();
+    var req = asking ? ask() : send(STATUS_URL, { cache: "no-store" });
     req.response
       .then(function (r) { return r.ok ? r.json() : null; })
       .catch(function () { return null; })
@@ -285,25 +341,42 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
         if (failed) return;
         // An answer that arrives after the deadline is not acted on.
         if (expired()) { fail(); return; }
+        if (episode !== attempt.episode) { later(POLL_MS); return; }
         var state = info && typeof info.state === "string" ? info.state : null;
         last = { state: state, info: info };
         render(state, info);
-        // Clause 3: a visit that runs this page starts the app, unless the app is
-        // already waking or awake, so reloads while an edge catches up post nothing.
-        if (state === "asleep" || (first && state !== "waking" && state !== "awake")) wake();
-        var wait = POLL_MS;
-        if (state === "awake") {
+        if (asking) {
+          // Only "asked": true records the wake; "unknown", false, an error or no
+          // answer asks again at the next poll. A POST's own state never enters.
+          if (info && info.asked === true) {
+            attempt.asked = true;
+            attempt.askedAt = now();
+            save(attempt);
+          }
+          later(POLL_MS);
+          return;
+        }
+        if (state === "asleep") {
+          attempt.episode += 1;
+          attempt.asked = false;
+          attempt.askedAt = null;
+          save(attempt);
+          later(POLL_MS);
+          return;
+        }
+        if (state === "awake" && sent > attempt.askedAt) {
           var due = reloadDue();
           if (now() >= due) { enter(); return; }
-          wait = Math.min(POLL_MS, Math.max(250, due - now()));
+          later(Math.min(POLL_MS, Math.max(250, due - now())));
+          return;
         }
-        timer = setTimeout(poll, wait);
+        later(POLL_MS);
       });
   }
 
   el("retry").addEventListener("click", function () {
     forget();
-    location.reload();
+    location.replace(here());
   });
 
   render(null, null);
@@ -315,7 +388,8 @@ h1{margin:0;max-width:820px;font-size:34px;line-height:1.2;font-weight:700;color
     if (expired()) { fail(); return; }
     render(last.state, last.info);
   }, 1000);
-  poll(true);
+  // A handoff whose navigation's start cannot be read is ambiguous: the failed state, with Retry.
+  if (ambiguous) fail(); else poll();
 })();
 </script>
 </body>

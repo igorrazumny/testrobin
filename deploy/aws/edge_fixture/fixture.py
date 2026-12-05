@@ -42,7 +42,7 @@ STATUS_LINE, WAKE_LINE = '  var STATUS_URL = "/_wake/status";\n', '  var WAKE_UR
 NEUTERED_STATUS, NEUTERED_WAKE = '  var STATUS_URL = "/fixture-no-status";\n', '  var WAKE_URL = "/fixture-no-wake";\n'
 
 
-REVIEWED_PAGE = "5a94929d36354e30b890f19c3efe5b760e06f36f26ebf68a4b87093eeed4ecf1"   # SHA-256 of deploy/aws/waking-page/index.html as reviewed
+REVIEWED_PAGE = "a7b9f3db0eee71a3a12f26a3ed43b2601bfc3fbcf1f6760f981df19275b40a76"   # SHA-256 of deploy/aws/waking-page/index.html as reviewed
 ZIP_TIME = (2026, 12, 1, 0, 0, 0)                   # a fixed time for both entries, so the zip's bytes do not change with the clock
 
 

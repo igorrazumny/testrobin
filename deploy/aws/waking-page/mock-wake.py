@@ -8,9 +8,11 @@ Usage:
                                                [--scenario normal|fail|sleeping]
 
 Contract:
-  POST /_wake         202, {"state", "since", "expected_seconds"}; repeated posts cause one wake. Like the wake
-                      function behind CloudFront's origin access control (REQ-594 step 3), a POST without the
-                      empty body's SHA-256 in x-amz-content-sha256, or with a body, is refused with 403
+  POST /_wake         202, {"state", "since", "expected_seconds", "asked"}; repeated posts cause one wake. Like
+                      CloudFront's origin access control, a POST whose x-amz-content-sha256 is not its own body's
+                      SHA-256 is refused with 403; like the wake function's live mode (REQ-594 step 6, the wake
+                      commands' contract 3.1), only the body {"wake":"page"} asks for a wake ("asked": true); any
+                      other body is answered like the status with "asked": false
   GET  /_wake/status  200, the same JSON, Cache-Control: no-store
 Every other path serves the waking page (no-store) until the app is awake, then a
 stand-in app page that names the path, so a deep link can be followed end to end.
@@ -26,6 +28,7 @@ GET /_mock/stats returns counters for tests: posts, wakes, status_checks, waking
 and page_times (seconds since start at which each waking page was served).
 """
 import argparse
+import hashlib
 import html
 import json
 import threading
@@ -35,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 PAGE = (Path(__file__).parent / "index.html").read_bytes()
-EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+WAKE_BODY = b'{"wake":"page"}'      # the page's one body (contract 3.1 and 4.2)
 SLEEP_SECONDS = 5
 HANG_SECONDS = 600
 
@@ -74,15 +77,15 @@ class Wake:
             "expected_seconds": None if self.state == "awake" else self.wake_seconds,
         }
 
-    def post(self):
+    def post(self, counted):
         with self.lock:
             self.stats["posts"] += 1
             self._advance()
-            if self.state == "asleep":
+            if counted and self.state == "asleep":
                 self._start(time.time())
-            elif self.state == "going-to-sleep":
+            elif counted and self.state == "going-to-sleep":
                 self.queued = True
-            return self._json()
+            return dict(self._json(), asked=counted)
 
     def take_first_status(self):
         """The --first-status mode for the first status request; None after that."""
@@ -124,12 +127,13 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(data).encode(), "application/json")
 
     def do_POST(self):
-        signed = (self.headers.get("x-amz-content-sha256") == EMPTY_SHA256
-                  and int(self.headers.get("Content-Length") or 0) == 0)
-        if self.path == "/_wake" and not signed:   # Lambda refuses it before the function runs
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length > 0 else b""
+        signed = self.headers.get("x-amz-content-sha256") == hashlib.sha256(body).hexdigest()
+        if self.path == "/_wake" and not signed:   # refused before the function runs, as by the origin access control
             self._json(403, {"message": "Forbidden"})
         elif self.path == "/_wake":
-            self._json(202, WAKE.post())
+            self._json(202, WAKE.post(body == WAKE_BODY))
         else:
             self._send(404, b"not found", "text/plain")
 

@@ -1,9 +1,11 @@
-"""REQ-594 phase 2, step 3: the waking page's POST carries the empty body's SHA-256, which Lambda behind CloudFront's
-origin access control needs on a POST (wake plan revision 3, section 4), and the page's mock refuses a POST without it,
-so the page's own checks (TC-REQ-594-W02 to W09) keep proving that the page sends it.
+"""REQ-594: the waking page (deploy/aws/waking-page/index.html) by the wake commands' contract v .4, section 4 (step 6,
+part 4 (c)): the body the page sends and that body's own hash, and the local mock (mock-wake.py), which refuses a POST
+whose hash is not its body's own and counts only the page's body. The page's behaviour traced with the wake function's
+handler is this suite's second part.
 """
+import hashlib
 import json
-import shutil
+import re
 import socket
 import subprocess
 import sys
@@ -17,50 +19,23 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = ROOT / "deploy" / "aws" / "waking-page" / "index.html"
 MOCK = ROOT / "deploy" / "aws" / "waking-page" / "mock-wake.py"
-EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-
-# The page's own script, run in Node with stand-ins for the browser: every fetch is recorded; the status answers
-# "asleep", so the page posts /_wake; timers never fire, so the run ends after the first poll and its post.
-_RUNNER = r'''
-const fs = require("fs");
-const html = fs.readFileSync(process.argv[2], "utf8");
-const script = html.slice(html.lastIndexOf("<script>") + 8, html.lastIndexOf("</script>"));
-const calls = [];
-const node = () => ({ textContent: "", hidden: false, style: {}, classList: { add() {}, remove() {} },
-  setAttribute() {}, removeAttribute() {}, addEventListener() {}, focus() {}, firstElementChild: { style: {} } });
-const document = { title: "", getElementById: node, querySelectorAll: () => [] };
-const store = {};
-const sessionStorage = { getItem: k => store[k] || null, setItem: (k, v) => { store[k] = v; }, removeItem: k => { delete store[k]; } };
-const window = { name: "", AbortController };
-const fetch = (url, opts) => {
-  calls.push({ url, method: opts.method || "GET", cache: opts.cache, headers: opts.headers || {} });
-  return Promise.resolve({ ok: true, json: () => Promise.resolve({ state: "asleep", since: null, expected_seconds: 90 }) });
-};
-const never = () => 0;
-new Function("window", "document", "sessionStorage", "location", "fetch", "setTimeout", "clearTimeout",
-             "setInterval", "clearInterval", script)(window, document, sessionStorage, { reload() {} }, fetch,
-                                                     never, never, never, never);
-setImmediate(() => setImmediate(() => console.log(JSON.stringify(calls))));
-'''
+BODY = b'{"wake":"page"}'
+HASH = hashlib.sha256(BODY).hexdigest()
 
 
-@pytest.mark.skipif(shutil.which("node") is None, reason="Node is not installed")
-def test_the_pages_post_carries_the_empty_bodys_hash(tmp_path):
-    runner = tmp_path / "runner.js"
-    runner.write_text(_RUNNER)
-    out = subprocess.run(["node", str(runner), str(PAGE)], capture_output=True, text=True, timeout=30)
-    assert out.returncode == 0, out.stderr
-    assert json.loads(out.stdout) == [
-        {"url": "/_wake/status", "method": "GET", "cache": "no-store", "headers": {}},
-        {"url": "/_wake", "method": "POST", "cache": "no-store", "headers": {"x-amz-content-sha256": EMPTY_SHA256}}]
+# --- the body and its hash ------------------------------------------------------------------------------------------
+
+def test_the_pages_body_is_the_one_the_function_counts_and_its_hash_is_that_bodys_own():
+    text = PAGE.read_text(encoding="utf-8")
+    body = json.loads(re.search(r'var WAKE_BODY = (".*");', text).group(1))
+    assert body.encode() == BODY == b'{"wake":"page"}'
+    assert re.search(r'var WAKE_BODY_SHA256 = "([0-9a-f]{64})";', text).group(1) == HASH
+    lines = [line for line in text.splitlines() if "x-amz-content-sha256" in line]
+    assert len(lines) == 1 and '"x-amz-content-sha256": WAKE_BODY_SHA256' in lines[0]
+    assert "location.reload(" not in text and text.count("location.replace(here())") == 2
 
 
-def test_the_hash_is_the_empty_bodys_and_the_post_is_the_only_line_that_carries_it():
-    import hashlib
-    assert hashlib.sha256(b"").hexdigest() == EMPTY_SHA256
-    lines = [line for line in PAGE.read_text(encoding="utf-8").splitlines() if "x-amz-content-sha256" in line]
-    assert len(lines) == 1 and 'send(WAKE_URL, { method: "POST"' in lines[0] and EMPTY_SHA256 in lines[0]
-
+# --- the local mock --------------------------------------------------------------------------------------------------
 
 @pytest.fixture
 def mock():
@@ -85,17 +60,20 @@ def post(base, headers=None, data=b""):
     request = urllib.request.Request(base + "/_wake", data=data, method="POST", headers=headers or {})
     try:
         with urllib.request.urlopen(request, timeout=5) as r:
-            return r.status
+            return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
-        return e.code
+        return e.code, None
 
 
-def test_the_mock_refuses_a_post_without_the_hash_or_with_a_body(mock):
-    assert post(mock) == 403
-    assert post(mock, {"x-amz-content-sha256": "0" * 64}) == 403
-    assert post(mock, {"x-amz-content-sha256": EMPTY_SHA256}, b'{"x": 1}') == 403
+def test_the_mock_refuses_a_wrong_hash_and_counts_only_the_pages_body(mock):
+    assert post(mock)[0] == 403                                                  # no hash
+    assert post(mock, {"x-amz-content-sha256": "0" * 64}, BODY)[0] == 403       # not the body's own
+    other = b'{"wake": "page"}'
+    status, answer = post(mock, {"x-amz-content-sha256": hashlib.sha256(other).hexdigest()}, other)
+    assert status == 202 and answer["asked"] is False
     stats = json.loads(urllib.request.urlopen(mock + "/_mock/stats", timeout=5).read())
-    assert stats["posts"] == 0 and stats["wakes"] == 0                        # none of them reached the wake
-    assert post(mock, {"x-amz-content-sha256": EMPTY_SHA256}) == 202
+    assert stats["posts"] == 1 and stats["wakes"] == 0
+    status, answer = post(mock, {"x-amz-content-sha256": HASH, "content-type": "application/json"}, BODY)
+    assert status == 202 and answer["asked"] is True and answer["state"] == "waking"
     stats = json.loads(urllib.request.urlopen(mock + "/_mock/stats", timeout=5).read())
-    assert stats["posts"] == 1 and stats["wakes"] == 1
+    assert stats["posts"] == 2 and stats["wakes"] == 1
