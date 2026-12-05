@@ -47,8 +47,24 @@ if cmd == "sts get-caller-identity":
     print(S["caller"])
 elif cmd == "dynamodb get-item":
     pk = json.loads(arg("--key"))["pk"]["S"]
-    if any(pk.startswith(u) for u in S.get("unreadable", [])): fail("An error occurred (ProvisionedThroughputExceededException) when calling the GetItem operation")
+    reads = S.setdefault("reads", {}); reads[pk] = reads.get(pk, 0) + 1; save()
+    late = S.get("unreadable_after", {})   # pk: how many reads of it are answered before it fails (the mode's read first)
+    if any(pk.startswith(u) for u in S.get("unreadable", [])) or (pk in late and reads[pk] > late[pk]):
+        fail("An error occurred (ProvisionedThroughputExceededException) when calling the GetItem operation")
     item = items.get(pk)
+    script = S.get("app_script")          # live: the owner's state at each read of app, in turn (the last repeats)
+    if pk == "app" and script:
+        owner = script[min(reads[pk], len(script)) - 1]
+        epoch = owner.get("epoch", "e" * 32) if isinstance(owner, dict) else "e" * 32
+        item = {"pk": {"S": "app"}, "owner": {"S": json.dumps(owner)}, "owner_version": {"N": str(6 + reads[pk])},
+                "origin_journal": {"S": json.dumps({"active": {"epoch": epoch}})}, "origin_version": {"N": "3"}}
+        bump = S.get("later_at_app_read")     # another operator's later sleep lands at that read of app
+        if bump and reads[pk] == bump and "intent#live" in items:
+            it = items["intent#live"]; seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq)
+            it["op"] = typed({"kind": "sleep", "seq": seq, "at": time.time(), "force": False, "by": "arn:aws:iam::123456789012:user/other", "id": "later%d" % seq})
+            save()
+    if pk == "intent#live" and S.get("live_unreadable_after") is not None and reads[pk] > S["live_unreadable_after"]:
+        fail("An error occurred (ProvisionedThroughputExceededException) when calling the GetItem operation")
     if item and arg("--projection-expression"):
         item = {k: v for k, v in item.items() if k == arg("--projection-expression")}
     if item: print(json.dumps({"Item": item}))   # the AWS CLI prints nothing at all for a missing item
@@ -85,7 +101,8 @@ elif cmd == "dynamodb transact-write-items":
         names = body.get("ExpressionAttributeNames", {})
         assert all(n.startswith("#") for n in names) and set(re.findall(r"#\w+", cond + body.get("UpdateExpression", ""))) <= set(names)
         if cond == "attribute_not_exists(#pk)": ok = cur is None
-        elif cond == "#seq = :seq": ok = cur is not None and plain(cur["seq"]) == plain(vals[":seq"])
+        elif cond == "attribute_not_exists(#seq)": ok = cur is None or "seq" not in cur      # live: a wake-only item is valid
+        elif cond == "#seq = :seq": ok = cur is not None and "seq" in cur and plain(cur["seq"]) == plain(vals[":seq"])
         else: raise SystemExit("unknown condition " + cond)
         reasons.append("None" if ok else "ConditionalCheckFailed")
     if any(r != "None" for r in reasons):
@@ -98,15 +115,22 @@ elif cmd == "dynamodb transact-write-items":
         names, vals = body["ExpressionAttributeNames"], body["ExpressionAttributeValues"]
         expr = body["UpdateExpression"]
         sets, _, removes = expr.partition(" REMOVE ")
+        sets, _, adds = sets.partition(" ADD ")
         for part in sets[len("SET "):].split(", "):
             n, v = part.split(" = "); it[names[n]] = vals[v]
         for n in filter(None, removes.split(", ")): it.pop(names[n], None)
+        for part in filter(None, adds.split(", ")):
+            n, v = part.split(" "); it[names[n]] = typed(int(plain(it.get(names[n], {"N": "0"}))) + int(plain(vals[v])))
     save()
     if what == "lost-then-intervene":   # applied, the answer lost, and another operator's wake lands after it
         it = items["intent#dry-run"]; seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq)
         it["op"] = typed({"kind": "wake", "seq": seq, "at": time.time(), "by": "arn:aws:iam::123456789012:user/other", "id": "other%d" % seq})
         save(); what = "lost"
     if what == "lost": fail("Read timeout on endpoint URL: \"https://dynamodb.us-east-2.amazonaws.com/\"")
+elif cmd == "lambda invoke" and arg("--function-name") == "testrobin-owner":   # live: the nudge
+    if nxt("owner_invoke") == "throttle": fail("An error occurred (TooManyRequestsException) when calling the Invoke operation: Rate exceeded")
+    open(a[a.index("--cli-binary-format") + 2], "w").write("")
+    print("202")
 elif cmd == "lambda invoke":
     what = nxt("invoke")
     if what == "throttle": fail("An error occurred (TooManyRequestsException) when calling the Invoke operation: Rate exceeded")
@@ -340,7 +364,7 @@ def test_a_first_command_on_an_empty_table_writes_and_status_reads(world, capsys
 
 def test_an_unread_outcome_after_writing_never_says_nothing_was_sent(world, capsys):
     """Regression case."""
-    state(world, invoke=["throttle"], unreadable=["app"])
+    state(world, invoke=["throttle"], unreadable_after={"app": 1})    # the mode's read of app is answered; the outcome's is not
     code, out, err = main(capsys, "wake")
     assert code == 0 and "written: intent 1: wake" in out and "was written; its outcome could not be read" in out
     assert "nothing was sent" not in out + err
@@ -535,9 +559,9 @@ def test_a_clock_jump_during_the_read_stops_before_sending(world, capsys, monkey
     now = [1000.0]
     original = cmd.version
 
-    def suspended():
+    def suspended(live=False):
         now[0] += 90000
-        return original()
+        return original(live)
     monkeypatch.setattr(cmd, "version", suspended)
     with pytest.raises(cmd.Stop, match="passed before the write could be sent, so it is not sent; nothing was written"):
         cmd.write(cmd.intent("wake", CALLER, time.time()), clock=lambda: now[0], steady=lambda: 0.0)
@@ -574,11 +598,11 @@ def test_after_a_lost_answer_every_exit_says_unresolved(world, capsys, monkeypat
         original = cmd.version
         calls_made = []
 
-        def version():
+        def version(live=False):
             calls_made.append(1)
             if len(calls_made) > 1:
                 raise cmd.Stop("could not read intent#dry-run (ProvisionedThroughputExceededException); nothing was sent")
-            return original()
+            return original(live)
         monkeypatch.setattr(cmd, "version", version)
         state(world, tx=["lost-unapplied"])
         code, _, err = main(capsys, "wake")
