@@ -1,0 +1,145 @@
+"""REQ-594 step 6: make owner ARGS=--update (deploy/aws/owner_update.py; the adapter's contract, section 15, v .22). This
+first part: the target and its package, the attempt's record, the configuration the operating model needs, and the
+protocol-rest predicate. Stand-ins only: no AWS, no network."""
+import base64
+import hashlib
+import importlib.util
+import io
+import zipfile
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+up = _load("owner_update_under_test", ROOT / "deploy/aws/owner_update.py")
+cli = _load("owner_cli_for_update", ROOT / "deploy/aws/owner_cli.py")
+MAIN, OLD, SIDE = "a" * 40, "b" * 40, "c" * 40
+
+
+class Git:
+    """A stand-in for git: origin/main, its first-parent line, HEAD, the tree's status and the five modules."""
+
+    def __init__(self, head=MAIN, dirty=b"", line=(MAIN, OLD)):
+        self.head, self.dirty, self.line, self.asked = head, dirty, line, []
+
+    def __call__(self, *args):
+        self.asked.append(args)
+        if args[:2] == ("rev-parse", "origin/main"):
+            return MAIN.encode()
+        if args[:2] == ("rev-parse", "HEAD"):
+            return self.head.encode()
+        if args[0] == "status":
+            return self.dirty
+        if args[:2] == ("rev-parse", "--verify"):
+            return args[2].split("^")[0].encode()
+        if args[:2] == ("rev-list", "--first-parent"):
+            return "\n".join(self.line).encode()
+        if args[0] == "show":
+            return f"# {args[1]}\n".encode()
+        raise AssertionError(args)
+
+
+def test_the_target_is_a_first_parent_commit_or_this_clean_main():
+    assert up.target_commit(None, Git()) == MAIN
+    assert up.target_commit(OLD, Git()) == OLD                                  # an earlier released main state
+    for git, given, why in ((Git(head=OLD), None, "not origin/main"), (Git(dirty=b" M x"), None, "has changes"),
+                            (Git(), SIDE, "first-parent")):
+        with pytest.raises(up.Refused, match=why):
+            up.target_commit(given, git)
+
+
+def test_the_package_is_deterministic_and_named_by_its_hash():
+    raw, sha, files = up.package(MAIN, cli.MODULES, Git())
+    again, sha_again, _ = up.package(MAIN, cli.MODULES, Git())
+    assert raw == again and sha == sha_again == base64.b64encode(hashlib.sha256(raw).digest()).decode()
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        infos = archive.infolist()
+        assert [i.filename for i in infos] == sorted(cli.MODULES)
+        assert {i.date_time for i in infos} == {up.ZIP_TIME} and {i.external_attr >> 16 for i in infos} == {0o100644}
+        assert all(archive.read(name) == files[name] for name in cli.MODULES)
+
+
+def test_the_record_keeps_whole_lines_and_ignores_a_cut_last_one(tmp_path):
+    written = []
+    record = up.Record(lambda line, path: written.append((line, path)), attempt="f" * 32, folder=tmp_path)
+    record.line("begin", lambda: 5.0, target=MAIN)
+    assert written == [({"kind": "begin", "attempt": "f" * 32, "at": 5.0, "target": MAIN}, tmp_path / ("f" * 32 + ".jsonl"))]
+    path = tmp_path / "r.jsonl"
+    path.write_text('{"kind": "begin"}\n{"kind": "freeze"}\n{"kind": "fro')
+    assert [line["kind"] for line in up.Record.read(path)] == ["begin", "freeze"]
+
+
+class Lam:
+    """A stand-in for the Lambda client's reads, as the function is set up; `bad` changes one answer."""
+
+    def __init__(self, **bad):
+        self.conf = {"Timeout": 300, "Runtime": "python3.13", "Architectures": ["arm64"],
+                     "LoggingConfig": {"LogFormat": "Text", "LogGroup": "/aws/lambda/testrobin-owner"}, "SnapStart": {"ApplyOn": "None"}}
+        self.conf.update(bad.pop("conf", {}))
+        self.reserved, self.provisioned = bad.pop("reserved", 1), bad.pop("provisioned", [])
+        self.settings = dict({"MaximumRetryAttempts": 0, "MaximumEventAgeInSeconds": 60}, **bad.pop("settings", {}))
+
+    def get_function(self, **asked):
+        return {"Configuration": dict(self.conf), "Code": {"Location": "x"}}
+
+    def get_function_concurrency(self, **asked):
+        return {"ReservedConcurrentExecutions": self.reserved} if self.reserved is not None else {}
+
+    def list_provisioned_concurrency_configs(self, **asked):
+        return {"ProvisionedConcurrencyConfigs": self.provisioned}
+
+    def get_function_event_invoke_config(self, **asked):
+        return dict(self.settings)
+
+
+def test_the_operating_models_configuration_is_read_before_anything_is_sent():
+    wrong, answer = up.configuration_problems(Lam(), "testrobin-owner", cli.empty_vpc)
+    assert wrong == [] and answer["Configuration"]["Timeout"] == 300
+    for bad, said in (({"conf": {"Timeout": 900}}, "timeout"), ({"conf": {"Layers": [{"Arn": "x"}]}}, "layer"),
+                      ({"conf": {"VpcConfig": {"SubnetIds": ["s"], "SecurityGroupIds": [], "VpcId": "v"}}}, "VPC"),
+                      ({"conf": {"LoggingConfig": {"LogFormat": "JSON", "LogGroup": "/aws/lambda/testrobin-owner"}}}, "log"),
+                      ({"conf": {"SnapStart": {"ApplyOn": "PublishedVersions"}}}, "SnapStart"), ({"reserved": None}, "reserved"),
+                      ({"reserved": 2}, "reserved"), ({"provisioned": [{"x": 1}]}, "provisioned"),
+                      ({"settings": {"MaximumRetryAttempts": 2}}, "asynchronous"), ({"settings": {"MaximumEventAgeInSeconds": 3600}}, "asynchronous")):
+        wrong, _ = up.configuration_problems(Lam(**bad), "testrobin-owner", cli.empty_vpc)
+        assert len(wrong) == 1 and said in wrong[0], (bad, wrong)
+
+
+def at_rest(**more):
+    state = {"epoch": "e1", "phase": "awake", "task": "arn:task/1", "start": "s1", "definition": "testrobin:66", "address": "18.222.4.254",
+             "gate": {"admission": "open", "seq": 2}, "seq_floor": 1, "wake": {"pending": 2, "served": 2}, "sleep_seen": 3, "back_seen": 1,
+             "open": None, "cycle": None, "deadline": None, "goal": None, "held": None, "affected": [], "route": "alb", "done": []}
+    state.update(more)
+    return state
+
+
+NOTHING = {"wake": 2, "sleep": 3, "back": 1, "direct": 0, "leave": 0, "commit": None}
+
+
+def rest(state, want=NOTHING):
+    return up.rest_problems(state, want, cli.form_problems, cli.whole, cli.text)
+
+
+def test_protocol_rest_is_the_predicate_written_in_section_15():
+    assert rest(at_rest()) == []
+    asleep = at_rest(phase="asleep", task=None, start=None, definition=None, address=None, gate=None)
+    assert rest(asleep) == []
+    for change in ({"phase": "closing"}, {"open": {"kind": "gate", "id": "g", "commands": [{"admission": "closed", "seq": 3}]}},
+                   {"held": {"claim": "c", "outcome": "accepted"}}, {"goal": {"kind": "recover", "since": 1.0}},
+                   {"cycle": {"kind": "sleep", "seq": 4, "began": 1.0}}, {"deadline": 5.0}, {"affected": ["arn:task/0"]}, {"carried": [1]},
+                   {"wake": {"pending": 3, "served": 2}}, {"wake": {"pending": True, "served": 2}}, {"route": "prepared"}, {"epoch": None},
+                   {"task": None}, {"sleep_seen": -1}, {"done": {}}):
+        assert rest(at_rest(**change)), change
+    assert rest(dict(asleep, task="arn:task/1"))                                # asleep with a bound process
+    for want in (dict(NOTHING, wake=3), dict(NOTHING, sleep=4), dict(NOTHING, back=2), dict(NOTHING, direct=1),
+                 dict(NOTHING, leave=1), dict(NOTHING, commit={"seq": 2})):
+        assert rest(at_rest(), want), want
