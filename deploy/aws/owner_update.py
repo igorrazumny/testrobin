@@ -17,6 +17,7 @@ import base64
 import hashlib
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -132,10 +133,20 @@ def configuration_problems(lam, function, empty_vpc):
     return wrong, answer
 
 
-def rest_problems(state, want, form_problems, whole, text):
-    """Why the owner's state and what is wanted are not at PROTOCOL rest (section 15, written out); empty when they are.
-    `form_problems` is owner_cli's check of every rendered member's form; the journal's whole-journal check is the
-    caller's, with the mover's own unsound(). Physical rest is not claimed."""
+def declared_model(source):
+    """The route model a target's owner.py declares (its ROUTE_MODEL line), None when it declares none: code from
+    before part 5 (the owner's contract 4b, "The update and the route")."""
+    found = re.search(rb'^ROUTE_MODEL = "([^"]+)"', source or b"", re.MULTILINE)
+    return found.group(1).decode() if found else None
+
+
+def rest_problems(state, want, form_problems, whole, text, owner, target_model):
+    """Why the owner's state and what is wanted are not at PROTOCOL rest (section 15, written out, with the owner's
+    contract 4b, "The update and the route", v .17); empty when they are. `form_problems` is owner_cli's check of every
+    rendered member's form, the route's members included; the journal's whole-journal check is the caller's, with the
+    mover's own unsound(). A route other than a QUIET alb (route alb with no route work) is admitted only when the
+    target declares the route model of this code, `owner`'s ROUTE_MODEL; a malformed route state is never a quiet alb.
+    The latest route intent must be none, or seen by its kind's watermark. Physical rest is not claimed."""
     wrong = list(form_problems(state))
     if not text(state.get("epoch")):
         wrong.append("its epoch is not a text")
@@ -157,8 +168,15 @@ def rest_problems(state, want, form_problems, whole, text):
         wrong.append("its wake is not a mapping of whole numbers")
     elif wake["pending"] != wake["served"]:
         wrong.append("a wake is latched and not yet served")
-    if state.get("route", "alb") != "alb":
-        wrong.append("its route is not alb: part 5's route model is not in this code")
+    try:
+        routed = owner.route_state(state)            # absent members read as the migration says; a malformed one is a form problem above
+    except owner.Unreadable:
+        routed = None
+        if not wrong:
+            wrong.append("its route's members are malformed: no route model is read from it, and it is never a quiet alb")
+    if routed is not None and (routed["route"] != "alb" or routed["route_work"] is not None) and target_model != owner.ROUTE_MODEL:
+        wrong.append(f"its route is {routed['route']}" + (" with route work under way" if routed["route_work"] is not None else "")
+                     + f": only a target that declares the route model {owner.ROUTE_MODEL} may take it over (this target declares {target_model or 'none'})")
     if not isinstance(state.get("done", []), list):
         wrong.append("its done is not a list")
     if wrong:
@@ -168,10 +186,9 @@ def rest_problems(state, want, form_problems, whole, text):
         wrong.append("a wake is asked and not yet latched")
     if want.get("sleep", 0) > state.get("sleep_seen", 0):
         wrong.append("a sleep is asked and not yet seen")
-    if want.get("back", 0) > state.get("back_seen", 0):
-        wrong.append("a way back is asked and not yet seen")
-    if want.get("direct", 0) or want.get("leave", 0) or want.get("commit") is not None:
-        wrong.append("a route intent is wanted, which this code has no branch for: it is not \"nothing wanted\"")
+    route = want.get("route")
+    if route is not None and route["seq"] > int(routed.get(owner.WATERMARKS[route["kind"]]) or 0):
+        wrong.append(f"the route intent {route['kind']} {route['seq']} is not yet seen by its watermark: it is not \"nothing wanted\"")
     return wrong
 
 
@@ -491,7 +508,7 @@ def prepare(target, cli, clients, git, now, attempt=None):
         raise
     except Exception as failed:  # noqa: BLE001 - never taken for "nothing wanted"
         raise Refused(f"what is wanted could not be read ({error_of(failed)[0]})") from None
-    wrong = rest_problems(state, want, cli.form_problems, cli.whole, cli.text)
+    wrong = rest_problems(state, want, cli.form_problems, cli.whole, cli.text, cli.load("owner"), declared_model(files.get("owner.py")))
     if wrong:
         raise Refused("the owner is not at protocol rest: " + "; ".join(wrong))
     attempt = attempt or uuid.uuid4().hex
