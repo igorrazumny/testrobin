@@ -164,3 +164,75 @@ def rest_problems(state, want, form_problems, whole, text):
     if want.get("direct", 0) or want.get("leave", 0) or want.get("commit") is not None:
         wrong.append("a route intent is wanted, which this code has no branch for: it is not \"nothing wanted\"")
     return wrong
+
+
+# --- the freeze and the release: the owner's contract, section 4c ---------------------------------------------------
+
+def texts(item):
+    """(owner text, owner version, journal text, journal version) of the item as DynamoDB answered it, exactly; None
+    when any of the four is not there or not of its type: then no condition can be written on it."""
+    try:
+        return item["owner"]["S"], int(item["owner_version"]["N"]), item["origin_journal"]["S"], int(item["origin_version"]["N"])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def frozen_text(owner_text, attempt, target, at):
+    """The owner's text with phase "updating" and the one member `updating` {from, attempt, target, at}; every other
+    member exactly as read."""
+    state = json.loads(owner_text)
+    return json.dumps(dict(state, phase="updating", updating={"from": state.get("phase"), "attempt": attempt, "target": target, "at": at}),
+                      sort_keys=True)
+
+
+def freeze_request(table, key, read, frozen):
+    """Write 1: conditional on both versions and both texts exactly as read; both versions + 1; the journal's text kept."""
+    owner, version, journal, jversion = read
+    return dict(TableName=table, Key=key, UpdateExpression="SET #o = :new, #ov = :ov1, #jv = :jv1",
+                ConditionExpression="#o = :o AND #ov = :ov AND #j = :j AND #jv = :jv",
+                ExpressionAttributeNames={"#o": "owner", "#ov": "owner_version", "#j": "origin_journal", "#jv": "origin_version"},
+                ExpressionAttributeValues={":o": {"S": owner}, ":ov": {"N": str(version)}, ":j": {"S": journal}, ":jv": {"N": str(jversion)},
+                                           ":new": {"S": frozen}, ":ov1": {"N": str(version + 1)}, ":jv1": {"N": str(jversion + 1)}},
+                ReturnValues="NONE")
+
+
+def release_request(table, key, read, frozen):
+    """Write 2: conditional on the frozen versions, the frozen owner's text and the journal's text exactly; both versions
+    + 1 again; the owner's text back to the state read before the freeze, its own JSON."""
+    owner, version, journal, jversion = read
+    return dict(TableName=table, Key=key, UpdateExpression="SET #o = :old, #ov = :ov2, #jv = :jv2",
+                ConditionExpression="#o = :f AND #ov = :ov1 AND #j = :j AND #jv = :jv1",
+                ExpressionAttributeNames={"#o": "owner", "#ov": "owner_version", "#j": "origin_journal", "#jv": "origin_version"},
+                ExpressionAttributeValues={":f": {"S": frozen}, ":ov1": {"N": str(version + 1)}, ":j": {"S": journal}, ":jv1": {"N": str(jversion + 1)},
+                                           ":old": {"S": owner}, ":ov2": {"N": str(version + 2)}, ":jv2": {"N": str(jversion + 2)}},
+                ReturnValues="NONE")
+
+
+def send(ddb, request, code_of, conflict):
+    """ONE conditional UpdateItem: "ok" | "conflict" (its condition failed: not applied) | "unknown" (it may have been)."""
+    try:
+        ddb.update_item(**request)
+    except Exception as failed:  # noqa: BLE001 - only the service's own failed condition says "not applied"
+        return "conflict" if code_of(failed) == conflict else "unknown"
+    return "ok"
+
+
+def frozen_by(current, read, frozen):
+    """Whether the item reads frozen EXACTLY as this attempt writes it (write 1 applied, nothing after it)."""
+    return current == (frozen, read[1] + 1, read[2], read[3] + 1)
+
+
+def released_by(current, read, frozen, attempt, epoch, coherent):
+    """Release test (b): ONE coherent activation (`coherent`, the store's own reading of the same item) of the SAME
+    epoch, BOTH versions at least the frozen ones + 1, and no `updating` of this attempt. The permitted writers make the
+    first such state this attempt's release, whatever the target did after it (the owner's contract, 4c)."""
+    if current is None or not coherent:
+        return False
+    owner, version, _, jversion = current
+    try:
+        state = json.loads(owner)
+    except ValueError:
+        return False
+    mine = isinstance(state.get("updating"), dict) and state["updating"].get("attempt") == attempt
+    return (state.get("epoch") == epoch and state.get("phase") != "updating" and not mine
+            and version >= read[1] + 2 and jversion >= read[3] + 2)

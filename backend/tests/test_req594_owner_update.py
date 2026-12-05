@@ -143,3 +143,68 @@ def test_protocol_rest_is_the_predicate_written_in_section_15():
     for want in (dict(NOTHING, wake=3), dict(NOTHING, sleep=4), dict(NOTHING, back=2), dict(NOTHING, direct=1),
                  dict(NOTHING, leave=1), dict(NOTHING, commit={"seq": 2})):
         assert rest(at_rest(), want), want
+
+
+# --- the freeze and the release (the owner's contract, 4c) ----------------------------------------------------------
+
+class Table:
+    """The item app as DynamoDB holds it; UpdateItem evaluates exactly the "#a = :b AND ..." conditions these writes send."""
+
+    def __init__(self, item, fail=None):
+        self.item, self.fail, self.sent = item, fail, []
+
+    def update_item(self, **request):
+        self.sent.append(request)
+        if self.fail:
+            raise self.fail
+        names, values = request["ExpressionAttributeNames"], request["ExpressionAttributeValues"]
+        for clause in request["ConditionExpression"].split(" AND "):
+            name, value = clause.split(" = ")
+            if self.item.get(names[name]) != values[value]:
+                error = Exception("ConditionalCheckFailedException")
+                error.response = {"Error": {"Code": "ConditionalCheckFailedException"}}
+                raise error
+        for part in request["UpdateExpression"][len("SET "):].split(", "):
+            name, value = part.split(" = ")
+            self.item[names[name]] = values[value]
+
+
+def code_of(failed):
+    return getattr(failed, "response", {}).get("Error", {}).get("Code")
+
+
+STATE = at_rest()
+ITEM = {"pk": {"S": "app"}, "owner": {"S": cli.json.dumps(STATE, sort_keys=True)}, "owner_version": {"N": "7"},
+        "origin_journal": {"S": '{"active": {"epoch": "e1"}}'}, "origin_version": {"N": "29"}}
+
+
+def test_the_freeze_and_the_release_are_the_two_conditional_writes_of_4c():
+    table, read = Table(dict(ITEM)), up.texts(ITEM)
+    frozen = up.frozen_text(read[0], "f" * 32, "SHA=", 100.0)
+    assert cli.json.loads(frozen) == dict(STATE, phase="updating", updating={"from": "awake", "attempt": "f" * 32, "target": "SHA=", "at": 100.0})
+    assert up.send(table, up.freeze_request("t", {"pk": {"S": "app"}}, read, frozen), code_of, "ConditionalCheckFailedException") == "ok"
+    assert up.frozen_by(up.texts(table.item), read, frozen) and table.item["origin_journal"] == ITEM["origin_journal"]
+    again = up.send(table, up.freeze_request("t", {"pk": {"S": "app"}}, read, frozen), code_of, "ConditionalCheckFailedException")
+    assert again == "conflict"                                                   # the first landed first: the read decides
+    assert up.send(table, up.release_request("t", {"pk": {"S": "app"}}, read, frozen), code_of, "ConditionalCheckFailedException") == "ok"
+    assert up.texts(table.item) == (read[0], 9, read[2], 31)                     # the read state's own JSON, both versions + 2
+    assert up.released_by(up.texts(table.item), read, frozen, "f" * 32, "e1", coherent=True)
+
+
+def test_the_release_test_reads_b_and_c_apart():
+    read = up.texts(ITEM)
+    frozen = up.frozen_text(read[0], "f" * 32, "SHA=", 100.0)
+    after = (cli.json.dumps(dict(STATE, wake={"pending": 3, "served": 3}), sort_keys=True), 10, read[2], 31)    # the target stepped since
+    assert up.released_by(after, read, frozen, "f" * 32, "e1", coherent=True)
+    assert not up.released_by((frozen, 8, read[2], 30), read, frozen, "f" * 32, "e1", coherent=True)          # still frozen: (a)
+    assert not up.released_by((cli.json.dumps(dict(STATE, epoch="e2"), sort_keys=True), 10, read[2], 31), read, frozen, "f" * 32, "e1", True)
+    assert not up.released_by(after, read, frozen, "f" * 32, "e1", coherent=False)
+    other = cli.json.dumps(dict(STATE, phase="updating", updating={"attempt": "0" * 32}), sort_keys=True)
+    assert not up.released_by((other, 10, read[2], 31), read, frozen, "f" * 32, "e1", coherent=True)          # another attempt: (c)
+    assert not up.released_by((after[0], 9, read[2], 30), read, frozen, "f" * 32, "e1", coherent=True)        # the journal's version not advanced
+
+
+def test_a_send_is_ok_a_failed_condition_or_unknown():
+    lost = Exception("Read timeout")
+    assert up.send(Table(dict(ITEM), fail=lost), {"x": 1}, code_of, "ConditionalCheckFailedException") == "unknown"
+    assert up.texts({"owner": {"S": "x"}}) is None
