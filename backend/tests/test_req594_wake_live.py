@@ -1,7 +1,9 @@
 """REQ-594 step 6 part 4 (c): the wake function's live mode (deploy/aws/wake/wake.py; the wake commands' contract,
-the step 6 wake commands design v .4, sections 2 and 3). Stand-ins: the items app and
+the step 6 wake commands design v .5, sections 2 and 3). Stand-ins: the items app and
 intent#live as DynamoDB answers them, the one ADD (answered, lost or refused) and the owner's function. The dry run's
-own suite is test_req594_wake.py; its record() builds the reconciler's record here too."""
+own suite is test_req594_wake.py; its record() builds the reconciler's record here too. The shapes are production's,
+as the first live run read them (2026-12-05 14:18): the owner's state holds the PUBLIC address that the origin name
+publishes, the reconciler's record the task's PRIVATE address (RECORDED, what record() writes)."""
 import base64
 import hashlib
 import json
@@ -11,7 +13,8 @@ import pytest
 from backend.tests.test_req594_wake import PAGE, TD, NOW, event, load, rec, record
 
 LIVE = {"WAKE_MODE": "live", "LIFECYCLE_TABLE": "testrobin-lifecycle", "OWNER_FUNCTION": "testrobin-owner"}
-EPOCH, TASK, ADDRESS = "e" * 32, "task/0", "172.31.5.6"
+EPOCH, TASK = "e" * 32, "task/0"
+ADDRESS, RECORDED = "18.222.4.254", "172.31.5.6"          # the owner's public address; the record's private one
 BODY = b'{"wake":"page"}'
 HASH = hashlib.sha256(BODY).hexdigest()
 
@@ -120,10 +123,24 @@ def test_a_wake_or_a_sleep_in_progress_is_waking(wake, phase):
 
 
 def test_awake_needs_a_fresh_positive_record_of_the_owners_own_bound_task(wake):
-    assert answer(run(wake, app())[0])[1]["state"] == "awake"
+    assert answer(run(wake, app())[0])[1]["state"] == "awake"                                   # public beside private
     assert answer(run(wake, app(fresh=False))[0])[1]["state"] == "unknown"                       # stale
-    for other in ({"task": "task/9"}, {"definition": TD + "0"}, {"address": "10.0.0.9"}):              # a replacement started closed
+    for other in ({"task": "task/9"}, {"definition": TD + "0"}):                                    # a replacement started closed
         assert answer(run(wake, app(**other))[0])[1]["state"] == "unknown", other
+
+
+def test_the_addresses_are_never_compared(wake):
+    """The first live run's shapes (v .5): the owner's public address beside the record's private one is the owner's own
+    task; so is any other address, or none, on either side. The task is named by its ARN and revision alone."""
+    assert rec.plain(record(at=NOW)["dry_run"])["observed"]["tasks"][0]["address"] == RECORDED != ADDRESS
+    for owner_address in (ADDRESS, RECORDED, "10.0.0.9", "", None):
+        for task in ({"arn": TASK, "revision": TD, "address": RECORDED}, {"arn": TASK, "revision": TD, "address": "10.0.0.9"},
+                     {"arn": TASK, "revision": TD}):
+            state = bare("awake", address=owner_address)
+            if owner_address is None:
+                del state["address"]
+            response, log, db, _ = run(wake, owned(state, tasks=[task]))
+            assert answer(response)[1]["state"] == "awake" and db.writes == [], (owner_address, task, log["why"])
 
 
 def test_awake_needs_exactly_one_observed_task_and_it_the_owners(wake):
@@ -316,10 +333,11 @@ def test_a_present_wake_of_another_form_is_unreadable_and_nothing_is_written(wak
 
 
 @pytest.mark.parametrize("owner_less, task", [
-    (("task", "definition", "address"), {}),                                     # nothing on either side
-    ((), {}), (("task",), {"arn": TASK, "revision": TD, "address": ADDRESS}),
-    (("address",), {"arn": TASK, "revision": TD}), ((), {"arn": TASK, "revision": TD}), ((), {"arn": TASK, "address": ADDRESS}),
-    ((), {"revision": TD, "address": ADDRESS}), ((), {"arn": "", "revision": TD, "address": ADDRESS}),
+    (("task", "definition"), {}),                                                # nothing on either side
+    ((), {}), (("task",), {"arn": TASK, "revision": TD, "address": RECORDED}),
+    (("definition",), {"arn": TASK, "revision": TD, "address": RECORDED}), ((), {"arn": TASK, "address": RECORDED}),
+    ((), {"revision": TD, "address": RECORDED}), ((), {"arn": "", "revision": TD, "address": RECORDED}),
+    ((), {"arn": TASK, "revision": "", "address": RECORDED}),
 ])
 def test_equal_absences_are_no_identity_and_never_awake(wake, owner_less, task):
     state = {k: v for k, v in bare("awake").items() if k not in owner_less}
@@ -328,9 +346,11 @@ def test_equal_absences_are_no_identity_and_never_awake(wake, owner_less, task):
 
 
 def test_empty_texts_on_both_sides_are_no_identity(wake):
-    response, log, _, _ = run(wake, owned(bare("awake", address=""), tasks=[{"arn": TASK, "revision": TD, "address": ""}]))
-    assert answer(response)[1]["state"] == "unknown"
-    response, log, _, _ = run(wake, owned(bare("awake"), tasks=[{"arn": TASK, "revision": TD, "address": ADDRESS}]))
+    for empty in ({"task": ""}, {"definition": ""}):
+        side = {"arn": "" if "task" in empty else TASK, "revision": "" if "definition" in empty else TD, "address": RECORDED}
+        response, log, _, _ = run(wake, owned(bare("awake", **empty), tasks=[side]))
+        assert answer(response)[1]["state"] == "unknown", empty
+    response, log, _, _ = run(wake, owned(bare("awake"), tasks=[{"arn": TASK, "revision": TD, "address": RECORDED}]))
     assert answer(response)[1]["state"] == "awake"                                            # the whole identity matches
 
 
