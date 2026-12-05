@@ -126,6 +126,20 @@ def test_awake_needs_a_fresh_positive_record_of_the_owners_own_bound_task(wake):
         assert answer(run(wake, app(**other))[0])[1]["state"] == "unknown", other
 
 
+def test_awake_needs_exactly_one_observed_task_and_it_the_owners(wake):
+    """A record of two tasks, the first of them the owner's, is no proof of the owner's own task alone (3.4, row 6)."""
+    item = record(at=NOW, tasks=2)
+    item.update(owner("awake"))
+    assert answer(run(wake, item)[0])[1]["state"] == "unknown"
+
+
+def test_row_ones_reasons_are_kept_apart_in_the_log(wake):
+    """No active owner is said as such, never as a phase the owner does not know (3.4, row 1)."""
+    for item, why in (({"pk": {"S": "app"}}, "no owner is active"), (app(phase="dozing"), "the owner's phase is not one it knows"),
+                      (app(served="x"), "the owner's wake is not a mapping of whole numbers")):
+        assert run(wake, item)[1]["why"] == why, why
+
+
 def test_the_owners_state_and_the_record_come_from_one_read_of_app_then_intent_live(wake):
     _, _, db, _ = run(wake, app())
     assert db.reads == [{"TableName": "testrobin-lifecycle", "Key": {"pk": {"S": "app"}}, "ConsistentRead": True},

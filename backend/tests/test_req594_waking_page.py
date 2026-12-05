@@ -118,8 +118,9 @@ function visit(begunAt, perf, path, search) {     // a navigation begun at begun
   new Function("window", "document", "sessionStorage", "location", "fetch", "setTimeout", "clearTimeout",
                "setInterval", "clearInterval", "Date", script)(
     window, { title: "", getElementById: node, querySelectorAll() { return []; } }, storage, location, fetch,
-    function (fn, ms) { return timer(me, fn, ms, false); }, cancel,
-    function (fn, ms) { return timer(me, fn, ms, true); }, cancel, { now() { return clock; }, parse: Date.parse });
+    function (fn, ms) { return timer(me, fn, (Number(ms) || 0) + (plan.throttle_ms || 0), false); }, cancel,
+    function (fn, ms) { return timer(me, fn, (Number(ms) || 0) + (plan.throttle_ms || 0), true); }, cancel,
+    { now() { return clock; }, parse: Date.parse });
   tell(Object.assign({ kind: "loaded" }, snapshot()));
 }
 function navigate(url) {                         // the page's own location.replace(url)
@@ -166,7 +167,8 @@ class World:
 
     def __init__(self, timeline, pending=0, faults=None, navigations=None):
         self.timeline, self.pending, self.adds = sorted(timeline, key=lambda c: c[0]), pending, 0
-        self.faults, self.navigations = dict(faults or {}), list(navigations or [])
+        self.faults = faults if callable(faults) else dict(faults or {})      # by request, or a function of it
+        self.navigations = list(navigations or [])
         self.counts, self.wake = {}, None
 
     def owner_at(self, t):
@@ -179,7 +181,7 @@ class World:
     def fetch(self, msg):
         n = self.counts["all"] = self.counts.get("all", 0) + 1
         m = self.counts[msg["method"]] = self.counts.get(msg["method"], 0) + 1
-        fault = self.faults.get((msg["method"], m), self.faults.get(n))
+        fault = self.faults(msg) if callable(self.faults) else self.faults.get((msg["method"], m), self.faults.get(n))
         if fault == "drop":
             return {"never": True}
         if isinstance(fault, dict) and "answer" in fault:
@@ -410,6 +412,34 @@ def test_a_reload_within_the_attempt_asks_nothing_by_itself(runner, wake, storag
     assert [p["t"] for p in tr.posts()] == [0] and tr.requests(2) and all(r["method"] == "GET" for r in tr.requests(2))
     assert stored(tr, tr.of("loaded", 2)[0], storage)["id"] == stored(tr, tr.of("loaded", 1)[0], storage)["id"]
     assert entry(tr)[0]["doc"] == 2 and entry(tr)[0]["t"] >= 60000
+
+
+@needs_node
+@STORAGES
+def test_an_answer_after_the_deadline_is_not_acted_on_while_the_tabs_timers_are_held_back(runner, wake, storage):
+    """A tab in the background: its timers fire late (here 20 s), its network answers do not. A POST begun before the
+    deadline whose asked true arrives after it records nothing; the attempt fails at that answer (W09, section 4.1)."""
+    world = World([(0, {"phase": "asleep"})],
+                  faults=lambda msg: "drop" if msg["t"] < 150000 else {"after": 25000})
+    tr = trace(runner, wake, world, storage, throttle_ms=20000)
+    late = [p for p in tr.posts() if p["t"] >= 150000][0]
+    assert late["t"] < 180000 < late["t"] + 25000 and tr.answer(late)["asked"] is True and world.adds == 1
+    assert [f["t"] for f in tr.of("failed")] == [late["t"] + 25000] and not tr.of("navigate")
+    assert stored(tr, tr.of("end")[0], storage)["asked"] is False
+
+
+@needs_node
+@STORAGES
+@pytest.mark.parametrize("broken", [{"asked": "yes"}, {"asked": True, "askedAt": None}, {"asked": False, "askedAt": 1731249995000},
+                                    {"episode": -1}, {"episode": 1.5}])
+def test_a_stored_attempt_whose_wake_record_is_not_of_its_form_starts_a_new_attempt(runner, wake, storage, broken):
+    t0 = 1731250000000
+    attempt = dict({"id": "a" * 16, "start": t0 - 10000, "seen": t0 - 1000, "reloads": 0, "lastReload": 0, "episode": 0,
+                    "asked": True, "askedAt": t0 - 5000, "mark": None}, **broken)
+    preset = {"preset_storage": {KEY: json.dumps(attempt)}} if storage == "session" else \
+        {"preset_name": "testrobin-wake:" + json.dumps(attempt)}
+    tr = trace(runner, wake, World([(0, {"phase": "starting", "served": 1})]), storage, end_ms=20000, **preset)
+    assert stored(tr, tr.of("loaded", 1)[0], storage)["id"] != "a" * 16 and tr.requests()[0]["method"] == "POST"
 
 
 # --- the handoff mark, judged by when the navigation began (4.1) ---------------------------------------
