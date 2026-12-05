@@ -53,16 +53,17 @@ def test_a_sleep_that_is_not_newer_than_the_one_consumed_is_not_acknowledged():
     assert seen == ["idle"] and w.version == version and all(d["what"] != "already asleep" for d in w.state["done"])
 
 
-@pytest.mark.parametrize("due", ["wake", "back", "goal"])
-def test_a_sleep_wanted_with_a_due_wake_way_back_or_goal_is_not_acknowledged_while_asleep(due):
+@pytest.mark.parametrize("due", ["wake", "leave", "goal"])
+def test_a_sleep_wanted_with_a_due_wake_leave_or_goal_is_not_acknowledged_while_asleep(due):
     """P2: the start comes first and nothing is acknowledged while asleep; the sleep, still wanted, is taken by the
-    awake branch afterwards: begun after a wake or a recovery, refused while the way back is in force."""
+    awake branch afterwards: begun after a wake or a recovery, refused while a leave is in force (4b, v .17: the
+    way back begins with a leave, latched in any phase; a sleep is taken only under route direct, rule 1)."""
     w = asleep_world()
     w.want["sleep"] = 2
     if due == "wake":
         w.want["wake"] = 1
-    elif due == "back":
-        w.want["back"], w.alb = 1, True
+    elif due == "leave":
+        suite.leave(w, 1)
     else:
         w.state["goal"] = {"kind": "recover", "since": w.clock}              # a recovery the app is still owed (I10)
     starts = w.calls.count(("scale", 1))
@@ -72,7 +73,8 @@ def test_a_sleep_wanted_with_a_due_wake_way_back_or_goal_is_not_acknowledged_whi
     w.clock += 61
     run(w)                                               # the next run: the sleep, still wanted, is the awake branch's
     assert all(d["what"] != "already asleep" for d in w.state["done"])
-    if due == "back":
+    if due == "leave":
+        assert w.state["route"] == "leaving" and w.state["left"]["seq"] == 1
         assert phase(w) == "awake" and w.state["done"][-1]["what"] == "sleep refused" and w.state["done"][-1]["seq"] == 2 and w.state["sleep_seen"] == 2
     else:
         assert phase(w) == "waiting" and w.state["cycle"]["kind"] == "sleep" and w.state["cycle"]["seq"] == 2
