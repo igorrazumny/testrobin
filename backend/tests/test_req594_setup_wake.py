@@ -143,7 +143,8 @@ elif cmd == "lambda get-function-configuration":
     elif q.startswith("[LastUpdateStatus,"):
         if os.environ.get("FAKE_READBACK_FAIL"): denied()
         print("\t".join([os.environ.get("FAKE_CONFIG_STATUS", "Successful"), env.get("WAKE_MODE", "None"),
-                         env.get("OWNER_FUNCTION", "None"), env.get("LIFECYCLE_TABLE", "None"), str(state.get("timeout"))]))
+                         os.environ.get("FAKE_READBACK_OWNER") or env.get("OWNER_FUNCTION", "None"), env.get("LIFECYCLE_TABLE", "None"),
+                         os.environ.get("FAKE_READBACK_TIMEOUT") or str(state.get("timeout"))]))
     else: gone("unexpected query: " + str(q))
 elif cmd == "lambda get-account-settings": print("10\t10")
 elif cmd == "lambda put-function-concurrency":
@@ -699,7 +700,9 @@ def test_an_owner_gone_before_the_switch_leaves_the_configuration(fake):
     ({"FAKE_CONFIG_FAIL": "lost"}, 0, "update Successful, WAKE_MODE live"),          # applied, its answer lost
     ({"FAKE_CONFIG_FAIL": "refused"}, 1, "update Successful, WAKE_MODE dry-run"),    # not applied
     ({"FAKE_CONFIG_STATUS": "Failed"}, 1, "update Failed, WAKE_MODE live"),
-    ({"FAKE_READBACK_FAIL": "1"}, 1, None)])
+    ({"FAKE_READBACK_FAIL": "1"}, 1, None),
+    ({"FAKE_READBACK_OWNER": "another-owner"}, 1, "update Successful, WAKE_MODE live, OWNER_FUNCTION another-owner"),   # #627's fault 51
+    ({"FAKE_READBACK_TIMEOUT": "15"}, 1, "update Successful, WAKE_MODE live")])     # the dry run's 15 s, not live's 30 (#627's fault 50)
 def test_the_configurations_change_is_read_back_and_said_whatever_its_answer(fake, env, ends, said):
     """Section 2: an unknown answer after the configuration's change is no proof that it stayed unchanged."""
     r, made = live(fake, **env)
@@ -833,4 +836,3 @@ def test_live_with_the_role_gone_is_refused_before_any_change(fake):
     r = run(fake, "--live")
     assert r.returncode != 0 and "the role testrobin-wake is gone" in r.stderr and "nothing was changed" in r.stderr
     assert unchanged(calls(fake)[before:]) and mode(fake) == "dry-run"
-
