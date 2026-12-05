@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from backend.tests.test_req594_wake import PAGE, TD, NOW, event, load, record
+from backend.tests.test_req594_wake import PAGE, TD, NOW, event, load, rec, record
 
 LIVE = {"WAKE_MODE": "live", "LIFECYCLE_TABLE": "testrobin-lifecycle", "OWNER_FUNCTION": "testrobin-owner"}
 EPOCH, TASK, ADDRESS = "e" * 32, "task/0", "172.31.5.6"
@@ -219,17 +219,17 @@ def times(*values):
 
 
 def test_too_little_time_before_the_reads_answers_500_and_reads_nothing(wake):
-    response, log, db, inv = run(wake, app(), ev=post(), left=times(2 * wake.READ_ALLOWANCE))
-    assert response["statusCode"] == 500 and db.reads == [] and db.writes == []
+    response, log, db, inv = run(wake, app(), ev=post(), left=times(wake.READ_ALLOWANCE))
+    assert response["statusCode"] == 500 and db.reads == [] and db.writes == [] and log["error"] == "no time left"
 
 
 def test_too_little_time_before_the_add_writes_nothing_and_asks_again(wake):
-    response, log, db, inv = run(wake, app(phase="asleep"), ev=post(), left=times(30, wake.ONCE_ALLOWANCE))
+    response, log, db, inv = run(wake, app(phase="asleep"), ev=post(), left=times(30, 30, wake.ONCE_ALLOWANCE))
     assert answer(response)[1]["asked"] is False and db.writes == [] and inv.calls == []
 
 
 def test_too_little_time_before_the_nudge_skips_it_and_the_intent_stays(wake):
-    response, log, db, inv = run(wake, app(phase="asleep"), ev=post(), left=times(30, 30, wake.ONCE_ALLOWANCE))
+    response, log, db, inv = run(wake, app(phase="asleep"), ev=post(), left=times(30, 30, 30, wake.ONCE_ALLOWANCE))
     assert answer(response)[1]["asked"] is True and len(db.writes) == 1 and inv.calls == [] and log["nudge"].startswith("skipped")
 
 
@@ -243,3 +243,109 @@ def test_the_page_and_other_paths_do_not_read(wake):
     for ev, status in ((event("GET", "/_wake/page"), 200), (event("GET", "/other"), 404), (event("PUT", "/_wake"), 404)):
         response, log, db, inv = run(wake, app(), ev=ev)
         assert response["statusCode"] == status and db.reads == [] and db.writes == [] and inv.calls == []
+
+
+# --- Time admitted at each call, the forms, the body's bound -------------------------------
+
+def clocked(wake, item, intent=None, ev=None, spend=None):
+    """handle_live on a clock that making a client can spend: `spend` maps reader, writer or invoker to the seconds that
+    are left once it has made its client (the factories run BEFORE the time they leave is checked)."""
+    db, inv, left = Dynamo(item, intent), Lambda(), {"now": 30.0}
+
+    def made(name, client):
+        def factory():
+            if spend and name in spend:
+                left["now"] = spend[name]
+            return client
+        return factory
+    response, log = wake.handle_live(ev or event(), made("reader", db), made("writer", db), made("invoker", inv), NOW,
+                                     lambda: PAGE.read_text(), lambda: left["now"])
+    return response, log, db, inv
+
+
+def test_a_reader_that_spends_the_time_reads_nothing_and_answers_500(wake):
+    response, log, db, inv = clocked(wake, app(phase="asleep"), ev=post(), spend={"reader": 1.0})
+    assert response["statusCode"] == 500 and log["error"] == "no time left" and db.reads == [] and db.writes == [] and inv.calls == []
+
+
+def test_a_first_read_that_leaves_too_little_for_the_second_begins_no_second_read(wake):
+    response, log, db, inv = run(wake, app(phase="asleep"), ev=post(), left=times(30, wake.READ_ALLOWANCE))
+    assert response["statusCode"] == 500 and log["error"] == "no time left" and len(db.reads) == 1 and db.writes == [] and inv.calls == []
+
+
+def test_a_writer_that_spends_the_time_sends_no_add_and_asks_again(wake):
+    response, log, db, inv = clocked(wake, app(phase="asleep"), ev=post(), spend={"writer": 1.0})
+    assert answer(response)[1]["asked"] is False and log["add"] == "no time left" and db.writes == [] and inv.calls == []
+
+
+def test_an_invoker_that_spends_the_time_skips_the_nudge_and_keeps_the_add(wake):
+    response, log, db, inv = clocked(wake, app(phase="asleep"), ev=post(), spend={"invoker": 1.0})
+    assert answer(response)[1]["asked"] is True and len(db.writes) == 1 and inv.calls == [] and log["nudge"].startswith("skipped")
+
+
+def owned(state, tasks=None):
+    """The item app with a fresh positive record and the owner's state exactly as given: a member can be absent. `tasks`
+    replaces the record's observed tasks."""
+    item = record(at=NOW)
+    if tasks is not None:
+        dry = rec.plain(item["dry_run"])
+        dry["observed"]["tasks"] = tasks
+        item["dry_run"] = rec.typed(dry)
+    item.update({"owner": {"S": json.dumps(state)}, "owner_version": {"N": "7"},
+                 "origin_journal": {"S": json.dumps({"active": {"epoch": EPOCH}})}, "origin_version": {"N": "3"}})
+    return item
+
+
+def bare(phase="awake", **more):
+    return dict({"epoch": EPOCH, "phase": phase, "task": TASK, "definition": TD, "address": ADDRESS, "wake": {"pending": 0, "served": 0}}, **more)
+
+
+def test_only_an_absent_wake_takes_its_default(wake):
+    state = bare("asleep")
+    del state["wake"]
+    response, log, db, inv = run(wake, owned(state), ev=post())
+    assert answer(response)[1]["asked"] is True and len(db.writes) == 1                       # absent: served 0, the wake is asked
+
+
+@pytest.mark.parametrize("value", [None, [], [0, 0], {"pending": 0}, {"served": 0}, {"pending": 0, "served": -1},
+                                   {"pending": 0, "served": True}, {"pending": "0", "served": 0}, 0])
+def test_a_present_wake_of_another_form_is_unreadable_and_nothing_is_written(wake, value):
+    response, log, db, inv = run(wake, owned(bare("asleep", wake=value)), ev=post())
+    assert answer(response)[1] == {"state": "unknown", "since": None, "expected_seconds": 90, "asked": False}
+    assert log["why"] == "the owner's wake is not a mapping of whole numbers" and db.writes == [] and inv.calls == []
+
+
+@pytest.mark.parametrize("owner_less, task", [
+    (("task", "definition", "address"), {}),                                     # nothing on either side
+    ((), {}), (("task",), {"arn": TASK, "revision": TD, "address": ADDRESS}),
+    (("address",), {"arn": TASK, "revision": TD}), ((), {"arn": TASK, "revision": TD}), ((), {"arn": TASK, "address": ADDRESS}),
+    ((), {"revision": TD, "address": ADDRESS}), ((), {"arn": "", "revision": TD, "address": ADDRESS}),
+])
+def test_equal_absences_are_no_identity_and_never_awake(wake, owner_less, task):
+    state = {k: v for k, v in bare("awake").items() if k not in owner_less}
+    response, log, db, _ = run(wake, owned(state, tasks=[task]))
+    assert answer(response)[1]["state"] == "unknown" and log["why"].startswith("the owner is awake, and its bound task or the record's one task") and db.writes == []
+
+
+def test_empty_texts_on_both_sides_are_no_identity(wake):
+    response, log, _, _ = run(wake, owned(bare("awake", address=""), tasks=[{"arn": TASK, "revision": TD, "address": ""}]))
+    assert answer(response)[1]["state"] == "unknown"
+    response, log, _, _ = run(wake, owned(bare("awake"), tasks=[{"arn": TASK, "revision": TD, "address": ADDRESS}]))
+    assert answer(response)[1]["state"] == "awake"                                            # the whole identity matches
+
+
+def test_a_body_text_beyond_the_bound_is_never_decoded(wake, monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("a body beyond the bound was decoded")
+    monkeypatch.setattr(wake.base64, "b64decode", refuse)
+    long = event("POST", "/_wake", body="QUFB" * 23, isBase64Encoded=True, headers={"X-Amz-Content-Sha256": HASH})   # 92 > 88
+    response, log, db, inv = run(wake, app(phase="asleep"), ev=long)
+    assert answer(response)[1]["asked"] is False and db.writes == [] and inv.calls == []
+    plain = event("POST", "/_wake", body=BODY.decode() + " " * 50, isBase64Encoded=False, headers={"X-Amz-Content-Sha256": HASH})
+    assert run(wake, app(phase="asleep"), ev=plain)[2].writes == []
+
+    class Loud(str):                                     # a text that must not be encoded: it is beyond the bound
+        def encode(self, *args, **kwargs):
+            raise AssertionError("a body beyond the bound was encoded")
+    loud = event("POST", "/_wake", body=Loud(BODY.decode() + " " * 50), isBase64Encoded=False, headers={"X-Amz-Content-Sha256": HASH})
+    assert run(wake, app(phase="asleep"), ev=loud)[2].writes == []

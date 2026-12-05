@@ -15,7 +15,10 @@ Contract:
                       other body is answered like the status with "asked": false
   GET  /_wake/status  200, the same JSON, Cache-Control: no-store
 Every other path serves the waking page (no-store) until the app is awake, then a
-stand-in app page that names the path, so a deep link can be followed end to end.
+stand-in app page that names the path, so a deep link can be followed end to end. A POST to
+such a path (an original form POST that met the waking page; TC-REQ-594-89) is answered
+exactly as its GET would be, and counted apart in original_posts with its path, so a browser
+check can see that entry and Retry ask with GET and never send that POST again.
 
 Scenarios: normal wakes after --wake seconds; fail never becomes awake; sleeping starts
 in "going-to-sleep" for 5 s and runs a wake posted meanwhile as soon as the sleep ends.
@@ -24,8 +27,9 @@ like an edge that has not caught up yet.
 --first-status changes only the first status request: hang-headers never answers,
 hang-body sends the headers and part of the body and then stops, late:N answers after
 N seconds with the state at that moment.
-GET /_mock/stats returns counters for tests: posts, wakes, status_checks, waking_pages,
-and page_times (seconds since start at which each waking page was served).
+GET /_mock/stats returns counters for tests: posts (to /_wake), wakes, status_checks,
+waking_pages, original_posts with original_paths, and page_times (seconds since start at
+which each waking page was served).
 """
 import argparse
 import hashlib
@@ -50,8 +54,8 @@ class Wake:
         self.scenario = scenario
         self.wake_seconds = wake_seconds
         self.edge_lag = edge_lag
-        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0, "waking_pages": 0}
-        self.page_times = []
+        self.stats = {"posts": 0, "wakes": 0, "status_checks": 0, "waking_pages": 0, "original_posts": 0}
+        self.page_times, self.original_paths = [], []
         self.queued = False
         self.state = "going-to-sleep" if scenario == "sleeping" else "asleep"
         self.since = self.t0 = time.time()
@@ -109,9 +113,15 @@ class Wake:
             self.page_times.append(round(time.time() - self.t0, 2))
             return False
 
+    def original_post(self, path):
+        """A POST to a page's path: kept apart from the wake's own POSTs."""
+        with self.lock:
+            self.stats["original_posts"] += 1
+            self.original_paths.append(path)
+
     def counters(self):
         with self.lock:
-            return dict(self.stats, page_times=list(self.page_times))
+            return dict(self.stats, page_times=list(self.page_times), original_paths=list(self.original_paths))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -134,8 +144,20 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403, {"message": "Forbidden"})
         elif self.path == "/_wake":
             self._json(202, WAKE.post(body == WAKE_BODY))
-        else:
+        elif self.path.startswith("/_"):
             self._send(404, b"not found", "text/plain")
+        else:                                       # an original form POST: answered as its GET would be (TC-REQ-594-89)
+            WAKE.original_post(self.path)
+            self._page()
+
+    def _page(self):
+        """What a page's path serves: the waking page until the app is awake, then a stand-in app page."""
+        if WAKE.serves_app():
+            page = "<!doctype html><title>TestRobin app (mock)</title>" \
+                   f"<h1>TestRobin app (mock)</h1><p id='path'>{html.escape(self.path)}</p>"
+            self._send(200, page.encode(), "text/html; charset=utf-8")
+        else:
+            self._send(200, PAGE, "text/html; charset=utf-8")
 
     def do_GET(self):
         if self.path == "/_wake/status":
@@ -159,12 +181,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, WAKE.status())
         elif self.path == "/_mock/stats":
             self._json(200, WAKE.counters())
-        elif WAKE.serves_app():
-            page = "<!doctype html><title>TestRobin app (mock)</title>" \
-                   f"<h1>TestRobin app (mock)</h1><p id='path'>{html.escape(self.path)}</p>"
-            self._send(200, page.encode(), "text/html; charset=utf-8")
         else:
-            self._send(200, PAGE, "text/html; charset=utf-8")
+            self._page()
 
     def log_message(self, *args):
         pass

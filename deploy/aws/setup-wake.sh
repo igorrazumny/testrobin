@@ -146,6 +146,62 @@ if state is None:
     sys.exit(3)
 print("an owner is active: epoch %s, phase %s" % (state.get("epoch"), state.get("phase")))' "$LIFECYCLE" "$WORK/app.json" "$TABLE"
 }
+# The live mode's access, read and never repaired: the URL is AuthType AWS_IAM and the
+# function's policy is EXACTLY the distribution's two statements as this setup's add-permission writes them, compared
+# whole. Prints what it found; returns 1 with the reason when it is anything else, unreadable included.
+access_now() {  # needs FUNCTION_ARN and DIST_ARN
+  local auth
+  auth=$(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" --query AuthType --output text \
+    2>"$WORK/access.err") || { echo "the function's URL could not be read, or there is none ($(head -c 200 "$WORK/access.err" | tr '\n' ' '))"; return 1; }
+  [ "$auth" = AWS_IAM ] || { echo "the function's URL is AuthType ${auth:-none}, not AWS_IAM"; return 1; }
+  aws lambda get-policy --function-name "$NAME" --region "$REGION" --query Policy --output text > "$WORK/access.json" \
+    2>"$WORK/access.err" || { echo "the function's policy could not be read, or there is none ($(head -c 200 "$WORK/access.err" | tr '\n' ' '))"; return 1; }
+  python3 -I -c 'import json, sys
+function, dist = sys.argv[2:4]
+def statement(sid, action, narrow):
+    return {"Sid": sid, "Effect": "Allow", "Principal": {"Service": "cloudfront.amazonaws.com"}, "Action": action, "Resource": function,
+            "Condition": dict(narrow, ArnLike={"AWS:SourceArn": dist})}
+want = [statement("cloudfront-url", "lambda:InvokeFunctionUrl", {"StringEquals": {"lambda:FunctionUrlAuthType": "AWS_IAM"}}),
+        statement("cloudfront-invoke", "lambda:InvokeFunction", {"Bool": {"lambda:InvokedViaFunctionUrl": "true"}})]
+try:
+    got = json.load(open(sys.argv[1])).get("Statement")
+except (ValueError, AttributeError):
+    got = None
+whole = lambda s: json.dumps(s, sort_keys=True)
+if not isinstance(got, list) or sorted(map(whole, got)) != sorted(map(whole, want)):
+    sids = sorted(str(s.get("Sid")) for s in got if isinstance(s, dict)) if isinstance(got, list) else ["unreadable"]
+    print("the function\x27s policy is not exactly the distribution\x27s two permissions (it holds: " + (" ".join(sids) or "nothing") + ")")
+    sys.exit(1)
+print("the URL is AuthType AWS_IAM, and the policy is exactly the distribution\x27s two permissions")' "$WORK/access.json" "$FUNCTION_ARN" "$DIST_ARN"
+}
+# The role's whole inventory, as make setup-owner reads its own: its trust exactly Lambda's,
+# no permissions boundary, inline policies none or this command's one (only this one after its policy is put), no
+# attached policy. A listing that is cut, malformed or unreadable is never an empty one. Nothing is removed or rewritten.
+inventory() {  # $1: "before" the live policy is put, or "after"
+  aws iam get-role --role-name "$NAME" --output json > "$WORK/role.json" 2>"$WORK/inventory.err" || return 1
+  aws iam list-role-policies --role-name "$NAME" --output json > "$WORK/inline.json" 2>>"$WORK/inventory.err" || return 1
+  aws iam list-attached-role-policies --role-name "$NAME" --output json > "$WORK/attached.json" 2>>"$WORK/inventory.err" || return 1
+  python3 -I -c 'import json, sys
+try:
+    role, inline, attached, trust = (json.load(open(path)) for path in sys.argv[1:5])
+except ValueError:
+    sys.exit("the role, or a listing of its policies, did not read as one")
+name, when, wrong = sys.argv[5], sys.argv[6], []
+role = role.get("Role") if isinstance(role, dict) else None
+if not isinstance(role, dict) or not isinstance(inline, dict) or not isinstance(attached, dict):
+    sys.exit("the role, or a listing of its policies, did not read as one")
+if role.get("AssumeRolePolicyDocument") != trust:
+    wrong.append("its trust is not Lambda alone: " + json.dumps(role.get("AssumeRolePolicyDocument"), sort_keys=True))
+if "PermissionsBoundary" in role:
+    wrong.append("it has a permissions boundary")
+for listing, key, allowed in ((inline, "PolicyNames", [[name]] if when == "after" else [[], [name]]), (attached, "AttachedPolicies", [[]])):
+    if not isinstance(listing.get(key), list) or listing.get("IsTruncated") or listing.get("Marker"):
+        sys.exit(f"the role\x27s {key} did not read as one whole list")
+    if listing[key] not in allowed:
+        wrong.append(f"its {key} are {json.dumps(listing[key])}")
+if wrong:
+    sys.exit("the role as read: " + "; ".join(wrong))' "$WORK/role.json" "$WORK/inline.json" "$WORK/attached.json" "$WORK/trust.json" "$NAME" "$1"
+}
 configuration() {  # what the live mode sets, as Lambda reads it back: the update's status, mode, owner, table, timeout
   aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --output text --query \
     '[LastUpdateStatus,Environment.Variables.WAKE_MODE,Environment.Variables.OWNER_FUNCTION,Environment.Variables.LIFECYCLE_TABLE,Timeout]'
@@ -253,6 +309,18 @@ if [ "$MODE" = live ]; then
   GOT=$(reservation "$OWNER") || die "could not read the reserved concurrency of ${OWNER}; nothing was changed"
   [ "$GOT" = 1 ] || die "the owner's reserved concurrency reads ${GOT}, not 1 (make setup-owner); nothing was changed"
   echo "the owner's reserved concurrency: 1"
+  # Before ANY live change (the role's live rights, the reservations, the code, the configuration), the function's
+  # access must already be the distribution's alone: the live code is never callable outside it.
+  echo "### the URL and the distribution's permissions, before any live change ###"
+  FUNCTION_ARN=$(aws lambda get-function-configuration --function-name "$NAME" --region "$REGION" --query FunctionArn     --output text) || die "could not read the function's ARN; nothing was changed"
+  need "$FUNCTION_ARN" "the function's ARN"
+  if ! ACCESS=$(access_now); then
+    if [ "$NOW" = live ]; then
+      die "${ACCESS}: this setup's access check fails on a live function; nothing was changed, and the live setting was retained (make setup-wake ARGS=--status; a repair or a removal is its own step)"
+    fi
+    die "${ACCESS}; nothing was changed: the dry run's setup (make setup-wake) sets the URL and the two permissions, and a statement it did not make is checked by hand"
+  fi
+  echo "$ACCESS"
 else
   [ "$NOW" != live ] || die "the wake function is live: a setup without --live never takes it back to the dry run (its way out is --remove); nothing was changed"
   [ "$NOW" = absent ] || [ "$NOW" = dry-run ] || die "the function's mode reads ${NOW}; nothing was changed"
@@ -290,7 +358,11 @@ JSON
 fi
 rc=0; present "the role" GetRole aws iam get-role --role-name "$NAME" || rc=$?
 [ "$rc" != 2 ] || die "could not read the role ${NAME}; nothing was changed"
-if [ "$rc" = 0 ]; then
+if [ "$MODE" = live ]; then   # the whole role, read and accepted before it gets the live rights; nothing of it is repaired
+  [ "$rc" = 0 ] || die "the role ${NAME} is gone (make setup-wake makes it); nothing was changed"
+  FOUND=$(inventory before 2>&1)     || die "the role ${NAME} is not exactly this command's role, or could not be read whole: ${FOUND:-$(head -c 200 "$WORK/inventory.err" | tr '\n' ' ')}; nothing was changed"
+  echo "present, and exactly this command's role"
+elif [ "$rc" = 0 ]; then
   echo "present"
 else
   aws iam create-role --role-name "$NAME" --assume-role-policy-document "file://${WORK}/trust.json" \
@@ -304,6 +376,11 @@ aws iam get-role-policy --role-name "$NAME" --policy-name "$NAME" --query Policy
   || die "could not read the role's policy back"
 python3 -I -c 'import json, sys; sys.exit(json.load(open(sys.argv[1])) != json.load(open(sys.argv[2])))' \
   "$WORK/policy.json" "$WORK/got.json" || die "the role's policy is not the one just set"
+if [ "$MODE" = live ]; then   # read whole again beside the simulator's proof
+  FOUND=$(inventory after 2>&1) \
+    || die "the role ${NAME} does not read as exactly this command's role after its policy was put: ${FOUND:-$(head -c 200 "$WORK/inventory.err" | tr '\n' ' ')}; the function's code and configuration were not changed"
+  echo "the role reads whole: Lambda's trust, no boundary, its one inline policy, nothing attached"
+fi
 
 # The proof, as IAM's simulator evaluates the role: in dry run its own item is readable and any write, another
 # key, the reconciler's invocation, ECS and the controller's credential are denied; in live (3.6) the complete requests
@@ -473,6 +550,11 @@ elif ! aws lambda put-function-concurrency --function-name "$NAME" --reserved-co
   echo "WARNING: the wake function's runs could not be capped at ${CAP} (the account's limit is ${LIMIT}); harmless in dry run. The quota increase, a reservation for the reconciler and this cap come before the live mode (plan section 8)." >&2
 fi
 
+if [ "$MODE" = live ]; then   # verification only, never the repair below: the same check as before the switch
+  echo "### its URL and the distribution's permissions, read again ###"
+  ACCESS=$(access_now) || die "${ACCESS}: after the switch the function's access is not this setup's; the live setting was retained: make setup-wake ARGS=--status"
+  echo "$ACCESS"
+else
 echo "### its URL, AuthType AWS_IAM ###"
 if AUTH=$(aws lambda get-function-url-config --function-name "$NAME" --region "$REGION" --query AuthType \
     --output text 2>"$WORK/url.err"); then
@@ -525,6 +607,7 @@ print(" ".join(sorted(s.get("Sid", "?") for s in json.load(sys.stdin)["Statement
                       if s.get("Sid") not in ("cloudfront-url", "cloudfront-invoke"))))') \
   || die "could not read the function's policy"
 [ -z "$OTHERS" ] || die "the function's policy has statements this setup did not make: ${OTHERS}; check them"
+fi
 
 echo "### one run, checked ###"
 printf '%s' '{"version": "2.0", "rawPath": "/_wake/status", "requestContext": {"http": {"method": "GET", "path": "/_wake/status"}}}' \

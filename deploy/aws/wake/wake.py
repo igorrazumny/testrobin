@@ -182,6 +182,10 @@ class Unreadable(Exception):
     """An item, or a value on it, is not of its form (3.2): never taken for absent or for 0."""
 
 
+class NoTime(Exception):
+    """Too little of the invocation is left for the call that comes next (3.5): it is not begun."""
+
+
 def lifecycle():
     """(owner_store, owner, origin_mover): the owner's own pure modules, bundled beside this file by setup-wake.sh --live
     (in this repository they are deploy/aws/lifecycle/). An active owner is decided by the store's own reading (2)."""
@@ -204,13 +208,20 @@ def code_of(failed):
 
 def counted(event):
     """Whether a POST carries exactly the page's body and that body's hash (3.1). Byte equality; a body that does not
-    decode is no body; nothing here is a secret or an authentication."""
+    decode is no body; nothing here is a secret or an authentication. The text is bounded BEFORE it is decoded or encoded:
+    a body longer than 64 bytes can never be the page's, so a longer text is not looked at."""
     try:
         raw = event.get("body")
+        if not isinstance(raw, str):
+            return False
         if event.get("isBase64Encoded") is True:
-            data = base64.b64decode(raw if isinstance(raw, str) else "", validate=True)
+            if len(raw) > 4 * -(-BODY_LIMIT // 3):          # the base64 text of 64 bytes is at most 88 characters
+                return False
+            data = base64.b64decode(raw, validate=True)
         else:
-            data = raw.encode("utf-8") if isinstance(raw, str) else b""
+            if len(raw) > BODY_LIMIT:                         # each character is at least one byte
+                return False
+            data = raw.encode("utf-8")
         headers = {str(name).lower(): value for name, value in (event.get("headers") or {}).items()}
     except (ValueError, TypeError, AttributeError, binascii.Error):
         return False
@@ -223,13 +234,14 @@ def whole(value):
 
 class Held:
     """The DynamoDB client, keeping the item its last GetItem answered: the owner's state and the reconciler's record are
-    read from ONE answer of the item app."""
+    read from ONE answer of the item app. `admit()` is asked immediately before the call (3.5)."""
 
-    def __init__(self, ddb):
-        self.ddb, self.item, self.failed = ddb, None, None
+    def __init__(self, ddb, admit=lambda: None):
+        self.ddb, self.admit, self.item, self.failed = ddb, admit, None, None
 
     def get_item(self, **asked):
         self.item = None
+        self.admit()                      # NoTime: the read is not begun
         try:
             answer = self.ddb.get_item(**asked)
         except Exception as failed:  # noqa: BLE001 - kept for the caller: a failed read is no reading
@@ -239,24 +251,33 @@ class Held:
         return answer
 
 
-def observe(ddb):
+def observe(ddb, admit=lambda: None):
     """(owner state, app item, pending, served), the two strongly consistent reads, app first; Unreadable when no owner is
-    active or a value is not of its form (3.2, row 1); the client's own failure is raised as it was (500)."""
+    active or a value is not of its form (3.2, row 1); the client's own failure is raised as it was (500). `admit()` is
+    asked immediately before EACH read and raises NoTime when too little time is left for it (3.5)."""
     store, owner, mover = lifecycle()
-    held = Held(ddb)
+    held = Held(ddb, admit)
     try:
         (_, state), _ = store.Step(held, TABLE, None, owner, mover).read()
+    except NoTime:
+        raise
     except store.Problem as problem:
         if held.failed is not None:
             raise held.failed from None
+        if isinstance(problem.__context__, NoTime):  # the store turned the refused read into its own problem
+            raise problem.__context__ from None
         raise Unreadable(str(problem)) from None
     if state is None:
         raise Unreadable("no owner is active")
     if not isinstance(state, dict) or state.get("phase") not in owner.PHASES:
         raise Unreadable("the owner's phase is not one it knows")
-    wake = state.get("wake")
-    if wake is not None and not (isinstance(wake, dict) and all(whole(wake.get(key, 0)) for key in ("pending", "served"))):
-        raise Unreadable("the owner's wake is not a mapping of whole numbers")
+    if "wake" in state:                   # only an ABSENT wake takes the default; a present one is read as it is
+        wake = state["wake"]
+        if not (isinstance(wake, dict) and all(key in wake and whole(wake[key]) for key in ("pending", "served"))):
+            raise Unreadable("the owner's wake is not a mapping of whole numbers")
+    else:
+        wake = {"pending": 0, "served": 0}
+    admit()
     found = ddb.get_item(TableName=TABLE, Key=INTENT, ConsistentRead=True, ProjectionExpression="wake_pending").get("Item") or {}
     raw = found.get("wake_pending")
     if raw is None:
@@ -265,18 +286,25 @@ def observe(ddb):
         pending = int(raw["N"])
     else:
         raise Unreadable("intent#live's wake_pending is not a whole number")
-    return state, held.item or {}, pending, int((wake or {}).get("served", 0))
+    return state, held.item or {}, pending, wake["served"]
+
+
+def identity(values):
+    """The three values as one identity only when each is a non-empty text; None otherwise: equal absences are no
+    identity."""
+    values = tuple(values)
+    return values if all(isinstance(v, str) and v for v in values) else None
 
 
 def recorded_task(item):
-    """(arn, revision, address) of the reconciler's record's ONE observed task, or None."""
+    """(arn, revision, address) of the reconciler's record's ONE observed task, each a non-empty text, or None."""
     try:
         tasks = plain(item["dry_run"])["observed"]["tasks"]
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
     if not isinstance(tasks, list) or len(tasks) != 1 or not isinstance(tasks[0], dict):
         return None
-    return tasks[0].get("arn"), tasks[0].get("revision"), tasks[0].get("address")
+    return identity(tasks[0].get(key) for key in ("arn", "revision", "address"))
 
 
 def live_state(state, item, pending, served, wrote, now):
@@ -294,7 +322,10 @@ def live_state(state, item, pending, served, wrote, now):
         shown, why = preview(item, now)
         if shown != "awake":
             return "unknown", f"the owner is awake, without a fresh positive record ({why})"
-        if recorded_task(item) != (state.get("task"), state.get("definition"), state.get("address")):
+        bound, seen = identity(state.get(key) for key in ("task", "definition", "address")), recorded_task(item)
+        if bound is None or seen is None:
+            return "unknown", "the owner is awake, and its bound task or the record's one task is not a whole identity"
+        if seen != bound:
             return "unknown", "the owner is awake, and the record's task is not the owner's bound task"
         return "awake", "the owner is awake, and a fresh record proves its own task ready"
     return "unknown", f"the owner's phase {phase}"
@@ -337,24 +368,37 @@ def handle_live(event, reader, writer, invoker, now, page, time_left=None):
     def answer(status, state, why, asked=None, **more):
         content = dict(body(state), **({"asked": asked} if post else {}))
         return respond(status, content), dict(log, outcome=status, state=state, why=why, **({"asked": asked} if post else {}), **more)
-    if not left(2 * READ_ALLOWANCE):
-        return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error="no time left")
+
+    def admit():                                         # asked immediately before each read, after its client exists
+        if not left(READ_ALLOWANCE):
+            raise NoTime("too little time left for a read")
     try:
-        state, item, pending, served = observe(reader())
+        state, item, pending, served = observe(reader(), admit)
     except Unreadable as bad:
         return answer(202 if post else 200, "unknown", str(bad), False if post else None)
+    except NoTime:
+        return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error="no time left")
     except Exception as failed:  # noqa: BLE001 - the client's failure: nothing was read, nothing is written
         return respond(500, {"error": "the wake state could not be read"}), dict(log, outcome=500, error=code_of(failed))
     if not count:
         return answer(202 if post else 200, *live_state(state, item, pending, served, False, now), False if post else None)
     if pending > served:                                 # asked and not yet served: coalesced, nothing written (3.3)
         return answer(202, *live_state(state, item, pending, served, False, now), True)
+    try:
+        client = writer()                                # the client first, then the time it leaves
+    except Exception as failed:  # noqa: BLE001 - no client: nothing is written
+        return respond(500, {"error": "the wake could not be recorded", "asked": False}), dict(log, outcome=500, asked=False, add=f"no client ({code_of(failed)})")
     if not left(ONCE_ALLOWANCE):
         return answer(202, *live_state(state, item, pending, served, False, now), False, add="no time left")
-    added = add_wake(writer())
+    added = add_wake(client)
     if added == "refused":
         return respond(500, {"error": "the wake could not be recorded", "asked": False}), dict(log, outcome=500, asked=False, add="refused")
-    sent = nudge(invoker()) if left(ONCE_ALLOWANCE) else "skipped: no time left"
+    try:
+        client = invoker()
+    except Exception as failed:  # noqa: BLE001 - best effort: the intent stays for the owner's scheduled run
+        client, sent = None, f"failed (no client: {code_of(failed)})"
+    if client is not None:
+        sent = nudge(client) if left(ONCE_ALLOWANCE) else "skipped: no time left"
     return answer(202, *live_state(state, item, pending, served, True, now), True if added == "ok" else "unknown", add=added, nudge=sent)
 
 

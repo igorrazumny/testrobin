@@ -82,7 +82,22 @@ elif cmd == "dynamodb get-item":       # the item app: active (default), none, p
     elif kind != "absent": print(json.dumps({"Item": dict({"pk": {"S": "app"}}, **APP[kind])}))
 elif cmd == "iam get-role":
     if not state.get("role"): gone("NoSuchEntity")
-    print(f"arn:aws:iam::{ACCT}:role/testrobin-wake")
+    if arg("--output") == "json" and arg("--query") is None:     # the whole role, as the inventory reads it
+        trust = json.loads(os.environ["FAKE_TRUST"]) if os.environ.get("FAKE_TRUST") else json.load(open(os.path.join(D, "trust.json")))
+        role = {"RoleName": "testrobin-wake", "Arn": f"arn:aws:iam::{ACCT}:role/testrobin-wake", "AssumeRolePolicyDocument": trust}
+        if os.environ.get("FAKE_BOUNDARY"):
+            role["PermissionsBoundary"] = {"PermissionsBoundaryType": "Policy", "PermissionsBoundaryArn": "arn:aws:iam::aws:policy/PowerUserAccess"}
+        print(json.dumps({"Role": role}))
+    else: print(f"arn:aws:iam::{ACCT}:role/testrobin-wake")
+elif cmd == "iam list-role-policies":    # this command's one policy once it was put, and any other inline policy given
+    if os.environ.get("FAKE_LISTING") == "garbled": print("{not json"); sys.exit(0)
+    named = ["testrobin-wake"] if os.path.exists(os.path.join(D, "stored.json")) else []
+    named += [n for n in os.environ.get("FAKE_EXTRA_INLINE", "").split(",") if n]
+    print(json.dumps({"PolicyNames": named, "IsTruncated": os.environ.get("FAKE_LISTING") == "truncated"}))
+elif cmd == "iam list-attached-role-policies":   # FAKE_ATTACHED: what each read shows, in turn (the last repeats)
+    shown = nth("FAKE_ATTACHED", "", "attached_reads")
+    attached = [{"PolicyName": n, "PolicyArn": "arn:aws:iam::aws:policy/" + n} for n in shown.split("+") if n]
+    print(json.dumps({"AttachedPolicies": attached, "IsTruncated": False}))
 elif cmd == "iam create-role": copy("--assume-role-policy-document", "file://", "trust.json"); state["role"] = True; save()
 elif cmd == "iam put-role-policy":
     copy("--policy-document", "file://", "policy.json")
@@ -114,6 +129,9 @@ elif cmd == "lambda create-function":
 elif cmd == "lambda update-function-code": copy("--zip-file", "fileb://", "function.zip")
 elif cmd == "lambda update-function-configuration":
     fail = os.environ.get("FAKE_CONFIG_FAIL")    # refused: not applied; lost: applied, and its answer lost
+    if os.environ.get("FAKE_GRANT_AT_SWITCH"):   # somebody grants more while the switch is made
+        state.setdefault("statements", {})["late"] = {"Sid": "late", "Effect": "Allow", "Principal": "*", "Action": "lambda:InvokeFunctionUrl",
+                                                      "Resource": FUNCTION}; save()
     if fail != "refused": configured()
     if fail: gone("ServiceException")
 elif cmd == "lambda get-function-configuration":
@@ -709,3 +727,110 @@ def test_the_live_timeout_covers_the_wake_functions_live_allowances(monkeypatch)
     wake = load(monkeypatch, LIVE_ENV["Variables"])
     timeout = int(re.search(r"^LIVE_TIMEOUT=(\d+)", SCRIPT.read_text(), re.M).group(1))
     assert timeout >= wake.LIVE_BUDGET_SECONDS + wake.MARGIN_SECONDS
+
+
+# --- The whole role and the access before any live change -------------------------------
+
+LIVE_ONLY = {"lambda put-function-concurrency", "lambda update-function-code", "lambda update-function-configuration",
+             "iam put-role-policy"}
+
+
+def unchanged(made):
+    return not (CHANGES | LIVE_ONLY) & set(names(made))
+
+
+@pytest.mark.parametrize("env, said", [
+    ({"FAKE_EXTRA_INLINE": "extra"}, 'its PolicyNames are ["testrobin-wake", "extra"]'),        # an extra grant
+    ({"FAKE_ATTACHED": "PowerUserAccess"}, "its AttachedPolicies are"),
+    ({"FAKE_BOUNDARY": "1"}, "it has a permissions boundary"),
+    ({"FAKE_TRUST": json.dumps({"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"},
+                                                                         "Action": "sts:AssumeRole"}]})}, "its trust is not Lambda alone"),
+    ({"FAKE_LISTING": "truncated"}, "did not read as one whole list"),
+    ({"FAKE_LISTING": "garbled"}, "did not read as one"),
+    ({"FAKE_READ_FAIL": "iam list-role-policies"}, "AccessDeniedException"),
+])
+def test_a_role_that_is_not_exactly_this_commands_is_refused_before_it_gets_live_rights(fake, env, said):
+    r, made = live(fake, **env)
+    assert r.returncode != 0 and "is not exactly this command's role" in r.stderr and said in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run"
+    stored = json.loads((fake / "stored.json").read_text())
+    assert sorted(s["Sid"] for s in stored["Statement"]) == ["OwnLog", "ReadOwnItem"]                # the dry run's policy, as it was
+
+
+def test_a_role_that_is_not_whole_after_its_policy_was_put_stops_before_the_code(fake):
+    r, made = live(fake, FAKE_ATTACHED=",AdministratorAccess")
+    assert r.returncode != 0 and "after its policy was put" in r.stderr and "the function's code and configuration were not changed" in r.stderr
+    assert "iam put-role-policy" in names(made) and not {"lambda update-function-code", "lambda update-function-configuration"} & set(names(made))
+    assert mode(fake) == "dry-run"
+
+
+def edit(fake, change):
+    s = state(fake)
+    change(s)
+    (fake / "state.json").write_text(json.dumps(s))
+
+
+PUBLIC = {"Sid": "public", "Effect": "Allow", "Principal": "*", "Action": "lambda:InvokeFunctionUrl",
+          "Resource": f"arn:aws:lambda:us-east-2:{ACCOUNT}:function:testrobin-wake", "Condition": {"StringEquals": {"lambda:FunctionUrlAuthType": "NONE"}}}
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda s: s.update(url="NONE") or s["statements"].update(public=PUBLIC), "is AuthType NONE, not AWS_IAM"),   # a further case
+    (lambda s: s.pop("url"), "the function's URL could not be read, or there is none"),
+    (lambda s: s["statements"].update(public=PUBLIC), "it holds: cloudfront-invoke cloudfront-url public"),
+    (lambda s: s["statements"]["cloudfront-invoke"]["Condition"].pop("Bool"), "it holds: cloudfront-invoke cloudfront-url"),
+    (lambda s: s.pop("statements"), "the function's policy could not be read, or there is none"),
+])
+def test_access_that_is_not_the_distributions_alone_is_refused_before_any_live_change(fake, change, said):
+    assert run(fake).returncode == 0
+    edit(fake, change)
+    before, kept = len(calls(fake)), state(fake).get("statements")
+    r = run(fake, "--live")
+    made = calls(fake)[before:]
+    assert r.returncode != 0 and said in r.stderr and "nothing was changed" in r.stderr and "make setup-wake" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run" and state(fake).get("statements") == kept   # nothing repaired, nothing removed
+
+
+@pytest.mark.parametrize("env", [{"FAKE_URL_FAIL": "1"}, {"FAKE_READ_FAIL": "lambda get-policy"}])
+def test_access_that_cannot_be_read_is_refused_before_any_live_change(fake, env):
+    r, made = live(fake, **env)
+    assert r.returncode != 0 and "could not be read" in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(made) and mode(fake) == "dry-run"
+
+
+def test_on_a_live_function_a_failed_access_check_keeps_the_live_setting_and_never_advises_the_dry_run(fake):
+    assert live(fake)[0].returncode == 0
+    edit(fake, lambda s: s["statements"].update(public=PUBLIC))
+    before = len(calls(fake))
+    r = run(fake, "--live")
+    assert r.returncode != 0 and "on a live function" in r.stderr and "the live setting was retained" in r.stderr
+    assert "the dry run's setup" not in r.stderr and unchanged(calls(fake)[before:]) and mode(fake) == "live"
+
+
+def test_after_the_switch_the_access_is_read_again_and_never_repaired(fake):
+    r, made = live(fake)
+    assert r.returncode == 0, r.stderr
+    assert not {"lambda update-function-url-config", "lambda create-function-url-config", "lambda add-permission",
+                "lambda remove-permission"} & set(names(made))
+    assert r.stdout.count("the URL is AuthType AWS_IAM, and the policy is exactly the distribution's two permissions") == 2
+    assert where(made, "lambda get-policy") < where(made, "iam put-role-policy") < where(made, "lambda update-function-configuration") \
+        < where(made, "lambda get-policy", -1)
+
+
+
+
+def test_access_changed_while_the_switch_was_made_is_said_and_the_live_setting_retained(fake):
+    r, made = live(fake, FAKE_GRANT_AT_SWITCH="1")
+    assert r.returncode != 0 and "after the switch the function's access is not this setup's" in r.stderr and "it holds: cloudfront-invoke cloudfront-url late" in r.stderr
+    assert "the live setting was retained" in r.stderr and mode(fake) == "live" and "lambda invoke" not in names(made)
+    assert "late" in state(fake)["statements"] and not {"lambda add-permission", "lambda remove-permission"} & set(names(made))
+
+
+def test_live_with_the_role_gone_is_refused_before_any_change(fake):
+    assert run(fake).returncode == 0
+    edit(fake, lambda s: s.pop("role"))
+    before = len(calls(fake))
+    r = run(fake, "--live")
+    assert r.returncode != 0 and "the role testrobin-wake is gone" in r.stderr and "nothing was changed" in r.stderr
+    assert unchanged(calls(fake)[before:]) and mode(fake) == "dry-run"
+
