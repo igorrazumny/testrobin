@@ -517,5 +517,7 @@ def test_a_function_that_shows_the_target_before_the_install_is_not_taken_for_th
 
 def test_a_baseline_that_is_not_successful_at_the_install_gets_no_send(tmp_path):
     world = World(tmp_path)
-    world.table.before = [lambda table: setattr(world.lam, "status", "InProgress")]
-    assert world.run() == 2 and world.lam.sent == []
+    def another_update_under_way(table):                  # the baseline's own revision and hash, InProgress (another update)
+        world.lam.status, world.lam.polls, world.lam.final = "InProgress", 10 ** 6, ("Successful", "r1")
+    world.table.before = [another_update_under_way]
+    assert world.run() == 2 and world.lam.sent == [] and "neither the baseline nor" in world.said[-1]
