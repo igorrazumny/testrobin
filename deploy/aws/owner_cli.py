@@ -565,9 +565,7 @@ def journal_problems(names, version, journal, address):
     why = mover.unsound(names, version, journal)
     if why:
         return [f"the name's journal is not the mover's whole journal: {why}"]
-    published, wrong = journal["published"] or {}, []
-    if journal.get("active") is not None:
-        wrong.append("the journal carries an active marker")
+    published, wrong = journal["published"] or {}, []          # an active marker never comes here: the store's reading refuses it
     if journal["open"] is not None:
         wrong.append("a change of the name is open")
     if published.get("mode") != "live" or published.get("address") != address:

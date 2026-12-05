@@ -743,3 +743,21 @@ def test_an_attempts_record_that_does_not_decode_makes_the_attribution_not_known
         assert act.run() == 1
         assert "the item holds the owner " + "f" * 32 + ", whether this command sent it is NOT KNOWN" in capsys.readouterr().out
     assert record.read_bytes() == kept
+
+
+def test_an_append_waits_for_the_lock_another_writer_holds(record):
+    """Serialized against other appends: while another holder has the record's exclusive lock, nothing is written."""
+    import fcntl
+    import time
+    record.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record.touch()
+    holder = os.open(record, os.O_RDWR)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    writer = threading.Thread(target=cli.record_attempt, args=(ours(EPOCH),))
+    writer.start()
+    time.sleep(0.3)
+    assert record.read_text() == "" and writer.is_alive()
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    os.close(holder)
+    writer.join(5)
+    assert not writer.is_alive() and json.loads(record.read_text())["epoch"] == EPOCH
