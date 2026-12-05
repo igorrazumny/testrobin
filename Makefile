@@ -198,6 +198,8 @@ owner:
 # REQ-594 phase 2 step 3: the wake function behind /_wake*, a read-only preview in dry run (deploy/aws/setup-wake.sh;
 # the wake plan). Then make setup-edge routes /_wake* to it. Safe to repeat.
 # ARGS=--status reads only; the way back: make setup-wake ARGS=--remove (the route goes first).
+# ARGS=--live switches the existing function to the live mode (REQ-594 step 6, part 4 (c)): only with an active owner
+# and both reservations read back; a setup without --live never takes a live function back to the dry run.
 setup-wake:
 	bash deploy/aws/setup-wake.sh $(ARGS)
 
