@@ -359,8 +359,16 @@ def test_a_wake_not_of_its_form_is_unreadable_and_never_served(clocked, capsys, 
     assert run("wake", 1) == 2 and "the owner's state could not be read" in capsys.readouterr().out
 
 
-def test_an_unrenderable_time_is_said_and_a_valid_entry_still_ends_the_watch(clocked, capsys):
+@pytest.mark.parametrize("stored", [10 ** 400, 1e300, -1e300, "1000", True, None])
+def test_an_unrenderable_time_is_said_and_a_valid_entry_still_ends_the_watch(clocked, capsys, stored):
     clock, reads, waits, run, script = clocked
-    script.append(owner("asleep", done=[dict(entry("already asleep", seq=1), at=10 ** 400)]))
+    script.append(owner("asleep", done=[dict(entry("already asleep", seq=1), at=stored)]))
     assert run() == 0
     assert "intent 1 acknowledged: already asleep at an unreadable time" in capsys.readouterr().out
+
+
+def test_no_read_begins_at_the_bound_itself(clocked, monkeypatch):
+    clock, reads, waits, run, script = clocked
+    monkeypatch.setattr(cmd, "WATCH_SECONDS", 0.0)
+    script.append(owner("awake"))
+    assert run() == 2 and reads == [] and waits == []
