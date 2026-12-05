@@ -62,7 +62,7 @@ APP_URL = "https://app.testrobin.ai"
 USER_AGENT = "TestRobin-owner/1 (REQ-594)"       # the firewall refuses a request without a User-Agent
 CONTROL_HEADER = "X-TestRobin-Control"
 INTENT_KEY = {"pk": {"S": "intent#live"}}
-KINDS = ("wake", "sleep", "back", "direct", "commit", "leave")
+KINDS = ("wake", "sleep", "back", "direct", "commit", "leave", "retry")
 SLEEP_BEHIND, SLEEP_AHEAD = 10 * 60, 60          # a sleep is wanted while its time is no further than this from the clock
 SCALE_REFUSED = ("AccessDeniedException", "ClusterNotFoundException", "ServiceNotFoundException", "ServiceNotActiveException", "InvalidParameterException")
 NAME_REFUSED = ("InvalidChangeBatch", "InvalidInput", "NoSuchHostedZone", "AccessDenied", "PriorRequestNotComplete")      # deploy/aws/origin.py's REFUSED
@@ -305,16 +305,49 @@ def launch_problem(facts, arn, record):
 # --- what is wanted ------------------------------------------------------------------------------------------------
 
 def whole_token(token):
-    """Whether a commit's token carries at least the members the owner's contract names (section 4b), each of its type."""
+    """Whether a commit's token carries the members the owner's contract names (section 4b, v .17: the generation
+    included), each of its type."""
     name = token.get("name") if isinstance(token, dict) else None
-    return (isinstance(name, dict) and whole(token.get("seq")) and token["seq"] >= 1
+    return (isinstance(name, dict) and whole(token.get("seq")) and token["seq"] >= 1 and whole(token.get("gen")) and token["gen"] >= 0
             and all(text(token.get(key)) for key in ("epoch", "task", "start", "definition", "address"))
             and whole(name.get("revision")) and text(name.get("claim")) and text(name.get("id")))
 
 
+ROUTE_KINDS = ("direct", "commit", "leave", "back", "retry")
+
+
+def route_of(op, bad):
+    """The latest route intent as ONE typed value (the owner's contract 4b, v .17, D3). The OLD form (neither an epoch
+    nor a generation) is recognised by its kind and its whole sequence alone: {kind, seq, old: True}, which the owner
+    refuses once and marks seen; it is never Unreadable. The new form is {kind, seq, epoch, gen, old: False}, with `for`
+    and `token` for a commit, `leave` for a back (a sequence, or null, which rule 5 never takes) and `leave` for a retry
+    (a sequence: the leave it retries); a present member that is malformed is Unreadable."""
+    kind, seq = op["kind"], op["seq"]
+    if "epoch" not in op and "gen" not in op:
+        return {"kind": kind, "seq": seq, "old": True}
+    if not (text(op.get("epoch")) and whole(op.get("gen")) and op["gen"] >= 0):
+        raise bad(f"what is wanted: a {kind} intent without its owner's epoch and a whole generation")
+    route = {"kind": kind, "seq": seq, "epoch": op["epoch"], "gen": op["gen"], "old": False}
+    if kind == "commit":
+        if not (whole(op.get("for")) and 1 <= op["for"] < seq and whole_token(op.get("token"))):
+            raise bad("what is wanted: a commit without the direct sequence it is for, or without a whole token")
+        route.update({"for": op["for"], "token": op["token"]})
+    elif kind == "back":
+        leave = op.get("leave")
+        if leave is not None and not (whole(leave) and leave >= 1):
+            raise bad("what is wanted: a back whose leave is neither a sequence nor null")
+        route["leave"] = leave
+    elif kind == "retry":
+        if not (whole(op.get("leave")) and op["leave"] >= 1):
+            raise bad("what is wanted: a retry without the leave it retries")
+        route["leave"] = op["leave"]
+    return route
+
+
 def wanted_of(item, now, bad):
-    """What is wanted, from the item intent#live as plain values (the contract's section 10)."""
-    want = {"wake": 0, "sleep": 0, "back": 0, "direct": 0, "leave": 0, "commit": None}
+    """What is wanted, from the item intent#live as plain values (the contract's section 10; the owner's 4b, v .17):
+    the pending wakes, the sleep within its window, and the latest route intent (route_of), or None."""
+    want = {"wake": 0, "sleep": 0, "route": None}
     wake, seq, op = item.get("wake_pending", 0), item.get("seq"), item.get("op")
     if not whole(wake) or wake < 0:
         raise bad("what is wanted: wake_pending is not a whole number")
@@ -329,12 +362,8 @@ def wanted_of(item, now, bad):
             raise bad("what is wanted: a forced sleep is no intent of the first cycle, and it is never taken for an ordinary sleep")
         if -SLEEP_AHEAD <= now - op["at"] <= SLEEP_BEHIND:
             want["sleep"] = op["seq"]
-    elif kind == "commit":
-        if not (whole(op.get("for")) and 1 <= op["for"] < op["seq"] and whole_token(op.get("token"))):
-            raise bad("what is wanted: a commit without the direct sequence it is for, or without a whole token")
-        want["commit"] = {"seq": op["seq"], "for": op["for"], "token": op["token"]}
-    elif kind != "wake":
-        want[kind] = op["seq"]
+    elif kind in ROUTE_KINDS:
+        want["route"] = route_of(op, bad)
     return want
 
 
