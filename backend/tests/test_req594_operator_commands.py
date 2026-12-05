@@ -58,6 +58,8 @@ elif cmd == "dynamodb get-item":
         epoch = owner.get("epoch", "e" * 32) if isinstance(owner, dict) else "e" * 32
         item = {"pk": {"S": "app"}, "owner": {"S": json.dumps(owner)}, "owner_version": {"N": str(6 + reads[pk])},
                 "origin_journal": {"S": json.dumps({"active": {"epoch": epoch}})}, "origin_version": {"N": "3"}}
+        if owner is None:                     # no owner and no activation at this read: a positive "none"
+            item = {"pk": {"S": "app"}}
         bump = S.get("later_at_app_read")     # another operator's later sleep lands at that read of app
         if bump and reads[pk] == bump and "intent#live" in items:
             it = items["intent#live"]; seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq)

@@ -92,6 +92,14 @@ def test_hold_and_a_forced_sleep_are_refused_live_with_nothing_written(world, ca
     assert transactions(world) == [] and nudges(world) == []
 
 
+def test_every_read_of_app_is_strongly_consistent(world, capsys):
+    """The mode's read and each watch reading of app are one strongly consistent read each (section 2)."""
+    active(world, owner("asleep"), owner("asleep", done=[entry("already asleep", seq=1)]))
+    assert main(capsys, "sleep")[0] == 0
+    reads = [c for c in calls(world, "dynamodb get-item") if json.loads(c[c.index("--key") + 1])["pk"]["S"] == "app"]
+    assert len(reads) >= 2 and all("--consistent-read" in c for c in reads), reads
+
+
 def test_live_sleep_asks_no_reconciler_and_judges_no_work(world, capsys):
     active(world, owner("asleep"), owner("asleep", done=[entry("already asleep", seq=1)]))
     code, out, err = main(capsys, "sleep")
@@ -196,6 +204,28 @@ def test_at_the_bound_a_sleep_not_observed_claimed_is_not_called_expired(world, 
     assert "expired" not in out and "make owner ARGS=--status" in out
 
 
+def test_an_entry_of_another_sleep_is_not_this_sleeps_end(world, capsys):
+    """Only this intent's own entry ends the watch: an asleep of another cycle, and an acknowledgement or a refusal of
+    another sequence, are history of other intents (section 5.3)."""
+    other = [entry("asleep", cycle=sleeping(seq=0)), entry("asleep", cycle={"kind": "wake", "seq": 1}),
+             entry("already asleep", seq=0), entry("sleep refused", why="the app counts work", seq=2)]
+    for one in other:
+        assert cmd.of_sleep(1, {"done": [one]}) == (None, None), one
+    active(world, owner("awake"), owner("awake", done=other))
+    code, out, err = main(capsys, "sleep")
+    assert code == 2 and "intent 1 completed" not in out and "intent 1 acknowledged" not in out and "intent 1 refused" not in out
+    assert "intent 1 was not observed claimed at the last reading" in out
+
+
+def test_a_reading_without_an_owner_is_said_and_the_watch_goes_on(world, capsys):
+    """app holding no owner at a watch reading is no state of this owner: said, and the watch goes on (section 5.3)."""
+    active(world, owner("asleep"), None, owner("asleep", done=[entry("already asleep", seq=1)]))
+    code, out, err = main(capsys, "sleep")
+    assert code == 0, out + err
+    assert "the item app holds no owner at this reading" in out and "the watch goes on" in out
+    assert "intent 1 acknowledged: already asleep at" in out
+
+
 def test_a_reading_that_fails_is_said_and_the_watch_goes_on(world, capsys):
     active(world, owner("asleep"), unreadable_after={"app": 1})
     code, out, err = main(capsys, "sleep")
@@ -209,6 +239,13 @@ def test_make_wake_ends_when_the_owner_serves_its_number_while_awake(world, caps
     active(world, owner("asleep"), owner("starting", pending=1), owner("awake", served=1, pending=1))
     code, out, err = main(capsys, "wake")
     assert code == 0 and "wake 1: phase starting, served 0" in out and "awake (wake 1 served; read" in out
+
+
+def test_a_wake_served_while_not_awake_is_not_done(world, capsys):
+    """Its number served is done only while awake: served, then a later sleep under way, is no awake app (5.3)."""
+    active(world, owner("asleep"), owner("closing", served=1, pending=1, cycle=sleeping(seq=2)))
+    code, out, err = main(capsys, "wake")
+    assert code == 2 and "awake (wake 1 served" not in out and "wake 1: phase closing, served 1" in out
 
 
 def test_an_app_already_awake_acknowledges_a_wake_by_serving_it(world, capsys):
