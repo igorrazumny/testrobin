@@ -1,0 +1,368 @@
+"""REQ-594 step 6 part 4 (b), b2.4: the bootstrap deploy's claim on the lifecycle's state item. Its contract is
+the step 6 adapter design, section 9, "The bootstrap deploy" (v .17 and .18).
+
+deploy/aws/deploy-fargate.sh (make deploy-app) runs it under the repository's own Python (.venv/bin/python -I) with
+boto3's clients of one attempt each. Each call ends 0 to go on, 1 refused, 2 PENDING, and says why:
+
+  acquire STATE                      before the deploy's first change: the item read as ONE inactive item without a claim,
+                                     the service read as the one ACTIVE service, then the claim (phase claimed) by one
+                                     conditional write. STATE keeps the claim's exact text, written there before the write.
+  record STATE DEFINITION IMAGE      after the registration: the definition read back (that ARN, that image by digest, one
+                                     container without an entry point or command of its own, ADMISSION_AT_START=closed, not
+                                     restartable), then the deploy's record with the claim (phase recorded), read back.
+  send STATE SUBNETS SECURITY_GROUP  the claim marked sent and CONFIRMED, then ONE UpdateService of the existing service to the
+                                     target on FARGATE, then the request's terminal answer written into the claim, then the
+                                     settled-target proof within 15 minutes on a monotonic clock and the release. From the
+                                     sent mark on, nothing depends on STATE: the run goes on in memory.
+  cancel STATE                       the run's own end before anything was sent: its claim released when it reads claimed or
+                                     recorded; a sent claim and another run's claim are never removed.
+  recover                            make deploy-app ARGS=--settle: by what the claim on the item says.
+
+Every write is ONE SDK attempt and is never sent again. Only the service's own failed condition says "not applied";
+anything else is read back exactly, strongly consistently. Every continuation uses this run's claim's exact text, never a
+newer claim read. Its only writes to the item are deploy_claim and deploy; it runs no make origin and writes neither the
+owner's nor the mover's journal.
+"""
+import datetime
+import importlib.util
+import json
+import os
+import re
+import secrets
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REGION = "us-east-2"
+TABLE = "testrobin-lifecycle"
+KEY = {"pk": {"S": "app"}}
+CLUSTER = SERVICE = "testrobin"
+CLAIM = "deploy_claim"
+NAMES = {"#k": "pk", "#c": CLAIM, "#d": "deploy", "#o": "owner", "#ov": "owner_version"}
+PHASES = ("claimed", "recorded", "sent")
+CONFLICT = "ConditionalCheckFailedException"
+CAPACITY = "FARGATE"
+SETTLE_SECONDS, POLL_SECONDS = 15 * 60.0, 15.0
+ID = re.compile(r"[0-9a-f]{32}")
+AT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+SUBNET, GROUP = re.compile(r"subnet-[0-9a-f]+"), re.compile(r"sg-[0-9a-f]+")
+SETTLE = "make deploy-app ARGS=--settle"
+USAGE = ("usage: deploy_claim.py acquire STATE | record STATE DEFINITION IMAGE | send STATE SUBNETS SECURITY_GROUP | "
+         "cancel STATE | recover")
+_CLI = []
+
+
+def cli():
+    """owner_cli from this checkout: the lifecycle's modules, the world and the gate's proof are activation's own."""
+    if not _CLI:
+        spec = importlib.util.spec_from_file_location("owner_cli_of_deploy_claim", HERE / "owner_cli.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _CLI.append(module)
+    return _CLI[0]
+
+
+class Unreadable(Exception):
+    """The item, or the claim on it, does not read as one; the text says what."""
+
+
+class Stop(Exception):
+    """The call ends with `code` (1 refused, 2 PENDING) and these words."""
+
+    def __init__(self, code, words):
+        super().__init__(words)
+        self.code, self.words = code, words
+
+
+def say(text):
+    print(f"deploy claim: {text}", flush=True)
+
+
+def said(failed):
+    return cli().load("owner_world").said(failed)
+
+
+def utc(at):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(at))
+
+
+# --- the claim's form -------------------------------------------------------------------------------------------
+
+def text_of(value):
+    """The one JSON text, written with sorted keys, that every condition compares as a whole."""
+    return json.dumps(value, sort_keys=True)
+
+
+def target_problem(target):
+    world = cli().load("owner_world")
+    if not isinstance(target, dict) or set(target) != {"definition", "image"}:
+        return "its target is not a definition and an image"
+    if not isinstance(target["definition"], str) or not world.DEFINITION_ARN.fullmatch(target["definition"]):
+        return "its target's definition is not a task definition's ARN"
+    if not isinstance(target["image"], str) or not world.IMAGE.fullmatch(target["image"]):
+        return "its target's image is not an image by digest"
+    return None
+
+
+def problem_of(claim):
+    """Why a claim is not of its form by its phase; None when it is."""
+    if not isinstance(claim, dict) or set(claim) != {"at", "id", "outcome", "phase", "target"}:
+        return "it is not a mapping of at, id, outcome, phase and target"
+    if not isinstance(claim["id"], str) or not ID.fullmatch(claim["id"]):
+        return "its id is not 32 hex digits"
+    try:
+        if not isinstance(claim["at"], str) or not AT.fullmatch(claim["at"]):
+            raise ValueError(claim["at"])
+        datetime.datetime.strptime(claim["at"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return "its time is not a UTC time"
+    phase, target, outcome = claim["phase"], claim["target"], claim["outcome"]
+    if phase not in PHASES:
+        return "its phase is none of claimed, recorded and sent"
+    if phase == "claimed":
+        return None if target is None and outcome is None else "a claimed claim carries a target or an outcome"
+    why = target_problem(target)
+    if why:
+        return why
+    if phase == "recorded":
+        return None if outcome is None else "a recorded claim carries an outcome"
+    if outcome is None or outcome == {"said": "accepted"}:
+        return None
+    if isinstance(outcome, dict) and set(outcome) == {"said", "code"} and outcome["said"] == "refused" and isinstance(outcome["code"], str) and outcome["code"]:
+        return None
+    return "its outcome is neither accepted nor refused with the service's code"
+
+
+def claim_of(item):
+    """(claim, its exact text) of the item's deploy_claim; (None, None) when there is none. Unreadable when it is not one
+    JSON text of its form by its phase, written with sorted keys: a malformed claim is never taken for absence."""
+    if not isinstance(item, dict) or CLAIM not in item:
+        return None, None
+    raw = item[CLAIM]
+    text = raw.get("S") if isinstance(raw, dict) and set(raw) == {"S"} else None
+    if not isinstance(text, str):
+        raise Unreadable("the deploy's claim on the item is not a text")
+    try:
+        claim = json.loads(text)
+    except ValueError:
+        raise Unreadable("the deploy's claim on the item is not JSON") from None
+    why = problem_of(claim)
+    if why is None and text_of(claim) != text:
+        why = "it is not the one text its sorted keys give"
+    if why:
+        raise Unreadable(f"the deploy's claim on the item does not read as one: {why}")
+    return claim, text
+
+
+def line(claim):
+    """The claim in words: its phase, id, time, target and the request's terminal answer."""
+    parts = [claim["phase"], f"id {claim['id']}", f"acquired {claim['at']}"]
+    if claim["target"]:
+        parts.append(f"target {claim['target']['definition']} with {claim['target']['image']}")
+    out = claim["outcome"]
+    if claim["phase"] == "sent":
+        parts.append("no terminal answer recorded" if out is None else f"answered {out['said']}" + (f" ({out['code']})" if out.get("code") else ""))
+    return ", ".join(parts)
+
+
+# --- the item ------------------------------------------------------------------------------------------------------
+
+class Seen:
+    """The DynamoDB client, keeping the item its last read answered: the claim is read from the same answer as the
+    store's own reading of the item as one activation or none."""
+
+    def __init__(self, ddb):
+        self.ddb, self.item, self.answered = ddb, None, False
+
+    def get_item(self, **asked):
+        self.item, self.answered = None, False
+        answer = self.ddb.get_item(**asked)
+        self.item, self.answered = (answer.get("Item") if isinstance(answer, dict) else None), isinstance(answer, dict)
+        return answer
+
+
+def read(ddb):
+    """ONE strongly consistent read of the item: {exists, owner, claim, text, deploy}. Unreadable when it cannot be read,
+    is not one activation or none (a malformed or partial activation is no inactive item), or holds no readable claim."""
+    c = cli()
+    store, seen = c.load("owner_store"), Seen(ddb)
+    try:
+        (_, state), _ = store.Step(seen, TABLE, None, c.load("owner"), c.load("origin_mover")).read()
+    except store.Problem as problem:
+        raise Unreadable(str(problem)) from None
+    claim, text = claim_of(seen.item)
+    deploy = (seen.item or {}).get("deploy")
+    return {"exists": bool(seen.item), "owner": state, "claim": claim, "text": text,
+            "deploy": deploy.get("S") if isinstance(deploy, dict) else None}
+
+
+def update(ddb, expression, condition, values, names):
+    """ONE conditional update: "ok" | "conflict" (the service's own failed condition: not applied) | "unknown" (it may
+    have applied, or apply later)."""
+    try:
+        ddb.update_item(TableName=TABLE, Key=KEY, UpdateExpression=expression, ConditionExpression=condition,
+                        ExpressionAttributeNames={k: NAMES[k] for k in names}, ExpressionAttributeValues=values, ReturnValues="NONE")
+    except Exception as failed:  # noqa: BLE001 - only the service's own failed condition says "not applied"
+        return "conflict" if cli().load("owner_store").code_of(failed) == CONFLICT else "unknown"
+    return "ok"
+
+
+def acquire_write(ddb, text):
+    return update(ddb, "SET #c = :c", "attribute_exists(#k) AND attribute_not_exists(#o) AND attribute_not_exists(#ov) AND attribute_not_exists(#c)",
+                  {":c": {"S": text}}, ["#k", "#c", "#o", "#ov"])
+
+
+def record_write(ddb, held, text, record):
+    return update(ddb, "SET #d = :d, #c = :c", "#c = :held AND attribute_not_exists(#o) AND attribute_not_exists(#ov)",
+                  {":d": {"S": record}, ":c": {"S": text}, ":held": {"S": held}}, ["#c", "#d", "#o", "#ov"])
+
+
+def replace_write(ddb, held, text):
+    return update(ddb, "SET #c = :c", "#c = :held", {":c": {"S": text}, ":held": {"S": held}}, ["#c"])
+
+
+def release_write(ddb, held):
+    return update(ddb, "REMOVE #c", "#c = :held", {":held": {"S": held}}, ["#c"])
+
+
+def again(ddb, what):
+    """A read after a write that did not settle; PENDING (2) when it cannot be made."""
+    try:
+        return read(ddb)
+    except Unreadable as bad:
+        raise Stop(2, f"PENDING: {what}, and the item cannot be read now ({bad}); {SETTLE} settles or cancels the claim by what it says") from None
+
+
+# --- what this run holds --------------------------------------------------------------------------------------------
+
+def keep(path, text, confirmed):
+    """This run's claim's exact text in STATE, and whether it was confirmed on the item: replaced whole, synced first."""
+    new = Path(f"{path}.new")
+    with open(new, "w", encoding="utf-8") as out:
+        out.write(json.dumps({"text": text, "confirmed": confirmed}))
+        out.flush()
+        os.fsync(out.fileno())
+    os.replace(new, path)
+
+
+def held(path):
+    """(claim, text, confirmed) as STATE keeps them; Stop(1) when it does not read as one claim of this run."""
+    try:
+        kept = json.loads(Path(path).read_text(encoding="utf-8"))
+        claim, text = claim_of({CLAIM: {"S": kept["text"]}})
+        confirmed = kept["confirmed"]
+        if claim is None or not isinstance(confirmed, bool):
+            raise ValueError("no claim")
+    except (OSError, ValueError, KeyError, TypeError, Unreadable) as bad:
+        raise Stop(1, f"this run's claim does not read from {path} ({type(bad).__name__}); nothing is sent") from None
+    return claim, text, confirmed
+
+
+# --- acquire ---------------------------------------------------------------------------------------------------------
+
+def inactive(r):
+    """Stop(1) unless the item exists with no owner and no claim."""
+    if not r["exists"]:
+        raise Stop(1, "REFUSED, nothing was changed: the lifecycle's state item does not exist (make setup-lifecycle makes it)")
+    if r["owner"] is not None:
+        raise Stop(1, f"REFUSED, nothing was changed: ownership is active (epoch {r['owner'].get('epoch')}): this deploy runs only before "
+                      "activation; a deploy while an owner is active is not built")
+    if r["claim"] is not None:
+        raise Stop(1, f"REFUSED, nothing was changed: a deploy claim holds the item ({line(r['claim'])}); {SETTLE} settles or cancels it by what it says")
+
+
+def service_read(ecs):
+    """Stop(1) unless the existing service reads as the one ACTIVE service: a failed read is never taken for absence,
+    and no service is made on this path."""
+    try:
+        answer = ecs.describe_services(cluster=CLUSTER, services=[SERVICE])
+    except Exception as failed:  # noqa: BLE001 - nothing was read
+        raise Stop(1, f"REFUSED, nothing was changed: the service could not be read ({said(failed)})") from None
+    found = answer.get("services") if isinstance(answer, dict) else None
+    one = found[0] if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else {}
+    if not isinstance(answer, dict) or answer.get("failures") or one.get("serviceName") != SERVICE or one.get("status") != "ACTIVE":
+        raise Stop(1, f"REFUSED, nothing was changed: the service {SERVICE} does not read as the one ACTIVE service of the cluster {CLUSTER}; "
+                      "this deploy changes the existing service only")
+
+
+def acquire(clients, path, now=time.time, new_id=None):
+    ddb = clients["dynamodb"]
+    try:
+        r = read(ddb)
+    except Unreadable as bad:
+        raise Stop(1, f"REFUSED, nothing was changed: the lifecycle's state item does not read as one inactive item ({bad})") from None
+    inactive(r)
+    service_read(clients["ecs"])
+    claim = {"at": utc(now()), "id": (new_id or (lambda: secrets.token_hex(16)))(), "outcome": None, "phase": "claimed", "target": None}
+    text = text_of(claim)
+    try:
+        keep(path, text, False)                       # before the write: a claim whose answer is lost is still this run's
+    except OSError as failed:
+        raise Stop(1, f"REFUSED, nothing was changed: this run's claim could not be kept in {path} ({type(failed).__name__})") from None
+    written = acquire_write(ddb, text)
+    if written == "ok":
+        keep(path, text, True)
+        say(f"claimed the item: {line(claim)}")
+        return 0
+    try:
+        r = again(ddb, "the claim's write was not answered")
+    except Stop:
+        if written == "conflict":                     # the service's own failed condition: nothing was written
+            raise Stop(1, "REFUSED, nothing was changed: the claim's condition failed, and the item cannot be read now") from None
+        raise
+    if r["text"] == text:
+        keep(path, text, True)
+        say(f"claimed the item (its write's answer was lost; the claim reads as this run's): {line(claim)}")
+        return 0
+    if written == "conflict":
+        inactive(r)
+        raise Stop(1, "REFUSED, nothing was changed: the item changed while it was claimed; run the deploy again")
+    raise Stop(2, f"PENDING: whether the claim {claim['id']} was written is NOT KNOWN: it does not read as there and may still apply; nothing "
+                  f"else was changed; a claim that appears later is cancelled by {SETTLE} (no deployment was sent under it)")
+
+
+# --- record ----------------------------------------------------------------------------------------------------------
+
+def read_back(ecs, definition, image):
+    """Stop(1) unless the registered definition is exactly this deploy's: that ARN, that image by digest, one container
+    with no entry point or command of its own, ADMISSION_AT_START=closed, not restartable (launch_facts, the owner's)."""
+    world = cli().load("owner_world")
+    try:
+        answer = ecs.describe_task_definition(taskDefinition=definition)
+        facts = world.launch_facts(answer.get("taskDefinition") if isinstance(answer, dict) else None, definition, Unreadable)
+    except Unreadable as bad:
+        raise Stop(1, f"REFUSED, nothing was sent: the registered task definition: {bad}") from None
+    except Exception as failed:  # noqa: BLE001 - nothing was read
+        raise Stop(1, f"REFUSED, nothing was sent: the registered task definition could not be read back ({said(failed)})") from None
+    wrong = [why for bad, why in ((facts["containers"] != 1, f"it has {facts['containers']} containers"),
+                                  (bool(facts["own"]), f"its container sets {facts['own']} of its own"),
+                                  (facts["image"] != image, "its image is not this deploy's image by digest"),
+                                  (not facts["closed"], "it does not start with ADMISSION_AT_START=closed"),
+                                  (facts["restartable"], "its container may restart inside the task")) if bad]
+    if wrong:
+        raise Stop(1, "REFUSED, nothing was sent: the registered task definition is not this deploy's: " + "; ".join(wrong))
+
+
+def record(clients, path, definition, image, now=time.time):
+    claim, text, _ = held(path)
+    if claim["phase"] != "claimed":
+        raise Stop(1, f"this run's claim is {claim['phase']}, not claimed; nothing is recorded")
+    target = {"definition": definition, "image": image}
+    why = target_problem(target)
+    if why:
+        raise Stop(1, f"REFUSED, nothing was sent: {why}")
+    read_back(clients["ecs"], definition, image)
+    deploy = text_of({"at": utc(now()), "definition": definition, "image": image})
+    new = text_of(dict(claim, phase="recorded", target=target))
+    written = record_write(clients["dynamodb"], text, new, deploy)
+    r = again(clients["dynamodb"], f"the record's write {'was confirmed' if written == 'ok' else 'did not settle'}")
+    if r["text"] == new and r["deploy"] == deploy:          # its read-back must show both
+        keep(path, new, True)
+        say(f"recorded the target and the deploy's record: {line(r['claim'])}")
+        return 0
+    if written == "unknown" and r["text"] == text:
+        raise Stop(2, "PENDING, nothing was sent: the record's write was not answered and the claim still reads as claimed: it may still apply")
+    shown = line(r["claim"]) if r["claim"] else "no claim"
+    raise Stop(1, f"REFUSED, nothing was sent: the item does not show this run's recorded claim with its record (it reads: {shown})")
+
