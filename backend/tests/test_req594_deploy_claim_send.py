@@ -4,7 +4,9 @@ settled-target proof within its budget and the release, and the interleavings: a
 unanswered sent mark (the run never calls ECS when the release won), a concurrent outcome write and release, a foreign
 claim never removed; a replay of the send with the same STATE; the budget checked where each read is begun.
 The stand-ins are part 1's."""
+import contextlib
 import copy
+import io
 import json
 import types
 
@@ -532,3 +534,36 @@ def test_the_gate_readers_own_reads_and_its_get_are_each_admitted_by_the_budget(
             dc.settle(clients, claim("sent"), clock=lambda: clock[0], sleep=lambda s: None)
         assert stop.value.code == 2 and table.claim() == claim("sent") and table.calls == []
     assert [label for label, _ in seen] == begun
+
+
+# --- an output that fails never changes what was sent or how the call ends -------------------------------
+
+class FailingOutput(io.StringIO):
+    """stdout that fails at the line that reports ECS's answer, once or from then on."""
+
+    def __init__(self, error, persistent):
+        super().__init__()
+        self.error, self.persistent, self.failed = error, persistent, False
+
+    def write(self, value):
+        if (self.persistent and self.failed) or (not self.failed and "ECS answered the deployment" in value):
+            self.failed = True
+            raise self.error("the output failed after the request was accepted")
+        return super().write(value)
+
+
+@pytest.mark.parametrize("error, persistent, code", [(OSError, False, 0), (OSError, True, 0), (ValueError, True, 0), (RuntimeError, False, 2)])
+def test_an_output_failure_after_ecs_accepted_never_turns_the_sent_request_into_a_refusal(tmp_path, monkeypatch, capsys, error, persistent, code):
+    """The line goes to stderr and the protocol goes on to its proof and release (0); an error that is no output failure
+    takes the unexpected-error path, PENDING with the claim sent (2); never "nothing is sent", never an exception out."""
+    table, ecs = Table(with_claim(claim("recorded"))), Ecs()
+    monkeypatch.setattr(dc, "Gate", lambda clients, budget: Gate())
+    out = FailingOutput(error, persistent)
+    with contextlib.redirect_stdout(out):
+        assert dc.main(["send", str(held(claim("recorded"), tmp=tmp_path)), NETS, GROUP], given={"dynamodb": table, "ecs": ecs}) == code
+    words = out.getvalue() + capsys.readouterr().err
+    assert out.failed and len(ecs.updates) == 1 and "nothing is sent" not in words
+    if code == 0:
+        assert table.claim() is None and "ECS answered the deployment's request: accepted" in words
+    else:
+        assert table.claim()["phase"] == "sent" and "PENDING: the send ended on an unexpected error (RuntimeError)" in words

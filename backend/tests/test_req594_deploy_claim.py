@@ -10,7 +10,10 @@ can lose a write's answer after applying it, drop a write unapplied, or hold one
 import copy
 import importlib.util
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import botocore.session
@@ -543,3 +546,56 @@ def test_an_error_the_helper_does_not_expect_ends_pending_never_refused(capsys):
     """recover meets a sent claim with no ECS client: whatever it may have done is not denied (2)."""
     assert dc.main(["recover"], given={"dynamodb": Table(with_claim(claim("sent")))}) == 2
     assert "PENDING: the recover ended on an unexpected error (KeyError)" in capsys.readouterr().out
+
+
+def test_a_state_file_that_cannot_be_kept_is_unkept_never_a_bare_os_error(tmp_path):
+    with pytest.raises(dc.Unkept, match="FileNotFoundError"):
+        dc.keep(tmp_path / "no-such-folder" / "claim.json", text(claim()), False)
+
+
+def unkept_when_confirmed(monkeypatch):
+    real = dc.keep
+
+    def keep(path, text_, confirmed):
+        if confirmed:
+            raise dc.Unkept("OSError")
+        return real(path, text_, confirmed)
+    monkeypatch.setattr(dc, "keep", keep)
+
+
+@pytest.mark.parametrize("step", ["acquire", "record"])
+def test_only_the_state_files_own_failure_is_said_as_the_files_and_the_scripts_cancel_resolves_the_claim(tmp_path, monkeypatch, capsys, step):
+    """keep() failing after a confirmed acquisition or record: 1 with the file's words; the claim is on the
+    item, and the script's cancel, which follows, releases it."""
+    table = Table() if step == "acquire" else Table(with_claim(claim()))
+    path = tmp_path / "claim.json"
+    if step == "record":
+        dc.keep(path, text(claim()), True)
+    unkept_when_confirmed(monkeypatch)
+    argv = [step, str(path)] + ([DEFN, IMAGE] if step == "record" else [])
+    assert dc.main(argv, given={"dynamodb": table, "ecs": Ecs()}) == 1
+    assert "REFUSED: this run's claim could not be kept in its file (OSError); nothing is sent" in capsys.readouterr().out
+    assert table.claim()["phase"] == ("claimed" if step == "acquire" else "recorded")
+    assert dc.cancel({"dynamodb": table}, path) == 0 and table.claim() is None
+
+
+@pytest.mark.parametrize("argv, code", [(["cancel", "/nonexistent/claim.json"], 0), ([], 1)])
+def test_the_helper_as_a_process_keeps_its_own_exit_code_when_its_stdout_is_broken(argv, code):
+    """Its stdout's reader is gone: every line goes to stderr, and the interpreter's final flush cannot replace the call's
+    code with 120."""
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        done = subprocess.run([sys.executable, "-I", str(ROOT / "deploy" / "aws" / "deploy_claim.py"), *argv], stdout=write_end,
+                              stderr=subprocess.PIPE, text=True, timeout=60)
+    finally:
+        os.close(write_end)
+    assert done.returncode == code and "deploy claim: " in done.stderr, (done.returncode, done.stderr)
+
+
+def test_an_acquisition_whose_claim_cannot_be_kept_first_writes_nothing(tmp_path):
+    """STATE is kept before the acquisition is sent: when it cannot be, nothing is sent and the item is unchanged."""
+    table = Table()
+    with pytest.raises(dc.Stop, match=r"REFUSED, nothing was changed: this run's claim could not be kept in .* \(FileNotFoundError\)") as stop:
+        dc.acquire({"dynamodb": table, "ecs": Ecs()}, tmp_path / "no-such-folder" / "claim.json", now=lambda: 1796436000.0, new_id=lambda: ID)
+    assert stop.value.code == 1 and table.calls == [] and table.claim() is None

@@ -70,6 +70,10 @@ class Unreadable(Exception):
     """The item, or the claim on it, does not read as one; the text says what."""
 
 
+class Unkept(Exception):
+    """STATE could not be written or replaced: this run's claim is not kept in its file (the text says how)."""
+
+
 class Stop(Exception):
     """The call ends with `code` (1 refused, 2 PENDING) and these words."""
 
@@ -79,7 +83,15 @@ class Stop(Exception):
 
 
 def say(text):
-    print(f"deploy claim: {text}", flush=True)
+    """One line of words, best effort: a stream that fails (OSError, or ValueError when it is closed) is never the call's
+    failure. The line goes to stderr instead, or nowhere, and what the call does and how it ends do not change 
+    (a diagnostic that fails after the request was sent must not turn it into a refusal)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            print(f"deploy claim: {text}", file=stream, flush=True)
+            return
+        except (OSError, ValueError):
+            continue
 
 
 def said(failed):
@@ -251,13 +263,17 @@ def again(ddb, what):
 # --- what this run holds --------------------------------------------------------------------------------------------
 
 def keep(path, text, confirmed):
-    """This run's claim's exact text in STATE, and whether it was confirmed on the item: replaced whole, synced first."""
+    """This run's claim's exact text in STATE, and whether it was confirmed on the item: replaced whole, synced first.
+    Unkept when it cannot be: only this failure is said as the file's."""
     new = Path(f"{path}.new")
-    with open(new, "w", encoding="utf-8") as out:
-        out.write(json.dumps({"text": text, "confirmed": confirmed}))
-        out.flush()
-        os.fsync(out.fileno())
-    os.replace(new, path)
+    try:
+        with open(new, "w", encoding="utf-8") as out:
+            out.write(json.dumps({"text": text, "confirmed": confirmed}))
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(new, path)
+    except OSError as failed:
+        raise Unkept(type(failed).__name__) from None
 
 
 def held(path):
@@ -312,8 +328,8 @@ def acquire(clients, path, now=time.time, new_id=None):
     text = text_of(claim)
     try:
         keep(path, text, False)                       # before the write: a claim whose answer is lost is still this run's
-    except OSError as failed:
-        raise Stop(1, f"REFUSED, nothing was changed: this run's claim could not be kept in {path} ({type(failed).__name__})") from None
+    except Unkept as failed:
+        raise Stop(1, f"REFUSED, nothing was changed: this run's claim could not be kept in {path} ({failed})") from None
     written = acquire_write(ddb, text)
     if written == "ok":
         keep(path, text, True)
@@ -772,8 +788,8 @@ def main(argv, given=None):
     except Stop as stop:
         say(stop.words)
         return stop.code
-    except OSError as failed:                         # STATE could not be kept: the run stops; its cancel reads the item
-        say(f"REFUSED: this run's claim could not be kept in its file ({type(failed).__name__}); nothing is sent")
+    except Unkept as failed:                          # only keep()'s failure (acquire, record): the run stops; its cancel reads the item
+        say(f"REFUSED: this run's claim could not be kept in its file ({failed}); nothing is sent")
         return 1
     except Exception as failed:  # noqa: BLE001 - an error this helper does not expect: what it did is not denied
         say(f"PENDING: the {what} ended on an unexpected error ({type(failed).__name__}); what it changed is not known; {SETTLE} settles or "
@@ -781,5 +797,19 @@ def main(argv, given=None):
         return 2
 
 
+def flushed():
+    """stdout flushed before the exit. When it cannot be (a broken or closed stream), it is pointed at /dev/null, so that
+    the interpreter's own final flush cannot replace the call's exit code with 120."""
+    try:
+        sys.stdout.flush()
+    except (OSError, ValueError):
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    code = main(sys.argv[1:])
+    flushed()
+    sys.exit(code)
