@@ -366,3 +366,300 @@ def record(clients, path, definition, image, now=time.time):
     shown = line(r["claim"]) if r["claim"] else "no claim"
     raise Stop(1, f"REFUSED, nothing was sent: the item does not show this run's recorded claim with its record (it reads: {shown})")
 
+
+# --- send ------------------------------------------------------------------------------------------------------------
+
+def mark_sent(ddb, claim, text, sent):
+    """The sent mark, CONFIRMED before any request: its write's success, or an exact read-back. A mark that was not
+    answered and reads as still recorded is fenced: this run releases its recorded claim, so the mark can never apply;
+    when the mark lands first, the release loses its condition and the read that follows confirms the mark."""
+    written = replace_write(ddb, text, sent)
+    if written == "ok":
+        return
+    r = again(ddb, "the sent mark did not settle; nothing was sent")
+    if r["text"] == sent:
+        return
+    if written == "conflict" or r["text"] != text:
+        shown = line(r["claim"]) if r["claim"] else "no claim"
+        raise Stop(1, f"REFUSED, nothing was sent: this run's claim no longer reads as recorded (it reads: {shown})")
+    fenced = release_write(ddb, text)
+    if fenced == "ok":
+        raise Stop(1, f"REFUSED, nothing was sent: the sent mark's answer was lost and the claim read as recorded; its claim {claim['id']} is "
+                      "released, so the mark can never apply")
+    r = again(ddb, "nothing was sent; the sent mark and its fence did not settle")
+    if r["text"] == sent:
+        say("the sent mark landed before its fence: confirmed by its read-back")
+        return
+    if r["claim"] is None or r["claim"]["id"] != claim["id"]:
+        raise Stop(1, f"REFUSED, nothing was sent: the claim {claim['id']} is no longer on the item")
+    raise Stop(2, f"PENDING, nothing was sent: the claim reads {line(r['claim'])}; {SETTLE} cancels it")
+
+
+def send(clients, path, subnets, group, clock=time.monotonic, sleep=time.sleep, gate=None):
+    claim, text, _ = held(path)
+    if claim["phase"] != "recorded":
+        raise Stop(1, f"this run's claim is {claim['phase']}, not recorded; nothing is sent")
+    nets = subnets.split(",")
+    if not all(SUBNET.fullmatch(net) for net in nets) or not GROUP.fullmatch(group):
+        raise Stop(1, "REFUSED, nothing was sent: the subnets or the security group are not of their form")
+    ddb, world = clients["dynamodb"], cli().load("owner_world")
+    sent = dict(claim, phase="sent")
+    mark_sent(ddb, claim, text, text_of(sent))
+    try:                                             # ONE request, never sent again
+        clients["ecs"].update_service(cluster=CLUSTER, service=SERVICE, taskDefinition=claim["target"]["definition"],
+                                      networkConfiguration={"awsvpcConfiguration": {"subnets": nets, "securityGroups": [group], "assignPublicIp": "ENABLED"}},
+                                      capacityProviderStrategy=[{"capacityProvider": CAPACITY, "weight": 1}], forceNewDeployment=True)
+        outcome = {"said": "accepted"}
+    except Exception as failed:  # noqa: BLE001 - only ECS's own refusal of this call says "no effect"
+        code = world.error_code(failed)
+        outcome = {"said": "refused", "code": code} if code in world.SCALE_REFUSED else None
+        if outcome is None:
+            say(f"the deployment's request was sent and its answer is NOT KNOWN ({said(failed)}); it is never sent again: the settled-target proof decides")
+            return settle(clients, sent, clock, sleep, gate)
+    say(f"ECS answered the deployment's request: {outcome['said']}" + (f" ({outcome['code']})" if outcome.get("code") else ""))
+    answered = text_of(dict(sent, outcome=outcome))
+    written = replace_write(ddb, text_of(sent), answered)
+    if outcome["said"] == "accepted":              # the release reads the claim's exact text as it is then
+        return settle(clients, dict(sent, outcome=outcome) if written == "ok" else sent, clock, sleep, gate)
+    r = None if written == "ok" else again(ddb, "the request's answer was not written into the claim for sure")
+    kept = r is None or r["text"] == answered
+    if not kept and (r["claim"] is None or r["claim"]["id"] != claim["id"]):
+        raise Stop(1, f"REFUSED by ECS ({outcome['code']}): the service was not changed; the claim {claim['id']} is no longer on the item")
+    if not kept:
+        raise Stop(2, f"PENDING: ECS refused the deployment ({outcome['code']}), and the refusal does not read as recorded on the claim; the claim "
+                      f"stays sent; {SETTLE} releases it once it reads as recorded")
+    released = release_write(ddb, answered)
+    if released == "ok":
+        raise Stop(1, f"REFUSED by ECS ({outcome['code']}): the service was not changed; the claim {claim['id']} is released")
+    r = again(ddb, f"ECS refused the deployment ({outcome['code']}) and the claim's release did not settle")
+    if r["claim"] is None or r["claim"]["id"] != claim["id"]:
+        raise Stop(1, f"REFUSED by ECS ({outcome['code']}): the service was not changed; the claim {claim['id']} is no longer on the item")
+    raise Stop(2, f"PENDING: ECS refused the deployment ({outcome['code']}); its claim still reads as there; {SETTLE} releases it")
+
+
+# --- settle ----------------------------------------------------------------------------------------------------------
+
+class Gate:
+    """The public GET /_control/quiescence through the world activation reads it with (the controller's credential, never
+    printed; no redirect followed), judged by activation's own gate proof."""
+
+    def __init__(self, clients):
+        self.clients, self.world = clients, None
+
+    def why(self, task):
+        c = cli()
+        if self.world is None:
+            try:
+                self.world = c.activation_world(self.clients, c.account_of(self.clients), c.zone_of(self.clients))
+            except c.Refused as refused:
+                return f"the gate's reader could not be prepared ({refused})"
+        try:
+            c.gate_of(self.world.ask("GET", "/_control/quiescence"), task)
+        except c.Refused as refused:
+            return str(refused)
+        return None
+
+
+def proof(ecs, gate, target):
+    """Why the service is not settled on the target; None when it is: the PRIMARY deployment is the target and
+    COMPLETED; one task RUNNING and none pending; that task of the target definition, with the target's image digest, on
+    FARGATE; and the public gate answered by exactly that task, closed (section 9)."""
+    try:
+        answer = ecs.describe_services(cluster=CLUSTER, services=[SERVICE])
+    except Exception as failed:  # noqa: BLE001
+        return f"the service could not be read ({said(failed)})"
+    found = answer.get("services") if isinstance(answer, dict) else None
+    s = found[0] if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else None
+    if s is None or answer.get("failures") or s.get("status") != "ACTIVE":
+        return "the service did not read as the one ACTIVE service"
+    if (s.get("desiredCount"), s.get("runningCount"), s.get("pendingCount")) != (1, 1, 0):
+        return f"the service shows desired {s.get('desiredCount')}, running {s.get('runningCount')}, pending {s.get('pendingCount')}"
+    deployments = s.get("deployments") if isinstance(s.get("deployments"), list) else []
+    primary = [d for d in deployments if isinstance(d, dict) and d.get("status") == "PRIMARY"]
+    if s.get("taskDefinition") != target["definition"] or len(primary) != 1 or primary[0].get("taskDefinition") != target["definition"]:
+        return "the service's PRIMARY deployment is not the target"
+    if primary[0].get("rolloutState") != "COMPLETED":
+        return f"the PRIMARY deployment is {primary[0].get('rolloutState')}, not COMPLETED"
+    try:
+        listing = ecs.list_tasks(cluster=CLUSTER, serviceName=SERVICE, desiredStatus="RUNNING")
+        arns = listing.get("taskArns")
+        if listing.get("nextToken") or not isinstance(arns, list):
+            raise ValueError("not one whole list")
+    except Exception as failed:  # noqa: BLE001
+        return f"the service's tasks could not be listed ({said(failed)})"
+    if len(arns) != 1 or not isinstance(arns[0], str):
+        return f"the service lists {len(arns)} task(s), not one"
+    try:
+        described = ecs.describe_tasks(cluster=CLUSTER, tasks=arns)
+    except Exception as failed:  # noqa: BLE001
+        return f"the task could not be read ({said(failed)})"
+    tasks = described.get("tasks") if isinstance(described, dict) else None
+    t = tasks[0] if isinstance(tasks, list) and len(tasks) == 1 and isinstance(tasks[0], dict) else None
+    if t is None or described.get("failures") or t.get("taskArn") != arns[0]:
+        return "the task did not read as the one listed"
+    if t.get("lastStatus") != "RUNNING" or t.get("taskDefinitionArn") != target["definition"]:
+        return f"the task is {t.get('lastStatus')} of {t.get('taskDefinitionArn')}, not RUNNING of the target"
+    if t.get("capacityProviderName") != CAPACITY:
+        return f"the task runs on {t.get('capacityProviderName')}, not {CAPACITY}"
+    containers = t.get("containers")
+    if not (isinstance(containers, list) and len(containers) == 1 and isinstance(containers[0], dict)
+            and containers[0].get("imageDigest") == target["image"].split("@", 1)[1]):
+        return "the task's one container does not run the target's image digest"
+    return gate.why(arns[0])
+
+
+def release_settled(ddb, claim):
+    """After the proof: this claim released by its exact text as it reads now (its own outcome write may have landed);
+    a claim that reads otherwise is never removed, and a release that loses its condition removes nothing."""
+    r = again(ddb, "the deployment is settled")
+    now = r["claim"]
+    if now is None or now["id"] != claim["id"]:
+        say(f"the deployment is settled; the claim {claim['id']} is no longer on the item" + (" (another run's claim is there and is left)" if now else ""))
+        return 0
+    if (now["phase"], now["target"]) != ("sent", claim["target"]) or now["outcome"] not in (None, {"said": "accepted"}):
+        raise Stop(2, f"PENDING: the deployment is settled, and the claim reads {line(now)}, which this proof does not release")
+    released = release_write(ddb, r["text"])
+    if released == "ok":
+        say(f"released the claim {claim['id']}: the deployment is settled")
+        return 0
+    r = again(ddb, "the deployment is settled and the claim's release did not settle")
+    if r["claim"] is None or r["claim"]["id"] != claim["id"]:
+        say(f"the deployment is settled; the claim {claim['id']} is no longer on the item")
+        return 0
+    raise Stop(2, f"PENDING: the deployment is settled, and the claim still reads {line(r['claim'])}; {SETTLE} releases it")
+
+
+def settle(clients, claim, clock=time.monotonic, sleep=time.sleep, gate=None):
+    """The settled-target proof within SETTLE_SECONDS on a monotonic clock (no read is begun past it; one begun inside it
+    may overrun it), then the release. The budget passed: PENDING, the claim stays sent, nothing is rolled back, sent
+    again or released."""
+    if claim["phase"] != "sent" or claim["outcome"] not in (None, {"said": "accepted"}):
+        raise Stop(1, f"the claim is {line(claim)}: the settled-target proof does not apply to it")
+    gate, begin, last = gate or Gate(clients), clock(), None
+    while True:
+        why = proof(clients["ecs"], gate, claim["target"])
+        if why is None:
+            break
+        if why != last:
+            say(f"not settled yet ({int(clock() - begin)} s): {why}")
+            last = why
+        if clock() + POLL_SECONDS >= begin + SETTLE_SECONDS:
+            raise Stop(2, f"PENDING: the deployment is not settled within {SETTLE_SECONDS / 60:g} minutes ({why}); the claim {claim['id']} stays "
+                          f"sent; nothing is rolled back, sent again or released; {SETTLE} repeats the reads")
+        sleep(POLL_SECONDS)
+    say(f"settled: the target runs as the service's one task, on {CAPACITY}, with its gate closed")
+    return release_settled(clients["dynamodb"], claim)
+
+
+# --- cancel and recover ------------------------------------------------------------------------------------------------
+
+def cancel(clients, path):
+    """The run's end before anything was sent. 0: this run's claim was released now, or reads as released after it had
+    been confirmed; 2: it may still be on the item (said); a sent claim and another run's claim are never removed."""
+    try:
+        claim, _, confirmed = held(path)
+    except Stop:
+        return 0 if not Path(path).exists() else 2         # no claim was kept: none was written by this run
+    ddb = clients["dynamodb"]
+    try:
+        r = again(ddb, f"this run's claim {claim['id']} is not known to be released")
+    except Stop as stop:
+        say(stop.words)
+        return 2
+    now = r["claim"]
+    if now is None or now["id"] != claim["id"]:
+        if confirmed:
+            say(f"this run's claim {claim['id']} is not on the item" + (" (another run's claim is there and is left)" if now else ""))
+            return 0
+        say(f"this run's claim {claim['id']} was not confirmed and does not read as there; a claim that appears later is cancelled by {SETTLE}")
+        return 2
+    if now["phase"] == "sent":
+        say(f"this run's claim reads sent ({line(now)}): it is never cancelled; {SETTLE} settles it")
+        return 2
+    released = release_write(ddb, r["text"])
+    if released != "ok":
+        try:
+            r = again(ddb, "the cancel did not settle")
+        except Stop as stop:
+            say(stop.words)
+            return 2
+        if r["claim"] is not None and r["claim"]["id"] == claim["id"]:
+            say(f"this run's claim still reads {line(r['claim'])}; {SETTLE} settles or cancels it")
+            return 2
+    say(f"cancelled: no deployment was sent under the claim {claim['id']}")
+    return 0
+
+
+def recover(clients, clock=time.monotonic, sleep=time.sleep, gate=None):
+    """make deploy-app ARGS=--settle, by what the claim says: claimed or recorded, cancelled; sent with a recorded
+    refusal, released by that text (1); sent otherwise, released only on the settled-target proof (0), else PENDING."""
+    ddb = clients["dynamodb"]
+    try:
+        r = read(ddb)
+    except Unreadable as bad:
+        raise Stop(1, f"REFUSED, nothing was changed: the item does not read with a readable claim ({bad})") from None
+    claim = r["claim"]
+    if claim is None:
+        say("no deploy claim is on the item: nothing to settle")
+        return 0
+    if r["owner"] is not None:
+        raise Stop(1, f"REFUSED, nothing was changed: the item holds an owner beside the claim ({line(claim)}); neither is changed")
+    say(f"the claim on the item: {line(claim)}")
+    if claim["phase"] == "sent" and claim["outcome"] in (None, {"said": "accepted"}):
+        return settle(clients, claim, clock, sleep, gate)
+    refused = claim["phase"] == "sent"
+    if release_write(ddb, r["text"]) == "ok":
+        if refused:
+            raise Stop(1, f"the deployment was refused by ECS ({claim['outcome']['code']}); its claim {claim['id']} is released")
+        say(f"cancelled: no deployment was sent under the claim {claim['id']}")
+        return 0
+    r = again(ddb, "the release did not settle")
+    if r["claim"] is not None and r["claim"]["id"] == claim["id"]:
+        raise Stop(2, f"PENDING: the claim changed while it was released and reads {line(r['claim'])}; {SETTLE} reads it again")
+    if refused:
+        raise Stop(1, f"the deployment was refused by ECS ({claim['outcome']['code']}); its claim {claim['id']} is no longer on the item")
+    say(f"the claim {claim['id']} is no longer on the item" + (" (another run's claim is there and is left)" if r["claim"] else ""))
+    return 0
+
+
+# --- the command -------------------------------------------------------------------------------------------------------
+
+def clients_of():
+    """boto3's clients: one attempt each, bounded socket times, bound to this account's region."""
+    import boto3
+    from botocore.config import Config
+    once = Config(retries={"total_max_attempts": 1}, connect_timeout=5, read_timeout=10)
+    return {name: boto3.client(name, region_name=REGION, config=once) for name in ("sts", "route53", "ecs", "ec2", "dynamodb", "ssm")}
+
+
+def main(argv, given=None):
+    shapes = {"acquire": 1, "record": 3, "send": 3, "cancel": 1, "recover": 0}
+    if not argv or argv[0] not in shapes or len(argv) - 1 != shapes[argv[0]]:
+        say(USAGE)
+        return 1
+    what, rest = argv[0], argv[1:]
+    try:
+        c = given or clients_of()
+    except Exception as failed:  # noqa: BLE001 - no client, nothing read or written
+        say(f"REFUSED, nothing was changed: AWS's clients could not be made ({type(failed).__name__})")
+        return 1
+    try:
+        if what == "acquire":
+            return acquire(c, rest[0])
+        if what == "record":
+            return record(c, *rest)
+        if what == "send":
+            return send(c, *rest)
+        if what == "cancel":
+            return cancel(c, rest[0])
+        return recover(c)
+    except Stop as stop:
+        say(stop.words)
+        return stop.code
+    except OSError as failed:                         # STATE could not be kept: the run stops; its cancel reads the item
+        say(f"REFUSED: this run's claim could not be kept in its file ({type(failed).__name__}); nothing is sent")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
