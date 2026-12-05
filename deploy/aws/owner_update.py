@@ -890,10 +890,26 @@ def select(cli, ddb, folder, named):
     return unfinished[0] if unfinished else None
 
 
-def recorded(lines, cli, git, account):
-    """The attempt's facts from its lines, bound to this command's scope and the current credentials' account, its
-    identities meaningful, its package rebuilt from the recorded commit and checked against the recorded SHA-256.
-    Refused when anything of it does not read whole (v .24)."""
+def envelope(lines, candidate, cli, account):
+    """Why the record cannot be the SELECTED attempt's in this command's scope; None when it can (v .25). Asked
+    under the attempt's lock BEFORE anything is concluded from the record, appended to it or invoked: the begin line
+    first; that line and every other naming the selected attempt; the account (the current credentials', read from
+    STS), the function, the region and the table this command's. It needs neither the package nor the configuration."""
+    if not lines or lines[0].get("kind") != "begin":
+        return f"the record of {candidate} does not begin with its begin line"
+    if any(line.get("attempt") != candidate for line in lines):
+        return f"the record under the name {candidate} holds lines of another attempt"
+    begin = lines[0]
+    scope = (begin.get("account"), begin.get("function"), begin.get("region"), begin.get("table"))
+    if scope != (account, cli.FUNCTION, cli.REGION, cli.TABLE):
+        return f"the record is of another account, function, region or table ({scope}), not this command's"
+    return None
+
+
+def recorded(lines, cli, git):
+    """The attempt's facts from its lines, whose envelope (above) was checked first: its identities meaningful, its
+    package rebuilt from the recorded commit and checked against the recorded SHA-256. Refused when anything of it does
+    not read whole (v .24)."""
     begin = lines[0]
     try:
         item, base = begin["item"], begin["baseline"]
@@ -902,11 +918,6 @@ def recorded(lines, cli, git, account):
                  "account": begin["account"]}
     except (KeyError, TypeError, ValueError):
         raise Refused("the record's begin line does not read whole") from None
-    scope = (facts["account"], begin.get("function"), begin.get("region"), begin.get("table"))
-    if scope != (account, cli.FUNCTION, cli.REGION, cli.TABLE):
-        raise Refused(f"the record is of another account, function, region or table ({scope}), not this command's")
-    if any(line.get("attempt") != facts["attempt"] for line in lines):
-        raise Refused("the record holds lines of another attempt")
     facts["frozen"] = next((line.get("frozen") for line in lines if line.get("kind") == "freeze"), None)
     installed = [line for line in lines if line.get("kind") == "installed"]
     facts["installed"] = (installed[-1].get("revision"), installed[-1].get("sha")) if installed else None
@@ -969,8 +980,14 @@ def recovered(cli, clients, git, folder, now, monotonic, sleep, fetch, invoke, c
     if holder is not None and holder != candidate:
         cli.say(f"UNRESOLVED (exit 2): the item is now frozen by the update attempt {holder}, not {candidate}; nothing was sent")
         return 2
-    if not lines or lines[0].get("kind") != "begin":
-        cli.say(f"UNRESOLVED (exit 2): the record of {candidate} does not begin with its begin line; nothing was sent")
+    try:
+        account = cli.account_of(clients)                  # the current credentials' account, for the envelope (v .25)
+    except cli.Refused as refused:
+        cli.say(f"UNRESOLVED (exit 2), nothing was sent: {refused}")
+        return 2
+    wrong = envelope(lines, candidate, cli, account)       # before any early return, appended line or invoke
+    if wrong:
+        cli.say(f"UNRESOLVED (exit 2): {wrong}; nothing was sent")
         return 2
     last = lines[-1].get("kind")
     cli.say(f"attempt {candidate}: its last line is {last!r}")
@@ -1002,10 +1019,10 @@ def recovered(cli, clients, git, folder, now, monotonic, sleep, fetch, invoke, c
             wrong, before = configuration_problems(clients["lambda"], cli.FUNCTION, cli.empty_vpc)
         except Exception as failed:  # noqa: BLE001
             raise Refused(f"the function's configuration could not be read ({error_of(failed)[0]})") from None
-        account, problems = section_two(cli, clients, before.get("Configuration") or {}, run=False)
+        _, problems = section_two(cli, clients, before.get("Configuration") or {}, run=False)
         if wrong + problems:
             raise Refused("; ".join(wrong + problems))
-        facts = recorded(lines, cli, git, account)
+        facts = recorded(lines, cli, git)
     except Refused as refused:
         cli.say(f"UNRESOLVED (exit 2), nothing was sent: {refused}")
         return 2
