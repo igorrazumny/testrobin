@@ -548,6 +548,10 @@ def step(env, receipt=None):
                 new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq"), since=goal.get("since") or now),
                            back_seen=max(int(state.get("back_seen") or 0), int(want["back"])), route="alb" if kind == "back" else state.get("route"))
                 return begin_scale(env, version, new, 1, "starting")
+            if int(want["sleep"]) > int(state.get("sleep_seen") or 0):     # asked while asleep and nothing else is due: acknowledged
+                seq = int(want["sleep"])                                    # once, after the checks above, never before them (v .14)
+                done = entry(dict(state, sleep_seen=seq), {"what": "already asleep", "seq": seq}, now)
+                return write(env, version, done, "progress", f"asleep: the sleep intent {seq} is acknowledged, the app is already asleep", False)
             return result("idle", "asleep; nothing is wanted", phase)
         # 7. the phases about the bound task
         wants_one(snap, f"phase {phase}")

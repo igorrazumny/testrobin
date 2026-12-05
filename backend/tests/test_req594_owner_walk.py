@@ -1,6 +1,6 @@
 """REQ-594 step 6 part 4 (b): the owner's random walk (backend/tests/owner_walk.py), TC-REQ-594-79.
 
-The suite runs a small fixed range of seeds, and fifteen planted defects that the walk must find at seeds that are fixed
+The suite runs a small fixed range of seeds, and seventeen planted defects that the walk must find at seeds that are fixed
 here: a walk that finds nothing says something only if it finds what is there. Larger searches are run by hand
 (`python backend/tests/owner_walk.py 40000 0`); they are a search, not a proof. A defect that needs a failed write at the
 very step of an observation, or several failed writes in one step, is rare in a random sequence, and its seeds are large.
@@ -56,7 +56,7 @@ PLANTED = [
     ('asleep while a task that reads as stopped is still listed', 'if not gone or not empty(snap):',
      'if not gone or snap["running"] or snap["pending"] or snap["desired"]:', {'S7'}, [626, 951]),
     ('a goal dropped by a start that was never launched', '            if wake_due or back_new or goal:',
-     '            if wake_due or back_new:', {'L'}, [84, 657]),
+     '            if wake_due or back_new:', {'L', 'S9'}, [84, 657]),       # since v .14 also S9: the goal it drops lets a sleep be acknowledged
     ('a start sent to a service that is not empty', '            if not empty(snap):',
      '            if snap["task"] is not None or snap["desired"] != 0:', {'S2'}, [270, 1023]),
     ('a task listed during an accepted stop is forgotten', '                if seen:                                # EVERY listed task',
@@ -68,11 +68,15 @@ PLANTED = [
     ('a late acceptance that an unanswered operation does not take', 'if op["outcome"] != "dispatching" and not (op["outcome"] == "unknown" and outcome in ("accepted", "refused")):',
      'if op["outcome"] != "dispatching":', {'L', 'S10'}, [186, 270]),
     ('an operation that is not there taken for one that cannot appear, without a fence', 'return said, why\n    saved = env.save(version, state)',
-     'return said, why\n    saved = "ok"', {'S11'}, [1814, 2708]),
+     'return said, why\n    saved = "ok"', {'S11'}, [1814, 5722]),      # 2708 until v .14 changed that sequence
     ('the never-sent receipt dropped while its fence is not confirmed', 'if said in ("recorded", "gone"):',
      'if said != "stale":', {'S11'}, [17095, 18466]),
     ('a fence that was not answered taken for confirmed', 'if saved == "ok":\n        return "gone"',
      'if saved != "conflict":\n        return "gone"', {'S11'}, [120764, 139614]),
+    ('a sleep asked while asleep never acknowledged (v .14)', '            if int(want["sleep"]) > int(state.get("sleep_seen") or 0):     # asked while asleep',
+     '            if False:     # asked while asleep', {'L'}, [21, 39]),
+    ('a sleep acknowledged as already asleep before a due start (v .14, P2)', '            if wake_due or back_new or goal:                               # the goal is kept',
+     '            if (wake_due or back_new or goal) and int(want["sleep"]) <= int(state.get("sleep_seen") or 0):  # the goal is kept', {'S9'}, [30, 53]),
 ]
 
 
