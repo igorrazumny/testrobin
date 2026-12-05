@@ -35,7 +35,9 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
     a task the owner forgot is exactly what this rule must find; and it keeps them whether or not the owner's write
     of that step was confirmed, because a write that failed is no proof that a seen task stopped. An observation the
     owner hands back is its caller's until it is recorded: a caller that holds one is never answered "stale"
- S8 the wake's numbers never go back; S9 a sleep intent begins at most once (section 5)
+ S8 the wake's numbers never go back; S9 a sleep intent begins at most once, and is acknowledged as "already asleep"
+    at most once and never begun as well: only while asleep, for the sleep wanted, with no wake due, no new back intent
+    and no goal kept in the state the step read (section 5; section 4, v .14)
  S10 when the owner answers "recorded" for a TERMINAL receipt of the task count (accepted, refused), the state it leaves
     holds that answer or a settled one: never an unanswered entry with the same id (I3, section 4a.1). And a receipt of
     the task count that its caller holds is answered "stale" only when it says "never sent" of an operation that was
@@ -44,7 +46,8 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
     at the version it was conditional on), the caller holds that operation's never-sent receipt: the owner lets go of
     what it knows only behind a closing or a fence that moved the version (I3, trace 34). The walk does not deliver
     such a write late; it asks, after every step, that none could still land unheld
- L  at rest, with the world quiet, the owner is awake or asleep with nothing owed, or blocked for a stated reason
+ L  at rest, with the world quiet, the owner is awake or asleep with nothing owed (a sleep intent left unconsumed is
+    owed in both: asleep acknowledges it, v .14), or blocked for a stated reason
     (an unanswered change of the task count whose own answer never came, or halted)
 
 Its limits, said plainly: the name's mover is the suite's script of result labels, not the real mover (the suite's
@@ -58,7 +61,7 @@ Usage, from the repository's root with its own python:
     python backend/tests/owner_walk.py [RUNS [FIRST_SEED]]    each kind of violation found, with its shortest trace
     python backend/tests/owner_walk.py --replay SEED          one sequence, the world shown after every invocation
 backend/tests/test_req594_owner_walk.py runs a small fixed range of seeds in the suite and shows that the walk finds
-fifteen planted defects, so that a walk that finds nothing means something.
+seventeen planted defects, so that a walk that finds nothing means something.
 """
 import copy
 import importlib.util
@@ -192,6 +195,17 @@ class Probe(suite.World):
             seq = (new.get("cycle") or {}).get("seq")
             if seq in self.begun:
                 raise Violation(f"S9 the sleep intent {seq} begins a second time")
+            self.begun.add(seq)
+        ack = (new.get("done") or [{}])[-1]
+        if ack.get("what") == "already asleep" and ack != (old.get("done") or [{}])[-1]:
+            seq, wake = ack.get("seq"), old.get("wake") or zero
+            due = [why for bad, why in ((old["phase"] != "asleep" or new["phase"] != "asleep", f"from {old['phase']} to {new['phase']}"),
+                                        (wake["pending"] > wake["served"], "a wake was due"), (self.want["back"] > int(old.get("back_seen") or 0), "a back intent was new"),
+                                        (bool(old.get("goal")), f"a goal was kept ({old.get('goal')})"), (seq != self.want["sleep"], f"the sleep wanted is {self.want['sleep']}"),
+                                        (seq in self.begun, "that sleep was begun or acknowledged before"),
+                                        (new.get("sleep_seen") != seq or seq <= int(old.get("sleep_seen") or 0), f"sleep_seen {old.get('sleep_seen')} -> {new.get('sleep_seen')}")) if bad]
+            if due:
+                raise Violation(f"S9 the sleep intent {seq} is acknowledged as already asleep: " + "; ".join(due))
             self.begun.add(seq)
 
     def external(self, what):
@@ -389,7 +403,7 @@ def rest(w, held, note=None):
                                    (bool(op) or bool(s.get("held")) or held is not None, "an operation or a receipt is open"),
                                    (wake["pending"] != wake["served"], "a wake is pending"), (w.want["back"] > int(s.get("back_seen") or 0), "a back intent is not taken"),
                                    (bool(s.get("goal")), f"a goal is kept ({s.get('goal')})"),
-                                   (s["phase"] == "awake" and w.want["sleep"] > int(s.get("sleep_seen") or 0), "a sleep intent is not consumed"),
+                                   (w.want["sleep"] > int(s.get("sleep_seen") or 0), "a sleep intent is not consumed"),
                                    (s["phase"] == "awake" and (w.task is None or w.app["closed"] or s.get("task") != w.task["arn"]), "awake, and the app is not open on the bound task")) if bad]
     if owed:
         raise Violation("L at rest: " + "; ".join(owed))

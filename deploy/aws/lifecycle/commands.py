@@ -22,8 +22,20 @@ what it would do (deploy/aws/lifecycle/reconciler.py).
 - After writing, each command invokes the reconciler once and says what its record holds of the intent; when that run
   does not act, the intent waits for the next scheduled run, within a minute.
 
+Step 6, part 4 (d): the LIVE mode (the step 6 wake commands design v .4, sections 2 and 5).
+The mode is the item app's, read strongly consistently by the store's own reading (owner_store.Step.read): live when an
+owner is active; the dry run above only when app positively holds no owner and no activation of any kind; anything
+else stops the command with nothing written. Live, make sleep and make wake write intent#live (the adapter's contract,
+section 10) by the same transaction with its receipt and the same bounded retry: the first operator write is
+conditional on `seq` being absent (an item with only the visitors' wake_pending is valid), every write updates
+attributes, and make wake raises wake_pending by one INSIDE that transaction. make hold and make sleep ARGS=--force are
+refused live. make sleep no longer judges work: the owner closes the gate and asks the app. After the write, one
+asynchronous invocation of testrobin-owner as a nudge (best effort), then the watch: the owner's state read every 3 s
+for at most 12 minutes of monotonic time, every line tied to THIS command's intent (its sequence s, or the wake number
+n) and to the reading it comes from. make lifecycle-status then names make owner ARGS=--status.
+
 Usage: commands.py status | wake | hold HOURS | sleep [--force]. Standard library only; it calls the aws command, for
-which the tests put a stand-in on PATH.
+which the tests put a stand-in on PATH. The live mode loads owner_store, owner and origin_mover from this folder.
 """
 import importlib.util
 import json
@@ -57,12 +69,21 @@ RETRY_SECONDS = 300             # the retries end within this, by the clock and 
 HOURS = range(1, 73)            # make hold HOURS=n, n from 1 to 72 (section 4)
 CONFIRM = "end runs"            # what --force asks the operator to type
 CONTENTION = {"None", "ConditionalCheckFailed", "TransactionConflict"}
+LIVE_ITEM, LIVE_MODE = "intent#live", "live"     # step 6: the owner's input (the adapter's contract, section 10)
+OWNER = f"{PROJECT}-owner"                       # the lifecycle's one actor, nudged once after a live write
+WATCH_EVERY, WATCH_SECONDS = 3, 12 * 60          # the watch: a reading every 3 s, for at most 12 minutes (section 5.3)
+SLEEP_WINDOW = 600                               # the adapter takes a sleep only within ten minutes of its time
+NUDGE = json.dumps({"nudge": "lifecycle-commands"})     # an event without a receipt: the owner's ordinary step
 REFUSED = re.compile(r"\((AccessDenied\w*|UnrecognizedClient\w*|ValidationException|ResourceNotFoundException|"
                      r"InvalidSignature\w*|ExpiredToken\w*|IncompleteSignature\w*|MissingAuthenticationToken\w*)\)")
 
 
 class Stop(Exception):
     """The command stops and says why."""
+
+
+class Unknown(Exception):
+    """A reading that does not say what was asked: never taken for absence."""
 
 
 def get(pk, sending):
@@ -82,14 +103,16 @@ def get(pk, sending):
         raise Stop(f"{pk} answered in another shape; " + ("nothing was sent" if not sending else after)) from None
 
 
-def version():
-    """(seq, hold_until, op) of the operators' dry-run item as read now; (0, None, None) when it does not exist."""
-    item = get(ITEM, sending=False)
-    if item is None:
+def version(live=False):
+    """(seq, hold_until, op) of the operators' item as read now; (0, None, None) when it does not exist. Live
+    (intent#live): an item that holds only the visitors' wake_pending is valid and holds no operator intent yet."""
+    pk = LIVE_ITEM if live else ITEM
+    item = get(pk, sending=False)
+    if item is None or (live and "seq" not in item and "op" not in item):
         return 0, None, None
     seq, hold, op = item.get("seq"), item.get("hold_until"), item.get("op")
     if not (rec._whole(seq) and seq >= 1) or (hold is not None and not guard.finite(hold)):
-        raise Stop(f"{ITEM} holds a sequence or a hold of another shape; nothing was sent")
+        raise Stop(f"{pk} holds a sequence or a hold of another shape; nothing was sent")
     return seq, hold, op if isinstance(op, dict) else None
 
 
@@ -105,25 +128,33 @@ def intent(kind, by, now, force=False, hours=None):
     return op
 
 
-def transaction(op, seq, hold):
+def transaction(op, seq, hold, live=False):
     """The two writes of section 3 for the version (seq, hold) read: the operators' item, only while its sequence is
-    still seq, and the receipt, only if absent. Every attribute goes through an expression attribute name."""
+    still seq, and the receipt, only if absent. Every attribute goes through an expression attribute name. Live: the
+    first write is conditional on `seq` being absent, not on the item (a wake-only item is valid), and make wake adds
+    one to wake_pending inside the same transaction (the adapter's contract, section 10)."""
     new = seq + 1
     names, values = {"#seq": "seq", "#op": "op"}, {":new": rec.typed(new), ":op": rec.typed(dict(op, seq=new))}
     update = "SET #seq = :new, #op = :op"
-    if op["kind"] == "hold":            # a hold never shortens another: the later end against the version read
+    if live:
+        if op["kind"] == "wake":        # an operator's wake and a visitor's raise the same number: they mean the same
+            names["#wake"], values[":one"] = "wake_pending", rec.typed(1)
+            update += " ADD #wake :one"
+    elif op["kind"] == "hold":          # a hold never shortens another: the later end against the version read
         names["#hold"], values[":hold"] = "hold_until", rec.typed(op["until"] if hold is None else max(hold, op["until"]))
         update += ", #hold = :hold"
     elif op["kind"] == "sleep":         # a sleep ends the hold
         names["#hold"] = "hold_until"
         update += " REMOVE #hold"
-    if seq == 0:
+    if seq == 0 and live:
+        condition = "attribute_not_exists(#seq)"
+    elif seq == 0:
         names["#pk"], condition = "pk", "attribute_not_exists(#pk)"
     else:
         values[":seq"], condition = rec.typed(seq), "#seq = :seq"
-    receipt = {"pk": f"receipt#{op['id']}", "mode": MODE, "item": ITEM, "seq": new, **op,
-               "expires": int(op["at"]) + RECEIPT_SECONDS}
-    return [{"Update": {"TableName": TABLE, "Key": {"pk": {"S": ITEM}}, "UpdateExpression": update,
+    receipt = {"pk": f"receipt#{op['id']}", "mode": LIVE_MODE if live else MODE, "item": LIVE_ITEM if live else ITEM,
+               "seq": new, **op, "expires": int(op["at"]) + RECEIPT_SECONDS}
+    return [{"Update": {"TableName": TABLE, "Key": {"pk": {"S": LIVE_ITEM if live else ITEM}}, "UpdateExpression": update,
                         "ConditionExpression": condition, "ExpressionAttributeNames": names,
                         "ExpressionAttributeValues": values}},
             {"Put": {"TableName": TABLE, "Item": {k: rec.typed(v) for k, v in receipt.items()},
@@ -145,19 +176,20 @@ def send(items, folder):
     return "unknown", guard.first_line(err)     # a lost answer, a timeout, a reset: it may have been applied
 
 
-def receipt(op):
+def receipt(op, live=False):
     """The sequence this command's intent was given when its receipt exists, None when DynamoDB says it does not. A
     receipt of another intent under the same id stops the command (an id collision is never a success)."""
     found = get(f"receipt#{op['id']}", sending=True)
     if found is None:
         return None
-    mine = all(found.get(k) == v for k, v in op.items()) and found.get("mode") == MODE and found.get("item") == ITEM
+    mine = (all(found.get(k) == v for k, v in op.items()) and found.get("mode") == (LIVE_MODE if live else MODE)
+            and found.get("item") == (LIVE_ITEM if live else ITEM))
     if not mine or not rec._whole(found.get("seq")):
         raise Stop(f"receipt#{op['id']} holds another intent; this one's outcome is unknown and it is not sent again")
     return found["seq"]
 
 
-def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.monotonic):
+def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.monotonic, live=False):
     """The intent written once (section 3); returns the sequence it was given. confirm_again(seq, current op) is asked
     before a forced sleep goes on over a version other than confirmed, the sequence read before the operator was asked
     (The typing window is far longer than a transaction's)."""
@@ -171,7 +203,7 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
             if elapsed > RETRY_SECONDS or clock() < started:
                 raise Stop(f"the write's outcome is unresolved after {elapsed:.0f} s: it is not sent again; {look}")
             try:
-                seq, hold, current = version()
+                seq, hold, current = version(live)
                 if confirm_again:
                     if confirmed is None:
                         confirmed = seq
@@ -186,7 +218,7 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
             if elapsed > RETRY_SECONDS or clock() < started:
                 raise Stop(f"{elapsed:.0f} s passed before the write could be sent, so it is not sent"
                            + (f"; an earlier attempt's outcome is unresolved: {look}" if lost else "; nothing was written"))
-            outcome, detail = send(transaction(op, seq, hold), folder)
+            outcome, detail = send(transaction(op, seq, hold, live), folder)
             lost += outcome == "unknown"
             if outcome == "committed":
                 return seq + 1
@@ -197,7 +229,7 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
             if outcome == "cancelled" and not set(detail) <= CONTENTION:
                 raise Stop(f"the write was refused ({', '.join(r for r in detail if r not in CONTENTION)})"
                            + unresolved)
-            given = receipt(op)               # cancelled by contention, or the answer lost: the receipt decides
+            given = receipt(op, live)         # cancelled by contention, or the answer lost: the receipt decides
             if given is not None:
                 print(f"recorded by an earlier attempt of this command, as intent {given}; not sent again")
                 return given
@@ -212,6 +244,237 @@ def caller():
     if rc != 0 or not out.strip().startswith("arn:"):
         raise Stop(f"no AWS credentials ({guard.first_line(err)}); nothing was sent")
     return out.strip()
+
+
+# --- step 6: the live mode (the wake commands' contract, v .4, sections 2 and 5) --------------------------------
+
+_MODULES = []
+
+
+def lifecycle_modules():
+    """owner_store, owner and origin_mover from this folder, loaded once: the owner's state is read by the store's
+    own reading, as activation and the function read it."""
+    if not _MODULES:
+        _MODULES.extend(_load(f"{name}_of_commands", HERE / f"{name}.py") for name in ("owner_store", "owner", "origin_mover"))
+    return _MODULES
+
+
+def owner_now():
+    """(owner_version, state) from ONE strongly consistent reading of the item app, by the store's own reading of it
+    as one activation or none (section 2). A state of None is a positive reading: no owner and no activation of any
+    kind. Unknown when it could not be read, or reads as a partial or malformed activation."""
+    rc, out, err = guard.aws("dynamodb", "get-item", "--table-name", TABLE, "--region", REGION,
+                             "--key", json.dumps({"pk": {"S": "app"}}), "--consistent-read", "--output", "json")
+    if rc != 0:
+        raise Unknown(f"the item app could not be read ({guard.first_line(err)})")
+    try:
+        answer = json.loads(out) if out.strip() else {}     # nothing at all: DynamoDB holds no such item
+    except ValueError:
+        raise Unknown("the answer for the item app is not JSON") from None
+    store, owner, mover = lifecycle_modules()
+
+    class Answer:                                           # the CLI's answer, handed to the store as its client hands one
+        def get_item(self, **asked):
+            return answer
+    try:
+        (version, state), _ = store.Step(Answer(), TABLE, None, owner, mover).read()
+    except store.Problem as problem:
+        raise Unknown(f"the item app does not read as one activation or none: {problem}") from None
+    return version, state
+
+
+def mode():
+    """LIVE_MODE when an owner is active; MODE (the dry run) only when app positively holds no owner and no activation
+    of any kind; anything else stops the command, with nothing written (section 2)."""
+    try:
+        _, state = owner_now()
+    except Unknown as exc:
+        raise Stop(f"whether an owner is active is not known ({exc}); nothing was written") from None
+    return MODE if state is None else LIVE_MODE
+
+
+def nudge():
+    """One asynchronous invocation of the owner: a hint, best effort. A failed one is said and changes nothing."""
+    with tempfile.TemporaryDirectory() as folder:
+        rc, _, err = guard.aws("lambda", "invoke", "--function-name", OWNER, "--region", REGION, "--invocation-type", "Event",
+                               "--payload", NUDGE, "--cli-binary-format", "raw-in-base64-out", str(Path(folder) / "answer.json"))
+    if rc != 0:
+        print(f"the owner was not nudged ({guard.first_line(err)}); it reads the intent at its next scheduled run")
+
+
+def sleep_cycle(cycle, what):
+    """Whether a cycle (an asleep entry's, or the state's) is the sleep of some sequence: its (kind, seq) when its kind
+    is "sleep", else None. A null cycle is no evidence; a sleep's cycle without a whole sequence (a boolean is none) is
+    unreadable."""
+    if cycle is None:
+        return None
+    if not (isinstance(cycle, dict) and isinstance(cycle.get("kind"), str)):
+        raise Unknown(f"{what} does not read as a cycle")
+    if cycle["kind"] != "sleep":
+        return None
+    if not rec._whole(cycle.get("seq")):
+        raise Unknown(f"{what} is a sleep without a whole sequence")
+    return cycle["seq"]
+
+
+def of_sleep(seq, state):
+    """What the owner's state shows of the sleep intent seq: ("completed" | "acknowledged" | "refused", its entry),
+    ("claimed", None) while the owner's cycle is that sleep, or (None, None). An entry is history, never the present.
+    Only evidence of its form counts: a member used as evidence that does not read as one raises Unknown, an unreadable
+    observation, never a completion."""
+    done = state.get("done")
+    if done is None:
+        done = []
+    if not isinstance(done, list):
+        raise Unknown("the owner's done is not a list")
+    for entry in reversed(done):
+        if not isinstance(entry, dict):
+            raise Unknown("an entry of the owner's done is not a mapping")
+        what = entry.get("what")
+        if what == "asleep" and sleep_cycle(entry.get("cycle"), "an asleep entry's cycle") == seq:
+            return "completed", entry
+        if what in ("already asleep", "sleep refused"):
+            if not rec._whole(entry.get("seq")):
+                raise Unknown(f"an entry {what!r} has no whole sequence")
+            if entry["seq"] == seq:
+                return ("acknowledged" if what == "already asleep" else "refused"), entry
+    return ("claimed", None) if sleep_cycle(state.get("cycle"), "the owner's cycle") == seq else (None, None)
+
+
+def at(entry):
+    """An entry's time for a line, or "an unreadable time": formatting is no validation, and it never raises."""
+    value = entry.get("at")
+    try:
+        if guard.finite(value) and abs(value) < 1e12:
+            return rec._when(value)
+    except (OverflowError, ValueError, TypeError, OSError):
+        pass
+    return "an unreadable time"
+
+
+def observe(kind, seq, state):
+    """One reading's evidence, validated: (phase, found, entry, served). Unknown when a member used as evidence does not
+    read as one: the phase a text; for make wake the owner's wake (absent: served 0) a mapping with a whole served; for
+    make sleep the done entries and the cycle by of_sleep."""
+    phase = state.get("phase")
+    if not (isinstance(phase, str) and phase):
+        raise Unknown("the owner's phase is not a text")
+    if kind == "wake":
+        wake = state.get("wake", {"served": 0})
+        if not (isinstance(wake, dict) and rec._whole(wake.get("served"))):
+            raise Unknown("the owner's wake is not a mapping with a whole served")
+        return phase, None, None, wake["served"]
+    found, entry = of_sleep(seq, state)
+    return phase, found, entry, None
+
+
+def opened(state):
+    """The owner's open operation, in a few words, for a line that says what is open."""
+    op = state.get("open") if isinstance(state.get("open"), dict) else None
+    return "nothing" if op is None else f"{op.get('kind')} {op.get('id')}" + (f" ({op.get('outcome')})" if op.get("outcome") else "")
+
+
+def watch(kind, seq, n, written_at, clock=time.time, steady=time.monotonic, wait=time.sleep):
+    """What became of THIS command's intent, from the owner's state read every WATCH_EVERY s for at most WATCH_SECONDS
+    of monotonic time (section 5.3). The bound is checked immediately before EVERY read (the owner's state, and the
+    latest intent, which is information only and never extends the watch) and no wait begins that would end at or
+    after it; a read begun inside the bound may finish after it. 0: done (completed, acknowledged, or the
+    wake served while awake); 1: the sleep refused; 2: PENDING at the bound, with what is open."""
+    deadline = steady() + WATCH_SECONDS
+    said, state, read_at, last, claimed_at, latest = None, None, None, None, None, None
+    while steady() < deadline:
+        try:
+            _, now_state = owner_now()
+            if now_state is None:
+                raise Unknown("the item app holds no owner at this reading")
+            observed = observe(kind, seq, now_state)
+        except Unknown as exc:
+            line = f"the owner's state could not be read ({exc}); the watch goes on"
+            if line != said:
+                print(f"{rec._when(clock())}: {line}")
+                said = line
+        else:
+            state, read_at, last = now_state, clock(), observed
+            phase, found, entry, served = observed
+            when = rec._when(read_at)
+            if kind == "wake":
+                if phase == "awake" and served >= n:
+                    print(f"awake (wake {n} served; read {when})")
+                    return 0
+                line = f"wake {n}: phase {phase}, served {served}"
+            else:
+                if found == "completed":
+                    print(f"intent {seq} completed: asleep at {at(entry)}; current phase {phase} (read {when})")
+                    return 0
+                if found == "acknowledged":
+                    print(f"intent {seq} acknowledged: already asleep at {at(entry)}; current phase {phase} (read {when})")
+                    return 0
+                if found == "refused":
+                    print(f"intent {seq} refused at {at(entry)}: {entry.get('why')}; current phase {phase} (read {when})")
+                    return 1
+                if found == "claimed":
+                    claimed_at = read_at                        # the CURRENT cycle is this sleep at this reading
+                    line = f"intent {seq} is being carried out: phase {phase}"
+                elif claimed_at is not None:                    # history, never the present
+                    line = f"intent {seq} was observed claimed at {rec._when(claimed_at)}; no cycle of it now: phase {phase}"
+                else:
+                    if steady() < deadline:                     # information only: never begun at or after the bound
+                        try:
+                            live = get(LIVE_ITEM, sending=True) or {}
+                            latest = live.get("seq") if rec._whole(live.get("seq")) and live["seq"] > seq else latest
+                        except Stop:
+                            pass                                # the latest intent is information only; the watch goes on
+                    line = (f"intent {latest} is the latest; {seq} was not observed claimed" if latest else
+                            f"intent {seq} is not taken yet: phase {phase}")
+            if line != said:
+                print(f"{line} (read {when})")
+                said = line
+        if steady() + WATCH_EVERY >= deadline:
+            break                                               # no wait that ends at or after the bound
+        wait(WATCH_EVERY)
+    if state is None:
+        print(f"PENDING: the owner's state could not be read in {WATCH_SECONDS // 60} minutes; read make owner ARGS=--status")
+        return 2
+    phase, found, _, served = last
+    when, why = rec._when(read_at), state.get("why")
+    print(f"PENDING after {WATCH_SECONDS // 60} minutes: the owner's phase {phase}" + (f" ({why})" if why else "")
+          + f", its open operation {opened(state)} (read {when})")
+    if kind == "wake":
+        if served >= n:                                         # the watermark and the phase are two facts
+            print(f"wake {n} was served (served {served}), but the app was not awake at the last reading (phase {phase}): "
+                  "make owner ARGS=--status")
+        else:
+            print(f"wake {n} is not served yet (served {served}): make owner ARGS=--status")
+    elif found == "claimed":
+        print(f"intent {seq} is being carried out at the last reading ({when}); its end is not read yet: make owner ARGS=--status")
+    elif claimed_at is not None:
+        print(f"intent {seq} was observed claimed at {rec._when(claimed_at)}; at the last reading ({when}) no cycle of it is "
+              "under way and no outcome of it is recorded: make owner ARGS=--status")
+    else:
+        window = rec._when(written_at + SLEEP_WINDOW)
+        print(f"intent {seq} was not observed claimed at the last reading ({when}); its window ends at {window}; its outcome is "
+              "not known yet: make owner ARGS=--status")
+    return 2
+
+
+def live_command(command, by):
+    """make sleep or make wake with an active owner (section 5): one write of intent#live with its receipt, the nudge,
+    and the watch. The owner closes the gate and asks the app: this command does not judge work (5.2)."""
+    op = intent(command, by, time.time())
+    seq = write(op, live=True)
+    print(f"written: {named(dict(op, seq=seq))} (live)")
+    n = None
+    if command == "wake":
+        try:
+            n = (get(LIVE_ITEM, sending=True) or {}).get("wake_pending")
+        except Stop:
+            n = None
+        if not (rec._whole(n) and n >= 1):
+            nudge()
+            print("written; its number could not be read: make owner ARGS=--status")
+            return 2
+    nudge()
+    return watch(command, seq, n, op["at"])
 
 
 def named(op):
@@ -317,6 +580,9 @@ def main(argv):
     if command == "status":
         if rest:
             raise Stop("status takes no argument")
+        if mode() == LIVE_MODE:
+            print("lifecycle: an owner is active: the status is make owner ARGS=--status")
+            return 0
         return status()
     if command in ("wake",) and rest:
         raise Stop("wake takes no argument")
@@ -328,6 +594,10 @@ def main(argv):
     if force and not sys.stdin.isatty():
         raise Stop("--force needs a terminal: no script answers for a person; nothing was sent")
     by = caller()
+    if mode() == LIVE_MODE:
+        if command == "hold" or force:
+            raise Stop(f"make {'hold' if command == 'hold' else 'sleep ARGS=--force'} is not in the first cycle: an owner is active; nothing was written")
+        return live_command(command, by)
     if command == "sleep":
         verdict, why = sleep_check()
         if verdict == "clock":
