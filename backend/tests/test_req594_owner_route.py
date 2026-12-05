@@ -55,6 +55,25 @@ def test_the_way_back_stops_like_every_task_phase_when_the_service_wants_another
     assert phase(w) == "awake" and w.state["left"]["seq"] == 3 and not w.app["closed"]
 
 
+def commit(w, seq, token):
+    """The edge tool's commit C of the owner's current generation, for the direct its token names (rule 3)."""
+    w.want["route"] = {"kind": "commit", "seq": seq, "epoch": "e1", "gen": w.state.get("route_gen", 0), "for": token["seq"], "token": token, "old": False}
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_commit_under_route_direct_is_seen_for_the_owners_own_token_and_refused_for_another(own):
+    """Rule 3 (v .18): under direct nothing waits. A commit of the owner's own token is seen, and nothing happens; one
+    that names another token is refused. Either way its watermark moves, so no commit stays unseen, and nothing is sent
+    or bound."""
+    w = World()
+    token = copy.deepcopy(w.state["prepared"]) if own else dict(copy.deepcopy(w.state["prepared"]), start="s9")
+    commit(w, 4, token)
+    before = owner.route_state(copy.deepcopy(w.state))
+    run(w)
+    assert w.calls == [] and w.state["commit_seen"] == 4 and w.state["done"][-1]["what"] == ("commit seen" if own else "commit refused")
+    assert {k: v for k, v in w.state.items() if k not in ("commit_seen", "done")} == {k: v for k, v in before.items() if k not in ("commit_seen", "done")}
+
+
 def test_the_way_backs_goal_keeps_its_beginning_when_it_is_taken_up_again():
     """v .17: a leave's goal keeps the latch's time (leaving.since) across starts that were never launched."""
     w = World()

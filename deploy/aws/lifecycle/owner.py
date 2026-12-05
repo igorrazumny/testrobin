@@ -209,10 +209,10 @@ def route_write(state, route, now):
             return refuse("a retry is taken only on a definitive halt under its own route leaving, with no goal active")
         taken = dict(state, retry_seen=seq, leaving=dict(leaving, retry=seq), goal={"kind": "leave", "seq": leaving["seq"], "since": leaving["since"]}, halt=None, why=None)
         return entry(taken, {"what": "retry", "seq": seq, "leave": leaving["seq"]}, now), f"the retry {seq} of the leave {leaving['seq']} is taken: its way up runs again"
-    if kind == "commit" and (at in ("alb", "leaving") or (at == "prepared" and route["token"] != state.get("prepared"))):
+    if kind == "commit" and (at in ("alb", "leaving") or (at in ("prepared", "direct") and route["token"] != state.get("prepared"))):
         return refuse(f"a commit under route {at}, or for another token")
-    if kind == "direct" and at == "direct":
-        return entry(dict(state, direct_seen=seq), {"what": "direct seen", "seq": seq}, now), f"the direct {seq} is seen: the route is direct already"
+    if kind in ("direct", "commit") and at == "direct":                   # rules 2 and 3 (v .18): nothing waits under direct
+        return entry(dict(state, **{mark: seq}), {"what": f"{kind} seen", "seq": seq}, now), f"the {kind} {seq} is seen: the route is direct already"
     return None
 
 
