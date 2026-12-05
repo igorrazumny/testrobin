@@ -188,6 +188,13 @@ sleep:
 setup-owner:
 	bash deploy/aws/setup-owner.sh $(ARGS)
 
+# REQ-594 step 6 part 4 (b), b2.3: the operator's command for the lifecycle owner's function (deploy/aws/owner_cli.py;
+# contract: the step 6 adapter design, sections 6, 7 and 9). It runs under the repository's own
+# environment and loads the function's own modules from this checkout. ARGS="--receipt FILE" hands in a receipt an earlier
+# invocation could not write (validated first; one synchronous invocation; never invoked again by itself).
+owner:
+	.venv/bin/python -I deploy/aws/owner_cli.py $(ARGS)
+
 # REQ-594 phase 2 step 3: the wake function behind /_wake*, a read-only preview in dry run (deploy/aws/setup-wake.sh;
 # the wake plan). Then make setup-edge routes /_wake* to it. Safe to repeat.
 # ARGS=--status reads only; the way back: make setup-wake ARGS=--remove (the route goes first).
