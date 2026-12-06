@@ -96,6 +96,7 @@ def test_a_group_with_an_unknown_member_stays_open_after_a_later_member_is_refus
     route.move(op, DIST, "origin", 1004.0)                                         # 3: still that group, the same stored request
     groups = route.groups_of(item(cloud)["groups"])
     assert len(groups) == 1 and [m["artifact"] for m in groups[0]["members"]] == [groups[0]["members"][0]["artifact"]] * 3
+    assert [m["n"] for m in groups[0]["members"]] == [1, 2, 3]          # v .5: every member above the ones before it, a replay's too
 
 
 @pytest.mark.parametrize("wanted", ["origin", "alb"])
@@ -225,6 +226,21 @@ def test_a_send_begun_before_the_bound_has_its_outcome_recorded_after_it_and_not
         with pytest.raises(route.Bound):
             route.move(op, DIST, "origin", 1003.0)
     assert [e["kind"] for e in item(cloud)["groups"]] == ["attempt", "outcome"] and len(cloud.cf_sent) == 1
+
+
+def test_the_bound_passing_during_the_authorization_sends_nothing(cloud, monkeypatch):
+    """v .5: a group's authorization and its send are each a request of their own."""
+    op, now, real = operation(), {"t": 0.0}, route.note_group
+
+    def note(op_, entry, at):
+        real(op_, entry, at)
+        if entry["kind"] == "attempt":
+            now["t"] = 5.0                                   # the bound passes while the authorization is written
+    monkeypatch.setattr(route, "note_group", note)
+    with route.bound(5.0, lambda: now["t"], "the CloudFront passes"):
+        with pytest.raises(route.Bound):
+            route.move(op, DIST, "origin", 1002.0)
+    assert [e["kind"] for e in item(cloud)["groups"]] == ["attempt"] and cloud.cf_sent == []
 
 
 def test_a_check_before_a_send_that_ends_at_the_bound_authorizes_and_sends_nothing(cloud):

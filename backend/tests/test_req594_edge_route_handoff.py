@@ -192,16 +192,16 @@ def test_a_resumed_payload_after_another_operators_write_makes_its_next_attempt_
 
 
 def test_the_frozen_transaction_and_its_folder_are_durable_before_its_send(table, monkeypatch):
-    op, synced, real_fsync, real_sent = at_origin(table), set(), os.fsync, route.sent
+    op, synced, real_fsync, real_sent = at_origin(table), [], os.fsync, route.sent
 
     def fsync(fd):
         st = os.fstat(fd)
         real_fsync(fd)
-        synced.add((st.st_dev, st.st_ino))
+        synced.append((st.st_dev, st.st_ino))
 
     def sent(path):
-        for st in (Path(path).stat(), Path(path).parent.stat()):
-            assert (st.st_dev, st.st_ino) in synced, f"{path} or its folder was sent before it was durable"
+        file, folder = ((st.st_dev, st.st_ino) for st in (Path(path).stat(), Path(path).parent.stat()))
+        assert file in synced and folder in synced[synced.index(file) + 1:], f"{path}, or its name in its folder, was sent before it was durable"
         return real_sent(path)
     monkeypatch.setattr(route.os, "fsync", fsync)
     monkeypatch.setattr(route, "sent", sent)

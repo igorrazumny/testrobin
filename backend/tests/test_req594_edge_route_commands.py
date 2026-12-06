@@ -406,6 +406,17 @@ def test_a_rerun_after_its_back_was_accepted_or_completed_ends_by_back_done_with
     assert r.item()["phase"] == "done" and r.kinds() == kinds and r.said(f"back_done {r.item()['handoffs'][1]['seq']}")
 
 
+def test_after_back_done_a_distribution_that_left_the_alb_shape_is_refused_and_nothing_is_sent(at_direct, monkeypatch):
+    """v .5, section 8 step 1a: done only with every group closed and the alb shape Deployed in one reading; the edge
+    never moves the distribution after a back."""
+    r = at_direct
+    ident = crash_after_back(r, monkeypatch, suite.run)
+    r.t.dist.update(etag="E9", config=route.shapes.to_origin(r.t.dist["config"]))          # changed by hand after the back
+    sent = len(r.t.cf_sent)
+    assert r.main("--to-alb", "--id", ident) == 1 and r.said("nothing is sent after a back")
+    assert len(r.t.cf_sent) == sent and r.item()["phase"] == "alb"
+
+
 def test_a_refused_back_is_read_first_then_the_witness_again_and_a_fresh_back_completes(at_direct, monkeypatch):
     r, real, replaced = at_direct, x.deliver, []
 
@@ -456,6 +467,16 @@ def test_an_adoption_over_a_lost_request_toward_the_origin_sends_it_again_in_its
     whats = [line["what"] for line in route.Record(ident).lines()]
     assert whats.index("group attempt", whats.index("group attempt") + 1) < whats.index("phase alb asked")
     assert r.item()["phase"] == "done" and r.shape() == "alb"
+
+
+def test_the_compensating_leg_over_a_lost_request_toward_the_origin_sends_it_again_in_its_own_leg_first(at_alb, monkeypatch):
+    r = at_alb
+    ident = lost_first_origin_request(r, monkeypatch)
+    monkeypatch.setattr(cmd, "token_of", lambda D, g, e: (("compensate", "the owner does not take the direct (the test's)"), ""))
+    assert r.main("--to-origin", "--id", ident) == 1 and r.said("--to-origin did NOT complete")
+    whats = [line["what"] for line in route.Record(ident).lines()]
+    assert whats.index("group attempt", whats.index("group attempt") + 1) < whats.index("phase alb asked")
+    assert [route.shapes.classify(sent[1]) for sent in r.t.cf_sent] == ["origin", "origin", "alb"] and r.shape() == "alb"
 
 
 def test_an_adoption_whose_origin_preflight_does_not_hold_is_pending_in_the_origin_leg_and_to_origin_resumes(at_alb, monkeypatch):
