@@ -289,7 +289,8 @@ def test_status_shows_the_token_under_route_direct_and_the_witness_of_a_complete
                       journal=lambda: [], now=2000) == 0
     out = capsys.readouterr().out
     assert "route:       direct, generation 0; no goal" in out and "token:       of the direct 2, generation 0: task arn:t, start s-1, address 10.0.0.1" in out
-    left = {"seq": 4, "gen": 1, "epoch": E32, "task": "arn:t", "start": "s-1", "definition": "arn:d", "address": "10.0.0.1", "at": 1990}
+    left = {"seq": 4, "gen": 1, "epoch": E32, "task": "arn:t", "start": "s-1", "definition": "arn:d", "address": "10.0.0.1", "at": 1990,
+            "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
     state = dict(STATE, phase="awake", start="s-1", route="leaving", route_gen=1, leave_seen=4, goal=None, left=left,
                  leaving={"seq": 4, "gen": 1, "epoch": E32, "since": 1900, "retry": 0})
     assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0

@@ -133,28 +133,76 @@ def route_state(state):
     for key, default in ROUTE_MEMBERS.items():
         new.setdefault(key, default)
     new.setdefault("route", "alb")
-    whole = lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0      # noqa: E731
-    text = lambda v: isinstance(v, str) and bool(v)                                  # noqa: E731
-    route, token, work, leaving, halt = new["route"], new["prepared"], new["route_work"], new["leaving"], new["halt"]
+    route, token, work, leaving, halt, goal = new["route"], new["prepared"], new["route_work"], new["leaving"], new["halt"], new.get("goal")
     if route not in ROUTES:
         raise Unreadable(f"the owner's route is {route!r}, not one of {ROUTES}")
-    if not all(whole(new[key]) for key in ("route_gen", *WATERMARKS.values())):
+    if not all(_whole(new[key]) for key in ("route_gen", *WATERMARKS.values())):
         raise Unreadable("the owner's route_gen or a route watermark is not a whole number")
-    if token is not None and (route not in ("prepared", "direct") or not isinstance(token, dict) or not whole(token.get("gen")) or not text(token.get("epoch"))):
-        raise Unreadable("the owner's token is malformed, or held outside route prepared and direct")
-    if work is not None and not (isinstance(work, dict) and work.get("purpose") in PURPOSES and whole(work.get("seq")) and whole(work.get("gen")) and text(work.get("epoch"))):
+    if token is not None and (route not in ("prepared", "direct") or not _token(token)):
+        raise Unreadable("the owner's token is malformed (v .19: its epoch, gen, seq, process and name), or held outside route prepared and direct")
+    if work is not None and not (isinstance(work, dict) and work.get("purpose") in PURPOSES and _seq(work.get("seq")) and _whole(work.get("gen")) and _text(work.get("epoch"))):
         raise Unreadable("the owner's route_work is malformed")
     if (route == "leaving") != (leaving is not None):
         raise Unreadable("the owner's `leaving` is held exactly under route leaving, and it is not")
-    if leaving is not None and not (isinstance(leaving, dict) and whole(leaving.get("seq")) and whole(leaving.get("gen")) and text(leaving.get("epoch"))
-                                    and isinstance(leaving.get("since"), (int, float)) and not isinstance(leaving.get("since"), bool) and whole(leaving.get("retry"))):
+    if leaving is not None and not (isinstance(leaving, dict) and _seq(leaving.get("seq")) and _whole(leaving.get("gen")) and _text(leaving.get("epoch"))
+                                    and _finite(leaving.get("since")) and _whole(leaving.get("retry"))):
         raise Unreadable("the owner's `leaving` is malformed (its seq, gen, epoch, since or retry)")
-    for key in ("left", "back_done"):
-        if new[key] is not None and not (isinstance(new[key], dict) and whole(new[key].get("seq")) and whole(new[key].get("gen")) and text(new[key].get("epoch"))):
-            raise Unreadable(f"the owner's {key} is malformed")
-    if halt is not None and (new.get("phase") != "halted" or not isinstance(halt, dict) or halt.get("kind") not in HALT_KINDS or not whole(halt.get("after"))):
-        raise Unreadable("the owner's `halt` is malformed, or held outside phase halted")
+    if new["left"] is not None and not (_witness(new["left"]) and all(_text(new["left"].get(key)) for key in ("definition", "address")) and _name(new["left"].get("name"))):
+        raise Unreadable("the owner's left is malformed (its seq, gen, epoch, process, name or time)")
+    if new["back_done"] is not None and not _witness(new["back_done"]):
+        raise Unreadable("the owner's back_done is malformed (its seq, gen, epoch, task, start or time)")
+    if halt is not None and not (new.get("phase") == "halted" and isinstance(halt, dict) and halt.get("kind") in HALT_KINDS and _whole(halt.get("after"))
+                                 and _text(halt.get("op")) and _finite(halt.get("at"))
+                                 and (("count" in halt and _whole(halt["count"]) and halt["count"] in (0, 1)) if halt["kind"] == "count-refused" else "count" not in halt)):
+        raise Unreadable("the owner's `halt` is malformed (its kind, count, op, time or the retry it followed), or held outside phase halted")
+    if isinstance(goal, dict) and goal.get("kind") in ("leave", "back") and not (
+            _seq(goal.get("seq")) and (goal.get("since") is None or _finite(goal["since"]))
+            and (goal["kind"] == "leave" or (_whole(goal.get("gen")) and _text(goal.get("epoch"))))):
+        raise Unreadable(f"the owner's {goal['kind']} goal is malformed (its seq, generation, epoch or time)")
     return new
+
+
+def _whole(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _seq(v):
+    return _whole(v) and v >= 1
+
+
+def _text(v):
+    return isinstance(v, str) and bool(v)
+
+
+def _finite(v):
+    """A finite time: a number that is no boolean and converts to a finite float (an int too large for one is not)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    return f == f and f not in (float("inf"), float("-inf"))      # NaN is not equal to itself; the owner imports nothing
+
+
+def _name(v):
+    return isinstance(v, dict) and _whole(v.get("revision")) and _text(v.get("claim")) and _text(v.get("id"))
+
+
+def _token(t):
+    """The token's whole form (the rules of owner_world.whole_token, mirrored: the five modules are loaded apart)."""
+    return (isinstance(t, dict) and _text(t.get("epoch")) and _whole(t.get("gen")) and _seq(t.get("seq"))
+            and all(_text(t.get(key)) for key in ("task", "start", "definition", "address")) and _name(t.get("name")))
+
+
+def _witness(v):
+    return isinstance(v, dict) and _seq(v.get("seq")) and _whole(v.get("gen")) and _text(v.get("epoch")) and _text(v.get("task")) and _text(v.get("start")) and _finite(v.get("at"))
+
+
+def name_held(state):
+    """The stored proof of the name, when it is the mover's complete evidence that the name is live for the bound
+    address (name_proof's rules: target, insync, revision, claim, id, journal version); None otherwise (v .19)."""
+    return name_proof({"evidence": state.get("name")}, ("live", state.get("address"))) if state.get("address") else None
 
 
 def halt_state(state, kind, op, now, why, count=None):
@@ -294,9 +342,12 @@ def rebind(state):
     leaving the witness is cleared, and after a COMPLETED leave its work and goal are recreated from `leaving`, so that
     the refreshed witness names the ORIGINAL L."""
     at, token, work, leaving = state.get("route"), state.get("prepared"), state.get("route_work"), state.get("leaving")
-    if at in ("prepared", "direct") and work is None and token:
-        purpose = "reprepare" if at == "prepared" else "reprepare-direct"
-        return dict(state, route_work={"purpose": purpose, "seq": token["seq"], "gen": token["gen"], "epoch": token["epoch"]}, prepared=None)
+    if at in ("prepared", "direct") and token:
+        new = dict(state, prepared=None)                 # v .19: the old token is ALWAYS void on a binding change
+        if work is None or work.get("purpose") == "commit":                       # a displaced commit's authority is void too
+            purpose = "reprepare" if at == "prepared" else "reprepare-direct"
+            new["route_work"] = {"purpose": purpose, "seq": token["seq"], "gen": token["gen"], "epoch": token["epoch"]}
+        return new                                       # a preparation under way (a newer D) is kept: it completes for the process bound at its end
     if at == "leaving" and leaving:
         new = dict(state, left=None)
         if work is None:
@@ -315,19 +366,24 @@ def arrive(state, now):
     epoch writes back_done from the goal's OWN pin (rule 5). route_work is cleared in every case."""
     work, goal, at, gen, epoch = state.get("route_work"), state.get("goal") or {}, state.get("route"), state["route_gen"], state.get("epoch")
     process = {key: state.get(key) for key in ("task", "start", "definition", "address")}
-    name = {key: (state.get("name") or {}).get(key) for key in ("revision", "claim", "id")}
+    held = name_held(state)                              # v .19: the mover's whole proof that the name is live for THIS address
+    name = {key: (held or {}).get(key) for key in ("revision", "claim", "id")}
     new, notes = dict(state, route_work=None), []
     if work:
         pinned, purpose, token = (work["gen"], work["epoch"]) == (gen, epoch), work["purpose"], state.get("prepared")
-        if pinned and ((purpose in ("prepare", "reprepare") and at in ("alb", "prepared")) or (purpose == "reprepare-direct" and at == "direct")):
+        if pinned and held and ((purpose in ("prepare", "reprepare") and at in ("alb", "prepared")) or (purpose == "reprepare-direct" and at == "direct")):
             new.update(prepared=dict(process, epoch=epoch, gen=gen, seq=work["seq"], name=name), route="direct" if at == "direct" else "prepared")
             notes.append({"what": "prepared", "seq": work["seq"], "gen": gen, "task": process["task"]})
         elif pinned and purpose == "commit" and at == "prepared" and token and (token["task"], token["start"]) == (process["task"], process["start"]):
             new.update(route="direct")
             notes.append({"what": "direct", "seq": work["seq"], "gen": gen})
-        elif pinned and purpose == "leave" and at == "leaving" and (state.get("leaving") or {}).get("seq") == work["seq"]:
+        elif pinned and purpose == "leave" and at == "leaving" and (state.get("leaving") or {}).get("seq") == work["seq"] and held:
             new.update(left=dict(process, seq=work["seq"], gen=gen, epoch=epoch, name=name, at=now))
             notes.append({"what": "left", "seq": work["seq"], "gen": gen})
+        elif pinned and purpose == "leave" and at == "leaving" and (state.get("leaving") or {}).get("seq") == work["seq"]:
+            new["route_work"] = work                     # v .19: the CURRENT leave is not completed without the name's evidence: its work and
+            notes.append({"what": "leave owed", "seq": work["seq"], "gen": gen,           # goal stay, and the next call publishes, proves, opens
+                          "why": "the name is not proven live for the bound process"})
         else:
             notes.append({"what": "route work voided", "work": work, "route": at, "gen": gen})
     if goal.get("kind") == "back" and (goal.get("gen"), goal.get("epoch")) == (gen, epoch) and at == "alb":
@@ -348,9 +404,10 @@ def adopt(state, snap, cycle, now, why):
     carried = (state.get("carried") or []) + [c for c in (state.get("open") or {}).get("commands") or [] if (state.get("open") or {}).get("kind") == "gate"]
     new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, carried=carried),
                 {"what": "abandoned", "phase": state["phase"], "why": why}, now)
-    if snap["task"] != state.get("task"):
-        new["carried"] = []                              # another process: its gate was never sent anything of the old one's
-        new = rebind(new)                                # rule 6 also when that process is not adopted: no witness or token of the old one stays,
+    if (snap["task"], snap["definition"], snap["address"]) != (state.get("task"), state.get("definition"), state.get("address")):
+        if snap["task"] != state.get("task"):
+            new["carried"] = []                          # another process: its gate was never sent anything of the old one's
+        new = rebind(new)                                # rule 6 (v .19: any change of the binding), also when that process is not adopted: no witness or token of the old one stays,
     problem = acceptable(snap)                           # and a completed leave's work is back, so that a retry can take the halt up (trace 46)
     if problem:
         return halt_state(new, "not-adoptable", snap["task"], now, f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
@@ -671,7 +728,8 @@ def step(env, receipt=None):
             wants_one(snap, "the start is accepted")
             if settled(snap):
                 return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
-            problem, bound_ = acceptable(snap), rebind(state) if snap["task"] != state.get("task") else state      # rule 6, adopted or not
+            changed = (snap["task"], snap["definition"], snap["address"]) != (state.get("task"), state.get("definition"), state.get("address"))
+            problem, bound_ = acceptable(snap), rebind(state) if changed else state      # rule 6 (v .19: any change of the binding), adopted or not
             if problem:
                 stopped = entry(halt_state(dict(bound_, open=None), "not-adoptable", snap["task"], now, f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
                                 {"what": "start not adopted", "op": op["id"]}, now)
@@ -762,7 +820,8 @@ def step(env, receipt=None):
                                 {"what": "sleep refused", "why": "the app counts work", "seq": new["cycle"]["seq"]}, at)
                 return write(env, version, refused, "progress", "the app counts work: the sleep is given up and the gate is opened again")
             new = arrive(new, at) if phase == "opening" else new           # the way up's end applies its pinned route work (rules 2, 3, 5, 6, 8)
-            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=None, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
+            owed = new.get("goal") if new.get("route_work") is not None else None     # a leave left owed keeps its goal (v .19)
+            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=owed, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
                          {"what": "awake", "op": op["id"], "superseded": [c["seq"] for c in op["commands"][:-1]], "cycle": new.get("cycle")}, at)
             return write(env, version, done, "progress", "the gate is open for the proved process: awake", False)
         if phase in ("parking", "publishing"):

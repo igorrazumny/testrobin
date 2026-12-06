@@ -625,7 +625,9 @@ def test_the_bound_task_is_its_arn_its_definition_and_its_address():
     w = World()
     w.task["address"] = "18.117.5.77"                     # the same ARN at another address is not the bound task
     run(w)
-    assert phase(w) == "awake" and w.state["address"] == "18.117.5.77" and [d["what"] for d in w.state["done"]][-2:] == ["abandoned", "awake"]
+    assert phase(w) == "awake" and w.state["address"] == "18.117.5.77" and "abandoned" in [d["what"] for d in w.state["done"]][-3:]
+    # v .19: a changed binding is a replacement for the route too: under direct the token is rebuilt for the new address
+    assert w.state["route"] == "direct" and w.state["prepared"]["address"] == "18.117.5.77" and w.name == ("live", "18.117.5.77")
 
 
 @pytest.mark.parametrize("answer, saves, ends", [("ok", ["ok", "unknown-lost", "unknown-lost"], "asleep"), ("ok", ["ok", "raise", "raise"], "asleep"),
@@ -1465,4 +1467,3 @@ def test_a_goal_keeps_the_time_it_was_first_set_across_starts_that_were_never_la
     w.gate_mode = ["lost-before"]
     run(w)
     assert bare(w.state["goal"]) == {"kind": "leave", "seq": 1} and w.state["goal"]["since"] == w.clock == w.state["leaving"]["since"]
-

@@ -158,7 +158,8 @@ def test_protocol_rest_reads_the_route_by_its_model_and_the_latest_route_intent_
     watermark, an old-form one included."""
     direct = at_rest(route="direct", prepared=TOKEN, direct_seen=2, commit_seen=3)
     leaving = at_rest(route="leaving", route_gen=1, leave_seen=4, leaving={"seq": 4, "gen": 1, "epoch": "e1", "since": 10.0, "retry": 0},
-                      left={"seq": 4, "gen": 1, "epoch": "e1", "task": "arn:task/1", "start": "s1", "at": 11.0})
+                      left={"seq": 4, "gen": 1, "epoch": "e1", "task": "arn:task/1", "start": "s1", "definition": "testrobin:66", "address": "18.222.4.254",
+                            "at": 11.0, "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}})
     worked = at_rest(direct_seen=6, route_work={"purpose": "prepare", "seq": 6, "gen": 0, "epoch": "e1"})
     after_back = at_rest(route_gen=2, back_seen=5, back_done={"seq": 5, "gen": 2, "epoch": "e1", "task": "arn:task/1", "start": "s1", "at": 12.0})
     for state in (direct, leaving, worked, after_back, at_rest()):
