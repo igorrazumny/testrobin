@@ -97,6 +97,7 @@ class Table:
     def __init__(self):
         self.items, self.script, self.calls, self.pending, self.other = {}, [], [], None, None
         self.tx_script, self.transactions = [], []
+        self.dist, self.cf_script, self.cf_sent, self.cf_pending = None, [], [], None
 
     def transaction(self, args):
         """TransactWriteItems: every condition first, then all of it or nothing; the reasons by position."""
@@ -177,4 +178,31 @@ class Table:
             return 0, "", ""
         if args[:2] == ["dynamodb", "transact-write-items"]:
             return self.transaction(args)
+        if args[:2] == ["cloudfront", "get-distribution"]:   # one distribution: an update goes InProgress, Deployed at the next read
+            d = self.dist
+            if self.cf_pending:                            # a late update shows from the next read on
+                self.cf_pending()
+                self.cf_pending = None
+            answer = {"ETag": d["etag"], "Distribution": {"Id": d["id"], "Status": d["status"], "DistributionConfig": d["config"]}}
+            d["status"] = "Deployed"
+            return 0, json.dumps(answer), ""
+        if args[:2] == ["cloudfront", "update-distribution"]:
+            d, mode = self.dist, (self.cf_script.pop(0) if self.cf_script else "ok")
+            etag, config = self.arg(args, "--if-match"), json.loads(open(self.arg(args, "--distribution-config")[len("file://"):]).read())
+            self.cf_sent.append((etag, config))
+            lost = (255, "", "\nConnection was closed before we received a valid response from endpoint URL\n")
+            if mode == "refused":
+                return said("AccessDenied", "UpdateDistribution")
+            if mode == "lost":
+                return lost
+            if etag != d["etag"]:
+                return said("PreconditionFailed", "UpdateDistribution")
+
+            def land():
+                d.update(config=config, etag=f"E{len(self.cf_sent)}NEW", status="InProgress")
+            if mode == "late":
+                self.cf_pending = land
+                return lost
+            land()
+            return lost if mode == "lost-applied" else (0, json.dumps(d["etag"]), "")
         raise AssertionError(f"an AWS call the edge tool's tests do not expect: {args[:3]}")

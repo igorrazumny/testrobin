@@ -173,11 +173,12 @@ def test_release_is_a_held_paths_alone(table, phase):
 
 def test_release_waits_for_every_group_of_the_held_path_to_be_settled(table):
     op = route.change(route.acquire("other:build", BOUND, "igor", 1000.0), "held", 1001.0, ("claimed",))
-    table.items["edge#route"]["groups"] = route.rec.typed([{"etag": "E1", "members": [{"outcome": "unknown"}], "closed": None}])
+    unknown = [{"kind": "attempt", "etag": "E1", "n": 1}, {"kind": "outcome", "etag": "E1", "n": 1, "outcome": "unknown"}]
+    table.items["edge#route"]["groups"] = route.rec.typed(unknown)
     with pytest.raises(route.Busy, match="not settled .ETag E1"):
         route.release(op.ident, BOUND, 1002.0)
-    table.items["edge#route"]["groups"] = route.rec.typed([{"etag": "E1", "members": [{"outcome": "unknown"}], "closed": "E2 read"},
-                                                           {"etag": "E2", "members": [{"outcome": "refused"}], "closed": None}])
+    table.items["edge#route"]["groups"] = route.rec.typed(unknown + [{"kind": "closed", "etag": "E1", "why": "another ETag read: E2"},
+                                                                     {"kind": "attempt", "etag": "E2", "n": 1}, {"kind": "outcome", "etag": "E2", "n": 1, "outcome": "refused"}])
     route.release(op.ident, BOUND, 1003.0)
     assert item(table)["phase"] == "released"
 

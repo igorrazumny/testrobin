@@ -1,0 +1,137 @@
+"""REQ-594 step 6 part 5: the edge tool's request groups (deploy/aws/edge_route.py; its contract v .4, section 5; its code
+design v3, section 5): one group per ETag in the coordinator; a stored artifact, written once and durable,
+its digest verified before every send; each attempt authorized before its dispatch; a group closed only by another ETag or
+when every member was refused; a rerun at the same ETag replays the STORED request in the source shape and waits in the
+wanted one. CloudFront is the table stand-in's one distribution, shaped as edge-check's suite reads it. TC-REQ-594-93."""
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+spec = importlib.util.spec_from_file_location("edge_route_record_suite_g", HERE / "test_req594_edge_route_record.py")
+suite = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(suite)
+route, BOUND, item, table = suite.route, suite.BOUND, suite.item, suite.table      # noqa: F811 (the fixture)
+check_spec = importlib.util.spec_from_file_location("edge_check_suite_g", HERE / "test_req594_edge_check.py")
+check_suite = importlib.util.module_from_spec(check_spec)
+check_spec.loader.exec_module(check_suite)
+DIST = "EXAMPLEDIST001"
+
+
+@pytest.fixture
+def cloud(table):
+    table.dist = {"id": DIST, "etag": "E1", "status": "Deployed", "config": check_suite.config()}
+    return table
+
+
+def operation(phase="origin"):
+    return route.change(route.acquire(phase if phase != "held" else "other:build", BOUND, "igor", 1000.0), phase, 1001.0, ("claimed",))
+
+
+def run_to(op, wanted, passes=6):
+    seen = []
+    for _ in range(passes):
+        state, text = route.move(op, DIST, wanted, 1002.0)
+        seen.append(state)
+        if state in ("done",):
+            return seen
+    return seen
+
+
+def test_the_move_to_the_origin_shape_is_one_authorized_stored_request_then_its_group_closes_and_it_is_deployed(cloud):
+    op = operation()
+    assert run_to(op, "origin")[-1] == "done"
+    assert route.shapes.classify(cloud.dist["config"]) == "origin" and len(cloud.cf_sent) == 1
+    groups = route.groups_of(item(cloud)["groups"])
+    assert len(groups) == 1 and groups[0]["etag"] == "E1" and groups[0]["closed"].startswith("another ETag read") and groups[0]["members"][0]["outcome"] == "accepted"
+    artifact = Path(groups[0]["members"][0]["artifact"])
+    assert oct(os.stat(artifact).st_mode & 0o777) == "0o600" and json.loads(artifact.read_text()) == cloud.cf_sent[0][1]
+    kinds = [e["kind"] for e in item(cloud)["groups"]]
+    assert kinds == ["attempt", "outcome", "closed"]                       # authorized before the dispatch, its outcome after
+    op_back = route.change(route.resume(op.ident, BOUND), "alb", 1003.0, ("origin",))
+    assert run_to(op_back, "alb")[-1] == "done" and cloud.dist["config"] == check_suite.config()
+
+
+def test_a_request_lost_before_it_applied_is_sent_again_from_its_stored_bytes_not_from_a_changed_checkout(cloud, monkeypatch):
+    op = operation()
+    cloud.cf_script = ["lost"]
+    assert route.move(op, DIST, "origin", 1002.0)[0] == "progress" and cloud.dist["etag"] == "E1"
+    stored = json.loads(Path(route.groups_of(item(cloud)["groups"])[0]["members"][0]["artifact"]).read_text())
+    monkeypatch.setattr(route.shapes, "to_origin", lambda config: {"a": "changed checkout"})      # never used again for this group
+    assert run_to(op, "origin")[-1] == "done"
+    assert [sent[1] for sent in cloud.cf_sent] == [stored, stored] and route.shapes.classify(cloud.dist["config"]) == "origin"
+    members = route.groups_of(item(cloud)["groups"])[0]["members"]
+    assert [m["n"] for m in members] == [1, 2] and [m["outcome"] for m in members] == ["unknown", "accepted"]
+
+
+def test_a_request_applied_with_its_answer_lost_is_closed_by_the_next_etag_and_nothing_is_sent_again(cloud):
+    op = operation()
+    cloud.cf_script = ["lost-applied"]
+    assert run_to(op, "origin")[-1] == "done" and len(cloud.cf_sent) == 1
+
+
+def test_a_late_request_shows_at_the_next_read_and_the_group_waits_for_it_then_closes(cloud):
+    op = operation()
+    cloud.cf_script = ["late"]
+    assert run_to(op, "origin")[-1] == "done" and len(cloud.cf_sent) == 1
+
+
+def test_a_stored_request_changed_on_disk_is_never_sent(cloud):
+    op = operation()
+    cloud.cf_script = ["lost"]
+    route.move(op, DIST, "origin", 1002.0)
+    artifact = Path(route.groups_of(item(cloud)["groups"])[0]["members"][0]["artifact"])
+    artifact.write_text(artifact.read_text().replace("TestRobin", "Changed"))
+    with pytest.raises(route.Refused, match="digest differs"):
+        route.move(op, DIST, "origin", 1003.0)
+    assert len(cloud.cf_sent) == 1
+
+
+def test_a_group_refused_whole_is_settled_and_a_new_request_at_the_same_etag_takes_a_new_number(cloud):
+    op = operation()
+    cloud.cf_script = ["refused"]
+    route.move(op, DIST, "origin", 1002.0)
+    group = route.groups_of(item(cloud)["groups"])[0]
+    assert route.settled_group(group) and group["members"][0]["outcome"] == "refused"
+    assert run_to(op, "origin")[-1] == "done" and [m["n"] for m in route.groups_of(item(cloud)["groups"])[0]["members"]] == [1, 2]
+
+
+def test_the_wanted_shape_at_the_same_etag_with_a_member_unresolved_waits_and_never_closes(cloud):
+    op = operation()
+    cloud.cf_script = ["lost"]
+    route.move(op, DIST, "origin", 1002.0)
+    cloud.dist["config"] = route.shapes.to_origin(cloud.dist["config"])     # the wanted shape, the SAME ETag
+    assert route.move(op, DIST, "origin", 1003.0)[0] == "pending" and not route.settled_group(route.groups_of(item(cloud)["groups"])[0])
+
+
+def test_a_distribution_in_neither_shape_is_refused_and_nothing_is_sent(cloud):
+    op = operation()
+    cloud.dist["config"]["Comment"] = "by hand"
+    with pytest.raises(route.Refused, match="neither of this tool's shapes"):
+        route.move(op, DIST, "origin", 1002.0)
+    assert cloud.cf_sent == []
+
+
+def test_a_held_paths_unknown_update_keeps_it_held_until_another_etag_closes_its_group(cloud):
+    op = operation("held")
+    cloud.cf_script = ["lost"]
+    route.move(op, DIST, "origin", 1002.0)                                  # the held path's own update, unresolved
+    with pytest.raises(route.Busy, match="not settled .ETag E1"):
+        route.release(op.ident, BOUND, 1003.0)
+    cloud.dist.update(etag="E9", config=route.shapes.to_origin(cloud.dist["config"]))      # a later ETag
+    assert route.move(route.resume(op.ident, BOUND), DIST, "origin", 1004.0)[0] == "progress"
+    route.release(op.ident, BOUND, 1005.0)
+    assert item(cloud)["phase"] == "released"
+
+
+def test_a_coordinator_that_moved_before_the_authorization_sends_nothing(cloud):
+    op = operation()
+    cloud.items["edge#route"]["version"] = {"N": str(op.version + 1)}
+    with pytest.raises(route.Busy, match="before its request group's attempt"):
+        route.move(op, DIST, "origin", 1002.0)
+    assert cloud.cf_sent == []

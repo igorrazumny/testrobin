@@ -39,7 +39,9 @@ def _load(name, path):
     return module
 
 
-origin_ = _load("origin_for_edge_route", HERE / "origin.py")             # once(), the journal's World, the mover
+edge_check = _load("edge_check_for_edge_route", HERE / "edge_check.py")  # find, read, send (one wire request from a file)
+origin_ = edge_check.origin_                 # ONE origin.py for both: once(), its aws_ entry and its exceptions, the journal's World
+shapes = _load("edge_shapes_for_edge_route", HERE / "edge_shapes.py")
 commands = _load("commands_for_edge_route", HERE / "lifecycle" / "commands.py")
 aws_, Refused, Unreadable = origin_.aws_, origin_.Refused, origin_.Unreadable
 rec = commands.rec                                                       # DynamoDB's typed values
@@ -300,9 +302,28 @@ def change(op, phase, now, allowed, **more):
     return op
 
 
+def groups_of(entries):
+    """The request groups from the coordinator's entries (attempt, outcome, closed; appended in that order): one group
+    per ETag, its members with their outcomes (None while unknown), and why it was closed (None while open)."""
+    groups = {}
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        group = groups.setdefault(entry.get("etag"), {"etag": entry.get("etag"), "members": [], "closed": None})
+        if entry.get("kind") == "attempt":
+            group["members"].append(dict(entry, outcome=None))
+        elif entry.get("kind") == "outcome":
+            for member in group["members"]:
+                if member.get("n") == entry.get("n"):
+                    member["outcome"] = entry.get("outcome")
+        elif entry.get("kind") == "closed":
+            group["closed"] = entry.get("why")
+    return list(groups.values())
+
+
 def settled_group(group):
     """A request group is settled when it is closed: another ETag was read after it, or CloudFront refused every member."""
-    return group.get("closed") is not None or (group.get("members") and all(m.get("outcome") == "refused" for m in group["members"]))
+    return group.get("closed") is not None or bool(group.get("members") and all(m.get("outcome") == "refused" for m in group["members"]))
 
 
 def cancel(ident, bound, now):
@@ -427,12 +448,93 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
     raise Busy(f"the handoff {kind} met another operator's write {attempts} times in a row; nothing of it was applied: run it again")
 
 
+# --- the request groups (contract section 5; design v3, section 5) ------------------------------------------------
+
+def note_group(op, entry, now):
+    """An entry of op's request groups in the coordinator: ONE conditional write on its id, version and phase."""
+    sets = {"version": op.version + 1, "at": now, "w": uuid.uuid4().hex}
+    outcome = settled(op.record, f"group {entry['kind']}", sets, "#id = :id AND #version = :v AND #phase = :p",
+                      {"#id": "id", "#version": "version", "#phase": "phase"},
+                      {":id": rec.typed(op.ident), ":v": rec.typed(op.version), ":p": rec.typed(op.item["phase"])}, appends={"groups": [entry]})
+    if outcome != "ok":
+        raise Busy(f"edge#route moved under operation {op.ident} before its request group's {entry['kind']} was written; nothing more was sent")
+    op.version, op.item = op.version + 1, dict(op.item, **sets, groups=list(op.item.get("groups") or []) + [entry])
+
+
+def store(op, etag, n, config):
+    """The request's artifact, written ONCE, 0600, the file and its folder fsynced, before its attempt is authorized:
+    (path, sha256). It carries the origin header's value, so it never leaves this machine's own folder."""
+    folder = STATE / op.ident
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path, data = folder / f"{etag}-{n}.json", json.dumps(config).encode()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(handle)
+    finally:
+        os.close(handle)
+    return path, hashlib.sha256(data).hexdigest()
+
+
+def attempt(op, distribution, etag, n, source, target, path, digest, now):
+    """One member of the group of `etag`: authorized in the coordinator before its dispatch, the stored artifact's digest
+    verified, ONE wire request (edge_check.send), its outcome written after. ("accepted" | "refused" | "unknown", detail)."""
+    try:
+        if hashlib.sha256(Path(path).read_bytes()).hexdigest() != digest:
+            raise Refused(f"the stored request {path} is not the one recorded (its digest differs); nothing is sent")
+    except OSError:
+        raise Refused(f"the stored request {path} cannot be read; nothing is sent") from None
+    op.record.add(what="group attempt", etag=etag, n=n, digest=digest, path=str(path))
+    note_group(op, {"kind": "attempt", "etag": etag, "n": n, "source": source, "target": target, "digest": digest, "artifact": str(path), "at": now}, now)
+    outcome, detail = edge_check.send(distribution, etag, path)
+    op.record.add(what="group outcome", etag=etag, n=n, outcome=outcome, detail=detail)
+    note_group(op, {"kind": "outcome", "etag": etag, "n": n, "outcome": outcome, "detail": detail, "at": now}, now)
+    return outcome, detail
+
+
+def move(op, distribution, wanted, now):
+    """ONE pass toward the shape `wanted` ("origin" | "alb"): ("done", ETag) | ("pending", why) | ("progress", what).
+    The open group is settled first, before anything is built from the configuration as read now."""
+    status, etag, config = edge_check.read(distribution)
+    for group in groups_of(op.item.get("groups")):
+        if settled_group(group):
+            continue
+        if etag != group["etag"]:
+            note_group(op, {"kind": "closed", "etag": group["etag"], "why": f"another ETag read: {etag}", "at": now}, now)
+            return "progress", f"the request group of ETag {group['etag']} is closed: the distribution has ETag {etag}"
+        if shapes.classify(config) == wanted:
+            return "pending", f"the {wanted} shape is there at ETag {etag} while a request of its group is unresolved: it waits"
+        first = group["members"][0]
+        if shapes.fingerprint(config) != first["source"]:
+            raise Refused(f"the distribution at ETag {etag} is neither the group's source nor its wanted shape; nothing is sent")
+        n = max(m["n"] for m in group["members"]) + 1          # the source shape at the same ETag: the STORED request again
+        outcome, detail = attempt(op, distribution, etag, n, first["source"], first["target"], first["artifact"], first["digest"], now)
+        return "progress", f"the stored request was sent again against ETag {etag}: {outcome} ({detail})"
+    shape = shapes.classify(config)
+    if shape == wanted:
+        return ("done", etag) if status == "Deployed" else ("pending", f"the {wanted} shape is there; the distribution is {status}")
+    if status != "Deployed":
+        return "pending", f"the distribution is {status}, not Deployed; nothing is sent"
+    if shape == "other":
+        raise Refused("the distribution holds neither of this tool's shapes (make setup-edge ARGS=--route-status); nothing is sent")
+    target = shapes.to_origin(config) if wanted == "origin" else shapes.to_alb(config)
+    n = 1 + sum(len(g["members"]) for g in groups_of(op.item.get("groups")) if g["etag"] == etag)     # after a group refused whole
+    path, digest = store(op, etag, n, target)
+    outcome, detail = attempt(op, distribution, etag, n, shapes.fingerprint(config), shapes.fingerprint(target), path, digest, now)
+    return "progress", f"the {wanted} shape was asked against ETag {etag}: {outcome} ({detail})"
+
+
 def release(ident, bound, now):
     """--release: only a held path's record, and only when every request group of it is settled (closed)."""
     op = resume(ident, bound)
     if op.item["phase"] != "held":
         raise Busy(f"operation {ident} is {op.item['phase']}, not a held path's: --release does not end it")
-    open_ = [g.get("etag") for g in op.item["groups"] if not settled_group(g)]
+    open_ = [g.get("etag") for g in groups_of(op.item["groups"]) if not settled_group(g)]
     if open_:
         raise Busy(f"operation {ident} holds request groups that are not settled (ETag {', '.join(map(str, open_))}): it stays held")
     return change(op, "released", now, ("held",))
