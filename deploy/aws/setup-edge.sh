@@ -15,6 +15,8 @@
 #   --without-wake builds as without an argument, but leaves the /_wake* route out and then deletes its origin
 #                  access control: the way back of make setup-wake ARGS=--remove (REQ-594 step 3).
 #   --status       only reads.
+#   --to-origin, --to-alb [--id <id>], --to-alb --retry --id <id>, --to-alb --without-owner <id|new> --approved '<ref>',
+#   --cancel <id>, --route-status: the route of REQ-594 step 6 part 5, run by deploy/aws/edge_commands.py.
 # The origin secret never appears on a command line: it goes through files only.
 # The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
 # finds: the wake function's URL found, with AuthType AWS_IAM, the route is in; "not found", it is out, its origin access
@@ -53,6 +55,14 @@ error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular e
 }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" 2>/dev/null || true; }
+
+# REQ-594 step 6 part 5: the route between the load balancer and the origin name is the edge tool's own executor, with
+# its lock, its record and its coordinator (deploy/aws/edge_commands.py; its contract
+# the step 6 edge route design): --to-origin, --to-alb [--retry], --to-alb --without-owner,
+# --cancel and --route-status go there whole, before anything here reads or builds.
+case "${1:-}" in
+  --to-origin|--to-alb|--cancel|--route-status) exec python3 -I "$(cd "$(dirname "$0")" && pwd)/edge_commands.py" "$@" ;;
+esac
 
 MODE=build
 WAKE=follow

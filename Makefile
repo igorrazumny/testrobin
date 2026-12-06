@@ -90,6 +90,8 @@ setup-app-domain:
 # No ARGS builds and checks the edge and changes nothing users reach. ARGS=--switch (needs approval, an
 # hour he picks) moves app.testrobin.ai and locks the load balancer; ARGS=--block after the 3-day
 # count-mode review; ARGS=--status reads only; the way back: make setup-edge ARGS=--back
+# REQ-594 step 6 part 5, the route: ARGS="--to-origin | --to-alb | --to-alb --retry --id <id> | --to-alb --without-owner
+# <id|new> --approved '<reference>' | --cancel <id> | --route-status" (deploy/aws/edge_commands.py; each live run when approved)
 setup-edge:
 	bash deploy/aws/setup-edge.sh $(ARGS)
 
