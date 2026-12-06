@@ -690,6 +690,60 @@ def witness_problem(state, leave):
     return None
 
 
+def route_status(out=say, world=None):
+    """--route-status (section 10): reads only. Each part that cannot be read is said UNREADABLE, never absent; 1 then,
+    else 0. The token's name evidence is said as HISTORICAL; the name's current reading is its own line."""
+    failed = False
+    try:
+        version, item = coordinator()
+        if item is None:
+            out("coordinator: none (edge#route does not exist)")
+        else:
+            groups = groups_of(item["groups"])
+            out(f"coordinator: operation {item['id']} ({item['direction']}), phase {item['phase']}, version {version}, machine ...{item['bound']['machine'][-8:]}")
+            out("  handoffs: " + ("; ".join(f"{h.get('kind')} {h.get('seq')} (generation {h.get('gen')})" for h in item["handoffs"] if isinstance(h, dict)) or "none"))
+            out(f"  request groups: {len(groups)}; open: {', '.join(str(g['etag']) for g in groups if not settled_group(g)) or 'none'}")
+    except (Unreadable, Refused) as bad:
+        failed = True
+        out(f"coordinator: UNREADABLE ({bad})")
+    try:
+        distribution = edge_check.find()
+        status, etag, config = edge_check.read(distribution)
+        out(f"distribution: {distribution}, shape {shapes.classify(config)}, {status}, ETag {etag}")
+    except (Unreadable, Refused) as bad:
+        failed = True
+        out(f"distribution: UNREADABLE ({bad})")
+    owner = commands.lifecycle_modules()[1]
+    try:
+        _, state = owner_state()
+        if state is None:
+            out("owner: not active")
+        else:
+            r = owner.route_state(state)
+            token, left, done, halt, leaving = r["prepared"], r["left"], r["back_done"], r["halt"], r["leaving"]
+            out(f"owner: phase {state.get('phase')}, route {r['route']} (generation {r['route_gen']}), route work {r['route_work'] or 'none'}; "
+                f"bound task ...{str(state.get('task'))[-8:]} at {state.get('address')}")
+            out("token: " + (f"direct {token['seq']} (generation {token['gen']}) for task ...{token['task'][-8:]} at {token['address']}; its name evidence is "
+                             f"HISTORICAL (revision {token['name']['revision']}, change {token['name']['id']}), not a reading of the name now" if token else "none"))
+            out("leaving: " + (f"the leave {leaving['seq']} (generation {leaving['gen']}), last retry taken {leaving['retry']}" if leaving else "none")
+                + f"; retry_seen {r['retry_seen']}")
+            out("witness: " + (f"the leave {left['seq']}: " + (witness_problem(state, left["seq"]) or "current for the bound process") if left else "none"))
+            out("back done: " + (f"the back {done['seq']} (generation {done['gen']}): history, not a reading that the app is up" if done else "none"))
+            out("halt: " + (f"{halt['kind']}" + (f" (count {halt['count']})" if "count" in halt else "") + f" of {halt['op']}, after the retry {halt['after']}" if halt else "none"))
+    except (Unreadable, Refused, owner.Unreadable) as bad:      # the owner's own reading refuses a malformed state: said, never a crash
+        failed = True
+        out(f"owner: UNREADABLE ({bad})")
+    try:
+        env = world or origin_.World()
+        _, journal = env.load()
+        published = (journal or {}).get("published") or {}
+        out(f"the name now: published revision {published.get('rev')} at {published.get('address')}" + ("; a change is OPEN" if (journal or {}).get("open") else ""))
+    except (Unreadable, Refused) as bad:
+        failed = True
+        out(f"the name now: UNREADABLE ({bad})")
+    return 1 if failed else 0
+
+
 def release(ident, bound, now):
     """--release: only a held path's record, and only when every request group of it is settled (closed)."""
     op = resume(ident, bound)

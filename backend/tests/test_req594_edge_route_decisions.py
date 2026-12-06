@@ -69,3 +69,43 @@ def test_a_state_of_another_form_is_neither_and_never_a_decision():
     state = copy.deepcopy(w.state)
     state["prepared"] = {"gen": 0}
     assert route.leave_decision(state, 1, 0, "e1") == "neither" and "not of its form" in route.witness_problem(state, 1)
+
+
+class Names:
+    name = "origin.app.testrobin.ai"
+
+    def __init__(self, journal):
+        self.journal = journal
+
+    def load(self):
+        return 20, self.journal
+
+
+def test_route_status_reads_every_part_and_says_the_tokens_evidence_is_historical(monkeypatch):
+    w = World()
+    lines = []
+    monkeypatch.setattr(route, "coordinator", lambda: (0, None))
+    monkeypatch.setattr(route.edge_check, "find", lambda: "EXAMPLEDIST001")
+    monkeypatch.setattr(route.edge_check, "read", lambda d: ("Deployed", "E1", {}))
+    monkeypatch.setattr(route.shapes, "classify", lambda c: "origin")
+    monkeypatch.setattr(route, "owner_state", lambda: (5, copy.deepcopy(w.state)))
+    code = route.route_status(lines.append, Names({"open": None, "published": {"rev": 12, "address": "18.117.5.1"}}))
+    text = "\n".join(lines)
+    assert code == 0 and "coordinator: none" in text and "shape origin, Deployed, ETag E1" in text and "route direct" in text
+    assert "HISTORICAL (revision 8" in text and "the name now: published revision 12 at 18.117.5.1" in text
+
+
+def test_route_status_says_a_part_it_cannot_read_unreadable_and_ends_with_1(monkeypatch):
+    lines = []
+
+    def broken():
+        raise route.Unreadable("edge#route could not be read")
+    monkeypatch.setattr(route, "coordinator", broken)
+    monkeypatch.setattr(route.edge_check, "find", lambda: "EXAMPLEDIST001")
+    monkeypatch.setattr(route.edge_check, "read", lambda d: ("Deployed", "E1", {}))
+    monkeypatch.setattr(route.shapes, "classify", lambda c: "alb")
+    bad = copy.deepcopy(World().state)
+    bad["prepared"] = {"gen": 0}
+    monkeypatch.setattr(route, "owner_state", lambda: (5, bad))
+    assert route.route_status(lines.append, Names({"open": None, "published": {}})) == 1
+    assert "coordinator: UNREADABLE" in "\n".join(lines) and "owner: UNREADABLE" in "\n".join(lines)
