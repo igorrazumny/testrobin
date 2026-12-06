@@ -67,6 +67,8 @@ aws_, Refused = origin_.aws_, origin_.Refused
 DOMAIN, ORIGIN_NAME = "app.testrobin.ai", "origin.app.testrobin.ai"
 ALB_ID, CHECK_ID, PATH, PORT = "testrobin-alb", "testrobin-origin-check", "/assets/icon-32.png", 8443
 STATE = Path.home() / ".testrobin" / "edge-check.json"
+EDGE_LOCK = Path.home() / ".testrobin" / "edge_routes" / ".executor.lock"   # the edge tool's: one executor per machine
+LOCK = {"fd": None}
 REFUSED = ("PreconditionFailed", "InvalidIfMatchVersion", "AccessDenied", "MalformedInput", "InvalidArgument", "IllegalUpdate",
            "NoSuchDistribution", "NoSuchOrigin", "TooManyOrigins", "TooManyCacheBehaviors")
 DEPLOY_SECONDS, PAUSE = 900.0, 15.0
@@ -291,10 +293,66 @@ UNRESOLVED = ("UNRESOLVED: a change was sent against ETag {etag} and its outcome
               "the request can still apply. ")
 
 
+def edge_lock():
+    """This machine's one edge lock (REQ-594 part 5, the edge tool's contract v .4, section 2), kept by this process until
+    its command ends; every helper of the edge tool it runs gets it as that helper's fd 9, as setup-edge.sh's do."""
+    EDGE_LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(EDGE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Refused("another edge operation runs on this machine (its lock is held); nothing was changed") from None
+    LOCK["fd"] = fd
+
+
+class Held:
+    """The edge tool's held forms (deploy/aws/edge_commands.py) under this process's edge lock: edge#route held for
+    edge-check for the whole command, and its update sent as an attempt of that record (a stored, authorized request)."""
+
+    def run(self, *args):
+        fd = LOCK["fd"]                                # the child's fd 9 is this lock, as setup-edge.sh's helpers have it
+        r = subprocess.run(["bash", "-c", 'exec 9>&"$0" && exec python3 -I "$@"', str(fd), str(HERE / "edge_commands.py"), *args],
+                           capture_output=True, text=True, pass_fds=(fd,))
+        for line in r.stderr.splitlines():
+            say(line)
+        return r.returncode, r.stdout.split()
+
+    def hold(self):
+        rc, out = self.run("--hold", "edge-check")
+        if rc != 0 or len(out) != 1:
+            raise Refused("edge#route could not be held for edge-check (see above); nothing was changed")
+        return out[0]
+
+    def update(self, ident, distribution, etag, config):
+        """("accepted" | "refused" | "unknown", what the edge tool said). Another run's stored request sent again
+        ("replayed") is not THIS attempt: unknown here, and the reading decides."""
+        folder = tempfile.mkdtemp(prefix="edge-check-")
+        try:
+            os.chmod(folder, 0o700)
+            path = Path(folder) / "config.json"
+            path.touch(mode=0o600)
+            path.write_text(json.dumps(config))
+            _, out = self.run("--held-update", ident, distribution, etag, str(path))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        word = out[0] if out else "no answer"
+        return ("accepted" if word == "accepted" else "refused" if word == "refused" else "unknown"), f"the edge tool said {word}"
+
+    def release(self, ident):
+        rc, _ = self.run("--release", ident)
+        if rc != 0:
+            raise Refused(f"the change is done, and operation {ident} stays held (see above): make setup-edge ARGS=--route-status")
+
+
+HELD = Held()
+
+
 def change(action):
     distribution = find()
     state = load()
     target = "added" if action == "add" else "none"
+    held = HELD.hold()                                # edge#route for this whole command; released only when it is done
     status, etag, config, unresolved = settle(distribution, state)
     if holds(config, state) == target:
         if unresolved:
@@ -303,6 +361,7 @@ def change(action):
         etag, config = deployed(distribution)
         if holds(config, state) != target:            # the snapshot that is Deployed is the one that must hold it
             raise Refused(f"the distribution changed while this command waited: it is Deployed and does not hold what was read before; run --status")
+        HELD.release(held)
         say(f"nothing to {action}: the distribution {distribution} {'holds the check' if action == 'add' else 'holds nothing of the check'} and is Deployed")
         return 0
     if status != "Deployed":
@@ -327,7 +386,7 @@ def change(action):
     group["attempts"].append(attempt)
     state["open"] = group
     save(state)
-    outcome, detail = update(distribution, etag, new)
+    outcome, detail = HELD.update(held, distribution, etag, new)
     attempt.update(outcome=outcome, detail=detail)    # an accepted attempt keeps the new ETag CloudFront gave
     save(state)
     if outcome != "accepted":
@@ -339,6 +398,7 @@ def change(action):
     if holds(config, state) != target:
         raise Refused("the distribution is Deployed and does not hold what this command wanted"
                       + (f" (CloudFront refused the change: {detail})" if outcome == "refused" else "") + "; run --status")
+    HELD.release(held)
     say(f"DONE: the distribution {distribution} is Deployed "
         + (f"with one more origin ({CHECK_ID}: {ORIGIN_NAME} on {PORT}) and one more behaviour ({PATH}, GET and HEAD); everything else is as it was. "
            "The way back: make edge-check ARGS=--remove" if action == "add" else "without the check's origin and behaviour; everything else is as it was read"))
@@ -370,15 +430,15 @@ def main(argv):
         if argv[0] == "--status":
             return show()
         STATE.parent.mkdir(mode=0o700, exist_ok=True)
-        with open(STATE.with_suffix(".lock"), "a") as lock:
-            try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise Refused("another make edge-check is changing the distribution; nothing was changed") from None
-            return change(argv[0][2:])
+        edge_lock()
+        return change(argv[0][2:])
     except (Refused, origin_.Unreadable) as stop:
         say(f"NOT DONE: {stop}")
         return 1
+    finally:
+        if LOCK["fd"] is not None:
+            os.close(LOCK["fd"])
+            LOCK["fd"] = None
 
 
 if __name__ == "__main__":
