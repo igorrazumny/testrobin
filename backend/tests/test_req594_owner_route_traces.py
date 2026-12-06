@@ -636,6 +636,23 @@ def test_v19_a_replacement_while_a_newer_preparation_runs_keeps_it_clears_the_ol
     assert w.state["route"] == "prepared" and (token["seq"], token["task"], token["address"]) == (2, w.task["arn"], w.task["address"])
 
 
+@pytest.mark.parametrize("adoptable", [True, False])
+def test_v19_a_wake_under_direct_rebinds_the_started_task_so_that_no_token_of_the_stopped_process_stays(adoptable):
+    w = suite.asleep_world()                             # under direct: the token of task 1 stays while nothing runs
+    old = copy.deepcopy(w.state["prepared"])
+    assert w.state["route"] == "direct" and old["task"] == suite.ARN.format(1)
+    w.unadoptable = None if adoptable else "a command of its own"
+    w.want["wake"] = 1
+    run(w)
+    if not adoptable:                                    # rule 6 before the halt (step 5): no token of the stopped process stays
+        assert phase(w) == "halted" and w.state["prepared"] is None
+        assert w.state["route_work"] == {"purpose": "reprepare-direct", "seq": old["seq"], "gen": old["gen"], "epoch": old["epoch"]}
+        return
+    token = w.state["prepared"]
+    assert phase(w) == "awake" and w.state["route"] == "direct" and w.state["route_work"] is None and w.name == ("live", w.task["address"])
+    assert (token["task"], token["start"], token["address"], token["seq"], token["name"]) == (w.task["arn"], w.task["start"], w.task["address"], old["seq"], evidence_of(w))
+
+
 @pytest.mark.parametrize("route", ["prepared", "leaving"])
 def test_v19_a_changed_address_under_the_same_task_refreshes_the_token_or_the_witness(route):
     w = prepared(activated(World())) if route == "prepared" else World()
