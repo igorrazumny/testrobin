@@ -244,6 +244,75 @@ def test_a_lost_answer_settled_across_the_bound_is_recorded_and_its_transaction_
     assert len(table.transactions) == 1 and [o["outcome"] for o in outcomes] == ["unknown"] and route.pending_handoffs(op)
 
 
+def made_then_synced(monkeypatch, folder, parent):
+    """Records every folder made and every fsync; returns a check that `parent` was synced after `folder` was made."""
+    events, real_mkdir, real_fsync = [], os.mkdir, os.fsync
+
+    def mkdir(path, *args, **kwargs):
+        got = real_mkdir(path, *args, **kwargs)
+        events.append(("made", Path(path)))
+        return got
+
+    def fsync(fd):
+        st = os.fstat(fd)
+        real_fsync(fd)
+        events.append(("synced", st.st_dev, st.st_ino))
+    monkeypatch.setattr(route.os, "mkdir", mkdir)
+    monkeypatch.setattr(route.os, "fsync", fsync)
+
+    def check():
+        st = parent.stat()
+        assert ("synced", st.st_dev, st.st_ino) in events[events.index(("made", folder)) + 1:], f"{folder}'s name in {parent} was not durable before the send"
+    return check
+
+
+def test_a_new_operation_folder_is_named_durably_in_its_parent_before_the_handoff_is_sent(table, monkeypatch):
+    """The state folder was synced before the operation's folder existed; it is synced again after it."""
+    op, real = at_origin(table), route.sent
+    check = made_then_synced(monkeypatch, route.STATE / op.ident, route.STATE)
+    monkeypatch.setattr(route, "sent", lambda path: check() or real(path))
+    assert route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",)) == 1
+
+
+def test_a_parent_sync_that_fails_after_a_folder_is_made_is_done_again_by_the_rerun(table, monkeypatch):
+    op, real, failed, synced = at_origin(table), route._fsync_folder, [], []
+
+    def once_failing(path):
+        if Path(path) == route.STATE and (route.STATE / op.ident).exists() and not failed:
+            failed.append(path)
+            raise OSError("the state folder's sync failed")
+        return real(path)
+    monkeypatch.setattr(route, "_fsync_folder", once_failing)
+    with pytest.raises(OSError, match="sync failed"):
+        route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    assert table.transactions == [] and route.STATE not in route._durable
+    monkeypatch.setattr(route, "_fsync_folder", lambda path: synced.append(Path(path)) or real(path))
+    again = route.resume(op.ident, BOUND)
+    with pytest.raises(route.Fenced, match="is void"):
+        route.handoff(again, None, None, None, None, None, ("origin",), logical=route.pending_handoffs(again)[0])
+    assert route.handoff(again, "direct", "e1", 0, 1003.0, "igor", ("origin",)) == 1 and route.STATE in synced
+
+
+def test_a_cancellation_not_by_intent_lives_condition_alone_resends_the_same_transaction_and_keeps_an_earlier_unknown_open(table, monkeypatch):
+    """Only intent#live's own condition starts a successor attempt; a conflict says nothing of an earlier one."""
+    op, real, paths = at_origin(table), route.sent, []
+
+    def sent(path):
+        paths.append(Path(path))
+        if len(paths) == 1:
+            table.tx_script = ["late"]                       # the first request's answer is lost, and it may still apply
+            return real(path)
+        return "cancelled", ["TransactionConflict", "None", "None"]
+    monkeypatch.setattr(route, "sent", sent)
+    with pytest.raises(route.Unreadable, match="without a known outcome") as stopped:
+        route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",), attempts=2)
+    assert "nothing of it was applied" not in str(stopped.value) and len(set(paths)) == 1 and len(paths) == route.TRIES
+    state, frozen = route.resolve(op, route.pending_handoffs(op)[0])
+    assert state == "live" and frozen is not None and Path(frozen["path"]) == paths[0]
+    table.pending()                                          # the first request applies late, as it could
+    assert plain(table, "intent#live")["op"]["kind"] == "direct"
+
+
 def test_a_receipt_of_another_intent_under_the_same_id_is_never_a_delivery(table):
     intent = {"kind": "direct", "at": 1002.0, "by": "igor", "id": "a" * 32, "epoch": "e1", "gen": 0}
     pk = "receipt#" + "a" * 32

@@ -138,11 +138,17 @@ def _fsync_folder(folder):
 
 def durable_folder(folder):
     """`folder` (0700) with its name durable: it and each folder above it up to the state's root's parent are fsynced
-    once in this process, also when they existed already (an earlier run may have stopped before its sync)."""
+    once in this process, also when they existed already (an earlier run may have stopped before its sync). A folder
+    made NOW is a change of its parent after any earlier sync of it: that parent is synced again, after the folder is
+    made, and counts as synced only once that sync succeeded."""
     folder = Path(folder)
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     top = STATE.parent.parent
-    for each in [folder] + [p for p in folder.parents if p == top or top in p.parents]:
+    chain = [folder] + [p for p in folder.parents if p == top or top in p.parents]
+    made = [p for p in chain if not p.exists()]
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for each in made:
+        _durable.discard(each.parent)
+    for each in chain:                           # the deepest first: each parent's sync comes after its new entries
         if each not in _durable:
             _fsync_folder(each)
             _durable.add(each)
@@ -317,7 +323,9 @@ def coordinator():
 
 
 def write(update, condition, names, values):
-    """ONE conditional UpdateItem of edge#route, one wire request: ("ok" | "conflict" | "refused" | "unknown", detail)."""
+    """ONE conditional UpdateItem of edge#route, one wire request: ("ok" | "conflict" | "refused" | "unknown", detail).
+    The bound is checked at the request itself, after any local note before it."""
+    bounded()
     rc, _, err = origin_.once("dynamodb", "update-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": KEY}}),
                               "--update-expression", update, "--condition-expression", condition,
                               "--expression-attribute-names", json.dumps(names), "--expression-attribute-values", json.dumps(values))
@@ -517,10 +525,12 @@ def attempts_of(lines, receipt):
     return [line for line in lines if line.get("what") == "handoff attempt" and line.get("receipt") == receipt]
 
 
-def unapplied(outcome, detail):
-    """An attempt cancelled by a condition that was not the coordinator's (another operator's write on intent#live, a
-    conflict): definitively unapplied, the coordinator still at its version; the next attempt reads the sequence again."""
-    return outcome == "cancelled" and isinstance(detail, list) and len(detail) == 3 and detail[2] != "ConditionalCheckFailed"
+def intent_only(outcome, detail):
+    """An attempt cancelled by intent#live's condition ALONE (another operator's write came first): definitively
+    unapplied, and so is every earlier attempt of its payload, whose sequence intent#live has passed. The contract's one
+    case for a successor attempt (the same payload and version, the sequence read again). Any other cancellation (a
+    conflict, a throttle) says nothing of an earlier attempt: the SAME frozen transaction is sent again."""
+    return outcome == "cancelled" and detail == ["ConditionalCheckFailed", "None", "None"]
 
 
 def resolve(op, logical):
@@ -528,7 +538,7 @@ def resolve(op, logical):
     version its attempts were frozen at, never the record's current one, and the coordinator's history:
     ("delivered", seq) on positive evidence (its receipt, or its payload in the history); ("live", attempt) while the
     coordinator still reads the version of its last attempt: that attempt is sent again exactly as frozen, or, after a
-    cancellation that was not the coordinator's, the next attempt of the same payload at that version (attempt None);
+    cancellation by intent#live's condition alone, the next attempt of the same payload at that version (attempt None);
     ("fenced", None) when the coordinator is past every attempt's version without it; ("void", None) when it never had a
     recorded attempt (a transaction file without its line is void with it, and its name is never used again). Fenced
     and void are recorded: that payload is never sent again."""
@@ -559,7 +569,7 @@ def resolve(op, logical):
         raise Unreadable(f"edge#route reads the version {version}, not the {tried[-1]['v']} the {logical['kind']} handoff was frozen at; nothing was sent")
     at = max(i for i, line in enumerate(lines) if line.get("what") == "handoff attempt" and line.get("receipt") == receipt)
     outcomes = [line for line in lines[at + 1:] if line.get("what") == "handoff outcome" and line.get("receipt") == receipt]
-    if outcomes and unapplied(outcomes[-1].get("outcome"), outcomes[-1].get("detail")):
+    if outcomes and intent_only(outcomes[-1].get("outcome"), outcomes[-1].get("detail")):
         return "live", None
     return "live", tried[-1]
 
@@ -639,10 +649,12 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
                     raise Unreadable(f"the handoff {kind} stays unresolved (a refusal after a lost answer settles nothing): run the same command again")
                 raise Refused(f"DynamoDB refused the handoff {kind} ({detail}); nothing of it was applied")
             if outcome == "cancelled":
-                if not unapplied(outcome, detail):
+                if detail[2] == "ConditionalCheckFailed":                 # the coordinator's condition: every attempt (all at v) fenced
                     op.record.add(what="handoff fenced", receipt=receipt, kind=kind, frozen_at=v)
                     raise Busy(f"edge#route moved under operation {op.ident} before the handoff {kind} was applied (fenced); read --route-status")
-                break                            # this attempt applied nothing: a new attempt reads the sequence again
+                if intent_only(outcome, detail):
+                    break                        # intent#live passed every attempt's sequence: the successor reads it again
+                continue                         # another cancellation: this send applied nothing, an earlier one may: the SAME transaction again
             lost = True                          # unknown: the SAME frozen transaction again (within the bound); it applies at most once
             with settling():
                 version, item = coordinator()

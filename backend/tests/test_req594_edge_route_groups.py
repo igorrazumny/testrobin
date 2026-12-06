@@ -21,6 +21,9 @@ check_spec = importlib.util.spec_from_file_location("edge_check_suite_g", HERE /
 check_suite = importlib.util.module_from_spec(check_spec)
 check_spec.loader.exec_module(check_suite)
 DIST = "EXAMPLEDIST001"
+handoff_spec = importlib.util.spec_from_file_location("edge_route_handoff_suite_g", HERE / "test_req594_edge_route_handoff.py")
+handoff_suite = importlib.util.module_from_spec(handoff_spec)
+handoff_spec.loader.exec_module(handoff_suite)
 
 
 @pytest.fixture
@@ -241,6 +244,31 @@ def test_the_bound_passing_during_the_authorization_sends_nothing(cloud, monkeyp
         with pytest.raises(route.Bound):
             route.move(op, DIST, "origin", 1002.0)
     assert [e["kind"] for e in item(cloud)["groups"]] == ["attempt"] and cloud.cf_sent == []
+
+
+def test_an_authorization_does_not_start_after_its_own_local_note_used_the_bound(cloud, monkeypatch):
+    """The bound is checked at the coordinator request itself, after the durable note before it."""
+    op, now, asked, real, add = operation(), {"t": 0.0}, [], route.origin_.once, None
+    add = op.record.add
+
+    def noted(**line):
+        add(**line)
+        if line["what"] == "group attempt asked":
+            now["t"] = 5.0                                   # the note's fsync used the rest of the bound
+    monkeypatch.setattr(op.record, "add", noted)
+    monkeypatch.setattr(route.origin_, "once", lambda *args: asked.append(args[:2]) or real(*args))
+    with route.bound(5.0, lambda: now["t"], "the CloudFront passes"):
+        with pytest.raises(route.Bound):
+            route.move(op, DIST, "origin", 1002.0)
+    assert asked == [] and item(cloud)["groups"] == [] and cloud.cf_sent == []
+
+
+def test_a_new_operation_folder_is_named_durably_in_its_parent_before_the_request_is_sent(cloud, monkeypatch):
+    """At CloudFront's boundary: the artifact's new folder named durably in the state folder first."""
+    op, real = operation(), route.edge_check.send
+    check = handoff_suite.made_then_synced(monkeypatch, route.STATE / op.ident, route.STATE)
+    monkeypatch.setattr(route.edge_check, "send", lambda *args: check() or real(*args))
+    assert route.move(op, DIST, "origin", 1002.0)[0] == "progress" and len(cloud.cf_sent) == 1
 
 
 def test_a_check_before_a_send_that_ends_at_the_bound_authorizes_and_sends_nothing(cloud):
