@@ -80,10 +80,14 @@ class Rig:
         live = self.w.name == ("live", address) and (name or {}).get("revision") == self.w.name_rev
         return None if live else f"the name is {self.w.name} at revision {self.w.name_rev}, not live at {address} by {name}"
 
-    def served(self, seen):
+    def served(self, seen, guard=None):
         self.checks += 1
+        if guard:                                                  # the real check guards each of its calls (v .5)
+            guard()
         if self.on_served:
             self.on_served(self.checks)
+        if guard:
+            guard()
         seen.update(task=self.seen_task or self.w.task["arn"], address=self.w.task["address"])
         return 0
 
@@ -234,6 +238,44 @@ def test_a_served_check_that_saw_another_task_before_the_commit_is_pending_and_n
     r.on_served = lambda n: setattr(r, "seen_task", "arn:aws:ecs:us-east-2:123456789012:task/testrobin/other") if n == 2 else None
     assert r.main("--to-origin") == 2 and r.said("cannot be validated now") and r.said("--to-alb --id")
     assert r.kinds() == ["direct"] and r.shape() == "origin" and r.w.state["route"] == "prepared"      # nothing sleeps under prepared
+    assert r.said("the owner, read again after the check: phase awake, route prepared")              # v .5: read AFTER the check
+
+
+def test_a_validation_whose_bound_passes_is_pending_and_says_the_owner_was_not_read_again(at_alb):
+    """v .5 (section 7 step 4): the token's validation is bounded; past its bound nothing more is read."""
+    r = at_alb
+    r.on_served = lambda n: setattr(r, "clock", r.clock + x.WATCH_SECONDS) if n == 2 else None
+    assert r.main("--to-origin") == 2 and r.said("its validation did not complete") and r.said("the owner was not read again after the check")
+    assert r.kinds() == ["direct"] and not r.said("read again after the check: phase")
+
+
+def test_the_cloudfront_passes_neither_authorize_nor_send_after_a_check_that_used_their_bound(at_alb):
+    r = at_alb
+    op = route.change(route.acquire("origin", BOUND, "test", 1000.0), "origin", 1001.0, ("claimed",))
+    run = x.Run("test", clock=lambda: r.clock, steady=lambda: r.clock, wait=r.wait, out=r.lines.append)
+    with pytest.raises(x.Pending, match="nothing more was read, authorized or sent"):
+        x.cloudfront(run, op, DIST, "origin", before_send=lambda: setattr(r, "clock", float(x.DEPLOY_SECONDS)))
+    assert r.t.cf_sent == [] and r.item()["groups"] == []
+
+
+def test_the_decision_watch_begins_no_second_owner_read_at_its_bound(monkeypatch, tmp_path):
+    w = suite.World()
+    traces.leave(w, 5)
+    traces.run(w)
+    r = Rig(monkeypatch, tmp_path, w)
+    op = route.change(route.acquire("alb", BOUND, "test", 1000.0), "alb", 1001.0, ("claimed",))
+    calls, real = [], route.owner_state
+
+    def read():
+        calls.append(r.clock)
+        got = real()
+        r.clock = float(x.WATCH_SECONDS)
+        return got
+    monkeypatch.setattr(route, "owner_state", read)
+    run = x.Run("test", clock=lambda: r.clock, steady=lambda: r.clock, wait=r.wait, out=r.lines.append)
+    with pytest.raises(x.Pending, match="nothing more was read or asked"):
+        run.until("the witness", lambda: x.decide(op, 5, 0, "e1"))
+    assert calls == [0.0]
 
 
 def test_a_direct_the_owner_refuses_runs_the_compensating_leg(at_alb):

@@ -22,8 +22,13 @@ this module holds the pieces they use. The record:
   are NEW files (publish: whole, fsynced with their folder), under a name never used before (next_number), so a file a
   crash left without its line is never written over and never taken for another; a folder's sync is done again in each
   process, whatever exists already.
+- Every bound before every read and request (v .5): a stage with a bound (the owner watch's, the CloudFront passes', a
+  validation's) runs inside bound(); bounded() comes before each read and each external request, nested ones and the
+  served-certificate check's own calls included, and past the bound raises Bound (the run ends PENDING). Only
+  settling() exempts: the outcome's note of a request already sent and the reads that settle its lost answer.
 Standard library only; every AWS call goes through origin.py's aws_ entry, which the tests replace.
 """
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -73,6 +78,49 @@ class Fenced(Exception):
 
 def say(text):
     print(text, flush=True)
+
+
+# --- every bound before every read and request (contract section 2, v .5) -------------------------------------------
+
+class Bound(Exception):
+    """The bound of the stage now running has passed: nothing new was begun (the run ends PENDING)."""
+
+
+_limits = []                                     # the bounds of the stages now running: (deadline, steady clock, what)
+_settling = [0]                                  # above 0 while a request already begun is settled or recorded
+
+
+@contextlib.contextmanager
+def bound(deadline, steady, what):
+    """A stage's bound: until the stage ends, however it ends, nothing new begins at or after `deadline` on the `steady`
+    clock. A nested stage never extends the bound around it, and nothing after the stage inherits it."""
+    if _limits:
+        deadline = min(deadline, _limits[-1][0])
+    _limits.append((deadline, steady, what))
+    try:
+        yield
+    finally:
+        _limits.pop()
+
+
+def bounded():
+    """Before each read and each external request: past the bound of the stage now running, Bound. Settling or
+    recording a request already begun is exempt (settling)."""
+    if _limits and not _settling[0]:
+        deadline, steady, what = _limits[-1]
+        if steady() >= deadline:
+            raise Bound(f"the bound of {what} passed; nothing new was begun")
+
+
+@contextlib.contextmanager
+def settling():
+    """Recording and settling a request already begun (its outcome's note, the reads that settle its lost answer): these
+    alone may run past the bound; they never authorize a new route action or a resend."""
+    _settling[0] += 1
+    try:
+        yield
+    finally:
+        _settling[0] -= 1
 
 
 # --- durable files (contract section 3, v .5) -----------------------------------------------------------------------
@@ -251,6 +299,7 @@ def form(item):
 
 def coordinator():
     """(version, item) of edge#route, strongly consistent; (0, None) when DynamoDB says it does not exist."""
+    bounded()
     rc, out, err = aws_.aws("dynamodb", "get-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": KEY}}),
                             "--consistent-read", "--output", "json")
     if rc != 0:
@@ -290,11 +339,13 @@ def settled(record, what, sets, condition, names=None, values=None, appends=None
     update = "SET " + ", ".join([f"#{k} = :{k}" for k in sets] + [f"#{k} = list_append(#{k}, :{k})" for k in appends or {}])
     lost = False
     for _ in range(TRIES):
+        bounded()                                # each ask is a request of its own (exempt only while settling)
         record.add(what=f"{what} asked", mark=mark, condition=condition)
         outcome, detail = write(update, condition, names, values)
         if outcome == "unknown" or (outcome == "refused" and lost) or outcome == "conflict":
             lost = lost or outcome == "unknown"
-            _, item = coordinator()
+            with settling():                     # the read that settles this write's answer
+                _, item = coordinator()
             if item is not None and item.get("w") == mark:
                 record.add(what=what, outcome="ok", mark=mark, settled_by="its mark read back")
                 return "ok"
@@ -401,6 +452,7 @@ def cancel(ident, bound, now):
 
 def _item(pk):
     """An item of the lifecycle table as plain Python, strongly consistent; None when DynamoDB says it does not exist."""
+    bounded()
     rc, out, err = aws_.aws("dynamodb", "get-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": pk}}),
                             "--consistent-read", "--output", "json")
     if rc != 0:
@@ -431,6 +483,7 @@ REASONS = ("None", "ConditionalCheckFailed", "TransactionConflict", "ThrottlingE
 def sent(path):
     """ONE TransactWriteItems from a stored file, one wire request: ("committed" | "cancelled" | "refused" | "unknown", detail);
     the cancellation's reasons by position, only when there are exactly three known ones (otherwise unknown)."""
+    bounded()                                    # every send, a resend of the same frozen transaction included
     rc, _, err = origin_.once("dynamodb", "transact-write-items", "--region", REGION, "--transact-items", f"file://{path}")
     if rc == 0:
         return "committed", None
@@ -481,8 +534,9 @@ def resolve(op, logical):
     and void are recorded: that payload is never sent again."""
     receipt, lines = logical["receipt"], op.record.lines()
     tried = attempts_of(lines, receipt)
-    seq = receipt_of(intent_of(logical))
-    version, item = coordinator()
+    with settling():                             # the reads that settle an earlier run's request
+        seq = receipt_of(intent_of(logical))
+        version, item = coordinator()
     if item is None or item["id"] != op.ident:
         raise Busy(f"edge#route is not operation {op.ident}'s now ({item['id'] if item else 'none'}); nothing was sent")
     op.version, op.item = version, item
@@ -536,13 +590,14 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
     receipt, kind, intent = logical["receipt"], logical["kind"], intent_of(logical)
     v, folder = op.version, STATE / op.ident
 
-    def delivered():
-        seq = receipt_of(intent)
-        if seq is None:
-            _, item = coordinator()
-            done = [h for h in (item or {}).get("handoffs") or [] if isinstance(h, dict) and h.get("receipt") == receipt]
-            seq = done[0].get("seq") if done and item.get("id") == op.ident else None
-        return seq
+    def delivered():                             # the reads that settle a sent attempt's answer: past the bound too
+        with settling():
+            seq = receipt_of(intent)
+            if seq is None:
+                _, item = coordinator()
+                done = [h for h in (item or {}).get("handoffs") or [] if isinstance(h, dict) and h.get("receipt") == receipt]
+                seq = done[0].get("seq") if done and item.get("id") == op.ident else None
+            return seq
 
     for _ in range(attempts):
         if frozen is not None:                   # unresolved at its own version: the SAME request again, never rebuilt
@@ -575,7 +630,8 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
                 return seq + 1
             given = delivered() if (lost or outcome != "refused") else None
             if given is not None:                # positive evidence, whatever this attempt answered
-                op.version, op.item = coordinator()
+                with settling():
+                    op.version, op.item = coordinator()
                 op.record.add(what="handoff delivered", receipt=receipt, seq=given, settled_by="its receipt or the coordinator's history")
                 return given
             if outcome == "refused":
@@ -587,8 +643,9 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
                     op.record.add(what="handoff fenced", receipt=receipt, kind=kind, frozen_at=v)
                     raise Busy(f"edge#route moved under operation {op.ident} before the handoff {kind} was applied (fenced); read --route-status")
                 break                            # this attempt applied nothing: a new attempt reads the sequence again
-            lost = True                          # unknown: the SAME frozen transaction again; it applies at most once
-            version, item = coordinator()
+            lost = True                          # unknown: the SAME frozen transaction again (within the bound); it applies at most once
+            with settling():
+                version, item = coordinator()
             if item is not None and version > v and not any(isinstance(h, dict) and h.get("receipt") == receipt for h in item.get("handoffs") or []):
                 op.record.add(what="handoff fenced", receipt=receipt, kind=kind, version=version, frozen_at=v)
                 raise Busy(f"edge#route moved past this attempt's version without the handoff {kind} (fenced); read --route-status")
@@ -633,11 +690,14 @@ def attempt(op, distribution, etag, n, source, target, path, digest, now):
             raise Refused(f"the stored request {path} is not the one recorded (its digest differs); nothing is sent")
     except OSError:
         raise Refused(f"the stored request {path} cannot be read; nothing is sent") from None
+    bounded()                                    # no authorization past the bound (v .5)
     op.record.add(what="group attempt", etag=etag, n=n, digest=digest, path=str(path))
     note_group(op, {"kind": "attempt", "etag": etag, "n": n, "source": source, "target": target, "digest": digest, "artifact": str(path), "at": now}, now)
+    bounded()                                    # and no send
     outcome, detail = edge_check.send(distribution, etag, path)
-    op.record.add(what="group outcome", etag=etag, n=n, outcome=outcome, detail=detail)
-    note_group(op, {"kind": "outcome", "etag": etag, "n": n, "outcome": outcome, "detail": detail, "at": now}, now)
+    with settling():                             # a request already sent: its outcome is recorded, past the bound too
+        op.record.add(what="group outcome", etag=etag, n=n, outcome=outcome, detail=detail)
+        note_group(op, {"kind": "outcome", "etag": etag, "n": n, "outcome": outcome, "detail": detail, "at": now}, now)
     return outcome, detail
 
 
@@ -646,6 +706,7 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
     or ("settled", ETag) with settle_only once no group of the record is open. The open group is settled first, before
     anything is built from the configuration as read now. before_send() runs right before every send, a replay of a
     stored request included (a send keeps its preflights; design v3's reading), and stops it by raising."""
+    bounded()
     status, etag, config = edge_check.read(distribution)
     for group in groups_of(op.item.get("groups")):
         if settled_group(group):
@@ -689,8 +750,12 @@ WAKE_PAGE = "https://app.testrobin.ai/_wake/page"
 def name_current(name, address, world=None):
     """Read only (the mover is never stepped): why the name is NOT live at `address` by the proof `name` {revision, claim,
     id}: the mover's whole journal, with no change open; its published revision, claim and id the proof's and its
-    address `address`; Route 53's current pair exactly that; that change INSYNC. None when all of it holds."""
+    address `address`; Route 53's current pair exactly that; that change INSYNC. None when all of it holds. Each of its
+    reads, the journal world's own (its zone), comes within the bound (v .5)."""
+    if world is None:
+        bounded()
     env = world or origin_.World()
+    bounded()
     version, journal = env.load()
     why = origin_.mover.unsound(env, version, journal)
     if why:
@@ -702,15 +767,18 @@ def name_current(name, address, world=None):
         return f"the published revision {published.get('rev')} with its claim and change id is not the proof's {(name or {}).get('revision')}"
     if not address or published.get("address") != address:
         return f"the name is published at {published.get('address')}, not live at {address}"
+    bounded()
     now = origin_.mover.canonical(env.name, env.listing())
     if (now.get("txt"), now.get("address")) != (published.get("txt"), published.get("address")):
         return "Route 53's current pair is not the published revision's (a drift)"
+    bounded()
     status = env.change_status(published.get("id"))
     return None if status == "INSYNC" else f"the published change {published.get('id')} reads {status}, not INSYNC"
 
 
 def owner_state():
     """(owner_version, state) of the owner by the store's own reading (commands.owner_now); Unreadable otherwise."""
+    bounded()
     try:
         return commands.owner_now()
     except commands.Unknown as unknown:
@@ -750,6 +818,7 @@ def wake_page(get=None):
             return error.code
         except OSError:
             return None
+    bounded()
     got = (get or status)(WAKE_PAGE)
     return None if got == 200 else f"{WAKE_PAGE} answered {got}, not 200"
 
@@ -757,7 +826,11 @@ def wake_page(get=None):
 def door_problem():
     """Why the task's security group does not hold exactly the origin door for 8443 (setup_origin_door's rule)."""
     served = origin_.served_
-    group, prefix = served.group_id(), served.prefix_list()
+    bounded()
+    group = served.group_id()
+    bounded()
+    prefix = served.prefix_list()
+    bounded()
     rules = served.inbound(group)
     return None if len(rules) == 1 and served.is_door(rules[0], prefix) else "the task's security group does not hold exactly the origin door for 8443"
 
@@ -774,12 +847,13 @@ def preflight_origin(distribution, check=None, get=None, world=None):
         return token
     token = owner_and_name()
     seen = {}
-    (check or origin_.served_.check)(seen=seen)            # FRESH: its rule for this machine is made and removed by it
+    (check or origin_.served_.check)(seen=seen, guard=bounded)   # FRESH: its rule for this machine made and removed by it; every call of it bounded
     if (seen.get("task"), seen.get("address")) != (token["task"], token["address"]):
         raise Refused(f"the served-certificate check read the task {seen.get('task')} at {seen.get('address')}, not the token's; nothing was changed")
     for why in (door_problem(), wake_page(get)):
         if why:
             raise Refused(f"the edge does not move to the origin: {why}; nothing was changed")
+    bounded()
     status, _, config = edge_check.read(distribution)
     origin, behaviour, others = edge_check.found(config)
     if shapes.classify(config) != "alb" or status != "Deployed" or origin or behaviour or others or edge_check.load().get("open"):
@@ -793,6 +867,7 @@ def preflight_origin(distribution, check=None, get=None, world=None):
 def binding(identify=None):
     """This run's binding (design v3, section 3): the account as STS names it, the region, the table, the distribution
     that carries app.testrobin.ai (edge_check.find) and this machine. Every resume compares the whole of it."""
+    bounded()
     account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
     if not (isinstance(account, str) and re.fullmatch(r"\d{12}", account)):
         raise Refused("the account could not be read as one; nothing was changed")

@@ -4,6 +4,7 @@ revision, claim and id, Route 53's pair as published, INSYNC), the owner's token
 door, the waking page, the distribution; the owner and the name read again before the CloudFront attempt. The tools it
 asks (the mover's journal, the served check, the door) have their own suites; here they are stand-ins. TC-REQ-594-93."""
 import copy
+import functools
 import importlib.util
 import sys
 from pathlib import Path
@@ -16,6 +17,9 @@ spec = importlib.util.spec_from_file_location("edge_route_record_suite_p", HERE 
 suite = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(suite)
 route = suite.route
+served_spec = importlib.util.spec_from_file_location("check_served_suite_p", HERE / "test_req594_check_served.py")
+served_suite = importlib.util.module_from_spec(served_spec)
+served_spec.loader.exec_module(served_suite)
 NAME = {"revision": 9, "claim": "c" * 32, "id": "/change/C9"}
 TASK = "arn:aws:ecs:us-east-2:123456789012:task/testrobin/" + "1" * 32
 TOKEN = {"epoch": "e1", "gen": 0, "seq": 1, "task": TASK, "start": "s1", "definition": "testrobin:66", "address": "18.117.5.1", "name": NAME}
@@ -96,7 +100,7 @@ def preflight(monkeypatch, states, seen=None, door=None, page=200, shape="alb", 
     monkeypatch.setattr(route.edge_check, "load", lambda: {"open": None, "added": None, "done": []})
     monkeypatch.setattr(route.shapes, "classify", lambda c: c["shape"])
 
-    def check(seen):
+    def check(seen, guard=None):
         calls.append("served")
         seen.update(seen_ if (seen_ := seen_by) else {"task": TASK, "address": "18.117.5.1"})
     seen_by = seen
@@ -132,7 +136,45 @@ def test_a_served_check_that_stays_open_stops_the_preflight(monkeypatch):
     monkeypatch.setattr(route, "owner_state", lambda: (5, copy.deepcopy(STATE)))
     monkeypatch.setattr(route, "name_current", lambda name, address, world=None: None)
 
-    def still_open(seen):
+    def still_open(seen, guard=None):
         raise route.Refused("STILL OPEN: the rule sgr-1 for this machine on 8443")
     with pytest.raises(route.Refused, match="STILL OPEN"):
         route.preflight_origin("EXAMPLEDIST001", check=still_open)
+
+
+# --- the bound reaches into the served-certificate check's own calls (v .5) ----------------------------------
+def real_check(monkeypatch, at, now):
+    """The REAL served-certificate check on its suite's World; the bound passes at the call `at`."""
+    w = served_suite.World()
+
+    def aws(*args):
+        if list(args[:2]) == at:
+            now["t"] = 900.0
+        return w.aws(*args)
+    monkeypatch.setattr(route.origin_.served_.aws_, "aws", aws)
+    monkeypatch.setattr(route.origin_.served_, "authorize_once", aws)
+    monkeypatch.setattr(route, "owner_state", lambda: (5, copy.deepcopy(STATE)))
+    monkeypatch.setattr(route, "name_current", lambda name, address, world=None: None)
+    return w, functools.partial(route.origin_.served_.check, connect=w.connect, mine=lambda: served_suite.ME, pause=w.sleep, clock=lambda: w.now)
+
+
+def test_a_served_checks_own_read_past_the_bound_stops_it_before_its_rule_is_made(monkeypatch):
+    now = {"t": 0.0}
+    w, check = real_check(monkeypatch, ["ecs", "describe-tasks"], now)
+    with route.bound(900.0, lambda: now["t"], "the CloudFront passes"):
+        with pytest.raises(route.Bound):
+            route.preflight_origin("EXAMPLEDIST001", check=check)
+    assert w.changes() == [] and w.connects == 0 and w.calls[-1][:2] == ["ecs", "describe-tasks"]
+
+
+@pytest.mark.parametrize("revoke, said_", [("ok", "the rule is removed again"), ("denied", "STILL OPEN")])
+def test_the_bound_passing_after_the_rule_was_made_still_removes_it_and_nothing_more_is_read_or_sent(monkeypatch, capsys, revoke, said_):
+    now, after = {"t": 0.0}, []
+    w, check = real_check(monkeypatch, ["ec2", "authorize-security-group-ingress"], now)
+    w.revoke_by_id = revoke
+    monkeypatch.setattr(route.edge_check, "read", lambda d: after.append("read") or ("Deployed", "E1", {}))
+    monkeypatch.setattr(route, "door_problem", lambda: after.append("door"))
+    with route.bound(900.0, lambda: now["t"], "the CloudFront passes"):
+        with pytest.raises(route.Bound):
+            route.preflight_origin("EXAMPLEDIST001", check=check)
+    assert said_ in capsys.readouterr().out and w.connects == 0 and after == [] and (w.rules == {}) == (revoke == "ok")

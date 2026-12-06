@@ -1,13 +1,14 @@
 """REQ-594 step 6 part 5: the edge tool's executor: the frame every route command runs in, and the return leg (the
 contract's sections 8, 8a and 9: --to-alb, --to-alb --retry, --to-alb --without-owner). Its contract is
-the step 6 edge route design (v .4) with its code design v3 (section 7); the pieces it uses
+the step 6 edge route design (v .5) with its code design v3 (section 7); the pieces it uses
 (the lock, the record, the coordinator, the handoffs, the request groups, the preflights, the owner's decisions) are
 edge_route.py's, and the command line with --to-origin's leg (section 7) is edge_commands.py.
 
 An executor runs ONE operation of this machine, one action per pass, each pass reading again what it acts on. Every
-bound is checked before each read and each action, and no wait begins that would end at or after it: the owner is read
-every 3 s for at most 12 minutes at a time, CloudFront every 10 s for at most 900 s. At a bound the run ends PENDING,
-naming what it waits for and the command that resumes it.
+bound is checked before each read and each external request, nested ones included (route.bound and route.bounded,
+v .5), and no wait begins that would end at or after it: the owner is read every 3 s for at most 12 minutes at a time,
+CloudFront every 10 s for at most 900 s. At a bound the run ends PENDING, naming what it waits for and the command that
+resumes it.
 Two readings beside the contract's words:
 - a start that fails under a FRESH claim (no handoff, no request group) ends that claim by the conditional write --cancel
   makes; the same start is read before the claim, so normally nothing is written at all;
@@ -64,25 +65,35 @@ class Run:
 
     def until(self, what, probe, every=WATCH_EVERY, seconds=WATCH_SECONDS):
         """probe() -> (value, line): the value once what is awaited holds, else None and what is read now. The bound is
-        checked before each read, and no wait begins that would end at or after it. PENDING at the bound."""
+        checked before each read and each request, the probe's nested ones included (route.bound), and no wait begins
+        that would end at or after it. PENDING at the bound."""
         deadline, line, said = self.steady() + seconds, "nothing was read", None
-        while self.steady() < deadline:
-            value, line = probe()
-            if value is not None:
-                return value
-            if line != said:
-                self.out(line)
-                said = line
-            if self.steady() + every >= deadline:
-                break
-            self.wait(every)
+        try:
+            with route.bound(deadline, self.steady, what):
+                while self.steady() < deadline:
+                    value, line = probe()
+                    if value is not None:
+                        return value
+                    if line != said:
+                        self.out(line)
+                        said = line
+                    if self.steady() + every >= deadline:
+                        break
+                    self.wait(every)
+        except route.Bound:
+            raise self.pending(f"{what}, not within {seconds} s (nothing more was read or asked after its bound): {line}") from None
         raise self.pending(f"{what}, not within {seconds} s: {line}")
+
+    def bounded(self, seconds, what):
+        """A stage of its own with a bound (route.bound): a validation's reads, for one."""
+        return route.bound(self.steady() + seconds, self.steady, what)
 
 
 # --- what is read ------------------------------------------------------------------------------------------------
 
 def read_owner():
     """(state, its route reading) of the owner; (None, None) when no owner is active; Unreadable says why not."""
+    route.bounded()
     _, state = route.owner_state()
     if state is None:
         return None, None
@@ -103,6 +114,7 @@ def said(state, r):
 
 def edge(distribution):
     """(shape, status, ETag) of the distribution, from one reading."""
+    route.bounded()
     status, etag, config = edge_check.read(distribution)
     return shapes.classify(config), status, etag
 
@@ -177,6 +189,7 @@ def finish(run, op, distribution, what, allowed):
 def deliver(run, op, kind, epoch, gen, token=None, leave=None):
     seq = route.handoff(op, kind, epoch, gen, run.clock(), run.by, (op.item["phase"],), token=token, leave=leave)
     run.out(f"handed to the owner: {kind} {seq} (epoch {epoch}, generation {gen})")
+    route.bounded()                         # a request of its own (v .5)
     route.commands.nudge()                  # a hint, best effort: otherwise the owner reads it at its next scheduled run
     return seq
 
@@ -200,29 +213,36 @@ def settle(run, op, sendable):
             run.out(f"{fenced}; a stage that still needs it issues a fresh one")
             continue
         run.out(f"the {kind} {seq} is delivered: its interrupted handoff, settled as it was")
+        route.bounded()
         route.commands.nudge()
 
 
 def cloudfront(run, op, distribution, wanted, before_send=None, settle_only=False):
     """Passes of edge_route.move toward `wanted` until it is there, Deployed, with every group of the record closed (or,
     settle_only, until no group is open). A pass that acted goes on at once; one that waits reads again in 10 s, for at
-    most 900 s; a check before a send that says Wait waits too."""
+    most 900 s; a check before a send that says Wait waits too. The bound holds for every read and request of a pass,
+    its check before a send, the group's authorization and its send included (route.bound)."""
     deadline, said_ = run.steady() + DEPLOY_SECONDS, "nothing was read"
-    while run.steady() < deadline:
-        try:
-            state, text = route.move(op, distribution, wanted, run.clock(), before_send, settle_only)
-        except Wait as wait:
-            state, text = "pending", str(wait)
-        if state in ("done", "settled"):
-            return text
-        if text != said_:
-            run.out(text)
-            said_ = text
-        if state == "progress":
-            continue
-        if run.steady() + DEPLOY_EVERY >= deadline:
-            break
-        run.wait(DEPLOY_EVERY)
+    try:
+        with route.bound(deadline, run.steady, f"the distribution toward the {wanted} shape"):
+            while run.steady() < deadline:
+                try:
+                    state, text = route.move(op, distribution, wanted, run.clock(), before_send, settle_only)
+                except Wait as wait:
+                    state, text = "pending", str(wait)
+                if state in ("done", "settled"):
+                    return text
+                if text != said_:
+                    run.out(text)
+                    said_ = text
+                if state == "progress":
+                    continue
+                if run.steady() + DEPLOY_EVERY >= deadline:
+                    break
+                run.wait(DEPLOY_EVERY)
+    except route.Bound:
+        raise run.pending(f"the distribution toward the {wanted} shape, not within {DEPLOY_SECONDS} s (nothing more was read, authorized "
+                          f"or sent after its bound): {said_}") from None
     raise run.pending(f"the distribution toward the {wanted} shape, not within {DEPLOY_SECONDS} s: {said_}")
 
 

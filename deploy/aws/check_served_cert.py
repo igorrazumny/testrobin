@@ -150,24 +150,28 @@ def port_rules(group, door=(frozenset(), None), rules=None):
     return found
 
 
-def door_ids(rules):
+def door_ids(rules, guard=None):
     """(the ids of the rules, in one listing by inbound(), that are exactly the origin door; the address list they were
     judged against). The address list is read only when a rule carries the door's mark; a marked rule that is not exactly
-    the door stays foreign to the check."""
+    the door stays foreign to the check. `guard`: check()'s."""
     marked = [rule for rule in rules if rule.get("Description") == DOOR_MARK]
     if not marked:
         return frozenset(), None
+    (guard or (lambda: None))()
     prefix = prefix_list()
     return frozenset(rule["SecurityGroupRuleId"] for rule in marked if is_door(rule, prefix)), prefix
 
 
-def task_address(account):
-    """The public address of the service's one running task."""
+def task_address(account, guard=None):
+    """The public address of the service's one running task. `guard`: check()'s, before each of its three reads."""
+    guard = guard or (lambda: None)
+    guard()
     listed = aws_.asked("the service's tasks", "ecs", "list-tasks", "--cluster", PROJECT, "--service-name", PROJECT,
                         "--desired-status", "RUNNING").get("taskArns")
     if not isinstance(listed, list) or len(listed) != 1 or not aws_.task_form(account).fullmatch(str(listed[0])):
         raise Refused(f"the service does not show exactly one running task ({len(listed) if isinstance(listed, list) else 'unreadable'}); "
                       "run this when a deployment has completed")
+    guard()
     tasks, failures = aws_.described(listed)
     task = tasks.get(listed[0]) or {}
     if failures or task.get("lastStatus") != "RUNNING":
@@ -176,6 +180,7 @@ def task_address(account):
                   for d in a.get("details") or [] if isinstance(d, dict) and d.get("name") == "networkInterfaceId"]
     if len(interfaces) != 1 or not str(interfaces[0]).startswith("eni-"):
         raise Refused("the task's network interface did not read as one")
+    guard()
     found = aws_.asked("the task's network interface", "ec2", "describe-network-interfaces", "--network-interface-ids",
                        interfaces[0]).get("NetworkInterfaces")
     address = ((found[0].get("Association") or {}).get("PublicIp") if isinstance(found, list) and len(found) == 1 and isinstance(found[0], dict) else None)
@@ -349,21 +354,32 @@ def still_open(group, me, open_, door=(frozenset(), None)):
             + by_address + "then run this again")
 
 
-def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic, seen=None):
+def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotonic, seen=None, guard=None):
+    """The check (above). `guard`, a caller's bound (the edge tool's route.bounded, REQ-594 part 5's contract v .5), is
+    called before each read and each request of the check, its admission and every TLS probe included, and never before
+    the removal of its own rule: past the bound it raises, nothing new begins, and a rule already admitted is still
+    removed by the bounded looks of close() (or said STILL OPEN)."""
+    guard = guard or (lambda: None)
+    guard()
     account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
+    guard()
     group = group_id()
+    guard()
     listing = inbound(group)                          # one listing for both: what is the door, and what else is there
-    door = door_ids(listing)
+    door = door_ids(listing, guard)
     before = port_rules(group, door, listing)
     foreign = [(rid, source) for rid, description, source in before if description != MARK]
     if foreign:
         raise Refused(f"the task's security group already admits the TLS port by a rule this check did not make "
                       f"({', '.join(f'{rid} from {source}' for rid, source in foreign)}); nothing was changed")
-    task, address = task_address(account)
+    task, address = task_address(account, guard)
     if seen is not None:                              # for a caller that must know which task and address were checked
         seen.update(task=task, address=address)
+    guard()
     revision = pair_revision()
+    guard()
     leaf = stored_leaf()
+    guard()
     try:
         me = str(ipaddress.IPv4Address(mine()))
         if not ipaddress.IPv4Address(me).is_global:
@@ -374,6 +390,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     removed = set()                                   # the ids AWS has answered "removed" for
     if known:
         say(f"a rule of an earlier, interrupted check is there ({', '.join(sorted(known))}); it is removed first")
+        guard()                                       # an earlier check's rule: its removal begins only within the bound
         left = close(group, known, None, pause, removed, door)
         if left:
             raise Refused(still_open(group, me, left, door) + ". Nothing else was changed")
@@ -381,6 +398,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     say(f"the task {task.rsplit('/', 1)[1]} at {address}; the stored pair is version {revision[0]}, modified {revision[1]}; its certificate's "
         f"SHA-256 ends in ...{leaf[-12:]}; trust store: {paths.cafile or paths.capath or 'the interpreter default'}")
     cidr, problem, result = None, None, None
+    guard()                                           # no admission past the bound; nothing is made yet, so nothing to remove
     try:
         rc, out, err = authorize_once("ec2", "authorize-security-group-ingress", "--group-id", group, "--ip-permissions", json.dumps([{
             "IpProtocol": "tcp", "FromPort": PORT, "ToPort": PORT, "IpRanges": [{"CidrIp": f"{me}/32", "Description": MARK}]}]),
@@ -396,6 +414,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
         say(f"admitted {me}/32 on {PORT} for this check")
         last, deadline = None, clock() + CONNECT_SECONDS
         while result is None and clock() < deadline:
+            guard()                                   # no TLS probe past the bound: what it raises reaches the finally, which removes the rule
             try:
                 answer = connect(address, lambda: deadline - clock())
                 if clock() > deadline:                # an answer that arrived after the deadline is not taken
@@ -421,6 +440,7 @@ def check(connect=served, mine=my_address, pause=time.sleep, clock=time.monotoni
     got, got_end, status = result
     say(f"served: verified for {NAME} (chain, name and dates); its SHA-256 ends in ...{got[-12:]}, valid to {got_end:%Y-%m-%d}; "
         f"a request without the origin header was answered {status}")
+    guard()
     if pair_revision() != revision:
         raise Refused("the stored TLS pair changed during the check; run this again")
     if got != leaf:

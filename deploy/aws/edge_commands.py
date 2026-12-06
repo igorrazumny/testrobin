@@ -1,6 +1,6 @@
 """REQ-594 step 6 part 5: the edge tool's route commands. make setup-edge ARGS="--to-origin [--id <id>] | --to-alb [--id <id>]
 | --to-alb --retry --id <id> | --to-alb --without-owner <id|new> --approved '<reference>' | --cancel <id> | --route-status".
-Their contract is the step 6 edge route design (v .4), sections 7 to 10, with its code
+Their contract is the step 6 edge route design (v .5), sections 7 to 10, with its code
 design v3 (section 7). This module is the command line and --to-origin's leg (section 7); the frame every command runs in
 and the return leg (sections 8, 8a, 9) are edge_executor.py's, and the pieces both use are edge_route.py's. Read those
 first.
@@ -9,9 +9,9 @@ Every command but --route-status is an executor: this machine's edge lock first,
 the process ends; the run's binding; a fresh acquisition, or the operation named by --id, resumed only on this machine
 with the same binding; then edge_executor's passes.
 Exit 0: done. 1: refused, or not readable (the text says what stands). 2: PENDING (the operation stands).
-One reading beside the contract's words: a token that cannot be validated NOW (the served
-check, the name) ends the run PENDING with both ways on named; the compensating leg runs when the token is definitively
-not the direct's: the route left prepared, or the token is of another direct, generation or epoch (section 7, step 4).
+Section 7, step 4 (v .5): a token that cannot be validated NOW (the served check, the name, its bound) ends the run
+PENDING, saying the owner as read again after the check; the compensating leg runs when the token is definitively not
+the direct's: the route left prepared, or the token is of another direct, generation or epoch.
 """
 import importlib.util
 import json
@@ -128,7 +128,7 @@ def validate(token):
         return why or "the owner's token changed"
     seen = {}
     try:
-        route.origin_.served_.check(seen=seen)
+        route.origin_.served_.check(seen=seen, guard=route.bounded)       # every call of it within the bound (v .5)
     except stops() as bad:
         return f"the served-certificate check: {bad}"
     if (seen.get("task"), seen.get("address")) != (token["task"], token["address"]):
@@ -170,10 +170,21 @@ def commit_leg(run, op, distribution, D, g, e):
             return compensate(run, op, distribution, what)
         if kind == "stuck":
             raise Refused(f"{what}; the operation stands: make setup-edge ARGS=--route-status")
-        why = validate(what)
-        if why:
-            raise run.pending(f"the owner's token of the direct {D} cannot be validated now: {why}. The distribution reads the origin shape "
-                              f"and the route stays prepared (nothing sleeps); to return instead: make setup-edge ARGS=\"--to-alb --id {op.ident}\"")
+        with run.bounded(x.WATCH_SECONDS, f"the validation of the token of the direct {D}"):
+            try:
+                why = validate(what)
+            except route.Bound as passed:
+                why = f"its validation did not complete ({passed})"
+            if why:                                        # section 7, step 4 (v .5): PENDING, and the owner as read AFTER the check
+                try:
+                    state, r = read_owner()
+                    now = f"the owner, read again after the check: {said(state, r)}"
+                except route.Bound:
+                    now = "the owner was not read again after the check (its bound passed)"
+                except stops() as bad:
+                    now = f"the owner could not be read again after the check ({bad})"
+                raise run.pending(f"the owner's token of the direct {D} cannot be validated now: {why}. {now}. The distribution was moved to "
+                                  f"the origin shape and this token is not committed; to return instead: make setup-edge ARGS=\"--to-alb --id {op.ident}\"")
         deliver(run, op, "commit", e, g, token=what)
 
 
@@ -409,6 +420,9 @@ def main(argv, run=None):
         return x.to_alb(run, op, distribution)
     except Pending as pending:
         out(f"PENDING: {pending}")
+        return 2
+    except route.Bound as passed:                             # a bound outside the stages that say what they wait for
+        out(f"PENDING: {passed}" + (f"; resume: {run.resume}" if run and run.resume else ""))
         return 2
     except stops() as bad:
         out(f"{'UNREADABLE' if isinstance(bad, Unreadable) else 'REFUSED'}: {bad}")
