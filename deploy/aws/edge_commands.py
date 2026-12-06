@@ -91,12 +91,7 @@ def to_origin(run, op, distribution):
         got = run.until(f"the owner's token of the direct {D}", lambda: token_of(D, g, e))
         if got[0] == "compensate":
             return compensate(run, op, distribution, got[1])
-
-        def before_send():                                   # section 6, in its order, before every send (a replay included)
-            token = route.preflight_origin(distribution)
-            if (token["seq"], token["gen"], token["epoch"]) != (D, g, e):
-                raise Refused(f"the owner's token is of the direct {token['seq']} (generation {token['gen']}), not of {D}; nothing is sent")
-        cloudfront(run, op, distribution, "origin", before_send)
+        cloudfront(run, op, distribution, "origin", x.origin_before_send(distribution, D, g, e))    # section 6 before every send, a replay included
     return commit_leg(run, op, distribution, D, g, e)
 
 
@@ -192,6 +187,7 @@ def compensate(run, op, distribution, why):
     """Section 7, step 4: the SAME record moves to the return leg (phase alb names the leg, not a reading of CloudFront)
     and runs section 8 from wherever it stands; --to-origin has not completed, so the run ends 1 when that leg is done."""
     run.out(f"--to-origin does not complete: {why}. The same operation returns the route to the load balancer (the compensating leg)")
+    x.adopt_origin(run, op, distribution)                  # v .5, section 4: an open request toward the origin settled in its own leg first
     route.change(op, "alb", run.clock(), ("origin",))
     x.alb_leg(run, op, distribution)
     run.out("--to-origin did NOT complete: its compensating leg returned the route to the load balancer")

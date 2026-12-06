@@ -372,6 +372,115 @@ def test_an_adopted_interrupted_direct_is_fenced_and_the_leave_fences_the_rest(a
     assert r.item()["phase"] == "done" and r.plain("intent#live")["op"]["kind"] == "leave" and r.said("at a quiet alb")
 
 
+class Crash(Exception):
+    """A stop of the process between two durable steps."""
+
+
+def crash_after_back(r, monkeypatch, then=None):
+    """--to-alb until its back B is delivered, the owner's `then` (one step, or to rest), then a crash: the id."""
+    real = x.deliver
+
+    def interrupted(run, op, kind, epoch, gen, token=None, leave=None):
+        got = real(run, op, kind, epoch, gen, token=token, leave=leave)
+        if kind == "back":
+            r.w.alb = r.shape() == "alb"
+            if then:
+                then(r.w)
+            raise Crash("after the back")
+        return got
+    monkeypatch.setattr(x, "deliver", interrupted)
+    with pytest.raises(Crash):
+        r.main("--to-alb")
+    monkeypatch.setattr(x, "deliver", real)
+    return r.item()["id"]
+
+
+@pytest.mark.parametrize("after", ["accepted", "completed"])
+def test_a_rerun_after_its_back_was_accepted_or_completed_ends_by_back_done_with_no_new_handoff(at_direct, monkeypatch, after):
+    """v .5, section 8 step 1a: the delivered back is read before any decision on the leave."""
+    r = at_direct
+    ident = crash_after_back(r, monkeypatch, traces.owner.step if after == "accepted" else suite.run)
+    kinds = r.kinds()
+    assert kinds == ["leave", "back"] and r.w.state["back_seen"] == r.item()["handoffs"][1]["seq"] and r.w.state["route"] == "alb"
+    assert r.main("--to-alb", "--id", ident) == 0, r.lines
+    assert r.item()["phase"] == "done" and r.kinds() == kinds and r.said(f"back_done {r.item()['handoffs'][1]['seq']}")
+
+
+def test_a_refused_back_is_read_first_then_the_witness_again_and_a_fresh_back_completes(at_direct, monkeypatch):
+    r, real, replaced = at_direct, x.deliver, []
+
+    def deliver(run, op, kind, epoch, gen, token=None, leave=None):
+        if kind == "back" and not replaced:              # a replacement after the witness was read: the owner's witness is void
+            replaced.append(1)
+            r.w.replace()
+            traces.owner.step(r.w)
+        return real(run, op, kind, epoch, gen, token=token, leave=leave)
+    monkeypatch.setattr(x, "deliver", deliver)
+    assert r.main("--to-alb") == 0, r.lines
+    backs = [h for h in r.item()["handoffs"] if h["kind"] == "back"]
+    assert len(backs) == 2 and r.said(f"the owner refused the back {backs[0]['seq']}") and r.w.state["back_done"]["seq"] == backs[1]["seq"]
+    assert [h["kind"] for h in r.item()["handoffs"]] == ["leave", "back", "back"]
+
+
+def test_a_delivered_back_whose_owner_is_now_of_another_epoch_is_pending_and_nothing_is_written(at_direct, monkeypatch):
+    r = at_direct
+    ident = crash_after_back(r, monkeypatch)
+    r.w.state["epoch"], kinds = "e9", r.kinds()
+    assert r.main("--to-alb", "--id", ident) == 2 and r.said("not the back") and r.kinds() == kinds and r.item()["phase"] == "alb"
+
+
+def lost_first_origin_request(r, monkeypatch):
+    """--to-origin until its first request toward the origin shape is sent and lost (the distribution still at the alb
+    shape, ETag E1, the group open), then a crash: the operation's id."""
+    r.t.cf_script, real = ["lost"], route.move
+
+    def interrupted(*args, **kwargs):
+        got = real(*args, **kwargs)
+        if r.t.cf_sent:
+            raise Crash("the first request toward the origin shape is unknown")
+        return got
+    monkeypatch.setattr(route, "move", interrupted)
+    with pytest.raises(Crash):
+        r.main("--to-origin")
+    monkeypatch.setattr(route, "move", real)
+    assert r.w.state["route"] == "prepared" and r.shape() == "alb" and len(r.t.cf_sent) == 1
+    return r.item()["id"]
+
+
+def test_an_adoption_over_a_lost_request_toward_the_origin_sends_it_again_in_its_own_leg_then_returns(at_alb, monkeypatch):
+    """v .5, section 4: the open group settled in the leg that authorized it, before the adopting write."""
+    r = at_alb
+    ident = lost_first_origin_request(r, monkeypatch)
+    assert r.main("--to-alb", "--id", ident) == 0, r.lines
+    assert [route.shapes.classify(sent[1]) for sent in r.t.cf_sent] == ["origin", "origin", "alb"] and r.kinds() == ["direct", "leave", "back"]
+    whats = [line["what"] for line in route.Record(ident).lines()]
+    assert whats.index("group attempt", whats.index("group attempt") + 1) < whats.index("phase alb asked")
+    assert r.item()["phase"] == "done" and r.shape() == "alb"
+
+
+def test_an_adoption_whose_origin_preflight_does_not_hold_is_pending_in_the_origin_leg_and_to_origin_resumes(at_alb, monkeypatch):
+    r = at_alb
+    ident = lost_first_origin_request(r, monkeypatch)
+    monkeypatch.setattr(route, "door_problem", lambda: "the task's security group does not hold exactly the origin door for 8443")
+    assert r.main("--to-alb", "--id", ident) == 2 and r.said("stays in its origin leg")
+    assert r.item()["phase"] == "origin" and r.kinds() == ["direct"] and len(r.t.cf_sent) == 1
+    monkeypatch.setattr(route, "door_problem", lambda: None)
+    assert r.main("--to-origin", "--id", ident) == 0, r.lines
+    assert r.item()["phase"] == "done" and r.shape() == "origin" and r.kinds() == ["direct", "commit"]
+
+
+def test_without_the_owner_over_a_lost_request_toward_the_origin_is_pending_and_only_observes_its_closure(at_alb, monkeypatch):
+    r = at_alb
+    ident = lost_first_origin_request(r, monkeypatch)
+    r.unreadable = 1
+    args = ("--to-alb", "--without-owner", ident, "--approved", "Owner, 2026-12-06")
+    assert r.main(*args) == 2 and r.said("not sent again without an owner to prove its token")
+    assert r.item()["phase"] == "origin" and len(r.t.cf_sent) == 1
+    r.t.dist.update(etag="E7", config=route.shapes.to_origin(r.t.dist["config"]))    # the lost request applied late: another ETag
+    assert r.main(*args) == 2 and r.item()["phase"] == "returned-without-owner" and r.shape() == "alb"
+    assert [route.shapes.classify(sent[1]) for sent in r.t.cf_sent] == ["origin", "alb"]
+
+
 def test_a_leave_hidden_by_a_later_intent_before_the_owner_read_it_is_pending_said_as_such(at_direct):
     r = at_direct
 

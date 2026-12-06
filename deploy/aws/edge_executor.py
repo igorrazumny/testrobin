@@ -15,7 +15,9 @@ Two readings beside the contract's words:
 - after each delivered handoff the owner is nudged once, best effort, as make sleep and make wake do.
 Standard library only; every AWS call goes through edge_route's entries (origin.py's aws_ and once, commands' guard).
 """
+import hashlib
 import importlib.util
+import json
 import time
 from pathlib import Path
 
@@ -296,6 +298,7 @@ def to_alb(run, op, distribution):
             raise Refused(f"{why}; operation {op.ident} held no handoff and no request group: its claim is cancelled")
         route.change(op, "alb", run.clock(), ("claimed",))
     elif phase == "origin":                                 # adopted as the compensating leg, keeping every handoff's identity
+        adopt_origin(run, op, distribution)                 # v .5: its open request toward the origin settled in its own leg first
         run.out(f"operation {op.ident} (--to-origin) is adopted as its return leg")
         route.change(op, "alb", run.clock(), ("origin",))
     elif phase == "returned-without-owner":                 # its recovery (section 9), once the owner can act
@@ -306,6 +309,60 @@ def to_alb(run, op, distribution):
     elif phase != "alb":
         raise Refused(f"operation {op.ident} is {phase}: it is finished")
     return alb_leg(run, op, distribution)
+
+
+def direction_of(group):
+    """The shape a request group asked for ("origin", "alb" or "other"), read from its stored artifact, its digest
+    verified."""
+    first = group["members"][0]
+    try:
+        data = Path(first["artifact"]).read_bytes()
+    except OSError:
+        raise Refused(f"the stored request {first['artifact']} cannot be read; nothing is sent") from None
+    if hashlib.sha256(data).hexdigest() != first["digest"]:
+        raise Refused(f"the stored request {first['artifact']} is not the one recorded (its digest differs); nothing is sent")
+    try:
+        return shapes.classify(json.loads(data))
+    except ValueError:
+        return "other"
+
+
+def origin_before_send(distribution, D, g, e):
+    """--to-origin's check before every send toward the origin shape (section 6), for the direct (D, g, e): the token the
+    owner offers now for that same direct (a replacement token included), validated by the preflight."""
+    def before_send():
+        token = route.preflight_origin(distribution)
+        if (token["seq"], token["gen"], token["epoch"]) != (D, g, e):
+            raise Refused(f"the owner's token is of the direct {token['seq']} (generation {token['gen']}), not of {D}; nothing is sent")
+    return before_send
+
+
+def open_toward_origin(op):
+    return [grp for grp in route.groups_of(op.item.get("groups")) if not route.settled_group(grp) and direction_of(grp) == "origin"]
+
+
+def adopt_origin(run, op, distribution):
+    """Contract section 4 (v .5), before an adopting phase write: an open request group toward the origin shape is settled
+    in its own leg, only by its STORED request sent again under --to-origin's preflight for the original direct; when that
+    preflight does not hold, PENDING: the operation stays in its origin leg, and --to-origin --id and --to-alb --id remain
+    the ways on. The return's wanted alb shape is never taken for that group's closure."""
+    if not open_toward_origin(op):
+        return
+    direct = last(op, "direct")
+    if direct is None:
+        raise Refused(f"operation {op.ident} holds an open request toward the origin shape without a delivered direct; nothing was changed: "
+                      "make setup-edge ARGS=--route-status")
+    check = origin_before_send(distribution, direct["seq"], direct["gen"], direct["epoch"])
+
+    def before_send():
+        try:
+            check()
+        except stops() as bad:
+            raise run.pending(f"operation {op.ident} holds an unresolved request toward the origin shape, and --to-origin's preflight for the direct "
+                              f"{direct['seq']} does not hold now ({bad}): it stays in its origin leg; make setup-edge ARGS=\"--to-origin --id {op.ident}\" "
+                              f"or ARGS=\"--to-alb --id {op.ident}\"") from None
+    run.out(f"operation {op.ident} first settles its open request toward the origin shape, in its own leg")
+    cloudfront(run, op, distribution, "origin", before_send, settle_only=True)
 
 
 def alb_preflight(op, manual=False):
@@ -374,12 +431,38 @@ def halted(state, r, retry):
 
 
 def alb_leg(run, op, distribution, manual=False):
-    """Section 8 from step 3, for an operation of this machine in phase alb (the return leg): its open request groups
-    settled first, the leave (the ORIGINAL L once one was delivered), the owner's decision on it, the request group to
-    the alb shape, the back, back_done."""
+    """Section 8 from step 1a, for an operation of this machine in phase alb (the return leg): its handoffs resolved and
+    its open request groups settled first; then a delivered back read first (step 1a, v .5: done, accepted and watched,
+    or refused); without one, or after a refused one, the leave (the ORIGINAL L once one was delivered), the owner's
+    decision on it, the request group to the alb shape and a back, which step 1a then watches to back_done."""
     run.resume = f"make setup-edge ARGS=\"--to-alb --id {op.ident}\""
     settle(run, op, ("leave", "back", "retry"))
     cloudfront(run, op, distribution, "alb", alb_preflight(op, manual), settle_only=True)
+    refused = None
+    while True:
+        back = last(op, "back")
+        if back is not None and back["seq"] != refused:      # step 1a: the furthest stage delivered, before any decision on L
+            kind, what = run.until(f"the owner's answer to the back {back['seq']}", lambda: back_state(back))
+            if kind == "done":
+                def unmoved():
+                    raise Refused(f"back_done {back['seq']} is there and the distribution does not read the alb shape: nothing is sent after a back; "
+                                  "make setup-edge ARGS=--route-status")
+                cloudfront(run, op, distribution, "alb", unmoved)    # every group closed and the alb shape Deployed, in one reading
+                return finish(run, op, distribution, f"back_done {back['seq']}: the route is back at the load balancer", ("alb",))
+            if kind == "gone":
+                raise Refused(f"{what}; with approval: make setup-edge ARGS=\"--to-alb --without-owner {op.ident} --approved '<reference>'\"")
+            if kind == "elsewhere":
+                raise run.pending(what)
+            run.out(what)                                    # refused: the witness of L again, then a fresh back
+            refused = back["seq"]
+        if leave_and_back(run, op, distribution, manual):
+            return 0
+
+
+def leave_and_back(run, op, distribution, manual):
+    """Section 8, steps 3 to 7, one pass: the leave (the ORIGINAL L once delivered), the owner's decision on it, the
+    request group to the alb shape and, with the witness read again right before it, a back. True when the operation
+    ended (the fence at a quiet alb), False when step 1a is next (a back was delivered) or the pass goes on."""
     leave = last(op, "leave")
     if leave is None:
         state, r = read_owner()
@@ -403,37 +486,39 @@ def alb_leg(run, op, distribution, manual=False):
                 if state is None or route.leave_decision(state, L, gL, e) != "quiet":
                     raise Wait(f"the owner is no longer at the quiet alb that saw the leave {L}")
             cloudfront(run, op, distribution, "alb", still_quiet)
-            return finish(run, op, distribution, f"the owner saw the leave {L} at a quiet alb (nothing was routed) and the distribution reads the alb shape", ("alb",))
+            finish(run, op, distribution, f"the owner saw the leave {L} at a quiet alb (nothing was routed) and the distribution reads the alb shape", ("alb",))
+            return True
         cloudfront(run, op, distribution, "alb", alb_preflight(op, manual))
-        back = last(op, "back")
+        again = decide(op, L, gL, e)[0]                       # the witness read again right before the back (section 8, step 6)
+        if not again or again[0] != "witness":
+            continue
         state, r = read_owner()
-        if back is None or (r["back_seen"] >= back["seq"] and r["route"] == "leaving"):     # none yet, or one the owner refused
-            again = decide(op, L, gL, e)[0]                   # the witness read again right before the back (section 8, step 6)
-            if not again or again[0] != "witness":
-                continue
-            deliver(run, op, "back", e, r["route_gen"], leave=L)
-            back = last(op, "back")
-        kind, _ = run.until(f"back_done of the back {back['seq']}", lambda: back_done(back["seq"], e))
-        if kind == "refused":
-            raise run.pending(f"the owner refused the back {back['seq']}: its witness was not current when it read it; a fresh back follows once it is")
-        return finish(run, op, distribution, f"back_done {back['seq']}: the route is back at the load balancer", ("alb",))
+        deliver(run, op, "back", e, r["route_gen"], leave=L)
+        return False
 
 
-def back_done(B, e):
+def back_state(B):
+    """Section 8, step 1a (v .5), for a probe: what the owner made of the delivered back B, every check by B's OWN epoch,
+    generation and leave: ("done" | "refused" | "gone" | "elsewhere", what), or None with what is read (accepted with its
+    way back running, or not read yet: watched). back_done is history: the present state is reported apart from it."""
     try:
         state, r = read_owner()
     except stops() as bad:
         return None, f"the owner's state could not be read ({bad}); the watch goes on"
     if state is None:
-        return None, "no owner is active"
-    done = r["back_done"]
-    if done and done["seq"] == B and done["gen"] == r["route_gen"] and done["epoch"] == state.get("epoch") == e:
+        return ("gone", f"no owner is active, and the back {B['seq']} was delivered"), ""
+    if state.get("epoch") != B["epoch"]:
+        return ("elsewhere", f"the owner is of the epoch {state.get('epoch')}, not the back {B['seq']}'s {B['epoch']}: {said(state, r)}"), ""
+    done, leaving = r["back_done"], r["leaving"] or {}
+    if done and (done["seq"], done["epoch"], done["gen"]) == (B["seq"], B["epoch"], B["gen"] + 1) and done["gen"] == r["route_gen"]:
         return ("done", None), ""
-    if r["back_seen"] >= B and r["route"] == "leaving":
-        return ("refused", None), ""
-    if r["back_seen"] < B:
-        return None, f"the owner has not read the back {B} yet: {said(state, r)}"
-    return None, f"the back {B} is accepted and the way back runs (back_seen alone is no recovery): {said(state, r)}"
+    if r["back_seen"] >= B["seq"] and r["route"] == "leaving" and (leaving.get("seq"), leaving.get("gen")) == (B["leave"], B["gen"]):
+        return ("refused", f"the owner refused the back {B['seq']}: its witness was not current when it read it; the witness again, then a fresh back"), ""
+    if r["back_seen"] >= B["seq"] and r["route"] == "alb" and r["route_gen"] == B["gen"] + 1:
+        return None, f"the back {B['seq']} is accepted and its way back runs (back_seen alone is no recovery): {said(state, r)}"
+    if r["back_seen"] >= B["seq"]:
+        return ("elsewhere", f"the owner read the back {B['seq']} and is neither on its way back nor still leaving for its leave: {said(state, r)}"), ""
+    return None, f"the owner has not read the back {B['seq']} yet: {said(state, r)}"
 
 
 def retry_problem(state, r, L, gL, e):
@@ -501,6 +586,11 @@ def without_owner(run, ident, approved, bound, distribution):
     phase = op.item["phase"]
     if phase not in ("claimed", "origin", "alb", "returned-without-owner"):
         raise Refused(f"operation {op.ident} is {phase}: it is finished")
+    if open_toward_origin(op):                                  # v .5, section 4: never sent again without an owner to prove its token
+        def never():
+            raise run.pending(f"the edge reads the alb shape while a request toward the origin shape is unresolved (operation {op.ident}): it is not "
+                              "sent again without an owner to prove its token, and no returned-without-owner is written until it is settled")
+        cloudfront(run, op, distribution, "origin", never, settle_only=True)     # its closure observed only (another ETag, or every member refused)
     route.change(op, "alb", run.clock(), (phase,), approval=approval)
     cloudfront(run, op, distribution, "alb", alb_preflight(op, manual=True))
     route.change(op, "returned-without-owner", run.clock(), ("alb",))
