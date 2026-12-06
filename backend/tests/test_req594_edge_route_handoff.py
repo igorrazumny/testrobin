@@ -227,6 +227,23 @@ def test_a_folder_sync_that_fails_stops_before_the_attempt_and_the_rerun_syncs_i
     assert route.handoff(again, "direct", "e1", 0, 1003.0, "igor", ("origin",)) == 1 and folder in synced
 
 
+def test_a_lost_answer_settled_across_the_bound_is_recorded_and_its_transaction_is_not_sent_again(table, monkeypatch):
+    """v .5: the reads that settle a sent attempt's answer run past the bound; a resend is a new request."""
+    op, now, real = at_origin(table), {"t": 0.0}, route.sent
+
+    def sent(path):
+        got = real(path)
+        now["t"] = 5.0                                       # the bound passes while the answer is lost
+        return got
+    monkeypatch.setattr(route, "sent", sent)
+    table.tx_script = ["lost"]
+    with route.bound(5.0, lambda: now["t"], "the owner watch"):
+        with pytest.raises(route.Bound):
+            route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    outcomes = [line for line in op.record.lines() if line["what"] == "handoff outcome"]
+    assert len(table.transactions) == 1 and [o["outcome"] for o in outcomes] == ["unknown"] and route.pending_handoffs(op)
+
+
 def test_a_receipt_of_another_intent_under_the_same_id_is_never_a_delivery(table):
     intent = {"kind": "direct", "at": 1002.0, "by": "igor", "id": "a" * 32, "epoch": "e1", "gen": 0}
     pk = "receipt#" + "a" * 32

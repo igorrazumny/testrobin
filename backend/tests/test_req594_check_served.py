@@ -602,3 +602,54 @@ def test_with_the_door_there_an_unclear_create_is_settled_by_its_own_marked_rule
     code, out = hidden.go(capsys)                      # never listed: no removal by address, so it says STILL OPEN
     assert code == 1 and "its making was not ruled out, and no removal of it was confirmed" in out and "NOT by address" in out
     assert d2 in hidden.rules and all("--cidr" not in c for c in hidden.changes())
+
+
+# --- a caller's bound (REQ-594 part 5, the edge contract v .5) -------------------------------------------------
+class Stop(Exception):
+    """What a caller's guard raises past its bound."""
+
+
+def test_a_callers_guard_comes_before_every_read_and_request_but_never_before_the_rules_removal(world, monkeypatch):
+    state, unguarded, real = {"fresh": False, "admitted": False}, [], world.aws
+
+    def aws(*args):
+        cmd = " ".join(args[:2])
+        removal = state["admitted"] and cmd in ("ec2 revoke-security-group-ingress", "ec2 describe-security-group-rules")
+        if not state["fresh"] and not removal:
+            unguarded.append(cmd)
+        state["fresh"], state["admitted"] = False, state["admitted"] or cmd == "ec2 authorize-security-group-ingress"
+        return real(*args)
+
+    def step(fn):
+        def guarded(*args):
+            if not state["fresh"]:
+                unguarded.append(getattr(fn, "__name__", "a step"))
+            state["fresh"] = False
+            return fn(*args)
+        return guarded
+    monkeypatch.setattr(served.aws_, "aws", aws)
+    monkeypatch.setattr(served, "authorize_once", aws)
+    code = served.check(connect=step(world.connect), mine=step(lambda: ME), pause=world.sleep, clock=lambda: world.now,
+                        guard=lambda: state.update(fresh=True))
+    assert code == 0 and unguarded == [] and world.rules == {}
+
+
+@pytest.mark.parametrize("revoke, said_", [("ok", REMOVED), ("denied", "STILL OPEN")])
+def test_a_guard_that_stops_after_the_admission_still_removes_the_rule_or_says_it_is_still_open(world, capsys, revoke, said_):
+    world.revoke_by_id = revoke
+
+    def guard():
+        if any(c[:2] == ["ec2", "authorize-security-group-ingress"] for c in world.calls):
+            raise Stop("the bound passed")
+    with pytest.raises(Stop):
+        served.check(connect=world.connect, mine=lambda: ME, pause=world.sleep, clock=lambda: world.now, guard=guard)
+    assert world.connects == 0 and said_ in capsys.readouterr().out and (world.rules == {}) == (revoke == "ok")
+
+
+def test_a_guard_that_stops_before_the_admission_changes_nothing(world):
+    def guard():
+        if any(c[:2] == ["ecs", "describe-tasks"] for c in world.calls):
+            raise Stop("the bound passed")
+    with pytest.raises(Stop):
+        served.check(connect=world.connect, mine=lambda: ME, pause=world.sleep, clock=lambda: world.now, guard=guard)
+    assert world.changes() == [] and world.connects == 0 and world.calls[-1][:2] == ["ecs", "describe-tasks"]

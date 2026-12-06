@@ -211,6 +211,30 @@ def test_a_request_authorized_and_never_sent_is_sent_from_its_stored_bytes_on_th
     assert [sent[1] for sent in cloud.cf_sent] == [stored] and [m["n"] for m in route.groups_of(item(cloud)["groups"])[0]["members"]] == [1, 2]
 
 
+def test_a_send_begun_before_the_bound_has_its_outcome_recorded_after_it_and_nothing_new_begins(cloud, monkeypatch):
+    """v .5: recording a request already sent is exempt; the next read is not."""
+    op, now, real = operation(), {"t": 0.0}, route.edge_check.send
+
+    def send(*args):
+        got = real(*args)
+        now["t"] = 5.0                                       # the bound passes while the request is out
+        return got
+    monkeypatch.setattr(route.edge_check, "send", send)
+    with route.bound(5.0, lambda: now["t"], "the CloudFront passes"):
+        assert route.move(op, DIST, "origin", 1002.0)[0] == "progress"
+        with pytest.raises(route.Bound):
+            route.move(op, DIST, "origin", 1003.0)
+    assert [e["kind"] for e in item(cloud)["groups"]] == ["attempt", "outcome"] and len(cloud.cf_sent) == 1
+
+
+def test_a_check_before_a_send_that_ends_at_the_bound_authorizes_and_sends_nothing(cloud):
+    op, now = operation(), {"t": 0.0}
+    with route.bound(900.0, lambda: now["t"], "the CloudFront passes"):
+        with pytest.raises(route.Bound):
+            route.move(op, DIST, "origin", 1002.0, before_send=lambda: now.update(t=900.0))
+    assert item(cloud)["groups"] == [] and cloud.cf_sent == []
+
+
 def test_a_coordinator_that_moved_before_the_authorization_sends_nothing(cloud):
     op = operation()
     cloud.items["edge#route"]["version"] = {"N": str(op.version + 1)}

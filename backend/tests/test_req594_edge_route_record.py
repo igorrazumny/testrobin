@@ -284,6 +284,28 @@ def test_a_records_name_and_its_folders_are_synced_again_in_a_new_process_even_w
     assert synced.count(route.STATE) == 2 and route.STATE.parent in synced       # the folder, then the record's name in it
 
 
+def test_a_bound_holds_for_its_stage_only_a_nested_one_never_extends_it_and_settling_alone_is_exempt():
+    """v .5: the bound's scope, restored however its stage ends; nothing after it inherits it."""
+    now = {"t": 0.0}
+    clock = lambda: now["t"]                                      # noqa: E731
+    route.bounded()                                               # no stage, no bound
+    with route.bound(10.0, clock, "the outer stage"):
+        with route.bound(50.0, clock, "an inner stage"):          # never past the outer's 10
+            now["t"] = 10.0
+            with pytest.raises(route.Bound, match="an inner stage"):
+                route.bounded()
+            with route.settling():
+                route.bounded()                                   # settling a request already begun
+        with pytest.raises(route.Bound, match="the outer stage"):
+            route.bounded()
+    route.bounded()
+    with pytest.raises(RuntimeError):
+        with route.bound(5.0, clock, "a stage that fails"):
+            raise RuntimeError("the stage failed")
+    route.bounded()
+    assert route._limits == [] and route._settling == [0]
+
+
 def test_the_stand_in_evaluates_the_grammar_the_tool_uses():
     names, values = {"#a": "a", "#b": "b"}, {":x": {"S": "x"}, ":y": {"S": "y"}, ":n": {"N": "1"}}
     item = {"a": {"S": "x"}, "b": {"N": "1"}}
