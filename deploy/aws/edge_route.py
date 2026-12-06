@@ -1,0 +1,325 @@
+"""REQ-594 step 6 part 5: the edge tool. make setup-edge ARGS="--to-origin | --to-alb [--retry] | --to-alb --without-owner <id>
+--approved "<reference>" | --cancel <id> | --route-status", and for setup-edge.sh's and edge-check's own paths --hold,
+--held-update and --release. Its contract: the step 6 edge route design (v .4); its code
+design v3 (design v2 with the v3 amendments, agreed on 2026-12-06).
+
+What is built so far (the record, piece 2 of the design's order):
+- One executor at a time: a kernel lock on ~/.testrobin/edge_routes/.executor.lock (its inode never changes), taken
+  before any record is read and kept until the process ends. A helper that setup-edge.sh calls checks that it runs
+  under the shell's own lock, on fd 9 (held_lock).
+- One machine per operation: the record binds the sha256 of this machine's hardware identity. Another machine's
+  unfinished operation is never resumed, retried, adopted, cancelled or released here, even with a copy of its record.
+- The coordinator edge#route on the lifecycle table. Every write is ONE wire request (origin.once: the CLI's own
+  retries off), conditioned on the id, the version read and, where it matters, the phase, and carries a fresh write
+  mark `w`. A lost answer is settled by reading: our mark there means applied; another state without it means not
+  applied, and it never can be; the same state is asked again with the SAME write, which applies at most once. A
+  refusal after a lost answer settles nothing by itself.
+- The local record ~/.testrobin/edge_routes/<id>.jsonl (0600 in a 0700 folder): its first line binds the account,
+  region, table, distribution and machine; one fsynced line goes before every action and one after its outcome.
+Standard library only; every AWS call goes through origin.py's aws_ entry, which the tests replace.
+"""
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import time
+import uuid
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+origin_ = _load("origin_for_edge_route", HERE / "origin.py")             # once(), the journal's World, the mover
+commands = _load("commands_for_edge_route", HERE / "lifecycle" / "commands.py")
+aws_, Refused, Unreadable = origin_.aws_, origin_.Refused, origin_.Unreadable
+rec = commands.rec                                                       # DynamoDB's typed values
+TABLE, REGION, KEY = commands.TABLE, commands.REGION, "edge#route"
+STATE = Path.home() / ".testrobin" / "edge_routes"
+TERMINAL = ("released", "done", "cancelled")
+PHASES = ("claimed", "origin", "alb", "held", "returned-without-owner") + TERMINAL
+BOUND = ("account", "region", "table", "distribution", "machine")
+ID = re.compile(r"[0-9a-f]{32}")
+CONFLICT = "ConditionalCheckFailedException"
+REFUSALS = ("AccessDeniedException", "ValidationException", "ResourceNotFoundException", "UnrecognizedClientException")
+TRIES = 3                                                                # a write asked again after a lost answer, at most
+
+
+class Busy(Exception):
+    """Another executor, another machine or another operation holds what this one needs; nothing was changed."""
+
+
+def say(text):
+    print(text, flush=True)
+
+
+# --- one executor at a time --------------------------------------------------------------------------------------
+
+def lock_path():
+    return STATE / ".executor.lock"
+
+
+def take_lock():
+    """The executor's lock: its file descriptor, kept open (and so locked) until this process ends."""
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Busy("another edge operation runs on this machine (its lock is held); nothing was changed") from None
+    return fd
+
+
+def held_lock(fd=9):
+    """For a helper of setup-edge.sh: `fd` is open on the lock file itself and its lock is this open description's, the
+    shell's; anything else refuses. Re-locking the same description succeeds; another holder's lock does not."""
+    try:
+        here, there = os.fstat(fd), os.stat(lock_path())
+    except OSError:
+        raise Busy(f"this helper runs only under the shell's edge lock on fd {fd}; nothing was changed") from None
+    if (here.st_dev, here.st_ino) != (there.st_dev, there.st_ino):
+        raise Busy(f"fd {fd} is not the edge lock's file; nothing was changed")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise Busy("the edge lock is held by another executor; nothing was changed") from None
+    return fd
+
+
+# --- one machine per operation -----------------------------------------------------------------------------------
+
+def machine(run=subprocess.run, machine_id=Path("/etc/machine-id")):
+    """The sha256 of this machine's hardware identity (macOS: ioreg's IOPlatformUUID; elsewhere /etc/machine-id). The raw
+    identity is never stored. One that cannot be read refuses: nothing stands in for it."""
+    try:
+        out = run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"], capture_output=True, text=True, timeout=30).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    found = re.search(r'"IOPlatformUUID" = "([0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})"', out)
+    raw = found.group(1).upper() if found else ""
+    if not raw:
+        try:
+            raw = machine_id.read_text().strip()
+        except OSError:
+            raw = ""
+        raw = raw if re.fullmatch(r"[0-9a-f]{32}", raw) else ""
+    if not raw:
+        raise Refused("this machine's identity cannot be read (ioreg's IOPlatformUUID, or /etc/machine-id); nothing was changed")
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+# --- the local record --------------------------------------------------------------------------------------------
+
+class Record:
+    """~/.testrobin/edge_routes/<id>.jsonl: one fsynced JSON line per action and per outcome; the first line binds."""
+
+    def __init__(self, ident):
+        if not isinstance(ident, str) or not ID.fullmatch(ident):
+            raise Refused(f"{ident!r} is no operation id (32 hex digits); nothing was changed")
+        self.ident, self.path = ident, STATE / f"{ident}.jsonl"
+
+    def lines(self):
+        try:
+            text = self.path.read_text()
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise Unreadable(f"the record {self.path} cannot be read ({type(exc).__name__}); nothing was changed") from None
+        try:
+            lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError:
+            raise Unreadable(f"the record {self.path} is not this tool's; nothing was changed") from None
+        if not all(isinstance(line, dict) for line in lines):
+            raise Unreadable(f"the record {self.path} is not this tool's; nothing was changed")
+        return lines
+
+    def add(self, **line):
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        new = not self.path.exists()
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, (json.dumps(dict(line, written=time.time()), sort_keys=True) + "\n").encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if new:                                  # the file's name is durable too
+            folder = os.open(STATE, os.O_RDONLY)
+            try:
+                os.fsync(folder)
+            finally:
+                os.close(folder)
+
+    def bound(self):
+        first = (self.lines() or [{}])[0]
+        return first.get("bound") if first.get("what") == "acquire" else None
+
+
+# --- the coordinator ---------------------------------------------------------------------------------------------
+
+def _whole(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def form(item):
+    """Why edge#route as read is not of this tool's form; None when it is."""
+    bound = item.get("bound")
+    if not (_whole(item.get("version")) and item["version"] >= 1 and isinstance(item.get("id"), str) and ID.fullmatch(item["id"])
+            and item.get("phase") in PHASES and isinstance(item.get("direction"), str) and item["direction"]
+            and isinstance(item.get("handoffs"), list) and isinstance(item.get("groups"), list)
+            and isinstance(item.get("w"), str) and ID.fullmatch(item["w"])):
+        return "its version, id, phase, direction, handoffs, groups or write mark"
+    if not (isinstance(bound, dict) and set(bound) == set(BOUND) and all(isinstance(bound[k], str) and bound[k] for k in BOUND)):
+        return "its binding (account, region, table, distribution, machine)"
+    return None
+
+
+def coordinator():
+    """(version, item) of edge#route, strongly consistent; (0, None) when DynamoDB says it does not exist."""
+    rc, out, err = aws_.aws("dynamodb", "get-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": KEY}}),
+                            "--consistent-read", "--output", "json")
+    if rc != 0:
+        raise Unreadable(f"edge#route could not be read ({aws_.first_line(err)}); nothing was concluded")
+    if not out.strip():                          # the AWS CLI prints nothing for a missing item
+        return 0, None
+    try:
+        item = {k: rec.plain(v) for k, v in json.loads(out)["Item"].items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Unreadable("edge#route answered in another shape; nothing was concluded") from None
+    why = form(item)
+    if why:
+        raise Unreadable(f"edge#route is not of this tool's form ({why}); nothing was concluded")
+    return item["version"], item
+
+
+def write(update, condition, names, values):
+    """ONE conditional UpdateItem of edge#route, one wire request: ("ok" | "conflict" | "refused" | "unknown", detail)."""
+    rc, _, err = origin_.once("dynamodb", "update-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": KEY}}),
+                              "--update-expression", update, "--condition-expression", condition,
+                              "--expression-attribute-names", json.dumps(names), "--expression-attribute-values", json.dumps(values))
+    if rc == 0:
+        return "ok", None
+    code = aws_.code_of(err, "UpdateItem")
+    if code == CONFLICT:
+        return "conflict", code
+    return ("refused", code) if code in REFUSALS else ("unknown", code or aws_.first_line(err))
+
+
+def settled(record, what, sets, condition, names=None, values=None, appends=None):
+    """The write `sets` (and list appends) until its outcome is known: "ok" when ours is there, "conflict" when it is not
+    and never can be; Refused when it was refused with nothing lost before; Unreadable when it stays unresolved. Each
+    attempt and each outcome is in the record first."""
+    mark = sets["w"]
+    names = dict(names or {}, **{f"#{k}": k for k in list(sets) + list(appends or {})})
+    values = dict(values or {}, **{f":{k}": rec.typed(v) for k, v in sets.items()}, **{f":{k}": rec.typed(v) for k, v in (appends or {}).items()})
+    update = "SET " + ", ".join([f"#{k} = :{k}" for k in sets] + [f"#{k} = list_append(#{k}, :{k})" for k in appends or {}])
+    lost = False
+    for _ in range(TRIES):
+        record.add(what=f"{what} asked", mark=mark, condition=condition)
+        outcome, detail = write(update, condition, names, values)
+        if outcome == "unknown" or (outcome == "refused" and lost) or outcome == "conflict":
+            lost = lost or outcome == "unknown"
+            _, item = coordinator()
+            if item is not None and item.get("w") == mark:
+                record.add(what=what, outcome="ok", mark=mark, settled_by="its mark read back")
+                return "ok"
+            if outcome == "conflict":
+                record.add(what=what, outcome="conflict", mark=mark)
+                return "conflict"
+            if outcome == "refused":
+                break                            # a refusal after a lost answer settles nothing by itself
+            continue                             # the same write once more: it applies at most once
+        record.add(what=what, outcome=outcome, mark=mark, detail=detail)
+        if outcome == "refused":
+            raise Refused(f"DynamoDB refused the write of edge#route ({detail}); nothing of it was applied")
+        return outcome
+    record.add(what=what, outcome="unresolved", mark=mark)
+    raise Unreadable(f"the write of edge#route ({what}) stays without a known outcome; the record {record.path} holds it: run the same command again")
+
+
+class Operation:
+    """An operation this machine owns: its id, its local record and the coordinator's state it last wrote or read."""
+
+    def __init__(self, record, version, item):
+        self.ident, self.record, self.version, self.item = record.ident, record, version, item
+
+
+def acquire(direction, bound, by, now):
+    """ONE conditional write: edge#route absent, or terminal with the version read. A fresh id, phase claimed, the binding."""
+    version, item = coordinator()
+    if item is not None and item["phase"] not in TERMINAL:
+        raise Busy(f"edge#route is held by operation {item['id']} ({item['phase']}, {item['direction']}); nothing was changed")
+    record = Record(uuid.uuid4().hex)
+    record.add(what="acquire", bound=bound, direction=direction, version=version, by=by)      # the first line binds
+    sets = {"version": version + 1, "id": record.ident, "phase": "claimed", "direction": direction, "handoffs": [], "groups": [],
+            "at": now, "by": by, "bound": bound, "w": uuid.uuid4().hex}
+    if item is None:
+        outcome = settled(record, "acquire", sets, "attribute_not_exists(#pk)", {"#pk": "pk"})
+    else:
+        outcome = settled(record, "acquire", sets, "#phase IN (:t0, :t1, :t2) AND #version = :v", None,
+                          {":v": rec.typed(version), **{f":t{i}": rec.typed(p) for i, p in enumerate(TERMINAL)}})
+    if outcome != "ok":
+        raise Busy("another operation acquired edge#route first; nothing was changed")
+    return Operation(record, version + 1, dict(sets))
+
+
+def resume(ident, bound):
+    """The operation `ident` as this machine left it: its own record bound to the same account, region, table,
+    distribution and machine, and the coordinator's current operation with the same id and machine."""
+    record = Record(ident)
+    if record.bound() is None:
+        raise Busy(f"operation {ident} has no record of its own on this machine; nothing was changed")
+    if record.bound() != bound:
+        raise Busy(f"operation {ident} is bound to another account, region, table, distribution or machine; nothing was changed")
+    version, item = coordinator()
+    if item is None or item["id"] != ident:
+        raise Busy(f"operation {ident} is not edge#route's operation now ({item['id'] if item else 'none'}); nothing was changed")
+    if item["bound"] != bound:
+        raise Busy(f"edge#route's operation {ident} belongs to another machine or binding; it is never taken over here")
+    return Operation(record, version, item)
+
+
+def change(op, phase, now, allowed, **more):
+    """A phase write of `op`, conditioned on its id, the version it read and a phase in `allowed`."""
+    sets = {"version": op.version + 1, "phase": phase, "at": now, "w": uuid.uuid4().hex, **more}
+    outcome = settled(op.record, f"phase {phase}", sets, "#id = :id AND #version = :v AND #phase IN (" + ", ".join(f":p{i}" for i in range(len(allowed))) + ")",
+                      {"#id": "id", "#version": "version", "#phase": "phase"},
+                      {":id": rec.typed(op.ident), ":v": rec.typed(op.version), **{f":p{i}": rec.typed(p) for i, p in enumerate(allowed)}})
+    if outcome != "ok":
+        raise Busy(f"edge#route moved under operation {op.ident} (another write came first); nothing more was changed: read --route-status")
+    op.version, op.item = op.version + 1, dict(op.item, **sets)
+    return op
+
+
+def settled_group(group):
+    """A request group is settled when it is closed: another ETag was read after it, or CloudFront refused every member."""
+    return group.get("closed") is not None or (group.get("members") and all(m.get("outcome") == "refused" for m in group["members"]))
+
+
+def cancel(ident, bound, now):
+    """--cancel: only an operation still claimed, with no handoff and no request group (section 4)."""
+    op = resume(ident, bound)
+    if op.item["phase"] != "claimed" or op.item["handoffs"] or op.item["groups"]:
+        raise Busy(f"operation {ident} is {op.item['phase']} with {len(op.item['handoffs'])} handoff(s) and {len(op.item['groups'])} request group(s): "
+                   "it is finished by its own run, never cancelled")
+    return change(op, "cancelled", now, ("claimed",))
+
+
+def release(ident, bound, now):
+    """--release: only a held path's record, and only when every request group of it is settled (closed)."""
+    op = resume(ident, bound)
+    if op.item["phase"] != "held":
+        raise Busy(f"operation {ident} is {op.item['phase']}, not a held path's: --release does not end it")
+    open_ = [g.get("etag") for g in op.item["groups"] if not settled_group(g)]
+    if open_:
+        raise Busy(f"operation {ident} holds request groups that are not settled (ETag {', '.join(map(str, open_))}): it stays held")
+    return change(op, "released", now, ("held",))
