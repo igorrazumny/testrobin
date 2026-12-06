@@ -638,6 +638,49 @@ def preflight_origin(distribution, check=None, get=None, world=None):
     return token
 
 
+# --- the owner's decisions the return reads (contract section 8, step 4; section 6's witness) ----------------------
+
+def leave_decision(state, leave, gen, epoch):
+    """What the owner made of the leave L (issued at generation `gen` of `epoch`), read from its state alone:
+    "quiet" (seen at a genuinely quiet alb: nothing to move), "latched" (route leaving naming {L, gen + 1, epoch}),
+    "halted" (a definitive halt under ITS leaving: --retry is the way on), "unknown" (under its leaving and halted
+    without a halt: an operation's outcome is unknown, no retry), or "neither" (not read yet). Never inferred."""
+    owner = commands.lifecycle_modules()[1]
+    try:
+        r = owner.route_state(state)
+    except owner.Unreadable:
+        return "neither"
+    leaving, ours = r["leaving"], (leave, gen + 1, epoch)
+    if (r["route"] == "leaving" and isinstance(leaving, dict) and (leaving.get("seq"), leaving.get("gen"), leaving.get("epoch")) == ours):
+        if state.get("phase") == "halted":
+            return "halted" if r["halt"] else "unknown"
+        return "latched"
+    quiet = (state.get("phase") == "awake" and r["route"] == "alb" and r["route_work"] is None and not state.get("goal")
+             and not state.get("open") and not state.get("carried") and leaving is None)
+    if quiet and r["leave_seen"] >= leave and (r["route_gen"], state.get("epoch")) == (gen, epoch):
+        return "quiet"
+    return "neither"
+
+
+def witness_problem(state, leave):
+    """Why the owner's witness of the leave L is not CURRENT (section 6): route leaving, `left` naming L at the route's
+    generation and the owner's epoch, for the bound task, start, definition and address. None when it is; the name's
+    currency (name_current on its name and address) is read apart, by the caller."""
+    owner = commands.lifecycle_modules()[1]
+    try:
+        r = owner.route_state(state)
+    except owner.Unreadable as bad:
+        return f"the owner's route is not of its form ({bad})"
+    left = r["left"]
+    if r["route"] != "leaving" or not left:
+        return f"no witness: the route is {r['route']}"
+    if (left["seq"], left["gen"], left["epoch"]) != (leave, r["route_gen"], state.get("epoch")):
+        return f"the witness names the leave {left['seq']} of generation {left['gen']}, not {leave} of {r['route_gen']}"
+    if tuple(left[k] for k in ("task", "start", "definition", "address")) != tuple(state.get(k) for k in ("task", "start", "definition", "address")):
+        return "the witness names another process than the bound one"
+    return None
+
+
 def release(ident, bound, now):
     """--release: only a held path's record, and only when every request group of it is settled (closed)."""
     op = resume(ident, bound)
