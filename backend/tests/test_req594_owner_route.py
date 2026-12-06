@@ -128,6 +128,27 @@ MALFORMED = {   # 4b, the migration (v .17): an ABSENT member reads as its defau
 }
 
 
+PROOF = {"target": ["live", "18.117.5.1"], "revision": 9, "claim": "c" * 32, "id": "/change/C9", "confirmed": "insync", "version": 20}
+
+
+@pytest.mark.parametrize("stored", ["none", "another address", "not confirmed in sync"])
+def test_v19_no_token_or_witness_is_written_without_the_movers_whole_proof_for_the_bound_address(stored):
+    """v .19: the awake that ends a way up writes a token or the witness only with the name's evidence for the bound
+    address (name_proof's rules); a preparation without it is voided; a CURRENT leave without it stays owed, its work kept."""
+    w = World()
+    name = {"none": None, "another address": dict(PROOF, target=["live", "18.117.5.9"]), "not confirmed in sync": dict(PROOF, confirmed="sent")}[stored]
+    base = dict(owner.route_state(dict(w.state, route="alb", prepared=None)), phase="opening", name=name)
+    work = {"purpose": "prepare", "seq": 3, "gen": 0, "epoch": "e1"}
+    voided = owner.arrive(dict(base, route_work=work), 1000.0)
+    assert voided["route"] == "alb" and voided["prepared"] is None and voided["route_work"] is None and voided["done"][-1]["what"] == "route work voided"
+    assert owner.arrive(dict(base, route_work=work, name=PROOF), 1000.0)["prepared"]["name"] == {"revision": 9, "claim": "c" * 32, "id": "/change/C9"}
+    leaving = dict(base, route="leaving", route_gen=1, leaving={"seq": 4, "gen": 1, "epoch": "e1", "since": 900.0, "retry": 0}, goal={"kind": "leave", "seq": 4, "since": 900.0},
+                   route_work={"purpose": "leave", "seq": 4, "gen": 1, "epoch": "e1"})
+    owed = owner.arrive(leaving, 1000.0)
+    assert owed["left"] is None and owed["route_work"] == leaving["route_work"] and owed["done"][-1]["what"] == "leave owed"
+    assert owner.arrive(dict(leaving, name=PROOF), 1000.0)["left"]["name"] == {"revision": 9, "claim": "c" * 32, "id": "/change/C9"}
+
+
 @pytest.mark.parametrize("what", list(MALFORMED))
 def test_a_route_member_of_another_form_stops_the_step_before_anything_is_written_or_sent(what):
     w = World()

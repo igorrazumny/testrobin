@@ -575,14 +575,20 @@ def evidence_of(w):
     return {key: w.state["name"][key] for key in ("revision", "claim", "id")}
 
 
+@pytest.mark.parametrize("since", ["activation", "a return"])
 @pytest.mark.parametrize("at", ["proving", "opening"])
-def test_v19_a_leave_over_an_alb_way_up_completes_only_after_the_name_is_published_for_the_bound_process(at):
+def test_v19_a_leave_over_an_alb_way_up_completes_only_after_the_name_is_published_for_the_bound_process(at, since):
     w = activated(World())
+    if since == "a return":                              # the owner keeps the name's proof for the OLD address from that return's leave
+        w = World()
+        return_to_alb(w, 1, 2)
+        assert w.state["name"]["target"] == ["live", "18.117.5.1"]
     w.replace()                                          # task 2: proved through the public name; the origin name stays on task 1
     owner.step(w)
     if at == "opening":
         owner.step(w)
     assert phase(w) == at and w.name == ("live", "18.117.5.1")
+    calls = len(w.calls)
     leave(w, 5)
     run(w)
     left = w.state["left"]
@@ -590,8 +596,8 @@ def test_v19_a_leave_over_an_alb_way_up_completes_only_after_the_name_is_publish
     assert w.name == ("live", w.task["address"]) and w.state["name"]["target"] == ["live", w.task["address"]]
     assert (left["seq"], left["task"], left["address"]) == (5, w.task["arn"], w.task["address"]) and left["name"] == evidence_of(w)
     assert [d["what"] for d in w.state["done"]].count("leave owed") == 1    # the alb way up's own end completed no leave
-    gates = [c for c in w.calls if c[0] == "gate"]       # I3: the alb way up's open is confirmed first; the leave's own open is a higher number after the publish
-    assert w.calls == [gates[0], ("mover", ("live", w.task["address"]), False), gates[1]] and gates[0][1] == gates[1][1] == "open" and gates[0][2] < gates[1][2]
+    gates = [c for c in w.calls[calls:] if c[0] == "gate"]       # I3: the alb way up's open is confirmed first; the leave's own open is a higher number after the publish
+    assert w.calls[calls:] == [gates[0], ("mover", ("live", w.task["address"]), False), gates[1]] and gates[0][1] == gates[1][1] == "open" and gates[0][2] < gates[1][2]
 
 
 @pytest.mark.parametrize("at", ["proving", "opening"])
