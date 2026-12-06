@@ -14,7 +14,9 @@ check, the name) ends the run PENDING with both ways on named; the compensating 
 not the direct's: the route left prepared, or the token is of another direct, generation or epoch (section 7, step 4).
 """
 import importlib.util
+import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -185,6 +187,142 @@ def compensate(run, op, distribution, why):
     return 1
 
 
+# --- the held paths: setup-edge.sh's build, --without-wake and --back, and edge-check's (contract section 2) ---------
+
+def selector(path):
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,30}", path or ""):
+        raise Refused(f"{path!r} is no held path's name; nothing was changed")
+    return route.STATE / f"hold-{path}.id"
+
+
+def hold(path, bound, by, now):
+    """--hold <path>: this path's unfinished held record, named by its selector, or a fresh one (acquired, phase held).
+    Another operation holding edge#route refuses: it is never adopted. Returns the id."""
+    sel = selector(path)
+    try:
+        ident = sel.read_text().strip()
+    except FileNotFoundError:
+        ident = None
+    if ident:
+        _, item = route.coordinator()
+        if item is not None and item["id"] == ident and item["phase"] == "held":
+            route.resume(ident, bound)                     # this machine's and this binding's, or refused
+            return ident
+    op = route.acquire(f"held: {path}", bound, by, now)
+    route.change(op, "held", now, ("claimed",))
+    part = sel.with_name(f"{sel.name}.{os.getpid()}.part")
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, op.ident.encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(part, sel)                                  # the selector names the new record atomically, and durably
+    folder = os.open(route.STATE, os.O_RDONLY)
+    try:
+        os.fsync(folder)
+    finally:
+        os.close(folder)
+    return op.ident
+
+
+def held_update(ident, distribution, etag, path, bound, now):
+    """--held-update: a held path's update of the distribution as an attempt of its record (section 2; design v3).
+    Its open group is settled first: another ETag closes it; the configuration it asked, at the same ETag, waits; its
+    source at the same ETag sends its STORED request again ("replayed", never the file given now). Otherwise the file's
+    configuration is stored and sent once, against the ETag it was checked at. ("accepted" | "replayed" | "pending" |
+    "refused" | "unknown", detail)."""
+    op = route.resume(ident, bound)
+    if op.item["phase"] != "held" or distribution != bound["distribution"]:
+        raise Refused(f"operation {ident} is not a held path's of the distribution {distribution}; nothing was sent")
+    try:
+        config = json.loads(Path(path).read_text())
+    except (OSError, ValueError):
+        raise Refused(f"{path} does not read as a configuration; nothing was sent") from None
+    status, current, live = edge_check.read(distribution)
+    for group in route.groups_of(op.item.get("groups")):
+        if route.settled_group(group):
+            continue
+        if current != group["etag"]:
+            route.note_group(op, {"kind": "closed", "etag": group["etag"], "why": f"another ETag read: {current}", "at": now}, now)
+            continue
+        first, fingerprint = group["members"][0], shapes.fingerprint(live)
+        if fingerprint == first["target"]:
+            return "pending", f"what its group asked is there at ETag {current} while a request of it is unresolved: it waits"
+        if fingerprint != first["source"]:
+            raise Refused(f"the distribution at ETag {current} is neither its open group's source nor what that group asked; nothing is sent")
+        n = max(m["n"] for m in group["members"]) + 1
+        outcome, detail = route.attempt(op, distribution, current, n, first["source"], first["target"], first["artifact"], first["digest"], now)
+        return ("replayed" if outcome == "accepted" else outcome), detail
+    if current != etag:
+        return "refused", f"the distribution's ETag is {current}, not {etag}, at which its configuration was checked"
+    n = 1 + sum(len(g["members"]) for g in route.groups_of(op.item.get("groups")) if g["etag"] == etag)
+    stored, digest = route.store(op, etag, n, config)
+    return route.attempt(op, distribution, etag, n, shapes.fingerprint(live), shapes.fingerprint(config), stored, digest, now)
+
+
+def release_held(ident, bound, now):
+    """--release: a held path's record only; its open groups closed first where the distribution reads another ETag;
+    refused while any stays open (section 2)."""
+    op = route.resume(ident, bound)
+    if op.item["phase"] == "held":
+        _, current, _ = edge_check.read(bound["distribution"])
+        for group in route.groups_of(op.item.get("groups")):
+            if not route.settled_group(group) and current != group["etag"]:
+                route.note_group(op, {"kind": "closed", "etag": group["etag"], "why": f"another ETag read: {current}", "at": now}, now)
+    return route.release(ident, bound, now)
+
+
+def back_guard(distribution):
+    """The legacy DNS --back (section 2): with an active owner only when the owner is quiet at alb and the distribution
+    reads the alb shape, Deployed; without an active owner its own checks apply. Why not, or None."""
+    state, r = read_owner()
+    if state is None:
+        return None
+    shape, status, _ = edge(distribution)
+    if x.quiet_alb(state, r) and (shape, status) == ("alb", "Deployed"):
+        return None
+    return (f"the owner is active ({said(state, r)}) and the distribution reads the {shape} shape, {status}: the legacy --back runs only "
+            "with the owner quiet at alb and the alb shape Deployed; make setup-edge ARGS=--to-alb")
+
+
+def held(form, run):
+    """The held paths' forms, under the shell's own edge lock on fd 9. Only --release may also be asked on its own (make
+    setup-edge ARGS="--release <id>", after a held path stopped before its release): it then takes the lock itself."""
+    command, own = form["command"], None
+    try:
+        route.held_lock(9)
+    except Busy:
+        if command != "release":
+            raise
+        own = route.take_lock()
+    try:
+        return held_form(form, run, command)
+    finally:
+        if own is not None:
+            os.close(own)
+
+
+def held_form(form, run, command):
+    bound = route.binding()
+    if command == "hold":
+        print(hold(form["path"], bound, run.by, run.clock()), flush=True)
+        return 0
+    if command == "held-update":
+        outcome, detail = held_update(form["id"], form["distribution"], form["etag"], form["file"], bound, run.clock())
+        print(outcome, flush=True)
+        run.out(f"{outcome}: {detail}")
+        return 0 if outcome == "accepted" else 2
+    if command == "release":
+        release_held(form["id"], bound, run.clock())
+        run.out(f"released: operation {form['id']}")
+        return 0
+    why = back_guard(bound["distribution"])
+    if why:
+        raise Refused(why)
+    return 0
+
+
 # --- the command line ----------------------------------------------------------------------------------------------
 
 def caller():
@@ -214,6 +352,11 @@ def parse(argv):
             return {"command": "retry", "id": rest[2]}
         if len(rest) == 4 and rest[0] == "--without-owner" and rest[2] == "--approved" and rest[3].strip():
             return {"command": "without-owner", "id": rest[1], "approved": rest[3].strip()}
+    held = {"--hold": ("hold", ["path"]), "--held-update": ("held-update", ["id", "distribution", "etag", "file"]),
+            "--release": ("release", ["id"]), "--back-guard": ("back-guard", []), "--shape-of": ("shape-of", ["file"])}
+    if a[:1] and a[0] in held and len(rest) == len(held[a[0]][1]):
+        command, names = held[a[0]]
+        return dict(zip(names, rest), command=command)
     raise ValueError("unknown arguments")
 
 
@@ -225,6 +368,19 @@ def main(argv, run=None):
         return 1
     if form["command"] == "status":
         return route.route_status()
+    if form["command"] == "shape-of":                         # read only: the shape of a configuration file
+        try:
+            print(shapes.classify(json.loads(Path(form["file"]).read_text())))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            print("other")
+        return 0
+    if form["command"] in ("hold", "held-update", "release", "back-guard"):    # setup-edge.sh's helpers: under ITS lock
+        say = run.out if run else (lambda text: print(text, file=sys.stderr, flush=True))
+        try:
+            return held(form, run or Run(caller(), out=say))
+        except stops() as bad:
+            say(f"{'UNREADABLE' if isinstance(bad, Unreadable) else 'REFUSED'}: {bad}")
+            return 1
     out = run.out if run else route.say
     try:
         fd = route.take_lock()                                 # before any record is read
