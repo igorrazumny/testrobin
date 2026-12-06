@@ -210,19 +210,18 @@ def hold(path, bound, by, now):
             return ident
     op = route.acquire(f"held: {path}", bound, by, now)
     route.change(op, "held", now, ("claimed",))
+    route.durable_folder(route.STATE)
     part = sel.with_name(f"{sel.name}.{os.getpid()}.part")
     fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, op.ident.encode())
+        view = memoryview(op.ident.encode())
+        while view:                                        # a short write goes on
+            view = view[os.write(fd, view):]
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(part, sel)                                  # the selector names the new record atomically, and durably
-    folder = os.open(route.STATE, os.O_RDONLY)
-    try:
-        os.fsync(folder)
-    finally:
-        os.close(folder)
+    route._fsync_folder(route.STATE)
     return op.ident
 
 
@@ -251,12 +250,11 @@ def held_update(ident, distribution, etag, path, bound, now):
             return "pending", f"what its group asked is there at ETag {current} while a request of it is unresolved: it waits"
         if fingerprint != first["source"]:
             raise Refused(f"the distribution at ETag {current} is neither its open group's source nor what that group asked; nothing is sent")
-        n = max(m["n"] for m in group["members"]) + 1
-        outcome, detail = route.attempt(op, distribution, current, n, first["source"], first["target"], first["artifact"], first["digest"], now)
+        outcome, detail = route.attempt(op, distribution, current, route.next_member(op, current), first["source"], first["target"], first["artifact"], first["digest"], now)
         return ("replayed" if outcome == "accepted" else outcome), detail
     if current != etag:
         return "refused", f"the distribution's ETag is {current}, not {etag}, at which its configuration was checked"
-    n = 1 + sum(len(g["members"]) for g in route.groups_of(op.item.get("groups")) if g["etag"] == etag)
+    n = route.next_member(op, etag)                         # above every member and every artifact a crash left (v .5)
     stored, digest = route.store(op, etag, n, config)
     return route.attempt(op, distribution, etag, n, shapes.fingerprint(live), shapes.fingerprint(config), stored, digest, now)
 

@@ -5,6 +5,7 @@ a new attempt (the next sequence, the same coordinator version) only after a def
 REAL owner_world.wanted_of reads what a handoff wrote. TC-REQ-594-93."""
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -123,6 +124,107 @@ def test_a_resumed_payload_is_settled_by_its_frozen_attempt_with_the_same_receip
     assert route.handoff(again, None, None, None, None, None, ("origin",), logical=pending[0]) == 1
     assert item(table)["handoffs"][0]["receipt"] == pending[0]["receipt"] and route.pending_handoffs(again) == []
     assert len(table.transactions) == route.TRIES + 1 and all(tx == table.transactions[0] for tx in table.transactions)   # never rebuilt
+
+
+def versions(t):
+    return [tx[2]["Update"]["ExpressionAttributeValues"][":v"]["N"] for tx in t.transactions]
+
+
+def test_a_payload_fenced_at_its_old_version_is_recorded_and_never_sent_at_the_new_one(table):
+    """v .5: every attempt unknown at version v, then a later write moves the coordinator (as --without-owner's
+    phase writes do): the payload is fenced, recorded, never rebased; the stage issues a FRESH logical handoff."""
+    op = at_origin(table)
+    table.tx_script = ["lost"] * route.TRIES
+    with pytest.raises(route.Unreadable, match="without a known outcome"):
+        route.handoff(op, "leave", "e1", 0, 1002.0, "igor", ("origin",))
+    frozen, (old,) = str(op.version), route.pending_handoffs(op)
+    moved = route.change(route.resume(op.ident, BOUND), "alb", 1003.0, ("origin",))
+    with pytest.raises(route.Fenced, match="is fenced"):
+        route.handoff(moved, None, None, None, None, None, ("alb",), logical=old)
+    assert versions(table) == [frozen] * route.TRIES and route.pending_handoffs(moved) == []
+    assert [line["what"] for line in moved.record.lines() if line.get("receipt") == old["receipt"]][-1] == "handoff fenced"
+    assert route.handoff(moved, "leave", "e1", 0, 1004.0, "igor", ("alb",)) == 1            # a fresh payload, at the version now
+    assert versions(table) == [frozen] * route.TRIES + [str(moved.version - 1)] and item(table)["handoffs"][0]["receipt"] != old["receipt"]
+
+
+def test_a_payload_whose_transaction_file_has_no_attempt_line_is_void_and_its_name_is_never_used_again(table, monkeypatch):
+    op = at_origin(table)
+    real = route.publish
+
+    def stopped(path, data):
+        real(path, data)
+        raise OSError("stopped after the file, before its line")
+    monkeypatch.setattr(route, "publish", stopped)
+    with pytest.raises(OSError, match="before its line"):
+        route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    monkeypatch.setattr(route, "publish", real)
+    (orphan,) = (route.STATE / op.ident).glob("handoff-*.json")
+    kept, again = orphan.read_bytes(), route.resume(op.ident, BOUND)
+    with pytest.raises(route.Fenced, match="is void"):
+        route.handoff(again, None, None, None, None, None, ("origin",), logical=route.pending_handoffs(again)[0])
+    assert table.transactions == [] and route.pending_handoffs(again) == []
+    assert route.handoff(again, "direct", "e1", 0, 1003.0, "igor", ("origin",)) == 1           # its own receipt and its own file
+    assert orphan.read_bytes() == kept and len(list((route.STATE / op.ident).glob("handoff-*.json"))) == 2
+
+
+def test_a_resumed_payload_after_another_operators_write_makes_its_next_attempt_at_the_same_version(table, monkeypatch):
+    op = at_origin(table)
+    version, real, made = str(op.version), route.publish, []
+
+    def other(t):
+        t.items["intent#live"] = {"pk": {"S": "intent#live"}, "seq": {"N": "5"}, "op": route.rec.typed({"kind": "wake", "seq": 5, "at": 999.0, "by": "x", "id": "d" * 32})}
+
+    def second_stops(path, data):
+        made.append(real(path, data))
+        if len(made) == 2:
+            raise OSError("stopped after the second attempt's file")
+        return made[-1]
+    table.other, table.tx_script = other, ["intervene"]
+    monkeypatch.setattr(route, "publish", second_stops)
+    with pytest.raises(OSError, match="second attempt"):
+        route.handoff(op, "leave", "e1", 0, 1002.0, "igor", ("origin",))
+    monkeypatch.setattr(route, "publish", real)
+    again = route.resume(op.ident, BOUND)
+    assert route.handoff(again, None, None, None, None, None, ("origin",), logical=route.pending_handoffs(again)[0]) == 6
+    assert versions(table) == [version, version] and made[1].exists()                  # the orphan of the second attempt stays
+    delivered = [line["path"] for line in again.record.lines() if line["what"] == "handoff attempt"][-1]
+    assert delivered.endswith("-2.json") and len(list((route.STATE / op.ident).glob("handoff-*.json"))) == 3
+
+
+def test_the_frozen_transaction_and_its_folder_are_durable_before_its_send(table, monkeypatch):
+    op, synced, real_fsync, real_sent = at_origin(table), set(), os.fsync, route.sent
+
+    def fsync(fd):
+        st = os.fstat(fd)
+        real_fsync(fd)
+        synced.add((st.st_dev, st.st_ino))
+
+    def sent(path):
+        for st in (Path(path).stat(), Path(path).parent.stat()):
+            assert (st.st_dev, st.st_ino) in synced, f"{path} or its folder was sent before it was durable"
+        return real_sent(path)
+    monkeypatch.setattr(route.os, "fsync", fsync)
+    monkeypatch.setattr(route, "sent", sent)
+    assert route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",)) == 1
+
+
+def test_a_folder_sync_that_fails_stops_before_the_attempt_and_the_rerun_syncs_it_again(table, monkeypatch):
+    op = at_origin(table)
+    folder, real, synced = route.STATE / op.ident, route._fsync_folder, []
+
+    def failing(path):
+        if Path(path) == folder:
+            raise OSError("the folder's sync failed")
+        return real(path)
+    monkeypatch.setattr(route, "_fsync_folder", failing)
+    with pytest.raises(OSError, match="sync failed"):
+        route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    assert table.transactions == [] and not [line for line in op.record.lines() if line["what"] == "handoff attempt"]
+    monkeypatch.setattr(route, "_fsync_folder", lambda path: synced.append(Path(path)) or real(path))
+    again = route.resume(op.ident, BOUND)
+    with pytest.raises(route.Fenced, match="is void"):
+        route.handoff(again, None, None, None, None, None, ("origin",), logical=route.pending_handoffs(again)[0])
+    assert route.handoff(again, "direct", "e1", 0, 1003.0, "igor", ("origin",)) == 1 and folder in synced
 
 
 def test_a_receipt_of_another_intent_under_the_same_id_is_never_a_delivery(table):

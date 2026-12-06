@@ -251,6 +251,39 @@ def test_a_coordinator_or_a_record_of_another_form_is_unreadable_never_a_default
         route.resume(op.ident, BOUND)
 
 
+class ShortWrites:
+    """The os module as edge_route uses it, with every write cut to 5 bytes."""
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def write(self, fd, data):
+        return os.write(fd, bytes(data[:5]))
+
+
+def test_a_short_write_goes_on_until_the_file_is_whole_and_an_existing_name_is_never_written_over(table, monkeypatch):
+    """v .5: a NEW file whole and 0600; a name in use refuses; the record's line whole too."""
+    monkeypatch.setattr(route, "os", ShortWrites())
+    path = route.publish(route.STATE / "op" / "E1-1.json", b'{"a": "0123456789"}')
+    assert path.read_bytes() == b'{"a": "0123456789"}' and oct(os.stat(path).st_mode & 0o777) == "0o600"
+    with pytest.raises(FileExistsError):
+        route.publish(path, b"{}")
+    record = route.Record("a" * 32)
+    record.add(what="x", text="0123456789" * 3)
+    assert path.read_bytes() == b'{"a": "0123456789"}' and record.lines()[0]["text"] == "0123456789" * 3
+    assert route.next_number(path.parent, "E1", [3]) == 4 and route.next_number(path.parent, "E1") == 2 and route.next_number(path.parent, "E7") == 1
+
+
+def test_a_records_name_and_its_folders_are_synced_again_in_a_new_process_even_when_they_exist(table, monkeypatch):
+    record = route.Record("b" * 32)
+    record.add(what="first")
+    synced, real = [], route._fsync_folder
+    monkeypatch.setattr(route, "_fsync_folder", lambda path: synced.append(Path(path)) or real(path))
+    monkeypatch.setattr(route, "_durable", set())                # a new process: nothing made durable yet
+    record.add(what="second")
+    assert synced.count(route.STATE) == 2 and route.STATE.parent in synced       # the folder, then the record's name in it
+
+
 def test_the_stand_in_evaluates_the_grammar_the_tool_uses():
     names, values = {"#a": "a", "#b": "b"}, {":x": {"S": "x"}, ":y": {"S": "y"}, ":n": {"N": "1"}}
     item = {"a": {"S": "x"}, "b": {"N": "1"}}

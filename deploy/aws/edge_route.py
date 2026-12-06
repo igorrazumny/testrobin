@@ -1,7 +1,8 @@
 """REQ-594 step 6 part 5: the edge tool. make setup-edge ARGS="--to-origin | --to-alb [--retry] | --to-alb --without-owner <id>
 --approved "<reference>" | --cancel <id> | --route-status", and for setup-edge.sh's and edge-check's own paths --hold,
---held-update and --release. Its contract: the step 6 edge route design (v .4); its code
-design v3 (design v2 with the v3 amendments, agreed on 2026-12-06).
+--held-update and --release. Its contract: the step 6 edge route design (v .5); its code
+design v3 (design v2 with the v3 amendments, agreed on 2026-12-06) and the fix design
+(agreed 2026-12-06T18:28:38Z).
 
 The commands themselves (--to-origin, --to-alb, --retry, --without-owner, --cancel) are deploy/aws/edge_commands.py;
 this module holds the pieces they use. The record:
@@ -17,6 +18,10 @@ this module holds the pieces they use. The record:
   refusal after a lost answer settles nothing by itself.
 - The local record ~/.testrobin/edge_routes/<id>.jsonl (0600 in a 0700 folder): its first line binds the account,
   region, table, distribution and machine; one fsynced line goes before every action and one after its outcome.
+- What a send rests on is durable before it is recorded and sent (v .5): a frozen transaction and a request artifact
+  are NEW files (publish: whole, fsynced with their folder), under a name never used before (next_number), so a file a
+  crash left without its line is never written over and never taken for another; a folder's sync is done again in each
+  process, whatever exists already.
 Standard library only; every AWS call goes through origin.py's aws_ entry, which the tests replace.
 """
 import fcntl
@@ -61,8 +66,68 @@ class Busy(Exception):
     """Another executor, another machine or another operation holds what this one needs; nothing was changed."""
 
 
+class Fenced(Exception):
+    """A resumed handoff that was never delivered and is fenced or void (contract section 3, v .5): recorded, and never
+    sent again; a stage that still needs its intent issues a fresh one."""
+
+
 def say(text):
     print(text, flush=True)
+
+
+# --- durable files (contract section 3, v .5) -----------------------------------------------------------------------
+
+_durable = set()                                 # the folders (and record files) this process has made durable
+
+
+def _fsync_folder(folder):
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def durable_folder(folder):
+    """`folder` (0700) with its name durable: it and each folder above it up to the state's root's parent are fsynced
+    once in this process, also when they existed already (an earlier run may have stopped before its sync)."""
+    folder = Path(folder)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    top = STATE.parent.parent
+    for each in [folder] + [p for p in folder.parents if p == top or top in p.parents]:
+        if each not in _durable:
+            _fsync_folder(each)
+            _durable.add(each)
+    return folder
+
+
+def publish(path, data):
+    """A NEW file, whole and durable before anything rests on it: created 0600 and never over an existing name
+    (FileExistsError), every byte written (a short write goes on), the file fsynced, then its folder."""
+    path = Path(path)
+    durable_folder(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_folder(path.parent)                   # its name, every time
+    return path
+
+
+def next_number(folder, stem, taken=(), first=1):
+    """The number of a new file <stem>-<n>.json in `folder`: above every n in `taken` and every such file there, so no
+    name is ever used twice, a file a crash left behind included."""
+    pattern = re.compile(re.escape(stem) + r"-(\d+)\.json")
+    try:
+        names = os.listdir(folder)
+    except FileNotFoundError:
+        names = []
+    used = [int(m.group(1)) for m in map(pattern.fullmatch, names) if m] + [n for n in taken if _whole(n)]
+    return max(used) + 1 if used else first
 
 
 # --- one executor at a time --------------------------------------------------------------------------------------
@@ -73,7 +138,7 @@ def lock_path():
 
 def take_lock():
     """The executor's lock: its file descriptor, kept open (and so locked) until this process ends."""
-    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    durable_folder(STATE)
     fd = os.open(lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -147,20 +212,18 @@ class Record:
         return lines
 
     def add(self, **line):
-        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
-        new = not self.path.exists()
+        durable_folder(STATE)
         fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps(dict(line, written=time.time()), sort_keys=True) + "\n").encode())
+            view = memoryview((json.dumps(dict(line, written=time.time()), sort_keys=True) + "\n").encode())
+            while view:                          # a short write goes on
+                view = view[os.write(fd, view):]
             os.fsync(fd)
         finally:
             os.close(fd)
-        if new:                                  # the file's name is durable too
-            folder = os.open(STATE, os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
+        if self.path not in _durable:            # the file's name too, once in this process, whatever exists already
+            _fsync_folder(STATE)
+            _durable.add(self.path)
 
     def bound(self):
         first = (self.lines() or [{}])[0]
@@ -387,56 +450,106 @@ def intent_of(logical):
 
 
 def pending_handoffs(op):
-    """The logical payloads of op's record that the coordinator does not hold and that are not said fenced, in order."""
+    """The logical payloads of op's record that the coordinator does not hold and that are not resolved as fenced or
+    void, in order (contract section 3, v .5)."""
     held = {h.get("receipt") for h in op.item.get("handoffs") or [] if isinstance(h, dict)}
     lines = op.record.lines()
-    fenced = {line.get("receipt") for line in lines if line.get("what") == "handoff fenced"}
+    ended = {line.get("receipt") for line in lines if line.get("what") in ("handoff fenced", "handoff void")}
     return [line["logical"] for line in lines if line.get("what") == "handoff" and isinstance(line.get("logical"), dict)
-            and line["logical"].get("receipt") not in held and line["logical"].get("receipt") not in fenced]
+            and line["logical"].get("receipt") not in held | ended]
+
+
+def attempts_of(lines, receipt):
+    """The recorded attempts (frozen transactions) of the handoff `receipt`, in order."""
+    return [line for line in lines if line.get("what") == "handoff attempt" and line.get("receipt") == receipt]
+
+
+def unapplied(outcome, detail):
+    """An attempt cancelled by a condition that was not the coordinator's (another operator's write on intent#live, a
+    conflict): definitively unapplied, the coordinator still at its version; the next attempt reads the sequence again."""
+    return outcome == "cancelled" and isinstance(detail, list) and len(detail) == 3 and detail[2] != "ConditionalCheckFailed"
+
+
+def resolve(op, logical):
+    """A resumed handoff of op's record, resolved before anything is sent (contract section 3, v .5), against the
+    version its attempts were frozen at, never the record's current one, and the coordinator's history:
+    ("delivered", seq) on positive evidence (its receipt, or its payload in the history); ("live", attempt) while the
+    coordinator still reads the version of its last attempt: that attempt is sent again exactly as frozen, or, after a
+    cancellation that was not the coordinator's, the next attempt of the same payload at that version (attempt None);
+    ("fenced", None) when the coordinator is past every attempt's version without it; ("void", None) when it never had a
+    recorded attempt (a transaction file without its line is void with it, and its name is never used again). Fenced
+    and void are recorded: that payload is never sent again."""
+    receipt, lines = logical["receipt"], op.record.lines()
+    tried = attempts_of(lines, receipt)
+    seq = receipt_of(intent_of(logical))
+    version, item = coordinator()
+    if item is None or item["id"] != op.ident:
+        raise Busy(f"edge#route is not operation {op.ident}'s now ({item['id'] if item else 'none'}); nothing was sent")
+    op.version, op.item = version, item
+    if seq is None:
+        held = [h for h in item["handoffs"] if isinstance(h, dict) and h.get("receipt") == receipt]
+        seq = held[0].get("seq") if held else None
+    if seq is not None:
+        op.record.add(what="handoff delivered", receipt=receipt, seq=seq, settled_by="its receipt or the coordinator's history")
+        return "delivered", seq
+    if not tried:
+        op.record.add(what="handoff void", receipt=receipt, kind=logical["kind"], version=version)
+        return "void", None
+    frozen_at = [line.get("v") for line in tried]
+    if not all(_whole(v) for v in frozen_at):
+        raise Unreadable(f"the attempts of the {logical['kind']} handoff {receipt} do not name their versions; nothing was sent")
+    if version > max(frozen_at):
+        op.record.add(what="handoff fenced", receipt=receipt, kind=logical["kind"], version=version, frozen_at=max(frozen_at))
+        return "fenced", None
+    if version != tried[-1]["v"]:
+        raise Unreadable(f"edge#route reads the version {version}, not the {tried[-1]['v']} the {logical['kind']} handoff was frozen at; nothing was sent")
+    at = max(i for i, line in enumerate(lines) if line.get("what") == "handoff attempt" and line.get("receipt") == receipt)
+    outcomes = [line for line in lines[at + 1:] if line.get("what") == "handoff outcome" and line.get("receipt") == receipt]
+    if outcomes and unapplied(outcomes[-1].get("outcome"), outcomes[-1].get("detail")):
+        return "live", None
+    return "live", tried[-1]
 
 
 def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5, logical=None):
-    """One route intent delivered to the owner, fenced in its own transaction (contract section 3, v .4): intent#live, its
+    """One route intent delivered to the owner, fenced in its own transaction (contract section 3, v .5): intent#live, its
     receipt, and edge#route's Update conditioned on this id, the version read and a phase in `phases`, appending the
     logical payload with the delivering attempt's sequence. Returns the delivered sequence.
-    The logical payload is in the record before the first send; each attempt's whole transaction is frozen there before
-    its send. Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion.
-    `logical`, a payload already in the record (a resumed handoff), is sent as it is, with its receipt: its positive
-    evidence first; then its last attempt again EXACTLY as frozen while the coordinator still reads the version that
-    attempt was conditioned on; only then new attempts of the same payload."""
-    resumed = logical is not None
-    if not resumed:
+    A FRESH payload is in the record before its first send. Each attempt's whole transaction is a NEW durable file
+    (publish), recorded before its send and never rebuilt; every attempt of one payload is conditioned on ONE version.
+    Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion.
+    `logical`, a payload already in the record (a resumed handoff), is resolved first (resolve): delivered returns its
+    sequence; fenced or void raise Fenced; live sends its frozen attempt again EXACTLY, or the next attempt of the same
+    payload at that same version."""
+    if logical is None:
         now = round(float(now), 3)              # as typed() stores it: the receipt is compared field by field
         logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,
                    **({"token": token, "for": token["seq"]} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
         op.record.add(what="handoff", logical=logical)
-    kind, intent = logical["kind"], intent_of(logical)
-    folder = STATE / op.ident
-    folder.mkdir(mode=0o700, exist_ok=True)
-    tried = [line for line in op.record.lines() if line.get("what") == "handoff attempt" and line.get("receipt") == logical["receipt"]]
-    lost = resumed and bool(tried)              # an earlier attempt's outcome is not known here: a refusal settles nothing
+        frozen, lost = None, False
+    else:
+        state, frozen = resolve(op, logical)
+        if state == "delivered":
+            return frozen
+        if state != "live":
+            raise Fenced(f"the {logical['kind']} handoff {logical['receipt']} was never delivered and is {state}: it is never sent again")
+        lost = True                              # an earlier attempt's outcome is not known here: a refusal settles nothing
+    receipt, kind, intent = logical["receipt"], logical["kind"], intent_of(logical)
+    v, folder = op.version, STATE / op.ident
 
     def delivered():
         seq = receipt_of(intent)
         if seq is None:
             _, item = coordinator()
-            done = [h for h in (item or {}).get("handoffs") or [] if isinstance(h, dict) and h.get("receipt") == logical["receipt"]]
+            done = [h for h in (item or {}).get("handoffs") or [] if isinstance(h, dict) and h.get("receipt") == receipt]
             seq = done[0].get("seq") if done and item.get("id") == op.ident else None
         return seq
 
-    if resumed:
-        given = delivered()
-        if given is not None:
-            op.version, op.item = coordinator()
-            op.record.add(what="handoff delivered", receipt=logical["receipt"], seq=given, settled_by="its receipt or the coordinator's history")
-            return given
-    frozen = tried[-1] if resumed and tried and tried[-1].get("v") == op.version else None
-    for n in range(len(tried), len(tried) + attempts):
+    for _ in range(attempts):
         if frozen is not None:                   # unresolved at its own version: the SAME request again, never rebuilt
             path, seq = Path(frozen["path"]), frozen["seq"] - 1
             mark = json.loads(path.read_text())[-1]["Update"]["ExpressionAttributeValues"][":w"]["S"]
             frozen = None
-            op.record.add(what="handoff attempt again", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
+            op.record.add(what="handoff attempt again", receipt=receipt, seq=seq + 1, v=v, path=str(path))
         else:
             live = _item(commands.LIVE_ITEM) or {}
             seq = live.get("seq", 0) if "seq" in live else 0
@@ -447,36 +560,37 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
                                        "UpdateExpression": "SET #version = :v1, #w = :w, #handoffs = list_append(#handoffs, :h)",
                                        "ConditionExpression": "#id = :id AND #version = :v AND #phase IN (" + ", ".join(f":p{i}" for i in range(len(phases))) + ")",
                                        "ExpressionAttributeNames": {"#version": "version", "#w": "w", "#handoffs": "handoffs", "#id": "id", "#phase": "phase"},
-                                       "ExpressionAttributeValues": {":v1": rec.typed(op.version + 1), ":w": rec.typed(mark), ":v": rec.typed(op.version),
+                                       "ExpressionAttributeValues": {":v1": rec.typed(v + 1), ":w": rec.typed(mark), ":v": rec.typed(v),
                                                                      ":id": rec.typed(op.ident), ":h": rec.typed([dict(logical, seq=seq + 1)]),
                                                                      **{f":p{i}": rec.typed(p) for i, p in enumerate(phases)}}}}
             items = commands.transaction(intent, seq, None, live=True) + [coordination]
-            path = folder / f"handoff-{logical['receipt']}-{n}.json"
-            path.write_text(json.dumps(items))
-            os.chmod(path, 0o600)
-            op.record.add(what="handoff attempt", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
+            taken = [int(m.group(1)) for line in attempts_of(op.record.lines(), receipt) if (m := re.search(r"-(\d+)\.json$", str(line.get("path"))))]
+            path = publish(folder / f"handoff-{receipt}-{next_number(folder, f'handoff-{receipt}', taken, first=0)}.json", json.dumps(items).encode())
+            op.record.add(what="handoff attempt", receipt=receipt, seq=seq + 1, v=v, path=str(path))
         for resend in range(TRIES):
             outcome, detail = sent(path)
-            op.record.add(what="handoff outcome", receipt=logical["receipt"], seq=seq + 1, outcome=outcome, detail=detail)
+            op.record.add(what="handoff outcome", receipt=receipt, seq=seq + 1, outcome=outcome, detail=detail)
             if outcome == "committed":
-                op.version, op.item = op.version + 1, dict(op.item, handoffs=list(op.item.get("handoffs") or []) + [dict(logical, seq=seq + 1)], w=mark)
+                op.version, op.item = v + 1, dict(op.item, handoffs=list(op.item.get("handoffs") or []) + [dict(logical, seq=seq + 1)], w=mark)
                 return seq + 1
             given = delivered() if (lost or outcome != "refused") else None
             if given is not None:                # positive evidence, whatever this attempt answered
                 op.version, op.item = coordinator()
-                op.record.add(what="handoff delivered", receipt=logical["receipt"], seq=given, settled_by="its receipt or the coordinator's history")
+                op.record.add(what="handoff delivered", receipt=receipt, seq=given, settled_by="its receipt or the coordinator's history")
                 return given
             if outcome == "refused":
                 if lost:
                     raise Unreadable(f"the handoff {kind} stays unresolved (a refusal after a lost answer settles nothing): run the same command again")
                 raise Refused(f"DynamoDB refused the handoff {kind} ({detail}); nothing of it was applied")
             if outcome == "cancelled":
-                if detail[2] == "ConditionalCheckFailed":
+                if not unapplied(outcome, detail):
+                    op.record.add(what="handoff fenced", receipt=receipt, kind=kind, frozen_at=v)
                     raise Busy(f"edge#route moved under operation {op.ident} before the handoff {kind} was applied (fenced); read --route-status")
                 break                            # this attempt applied nothing: a new attempt reads the sequence again
             lost = True                          # unknown: the SAME frozen transaction again; it applies at most once
             version, item = coordinator()
-            if item is not None and version > op.version and not any(isinstance(h, dict) and h.get("receipt") == logical["receipt"] for h in item.get("handoffs") or []):
+            if item is not None and version > v and not any(isinstance(h, dict) and h.get("receipt") == receipt for h in item.get("handoffs") or []):
+                op.record.add(what="handoff fenced", receipt=receipt, kind=kind, version=version, frozen_at=v)
                 raise Busy(f"edge#route moved past this attempt's version without the handoff {kind} (fenced); read --route-status")
         else:
             raise Unreadable(f"the handoff {kind} stays without a known outcome; the record {op.record.path} holds it: run the same command again")
@@ -497,23 +611,18 @@ def note_group(op, entry, now):
 
 
 def store(op, etag, n, config):
-    """The request's artifact, written ONCE, 0600, the file and its folder fsynced, before its attempt is authorized:
+    """The request's artifact, a NEW durable file (publish) under its own number, before its attempt is authorized:
     (path, sha256). It carries the origin header's value, so it never leaves this machine's own folder."""
-    folder = STATE / op.ident
-    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path, data = folder / f"{etag}-{n}.json", json.dumps(config).encode()
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(fd, data)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    handle = os.open(folder, os.O_RDONLY)
-    try:
-        os.fsync(handle)
-    finally:
-        os.close(handle)
-    return path, hashlib.sha256(data).hexdigest()
+    data = json.dumps(config).encode()
+    return publish(STATE / op.ident / f"{etag}-{n}.json", data), hashlib.sha256(data).hexdigest()
+
+
+def next_member(op, etag):
+    """The number of the next member of the group of `etag` (contract section 3, v .5): above every member the
+    coordinator holds at that ETag and every artifact of it in the operation's folder, so an artifact stored and never
+    authorized is left as it is, and an authorized one is never written over."""
+    taken = [m.get("n") for g in groups_of(op.item.get("groups")) if g["etag"] == etag for m in g["members"]]
+    return next_number(STATE / op.ident, str(etag), taken)
 
 
 def attempt(op, distribution, etag, n, source, target, path, digest, now):
@@ -551,7 +660,7 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
             raise Refused(f"the distribution at ETag {etag} is neither the group's source nor its wanted shape; nothing is sent")
         if before_send:
             before_send()
-        n = max(m["n"] for m in group["members"]) + 1          # the source shape at the same ETag: the STORED request again
+        n = next_member(op, etag)                               # the source shape at the same ETag: the STORED request again
         outcome, detail = attempt(op, distribution, etag, n, first["source"], first["target"], first["artifact"], first["digest"], now)
         return "progress", f"the stored request was sent again against ETag {etag}: {outcome} ({detail})"
     if settle_only:
@@ -566,7 +675,7 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
     if before_send:
         before_send()
     target = shapes.to_origin(config) if wanted == "origin" else shapes.to_alb(config)
-    n = 1 + sum(len(g["members"]) for g in groups_of(op.item.get("groups")) if g["etag"] == etag)     # after a group refused whole
+    n = next_member(op, etag)                                   # after a group refused whole, or an artifact a crash left
     path, digest = store(op, etag, n, target)
     outcome, detail = attempt(op, distribution, etag, n, shapes.fingerprint(config), shapes.fingerprint(target), path, digest, now)
     return "progress", f"the {wanted} shape was asked against ETag {etag}: {outcome} ({detail})"

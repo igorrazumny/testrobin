@@ -182,20 +182,25 @@ def deliver(run, op, kind, epoch, gen, token=None, leave=None):
 
 
 def settle(run, op, sendable):
-    """Every handoff of the record that the coordinator does not hold (contract section 3): one of `sendable` is sent as
-    it was, the SAME payload with the SAME receipt; any other is a producer attempt of the other direction, which the
-    adopting phase write fenced: the coordinator's version is past every attempt of it, and that is recorded."""
+    """Every handoff of the record that the coordinator does not hold, resolved before anything is sent (contract
+    section 3, v .5): delivered; fenced or void (recorded and never sent again: a stage that still needs its intent
+    issues a fresh one); or live: one of `sendable` is sent again exactly as frozen, the SAME payload with the SAME
+    receipt. One of the other direction (the adopting phase write fences it) is only read: settling it never sends it."""
     for logical in route.pending_handoffs(op):
-        if logical["kind"] in sendable:
-            seq = route.handoff(op, None, None, None, None, None, (op.item["phase"],), logical=logical)
-            run.out(f"the {logical['kind']} {seq} is delivered: its interrupted handoff, settled as it was")
-            route.commands.nudge()
+        kind = logical["kind"]
+        if kind not in sendable:
+            state, _ = route.resolve(op, logical)
+            if state == "live":
+                raise Unreadable(f"the {kind} handoff {logical['receipt']} is unresolved at the coordinator's version {op.version}: run the same command again")
+            run.out(f"the {kind} handoff of the other direction is {state}" + ("" if state == "delivered" else ": the coordinator is past every attempt of it, and it is never sent again"))
             continue
-        tried = [line for line in op.record.lines() if line.get("what") == "handoff attempt" and line.get("receipt") == logical["receipt"]]
-        if any(line.get("v", op.version) >= op.version for line in tried):
-            raise Unreadable(f"the {logical['kind']} handoff {logical['receipt']} is unresolved at the coordinator's version {op.version}: run the same command again")
-        op.record.add(what="handoff fenced", receipt=logical["receipt"], kind=logical["kind"], version=op.version)
-        run.out(f"the {logical['kind']} handoff that was never delivered is fenced: the coordinator's version {op.version} is past every attempt of it")
+        try:
+            seq = route.handoff(op, None, None, None, None, None, (op.item["phase"],), logical=logical)
+        except route.Fenced as fenced:
+            run.out(f"{fenced}; a stage that still needs it issues a fresh one")
+            continue
+        run.out(f"the {kind} {seq} is delivered: its interrupted handoff, settled as it was")
+        route.commands.nudge()
 
 
 def cloudfront(run, op, distribution, wanted, before_send=None, settle_only=False):

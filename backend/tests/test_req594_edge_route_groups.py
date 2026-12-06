@@ -178,6 +178,39 @@ def test_a_held_paths_unknown_update_keeps_it_held_until_another_etag_closes_its
     assert item(cloud)["phase"] == "released"
 
 
+def test_an_artifact_stored_and_never_authorized_is_left_as_it_is_and_the_rerun_takes_the_next_number(cloud, monkeypatch):
+    """v .5: a crash after the store and before the authorization; the rerun never meets the orphan's name."""
+    op, real = operation(), route.attempt
+
+    def stopped(*args):
+        raise OSError("stopped after the store, before the authorization")
+    monkeypatch.setattr(route, "attempt", stopped)
+    with pytest.raises(OSError, match="before the authorization"):
+        route.move(op, DIST, "origin", 1002.0)
+    monkeypatch.setattr(route, "attempt", real)
+    orphan = route.STATE / op.ident / "E1-1.json"
+    kept = orphan.read_bytes()
+    assert item(cloud)["groups"] == [] and cloud.cf_sent == []
+    assert run_to(route.resume(op.ident, BOUND), "origin")[-1] == "done" and len(cloud.cf_sent) == 1
+    members = route.groups_of(item(cloud)["groups"])[0]["members"]
+    assert [m["n"] for m in members] == [2] and members[0]["artifact"].endswith("E1-2.json") and orphan.read_bytes() == kept
+
+
+def test_a_request_authorized_and_never_sent_is_sent_from_its_stored_bytes_on_the_rerun(cloud, monkeypatch):
+    op, real = operation(), route.edge_check.send
+
+    def stopped(*args):
+        raise OSError("stopped after the authorization, before the send")
+    monkeypatch.setattr(route.edge_check, "send", stopped)
+    with pytest.raises(OSError, match="before the send"):
+        route.move(op, DIST, "origin", 1002.0)
+    monkeypatch.setattr(route.edge_check, "send", real)
+    stored = json.loads((route.STATE / op.ident / "E1-1.json").read_text())
+    assert cloud.cf_sent == [] and [e["kind"] for e in item(cloud)["groups"]] == ["attempt"]
+    assert run_to(route.resume(op.ident, BOUND), "origin")[-1] == "done"
+    assert [sent[1] for sent in cloud.cf_sent] == [stored] and [m["n"] for m in route.groups_of(item(cloud)["groups"])[0]["members"]] == [1, 2]
+
+
 def test_a_coordinator_that_moved_before_the_authorization_sends_nothing(cloud):
     op = operation()
     cloud.items["edge#route"]["version"] = {"N": str(op.version + 1)}
