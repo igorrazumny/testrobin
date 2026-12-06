@@ -96,6 +96,46 @@ class Table:
 
     def __init__(self):
         self.items, self.script, self.calls, self.pending, self.other = {}, [], [], None, None
+        self.tx_script, self.transactions = [], []
+
+    def transaction(self, args):
+        """TransactWriteItems: every condition first, then all of it or nothing; the reasons by position."""
+        tx = json.loads(open(self.arg(args, "--transact-items")[len("file://"):]).read())
+        self.transactions.append(tx)
+        mode = self.tx_script.pop(0) if self.tx_script else "ok"
+        lost = (255, "", "\nRead timeout on endpoint URL: \"https://dynamodb.us-east-2.amazonaws.com/\"\n")
+        if mode == "refused":
+            return said("AccessDeniedException", "TransactWriteItems")
+        if mode in ("intervene", "lost-intervene") and self.other:
+            self.other(self)
+        if mode in ("lost", "lost-intervene"):
+            return lost
+
+        def land():
+            reasons = []
+            for write in tx:
+                (kind, body), = write.items()
+                pk = (body["Key"] if kind == "Update" else body["Item"])["pk"]["S"]
+                ok = holds(body["ConditionExpression"], self.items.get(pk), body.get("ExpressionAttributeNames", {}), body.get("ExpressionAttributeValues", {}))
+                reasons.append("None" if ok else "ConditionalCheckFailed")
+            if any(r != "None" for r in reasons):
+                return reasons
+            for write in tx:
+                (kind, body), = write.items()
+                if kind == "Put":
+                    self.items[body["Item"]["pk"]["S"]] = body["Item"]
+                    continue
+                pk = body["Key"]["pk"]["S"]
+                self.items[pk] = dict(applied(body["UpdateExpression"], self.items.get(pk), body["ExpressionAttributeNames"], body["ExpressionAttributeValues"]), pk={"S": pk})
+            return None
+        if mode == "late":
+            self.pending = land
+            return lost
+        reasons = land()
+        if reasons:
+            return (254, "", "\naws: [ERROR]: An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: "
+                             "Transaction cancelled, please refer cancellation reasons for specific reasons [" + ", ".join(reasons) + "]\n")
+        return lost if mode == "lost-applied" else (0, "", "")
 
     def arg(self, args, name):
         return args[args.index(name) + 1]
@@ -135,4 +175,6 @@ class Table:
             if mode == "lost-applied":
                 return 255, "", "\nRead timeout on endpoint URL: \"https://dynamodb.us-east-2.amazonaws.com/\"\n"
             return 0, "", ""
+        if args[:2] == ["dynamodb", "transact-write-items"]:
+            return self.transaction(args)
         raise AssertionError(f"an AWS call the edge tool's tests do not expect: {args[:3]}")

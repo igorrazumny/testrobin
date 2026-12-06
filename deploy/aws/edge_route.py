@@ -314,6 +314,119 @@ def cancel(ident, bound, now):
     return change(op, "cancelled", now, ("claimed",))
 
 
+def _item(pk):
+    """An item of the lifecycle table as plain Python, strongly consistent; None when DynamoDB says it does not exist."""
+    rc, out, err = aws_.aws("dynamodb", "get-item", "--table-name", TABLE, "--region", REGION, "--key", json.dumps({"pk": {"S": pk}}),
+                            "--consistent-read", "--output", "json")
+    if rc != 0:
+        raise Unreadable(f"{pk} could not be read ({aws_.first_line(err)}); nothing was concluded")
+    if not out.strip():
+        return None
+    try:
+        return {k: rec.plain(v) for k, v in json.loads(out)["Item"].items()}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Unreadable(f"{pk} answered in another shape; nothing was concluded") from None
+
+
+def receipt_of(intent):
+    """The sequence a handoff's intent was given when its receipt is there, None when DynamoDB says it is not. A receipt of
+    another intent under the same id stops everything: an id collision is never a delivery (commands.receipt's rule)."""
+    found = _item(f"receipt#{intent['id']}")
+    if found is None:
+        return None
+    if not (all(found.get(k) == v for k, v in intent.items()) and found.get("mode") == commands.LIVE_MODE
+            and found.get("item") == commands.LIVE_ITEM and _whole(found.get("seq"))):
+        raise Refused(f"receipt#{intent['id']} holds another intent; nothing more is sent")
+    return found["seq"]
+
+
+REASONS = ("None", "ConditionalCheckFailed", "TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded", "ValidationError")
+
+
+def sent(path):
+    """ONE TransactWriteItems from a stored file, one wire request: ("committed" | "cancelled" | "refused" | "unknown", detail);
+    the cancellation's reasons by position, only when there are exactly three known ones (otherwise unknown)."""
+    rc, _, err = origin_.once("dynamodb", "transact-write-items", "--region", REGION, "--transact-items", f"file://{path}")
+    if rc == 0:
+        return "committed", None
+    cancelled = re.search(r"\(TransactionCanceledException\).*?\[([^\]]*)\]", err, re.S)
+    if cancelled:
+        reasons = [r.strip() for r in cancelled.group(1).split(",")]
+        return ("cancelled", reasons) if len(reasons) == 3 and all(r in REASONS for r in reasons) else ("unknown", f"cancellation reasons {reasons}")
+    code = aws_.code_of(err, "TransactWriteItems")
+    return ("refused", code) if code in REFUSALS else ("unknown", code or aws_.first_line(err))
+
+
+def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5):
+    """One route intent delivered to the owner, fenced in its own transaction (contract section 3, v .4): intent#live, its
+    receipt, and edge#route's Update conditioned on this id, the version read and a phase in `phases`, appending the
+    logical payload with the delivering attempt's sequence. Returns the delivered sequence.
+    The logical payload is in the record before the first send; each attempt's whole transaction is frozen there before
+    its send. Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion."""
+    now = round(float(now), 3)                  # as typed() stores it: the receipt is compared field by field
+    logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,
+               **({"token": token, "for": token["seq"]} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
+    intent = {"kind": kind, "at": now, "by": by, "id": logical["receipt"], "epoch": epoch, "gen": gen,
+              **({"for": token["seq"], "token": token} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
+    op.record.add(what="handoff", logical=logical)
+    folder = STATE / op.ident
+    folder.mkdir(mode=0o700, exist_ok=True)
+    lost = False
+
+    def delivered():
+        seq = receipt_of(intent)
+        if seq is None:
+            _, item = coordinator()
+            done = [h for h in (item or {}).get("handoffs") or [] if isinstance(h, dict) and h.get("receipt") == logical["receipt"]]
+            seq = done[0].get("seq") if done and item.get("id") == op.ident else None
+        return seq
+
+    for n in range(attempts):
+        live = _item(commands.LIVE_ITEM) or {}
+        seq = live.get("seq", 0) if "seq" in live else 0
+        if not _whole(seq):
+            raise Unreadable("intent#live holds a sequence of another shape; nothing was sent")
+        mark = uuid.uuid4().hex
+        coordination = {"Update": {"TableName": TABLE, "Key": {"pk": {"S": KEY}},
+                                   "UpdateExpression": "SET #version = :v1, #w = :w, #handoffs = list_append(#handoffs, :h)",
+                                   "ConditionExpression": "#id = :id AND #version = :v AND #phase IN (" + ", ".join(f":p{i}" for i in range(len(phases))) + ")",
+                                   "ExpressionAttributeNames": {"#version": "version", "#w": "w", "#handoffs": "handoffs", "#id": "id", "#phase": "phase"},
+                                   "ExpressionAttributeValues": {":v1": rec.typed(op.version + 1), ":w": rec.typed(mark), ":v": rec.typed(op.version),
+                                                                 ":id": rec.typed(op.ident), ":h": rec.typed([dict(logical, seq=seq + 1)]),
+                                                                 **{f":p{i}": rec.typed(p) for i, p in enumerate(phases)}}}}
+        items = commands.transaction(intent, seq, None, live=True) + [coordination]
+        path = folder / f"handoff-{logical['receipt']}-{n}.json"
+        path.write_text(json.dumps(items))
+        os.chmod(path, 0o600)
+        op.record.add(what="handoff attempt", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
+        for resend in range(TRIES):
+            outcome, detail = sent(path)
+            op.record.add(what="handoff outcome", receipt=logical["receipt"], seq=seq + 1, outcome=outcome, detail=detail)
+            if outcome == "committed":
+                op.version, op.item = op.version + 1, dict(op.item, handoffs=list(op.item.get("handoffs") or []) + [dict(logical, seq=seq + 1)], w=mark)
+                return seq + 1
+            given = delivered() if (lost or outcome != "refused") else None
+            if given is not None:                # positive evidence, whatever this attempt answered
+                op.version, op.item = coordinator()
+                op.record.add(what="handoff delivered", receipt=logical["receipt"], seq=given, settled_by="its receipt or the coordinator's history")
+                return given
+            if outcome == "refused":
+                if lost:
+                    raise Unreadable(f"the handoff {kind} stays unresolved (a refusal after a lost answer settles nothing): run the same command again")
+                raise Refused(f"DynamoDB refused the handoff {kind} ({detail}); nothing of it was applied")
+            if outcome == "cancelled":
+                if detail[2] == "ConditionalCheckFailed":
+                    raise Busy(f"edge#route moved under operation {op.ident} before the handoff {kind} was applied (fenced); read --route-status")
+                break                            # this attempt applied nothing: a new attempt reads the sequence again
+            lost = True                          # unknown: the SAME frozen transaction again; it applies at most once
+            version, item = coordinator()
+            if item is not None and version > op.version and not any(isinstance(h, dict) and h.get("receipt") == logical["receipt"] for h in item.get("handoffs") or []):
+                raise Busy(f"edge#route moved past this attempt's version without the handoff {kind} (fenced); read --route-status")
+        else:
+            raise Unreadable(f"the handoff {kind} stays without a known outcome; the record {op.record.path} holds it: run the same command again")
+    raise Busy(f"the handoff {kind} met another operator's write {attempts} times in a row; nothing of it was applied: run it again")
+
+
 def release(ident, bound, now):
     """--release: only a held path's record, and only when every request group of it is settled (closed)."""
     op = resume(ident, bound)
