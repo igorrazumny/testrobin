@@ -232,12 +232,6 @@ OPTIONAL = {   # a member --status renders: its test when present, and what it i
 }
 
 
-ROUTE_FORMS = {   # what --status renders of 4b's members beyond what the owner's route_state validates: (texts, finite times)
-    "prepared": (("task", "start", "definition", "address"), ()), "left": (("task", "start"), ("at",)), "back_done": (("task", "start"), ("at",)),
-    "halt": (("op",), ("at",)), "leaving": ((), ("since",)),
-}
-
-
 def form_problems(state):
     """Every member --status renders that is not of its form; empty when all are. A present member must be
     of its type, and a time a finite number; formatting a value is no proof of it."""
@@ -259,14 +253,9 @@ def form_problems(state):
         wrong.append(f"open is of a kind the owner does not know ({op.get('kind')!r})")
     owner_ = load("owner")
     try:
-        owner_.route_state(state)                    # 4b's members (v .17): absent ones read as the migration says
+        owner_.route_state(state)                    # 4b's members, each in its WHOLE form (v .19: the owner's one validator; absent ones read as the migration says)
     except owner_.Unreadable as bad:
         wrong.append(f"its route's members are not of their form ({bad})")
-    for key, (texts, times) in ROUTE_FORMS.items():
-        value = state.get(key)
-        if isinstance(value, dict) and not (all(text(value.get(m)) for m in texts) and all(finite(value.get(m)) for m in times)
-                                            and value.get("count", 0) in (0, 1) and not isinstance(value.get("count"), bool)):
-            wrong.append(f"{key} lacks its {', '.join(texts + times)} of their form")
     return wrong + [f"{member} is not {what}" for member, (ok, what) in OPTIONAL.items() if state.get(member) is not None and not ok(state[member])]
 
 

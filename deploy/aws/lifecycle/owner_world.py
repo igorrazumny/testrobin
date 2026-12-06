@@ -331,7 +331,11 @@ def route_of(op, bad):
     if kind == "commit":
         if not (whole(op.get("for")) and 1 <= op["for"] < seq and whole_token(op.get("token"))):
             raise bad("what is wanted: a commit without the direct sequence it is for, or without a whole token")
-        route.update({"for": op["for"], "token": op["token"]})
+        token = op["token"]                           # v .19: a commit for D is for its token's D, of the intent's epoch and generation
+        if (token["seq"], token["epoch"], token["gen"]) != (op["for"], op["epoch"], op["gen"]):
+            raise bad(f"what is wanted: a commit for the direct {op['for']} (epoch {op['epoch']}, generation {op['gen']}) carries the token of the direct "
+                      f"{token['seq']} (epoch {token['epoch']}, generation {token['gen']})")
+        route.update({"for": op["for"], "token": token})
     elif kind == "back":
         leave = op.get("leave")
         if leave is not None and not (whole(leave) and leave >= 1):

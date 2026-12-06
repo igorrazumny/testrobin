@@ -823,6 +823,8 @@ def step(env, receipt=None):
             owed = new.get("goal") if new.get("route_work") is not None else None     # a leave left owed keeps its goal (v .19)
             done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=owed, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
                          {"what": "awake", "op": op["id"], "superseded": [c["seq"] for c in op["commands"][:-1]], "cycle": new.get("cycle")}, at)
+            if owed:                                                       # its way up (step 6: publish, prove, open) is the very next call (I11)
+                return write(env, version, done, "progress", "the gate is open for the proved process; the leave is owed: the name is published for it next")
             return write(env, version, done, "progress", "the gate is open for the proved process: awake", False)
         if phase in ("parking", "publishing"):
             target = ("parked", None) if phase == "parking" else ("live", state["address"])

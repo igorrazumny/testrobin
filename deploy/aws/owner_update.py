@@ -13,11 +13,11 @@ On these: run() (--update) and recover() (--update-recover), with Attempt, which
 its end: the freeze, the install with its observed completion (v .23: the installed identity is the completion's,
 never the install answer's), the barrier, the release and its test, the old-code path, and the check. Every send has
 its own precondition, read fresh right before it; every end is exit 0, 1 or 2."""
+import ast
 import base64
 import hashlib
 import io
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -134,10 +134,31 @@ def configuration_problems(lam, function, empty_vpc):
 
 
 def declared_model(source):
-    """The route model a target's owner.py declares (its ROUTE_MODEL line), None when it declares none: code from
-    before part 5 (the owner's contract 4b, "The update and the route")."""
-    found = re.search(rb'^ROUTE_MODEL = "([^"]+)"', source or b"", re.MULTILINE)
-    return found.group(1).decode() if found else None
+    """The route model a target's owner.py declares, None when it declares none: code from before part 5 (the owner's
+    contract 4b, "The update and the route"). The source is PARSED, never run: the model is declared only by
+    ONE top-level statement `ROUTE_MODEL = "<text>"`, and by nothing else that binds that name anywhere in the module.
+    A line in a docstring or a comment declares nothing; a second binding (a reassignment, an annotation, an import,
+    a definition, a binding inside a block or a function), another value than a string literal, or source that does
+    not parse is ambiguous and gives None."""
+    try:
+        tree = ast.parse(source or b"")
+    except (SyntaxError, ValueError, UnicodeDecodeError, RecursionError, MemoryError):
+        return None
+    name = "ROUTE_MODEL"
+    bindings = [node for node in ast.walk(tree) if (isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load))
+                or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name)
+                or (isinstance(node, ast.alias) and (node.asname or node.name.split(".")[0]) == name)
+                or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
+                or (isinstance(node, ast.arg) and node.arg == name)
+                or (isinstance(node, ast.ExceptHandler) and node.name == name)
+                or (isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name)
+                or (isinstance(node, ast.MatchMapping) and node.rest == name)]
+    declared = [node for node in tree.body if isinstance(node, ast.Assign) and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name) and node.targets[0].id == name]
+    if len(bindings) != 1 or len(declared) != 1 or declared[0].targets[0] is not bindings[0]:
+        return None
+    value = declared[0].value
+    return value.value if isinstance(value, ast.Constant) and isinstance(value.value, str) and value.value else None
 
 
 def rest_problems(state, want, form_problems, whole, text, owner, target_model):
