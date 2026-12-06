@@ -15,6 +15,8 @@
 #   --without-wake builds as without an argument, but leaves the /_wake* route out and then deletes its origin
 #                  access control: the way back of make setup-wake ARGS=--remove (REQ-594 step 3).
 #   --status       only reads.
+#   --to-origin, --to-alb [--id <id>], --to-alb --retry --id <id>, --to-alb --without-owner <id|new> --approved '<ref>',
+#   --cancel <id>, --route-status: the route of REQ-594 step 6 part 5, run by deploy/aws/edge_commands.py.
 # The origin secret never appears on a command line: it goes through files only.
 # The /_wake* route (REQ-594 step 3, the wake plan section 4) follows what each build
 # finds: the wake function's URL found, with AuthType AWS_IAM, the route is in; "not found", it is out, its origin access
@@ -53,6 +55,40 @@ error_code_is() {  # $1 the file with the CLI's stderr, $2 the code (a regular e
 }
 need() { [ -n "${1:-}" ] && [ "$1" != "None" ] || die "${2:-empty value}"; }
 code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" 2>/dev/null || true; }
+
+# REQ-594 step 6 part 5: the route between the load balancer and the origin name is the edge tool's own executor, with
+# its lock, its record and its coordinator (deploy/aws/edge_commands.py; its contract
+# the step 6 edge route design): --to-origin, --to-alb [--retry], --to-alb --without-owner,
+# --cancel and --route-status go there whole, before anything here reads or builds.
+case "${1:-}" in
+  --to-origin|--to-alb|--cancel|--route-status|--release) exec python3 -I "$(cd "$(dirname "$0")" && pwd)/edge_commands.py" "$@" ;;
+esac
+# Every other path here that changes the edge (the build, --switch, --without-wake, --block) or moves the name back
+# (--back) runs as an executor too: this machine's one edge lock, kept on fd 9 to this shell's end, then the path's held
+# record (a hold of the coordinator) before anything is read; the update of the distribution is an attempt of that
+# record. The hold is released at the END of the path's whole run, after its last change and check (the distribution,
+# the web ACL, DNS, the load balancer, the plan, the logs), never earlier (the edge contract v .5, section 2); a run that
+# stops keeps its hold (and its lock to its end), and nothing releases it from an exit trap.
+EDGE=(python3 -I "$(cd "$(dirname "$0")" && pwd)/edge_commands.py")
+[ -z "${EDGE_COMMANDS:-}" ] || read -r -a EDGE <<< "$EDGE_COMMANDS"     # the tests' stand-in for the edge tool
+EDGE_STATE="${HOME:?}/.testrobin/edge_routes"
+pending() { echo "PENDING: $*" >&2; exit 2; }
+edge_lock() {
+  mkdir -p "$EDGE_STATE" && chmod 700 "$EDGE_STATE" && (umask 077; : >> "$EDGE_STATE/.executor.lock") \
+    || die "the edge lock's folder could not be made; nothing was changed"
+  exec 9>>"$EDGE_STATE/.executor.lock"
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null \
+    || die "another edge operation runs on this machine (its lock is held); nothing was changed"
+}
+held_path() {  # $1 the path: the lock, then its held record (HOLD), before anything is read
+  edge_lock
+  HOLD=$("${EDGE[@]}" --hold "$1") || die "edge#route could not be held for $1 (see above); nothing was changed"
+  echo "edge#route held for $1: operation ${HOLD}"
+}
+release_hold() {
+  "${EDGE[@]}" --release "$HOLD" || die "operation ${HOLD} stays held (see above): make setup-edge ARGS=--route-status"
+  echo "edge#route released (operation ${HOLD})"
+}
 
 MODE=build
 WAKE=follow
@@ -300,8 +336,11 @@ answer = json.load(open(sys.argv[1]))
 json.dump(answer["DistributionConfig"], open(sys.argv[2], "w"))
 print(answer["ETag"])' "$WORK/checked.json" "$WORK/before.json") || die "the distribution's configuration is unreadable; nothing was changed"
   need "$CHECKED_ETAG" "the distribution's ETag"
-  "${PY[@]}" managed "$WORK/before.json" \
-    || die "nothing was changed: bring the distribution back to what make setup-edge builds, or change the template first"
+  if ! "${PY[@]}" managed "$WORK/before.json"; then
+    [ "$("${EDGE[@]}" --shape-of "$WORK/before.json")" != origin ] \
+      || die "the edge is at the origin (route direct): make setup-edge ARGS=--to-alb first; nothing was changed"
+    die "nothing was changed: bring the distribution back to what make setup-edge builds, or change the template first"
+  fi
 }
 
 wake_access() {  # sets OAC_ID: the origin access control that signs every request to the wake function, made once
@@ -326,7 +365,7 @@ wake_access_gone() {  # after the distribution is deployed without the route, it
 }
 
 distribution() {  # leaves D_ID D_ARN D_DOMAIN; works on the distribution drift_check read, by its ETag
-  local ref want
+  local ref want outcome
   read -r D_ID D_ARN D_DOMAIN _ <<< "$CHECKED"
   ref="${NAME}-$(date -u +%Y%m%dT%H%M%S)"  # a new distribution's reference must be new
   if [ "${D_ID:-None}" != None ]; then
@@ -341,12 +380,14 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN; works on the distribution drift_
       --query 'Distribution.[Id,ARN,DomainName]' --output text)"
   elif [ "$(dist_tag "$D_ARN" testrobin:config)" != "$want" ]; then
     # The ETag of the configuration drift_check read: a change made since then makes CloudFront refuse the update,
-    # and it is never overwritten.
-    aws cloudfront update-distribution --id "$D_ID" --if-match "$CHECKED_ETAG" \
-      --distribution-config "file://$WORK/dist.json" >/dev/null 2>"$WORK/update.err" || {
-      cat "$WORK/update.err" >&2
-      die "the distribution was not updated: it changed after it was checked, or the update failed; nothing of it was overwritten. Run make setup-edge again"
-    }
+    # and it is never overwritten. The update is an attempt of the held record: stored,
+    # authorized, one request; a rerun first settles what an earlier run left open (the edge tool's design).
+    outcome=$("${EDGE[@]}" --held-update "$HOLD" "$D_ID" "$CHECKED_ETAG" "$WORK/dist.json" | head -n 1) || true
+    case "$outcome" in
+      accepted) ;;
+      replayed) pending "an earlier run's stored update was sent again and accepted; run make setup-edge again for this checkout (operation ${HOLD} stays held)" ;;
+      *) pending "the distribution's update was ${outcome:-not settled}: it changed after it was checked, or the update failed; nothing of it was overwritten. Operation ${HOLD} stays held: run make setup-edge again" ;;
+    esac
   fi
   aws cloudfront tag-resource --resource "$D_ARN" --tags "Items=[{Key=testrobin:config,Value=$want}]"
   echo "waiting for CloudFront to deploy ${D_ID} (several minutes)"
@@ -563,19 +604,25 @@ subscribe() {  # the flat-rate Pro plan for the distribution and its web ACL (20
 
 case "$MODE" in
   build)
+    held_path build
     RULES_MODE=$(current_mode) || exit 1
     wake_lookup
     drift_check
     build "$RULES_MODE"
-    echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
+    TARGET=$(dns_target) || TARGET="(not read)"        # read before the release: the release is the run's last call
+    release_hold                                       # after the build's last change and check (v .5)
+    echo "built; ${DOMAIN} still points at ${TARGET}. Next, when approved: make setup-edge ARGS=--switch"
     ;;
   block)
+    held_path block
     read -r _ A_ARN _ <<< "$(acl)"
     [ "${A_ARN:-None}" != None ] || die "no web ACL yet; build the edge first"
     web_acl block
+    release_hold
     echo "the web ACL's rules now block (REQ-574 phase A, clause 3)"
     ;;
   switch)
+    held_path build
     RULES_MODE=$(current_mode) || exit 1
     wake_lookup
     drift_check
@@ -593,12 +640,16 @@ case "$MODE" in
     lock
     [ "$(code "https://${DOMAIN}/health")" = 200 ] || die "${DOMAIN} does not answer after the lock; run --back"
     subscribe
+    release_hold                                       # after the switch's last change and check: DNS, the lock, the plan
     echo "switched: ${DOMAIN} -> CloudFront ${D_ID} with WAF ${NAME}; the load balancer answers only the distribution"
     ;;
   back)
+    held_path back
+    "${EDGE[@]}" --back-guard || die "the way back by DNS is refused (see above); nothing was changed"
     unlock
     direct_all 200 || die "the load balancer does not answer directly yet; ${DOMAIN} still points at the distribution, which reaches it"
     point "$ALB_DNS" "$ALB_ZONE"
+    release_hold
     echo "back: ${DOMAIN} -> the load balancer, which accepts direct requests again; the distribution and its plan stay"
     ;;
 esac

@@ -126,9 +126,31 @@ class Aws:
         self.clock += seconds
 
 
+class HeldStandIn:
+    """The edge tool's held forms as edge-check calls them (REQ-594 part 5; their own suite is
+    test_req594_edge_route_held.py): every call kept; the update sent as before, as one request."""
+
+    def __init__(self):
+        self.calls = []
+
+    def hold(self):
+        self.calls.append(("hold",))
+        return "h" * 32
+
+    def update(self, ident, distribution, etag, config):
+        self.calls.append(("update", ident, etag))
+        return edge.update(distribution, etag, config)
+
+    def release(self, ident):
+        self.calls.append(("release", ident))
+
+
 @pytest.fixture
 def world(monkeypatch, tmp_path):
     w = Aws()
+    w.held = HeldStandIn()
+    monkeypatch.setattr(edge, "HELD", w.held)
+    monkeypatch.setattr(edge, "EDGE_LOCK", tmp_path / "edge_routes" / ".executor.lock")
     monkeypatch.setattr(edge.aws_, "aws", w.aws)
     monkeypatch.setattr(edge.origin_, "once", w.aws)
     monkeypatch.setattr(edge.time, "sleep", w.sleep)
@@ -292,11 +314,11 @@ def test_what_is_not_cloudfronts_own_refusal_is_not_known(world, capsys, answer)
 
 def test_two_commands_at_once_and_other_arguments(world, capsys):
     import fcntl
-    world.state.parent.mkdir(exist_ok=True)
-    with open(world.state.with_suffix(".lock"), "a") as held:
+    edge.EDGE_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with open(edge.EDGE_LOCK, "a") as held:                       # the machine's one edge lock (REQ-594 part 5)
         fcntl.flock(held, fcntl.LOCK_EX)
         code, out = go(world, capsys, "--add")
-    assert code == 1 and "another make edge-check is changing the distribution" in out and world.updates() == []
+    assert code == 1 and "another edge operation runs on this machine" in out and world.updates() == [] and world.held.calls == []
     for argv in ([], ["--check"], ["--add", "--remove"]):
         assert edge.main(argv) == 1 and "usage: edge_check.py" in capsys.readouterr().err
     assert "edge-check:\n\tpython3 -I deploy/aws/edge_check.py $(ARGS)\n" in (ROOT / "Makefile").read_text()
@@ -382,3 +404,52 @@ def test_cloudfronts_own_order_of_the_method_lists_does_not_make_the_pair_foreig
     world.config["CacheBehaviors"]["Items"].reverse()  # the behaviours' own order is CloudFront's precedence: it still is our pair
     code, out = go(world, capsys, "--remove")
     assert code == 0 and world.config["CacheBehaviors"]["Quantity"] == 1
+
+
+def test_edge_route_is_held_for_the_whole_command_and_released_only_when_it_is_done(world, capsys):
+    assert go(world, capsys, "--add")[0] == 0 and [c[0] for c in world.held.calls] == ["hold", "update", "release"]
+    world.held.calls.clear()
+    assert go(world, capsys, "--add")[0] == 0 and [c[0] for c in world.held.calls] == ["hold", "release"]      # nothing to add
+    world.held.calls.clear()
+    world.update = "lost"                                          # its outcome not known: NOT DONE, and the hold stays
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "UNRESOLVED" in out and [c[0] for c in world.held.calls] == ["hold", "update"]
+
+
+def test_nothing_is_read_or_sent_while_edge_route_cannot_be_held(world, capsys, monkeypatch):
+    def refused():
+        raise edge.Refused("edge#route could not be held for edge-check (see above); nothing was changed")
+    monkeypatch.setattr(world.held, "hold", refused)
+    code, out = go(world, capsys, "--add")
+    assert code == 1 and "could not be held" in out and world.updates() == [] and not world.state.exists()
+
+
+def test_the_held_forms_run_as_the_edge_tool_with_this_commands_edge_lock_as_their_fd_9(tmp_path, monkeypatch):
+    import os
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    (tool / "edge_commands.py").write_text("import fcntl, os, sys\nlock, here = os.stat(sys.argv[2]), os.fstat(9)\n"
+                                           "fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                                           "print((here.st_dev, here.st_ino) == (lock.st_dev, lock.st_ino), sys.argv[1])\n")
+    monkeypatch.setattr(edge, "HERE", tool)
+    monkeypatch.setattr(edge, "EDGE_LOCK", tmp_path / "edge_routes" / ".executor.lock")
+    edge.edge_lock()
+    try:
+        assert edge.Held().run("--hold", str(edge.EDGE_LOCK)) == (0, ["True", "--hold"])
+    finally:
+        os.close(edge.LOCK["fd"])
+        edge.LOCK["fd"] = None
+
+
+@pytest.mark.parametrize("said, rc, want", [(["accepted"], 0, "accepted"), (["refused"], 2, "refused"), (["replayed"], 2, "unknown"),
+                                            (["pending"], 2, "unknown"), ([], 1, "unknown")])
+def test_what_the_edge_tool_said_of_an_update_is_this_attempts_outcome_only_when_it_is_its_own(monkeypatch, said, rc, want):
+    monkeypatch.setattr(edge.Held, "run", lambda self, *args: (rc, list(said)))
+    assert edge.Held().update("h" * 32, "EXAMPLEDIST001", "E1", {"a": 1})[0] == want
+
+
+@pytest.mark.parametrize("answer", [(1, ["h" * 32]), (0, []), (0, ["a", "b"])])
+def test_a_hold_that_does_not_name_exactly_one_record_refuses(monkeypatch, answer):
+    monkeypatch.setattr(edge.Held, "run", lambda self, *args: answer)
+    with pytest.raises(edge.Refused, match="could not be held"):
+        edge.Held().hold()

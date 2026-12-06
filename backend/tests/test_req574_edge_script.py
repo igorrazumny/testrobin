@@ -241,6 +241,35 @@ if arg("-o") == "/dev/null": sys.stdout.write(str(code) if arg("-w") else "")
 else: sys.stdout.write(body)
 '''
 
+# The edge tool's held forms as setup-edge.sh calls them (REQ-594 part 5; the tool's own suites are
+# test_req594_edge_route_*.py): every call logged; --hold names a record, or refuses (state edge.busy); --held-update
+# sends the update through the fake aws and says what state edge.update says (accepted by default); --back-guard
+# refuses with state edge.guard; --shape-of says state edge.shape.
+_FAKE_EDGE = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+D = os.environ["FAKE_DIR"]; a = sys.argv[1:]
+with open(os.path.join(D, "calls.jsonl"), "a") as f:
+    f.write(json.dumps(["edge"] + a) + "\n")
+E = json.load(open(os.path.join(D, "state.json"))).get("edge") or {}
+if a[0] == "--hold":
+    if E.get("busy"):
+        print("REFUSED: edge#route is held by operation " + "b" * 32, file=sys.stderr); sys.exit(1)
+    print("h" * 32)
+elif a[0] == "--held-update":
+    _, ident, dist, etag, path = a
+    answer = E.get("update", "accepted")
+    if answer in ("accepted", "replayed"):
+        r = subprocess.run(["aws", "cloudfront", "update-distribution", "--id", dist, "--if-match", etag, "--distribution-config", "file://" + path],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            print("refused"); print(r.stderr, file=sys.stderr); sys.exit(2)
+    print(answer); sys.exit(0 if answer == "accepted" else 2)
+elif a[0] == "--back-guard" and E.get("guard"):
+    print("REFUSED: " + E["guard"], file=sys.stderr); sys.exit(1)
+elif a[0] == "--shape-of":
+    print(E.get("shape", "other"))
+'''
+
 _FAKE_DIG = r'''#!/usr/bin/env python3
 import sys
 name = sys.argv[-1]
@@ -251,7 +280,7 @@ print({"d111.cloudfront.net": "203.0.113.10", "testrobin-alb-1.us-east-2.elb.ama
 def _world(tmp_path):
     d = tmp_path / "fake"
     (d / "bin").mkdir(parents=True)
-    for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG),
+    for name, body in (("aws", _FAKE_AWS), ("curl", _FAKE_CURL), ("dig", _FAKE_DIG), ("edge-tool", _FAKE_EDGE),
                        ("openssl", f"#!/bin/sh\necho {SECRET}\n"), ("sleep", "#!/bin/sh\nexit 0\n")):
         p = d / "bin" / name
         p.write_text(body)
@@ -264,7 +293,8 @@ def _world(tmp_path):
 
 
 def _run(d, *args, **env):
-    e = {"PATH": f"{d / 'bin'}:/usr/bin:/bin", "FAKE_DIR": str(d), "EDGE_TRIES": "2", "EDGE_PAUSE": "0", **env}
+    e = {"PATH": f"{d / 'bin'}:/usr/bin:/bin", "FAKE_DIR": str(d), "EDGE_TRIES": "2", "EDGE_PAUSE": "0", "HOME": str(d),
+         "EDGE_COMMANDS": f"python3 {d / 'bin' / 'edge-tool'}", **env}
     return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True, env=e)
 
 
@@ -562,3 +592,135 @@ def test_a_refused_create_of_the_origin_secret_stops_the_setup(tmp_path):
     r = _run(d, FAKE_SSM_PUT_DENIED="1")
     assert r.returncode != 0 and "the origin secret could not be created (An error occurred (AccessDeniedException)" in r.stderr
     assert _state(d)["origin_value"] is None and _state(d)["acl"] is None and _state(d)["dist"] is None
+
+
+# --- REQ-594 part 5: the build, the switch and the way back are executors of the edge tool's coordinator ----------
+WAKE_URL = "https://abc123def456.lambda-url.us-east-2.on.aws/"
+
+
+def _with(d, **changes):
+    s = _state(d)
+    s.update(changes)
+    (d / "state.json").write_text(json.dumps(s))
+
+
+def test_a_build_holds_the_edge_before_it_reads_and_releases_it_only_after_the_read_back(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    _with(d, wake_url=WAKE_URL)                                    # the route goes in: this build updates the distribution
+    before = len(_calls(d))
+    r = _run(d)
+    assert r.returncode == 0, r.stderr
+    calls = _calls(d)[before:]
+    hold = calls.index(["edge", "--hold", "build"])                # before drift_check reads the distribution, and before any change
+    assert hold < next(i for i, c in enumerate(calls) if c[1:3] == ["cloudfront", "list-distributions"])
+    assert not [c for c in calls[:hold] if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING]
+    update = next(i for i, c in enumerate(calls) if c[:2] == ["edge", "--held-update"])
+    assert calls[update][2] == "h" * 32 and calls[update + 1][1:3] == ["cloudfront", "update-distribution"]
+    assert [i for i, c in enumerate(calls) if c[1:3] == ["cloudfront", "update-distribution"]] == [update + 1]      # never sent beside the tool
+    readback = max(i for i, c in enumerate(calls) if c[1:3] == ["cloudfront", "get-distribution-config"])
+    assert calls.index(["edge", "--release", "h" * 32]) > readback
+
+
+@pytest.mark.parametrize("first, mode", [(None, ()), (None, ("--switch",)), ((), ("--block",)), (("--switch",), ("--back",)), ((), ("--without-wake",))])
+def test_each_held_mode_releases_its_hold_as_its_very_last_effect(tmp_path, first, mode):
+    """The edge contract v .5: a held path releases at the END of its whole run, after every change and check
+    of it, --block included; the hold comes before any change."""
+    d = _world(tmp_path)
+    if first is not None:
+        assert _run(d, *first).returncode == 0
+    before = len(_calls(d))
+    r = _run(d, *mode)
+    assert r.returncode == 0, r.stderr
+    calls = _calls(d)[before:]
+    hold = next(i for i, c in enumerate(calls) if c[:2] == ["edge", "--hold"])
+    released = calls.index(["edge", "--release", "h" * 32])
+    assert not [c for c in calls[:hold] if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING]
+    assert [c for c in calls if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING] and released == len(calls) - 1
+    assert [c[:2] for c in calls if c[:2] == ["edge", "--release"]] == [["edge", "--release"]]
+
+
+def test_block_is_refused_while_the_coordinator_is_held_and_changes_nothing(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    _with(d, edge={"busy": True})
+    before, changes = len(_calls(d)), len(_changes(d))
+    r = _run(d, "--block")
+    calls = _calls(d)[before:]
+    assert r.returncode == 1 and "could not be held for block" in r.stderr and calls[-1] == ["edge", "--hold", "block"]
+    assert len(_changes(d)) == changes and not any(c[1:3] == ["wafv2", "get-web-acl"] for c in calls)
+
+
+def test_another_edge_operation_on_this_machine_stops_the_build_before_it_reads_the_distribution(tmp_path):
+    import fcntl
+    import os
+    d = _world(tmp_path)
+    lock = d / ".testrobin" / "edge_routes" / ".executor.lock"
+    lock.parent.mkdir(parents=True)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        r = _run(d)
+    finally:
+        os.close(fd)
+    assert r.returncode == 1 and "another edge operation runs" in r.stderr
+    assert not [c for c in _calls(d) if c[0] == "edge" or (len(c) > 2 and (c[2] in MUTATING or c[1:3] == ["cloudfront", "list-distributions"]))]
+
+
+def test_a_held_coordinator_stops_the_build_before_anything_is_read(tmp_path):
+    d = _world(tmp_path)
+    _with(d, edge={"busy": True})
+    r = _run(d)
+    calls = _calls(d)
+    assert r.returncode == 1 and "could not be held for build" in r.stderr and calls[-1] == ["edge", "--hold", "build"]
+    assert not [c for c in calls if c[0] == "aws" and len(c) > 2 and (c[2] in MUTATING or c[1:3] == ["cloudfront", "list-distributions"])]
+
+
+@pytest.mark.parametrize("answer", ["unknown", "refused", "pending"])
+def test_an_update_the_edge_tool_does_not_accept_ends_pending_and_keeps_the_hold(tmp_path, answer):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    _with(d, wake_url=WAKE_URL, edge={"update": answer})
+    before = len(_calls(d))
+    r = _run(d)
+    calls = _calls(d)[before:]
+    assert r.returncode == 2 and "PENDING" in r.stderr and f"update was {answer}" in r.stderr and "stays held" in r.stderr
+    assert ["edge", "--release", "h" * 32] not in calls and not any(c[1:3] == ["cloudfront", "tag-resource"] for c in calls)
+
+
+def test_an_earlier_runs_update_sent_again_ends_pending_untagged_and_keeps_the_hold(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    _with(d, wake_url=WAKE_URL, edge={"update": "replayed"})
+    before = len(_calls(d))
+    r = _run(d)
+    calls = _calls(d)[before:]
+    assert r.returncode == 2 and "an earlier run's stored update was sent again" in r.stderr
+    assert ["edge", "--release", "h" * 32] not in calls and not any(c[1:3] == ["cloudfront", "tag-resource"] for c in calls)
+
+
+def test_a_build_at_the_origin_shape_names_to_alb_and_changes_nothing(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    s = _state(d)
+    s["dist"]["config"]["Comment"] = "changed elsewhere"             # no longer what the template builds
+    s["edge"] = {"shape": "origin"}
+    (d / "state.json").write_text(json.dumps(s))
+    before = len(_changes(d))
+    r = _run(d)
+    assert r.returncode == 1 and "the edge is at the origin (route direct): make setup-edge ARGS=--to-alb first" in r.stderr
+    assert len(_changes(d)) == before
+
+
+def test_the_legacy_way_back_runs_only_when_the_edge_tool_allows_it(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d, "--switch").returncode == 0
+    _with(d, edge={"guard": "the owner is active: make setup-edge ARGS=--to-alb"})
+    before, changes = len(_calls(d)), len(_changes(d))
+    r = _run(d, "--back")
+    assert r.returncode == 1 and "the way back by DNS is refused" in r.stderr and "make setup-edge ARGS=--to-alb" in r.stderr
+    assert [c[:2] for c in _calls(d)[before:] if c[0] == "edge"] == [["edge", "--hold"], ["edge", "--back-guard"]] and len(_changes(d)) == changes
+    _with(d, edge={})
+    r = _run(d, "--back")
+    assert r.returncode == 0, r.stderr
+    assert _state(d)["dns"] == ALB and _calls(d)[-1] == ["edge", "--release", "h" * 32]

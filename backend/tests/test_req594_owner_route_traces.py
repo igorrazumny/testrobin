@@ -722,7 +722,7 @@ WEIRD = [True, False, None, "", "x", -1, 0, 1, 1.5, NAN, INF, -INF, HUGE, [], {}
 @pytest.mark.parametrize("base", ["direct", "leaving", "halted", "alb"])
 def test_v19_reading_the_route_is_a_total_predicate_it_is_whole_or_unreadable_and_never_another_exception(base):
     whole = base_of(World(), base)
-    paths = [(key,) for key in (*owner.ROUTE_MEMBERS, "route", "goal")] + [(key, inner) for key in ("prepared", "left", "leaving", "halt", "back_done", "route_work", "goal")
+    paths = [(key,) for key in (*owner.ROUTE_MEMBERS, *owner.WATERMARKS.values(), "route", "goal")] + [(key, inner) for key in ("prepared", "left", "leaving", "halt", "back_done", "route_work", "goal")
                                                                          if isinstance(whole.get(key), dict) for inner in whole[key]]
     paths += [(key, "name", inner) for key in ("prepared", "left") if isinstance(whole.get(key), dict) for inner in ("revision", "claim", "id")]
     for path in paths:
