@@ -122,11 +122,13 @@ def at_rest(**more):
     return state
 
 
-NOTHING = {"wake": 2, "sleep": 3, "back": 1, "direct": 0, "leave": 0, "commit": None}
+NOTHING = {"wake": 2, "sleep": 3, "route": None}         # wanted_of's shape (the owner's contract 4b, v .17: one typed route intent)
+OWNER = cli.load("owner")
+MODEL = OWNER.ROUTE_MODEL
 
 
-def rest(state, want=NOTHING):
-    return up.rest_problems(state, want, cli.form_problems, cli.whole, cli.text)
+def rest(state, want=NOTHING, target=MODEL):
+    return up.rest_problems(state, want, cli.form_problems, cli.whole, cli.text, OWNER, target)
 
 
 def test_protocol_rest_is_the_predicate_written_in_section_15():
@@ -136,13 +138,65 @@ def test_protocol_rest_is_the_predicate_written_in_section_15():
     for change in ({"phase": "closing"}, {"open": {"kind": "gate", "id": "g", "commands": [{"admission": "closed", "seq": 3}]}},
                    {"held": {"claim": "c", "outcome": "accepted"}}, {"goal": {"kind": "recover", "since": 1.0}},
                    {"cycle": {"kind": "sleep", "seq": 4, "began": 1.0}}, {"deadline": 5.0}, {"affected": ["arn:task/0"]}, {"carried": [1]},
-                   {"wake": {"pending": 3, "served": 2}}, {"wake": {"pending": True, "served": 2}}, {"route": "prepared"}, {"epoch": None},
+                   {"wake": {"pending": 3, "served": 2}}, {"wake": {"pending": True, "served": 2}}, {"route": "sideways"}, {"epoch": None},
                    {"task": None}, {"sleep_seen": -1}, {"done": {}}):
         assert rest(at_rest(**change)), change
     assert rest(dict(asleep, task="arn:task/1"))                                # asleep with a bound process
-    for want in (dict(NOTHING, wake=3), dict(NOTHING, sleep=4), dict(NOTHING, back=2), dict(NOTHING, direct=1),
-                 dict(NOTHING, leave=1), dict(NOTHING, commit={"seq": 2})):
+    for want in (dict(NOTHING, wake=3), dict(NOTHING, sleep=4), dict(NOTHING, route={"kind": "back", "seq": 2, "old": True}),
+                 dict(NOTHING, route={"kind": "leave", "seq": 1, "epoch": "e1", "gen": 0, "old": False})):
         assert rest(at_rest(), want), want
+
+
+TOKEN = {"epoch": "e1", "gen": 0, "seq": 2, "task": "arn:task/1", "start": "s1", "definition": "testrobin:66", "address": "18.222.4.254",
+         "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+
+
+def test_protocol_rest_reads_the_route_by_its_model_and_the_latest_route_intent_by_its_watermark():
+    """The owner's contract 4b, "The update and the route" (v .17): a route other than a quiet alb (route alb with no
+    route work) only for a target that declares this route model; a rollback to code without one only at a quiet alb;
+    a malformed route state never reads as a quiet alb; halted is no rest; the latest route intent seen by its kind's
+    watermark, an old-form one included."""
+    direct = at_rest(route="direct", prepared=TOKEN, direct_seen=2, commit_seen=3)
+    leaving = at_rest(route="leaving", route_gen=1, leave_seen=4, leaving={"seq": 4, "gen": 1, "epoch": "e1", "since": 10.0, "retry": 0},
+                      left={"seq": 4, "gen": 1, "epoch": "e1", "task": "arn:task/1", "start": "s1", "definition": "testrobin:66", "address": "18.222.4.254",
+                            "at": 11.0, "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}})
+    worked = at_rest(direct_seen=6, route_work={"purpose": "prepare", "seq": 6, "gen": 0, "epoch": "e1"})
+    after_back = at_rest(route_gen=2, back_seen=5, back_done={"seq": 5, "gen": 2, "epoch": "e1", "task": "arn:task/1", "start": "s1", "at": 12.0})
+    for state in (direct, leaving, worked, after_back, at_rest()):
+        assert rest(state) == [], state
+    for state in (direct, leaving, worked):
+        for target in (None, "4b-v99"):
+            assert any(f"declares the route model {MODEL}" in problem for problem in rest(state, target=target)), (state, target)
+    assert rest(after_back, target=None) == [] and rest(at_rest(), target=None) == []          # a quiet alb, before or after a return
+    malformed = at_rest(route="direct", prepared={"gen": 0})
+    assert rest(malformed) and rest(malformed, target=None) and all("quiet" not in problem for problem in rest(malformed))
+    assert rest(at_rest(phase="halted", route="leaving", route_gen=1, leave_seen=4, leaving={"seq": 4, "gen": 1, "epoch": "e1", "since": 10.0, "retry": 0},
+                        route_work={"purpose": "leave", "seq": 4, "gen": 1, "epoch": "e1"}, halt={"kind": "count-refused", "count": 1, "op": "op-1", "at": 1.0, "after": 0}))
+    for kind, mark in (("leave", "leave_seen"), ("back", "back_seen"), ("retry", "retry_seen"), ("direct", "direct_seen"), ("commit", "commit_seen")):
+        want = dict(NOTHING, route={"kind": kind, "seq": 4, "epoch": "e1", "gen": 0, "old": False})
+        assert rest(at_rest(**{mark: 4}), want) == [] and rest(at_rest(**{mark: 3}), want), kind
+    old = dict(NOTHING, route={"kind": "back", "seq": 2, "old": True})
+    assert rest(at_rest(), old) and rest(at_rest(back_seen=2), old) == []
+
+
+def test_the_route_model_a_target_declares_is_read_from_its_owner_module():
+    assert up.declared_model((up.REPO / up.LIFE / "owner.py").read_bytes()) == MODEL
+    assert up.declared_model(b'"""an owner from before part 5"""\nKEEP = 20\n') is None and up.declared_model(None) is None
+    assert up.declared_model(b'x = 1\n# ROUTE_MODEL = "4b-v17" in a comment\n') is None
+    assert up.declared_model(b'ROUTE_MODEL = "4b-v17"\nprint(ROUTE_MODEL)\n') == "4b-v17"          # only read elsewhere: still the one declaration
+
+
+@pytest.mark.parametrize("source", [
+    b'"""An owner from before part 5. Its docstring shows the line:\nROUTE_MODEL = "4b-v17"\n"""\nKEEP = 20\n',      # no assignment at all
+    b'ROUTE_MODEL = "4b-v17"\nROUTE_MODEL = "4b-v16"\n',                     # a conflicting reassignment: never the first one
+    b'ROUTE_MODEL = "4b-v17"\nROUTE_MODEL = "4b-v17"\n',                     # a second binding, even of the same text
+    b'ROUTE_MODEL: str = "4b-v17"\n', b'if True:\n    ROUTE_MODEL = "4b-v17"\n', b'A = ROUTE_MODEL = "4b-v17"\n', b'ROUTE_MODEL, B = "4b-v17", 1\n',
+    b'ROUTE_MODEL = "4b-v17"\nfrom os import sep as ROUTE_MODEL\n', b'ROUTE_MODEL = "4b-v17"\ndef f():\n    global ROUTE_MODEL\n    ROUTE_MODEL = "x"\n',
+    b'ROUTE_MODEL = 17\n', b'ROUTE_MODEL = ""\n', b'V = 17\nROUTE_MODEL = f"4b-v{V}"\n', b'ROUTE_MODEL = "4b-v17"\ndef (:\n', b'ROUTE_MODEL = "4b-v17"\x00\n',
+], ids=["docstring-only", "conflicting-reassignment", "same-reassignment", "annotated", "in-a-block", "chained", "tuple", "import-as", "global-in-a-function",
+        "not-a-string", "empty", "f-string", "does-not-parse", "null-byte"])
+def test_an_ambiguous_or_unsupported_declaration_gives_no_route_model_and_runs_nothing(source):
+    assert up.declared_model(source) is None
 
 
 # --- the freeze and the release (the owner's contract, 4c) ----------------------------------------------------------

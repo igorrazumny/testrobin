@@ -184,7 +184,10 @@ def test_status_on_a_coherent_owner_labels_persisted_observations_and_ages_from_
     assert cli.status(readers_for(typed(STATE, JOURNAL), intent), journal=lambda: [], now=2000) == 0
     out = capsys.readouterr().out
     assert "ACTIVE: epoch " + "e" * 32 + ", phase proving, owner_version 3, journal version 25" in out and "persisted observation, not a current reading" in out
-    assert "goal wake since 1000 s ago" in out and "started (500 s ago)" in out and "pending 2, served 0; back_seen 7, sleep_seen 7" in out
+    assert "goal wake since 1000 s ago" in out and "started (500 s ago)" in out and "wake:        pending 2, served 0\n" in out
+    for line in ("route:       alb, generation 0; goal wake since", "token:       none", "route work:  none", "leaving:     none", "witness:     none",
+                 "back done:   none", "halt:        none", "seen:        sleep 7; direct 0, commit 0, leave 0, back 7, retry 0"):      # 4b's members by the migration
+        assert line in out, line
     assert "activation attempts in this machine's local record (unfiltered, not attributed to an account or function): 2; the last: {\"epoch\": \"y\"}" in out
     assert "bound:       task arn:t, definition arn:d, address 10.0.0.1, start None" in out and "cycle:       none" in out
     assert "open:        nothing" in out and "held:        nothing" in out and "affected:" not in out and "deadline:" not in out
@@ -258,6 +261,42 @@ def test_status_shows_when_the_wait_after_parking_ends(capsys, record, deadline,
     assert f"deadline:    {said}; then the stop is sent" in capsys.readouterr().out
 
 
+E32 = "e" * 32
+
+
+def test_status_shows_the_routes_members_a_halt_under_leaving_and_its_one_way_out(capsys, record):
+    """The owner's contract 4b (v .17): the route, its generation, the work and the leave under way, the halt with the
+    retry it followed, back_done as history, and the watermarks; under leaving only the edge tool's retry takes it up."""
+    state = dict(STATE, phase="halted", route="leaving", route_gen=2, leave_seen=5, retry_seen=6, goal=None, why="the service refused the task count 1",
+                 leaving={"seq": 5, "gen": 2, "epoch": E32, "since": 1200, "retry": 6}, route_work={"purpose": "leave", "seq": 5, "gen": 2, "epoch": E32},
+                 halt={"kind": "count-refused", "count": 1, "op": "op-4", "at": 1900, "after": 6},
+                 back_done={"seq": 3, "gen": 1, "epoch": E32, "task": "arn:t0", "start": "s-0", "at": 1000})
+    assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    for line in ("route:       leaving, generation 2; no goal", "token:       none", "route work:  leave 5, generation 2",
+                 "leaving:     the leave 5, generation 2, since 800 s ago; the last retry taken 6", "witness:     none",
+                 "back done:   the back 3 (generation 1) for task arn:t0, 1000 s ago; history, not a reading that the app is up",
+                 "halt:        count-refused (the count 1) of op-4, after the retry 6, 100 s ago",
+                 "seen:        sleep 7; direct 0, commit 0, leave 5, back 7, retry 6", f"operator:    {cli.WAITS['halted'][1]}"):
+        assert line in out, line
+    assert '--to-alb --retry' in cli.WAITS["halted"][1]
+
+
+def test_status_shows_the_token_under_route_direct_and_the_witness_of_a_completed_leave(capsys, record):
+    token = {"epoch": E32, "gen": 0, "seq": 2, "task": "arn:t", "start": "s-1", "definition": "arn:d", "address": "10.0.0.1",
+             "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+    assert cli.status(readers_for(typed(dict(STATE, phase="awake", start="s-1", route="direct", prepared=token, direct_seen=2, commit_seen=3, goal=None), JOURNAL)),
+                      journal=lambda: [], now=2000) == 0
+    out = capsys.readouterr().out
+    assert "route:       direct, generation 0; no goal" in out and "token:       of the direct 2, generation 0: task arn:t, start s-1, address 10.0.0.1" in out
+    left = {"seq": 4, "gen": 1, "epoch": E32, "task": "arn:t", "start": "s-1", "definition": "arn:d", "address": "10.0.0.1", "at": 1990,
+            "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+    state = dict(STATE, phase="awake", start="s-1", route="leaving", route_gen=1, leave_seen=4, goal=None, left=left,
+                 leaving={"seq": 4, "gen": 1, "epoch": E32, "since": 1900, "retry": 0})
+    assert cli.status(readers_for(typed(state, JOURNAL)), journal=lambda: [], now=2000) == 0
+    assert "witness:     the leave 4 completed (generation 1) for task arn:t, start s-1, 10 s ago" in capsys.readouterr().out
+
+
 def test_status_names_a_held_receipt_of_the_name(capsys, record):
     held = {"claim": "c" * 32, "outcome": "unanswered", "detail": "the write was not answered"}
     assert cli.status(readers_for(typed(dict(STATE, phase="publishing", held=held), JOURNAL)), journal=lambda: [], now=2000) == 0
@@ -283,6 +322,14 @@ def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_rec
     assert "operator:    hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"" in capsys.readouterr().out
 
 
+TOKEN = {"epoch": "e", "gen": 0, "seq": 1, "task": "arn:t", "start": "s", "definition": "d", "address": "a", "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+LEFT = {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "definition": "d", "address": "a", "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}, "at": 1}
+
+
+def less(member, key):
+    return {name: value for name, value in member.items() if name != key}
+
+
 @pytest.mark.parametrize("more", [{"open": "op-1"}, {"open": {"id": "g", "kind": "gate", "commands": []}}, {"open": {"id": "x", "kind": "repair"}},
                                   {"affected": [1]}, {"done": ["started"]}, {"held": "c"}, {"cycle": {"seq": 3}},
                                   # what formatting alone would have shown as a value, and times that are not finite
@@ -299,7 +346,28 @@ def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_rec
                                   {"why": 0}, {"gate": {"state": "closed", "seq": 4}}, {"gate": {"admission": "shut", "seq": 4}}, {"gate": {"admission": "open", "seq": True}},
                                   {"gate": []}, {"route": ""}, {"open": {"id": "op", "kind": "scale", "count": 0, "outcome": "refused", "at": 1}},
                                   {"open": {"id": "", "kind": "scale", "count": 0, "outcome": "accepted", "at": 1}}, {"wake": 0}, {"cycle": False}, {"done": ""},
-                                  {"affected": {}}, {"held": False}, {"back_seen": True}, {"open": {"id": "g", "kind": "gate", "commands": [{"admission": "open", "seq": False}]}}])
+                                  {"affected": {}}, {"held": False}, {"back_seen": True}, {"open": {"id": "g", "kind": "gate", "commands": [{"admission": "open", "seq": False}]}},
+                                  # part 5 (4b, v .17): the route's members, by the owner's own validation and what --status renders of them
+                                  {"route": "sideways"}, {"route_gen": -1}, {"leave_seen": True}, {"route": "direct", "prepared": {"gen": 0}},
+                                  {"prepared": {"epoch": "e", "gen": 0, "seq": 1, "task": "arn:t", "start": "s", "definition": "d", "address": "a"}},
+                                  {"route": "direct", "prepared": {"epoch": "e", "gen": 0, "seq": 1, "task": 5, "start": "s", "definition": "d", "address": "a"}},
+                                  {"leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 1, "retry": 0}},
+                                  {"route": "leaving", "leaving": {"seq": 1, "gen": 1, "epoch": "e", "retry": 0}},
+                                  {"route": "leaving", "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": float("inf"), "retry": 0}},
+                                  {"halt": {"kind": "count-refused", "count": 1, "op": "op", "at": 1, "after": 0}},
+                                  {"phase": "halted", "halt": {"kind": "count-refused", "count": 2, "op": "op", "at": 1, "after": 0}},
+                                  {"left": {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "at": "x"}},
+                                  {"route_work": {"purpose": "dance", "seq": 1, "gen": 0, "epoch": "e"}},
+                                  # v .19: every member in its WHOLE form, by the owner's one validator
+                                  {"route": "direct", "prepared": less(TOKEN, "seq")}, {"route": "direct", "prepared": less(TOKEN, "task")},
+                                  {"route": "direct", "prepared": less(TOKEN, "name")}, {"route": "direct", "prepared": dict(TOKEN, seq=True)},
+                                  {"route": "direct", "prepared": dict(TOKEN, gen=float("nan"))}, {"route": "direct", "prepared": dict(TOKEN, name=dict(TOKEN["name"], revision=True))},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 10 ** 400, "retry": 0}},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 1, "retry": 0}, "left": less(LEFT, "name")},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 1, "retry": 0}, "left": dict(LEFT, at=float("inf"))},
+                                  {"back_done": {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "at": float("nan")}},
+                                  {"phase": "halted", "halt": {"kind": "not-adoptable", "count": 1, "op": "op", "at": 1, "after": 0}},
+                                  {"goal": {"kind": "back", "seq": 2, "epoch": "e", "since": 1}}])
 def test_status_says_an_owner_state_of_another_form_as_unreadable_never_in_part(capsys, record, more):
     assert cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: [], now=2000) == 1
     out = capsys.readouterr().out

@@ -727,8 +727,9 @@ def op(kind, seq=4, at=NOW - 30, **more):
     return {"kind": kind, "seq": seq, "at": at, "by": "arn:aws:iam::123456789012:user/igor", "id": "0" * 32, **more}
 
 
-PROOF = {"epoch": "e1", "seq": 3, "task": TASK, "start": "s1", "definition": DEFINITION, "address": IP, "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
-NOTHING = {"wake": 0, "sleep": 0, "back": 0, "direct": 0, "leave": 0, "commit": None}
+PROOF = {"epoch": "e1", "gen": 0, "seq": 3, "task": TASK, "start": "s1", "definition": DEFINITION, "address": IP, "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+NOTHING = {"wake": 0, "sleep": 0, "route": None}           # the owner's contract 4b, v .17: one typed latest route intent (D3)
+NEW = {"epoch": "e1", "gen": 0}                            # a new-form route intent carries the owner's epoch and its generation
 WANTED = [
     ("no item at all", None, NOTHING),
     ("a visitor's wake alone", {"wake_pending": 2}, dict(NOTHING, wake=2)),
@@ -739,10 +740,15 @@ WANTED = [
     ("a sleep a minute ahead of this clock", {"seq": 4, "op": op("sleep", at=NOW + 60)}, dict(NOTHING, sleep=4)),
     ("a sleep further ahead", {"seq": 4, "op": op("sleep", at=NOW + 61)}, NOTHING),
     ("an operator's wake", {"wake_pending": 3, "seq": 4, "op": op("wake")}, dict(NOTHING, wake=3)),
-    ("the way back", {"seq": 7, "op": op("back", seq=7, at=NOW - 86400)}, dict(NOTHING, back=7)),
-    ("a direct", {"seq": 3, "op": op("direct", seq=3)}, dict(NOTHING, direct=3)),
-    ("a leave", {"seq": 4, "op": op("leave")}, dict(NOTHING, leave=4)),
-    ("a commit with its token", {"seq": 4, "op": dict(op("commit"), token=PROOF, **{"for": 3})}, dict(NOTHING, commit={"seq": 4, "for": 3, "token": PROOF})),
+    ("an old-form back (refused once by the owner, never unreadable)", {"seq": 7, "op": op("back", seq=7, at=NOW - 86400)}, dict(NOTHING, route={"kind": "back", "seq": 7, "old": True})),
+    ("an old-form direct", {"seq": 3, "op": op("direct", seq=3)}, dict(NOTHING, route={"kind": "direct", "seq": 3, "old": True})),
+    ("an old-form commit, whatever it carries", {"seq": 4, "op": dict(op("commit"), token=PROOF, **{"for": 3})}, dict(NOTHING, route={"kind": "commit", "seq": 4, "old": True})),
+    ("a direct", {"seq": 3, "op": op("direct", seq=3, **NEW)}, dict(NOTHING, route={"kind": "direct", "seq": 3, "old": False, **NEW})),
+    ("a leave", {"seq": 4, "op": op("leave", **NEW)}, dict(NOTHING, route={"kind": "leave", "seq": 4, "old": False, **NEW})),
+    ("a commit with its token", {"seq": 4, "op": dict(op("commit", **NEW), token=PROOF, **{"for": 3})},
+     dict(NOTHING, route={"kind": "commit", "seq": 4, "old": False, "for": 3, "token": PROOF, **NEW})),
+    ("a back for its leave", {"seq": 7, "op": op("back", seq=7, epoch="e1", gen=1, leave=4)}, dict(NOTHING, route={"kind": "back", "seq": 7, "old": False, "epoch": "e1", "gen": 1, "leave": 4})),
+    ("a retry of its leave", {"seq": 8, "op": op("retry", seq=8, epoch="e1", gen=1, leave=4)}, dict(NOTHING, route={"kind": "retry", "seq": 8, "old": False, "epoch": "e1", "gen": 1, "leave": 4})),
 ]
 
 
@@ -769,11 +775,20 @@ MALFORMED = [
     ("a sequence that is no whole number, though it equals the item's", {"seq": 4, "op": op("sleep", seq=4.0)}),
     ("a sequence of 0", {"seq": 4, "op": op("back", seq=0)}),
     ("a time that is no number", {"seq": 4, "op": op("sleep", at="now")}),
-    ("a commit without its token", {"seq": 4, "op": dict(op("commit"), **{"for": 3})}),
-    ("a commit without the direct it is for", {"seq": 4, "op": dict(op("commit"), token=PROOF)}),
-    ("a commit for a later direct", {"seq": 4, "op": dict(op("commit"), token=PROOF, **{"for": 4})}),
-    ("a token without its task", {"seq": 4, "op": dict(op("commit"), token=without(PROOF, "task"), **{"for": 3})}),
-    ("a token without the name's claim", {"seq": 4, "op": dict(op("commit"), token=dict(PROOF, name=without(PROOF["name"], "claim")), **{"for": 3})}),
+    ("a commit without its token", {"seq": 4, "op": dict(op("commit", **NEW), **{"for": 3})}),
+    ("a commit without the direct it is for", {"seq": 4, "op": dict(op("commit", **NEW), token=PROOF)}),
+    ("a commit for a later direct", {"seq": 4, "op": dict(op("commit", **NEW), token=PROOF, **{"for": 4})}),
+    ("a token without its task", {"seq": 4, "op": dict(op("commit", **NEW), token=without(PROOF, "task"), **{"for": 3})}),
+    ("a token without the name's claim", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, name=without(PROOF["name"], "claim")), **{"for": 3})}),
+    ("a token without its generation", {"seq": 4, "op": dict(op("commit", **NEW), token=without(PROOF, "gen"), **{"for": 3})}),
+    # v .19: a commit for D carries D's own token, of the intent's epoch and generation
+    ("a commit for another direct than its token's", {"seq": 4, "op": dict(op("commit", **NEW), token=PROOF, **{"for": 2})}),
+    ("a commit whose token is of another epoch", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, epoch="e0"), **{"for": 3})}),
+    ("a commit whose token is of another generation", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, gen=1), **{"for": 3})}),
+    ("a new-form intent without its generation", {"seq": 4, "op": op("leave", epoch="e1")}),
+    ("a new-form intent whose generation is no whole number", {"seq": 4, "op": op("leave", epoch="e1", gen="1")}),
+    ("a retry without the leave it retries", {"seq": 4, "op": op("retry", **NEW)}),
+    ("a back whose leave is no sequence", {"seq": 4, "op": op("back", leave="4", **NEW)}),
     ("a pending wake that is no whole number", {"wake_pending": 1.5}),
     ("a pending wake below 0", {"wake_pending": -1}),
     ("an intent that is no mapping", {"seq": 4, "op": "sleep"}),

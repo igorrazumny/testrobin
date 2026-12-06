@@ -6,8 +6,9 @@ are the contract's traces 34 and 35 (the step 6 owner design, I3 and section 4a.
 will be: the write that journals it can be unanswered and still land. So "stale" is said of it only behind a fence, and
 the call that journalled it lets go of what it knows only behind the same fence. And after a save that is not confirmed
 the state read back is asked the same question as at entry: another recorded answer is never the receipt's. The
-two cases of a back intent around a late refusal are kept here, beside the walk. They are a file of their
-own because the owner's suite is near the size a code file may have.
+two cases of a back intent around a late refusal are kept here, beside the walk, in v .17's protocol (the
+way back begins with a leave, a halt ends its goal and a retry takes it up). They are a file of their own because the
+owner's suite is near the size a code file may have.
 """
 import copy
 import importlib.util
@@ -294,30 +295,45 @@ def test_the_call_that_sent_a_change_hands_its_receipt_back_when_the_state_read_
     assert phase(w) == "asleep" and w.calls.count(("scale", 0)) == 1
 
 
-def test_a_back_intent_written_while_a_start_had_no_answer_is_new_when_its_refusal_comes_late():
-    """The first back case: the intent was never taken, because the unanswered
-    start blocked everything. After the late refusal it is a NEW back intent, and it starts the app."""
+def retry(w, seq, leave_seq):
+    """The edge tool's retry R of the leave L under way (4b, v .17, rule 9)."""
+    w.want["route"] = {"kind": "retry", "seq": seq, "epoch": "e1", "gen": w.state["route_gen"], "leave": leave_seq, "old": False}
+
+
+def test_a_leave_written_while_a_start_had_no_answer_is_latched_and_a_retry_takes_it_up_after_the_late_refusal():
+    """The first back case, in v .17: a route intent is a write before the task
+    count's barrier, so the leave is latched at once although the start has no answer. The late refusal halts
+    (count-refused) and ends the goal; nothing takes it up by itself, and a retry under leaving starts the app."""
     w = unanswered(1, applied=False)
-    assert not w.state["back_seen"]
-    w.want["back"], w.alb = 5, True
+    suite.leave(w, 5)
+    assert owner.step(w)["state"] == "progress" and phase(w) == "unresolved" and w.state["route"] == "leaving" and w.state["leave_seen"] == 5
     assert owner.step(w, receipt=late(w, "refused", "ServiceNotActiveException"))["state"] == "recorded" and phase(w) == "halted"
-    run(w)
-    assert phase(w) == "awake" and w.state["back_seen"] == 5 and w.calls.count(("scale", 1)) == 2
-
-
-def test_a_back_intent_that_the_refused_start_was_for_is_not_tried_again_by_itself():
-    """Its second: the back intent was taken by the start that the service then refused, late. Nothing sends that start
-    again; a newer back intent does."""
-    w = asleep_world()
-    w.want["back"], w.alb, w.scale_mode = 5, True, ["lost-not-applied"]
-    run(w)
-    assert phase(w) == "unresolved" and w.state["back_seen"] == 5
-    assert owner.step(w, receipt=late(w, "refused", "ServiceNotActiveException"))["state"] == "recorded"
+    assert w.state["halt"]["kind"] == "count-refused" and w.state["halt"]["count"] == 1 and w.state["goal"] is None and w.state["leaving"]["seq"] == 5
     run(w)
     assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1
-    w.want["back"] = 6
+    retry(w, 6, 5)
     run(w)
-    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 2
+    assert phase(w) == "awake" and w.state["left"]["seq"] == 5 and w.state["retry_seen"] == 6 and w.calls.count(("scale", 1)) == 2
+
+
+def test_a_leave_whose_start_was_refused_late_is_not_tried_again_by_itself():
+    """Its second, in v .17: the leave's way up began with a start that the service then refused, late. Nothing sends
+    that start again; a newer leave is only seen (the return under way keeps its own leave), and a retry of the leave
+    under way takes it up."""
+    w = asleep_world()
+    w.scale_mode = ["lost-not-applied"]
+    suite.leave(w, 5)
+    run(w)
+    assert phase(w) == "unresolved" and w.state["route"] == "leaving" and w.state["leave_seen"] == 5
+    assert owner.step(w, receipt=late(w, "refused", "ServiceNotActiveException"))["state"] == "recorded"
+    run(w)
+    assert phase(w) == "halted" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
+    suite.leave(w, 6)
+    run(w)
+    assert phase(w) == "halted" and w.state["leave_seen"] == 6 and w.state["leaving"]["seq"] == 5 and w.calls.count(("scale", 1)) == 1
+    retry(w, 7, 5)
+    run(w)
+    assert phase(w) == "awake" and w.state["left"]["seq"] == 5 and w.calls.count(("scale", 1)) == 2
 
 
 # --- a receipt of the NAME that the mover does not record (the contract's v .12, section 4a.1, traces 38 and 39) ---
@@ -342,7 +358,7 @@ def test_a_callers_name_receipt_is_let_go_only_behind_the_owners_fence_and_for_t
     version, state = w.version, copy.deepcopy(w.state)
     got = owner.step(w, receipt=NAME)
     assert got["state"] == "stale" and words in got["text"] and "receipt" not in got and "released" not in got and got["again"]
-    assert (w.version, w.state) == (version + 1, state)                    # the fence: the state as it was, one version further
+    assert (w.version, w.state) == (version + 1, owner.route_state(state))  # the fence: the state as read (4b's members by the migration), one version further
     assert ("can no longer be written" in got["text"]) == (seen is NOT_THERE)
 
 

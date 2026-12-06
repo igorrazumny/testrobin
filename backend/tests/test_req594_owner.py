@@ -39,7 +39,10 @@ class World:
         self.version = 5
         self.state = {"epoch": "e1", "phase": "awake", "task": self.task["arn"], "start": "s1", "definition": "testrobin:66", "address": "18.117.5.1",
                       "gate": {"admission": "open", "seq": 1}, "seq_floor": 1, "wake": {"pending": 0, "served": 0}, "sleep_seen": 0, "back_seen": 0,
-                      "open": None, "cycle": None, "deadline": None, "done": []}
+                      "open": None, "cycle": None, "deadline": None, "done": [],
+                      # part 5 (4b, v .17): a sleep is taken only under route direct, so the world starts committed to it
+                      "route": "direct", "route_gen": 0, "prepared": {"epoch": "e1", "gen": 0, "seq": 1, "task": self.task["arn"], "start": "s1",
+                                                                       "definition": "testrobin:66", "address": "18.117.5.1", "name": {"revision": 8, "claim": "c0", "id": "n0"}}}
         self.save_mode, self.gate_mode, self.scale_mode, self.mover_script = [], [], [], []
         self.calls = []                                 # every external action, in order
         self.stopped, self.ids, self.service_fails = [], 0, 0
@@ -195,6 +198,28 @@ def bare(goal):
     return {k: v for k, v in (goal or {}).items() if k != "since"}
 
 
+def leave(w, seq):
+    """The edge tool's leave L of the owner's current generation (4b, v .17, rule 4)."""
+    w.want["route"] = {"kind": "leave", "seq": seq, "epoch": "e1", "gen": w.state.get("route_gen", 0), "old": False}
+
+
+def back(w, seq):
+    """The edge tool's back B for the completed leave whose witness is current (rule 5)."""
+    left = w.state["left"]
+    w.want["route"] = {"kind": "back", "seq": seq, "epoch": "e1", "gen": w.state["route_gen"], "leave": left["seq"], "old": False}
+
+
+def return_to_alb(w, l_seq, b_seq):
+    """The whole way back of v .17: a leave latched and completed (its witness), then a back and its back_done."""
+    leave(w, l_seq)
+    run(w)
+    assert w.state["route"] == "leaving" and (w.state["left"] or {}).get("seq") == l_seq, (phase(w), w.state.get("why"))
+    w.alb = True                                         # the edge tool moves the edge back to the load balancer
+    back(w, b_seq)
+    run(w)
+    assert w.state["route"] == "alb" and (w.state["back_done"] or {}).get("seq") == b_seq, (phase(w), w.state.get("why"))
+
+
 def test_one_sleep_and_one_wake_in_the_contracts_order():
     w = World()
     w.want["sleep"] = 1
@@ -281,7 +306,8 @@ def test_a_task_replaced_before_the_stop_was_launched_is_brought_up_and_nothing_
     run(w), run(w)
     assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and w.state["start"] == w.task["start"] and ("scale", 0) not in w.calls
     assert w.name == ("live", w.task["address"]) and not w.app["closed"] and w.state["sleep_seen"] == 1
-    assert [d["what"] for d in w.state["done"]][-2:] == ["abandoned", "awake"]
+    assert [d["what"] for d in w.state["done"]][-3:] == ["abandoned", "prepared", "awake"]       # rule 6 under direct: the token rebuilt
+    assert w.state["route"] == "direct" and w.state["prepared"]["task"] == w.task["arn"] and w.state["route_work"] is None
 
 
 def test_an_unanswered_stop_is_settled_by_no_count_and_no_start_follows_it():
@@ -298,8 +324,8 @@ def test_an_unanswered_stop_is_settled_by_no_count_and_no_start_follows_it():
         seen, last = run(w)
     assert last["state"] == "unresolved" and phase(w) == "unresolved" and ("scale", 1) not in w.calls and w.calls.count(("scale", 0)) == 1
     assert w.state["wake"]["pending"] == 2 and w.state["wake"]["served"] == 0 and w.state["open"]["outcome"] == "unknown"       # the wake is kept
-    w.want["back"] = 1
-    assert run(w)[1]["state"] == "unresolved" and ("scale", 1) not in w.calls           # the way back is blocked by the same operation
+    leave(w, 1)                                          # v .17: a leave latches over the unknown stop, and the stop's barrier holds
+    assert run(w)[1]["state"] == "unresolved" and ("scale", 1) not in w.calls and w.state["route"] == "leaving" and w.state["left"] is None
 
 
 def test_a_stop_journalled_without_its_receipt_reads_as_maybe_sent():
@@ -513,41 +539,51 @@ def test_the_way_back_goes_through_this_owner_and_not_through_the_name():
     w.mover_script = ["unresolved"] * 50
     run(w)
     assert phase(w) == "parking" and w.app["closed"] and run(w)[1]["state"] == "unresolved"
-    w.want["back"], w.alb = 1, True
+    leave(w, 1)                                           # v .17: a leave latches over the unresolved change of the name
+    run(w)
+    assert w.state["route"] == "leaving" and w.state["goal"]["kind"] == "leave" and w.state["left"] is None       # its witness needs the name: it waits for it
+    w.mover_script = []                                   # the name's change is reconciled; the leave's way up publishes, proves, opens
+    run(w)
+    assert phase(w) == "awake" and not w.app["closed"] and w.state["left"]["seq"] == 1 and w.state["sleep_seen"] == 1
+    w.alb = True
+    back(w, 1)
     movers = len([c for c in w.calls if c[0] == "mover"])
     run(w)
-    assert phase(w) == "awake" and not w.app["closed"] and len([c for c in w.calls if c[0] == "mover"]) == movers and w.state["back_seen"] == 1
-    assert w.state["sleep_seen"] == 1 and run(w)[1]["state"] == "idle" and phase(w) == "awake"       # the abandoned sleep does not run again
-    assert w.state["route"] == "alb" and w.state["goal"] is None
-    w.want["sleep"] = 2                                   # while the way back is in force a sleep is refused: the edge does not use the name
+    assert phase(w) == "awake" and len([c for c in w.calls if c[0] == "mover"]) == movers and w.state["back_seen"] == 1   # the way back never touches the name
+    assert run(w)[1]["state"] == "idle" and w.state["route"] == "alb" and w.state["goal"] is None and w.state["back_done"]["seq"] == 1
+    w.want["sleep"] = 2                                   # under route alb a sleep is refused (rule 1): the edge does not use the name
     run(w)
     assert phase(w) == "awake" and w.state["sleep_seen"] == 2 and w.state["done"][-1]["what"] == "sleep refused" and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
-    w = World()                                          # from asleep the way back starts the task and does not publish
+    w = World()                                          # from asleep the leave starts the task; after the back nothing publishes
     w.want["sleep"] = 2
     run(w)
     w.clock += 121
     run(w)
     assert phase(w) == "asleep"
-    w.want["back"], w.alb = 2, True
-    movers = len([c for c in w.calls if c[0] == "mover"])
-    run(w)
-    assert phase(w) == "awake" and len([c for c in w.calls if c[0] == "mover"]) == movers and w.calls.count(("scale", 1)) == 1
+    return_to_alb(w, 2, 2)
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1
 
 
 def test_a_back_intent_comes_before_the_stop_and_the_sleep_it_abandons_is_consumed():
-    """Regression case."""
+    """A leave latched in `waiting` comes before
+    the stop (no stop is sent after it), its way up abandons and consumes the sleep, and the back follows its witness."""
     w = World()
     w.want["sleep"] = 7
     run(w)
     assert phase(w) == "waiting"
-    w.want["back"], w.alb = 9, True
-    w.clock += 121                                       # the deadline passes with the back intent there
+    leave(w, 9)
+    w.clock += 121                                       # the deadline passes with the leave there
     run(w)
     assert phase(w) == "awake" and ("scale", 0) not in w.calls and not w.app["closed"] and w.state["sleep_seen"] == 7
+    assert w.state["route"] == "leaving" and w.state["left"]["seq"] == 9
+    w.alb = True
+    back(w, 3)
+    run(w)
+    assert w.state["route"] == "alb" and w.state["back_done"]["seq"] == 3 and phase(w) == "awake"
     for _ in range(3):
         assert run(w)[1]["state"] == "idle"
     assert len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1 and phase(w) == "awake"
-    w.want["sleep"] = 8                                   # a later sleep is a new intent, and is refused while the way back is in force
+    w.want["sleep"] = 8                                   # a later sleep is a new intent, and is refused under route alb (rule 1)
     run(w)
     assert phase(w) == "awake" and w.state["sleep_seen"] == 8 and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
 
@@ -589,7 +625,9 @@ def test_the_bound_task_is_its_arn_its_definition_and_its_address():
     w = World()
     w.task["address"] = "18.117.5.77"                     # the same ARN at another address is not the bound task
     run(w)
-    assert phase(w) == "awake" and w.state["address"] == "18.117.5.77" and [d["what"] for d in w.state["done"]][-2:] == ["abandoned", "awake"]
+    assert phase(w) == "awake" and w.state["address"] == "18.117.5.77" and "abandoned" in [d["what"] for d in w.state["done"]][-3:]
+    # v .19: a changed binding is a replacement for the route too: under direct the token is rebuilt for the new address
+    assert w.state["route"] == "direct" and w.state["prepared"]["address"] == "18.117.5.77" and w.name == ("live", "18.117.5.77")
 
 
 @pytest.mark.parametrize("answer, saves, ends", [("ok", ["ok", "unknown-lost", "unknown-lost"], "asleep"), ("ok", ["ok", "raise", "raise"], "asleep"),
@@ -893,12 +931,14 @@ def test_the_way_back_with_no_task_starts_one_and_consumes_the_sleep():
     w.want["sleep"] = 5
     run(w)
     assert phase(w) == "waiting"
-    w.want["back"], w.alb, w.pending = 1, True, 1         # asked while the service is between two tasks: waited for, nothing adopted
-    assert run(w)[1]["state"] == "pending" and phase(w) == "waiting" and w.state["back_seen"] == 0
+    leave(w, 1)                                          # v .17: latched at once; while the service is between two tasks its way up waits
+    w.pending = 1
+    assert run(w)[1]["state"] == "pending" and phase(w) == "waiting" and w.state["route"] == "leaving" and w.state["left"] is None
     w.pending = 0
     w.task, w.desired = None, 0                          # the task is gone and nothing is wanted of the service
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and w.state["sleep_seen"] == 5
+    assert w.state["left"]["seq"] == 1 and w.state["left"]["task"] == w.task["arn"]
     assert run(w)[1]["state"] == "idle" and len([c for c in w.calls if c[0] == "gate" and c[1] == "closed"]) == 1
 
 
@@ -939,20 +979,23 @@ def test_a_task_that_is_still_the_bound_one_does_not_make_an_unsettled_service_s
 
 @pytest.mark.parametrize("gone", [False, True])
 def test_the_way_back_from_awake_reads_the_task_that_is_there_and_proves_it(gone):
-    """The cached phase 'awake' is no proof."""
+    """The cached phase 'awake' is no proof (v .17: a leave latched at awake proves the task that is there)."""
     w = World()
     w.replace()                                          # ECS replaced the task; the owner has not looked since; the new one is closed
-    w.alb = True
     if gone:
         w.task = None
-    w.want["back"] = 7
+    leave(w, 7)
     seen, last = run(w)
     if gone:
-        assert last["state"] == "pending" and w.state["back_seen"] == 0 and phase(w) == "awake"      # nothing is acknowledged while no app runs
+        assert last["state"] == "pending" and w.state["route"] == "leaving" and w.state["left"] is None and phase(w) == "awake"      # no witness while no app runs
         w.replace()
         run(w)
-    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and w.state["start"] == w.task["start"] and not w.app["closed"] and w.state["back_seen"] == 7
-    assert [c[0] for c in w.calls] == ["gate"] and w.state["route"] == "alb"      # proved and opened; the name was not touched
+    assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and w.state["start"] == w.task["start"] and not w.app["closed"]
+    assert w.state["left"]["task"] == w.task["arn"] and not [c for c in w.calls if c[0] == "scale"]      # proved and opened; nothing scaled
+    w.alb = True
+    back(w, 1)
+    run(w)
+    assert w.state["route"] == "alb" and w.state["back_done"]["seq"] == 1 and w.state["back_done"]["task"] == w.task["arn"]
 
 
 def test_every_task_seen_during_an_accepted_stop_must_read_as_stopped():
@@ -1033,7 +1076,10 @@ def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading
     """Trace 28: a missing or malformed list is never taken for an empty one, in any phase. With a sleep wanted while
     awake, a stop completing, and a start wanted while asleep: the call stops, and nothing is written or sent."""
     w = {"awake": World, "stopping": stopping_world, "asleep": asleep_world}[at]()
-    w.want.update({"awake": {"sleep": w.want["sleep"] + 1}, "stopping": {}, "asleep": {"back": 1}}[at])
+    if at == "asleep":                                   # a start wanted while asleep: a wake latched before this reading
+        w.want["wake"], w.state["wake"] = 1, {"pending": 1, "served": 0}
+    else:
+        w.want.update({"awake": {"sleep": w.want["sleep"] + 1}, "stopping": {}}[at])
     if at == "stopping":
         w.stop_task()                                    # with an empty list this reading would complete the stop
     real = w.service
@@ -1053,13 +1099,14 @@ def test_a_reading_that_does_not_say_which_tasks_the_service_lists_is_no_reading
 
 
 def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_not_the_origin_name():
-    """Regression case."""
+    """In v .17: after the back (route alb, no route work) a replacement is proved through the public name."""
     w = World()
     w.want["sleep"] = 1
-    w.mover_script = ["unresolved"] * 60
     run(w)
-    w.want["back"], w.alb = 2, True
+    w.clock += 121
     run(w)
+    assert phase(w) == "asleep"
+    return_to_alb(w, 1, 2)
     assert phase(w) == "awake"
     movers = len([c for c in w.calls if c[0] == "mover"])
     w.replace()
@@ -1067,9 +1114,9 @@ def test_after_the_way_back_a_replacement_is_recovered_through_the_public_name_n
     assert phase(w) == "awake" and w.state["task"] == w.task["arn"] and not w.app["closed"] and len([c for c in w.calls if c[0] == "mover"]) == movers
 
 
-@pytest.mark.parametrize("goal", ["back", "recover", "wake"])
+@pytest.mark.parametrize("goal", ["leave", "recover", "wake"])
 def test_a_start_that_was_never_launched_does_not_finish_what_it_was_for(goal):
-    """Regression case."""
+    """v .17: a leave's goal like the others."""
     w = waiting_world()
     w.clock += 121
     if goal == "recover":
@@ -1084,8 +1131,9 @@ def test_a_start_that_was_never_launched_does_not_finish_what_it_was_for(goal):
     else:
         run(w)
     assert phase(w) == "asleep"
-    if goal == "back":
-        w.want["back"], w.alb = 4, True
+    if goal == "leave":
+        leave(w, 4)
+        owner.step(w)                                    # the latch (2b)
     if goal == "wake":
         w.want["wake"] = 2
         owner.step(w)
@@ -1104,9 +1152,11 @@ def test_a_way_back_over_an_unanswered_close_keeps_the_close_in_the_envelope_unt
     run(w)
     assert phase(w) == "closing" and w.app["closed"]
     close = w.state["open"]["commands"][0]
-    w.want["back"], w.alb = 1, True
-    owner.step(w)
-    assert phase(w) == "proving" and w.state["carried"] == [close]
+    leave(w, 1)                                          # v .17: a leave latched in closing; its way up carries the close
+    owner.step(w), owner.step(w)                         # the latch, then the cycle void with the close carried
+    assert phase(w) == "publishing" and w.state["carried"] == [close]
+    owner.step(w)                                        # the name confirmed for the bound task
+    assert phase(w) == "proving"
     owner.step(w)
     assert phase(w) == "opening" and w.state["open"]["commands"][0] == close and w.state["open"]["commands"][1]["seq"] > close["seq"]
     w.gate_mode = ["lost-after"]                         # the open's answer is lost too: both stay, the same open is repeated
@@ -1125,7 +1175,9 @@ def test_a_start_for_the_way_back_goes_straight_to_proving():
     w.clock += 121
     run(w)
     assert phase(w) == "asleep"
-    w.want["back"], w.alb = 3, True
+    w.state.update(route="alb", prepared=None)           # v .17: under route alb with no route work (as after a back)
+    w.want["wake"], w.alb = 1, True
+    owner.step(w)                                        # the wake latched
     owner.step(w)                                        # the start is journalled, sent and accepted
     assert phase(w) == "starting" and w.state["route"] == "alb"
     done = len(w.state["done"])
@@ -1135,26 +1187,15 @@ def test_a_start_for_the_way_back_goes_straight_to_proving():
     assert phase(w) == "awake" and "abandoned" not in [d["what"] for d in w.state["done"][done:]]
 
 
-def test_the_way_back_asked_of_an_app_that_is_awake_and_unchanged_is_still_proved_and_opened():
-    """A new back intent is taken from awake too, also when the bound task is still the one that runs."""
-    w = World()
-    w.want["back"], w.alb = 3, True
-    run(w)
-    gates = [c for c in w.calls if c[0] == "gate"]
-    assert phase(w) == "awake" and w.state["back_seen"] == 3 and w.state["route"] == "alb" and w.state["goal"] is None
-    assert [g[1] for g in gates] == ["open"] and gates[0][2] > 1 and [c[0] for c in w.calls] == ["gate"]
-    assert run(w)[1]["state"] == "idle" and len(w.calls) == 1      # asked once, done once
-
-
 def test_the_way_back_is_taken_up_again_by_its_goal_when_its_start_was_never_launched_before_asleep():
     """The intent is marked as seen when its start is journalled; a start that never went out, from a phase that is not
     asleep, leaves the goal, and the goal brings the owner back to it."""
     w = waiting_world()
     w.task, w.desired = None, 0                          # the task is gone and nothing is wanted of the service
-    w.want["back"], w.alb = 4, True
+    leave(w, 4)                                          # v .17: the leave's goal, as the back's was
     w.scale_mode = ["unsent"]
-    owner.step(w)
-    assert phase(w) == "waiting" and w.state["back_seen"] == 4 and bare(w.state["goal"]) == {"kind": "back", "seq": 4} and ("scale", 1) not in w.calls
+    owner.step(w), owner.step(w)                         # the latch; the start that never went out
+    assert phase(w) == "waiting" and w.state["leave_seen"] == 4 and bare(w.state["goal"]) == {"kind": "leave", "seq": 4} and ("scale", 1) not in w.calls
     run(w)
     assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 1 and ("scale", 0) not in w.calls and not w.app["closed"] and w.state["goal"] is None
 
@@ -1220,38 +1261,23 @@ def test_stopped_evidence_for_every_task_is_not_asleep_while_the_service_still_s
     assert phase(w) == "asleep" and w.calls.count(("scale", 0)) == 1
 
 
-@pytest.mark.parametrize("task, desired", [(True, 0), (True, 2), (False, 2)])
-def test_the_way_back_stops_like_every_task_phase_when_the_service_wants_another_count(task, desired):
-    """The desired count belongs to the way back's checks too: with a task there the service must want one, and a task
-    is started only when none is there and none is wanted. Nothing is written, so the intent is not taken either."""
-    w = World()
-    if not task:
-        w.task = None
-    w.want["back"], w.alb, w.desired = 3, True, desired
-    before = copy.deepcopy(w.state)
-    for _ in range(3):
-        got = owner.step(w)
-        assert got["state"] == "stopped" and "somebody else changed it" in got["text"] and w.state == before and w.calls == []
-    w.desired = 1 if task else 0
-    run(w)
-    assert phase(w) == "awake" and w.state["back_seen"] == 3 and not w.app["closed"]
-
-
 def test_a_start_the_service_refuses_halts_and_is_not_sent_again_until_a_new_back_intent():
     """A refusal is the service's own answer that nothing was applied: it ends what the start was for, whatever that
     was, and only a NEW back intent takes it up. A pending wake is kept."""
     w = waiting_world()
-    w.task, w.desired = None, 0                          # the way back, from a phase that is not asleep
-    w.want["back"], w.alb = 4, True
+    w.task, w.desired = None, 0                          # the leave's way up, from a phase that is not asleep
+    leave(w, 4)
     w.scale_mode = ["refused"] * 3
     for _ in range(3):
         run(w)
     assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and "refused the task count 1" in w.state["why"]
-    assert bare(w.state["done"][-1]["for"]) == {"kind": "back", "seq": 4}
-    w.scale_mode = []
-    w.want["back"] = 5
+    assert bare(w.state["done"][-1]["for"]) == {"kind": "leave", "seq": 4}
+    assert (w.state["halt"]["kind"], w.state["halt"]["count"], w.state["halt"]["after"]) == ("count-refused", 1, 0) and w.state["route_work"]["seq"] == 4
+    w.scale_mode = []                                    # v .17, rule 9: only an explicit retry of the same leave takes it up
+    w.want["route"] = {"kind": "retry", "seq": 1, "epoch": "e1", "gen": w.state["route_gen"], "leave": 4, "old": False}
     run(w)
-    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 2 and w.state["back_seen"] == 5
+    assert phase(w) == "awake" and w.calls.count(("scale", 1)) == 2 and w.state["retry_seen"] == 1 and w.state["leaving"]["retry"] == 1
+    assert w.state["left"]["seq"] == 4 and w.state["halt"] is None
     w = waiting_world()                                  # and a wake, from asleep
     w.clock += 121
     run(w)
@@ -1261,9 +1287,9 @@ def test_a_start_the_service_refuses_halts_and_is_not_sent_again_until_a_new_bac
         run(w)
     assert phase(w) == "halted" and w.calls.count(("scale", 1)) == 1 and w.state["goal"] is None and w.state["wake"] == {"pending": 1, "served": 0}
     w.scale_mode = []
-    w.want["back"], w.alb = 1, True
+    leave(w, 1)                                          # v .17: a halted owner is never quiet: a leave latches and brings the app up
     run(w)
-    assert phase(w) == "awake" and w.state["wake"] == {"pending": 1, "served": 1}
+    assert phase(w) == "awake" and w.state["wake"] == {"pending": 1, "served": 1} and w.state["left"]["seq"] == 1
 
 
 def test_an_open_that_is_journalled_and_not_confirmed_is_repeated_and_never_followed_by_a_third():
@@ -1274,17 +1300,20 @@ def test_an_open_that_is_journalled_and_not_confirmed_is_repeated_and_never_foll
     w.gate_mode = ["lost-after"]                         # the close applied, its answer lost
     run(w)
     close = w.state["open"]["commands"][0]
-    w.want["back"], w.alb = 1, True
-    owner.step(w), owner.step(w)                         # proving; the open journalled over the close
+    leave(w, 1)
+    for _ in range(4):
+        owner.step(w)                                    # the latch; the cycle void (the close carried); the name; the open journalled over the close
+    assert phase(w) == "opening"
     w.gate_mode = ["lost-after"]
     owner.step(w)                                        # the open applied, its answer lost
     first = w.state["open"]["commands"][-1]
-    w.want["back"] = 2                                   # the operator asks again
-    owner.step(w), owner.step(w)
+    leave(w, 2)                                          # the operator asks again: under leaving a later leave is only seen (rule 4)
+    w.gate_mode = ["lost-after"]
+    owner.step(w), owner.step(w)                         # seen; the same open repeated, its answer lost again
     assert phase(w) == "opening" and w.state["open"]["commands"] == [close, first]      # the same envelope, the same open
     run(w)
     opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
-    assert phase(w) == "awake" and not w.app["closed"] and w.state["back_seen"] == 2 and len(opens) == 2 and len({o[2] for o in opens}) == 1
+    assert phase(w) == "awake" and not w.app["closed"] and w.state["leave_seen"] == 2 and w.state["left"]["seq"] == 1 and len({o[2] for o in opens}) == 1
     assert w.state["done"][-1]["superseded"] == [close["seq"]]
     w = World()                                          # a busy close confirmed, the reopen's answer lost, then the way back
     w.app["work"]["run_tasks"] = 1
@@ -1293,10 +1322,10 @@ def test_an_open_that_is_journalled_and_not_confirmed_is_repeated_and_never_foll
     run(w)
     assert phase(w) == "reopening"
     reopen = w.state["open"]["commands"][-1]
-    w.want["back"], w.alb = 1, True
+    leave(w, 1)                                          # v .17: a leave over the unanswered reopen repeats that very open
     run(w)
     opens = [c for c in w.calls if c[0] == "gate" and c[1] == "open"]
-    assert phase(w) == "awake" and not w.app["closed"] and {o[2] for o in opens} == {reopen["seq"]} and w.state["route"] == "alb"
+    assert phase(w) == "awake" and not w.app["closed"] and {o[2] for o in opens} == {reopen["seq"]} and w.state["left"]["seq"] == 1
 
 
 def asleep_world():
@@ -1315,7 +1344,7 @@ SHAPES = {"two running tasks": (2, 0, [], 0), "one pending task": (0, 1, [], 0),
 
 
 @pytest.mark.parametrize("shape", list(SHAPES))
-@pytest.mark.parametrize("asked", ["wake", "back"])
+@pytest.mark.parametrize("asked", ["wake", "leave"])
 def test_a_start_is_sent_only_to_a_service_that_is_positively_empty(shape, asked):
     """The adapter's contract, section 12.1, from two offline probes of 2026-12-02: no single task is not
     no task. With two running tasks, or one that is pending, or one that is only listed yet (the owner's contract v .9:
@@ -1323,10 +1352,11 @@ def test_a_start_is_sent_only_to_a_service_that_is_positively_empty(shape, asked
     started and nothing is written, from asleep and on the way back alike; once the service is empty the start goes
     out, once."""
     w = asleep_world()
-    if asked == "back":                                  # the way back from a phase that is not asleep, with no task and none wanted
+    if asked == "leave":                                 # the leave's way up from a phase that is not asleep, with no task and none wanted
         w.state.update(phase="halted", why="a refusal")
-        w.alb = True
-    w.want[asked] = 1
+        leave(w, 1)
+    else:
+        w.want[asked] = 1
     w.crowd, w.pending, w.lagging, w.draining = SHAPES[shape]
     run(w)                                               # a wake is latched first; then the call stops
     version, state = w.version, copy.deepcopy(w.state)
@@ -1433,24 +1463,7 @@ def test_a_goal_keeps_the_time_it_was_first_set_across_starts_that_were_never_la
     w.clock += 45
     run(w)
     assert phase(w) == "awake" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
-    w.want["back"], w.alb = 1, True                      # a way back asked of an app that is awake: its goal begins now
+    leave(w, 1)                                          # v .17: a leave asked of an app that is awake: its goal begins now
     w.gate_mode = ["lost-before"]
     run(w)
-    assert bare(w.state["goal"]) == {"kind": "back", "seq": 1} and w.state["goal"]["since"] == w.clock
-
-
-def test_the_way_backs_goal_keeps_its_beginning_when_it_is_taken_up_again():
-    w = World()
-    w.want["sleep"] = 5
-    run(w)
-    assert phase(w) == "waiting"
-    w.want["back"], w.alb = 1, True
-    w.task, w.desired, w.scale_mode = None, 0, ["unsent", "unsent"]
-    run(w)
-    first = w.state["goal"]["since"]
-    assert bare(w.state["goal"]) == {"kind": "back", "seq": 1} and first == w.clock and phase(w) == "waiting"
-    w.clock += 40
-    run(w)                                               # taken up again by its goal; the start is never launched a second time
-    assert w.state["goal"]["since"] == first and ("scale", 1) not in w.calls
-    run(w)
-    assert phase(w) == "awake" and w.state["goal"] is None and w.calls.count(("scale", 1)) == 1
+    assert bare(w.state["goal"]) == {"kind": "leave", "seq": 1} and w.state["goal"]["since"] == w.clock == w.state["leaving"]["since"]

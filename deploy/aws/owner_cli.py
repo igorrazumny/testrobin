@@ -122,13 +122,14 @@ INTENT_KEY = {"pk": {"S": "intent#live"}}
 EPOCHS = Path.home() / ".testrobin" / "owner_epochs.jsonl"      # the activation attempts' record (b2.3b writes it)
 NOTHING = "nothing is needed"
 WAITS = {   # per phase: what the owner waits for, and what an operator can do (the owner's contract: I3, I8, I9 and section 4)
-    "awake": ("a sleep intent (refused while the way back is in force) or the way back; a wake asked of an awake app is served at once", NOTHING),
+    "awake": ("a sleep intent (taken only under route direct, refused under every other route) or a route intent of the edge tool; "
+              "a wake asked of an awake app is served at once", NOTHING),
     "closing": ("the app's confirmation of the gate's journalled close; the same command is repeated until it comes", NOTHING),
     "reopening": ("the app's confirmation of the gate's journalled reopen (the app counted work: the sleep is given up); then awake", NOTHING),
     "parking": ("the name parked and confirmed by the mover; then the wait", NOTHING + "; the name's journal is shown below"),
     "waiting": ("the deadline after the confirmed parking; then the stop is sent", NOTHING),
     "stopping": ("the accepted stop to finish: the bound task and every task seen read as stopped, none running or pending, desired 0", NOTHING),
-    "asleep": ("a wake, the way back, or a recovery it still owes; then a start is sent", NOTHING),
+    "asleep": ("a wake, a leave, or a recovery it still owes; then a start is sent", NOTHING),
     "starting": ("the accepted start to finish: exactly one task of the service's selected definition running", NOTHING),
     "publishing": ("the name live for the bound task's address and confirmed by the mover; then proving", NOTHING + "; the name's journal is shown below"),
     "proving": ("the public readiness answer: ready, from the bound task, with its start id; then the gate's open", NOTHING),
@@ -136,7 +137,9 @@ WAITS = {   # per phase: what the owner waits for, and what an operator can do (
     "unresolved": ("the answer of the open change of the task count (why, above): only that change's own answer settles it, and nothing "
                    "opposite is sent meanwhile, the way back included",
                    "hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"; no switch clears an unknown"),
-    "halted": ("nothing: nothing is sent and nothing is tried again by itself (why, above)", "read the reason; only a new back intent takes it up"),
+    "halted": ("nothing: nothing is sent and nothing is tried again by itself (why and the halt, above)",
+               "read the reason; under route leaving only make setup-edge ARGS=\"--to-alb --retry\" takes it up, under another route a leave "
+               "(make setup-edge ARGS=--to-alb)"),
     "updating": ("the release by the code update that froze it (above): until then the owner is inert, a held receipt and a wake included",
                  "when that update's command ended without its release: make owner ARGS=--update-recover"),
 }
@@ -248,6 +251,11 @@ def form_problems(state):
             wrong.append("open, a gate operation, lacks its id or its commands with their admission and sequence")
     elif op is not None:
         wrong.append(f"open is of a kind the owner does not know ({op.get('kind')!r})")
+    owner_ = load("owner")
+    try:
+        owner_.route_state(state)                    # 4b's members, each in its WHOLE form (v .19: the owner's one validator; absent ones read as the migration says)
+    except owner_.Unreadable as bad:
+        wrong.append(f"its route's members are not of their form ({bad})")
     return wrong + [f"{member} is not {what}" for member, (ok, what) in OPTIONAL.items() if state.get(member) is not None and not ok(state[member])]
 
 
@@ -305,8 +313,18 @@ def described(state, version, jversion, now):
     if state.get("deadline") is not None:
         lines.append(f"deadline:    {until(state['deadline'], now)}; then the stop is sent")
     lines.append(f"held:        the mover's receipt for claim {held['claim']}, outcome {held['outcome']}; it is handed in first at the next step" if held else "held:        nothing")
-    lines.append(f"route:       {state.get('route')}; " + (f"goal {goal['kind']} since {age(goal.get('since'), now)}" if goal else "no goal"))
-    lines.append(f"wake:        pending {wake.get('pending', 0)}, served {wake.get('served', 0)}; back_seen {state.get('back_seen', 0)}, sleep_seen {state.get('sleep_seen', 0)}")
+    r = load("owner").route_state(state)             # 4b's members (v .17), absent ones as the migration reads them; form_problems admitted them
+    token, work, leaving, left, back, halt = (r[key] for key in ("prepared", "route_work", "leaving", "left", "back_done", "halt"))
+    lines.append(f"route:       {r['route']}, generation {r['route_gen']}; "
+                 + (f"goal {goal['kind']}" + ("" if goal.get("seq") is None else f" {goal['seq']}") + f" since {age(goal.get('since'), now)}" if goal else "no goal"))
+    lines.append("token:       " + (f"of the direct {token['seq']}, generation {token['gen']}: task {token['task']}, start {token['start']}, address {token['address']}" if token else "none"))
+    lines.append("route work:  " + (f"{work['purpose']} {work['seq']}, generation {work['gen']}" if work else "none"))
+    lines.append("leaving:     " + (f"the leave {leaving['seq']}, generation {leaving['gen']}, since {age(leaving['since'], now)}; the last retry taken {leaving['retry']}" if leaving else "none"))
+    lines.append("witness:     " + (f"the leave {left['seq']} completed (generation {left['gen']}) for task {left['task']}, start {left['start']}, {age(left['at'], now)}" if left else "none"))
+    lines.append("back done:   " + (f"the back {back['seq']} (generation {back['gen']}) for task {back['task']}, {age(back['at'], now)}; history, not a reading that the app is up" if back else "none"))
+    lines.append("halt:        " + (f"{halt['kind']}" + ("" if "count" not in halt else f" (the count {halt['count']})") + f" of {halt['op']}, after the retry {halt['after']}, {age(halt['at'], now)}" if halt else "none"))
+    lines.append(f"wake:        pending {wake.get('pending', 0)}, served {wake.get('served', 0)}")
+    lines.append(f"seen:        sleep {state.get('sleep_seen', 0)}; direct {r['direct_seen']}, commit {r['commit_seen']}, leave {r['leave_seen']}, back {state.get('back_seen', 0)}, retry {r['retry_seen']}")
     lines.extend(f"done:        {entry['what']} ({age(entry.get('at'), now)})" for entry in (state.get("done") or [])[-3:])
     if state.get("why"):
         lines.append(f"why:         {state['why']}")

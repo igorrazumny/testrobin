@@ -219,9 +219,13 @@ class Cloud:
 
     def __init__(self):
         journal = dict(shelf.journal("live", FIRST), handover=dict(shelf.journal()["handover"], name=NAME, zone=base.ZONE))
+        published = journal["published"]
         state = {"epoch": "e1", "phase": "awake", "task": TASKS.format(1), "start": "s1", "definition": base.DEFINITION, "address": FIRST, "held": None,
                  "gate": {"admission": "open", "seq": 1}, "seq_floor": 1, "wake": {"pending": 0, "served": 0}, "sleep_seen": 0, "back_seen": 0,
-                 "open": None, "cycle": None, "deadline": None, "done": []}
+                 "open": None, "cycle": None, "deadline": None, "done": [],
+                 # part 5 (4b, v .17): a sleep is taken only under route direct, so the cloud starts committed to it
+                 "route": "direct", "route_gen": 0, "prepared": {"epoch": "e1", "gen": 0, "seq": 1, "task": TASKS.format(1), "start": "s1", "definition": base.DEFINITION,
+                                                                  "address": FIRST, "name": {"revision": published["rev"], "claim": published["claim"], "id": published["id"]}}}
         self.table = shelf.Table(state, journal)
         self.table.item["deploy"] = {"S": json.dumps(base.RECORD)}
         self.intent, self.clock, self.made = {}, NOW, 1

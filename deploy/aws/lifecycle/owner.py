@@ -77,6 +77,13 @@ WAIT_SECONDS = 120          # between the confirmed parking and the stop (the pl
 KEEP = 20                   # completed entries kept; an open operation and a held receipt are never in this list
 PHASES = ("awake", "closing", "reopening", "parking", "waiting", "stopping", "asleep", "starting", "publishing", "proving",
           "opening", "unresolved", "halted")
+ROUTE_MODEL = "4b-v17"      # the route model this code implements (the owner's contract 4b, v .17): the update's guard
+ROUTES = ("alb", "prepared", "direct", "leaving")
+PURPOSES = ("prepare", "reprepare", "reprepare-direct", "commit", "leave")
+HALT_KINDS = ("count-refused", "not-adoptable", "name-refused")
+WATERMARKS = {"direct": "direct_seen", "commit": "commit_seen", "leave": "leave_seen", "back": "back_seen", "retry": "retry_seen"}
+ROUTE_MEMBERS = {"route_gen": 0, "direct_seen": 0, "commit_seen": 0, "leave_seen": 0, "retry_seen": 0, "prepared": None,
+                 "route_work": None, "leaving": None, "left": None, "back_done": None, "halt": None}      # an ABSENT member reads as this (4b, the migration)
 MOVER_PROGRESS = ("prepared", "marked", "sent", "recorded", "settled", "idle", "never-sent")      # call again at once
 MOVER_WAITS = ("pending", "retry", "store-unknown", "stopped", "unresolved", "drift")           # the same change is looked at again later
 WORK = {"admission_held": bool, "browser_reserved": bool, "run_tasks": int}
@@ -114,6 +121,147 @@ def gate_proof(body, command):
 def next_seq(version, state):
     """A gate sequence above every one this owner has used: the version about to be written, and never below the floor."""
     return max((version or 0) + 1, int(state.get("seq_floor") or 0) + 1)
+
+
+def route_state(state):
+    """`state` with every route member of section 4b (v .17) present. An ABSENT member reads as its default (the
+    migration of a state activated before part 5; it is written with the owner's next write); a PRESENT member that is
+    malformed is Unreadable and never taken for a default: the route, the watermarks, the token only under prepared and
+    direct, route_work, `leaving` exactly under route leaving with its identity, since and taken retry, the witnesses,
+    and `halt` only in phase halted."""
+    new = dict(state)
+    for key, default in ROUTE_MEMBERS.items():
+        new.setdefault(key, default)
+    new.setdefault("route", "alb")
+    route, token, work, leaving, halt, goal = new["route"], new["prepared"], new["route_work"], new["leaving"], new["halt"], new.get("goal")
+    if route not in ROUTES:
+        raise Unreadable(f"the owner's route is {route!r}, not one of {ROUTES}")
+    if not all(_whole(new[key]) for key in ("route_gen", *WATERMARKS.values())):
+        raise Unreadable("the owner's route_gen or a route watermark is not a whole number")
+    if token is not None and (route not in ("prepared", "direct") or not _token(token)):
+        raise Unreadable("the owner's token is malformed (v .19: its epoch, gen, seq, process and name), or held outside route prepared and direct")
+    if work is not None and not (isinstance(work, dict) and work.get("purpose") in PURPOSES and _seq(work.get("seq")) and _whole(work.get("gen")) and _text(work.get("epoch"))):
+        raise Unreadable("the owner's route_work is malformed")
+    if (route == "leaving") != (leaving is not None):
+        raise Unreadable("the owner's `leaving` is held exactly under route leaving, and it is not")
+    if leaving is not None and not (isinstance(leaving, dict) and _seq(leaving.get("seq")) and _whole(leaving.get("gen")) and _text(leaving.get("epoch"))
+                                    and _finite(leaving.get("since")) and _whole(leaving.get("retry"))):
+        raise Unreadable("the owner's `leaving` is malformed (its seq, gen, epoch, since or retry)")
+    if new["left"] is not None and not (_witness(new["left"]) and all(_text(new["left"].get(key)) for key in ("definition", "address")) and _name(new["left"].get("name"))):
+        raise Unreadable("the owner's left is malformed (its seq, gen, epoch, process, name or time)")
+    if new["back_done"] is not None and not _witness(new["back_done"]):
+        raise Unreadable("the owner's back_done is malformed (its seq, gen, epoch, task, start or time)")
+    if halt is not None and not (new.get("phase") == "halted" and isinstance(halt, dict) and halt.get("kind") in HALT_KINDS and _whole(halt.get("after"))
+                                 and _text(halt.get("op")) and _finite(halt.get("at"))
+                                 and (("count" in halt and _whole(halt["count"]) and halt["count"] in (0, 1)) if halt["kind"] == "count-refused" else "count" not in halt)):
+        raise Unreadable("the owner's `halt` is malformed (its kind, count, op, time or the retry it followed), or held outside phase halted")
+    if isinstance(goal, dict) and goal.get("kind") in ("leave", "back") and not (
+            _seq(goal.get("seq")) and (goal.get("since") is None or _finite(goal["since"]))
+            and (goal["kind"] == "leave" or (_whole(goal.get("gen")) and _text(goal.get("epoch"))))):
+        raise Unreadable(f"the owner's {goal['kind']} goal is malformed (its seq, generation, epoch or time)")
+    return new
+
+
+def _whole(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _seq(v):
+    return _whole(v) and v >= 1
+
+
+def _text(v):
+    return isinstance(v, str) and bool(v)
+
+
+def _finite(v):
+    """A finite time: a number that is no boolean and converts to a finite float (an int too large for one is not)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        f = float(v)
+    except OverflowError:
+        return False
+    return f == f and f not in (float("inf"), float("-inf"))      # NaN is not equal to itself; the owner imports nothing
+
+
+def _name(v):
+    return isinstance(v, dict) and _whole(v.get("revision")) and _text(v.get("claim")) and _text(v.get("id"))
+
+
+def _token(t):
+    """The token's whole form (the rules of owner_world.whole_token, mirrored: the five modules are loaded apart)."""
+    return (isinstance(t, dict) and _text(t.get("epoch")) and _whole(t.get("gen")) and _seq(t.get("seq"))
+            and all(_text(t.get(key)) for key in ("task", "start", "definition", "address")) and _name(t.get("name")))
+
+
+def _witness(v):
+    return isinstance(v, dict) and _seq(v.get("seq")) and _whole(v.get("gen")) and _text(v.get("epoch")) and _text(v.get("task")) and _text(v.get("start")) and _finite(v.get("at"))
+
+
+def name_held(state):
+    """The stored proof of the name, when it is the mover's complete evidence that the name is live for the bound
+    address (name_proof's rules: target, insync, revision, claim, id, journal version); None otherwise (v .19)."""
+    return name_proof({"evidence": state.get("name")}, ("live", state.get("address"))) if state.get("address") else None
+
+
+def halt_state(state, kind, op, now, why, count=None):
+    """`state` halted by a definitive end (4b, v .17): the structured `halt` {kind, count, op, at, after} with the
+    leave's taken retry as `after`, the goal it was for ended; `leaving` and route_work stay."""
+    leaving = state.get("leaving") or {}
+    halt = {"kind": kind, "op": op, "at": now, "after": int(leaving.get("retry") or 0), **({"count": count} if count is not None else {})}
+    return dict(state, phase="halted", goal=None, halt=halt, why=why)
+
+
+def route_write(state, route, now):
+    """The route intent's ONE write before the task count's barrier (4b, v .17, the order of a step, 3), in any phase:
+    (new state, text); None when the intent was seen already or waits for its rule (a direct or a commit that waits).
+    A refusal advances the kind's watermark with an entry and never touches route_work or the goal."""
+    if route is None:
+        return None
+    kind, seq = route["kind"], route["seq"]
+    mark = WATERMARKS[kind]
+    if seq <= int(state.get(mark) or 0):
+        return None
+
+    def refuse(why):
+        return entry(dict(state, **{mark: seq}), {"what": f"{kind} refused", "seq": seq, "why": why}, now), f"the {kind} intent {seq} is refused: {why}"
+    if route["old"]:
+        return refuse("an intent of the old form (no epoch and no generation) is refused once")
+    epoch, gen, at = state.get("epoch"), state["route_gen"], state["route"]
+    if route["epoch"] != epoch or route["gen"] != gen:
+        return refuse(f"it names epoch {route['epoch']} and generation {route['gen']}, not the owner's {epoch} and {gen}")
+    if kind == "leave":
+        if at == "leaving":
+            return entry(dict(state, leave_seen=seq), {"what": "leave seen", "seq": seq}, now), f"the leave {seq} is seen: the return under way keeps its own leave and witness"
+        if (state.get("phase"), at, state.get("route_work"), state.get("goal"), state.get("open"), state.get("carried")) in (("awake", "alb", None, None, None, None), ("awake", "alb", None, None, None, [])):
+            return entry(dict(state, leave_seen=seq), {"what": "nothing to leave", "seq": seq}, now), f"the leave {seq}: nothing to leave at a quiet alb"
+        new = gen + 1
+        latched = dict(state, route="leaving", prepared=None, route_gen=new, leave_seen=seq, halt=None, why=None,
+                       leaving={"seq": seq, "gen": new, "epoch": epoch, "since": now, "retry": 0},
+                       route_work={"purpose": "leave", "seq": seq, "gen": new, "epoch": epoch}, goal={"kind": "leave", "seq": seq, "since": now})
+        return entry(latched, {"what": "leave latched", "seq": seq, "gen": new}, now), f"the leave {seq} is latched: route leaving, generation {new}"
+    if kind == "back":
+        left = state.get("left") or {}
+        if at != "leaving" or (left.get("seq"), left.get("gen"), left.get("epoch")) != (route.get("leave"), gen, epoch):
+            return refuse("a back is taken only under route leaving, naming the completed leave whose witness is current")
+        new = gen + 1
+        taken = dict(state, route="alb", route_gen=new, back_seen=seq, prepared=None, leaving=None, route_work=None,
+                     goal={"kind": "back", "seq": seq, "gen": new, "epoch": epoch, "since": now})
+        return entry(taken, {"what": "back taken", "seq": seq, "gen": new}, now), f"the back {seq} is taken: route alb, generation {new}; the way back runs"
+    if kind == "retry":
+        leaving, work = state.get("leaving") or {}, state.get("route_work") or {}
+        if not (state.get("phase") == "halted" and state.get("halt") and at == "leaving" and not state.get("goal")
+                and (leaving.get("seq"), leaving.get("gen"), leaving.get("epoch")) == (route["leave"], gen, epoch)
+                and work == {"purpose": "leave", "seq": route["leave"], "gen": gen, "epoch": epoch}):
+            return refuse("a retry is taken only on a definitive halt under its own route leaving, with no goal active")
+        taken = dict(state, retry_seen=seq, leaving=dict(leaving, retry=seq), goal={"kind": "leave", "seq": leaving["seq"], "since": leaving["since"]}, halt=None, why=None)
+        return entry(taken, {"what": "retry", "seq": seq, "leave": leaving["seq"]}, now), f"the retry {seq} of the leave {leaving['seq']} is taken: its way up runs again"
+    if kind == "commit" and (at in ("alb", "leaving") or (at in ("prepared", "direct") and route["token"] != state.get("prepared"))):
+        return refuse(f"a commit under route {at}, or for another token")
+    if kind in ("direct", "commit") and at == "direct":                   # rules 2 and 3 (v .18): nothing waits under direct
+        return entry(dict(state, **{mark: seq}), {"what": f"{kind} seen", "seq": seq}, now), f"the {kind} {seq} is seen: the route is direct already"
+    return None
 
 
 def bound(state, snap):
@@ -182,22 +330,88 @@ def consumed(state):
     return max(seen, int(cycle.get("seq") or 0)) if cycle.get("kind") == "sleep" else seen
 
 
+def route_after(state):
+    """Where a way up goes after its task is bound (4b, v .17): under route alb with no route work, proving (the origin
+    name is left alone); otherwise publishing first (prepared, direct, leaving, and a first preparation from alb, D2)."""
+    return "proving" if state.get("route") == "alb" and not state.get("route_work") else "publishing"
+
+
+def rebind(state):
+    """The route's part of a write that binds ANOTHER process (rule 6, v .17): under prepared or direct with no work
+    under way, the token's D, gen and epoch are pinned as reprepare or reprepare-direct BEFORE the token is void; under
+    leaving the witness is cleared, and after a COMPLETED leave its work and goal are recreated from `leaving`, so that
+    the refreshed witness names the ORIGINAL L."""
+    at, token, work, leaving = state.get("route"), state.get("prepared"), state.get("route_work"), state.get("leaving")
+    if at in ("prepared", "direct") and token:
+        new = dict(state, prepared=None)                 # v .19: the old token is ALWAYS void on a binding change
+        if work is None or work.get("purpose") == "commit":                       # a displaced commit's authority is void too
+            purpose = "reprepare" if at == "prepared" else "reprepare-direct"
+            new["route_work"] = {"purpose": purpose, "seq": token["seq"], "gen": token["gen"], "epoch": token["epoch"]}
+        return new                                       # a preparation under way (a newer D) is kept: it completes for the process bound at its end
+    if at == "leaving" and leaving:
+        new = dict(state, left=None)
+        if work is None:
+            new.update(route_work={"purpose": "leave", "seq": leaving["seq"], "gen": leaving["gen"], "epoch": leaving["epoch"]},
+                       goal={"kind": "leave", "seq": leaving["seq"], "since": leaving["since"]})
+        return new
+    return state
+
+
+def arrive(state, now):
+    """The awake that ends a way up applies the route's pinned work in the SAME conditional write, only on its WHOLE pin
+    (rule 8: purpose, seq, gen, epoch and the route it is allowed under); anything else is "route work voided" and sets
+    nothing of the route. prepare and reprepare under alb or prepared: route prepared with a NEW token of this process;
+    reprepare-direct under direct: the token rebuilt, the route kept direct; commit under prepared with the same token for
+    this process: route direct; leave under leaving for its own L: the witness `left`. A back goal of this generation and
+    epoch writes back_done from the goal's OWN pin (rule 5). route_work is cleared in every case."""
+    work, goal, at, gen, epoch = state.get("route_work"), state.get("goal") or {}, state.get("route"), state["route_gen"], state.get("epoch")
+    process = {key: state.get(key) for key in ("task", "start", "definition", "address")}
+    held = name_held(state)                              # v .19: the mover's whole proof that the name is live for THIS address
+    name = {key: (held or {}).get(key) for key in ("revision", "claim", "id")}
+    new, notes = dict(state, route_work=None), []
+    if work:
+        pinned, purpose, token = (work["gen"], work["epoch"]) == (gen, epoch), work["purpose"], state.get("prepared")
+        if pinned and held and ((purpose in ("prepare", "reprepare") and at in ("alb", "prepared")) or (purpose == "reprepare-direct" and at == "direct")):
+            new.update(prepared=dict(process, epoch=epoch, gen=gen, seq=work["seq"], name=name), route="direct" if at == "direct" else "prepared")
+            notes.append({"what": "prepared", "seq": work["seq"], "gen": gen, "task": process["task"]})
+        elif pinned and purpose == "commit" and at == "prepared" and token and (token["task"], token["start"]) == (process["task"], process["start"]):
+            new.update(route="direct")
+            notes.append({"what": "direct", "seq": work["seq"], "gen": gen})
+        elif pinned and purpose == "leave" and at == "leaving" and (state.get("leaving") or {}).get("seq") == work["seq"] and held:
+            new.update(left=dict(process, seq=work["seq"], gen=gen, epoch=epoch, name=name, at=now))
+            notes.append({"what": "left", "seq": work["seq"], "gen": gen})
+        elif pinned and purpose == "leave" and at == "leaving" and (state.get("leaving") or {}).get("seq") == work["seq"]:
+            new["route_work"] = work                     # v .19: the CURRENT leave is not completed without the name's evidence: its work and
+            notes.append({"what": "leave owed", "seq": work["seq"], "gen": gen,           # goal stay, and the next call publishes, proves, opens
+                          "why": "the name is not proven live for the bound process"})
+        else:
+            notes.append({"what": "route work voided", "work": work, "route": at, "gen": gen})
+    if goal.get("kind") == "back" and (goal.get("gen"), goal.get("epoch")) == (gen, epoch) and at == "alb":
+        new.update(back_done={"seq": goal["seq"], "gen": gen, "epoch": epoch, "task": process["task"], "start": process["start"], "at": now})
+        notes.append({"what": "back done", "seq": goal["seq"], "gen": gen})
+    for note in notes:
+        new = entry(new, note, now)
+    return new
+
+
 def adopt(state, snap, cycle, now, why):
     """The cycle so far is void; the task that is there is bound, or the cycle halts when it may not be (it stays
-    closed). Where it goes next is the route's: while the way back is in force the app is proved through the public
-    name and the origin name is left alone; otherwise the origin name is published for the new address first.
+    closed; a definitive end: `halt`, the goal ended). Where it goes next is the route's (route_after), and binding
+    another process is the route's too (rebind).
     Gate commands that were journalled and not confirmed are CARRIED, in full, into the next gate operation's
     envelope: on the same process the higher number of the open that follows supersedes them, and they are recorded
     as superseded only when that open is confirmed (I3's one exception)."""
     carried = (state.get("carried") or []) + [c for c in (state.get("open") or {}).get("commands") or [] if (state.get("open") or {}).get("kind") == "gate"]
     new = entry(dict(state, open=None, deadline=None, gate=None, start=None, cycle=cycle, sleep_seen=consumed(state), why=None, carried=carried),
                 {"what": "abandoned", "phase": state["phase"], "why": why}, now)
-    problem = acceptable(snap)
+    if (snap["task"], snap["definition"], snap["address"]) != (state.get("task"), state.get("definition"), state.get("address")):
+        if snap["task"] != state.get("task"):
+            new["carried"] = []                          # another process: its gate was never sent anything of the old one's
+        new = rebind(new)                                # rule 6 (v .19: any change of the binding), also when that process is not adopted: no witness or token of the old one stays,
+    problem = acceptable(snap)                           # and a completed leave's work is back, so that a retry can take the halt up (trace 46)
     if problem:
-        return dict(new, phase="halted", why=f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
-    if snap["task"] != state.get("task"):
-        new["carried"] = []                              # another process: its gate was never sent anything of the old one's
-    return dict(new, phase="proving" if state.get("route") == "alb" else "publishing", task=snap["task"], definition=snap["definition"], address=snap["address"])
+        return halt_state(new, "not-adoptable", snap["task"], now, f"the service's task {snap['task']} cannot be adopted: {problem}; it stays closed")
+    return dict(new, phase=route_after(new), task=snap["task"], definition=snap["definition"], address=snap["address"])
 
 
 def write(env, version, state, done, text, again=True, **more):
@@ -224,8 +438,8 @@ def with_receipt(state, receipt, now):
     if outcome == "accepted":                                              # also out of "unresolved", when the receipt came late
         return dict(state, phase=op["to"], why=None, open=dict(op, outcome="accepted", detail=detail))
     if outcome == "refused":                                               # a refusal ends what the request was for, whatever that was: it is
-        return entry(dict(state, phase="halted", open=None, goal=None,     # not sent again by itself, and only a NEW back intent takes it up
-                          why=f"the service refused the task count {count} ({detail}); nothing was changed"),
+        return entry(halt_state(dict(state, open=None), "count-refused", op["id"], now,      # not sent again by itself (4b, v .17: a leave
+                                f"the service refused the task count {count} ({detail}); nothing was changed", count=count),      # or a retry takes it up)
                      {"what": "task count refused", "op": op["id"], "count": count, "for": state.get("goal")}, now)
     if outcome == "unsent":
         return entry(dict(state, phase=op["from"], open=None), {"what": "task count never launched", "op": op["id"], "count": count, "why": detail}, now)
@@ -467,6 +681,7 @@ def step(env, receipt=None):
         phase = state.get("phase")
         if phase not in PHASES:
             raise Unreadable(f"the owner's state has no known phase: {phase!r}")
+        state = route_state(state)                                         # 4b's members; a malformed one stops here (v .17)
         # 1. receipts first
         if receipt is not None:
             return hand_in(env, version, state, receipt, own=False)
@@ -477,7 +692,12 @@ def step(env, receipt=None):
         wake = dict(state.get("wake") or {"pending": 0, "served": 0})
         if int(want["wake"]) > wake["pending"]:
             return write(env, version, dict(state, wake=dict(wake, pending=int(want["wake"]))), "latched", f"a wake is pending (number {want['wake']}); it is kept until it is served")
-        wake_due, back_new = wake["pending"] > wake["served"], int(want["back"]) > int(state.get("back_seen") or 0)
+        wake_due = wake["pending"] > wake["served"]
+        # 2b. the route intents that are only writes, in any phase, before the barrier (4b, v .17): refused, seen,
+        # a leave latched, a back taken, a retry taken; none of them has an external effect
+        routed = route_write(state, want.get("route"), env.now())
+        if routed is not None:
+            return write(env, version, routed[0], "progress", routed[1])
         # 3. the task count's barrier
         if op and op["kind"] == "scale" and op["outcome"] in ("dispatching", "unknown"):
             why = (f"the change of the task count to {op['count']} " + ("was journalled and has no receipt: it may have been sent" if op["outcome"] == "dispatching" else "was sent and not answered")
@@ -508,45 +728,44 @@ def step(env, receipt=None):
             wants_one(snap, "the start is accepted")
             if settled(snap):
                 return result("pending", f"the start is accepted; the service is not settled yet: {settled(snap)}", phase)
-            problem = acceptable(snap)
+            changed = (snap["task"], snap["definition"], snap["address"]) != (state.get("task"), state.get("definition"), state.get("address"))
+            problem, bound_ = acceptable(snap), rebind(state) if changed else state      # rule 6 (v .19: any change of the binding), adopted or not
             if problem:
-                halted = entry(dict(state, phase="halted", open=None, why=f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
-                               {"what": "start not adopted", "op": op["id"]}, now)
-                return write(env, version, halted, "halted", halted["why"], False)
-            after = "proving" if state.get("route") == "alb" else "publishing"
-            new = entry(dict(state, phase=after, open=None, task=snap["task"], start=None, definition=snap["definition"], address=snap["address"], gate=None, carried=[]),
+                stopped = entry(halt_state(dict(bound_, open=None), "not-adoptable", snap["task"], now, f"the started task {snap['task']} cannot be adopted: {problem}; it stays closed"),
+                                {"what": "start not adopted", "op": op["id"]}, now)
+                return write(env, version, stopped, "halted", stopped["why"], False)
+            after = route_after(state)
+            new = entry(dict(bound_, phase=after, open=None, task=snap["task"], start=None,
+                             definition=snap["definition"], address=snap["address"], gate=None, carried=[]),
                         {"what": "started", "op": op["id"], "task": snap["task"]}, now)
             return write(env, version, new, "progress", f"one task runs ({snap['task']}); next: {after}")
-        # 6. the way back comes before any further effect of a sleep
+        # 6. the way up owed to a route goal (a back's way back, a latched leave, a taken retry) comes before any further
+        # effect of a sleep. The cached phase proves nothing: also from "awake" the task that is there is read,
+        # proved through the public name and opened again before it counts as done; the goal stays until then
         goal = state.get("goal") or {}
-        if (back_new or (goal.get("kind") == "back" and phase not in ("starting", "proving", "opening"))) and phase != "asleep":
-            # The cached phase proves nothing: also from "awake" the task that is there is read, proved through
-            # the public name and opened again before the way back counts as done. The goal stays until then.
-            seq = int(want["back"]) if back_new else int(goal.get("seq") or 0)
-            marked = dict(state, back_seen=max(int(state.get("back_seen") or 0), seq), route="alb", goal={"kind": "back", "seq": seq, "since": goal.get("since") or now})
-            cycle = {"kind": "back", "seq": seq, "began": now}
-            if empty(snap):                                               # positively empty: the way back starts a task
+        if goal.get("kind") in ("back", "leave") and phase not in ("starting", "publishing", "proving", "opening", "asleep"):
+            kind, seq = goal["kind"], int(goal.get("seq") or 0)
+            marked = dict(state, goal=dict(goal, since=goal.get("since") or now))
+            cycle = {"kind": kind, "seq": seq, "began": now}
+            if empty(snap):                                               # positively empty: the way up starts a task
                 return begin_scale(env, version, dict(marked, sleep_seen=consumed(state), cycle=cycle, deadline=None, why=None), 1, "starting")
-            wants_one(snap, "the way back is asked")                      # before anything of it is written: the intent is not taken either
+            wants_one(snap, f"the {kind} is owed")                        # before anything of it is written
             if settled(snap):
-                return result("pending", f"the way back is asked; the service is not settled: {settled(snap)}", phase)
+                return result("pending", f"the {kind} is owed; the service is not settled: {settled(snap)}", phase)
             problem = acceptable(snap)
-            if problem and phase == "halted" and not back_new:             # asked before, and the task still cannot be adopted: nothing new to write
-                return result("halted", state.get("why") or problem, phase)
-            if problem:
-                return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "halted", f"the way back is asked and the task cannot be adopted: {problem}", False)
-            return write(env, version, adopt(marked, snap, cycle, now, "the way back was asked"), "progress",
-                         "the way back: the task that runs is proved through the public name, then opened; the origin name is left alone from now on")
+            if problem:                                                    # a definitive end: halted, the goal ended (4b, v .17)
+                return write(env, version, adopt(marked, snap, cycle, now, f"the {kind} is owed"), "halted", f"the {kind} is owed and the task cannot be adopted: {problem}", False)
+            return write(env, version, adopt(marked, snap, cycle, now, f"the {kind} is owed"), "progress",
+                         f"the {kind}: the task that runs is " + ("published, proved and opened" if route_after(state) == "publishing" else "proved through the public name and opened; the origin name is left alone"))
         if phase == "halted":
             return result("halted", state.get("why") or "", phase)
         if phase == "asleep":
             if not empty(snap):
                 raise Unreadable(f"asleep, and the service is not empty (desired {snap['desired']}, running {snap['running']}, pending {snap['pending']}, "
                                  f"{len(listed)} listed, task {snap['task']}): somebody else changed it; nothing is done")
-            if wake_due or back_new or goal:                               # the goal is kept until the app is awake: a start that was
-                kind = "back" if back_new else goal.get("kind") or "wake"      # never launched does not finish it
-                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=int(want["back"]) if back_new else goal.get("seq"), since=goal.get("since") or now),
-                           back_seen=max(int(state.get("back_seen") or 0), int(want["back"])), route="alb" if kind == "back" else state.get("route"))
+            if wake_due or goal:                                           # the goal is kept until the app is awake: a start that was
+                kind = goal.get("kind") or "wake"                          # never launched does not finish it
+                new = dict(state, cycle={"kind": kind, "began": now}, goal=dict(goal, kind=kind, seq=goal.get("seq"), since=goal.get("since") or now))
                 return begin_scale(env, version, new, 1, "starting")
             if int(want["sleep"]) > int(state.get("sleep_seen") or 0):     # asked while asleep and nothing else is due: acknowledged
                 seq = int(want["sleep"])                                    # once, after the checks above, never before them (v .14)
@@ -562,9 +781,20 @@ def step(env, receipt=None):
                                              f"the service's task is {snap['task']} at {snap['address']}, not the bound one"), "progress",
                          "the bound task was replaced: nothing of the old cycle is used, and the task that is there is brought up")
         if phase == "awake":
-            if int(want["sleep"]) > int(state.get("sleep_seen") or 0) and state.get("route") == "alb":
-                refused = entry(dict(state, sleep_seen=int(want["sleep"])), {"what": "sleep refused", "why": "the way back is in force: the edge does not use the origin name", "seq": int(want["sleep"])}, now)
-                return write(env, version, refused, "progress", "a sleep is wanted and the way back is in force: refused, the app stays awake behind the load balancer", False)
+            route, gen, epoch = want.get("route") or {}, state["route_gen"], state.get("epoch")
+            if int(want["sleep"]) > int(state.get("sleep_seen") or 0) and (state.get("route") != "direct" or state.get("route_work")):
+                why = f"the route is {state.get('route')}" + (" with route work under way" if state.get("route_work") else "") + ": a sleep is taken only under direct (rule 1)"
+                refused = entry(dict(state, sleep_seen=int(want["sleep"])), {"what": "sleep refused", "why": why, "seq": int(want["sleep"])}, now)
+                return write(env, version, refused, "progress", f"a sleep is wanted and {why}; the app stays awake", False)
+            if (route.get("kind") == "direct" and not route.get("old") and route["seq"] > int(state.get("direct_seen") or 0) and (route["epoch"], route["gen"]) == (epoch, gen)
+                    and state.get("route") in ("alb", "prepared") and not state.get("route_work") and not op):          # rule 2: the one way up from here
+                taken = dict(state, direct_seen=route["seq"], route_work={"purpose": "prepare", "seq": route["seq"], "gen": gen, "epoch": epoch}, phase="publishing", cycle={"kind": "direct", "seq": route["seq"], "began": now})
+                return write(env, version, entry(taken, {"what": "direct taken", "seq": route["seq"], "gen": gen}, now), "progress", f"the direct {route['seq']} is taken: the origin name is published for the bound task, then proved and opened")
+            if (route.get("kind") == "commit" and not route.get("old") and route["seq"] > int(state.get("commit_seen") or 0) and (route["epoch"], route["gen"]) == (epoch, gen)
+                    and state.get("route") == "prepared" and not state.get("route_work") and route["token"] == state.get("prepared")
+                    and (route["token"]["task"], route["token"]["start"]) == (state.get("task"), state.get("start"))):    # rule 3
+                taken = dict(state, commit_seen=route["seq"], route_work={"purpose": "commit", "seq": route["seq"], "gen": gen, "epoch": epoch}, phase="proving", cycle={"kind": "commit", "seq": route["seq"], "began": now})
+                return write(env, version, entry(taken, {"what": "commit taken", "seq": route["seq"], "gen": gen}, now), "progress", f"the commit {route['seq']} is taken: the bound task is proved once more and its gate confirmed")
             if int(want["sleep"]) > int(state.get("sleep_seen") or 0):
                 if not state.get("start"):
                     raise Unreadable("awake without a bound start id")
@@ -589,8 +819,12 @@ def step(env, receipt=None):
                 refused = entry(dict(new, phase="reopening", open=dict(op, commands=op["commands"] + [reopen]), sleep_seen=consumed(new), seq_floor=reopen["seq"]),
                                 {"what": "sleep refused", "why": "the app counts work", "seq": new["cycle"]["seq"]}, at)
                 return write(env, version, refused, "progress", "the app counts work: the sleep is given up and the gate is opened again")
-            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=None, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
+            new = arrive(new, at) if phase == "opening" else new           # the way up's end applies its pinned route work (rules 2, 3, 5, 6, 8)
+            owed = new.get("goal") if new.get("route_work") is not None else None     # a leave left owed keeps its goal (v .19)
+            done = entry(dict(new, phase="awake", open=None, cycle=None, why=None, goal=owed, carried=[], wake=dict(wake, served=wake["pending"])),      # every wake read so far is served by this
                          {"what": "awake", "op": op["id"], "superseded": [c["seq"] for c in op["commands"][:-1]], "cycle": new.get("cycle")}, at)
+            if owed:                                                       # its way up (step 6: publish, prove, open) is the very next call (I11)
+                return write(env, version, done, "progress", "the gate is open for the proved process; the leave is owed: the name is published for it next")
             return write(env, version, done, "progress", "the gate is open for the proved process: awake", False)
         if phase in ("parking", "publishing"):
             target = ("parked", None) if phase == "parking" else ("live", state["address"])
@@ -611,8 +845,9 @@ def step(env, receipt=None):
                     return write(env, version, dict(state, phase="waiting", deadline=at + WAIT_SECONDS, name=proof), "progress",
                                  f"the name is parked and confirmed; the task is stopped {WAIT_SECONDS} s from now", False)
                 return write(env, version, dict(state, phase="proving", name=proof), "progress", "the name is live for the bound task and confirmed: proving")
-            if got["state"] == "refused":
-                return write(env, version, dict(state, phase="halted", why=f"Route 53 refused the name's change: {got['text']}"), "halted", f"the name's change was refused: {got['text']}", False)
+            if got["state"] == "refused":                                  # a definitive end (4b, v .17: name-refused)
+                stopped = halt_state(state, "name-refused", got.get("claim") or "the name's change", env.now(), f"Route 53 refused the name's change: {got['text']}")
+                return write(env, version, stopped, "halted", f"the name's change was refused: {got['text']}", False)
             if got["state"] == "conflict":
                 return result("conflict", "the name's journal was changed first; read again", phase, True)
             if got["state"] in MOVER_PROGRESS:

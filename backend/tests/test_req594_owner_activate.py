@@ -842,7 +842,8 @@ class Run:
 
 @pytest.mark.parametrize("seq, wake", [(None, 0), (41, 3)])
 def test_the_real_owner_goes_from_the_written_state_through_proving_and_opening_to_awake(seq, wake):
-    run = Run(cli.owner_state(EPOCH, dict(BOUND, seq=seq, wake=wake), 2000.0), {"sleep": 7, "wake": wake, "back": 7})
+    old_back = {"kind": "back", "seq": 7, "old": True}   # the latest route intent through the cutoff (wanted_of's typed value, v .17)
+    run = Run(cli.owner_state(EPOCH, dict(BOUND, seq=seq, wake=wake), 2000.0), {"sleep": 7, "wake": wake, "route": old_back})
     phases = []
     while run.state["phase"] != "awake" and len(phases) < 6:
         OWNER.step(run)
@@ -850,12 +851,16 @@ def test_the_real_owner_goes_from_the_written_state_through_proving_and_opening_
     assert phases == ["opening", "awake"] and run.commands[-1]["admission"] == "open" and run.commands[-1]["seq"] > (seq or 0)
     assert run.state["wake"] == {"pending": wake, "served": wake} and run.state["start"] == "s-1" and run.state["gate"]["admission"] == "open"
     assert run.state["sleep_seen"] == 7 and run.state["back_seen"] == 7      # the intents through the cutoff were not executed
+    assert run.state["route"] == "alb" and not any("refused" in d["what"] for d in run.state["done"])      # nor refused: seen
 
 
 def test_an_intent_written_after_the_cutoff_is_acted_on_as_usual():
-    run = Run(cli.owner_state(EPOCH, BOUND, 2000.0), {"sleep": 0, "wake": 2, "back": 8})
+    """v .17: a route intent of the activation's epoch and generation, written after the cutoff, is acted on at the
+    first step: a leave is latched (the activated owner is not at a quiet alb while it proves its task)."""
+    leave = {"kind": "leave", "seq": 8, "epoch": EPOCH, "gen": 0, "old": False}
+    run = Run(cli.owner_state(EPOCH, BOUND, 2000.0), {"sleep": 0, "wake": 2, "route": leave})
     OWNER.step(run)
-    assert run.state["back_seen"] == 8 and run.state["goal"]["kind"] == "back"
+    assert run.state["leave_seen"] == 8 and run.state["route"] == "leaving" and run.state["goal"]["kind"] == "leave"
 
 
 def test_main_hands_activate_its_clients_and_the_status_as_its_read_only_path(monkeypatch):
