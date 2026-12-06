@@ -529,6 +529,115 @@ def move(op, distribution, wanted, now):
     return "progress", f"the {wanted} shape was asked against ETag {etag}: {outcome} ({detail})"
 
 
+# --- the preflights (contract section 6; design v3, section 6) -----------------------------------------------------
+
+WAKE_PAGE = "https://app.testrobin.ai/_wake/page"
+
+
+def name_current(name, address, world=None):
+    """Read only (the mover is never stepped): why the name is NOT live at `address` by the proof `name` {revision, claim,
+    id}: the mover's whole journal, with no change open; its published revision, claim and id the proof's and its
+    address `address`; Route 53's current pair exactly that; that change INSYNC. None when all of it holds."""
+    env = world or origin_.World()
+    version, journal = env.load()
+    why = origin_.mover.unsound(env, version, journal)
+    if why:
+        return f"the mover's journal is not whole ({why})"
+    if (journal or {}).get("open") is not None:
+        return "the mover's journal holds an open change"
+    published = (journal or {}).get("published") or {}
+    if not isinstance(name, dict) or (published.get("rev"), published.get("claim"), published.get("id")) != (name.get("revision"), name.get("claim"), name.get("id")):
+        return f"the published revision {published.get('rev')} with its claim and change id is not the proof's {(name or {}).get('revision')}"
+    if not address or published.get("address") != address:
+        return f"the name is published at {published.get('address')}, not live at {address}"
+    now = origin_.mover.canonical(env.name, env.listing())
+    if (now.get("txt"), now.get("address")) != (published.get("txt"), published.get("address")):
+        return "Route 53's current pair is not the published revision's (a drift)"
+    status = env.change_status(published.get("id"))
+    return None if status == "INSYNC" else f"the published change {published.get('id')} reads {status}, not INSYNC"
+
+
+def owner_state():
+    """(owner_version, state) of the owner by the store's own reading (commands.owner_now); Unreadable otherwise."""
+    try:
+        return commands.owner_now()
+    except commands.Unknown as unknown:
+        raise Unreadable(f"the owner's state could not be read ({unknown}); nothing was concluded") from None
+
+
+def token_problem(state):
+    """Why the owner offers no token to move the edge to: awake, route prepared, the token whole (route_state) naming
+    the bound task, start, definition and address, of the owner's epoch and generation. None when it does."""
+    owner = commands.lifecycle_modules()[1]
+    if state is None:
+        return "no owner is active"
+    try:
+        r = owner.route_state(state)
+    except owner.Unreadable as bad:
+        return f"the owner's route is not of its form ({bad})"
+    token = r["prepared"]
+    if state.get("phase") != "awake" or r["route"] != "prepared" or r["route_work"] is not None or token is None:
+        return f"the owner is {state.get('phase')} at route {r['route']}" + (" with route work under way" if r["route_work"] else "") + (", with no token" if token is None else "")
+    if tuple(token[k] for k in ("task", "start", "definition", "address")) != tuple(state.get(k) for k in ("task", "start", "definition", "address")):
+        return "the token does not name the bound process"
+    if (token["epoch"], token["gen"]) != (state.get("epoch"), r["route_gen"]):
+        return "the token is of another epoch or generation than the owner's"
+    return None
+
+
+def wake_page(get=None):
+    """Why GET /_wake/page through app.testrobin.ai does not answer 200; None when it does."""
+    import urllib.error
+    import urllib.request
+
+    def status(url):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=20) as answer:
+                return answer.status
+        except urllib.error.HTTPError as error:
+            return error.code
+        except OSError:
+            return None
+    got = (get or status)(WAKE_PAGE)
+    return None if got == 200 else f"{WAKE_PAGE} answered {got}, not 200"
+
+
+def door_problem():
+    """Why the task's security group does not hold exactly the origin door for 8443 (setup_origin_door's rule)."""
+    served = origin_.served_
+    group, prefix = served.group_id(), served.prefix_list()
+    rules = served.inbound(group)
+    return None if len(rules) == 1 and served.is_door(rules[0], prefix) else "the task's security group does not hold exactly the origin door for 8443"
+
+
+def preflight_origin(distribution, check=None, get=None, world=None):
+    """--to-origin's preflight (section 6), in its order; Refused with the first reason. Returns the validated token."""
+    def owner_and_name():
+        _, state = owner_state()
+        why = token_problem(state)
+        token = (state or {}).get("prepared") if not why else None
+        why = why or name_current(token["name"], token["address"], world)
+        if why:
+            raise Refused(f"the edge does not move to the origin: {why}; nothing was changed")
+        return token
+    token = owner_and_name()
+    seen = {}
+    (check or origin_.served_.check)(seen=seen)            # FRESH: its rule for this machine is made and removed by it
+    if (seen.get("task"), seen.get("address")) != (token["task"], token["address"]):
+        raise Refused(f"the served-certificate check read the task {seen.get('task')} at {seen.get('address')}, not the token's; nothing was changed")
+    for why in (door_problem(), wake_page(get)):
+        if why:
+            raise Refused(f"the edge does not move to the origin: {why}; nothing was changed")
+    status, _, config = edge_check.read(distribution)
+    origin, behaviour, others = edge_check.found(config)
+    if shapes.classify(config) != "alb" or status != "Deployed" or origin or behaviour or others or edge_check.load().get("open"):
+        raise Refused("the distribution is not exactly the alb shape, Deployed, with no trace of edge-check; nothing was changed")
+    again = owner_and_name()                                # right before the CloudFront attempt is authorized
+    if again != token:
+        raise Refused("the owner's token changed during the preflight; run it again")
+    return token
+
+
 def release(ident, bound, now):
     """--release: only a held path's record, and only when every request group of it is settled (closed)."""
     op = resume(ident, bound)
