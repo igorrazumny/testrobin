@@ -622,6 +622,35 @@ def test_a_build_holds_the_edge_before_it_reads_and_releases_it_only_after_the_r
     assert calls.index(["edge", "--release", "h" * 32]) > readback
 
 
+@pytest.mark.parametrize("first, mode", [(None, ()), (None, ("--switch",)), ((), ("--block",)), (("--switch",), ("--back",)), ((), ("--without-wake",))])
+def test_each_held_mode_releases_its_hold_as_its_very_last_effect(tmp_path, first, mode):
+    """The edge contract v .5: a held path releases at the END of its whole run, after every change and check
+    of it, --block included; the hold comes before any change."""
+    d = _world(tmp_path)
+    if first is not None:
+        assert _run(d, *first).returncode == 0
+    before = len(_calls(d))
+    r = _run(d, *mode)
+    assert r.returncode == 0, r.stderr
+    calls = _calls(d)[before:]
+    hold = next(i for i, c in enumerate(calls) if c[:2] == ["edge", "--hold"])
+    released = calls.index(["edge", "--release", "h" * 32])
+    assert not [c for c in calls[:hold] if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING]
+    assert [c for c in calls if c[0] == "aws" and len(c) > 2 and c[2] in MUTATING] and released == len(calls) - 1
+    assert [c[:2] for c in calls if c[:2] == ["edge", "--release"]] == [["edge", "--release"]]
+
+
+def test_block_is_refused_while_the_coordinator_is_held_and_changes_nothing(tmp_path):
+    d = _world(tmp_path)
+    assert _run(d).returncode == 0
+    _with(d, edge={"busy": True})
+    before, changes = len(_calls(d)), len(_changes(d))
+    r = _run(d, "--block")
+    calls = _calls(d)[before:]
+    assert r.returncode == 1 and "could not be held for block" in r.stderr and calls[-1] == ["edge", "--hold", "block"]
+    assert len(_changes(d)) == changes and not any(c[1:3] == ["wafv2", "get-web-acl"] for c in calls)
+
+
 def test_another_edge_operation_on_this_machine_stops_the_build_before_it_reads_the_distribution(tmp_path):
     import fcntl
     import os

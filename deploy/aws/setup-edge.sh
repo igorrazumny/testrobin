@@ -63,10 +63,12 @@ code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@" 2>/dev/null || true; 
 case "${1:-}" in
   --to-origin|--to-alb|--cancel|--route-status|--release) exec python3 -I "$(cd "$(dirname "$0")" && pwd)/edge_commands.py" "$@" ;;
 esac
-# Every other path here that changes the distribution (the build, --switch, --without-wake) or moves the name back
+# Every other path here that changes the edge (the build, --switch, --without-wake, --block) or moves the name back
 # (--back) runs as an executor too: this machine's one edge lock, kept on fd 9 to this shell's end, then the path's held
 # record (a hold of the coordinator) before anything is read; the update of the distribution is an attempt of that
-# record, and the hold is released only after the distribution is Deployed and read back. Never in an exit trap.
+# record. The hold is released at the END of the path's whole run, after its last change and check (the distribution,
+# the web ACL, DNS, the load balancer, the plan, the logs), never earlier (the edge contract v .5, section 2); a run that
+# stops keeps its hold (and its lock to its end), and nothing releases it from an exit trap.
 EDGE=(python3 -I "$(cd "$(dirname "$0")" && pwd)/edge_commands.py")
 [ -z "${EDGE_COMMANDS:-}" ] || read -r -a EDGE <<< "$EDGE_COMMANDS"     # the tests' stand-in for the edge tool
 EDGE_STATE="${HOME:?}/.testrobin/edge_routes"
@@ -393,7 +395,6 @@ distribution() {  # leaves D_ID D_ARN D_DOMAIN; works on the distribution drift_
   aws cloudfront get-distribution-config --id "$D_ID" --query DistributionConfig --output json > "$WORK/live.json" \
     || die "could not read the distribution's configuration back"
   "${PY[@]}" holds "$WORK/dist.json" "$WORK/live.json" || die "check the distribution ${D_ID}"
-  release_hold
 }
 
 edge_logs() {  # WAF log and CloudFront access log, both kept RETENTION days (clause 4); neither may hold a
@@ -608,12 +609,16 @@ case "$MODE" in
     wake_lookup
     drift_check
     build "$RULES_MODE"
-    echo "built; ${DOMAIN} still points at $(dns_target). Next, when approved: make setup-edge ARGS=--switch"
+    TARGET=$(dns_target) || TARGET="(not read)"        # read before the release: the release is the run's last call
+    release_hold                                       # after the build's last change and check (v .5)
+    echo "built; ${DOMAIN} still points at ${TARGET}. Next, when approved: make setup-edge ARGS=--switch"
     ;;
   block)
+    held_path block
     read -r _ A_ARN _ <<< "$(acl)"
     [ "${A_ARN:-None}" != None ] || die "no web ACL yet; build the edge first"
     web_acl block
+    release_hold
     echo "the web ACL's rules now block (REQ-574 phase A, clause 3)"
     ;;
   switch)
@@ -635,6 +640,7 @@ case "$MODE" in
     lock
     [ "$(code "https://${DOMAIN}/health")" = 200 ] || die "${DOMAIN} does not answer after the lock; run --back"
     subscribe
+    release_hold                                       # after the switch's last change and check: DNS, the lock, the plan
     echo "switched: ${DOMAIN} -> CloudFront ${D_ID} with WAF ${NAME}; the load balancer answers only the distribution"
     ;;
   back)
