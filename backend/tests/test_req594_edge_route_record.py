@@ -83,6 +83,39 @@ def test_the_machine_is_the_hash_of_its_hardware_identity_and_an_unreadable_one_
     assert route.machine(nothing, tmp_path / "machine-id") == hashlib.sha256(b"0123456789abcdef0123456789abcdef").hexdigest()
 
 
+def test_a_machine_id_of_another_form_refuses(tmp_path):
+    nothing = lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "")   # noqa: E731
+    (tmp_path / "machine-id").write_text("not-a-machine-id\n")
+    with pytest.raises(route.Refused, match="identity cannot be read"):
+        route.machine(nothing, tmp_path / "machine-id")
+
+
+@pytest.mark.parametrize("change", [lambda i: i.update(w={"S": "not-a-mark"}), lambda i: i.update(bound=route.rec.typed(dict(BOUND, more="x")))])
+def test_a_coordinator_whose_mark_or_binding_is_of_another_form_is_unreadable(table, change):
+    route.acquire("origin", BOUND, "igor", 1000.0)
+    change(table.items["edge#route"])
+    with pytest.raises(route.Unreadable, match="not of this tool's form"):
+        route.coordinator()
+
+
+def test_a_coordinator_that_cannot_be_read_is_unreadable_never_absent(table, monkeypatch):
+    monkeypatch.setattr(route.aws_, "aws", lambda *a: (255, "", "\nCould not connect to the endpoint URL\n"))
+    with pytest.raises(route.Unreadable, match="could not be read"):
+        route.coordinator()
+
+
+def test_an_acquisition_from_an_old_snapshot_of_a_terminal_coordinator_refuses(table):
+    first = route.acquire("origin", BOUND, "igor", 1000.0)
+    route.change(first, "done", 1001.0, ("claimed",))
+
+    def other(t):                                                # another operation acquired AND finished in between
+        t.items["edge#route"]["version"], t.items["edge#route"]["id"] = {"N": "5"}, {"S": "e" * 32}
+    table.other, table.script = other, ["intervene"]
+    with pytest.raises(route.Busy, match="acquired edge#route first"):
+        route.acquire("alb", BOUND, "igor", 1002.0)
+    assert item(table)["id"] == "e" * 32
+
+
 def test_acquire_claims_an_absent_coordinator_and_binds_the_operation_first_in_its_own_record(table):
     op = route.acquire("origin", BOUND, "arn:aws:iam::123456789012:user/igor", 1000.0)
     got = item(table)

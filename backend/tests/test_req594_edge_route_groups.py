@@ -86,6 +86,29 @@ def test_the_check_before_a_send_runs_before_a_new_request_and_before_a_replay_a
     assert asked == [0, 0, 1] and len(cloud.cf_sent) == 1
 
 
+def test_a_group_with_an_unknown_member_stays_open_after_a_later_member_is_refused(cloud):
+    op = operation()
+    cloud.cf_script = ["lost", "refused"]
+    route.move(op, DIST, "origin", 1002.0)                                         # 1: unknown
+    route.move(op, DIST, "origin", 1003.0)                                         # 2: its stored request again, refused
+    group = route.groups_of(item(cloud)["groups"])[0]
+    assert [m["outcome"] for m in group["members"]] == ["unknown", "refused"] and not route.settled_group(group)
+    route.move(op, DIST, "origin", 1004.0)                                         # 3: still that group, the same stored request
+    groups = route.groups_of(item(cloud)["groups"])
+    assert len(groups) == 1 and [m["artifact"] for m in groups[0]["members"]] == [groups[0]["members"][0]["artifact"]] * 3
+
+
+@pytest.mark.parametrize("wanted", ["origin", "alb"])
+def test_a_distribution_in_progress_is_waited_for_in_either_shape_and_nothing_is_sent(cloud, wanted):
+    op = operation()
+    source, target = (check_suite.config(), route.shapes.to_origin(check_suite.config()))[:: 1 if wanted == "origin" else -1]
+    cloud.dist.update(config=source, status="InProgress")
+    assert route.move(op, DIST, wanted, 1002.0)[0] == "pending" and cloud.cf_sent == []
+    cloud.dist.update(config=target, status="InProgress")
+    assert route.move(op, DIST, wanted, 1003.0)[0] == "pending"
+    assert route.move(op, DIST, wanted, 1004.0) == ("done", "E1") and cloud.cf_sent == []      # Deployed at this reading
+
+
 def test_settle_only_settles_the_open_group_and_never_starts_a_new_one(cloud):
     op = operation()
     assert route.move(op, DIST, "origin", 1002.0, settle_only=True) == ("settled", "E1") and cloud.cf_sent == []

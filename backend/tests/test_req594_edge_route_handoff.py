@@ -125,6 +125,16 @@ def test_a_resumed_payload_is_settled_by_its_frozen_attempt_with_the_same_receip
     assert len(table.transactions) == route.TRIES + 1 and all(tx == table.transactions[0] for tx in table.transactions)   # never rebuilt
 
 
+def test_a_receipt_of_another_intent_under_the_same_id_is_never_a_delivery(table):
+    intent = {"kind": "direct", "at": 1002.0, "by": "igor", "id": "a" * 32, "epoch": "e1", "gen": 0}
+    pk = "receipt#" + "a" * 32
+    table.items[pk] = {k: route.rec.typed(v) for k, v in dict(intent, kind="leave", pk=pk, mode="live", item="intent#live", seq=3).items()}
+    with pytest.raises(route.Refused, match="holds another intent"):
+        route.receipt_of(intent)
+    table.items[pk] = {k: route.rec.typed(v) for k, v in dict(intent, pk=pk, mode="live", item="intent#live", seq=3).items()}
+    assert route.receipt_of(intent) == 3
+
+
 def test_pending_payloads_leave_out_the_delivered_and_the_fenced(table):
     op = at_origin(table)
     route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
