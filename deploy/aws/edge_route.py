@@ -3,7 +3,8 @@
 --held-update and --release. Its contract: the step 6 edge route design (v .4); its code
 design v3 (design v2 with the v3 amendments, agreed on 2026-12-06).
 
-What is built so far (the record, piece 2 of the design's order):
+The commands themselves (--to-origin, --to-alb, --retry, --without-owner, --cancel) are deploy/aws/edge_commands.py;
+this module holds the pieces they use. The record:
 - One executor at a time: a kernel lock on ~/.testrobin/edge_routes/.executor.lock (its inode never changes), taken
   before any record is read and kept until the process ends. A helper that setup-edge.sh calls checks that it runs
   under the shell's own lock, on fd 9 (held_lock).
@@ -378,21 +379,42 @@ def sent(path):
     return ("refused", code) if code in REFUSALS else ("unknown", code or aws_.first_line(err))
 
 
-def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5):
+def intent_of(logical):
+    """The intent a handoff's logical payload writes on intent#live; its id is the payload's receipt."""
+    token, leave = logical.get("token"), logical.get("leave")
+    return {"kind": logical["kind"], "at": logical["at"], "by": logical["by"], "id": logical["receipt"], "epoch": logical["epoch"], "gen": logical["gen"],
+            **({"for": token["seq"], "token": token} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
+
+
+def pending_handoffs(op):
+    """The logical payloads of op's record that the coordinator does not hold and that are not said fenced, in order."""
+    held = {h.get("receipt") for h in op.item.get("handoffs") or [] if isinstance(h, dict)}
+    lines = op.record.lines()
+    fenced = {line.get("receipt") for line in lines if line.get("what") == "handoff fenced"}
+    return [line["logical"] for line in lines if line.get("what") == "handoff" and isinstance(line.get("logical"), dict)
+            and line["logical"].get("receipt") not in held and line["logical"].get("receipt") not in fenced]
+
+
+def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5, logical=None):
     """One route intent delivered to the owner, fenced in its own transaction (contract section 3, v .4): intent#live, its
     receipt, and edge#route's Update conditioned on this id, the version read and a phase in `phases`, appending the
     logical payload with the delivering attempt's sequence. Returns the delivered sequence.
     The logical payload is in the record before the first send; each attempt's whole transaction is frozen there before
-    its send. Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion."""
-    now = round(float(now), 3)                  # as typed() stores it: the receipt is compared field by field
-    logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,
-               **({"token": token, "for": token["seq"]} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
-    intent = {"kind": kind, "at": now, "by": by, "id": logical["receipt"], "epoch": epoch, "gen": gen,
-              **({"for": token["seq"], "token": token} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
-    op.record.add(what="handoff", logical=logical)
+    its send. Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion.
+    `logical`, a payload already in the record (a resumed handoff), is sent as it is, with its receipt: its positive
+    evidence first; then its last attempt again EXACTLY as frozen while the coordinator still reads the version that
+    attempt was conditioned on; only then new attempts of the same payload."""
+    resumed = logical is not None
+    if not resumed:
+        now = round(float(now), 3)              # as typed() stores it: the receipt is compared field by field
+        logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,
+                   **({"token": token, "for": token["seq"]} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
+        op.record.add(what="handoff", logical=logical)
+    kind, intent = logical["kind"], intent_of(logical)
     folder = STATE / op.ident
     folder.mkdir(mode=0o700, exist_ok=True)
-    lost = False
+    tried = [line for line in op.record.lines() if line.get("what") == "handoff attempt" and line.get("receipt") == logical["receipt"]]
+    lost = resumed and bool(tried)              # an earlier attempt's outcome is not known here: a refusal settles nothing
 
     def delivered():
         seq = receipt_of(intent)
@@ -402,24 +424,37 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
             seq = done[0].get("seq") if done and item.get("id") == op.ident else None
         return seq
 
-    for n in range(attempts):
-        live = _item(commands.LIVE_ITEM) or {}
-        seq = live.get("seq", 0) if "seq" in live else 0
-        if not _whole(seq):
-            raise Unreadable("intent#live holds a sequence of another shape; nothing was sent")
-        mark = uuid.uuid4().hex
-        coordination = {"Update": {"TableName": TABLE, "Key": {"pk": {"S": KEY}},
-                                   "UpdateExpression": "SET #version = :v1, #w = :w, #handoffs = list_append(#handoffs, :h)",
-                                   "ConditionExpression": "#id = :id AND #version = :v AND #phase IN (" + ", ".join(f":p{i}" for i in range(len(phases))) + ")",
-                                   "ExpressionAttributeNames": {"#version": "version", "#w": "w", "#handoffs": "handoffs", "#id": "id", "#phase": "phase"},
-                                   "ExpressionAttributeValues": {":v1": rec.typed(op.version + 1), ":w": rec.typed(mark), ":v": rec.typed(op.version),
-                                                                 ":id": rec.typed(op.ident), ":h": rec.typed([dict(logical, seq=seq + 1)]),
-                                                                 **{f":p{i}": rec.typed(p) for i, p in enumerate(phases)}}}}
-        items = commands.transaction(intent, seq, None, live=True) + [coordination]
-        path = folder / f"handoff-{logical['receipt']}-{n}.json"
-        path.write_text(json.dumps(items))
-        os.chmod(path, 0o600)
-        op.record.add(what="handoff attempt", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
+    if resumed:
+        given = delivered()
+        if given is not None:
+            op.version, op.item = coordinator()
+            op.record.add(what="handoff delivered", receipt=logical["receipt"], seq=given, settled_by="its receipt or the coordinator's history")
+            return given
+    frozen = tried[-1] if resumed and tried and tried[-1].get("v") == op.version else None
+    for n in range(len(tried), len(tried) + attempts):
+        if frozen is not None:                   # unresolved at its own version: the SAME request again, never rebuilt
+            path, seq = Path(frozen["path"]), frozen["seq"] - 1
+            mark = json.loads(path.read_text())[-1]["Update"]["ExpressionAttributeValues"][":w"]["S"]
+            frozen = None
+            op.record.add(what="handoff attempt again", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
+        else:
+            live = _item(commands.LIVE_ITEM) or {}
+            seq = live.get("seq", 0) if "seq" in live else 0
+            if not _whole(seq):
+                raise Unreadable("intent#live holds a sequence of another shape; nothing was sent")
+            mark = uuid.uuid4().hex
+            coordination = {"Update": {"TableName": TABLE, "Key": {"pk": {"S": KEY}},
+                                       "UpdateExpression": "SET #version = :v1, #w = :w, #handoffs = list_append(#handoffs, :h)",
+                                       "ConditionExpression": "#id = :id AND #version = :v AND #phase IN (" + ", ".join(f":p{i}" for i in range(len(phases))) + ")",
+                                       "ExpressionAttributeNames": {"#version": "version", "#w": "w", "#handoffs": "handoffs", "#id": "id", "#phase": "phase"},
+                                       "ExpressionAttributeValues": {":v1": rec.typed(op.version + 1), ":w": rec.typed(mark), ":v": rec.typed(op.version),
+                                                                     ":id": rec.typed(op.ident), ":h": rec.typed([dict(logical, seq=seq + 1)]),
+                                                                     **{f":p{i}": rec.typed(p) for i, p in enumerate(phases)}}}}
+            items = commands.transaction(intent, seq, None, live=True) + [coordination]
+            path = folder / f"handoff-{logical['receipt']}-{n}.json"
+            path.write_text(json.dumps(items))
+            os.chmod(path, 0o600)
+            op.record.add(what="handoff attempt", receipt=logical["receipt"], seq=seq + 1, v=op.version, path=str(path))
         for resend in range(TRIES):
             outcome, detail = sent(path)
             op.record.add(what="handoff outcome", receipt=logical["receipt"], seq=seq + 1, outcome=outcome, detail=detail)
@@ -497,9 +532,11 @@ def attempt(op, distribution, etag, n, source, target, path, digest, now):
     return outcome, detail
 
 
-def move(op, distribution, wanted, now):
-    """ONE pass toward the shape `wanted` ("origin" | "alb"): ("done", ETag) | ("pending", why) | ("progress", what).
-    The open group is settled first, before anything is built from the configuration as read now."""
+def move(op, distribution, wanted, now, before_send=None, settle_only=False):
+    """ONE pass toward the shape `wanted` ("origin" | "alb"): ("done", ETag) | ("pending", why) | ("progress", what),
+    or ("settled", ETag) with settle_only once no group of the record is open. The open group is settled first, before
+    anything is built from the configuration as read now. before_send() runs right before every send, a replay of a
+    stored request included (a send keeps its preflights; design v3's reading), and stops it by raising."""
     status, etag, config = edge_check.read(distribution)
     for group in groups_of(op.item.get("groups")):
         if settled_group(group):
@@ -512,9 +549,13 @@ def move(op, distribution, wanted, now):
         first = group["members"][0]
         if shapes.fingerprint(config) != first["source"]:
             raise Refused(f"the distribution at ETag {etag} is neither the group's source nor its wanted shape; nothing is sent")
+        if before_send:
+            before_send()
         n = max(m["n"] for m in group["members"]) + 1          # the source shape at the same ETag: the STORED request again
         outcome, detail = attempt(op, distribution, etag, n, first["source"], first["target"], first["artifact"], first["digest"], now)
         return "progress", f"the stored request was sent again against ETag {etag}: {outcome} ({detail})"
+    if settle_only:
+        return "settled", etag
     shape = shapes.classify(config)
     if shape == wanted:
         return ("done", etag) if status == "Deployed" else ("pending", f"the {wanted} shape is there; the distribution is {status}")
@@ -522,6 +563,8 @@ def move(op, distribution, wanted, now):
         return "pending", f"the distribution is {status}, not Deployed; nothing is sent"
     if shape == "other":
         raise Refused("the distribution holds neither of this tool's shapes (make setup-edge ARGS=--route-status); nothing is sent")
+    if before_send:
+        before_send()
     target = shapes.to_origin(config) if wanted == "origin" else shapes.to_alb(config)
     n = 1 + sum(len(g["members"]) for g in groups_of(op.item.get("groups")) if g["etag"] == etag)     # after a group refused whole
     path, digest = store(op, etag, n, target)

@@ -112,6 +112,28 @@ def test_a_refusal_without_a_lost_answer_before_it_is_not_applied(table):
     assert plain(table, "intent#live") is None
 
 
+def test_a_resumed_payload_is_settled_by_its_frozen_attempt_with_the_same_receipt(table):
+    op = at_origin(table)
+    table.tx_script = ["lost"] * route.TRIES
+    with pytest.raises(route.Unreadable, match="without a known outcome"):
+        route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    pending = route.pending_handoffs(op)
+    assert len(pending) == 1 and plain(table, "intent#live") is None
+    again = route.resume(op.ident, BOUND)                                         # a later run of the same operation
+    assert route.handoff(again, None, None, None, None, None, ("origin",), logical=pending[0]) == 1
+    assert item(table)["handoffs"][0]["receipt"] == pending[0]["receipt"] and route.pending_handoffs(again) == []
+    assert len(table.transactions) == route.TRIES + 1 and all(tx == table.transactions[0] for tx in table.transactions)   # never rebuilt
+
+
+def test_pending_payloads_leave_out_the_delivered_and_the_fenced(table):
+    op = at_origin(table)
+    route.handoff(op, "direct", "e1", 0, 1002.0, "igor", ("origin",))
+    op.record.add(what="handoff", logical={"receipt": "f" * 32, "kind": "commit", "at": 1003.0, "by": "igor", "epoch": "e1", "gen": 0})
+    assert [p["receipt"] for p in route.pending_handoffs(op)] == ["f" * 32]
+    op.record.add(what="handoff fenced", receipt="f" * 32, kind="commit", version=op.version)
+    assert route.pending_handoffs(op) == []
+
+
 @pytest.mark.parametrize("err, want", [
     ("An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: x [None, ConditionalCheckFailed, None]", "cancelled"),
     ("An error occurred (TransactionCanceledException) when calling the TransactWriteItems operation: x [None, ConditionalCheckFailed]", "unknown"),

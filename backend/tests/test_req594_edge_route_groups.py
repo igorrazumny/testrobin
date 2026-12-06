@@ -69,6 +69,32 @@ def test_a_request_lost_before_it_applied_is_sent_again_from_its_stored_bytes_no
     assert [m["n"] for m in members] == [1, 2] and [m["outcome"] for m in members] == ["unknown", "accepted"]
 
 
+def test_the_check_before_a_send_runs_before_a_new_request_and_before_a_replay_and_a_refusal_sends_nothing(cloud):
+    op = operation()
+    asked = []
+
+    def refuse():
+        asked.append(len(cloud.cf_sent))
+        raise route.Refused("the preflight refused")
+    with pytest.raises(route.Refused, match="preflight refused"):
+        route.move(op, DIST, "origin", 1002.0, before_send=refuse)
+    assert cloud.cf_sent == [] and item(cloud)["groups"] == [] and not (route.STATE / op.ident).exists()     # no artifact either
+    cloud.cf_script = ["lost"]
+    route.move(op, DIST, "origin", 1003.0, before_send=lambda: asked.append(len(cloud.cf_sent)))
+    with pytest.raises(route.Refused, match="preflight refused"):
+        route.move(op, DIST, "origin", 1004.0, before_send=refuse)                # the replay keeps its preflight
+    assert asked == [0, 0, 1] and len(cloud.cf_sent) == 1
+
+
+def test_settle_only_settles_the_open_group_and_never_starts_a_new_one(cloud):
+    op = operation()
+    assert route.move(op, DIST, "origin", 1002.0, settle_only=True) == ("settled", "E1") and cloud.cf_sent == []
+    cloud.cf_script = ["lost-applied"]
+    route.move(op, DIST, "origin", 1003.0)
+    assert route.move(op, DIST, "alb", 1004.0, settle_only=True)[0] == "progress"   # another ETag read: closed
+    assert route.move(op, DIST, "alb", 1005.0, settle_only=True)[0] == "settled" and len(cloud.cf_sent) == 1
+
+
 def test_a_request_applied_with_its_answer_lost_is_closed_by_the_next_etag_and_nothing_is_sent_again(cloud):
     op = operation()
     cloud.cf_script = ["lost-applied"]
