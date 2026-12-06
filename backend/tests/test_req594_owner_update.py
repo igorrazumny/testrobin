@@ -183,6 +183,20 @@ def test_the_route_model_a_target_declares_is_read_from_its_owner_module():
     assert up.declared_model((up.REPO / up.LIFE / "owner.py").read_bytes()) == MODEL
     assert up.declared_model(b'"""an owner from before part 5"""\nKEEP = 20\n') is None and up.declared_model(None) is None
     assert up.declared_model(b'x = 1\n# ROUTE_MODEL = "4b-v17" in a comment\n') is None
+    assert up.declared_model(b'ROUTE_MODEL = "4b-v17"\nprint(ROUTE_MODEL)\n') == "4b-v17"          # only read elsewhere: still the one declaration
+
+
+@pytest.mark.parametrize("source", [
+    b'"""An owner from before part 5. Its docstring shows the line:\nROUTE_MODEL = "4b-v17"\n"""\nKEEP = 20\n',      # no assignment at all
+    b'ROUTE_MODEL = "4b-v17"\nROUTE_MODEL = "4b-v16"\n',                     # a conflicting reassignment: never the first one
+    b'ROUTE_MODEL = "4b-v17"\nROUTE_MODEL = "4b-v17"\n',                     # a second binding, even of the same text
+    b'ROUTE_MODEL: str = "4b-v17"\n', b'if True:\n    ROUTE_MODEL = "4b-v17"\n', b'A = ROUTE_MODEL = "4b-v17"\n', b'ROUTE_MODEL, B = "4b-v17", 1\n',
+    b'ROUTE_MODEL = "4b-v17"\nfrom os import sep as ROUTE_MODEL\n', b'ROUTE_MODEL = "4b-v17"\ndef f():\n    global ROUTE_MODEL\n    ROUTE_MODEL = "x"\n',
+    b'ROUTE_MODEL = 17\n', b'ROUTE_MODEL = ""\n', b'V = 17\nROUTE_MODEL = f"4b-v{V}"\n', b'ROUTE_MODEL = "4b-v17"\ndef (:\n', b'ROUTE_MODEL = "4b-v17"\x00\n',
+], ids=["docstring-only", "conflicting-reassignment", "same-reassignment", "annotated", "in-a-block", "chained", "tuple", "import-as", "global-in-a-function",
+        "not-a-string", "empty", "f-string", "does-not-parse", "null-byte"])
+def test_an_ambiguous_or_unsupported_declaration_gives_no_route_model_and_runs_nothing(source):
+    assert up.declared_model(source) is None
 
 
 # --- the freeze and the release (the owner's contract, 4c) ----------------------------------------------------------

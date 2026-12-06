@@ -566,3 +566,145 @@ def test_46_the_taken_retry_outlives_the_bounded_history_and_a_later_halt_names_
     retry(w, 22 + owner.KEEP, 1)                         # the producer reads leaving.retry = halt.after = R and makes R'
     run(w)
     assert phase(w) == "awake" and w.state["left"]["seq"] == 1 and w.state["left"]["start"] == w.task["start"]
+
+
+# --- further cases ----------------------------------------
+
+def evidence_of(w):
+    """The name's evidence as a token or a witness carries it: the mover's proof that the owner keeps as `name`."""
+    return {key: w.state["name"][key] for key in ("revision", "claim", "id")}
+
+
+@pytest.mark.parametrize("at", ["proving", "opening"])
+def test_v19_a_leave_over_an_alb_way_up_completes_only_after_the_name_is_published_for_the_bound_process(at):
+    w = activated(World())
+    w.replace()                                          # task 2: proved through the public name; the origin name stays on task 1
+    owner.step(w)
+    if at == "opening":
+        owner.step(w)
+    assert phase(w) == at and w.name == ("live", "18.117.5.1")
+    leave(w, 5)
+    run(w)
+    left = w.state["left"]
+    assert phase(w) == "awake" and w.state["route"] == "leaving" and w.state["route_work"] is None and w.state["goal"] is None
+    assert w.name == ("live", w.task["address"]) and w.state["name"]["target"] == ["live", w.task["address"]]
+    assert (left["seq"], left["task"], left["address"]) == (5, w.task["arn"], w.task["address"]) and left["name"] == evidence_of(w)
+    assert [d["what"] for d in w.state["done"]].count("leave owed") == 1    # the alb way up's own end completed no leave
+    gates = [c for c in w.calls if c[0] == "gate"]       # I3: the alb way up's open is confirmed first; the leave's own open is a higher number after the publish
+    assert w.calls == [gates[0], ("mover", ("live", w.task["address"]), False), gates[1]] and gates[0][1] == gates[1][1] == "open" and gates[0][2] < gates[1][2]
+
+
+@pytest.mark.parametrize("at", ["proving", "opening"])
+def test_v19_a_replacement_during_a_commit_voids_it_and_prepares_a_token_for_the_new_process_before_any_commit(at):
+    w = prepared(activated(World()))
+    old = copy.deepcopy(w.state["prepared"])
+    w.alb = False
+    intent(w, "commit", 2, token=old, **{"for": 1})
+    owner.step(w)
+    if at == "opening":
+        owner.step(w)
+    assert phase(w) == at and w.state["route_work"]["purpose"] == "commit"
+    w.replace()
+    owner.step(w)                                        # rule 6: the commit's authority is void; the preparation is pinned again from the token
+    assert w.state["prepared"] is None and w.state["route_work"] == {"purpose": "reprepare", "seq": 1, "gen": 0, "epoch": "e1"}
+    run(w)
+    token = w.state["prepared"]
+    assert phase(w) == "awake" and w.state["route"] == "prepared" and w.state["route_work"] is None
+    assert (token["task"], token["start"], token["address"], token["seq"], token["name"]) == (w.task["arn"], w.task["start"], w.task["address"], 1, evidence_of(w))
+    intent(w, "commit", 3, token=old, **{"for": 1})      # the old token's commit is refused; only the new one's is taken
+    run(w)
+    assert last(w) == "commit refused" and w.state["route"] == "prepared"
+    committed(w, 4)
+
+
+def test_v19_a_replacement_while_a_newer_preparation_runs_keeps_it_clears_the_old_token_and_ends_with_the_newer_token():
+    w = prepared(activated(World()))                     # D1 prepared
+    intent(w, "direct", 2)
+    owner.step(w)                                        # D2 taken: its preparation runs
+    assert phase(w) == "publishing" and w.state["route_work"]["seq"] == 2 and w.state["prepared"]["seq"] == 1
+    w.replace()
+    owner.step(w)
+    assert w.state["prepared"] is None and w.state["route_work"] == {"purpose": "prepare", "seq": 2, "gen": 0, "epoch": "e1"}
+    run(w)
+    token = w.state["prepared"]
+    assert w.state["route"] == "prepared" and (token["seq"], token["task"], token["address"]) == (2, w.task["arn"], w.task["address"])
+
+
+@pytest.mark.parametrize("route", ["prepared", "leaving"])
+def test_v19_a_changed_address_under_the_same_task_refreshes_the_token_or_the_witness(route):
+    w = prepared(activated(World())) if route == "prepared" else World()
+    if route == "leaving":
+        leave(w, 5)
+        run(w)
+    arn, seq = w.task["arn"], (w.state["prepared"] or w.state["left"])["seq"]
+    w.task["address"] = "18.117.99.7"                    # the same task ARN, another address: another binding (bound())
+    run(w)
+    proof = w.state["prepared"] if route == "prepared" else w.state["left"]
+    assert phase(w) == "awake" and w.state["route"] == route and (w.state["task"], w.state["address"]) == (arn, "18.117.99.7")
+    assert (proof["task"], proof["address"], proof["seq"], proof["name"]) == (arn, "18.117.99.7", seq, evidence_of(w)) and w.name == ("live", "18.117.99.7")
+
+
+DELETE = object()
+
+
+def base_of(w, base):
+    """A whole route state of each shape, on the owner suite's world: its token under direct (the world's own), a
+    completed leave, a halt under it, a back done under alb."""
+    left = {"seq": 5, "gen": 1, "epoch": "e1", "task": w.task["arn"], "start": "s1", "definition": "testrobin:66", "address": "18.117.5.1",
+            "name": {"revision": 9, "claim": "c9", "id": "n9"}, "at": 990.0}
+    leaving = dict(route="leaving", route_gen=1, prepared=None, leave_seen=5, left=left, leaving={"seq": 5, "gen": 1, "epoch": "e1", "since": 900.0, "retry": 0})
+    shapes = {"direct": {}, "leaving": leaving,
+              "halted": dict(leaving, phase="halted", left=None, route_work={"purpose": "leave", "seq": 5, "gen": 1, "epoch": "e1"},
+                             halt={"kind": "count-refused", "count": 1, "op": "op1", "at": 950.0, "after": 0}),
+              "alb": dict(route="alb", route_gen=2, prepared=None, back_done={"seq": 6, "gen": 2, "epoch": "e1", "task": w.task["arn"], "start": "s1", "at": 980.0})}
+    return dict(copy.deepcopy(w.state), **copy.deepcopy(shapes[base]))
+
+
+def changed(state, path, value):
+    state = copy.deepcopy(state)
+    *outer, key = path
+    holder = state
+    for part in outer:
+        holder = holder[part]
+    if value is DELETE:
+        holder.pop(key, None)
+    else:
+        holder[key] = value
+    return state
+
+
+NAN, INF, HUGE = float("nan"), float("inf"), 10 ** 400        # what JSON text can hold: NaN, Infinity, an int too large for a float
+MALFORMED = [("direct", ("prepared", "seq"), DELETE), ("direct", ("prepared", "task"), DELETE), ("direct", ("prepared", "name"), DELETE),
+             ("direct", ("prepared", "seq"), True), ("direct", ("prepared", "seq"), 0), ("direct", ("prepared", "gen"), NAN),
+             ("direct", ("prepared", "name", "revision"), True), ("direct", ("prepared", "address"), ""),
+             ("leaving", ("left", "at"), HUGE), ("leaving", ("left", "at"), INF), ("leaving", ("left", "name"), DELETE), ("leaving", ("left", "address"), DELETE),
+             ("leaving", ("leaving", "since"), HUGE), ("leaving", ("leaving", "since"), NAN), ("leaving", ("leaving", "retry"), True),
+             ("leaving", ("goal",), {"kind": "leave", "seq": 5, "since": INF}), ("halted", ("halt", "at"), NAN), ("halted", ("halt", "count"), True),
+             ("halted", ("halt", "count"), 2), ("halted", ("halt", "after"), -1), ("alb", ("back_done", "at"), INF), ("alb", ("back_done", "seq"), True)]
+
+
+@pytest.mark.parametrize("base, path, value", MALFORMED, ids=[f"{b}-{'.'.join(p)}-{'deleted' if v is DELETE else repr(v)[:12]}" for b, p, v in MALFORMED])
+def test_v19_a_malformed_present_route_member_stops_the_owner_before_anything_is_written_or_sent(base, path, value):
+    w = World()
+    owner.route_state(base_of(w, base))                  # the shape itself is whole
+    w.state = changed(base_of(w, base), path, value)
+    w.want["sleep"] = 1
+    before = (copy.deepcopy(w.state), w.version)
+    assert owner.step(w)["state"] == "stopped" and (w.state, w.version) == before and w.calls == []
+
+
+WEIRD = [True, False, None, "", "x", -1, 0, 1, 1.5, NAN, INF, -INF, HUGE, [], {}]
+
+
+@pytest.mark.parametrize("base", ["direct", "leaving", "halted", "alb"])
+def test_v19_reading_the_route_is_a_total_predicate_it_is_whole_or_unreadable_and_never_another_exception(base):
+    whole = base_of(World(), base)
+    paths = [(key,) for key in (*owner.ROUTE_MEMBERS, "route", "goal")] + [(key, inner) for key in ("prepared", "left", "leaving", "halt", "back_done", "route_work", "goal")
+                                                                         if isinstance(whole.get(key), dict) for inner in whole[key]]
+    paths += [(key, "name", inner) for key in ("prepared", "left") if isinstance(whole.get(key), dict) for inner in ("revision", "claim", "id")]
+    for path in paths:
+        for value in WEIRD + [DELETE]:
+            try:
+                owner.route_state(changed(whole, path, value))
+            except owner.Unreadable:
+                pass

@@ -57,11 +57,15 @@ What it checks, by the contract (the step 6 owner design), at the moment it happ
  S13 the route changes only as 4b says, and its generation never goes back: leaving only by the latch of the leave
     the owner read (route_gen + 1, its leaving, work and goal); alb from leaving only by a back that names the CURRENT
     witness (route_gen + 1); a token only at the awake that ends a way up whose work was pinned to this generation and
-    epoch, for the process bound then; direct only from prepared, at the awake of a commit's pinned work, with the
-    token unchanged; a retry only from a definitive halt under leaving with no goal (rules 2 to 6, 8 and 9)
+    epoch, for the process bound then, while the world's name is live for its address by the evidence it carries;
+    direct only from prepared, at the awake of a commit's pinned work, with the token unchanged; a retry only from a
+    definitive halt under leaving with no goal (rules 2 to 6, 8 and 9). An awake that ends a way up under prepared or
+    direct with no route work keeps a token of the bound process, never an old one (v .19)
  S14 the witness `left` is written only at the awake that ends a way up, for the leave the walk saw LATCHED in this
-    generation (a later leave only seen never becomes its identity) and the process bound then; back_done only at
-    such an awake, from the back goal's own pin (rules 4 to 6)
+    generation (a later leave only seen never becomes its identity) and the process bound then, while the world's name
+    is live for its address by the evidence it carries, also while the public route is the load balancer's (v .19); an
+    awake that ends a way up under leaving with no route work has that witness; back_done only at such an awake, from
+    the back goal's own pin (rules 4 to 6)
  L  at rest, with the world quiet, the owner is awake or asleep with nothing owed (a sleep intent left unconsumed is
     owed in both: asleep acknowledges it, v .14; the latest route intent is seen by its kind's watermark, but for a
     direct that waits under leaving), or blocked for a stated reason (an unanswered change of the task count whose
@@ -258,6 +262,11 @@ class Probe(suite.World):
         ends = old["phase"] == "opening" and new["phase"] == "awake"          # the awake that ends a way up
         process, pinned = (new.get("task"), new.get("start")), (work.get("gen"), work.get("epoch")) == (g0, old.get("epoch"))
         token, leaving, left = new.get("prepared") or {}, new.get("leaving") or {}, old.get("left") or {}
+        whole = tuple(new.get(key) for key in ("task", "start", "definition", "address"))
+        names = lambda proof: tuple(proof.get(key) for key in ("task", "start", "definition", "address")) == whole      # noqa: E731  the bound process
+        current = {key: self.evidence(self.name)[key] for key in ("revision", "claim", "id")}
+        live = lambda proof: self.name == ("live", proof.get("address")) and proof.get("name") == current               # noqa: E731  v .19: by that very evidence
+        up = new["phase"] == "awake" and old["phase"] in ("opening", "reopening")                                        # an awake that ends a way up
         if g1 < g0:
             raise Violation(f"S13 the route's generation goes back: {g0} -> {g1}")
         if (r1, g1) != (r0, g0):
@@ -275,6 +284,10 @@ class Probe(suite.World):
             if not (ends and work.get("purpose") in ("prepare", "reprepare", "reprepare-direct") and pinned and r1 in ("prepared", "direct")
                     and (token.get("task"), token.get("start"), token.get("gen"), token.get("epoch")) == (*process, g1, epoch)):
                 raise Violation(f"S13 a token is set outside the awake that ends a pinned preparation: {r0} -> {r1}, the work {work}")
+            if not (names(token) and live(token)):
+                raise Violation(f"S13 a token is set without the name live for the bound process by its evidence: the token {token}, the name {self.name} at revision {current['revision']}")
+        if up and r1 in ("prepared", "direct") and not new.get("route_work") and not (token and names(token)):
+            raise Violation(f"S13 the awake that ends a way up under route {r1} with no route work keeps no token of the bound process: {token or None}")
         if r0 == r1 == "leaving" and leaving.get("retry") != (old.get("leaving") or {}).get("retry"):
             if not (old["phase"] == "halted" and old.get("halt") and not old.get("goal") and want.get("kind") == "retry" and want.get("seq") == leaving.get("retry")
                     and want.get("leave") == (old.get("leaving") or {}).get("seq")):
@@ -284,6 +297,10 @@ class Probe(suite.World):
             if not (ends and r1 == "leaving" and self.latched == (witness.get("seq"), witness.get("gen")) == (witness.get("seq"), g1)
                     and (witness.get("task"), witness.get("start")) == process):
                 raise Violation(f"S14 the witness of leave {witness.get('seq')} (generation {witness.get('gen')}) is written outside the awake of the leave latched {self.latched}")
+            if not (names(witness) and live(witness)):                   # also while the public route is still the load balancer's
+                raise Violation(f"S14 the witness of leave {witness.get('seq')} is written without the name live for the bound process by its evidence: {witness}, the name {self.name}")
+        if up and r1 == "leaving" and not new.get("route_work") and not (witness and names(witness) and self.name == ("live", witness.get("address"))):
+            raise Violation(f"S14 the awake that ends a way up under leaving with no route work has no witness of the bound process with the name live for it: {witness}, the name {self.name}")
         done, goal = new.get("back_done"), old.get("goal") or {}
         if done is not None and done != old.get("back_done"):
             if not (ends and r1 == "alb" and goal.get("kind") == "back" and (done.get("seq"), done.get("gen"), done.get("epoch")) == (goal.get("seq"), goal.get("gen"), goal.get("epoch"))

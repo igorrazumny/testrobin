@@ -322,6 +322,14 @@ def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_rec
     assert "operator:    hand in that change's receipt from the function's log with make owner ARGS=\"--receipt FILE\"" in capsys.readouterr().out
 
 
+TOKEN = {"epoch": "e", "gen": 0, "seq": 1, "task": "arn:t", "start": "s", "definition": "d", "address": "a", "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}}
+LEFT = {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "definition": "d", "address": "a", "name": {"revision": 9, "claim": "c" * 32, "id": "/change/C1"}, "at": 1}
+
+
+def less(member, key):
+    return {name: value for name, value in member.items() if name != key}
+
+
 @pytest.mark.parametrize("more", [{"open": "op-1"}, {"open": {"id": "g", "kind": "gate", "commands": []}}, {"open": {"id": "x", "kind": "repair"}},
                                   {"affected": [1]}, {"done": ["started"]}, {"held": "c"}, {"cycle": {"seq": 3}},
                                   # what formatting alone would have shown as a value, and times that are not finite
@@ -349,7 +357,17 @@ def test_an_unresolved_phase_without_its_open_change_says_how_to_hand_in_the_rec
                                   {"halt": {"kind": "count-refused", "count": 1, "op": "op", "at": 1, "after": 0}},
                                   {"phase": "halted", "halt": {"kind": "count-refused", "count": 2, "op": "op", "at": 1, "after": 0}},
                                   {"left": {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "at": "x"}},
-                                  {"route_work": {"purpose": "dance", "seq": 1, "gen": 0, "epoch": "e"}}])
+                                  {"route_work": {"purpose": "dance", "seq": 1, "gen": 0, "epoch": "e"}},
+                                  # v .19: every member in its WHOLE form, by the owner's one validator
+                                  {"route": "direct", "prepared": less(TOKEN, "seq")}, {"route": "direct", "prepared": less(TOKEN, "task")},
+                                  {"route": "direct", "prepared": less(TOKEN, "name")}, {"route": "direct", "prepared": dict(TOKEN, seq=True)},
+                                  {"route": "direct", "prepared": dict(TOKEN, gen=float("nan"))}, {"route": "direct", "prepared": dict(TOKEN, name=dict(TOKEN["name"], revision=True))},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 10 ** 400, "retry": 0}},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 1, "retry": 0}, "left": less(LEFT, "name")},
+                                  {"route": "leaving", "route_gen": 1, "leaving": {"seq": 1, "gen": 1, "epoch": "e", "since": 1, "retry": 0}, "left": dict(LEFT, at=float("inf"))},
+                                  {"back_done": {"seq": 1, "gen": 1, "epoch": "e", "task": "arn:t", "start": "s", "at": float("nan")}},
+                                  {"phase": "halted", "halt": {"kind": "not-adoptable", "count": 1, "op": "op", "at": 1, "after": 0}},
+                                  {"goal": {"kind": "back", "seq": 2, "epoch": "e", "since": 1}}])
 def test_status_says_an_owner_state_of_another_form_as_unreadable_never_in_part(capsys, record, more):
     assert cli.status(readers_for(typed(dict(STATE, **more), JOURNAL)), journal=lambda: [], now=2000) == 1
     out = capsys.readouterr().out

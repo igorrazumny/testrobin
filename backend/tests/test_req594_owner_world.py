@@ -781,6 +781,10 @@ MALFORMED = [
     ("a token without its task", {"seq": 4, "op": dict(op("commit", **NEW), token=without(PROOF, "task"), **{"for": 3})}),
     ("a token without the name's claim", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, name=without(PROOF["name"], "claim")), **{"for": 3})}),
     ("a token without its generation", {"seq": 4, "op": dict(op("commit", **NEW), token=without(PROOF, "gen"), **{"for": 3})}),
+    # v .19: a commit for D carries D's own token, of the intent's epoch and generation
+    ("a commit for another direct than its token's", {"seq": 4, "op": dict(op("commit", **NEW), token=PROOF, **{"for": 2})}),
+    ("a commit whose token is of another epoch", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, epoch="e0"), **{"for": 3})}),
+    ("a commit whose token is of another generation", {"seq": 4, "op": dict(op("commit", **NEW), token=dict(PROOF, gen=1), **{"for": 3})}),
     ("a new-form intent without its generation", {"seq": 4, "op": op("leave", epoch="e1")}),
     ("a new-form intent whose generation is no whole number", {"seq": 4, "op": op("leave", epoch="e1", gen="1")}),
     ("a retry without the leave it retries", {"seq": 4, "op": op("retry", **NEW)}),

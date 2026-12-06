@@ -1,6 +1,6 @@
 """REQ-594 step 6 part 4 (b): the owner's random walk (backend/tests/owner_walk.py), TC-REQ-594-79.
 
-The suite runs a small fixed range of seeds, and twenty planted defects that the walk must find at seeds that are fixed
+The suite runs a small fixed range of seeds, and twenty-two planted defects that the walk must find at seeds that are fixed
 here: a walk that finds nothing says something only if it finds what is there. Larger searches are run by hand
 (`python backend/tests/owner_walk.py 40000 0`); they are a search, not a proof. A defect that needs a failed write at the
 very step of an observation, or several failed writes in one step, is rare in a random sequence, and its seeds are large.
@@ -10,6 +10,11 @@ added five route defects. Two earlier defects are no longer planted, because the
 to fix two seeds (searched to 150000): a third gate command over an unanswered open (a carried open now arises only from
 a reopen that a leave abandons) and an observation that could not be written being dropped (one seed found). The
 owner suite's own cases for I3 and section 4a.6 still cover both.
+
+v .19: S13 and S14 also ask that a token and a witness carry the evidence of the name live for
+the bound process when they are written, and that the awake that ends a way up keeps no token or witness of another
+process; two such defects are planted. A changed address under the same task has no event of
+its own in the walk: the route traces' own case covers it.
 """
 import importlib.util
 import types
@@ -90,6 +95,11 @@ PLANTED = [
      'new.update(left=dict(process, seq=state["leave_seen"]', {'S14'}, [10, 50]),
     ('the way up of a taken retry never runs (rule 9)', 'if goal.get("kind") in ("back", "leave") and phase not in ("starting", "publishing", "proving", "opening", "asleep"):',
      'if goal.get("kind") in ("back", "leave") and phase not in ("starting", "publishing", "proving", "opening", "asleep", "halted"):', {'L'}, [6, 123]),
+    # v .19
+    ('a leave completed without the name proven live for the bound process', '(state.get("leaving") or {}).get("seq") == work["seq"] and held:',
+     '(state.get("leaving") or {}).get("seq") == work["seq"]:', {'S14'}, [907, 3282]),
+    ("a commit's work kept over a replacement, so that no token of the new process follows", 'if work is None or work.get("purpose") == "commit":',
+     'if work is None:', {'S13'}, [3482, 24126]),
 ]
 
 
