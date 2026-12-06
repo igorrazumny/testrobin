@@ -136,7 +136,7 @@ def route_state(state):
     route, token, work, leaving, halt, goal = new["route"], new["prepared"], new["route_work"], new["leaving"], new["halt"], new.get("goal")
     if route not in ROUTES:
         raise Unreadable(f"the owner's route is {route!r}, not one of {ROUTES}")
-    if not all(_whole(new[key]) for key in ("route_gen", *WATERMARKS.values())):
+    if not all(_whole(new.get(key)) for key in ("route_gen", *WATERMARKS.values())):     # back_seen is no route member: absent is unreadable, never a KeyError
         raise Unreadable("the owner's route_gen or a route watermark is not a whole number")
     if token is not None and (route not in ("prepared", "direct") or not _token(token)):
         raise Unreadable("the owner's token is malformed (v .19: its epoch, gen, seq, process and name), or held outside route prepared and direct")
