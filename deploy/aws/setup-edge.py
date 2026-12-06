@@ -263,27 +263,35 @@ def made_elsewhere(want, live, path="config", kind="config"):
     return found
 
 
+def managed_problems(live):
+    """The paths of what a configuration holds beyond what the template builds for its own values (its load balancer,
+    certificate, web ACL, origin header and, when present, its wake route), but for AWS's own additions; empty when it
+    holds only what this script manages. Pure, and total: a configuration of another form is the path "config"
+    (REQ-594 part 5: the edge tool's alb shape is exactly this). Paths only, never a value."""
+    try:
+        origins = {o.get("Id"): o for o in (live.get("Origins") or {}).get("Items") or []}
+        alb, wake = origins.get(ORIGIN_ID) or {}, origins.get(WAKE_ORIGIN_ID)
+        headers = {h.get("HeaderName"): h.get("HeaderValue") for h in (alb.get("CustomHeaders") or {}).get("Items") or []}
+        found = []
+        if wake is not None and not (WAKE_HOST.fullmatch(wake.get("DomainName") or "")
+                                     and re.fullmatch(r"[A-Z0-9]+", wake.get("OriginAccessControlId") or "")):
+            found.append(f"config.Origins[{WAKE_ORIGIN_ID}]")
+            wake = None
+        want = template("", alb.get("DomainName") or "", (live.get("ViewerCertificate") or {}).get("ACMCertificateArn") or "",
+                        live.get("WebACLId") or "", headers.get(HEADER) or "",
+                        wake.get("DomainName") if wake else None, wake.get("OriginAccessControlId") if wake else None)
+        want.pop("CallerReference", None)
+        live = dict(live)
+        live.pop("CallerReference", None)
+        return found + differences(want, live) + made_elsewhere(want, live)
+    except (AttributeError, TypeError, KeyError):
+        return ["config"]
+
+
 def managed(live_file):
     """Before a build changes anything: the live config must be what the template builds for the live config's own
-    values (its load balancer, certificate, web ACL, origin header and, when present, its wake route), but for AWS's
-    own additions, or the build would overwrite something made elsewhere. Paths only, never a value."""
-    live = load(live_file)
-    origins = {o.get("Id"): o for o in (live.get("Origins") or {}).get("Items") or []}
-    alb, wake = origins.get(ORIGIN_ID) or {}, origins.get(WAKE_ORIGIN_ID)
-    headers = {h.get("HeaderName"): h.get("HeaderValue") for h in (alb.get("CustomHeaders") or {}).get("Items") or []}
-    found = []
-    if wake is not None and not (WAKE_HOST.fullmatch(wake.get("DomainName") or "")
-                                 and re.fullmatch(r"[A-Z0-9]+", wake.get("OriginAccessControlId") or "")):
-        found.append(f"config.Origins[{WAKE_ORIGIN_ID}]")
-        wake = None
-    want = template("", alb.get("DomainName") or "", (live.get("ViewerCertificate") or {}).get("ACMCertificateArn") or "",
-                    live.get("WebACLId") or "", headers.get(HEADER) or "",
-                    wake.get("DomainName") if wake else None, wake.get("OriginAccessControlId") if wake else None)
-    want.pop("CallerReference", None)
-    live = dict(live)
-    live.pop("CallerReference", None)
-    found += differences(want, live)
-    found += made_elsewhere(want, live)
+    values, but for AWS's own additions, or the build would overwrite something made elsewhere (managed_problems)."""
+    found = managed_problems(load(live_file))
     if found:
         sys.exit("the distribution holds configuration this script does not manage: " + ", ".join(found[:8]))
     return "the distribution holds only what this script manages"

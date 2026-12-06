@@ -187,10 +187,17 @@ def update(distribution, etag, config):
         path = Path(folder) / "config.json"
         path.touch(mode=0o600)
         path.write_text(json.dumps(config))
-        rc, out, err = origin_.once("cloudfront", "update-distribution", "--id", distribution, "--if-match", etag,
-                                    "--distribution-config", f"file://{path}", "--query", "ETag")
+        return send(distribution, etag, path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
+
+
+def send(distribution, etag, path):
+    """One update with If-Match from the configuration stored in `path`, as exactly one request (the CLI's retries
+    off): ("accepted", new ETag) | ("refused", code) | ("unknown", why). The file is sent as it is: the edge tool's
+    stored artifact goes through here unchanged (REQ-594 part 5, the edge tool's design, section 5)."""
+    rc, out, err = origin_.once("cloudfront", "update-distribution", "--id", distribution, "--if-match", etag,
+                                "--distribution-config", f"file://{path}", "--query", "ETag")
     if rc == 0:
         try:
             new = json.loads(out)
