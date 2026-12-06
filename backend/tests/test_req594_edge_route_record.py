@@ -226,3 +226,13 @@ def test_the_stand_in_evaluates_the_grammar_the_tool_uses():
     assert not edge_table.holds("#a = :y AND (#b = :n OR attribute_not_exists(#b))", item, names, values)
     new = edge_table.applied("SET #a = :y, #b = list_append(#b, :l)", {"b": {"L": [{"S": "1"}]}}, names, dict(values, **{":l": {"L": [{"S": "2"}]}}))
     assert new == {"a": {"S": "y"}, "b": {"L": [{"S": "1"}, {"S": "2"}]}}
+
+
+def test_the_binding_names_the_account_the_region_the_table_the_distribution_and_the_machine(monkeypatch):
+    answers = {"sts": {"Account": "123456789012"}}
+    monkeypatch.setattr(route.aws_, "asked", lambda what, *args: answers[args[0]])
+    monkeypatch.setattr(route.edge_check, "find", lambda: "EXAMPLEDIST001")
+    assert route.binding(lambda: MACHINE) == BOUND
+    answers["sts"] = {"Account": "not-an-account"}
+    with pytest.raises(route.Refused, match="account could not be read"):
+        route.binding(lambda: MACHINE)

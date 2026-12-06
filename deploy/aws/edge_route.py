@@ -638,6 +638,15 @@ def preflight_origin(distribution, check=None, get=None, world=None):
     return token
 
 
+def binding(identify=None):
+    """This run's binding (design v3, section 3): the account as STS names it, the region, the table, the distribution
+    that carries app.testrobin.ai (edge_check.find) and this machine. Every resume compares the whole of it."""
+    account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
+    if not (isinstance(account, str) and re.fullmatch(r"\d{12}", account)):
+        raise Refused("the account could not be read as one; nothing was changed")
+    return {"account": account, "region": REGION, "table": TABLE, "distribution": edge_check.find(), "machine": (identify or machine)()}
+
+
 # --- the owner's decisions the return reads (contract section 8, step 4; section 6's witness) ----------------------
 
 def leave_decision(state, leave, gen, epoch):
