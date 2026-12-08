@@ -175,6 +175,6 @@ def test_the_trials_refuse_a_rehearsal_run(world, capsys, edge, monkeypatch):
     spec.loader.exec_module(trials)
     monkeypatch.setattr(trials.run_, "STATE", world.state)
     monkeypatch.setattr(trials.run_.aws_, "aws", world.aws)
-    for argv in (["--unmapped"], ["--map"]):
+    for argv in (["--unmapped"], ["--map"]):                                # each refuses on its own
         assert trials.main(argv) == 1, argv
-    assert "REHEARSAL run" in capsys.readouterr().out
+        assert "REHEARSAL run" in capsys.readouterr().out, argv

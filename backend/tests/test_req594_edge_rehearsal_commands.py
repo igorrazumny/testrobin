@@ -161,3 +161,51 @@ def test_a_delayed_legacy_two_item_sleep_after_the_direct_cannot_apply(rig, tmp_
     outcome, detail = route.sent(path, 2)
     assert outcome == "cancelled" and detail == ["ConditionalCheckFailed", "None"]
     assert r.plain("intent#live")["op"]["kind"] == "commit" and r.w.state["route"] == "direct" and r.w.state["sleep_seen"] == 0
+
+
+def test_productions_edge_check_trace_does_not_stop_a_rehearsal(rig, monkeypatch):
+    monkeypatch.setattr(route.edge_check, "load", lambda: {"open": {"id": "x"}, "added": None, "done": []})
+    assert rig.main("--to-origin", "--rehearsal") == 0, rig.lines
+
+
+def test_a_rehearsal_does_not_begin_from_a_prepared_route(rig, monkeypatch):
+    state = {"phase": "awake", "goal": None, "open": None, "carried": None}
+    r = {"route": "prepared", "route_work": None, "leaving": None, "route_gen": 0}
+    monkeypatch.setattr(cmd, "read_owner", lambda: (state, r))
+    monkeypatch.setattr(cmd, "edge", lambda d: ("alb", "Deployed", "E1"))
+    monkeypatch.setitem(route.PROFILE, "now", route.Rehearsal(rig.profile))
+    verdict, why = cmd.origin_start(THROW)
+    assert verdict == "no" and "begins only at the owner's quiet alb" in why
+
+
+def test_rehearsal_goes_with_the_route_commands_and_never_with_without_owner():
+    assert cmd.parse(["--to-origin", "--rehearsal"]) == {"command": "to-origin", "id": None, "rehearsal": True}
+    assert cmd.parse(["--to-alb", "--retry", "--id", "a" * 32, "--rehearsal"])["rehearsal"] is True
+    assert cmd.parse(["--route-status", "--rehearsal"]) == {"command": "status", "rehearsal": True}
+    for argv in (["--to-alb", "--without-owner", "new", "--approved", "igor", "--rehearsal"], ["--hold", "x", "--rehearsal"], ["--rehearsal"]):
+        with pytest.raises(ValueError):
+            cmd.parse(argv)
+
+
+def test_the_rehearsals_compensating_leg_settles_its_lost_request_by_the_profile_and_clears_at_its_end(rig, monkeypatch):
+    """A rehearsal --to-origin whose first request is lost, then a token definitively not the direct's: the same record
+    goes to its return leg, settles the open request toward the origin shape first (direction_of by the throwaway's
+    profile), returns, and its done at a quiet alb clears the inhibitor with the id that set it."""
+    r = rig
+    r.t.cf_script, real = ["lost"], route.move
+
+    def interrupted(*args, **kwargs):
+        got = real(*args, **kwargs)
+        if r.t.cf_sent:
+            raise base.Crash("the first request toward the origin shape is unknown")
+        return got
+    monkeypatch.setattr(route, "move", interrupted)
+    with pytest.raises(base.Crash):
+        r.main("--to-origin", "--rehearsal")
+    monkeypatch.setattr(route, "move", real)
+    ident = r.item()["id"]
+    assert r.w.state["route"] == "prepared" and r.shape() == "alb" and len(r.t.cf_sent) == 1
+    monkeypatch.setattr(cmd, "token_of", lambda D, g, e: (("compensate", "the owner does not take the direct (the test's)"), ""))
+    assert r.main("--to-origin", "--id", ident, "--rehearsal") == 1 and r.said("--to-origin did NOT complete")
+    assert [r.profile.classify(sent[1]) for sent in r.t.cf_sent] == ["origin", "origin", "alb"] and r.shape() == "alb"
+    assert r.item()["phase"] == "done" and r.inhibitor()["inhibit"] is False and r.inhibitor()["cleared_by"] == ident

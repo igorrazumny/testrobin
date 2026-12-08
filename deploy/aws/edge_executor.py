@@ -187,9 +187,11 @@ def finish(run, op, distribution, what, allowed):
 
 
 def done(run, op, allowed):
-    """The terminal done. A rehearsal's return leg (direction alb) clears the inhibitor in the same transaction when the
-    owner reads a quiet alb NOW (v .6, section 12.3), its no-op included; every other done leaves the inhibitor as it is."""
-    if "rehearsal" not in (op.item.get("bound") or {}) or op.item.get("direction") != "alb":
+    """The terminal done. A rehearsal's done on its RETURN leg (phase alb, adopted or not, or a fresh --to-alb's no-op)
+    clears the inhibitor in the same transaction when the owner reads a quiet alb NOW (v .6, section 12.3), with the id
+    that set it; every other done (a rehearsal --to-origin's, whose owner is at route direct) leaves it as it is."""
+    returning = op.item.get("phase") == "alb" or (op.item.get("phase") == "claimed" and op.item.get("direction") == "alb")
+    if "rehearsal" not in (op.item.get("bound") or {}) or not returning:
         route.change(op, "done", run.clock(), allowed)
         return
 

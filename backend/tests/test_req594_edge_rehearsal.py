@@ -323,3 +323,24 @@ def test_the_joint_read_is_one_snapshot_and_an_incomplete_or_malformed_one_is_un
         route.joint()
     with pytest.raises(route.Unreadable, match="not of this tool's form"):
         route.inhibitor()
+
+
+def test_a_rehearsal_view_reads_only_its_own_throwaway(table):
+    with pytest.raises(route.Refused, match="bound to E3REHEARSALX01"):
+        route.Rehearsal(profile()).read(PROD)
+
+
+def test_the_wake_page_is_read_through_the_bound_distributions_own_domain(monkeypatch):
+    asked = []
+    monkeypatch.setitem(route.PROFILE, "now", route.Rehearsal(profile()))
+    assert route.wake_page(get=lambda url: asked.append(url) or 200) is None
+    monkeypatch.setitem(route.PROFILE, "now", route.Production())
+    assert route.wake_page(get=lambda url: asked.append(url) or 200) is None
+    assert asked == ["https://d1abc2def3.cloudfront.net/_wake/page", "https://app.testrobin.ai/_wake/page"]
+
+
+def test_an_incomplete_snapshot_is_unreadable_never_an_absent_item(table):
+    route.acquire("origin", rbound(), "igor", 1.0)
+    table.tget_script = ["short"]
+    with pytest.raises(route.Unreadable, match="two items in order"):
+        route.joint()

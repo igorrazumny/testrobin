@@ -181,9 +181,10 @@ class Table:
         if args[:2] == ["dynamodb", "transact-write-items"]:
             return self.transaction(args)
         if args[:2] == ["dynamodb", "transact-get-items"]:   # one atomic snapshot of the items asked, in order (v .6)
-            if self.tget_script and self.tget_script.pop(0) == "fail":
+            mode = self.tget_script.pop(0) if self.tget_script else "ok"
+            if mode == "fail":
                 return 255, "", "\nRead timeout on endpoint URL: \"https://dynamodb.us-east-2.amazonaws.com/\"\n"
-            gets = json.loads(self.arg(args, "--transact-items"))
+            gets = json.loads(self.arg(args, "--transact-items"))[:1 if mode == "short" else None]
             return 0, json.dumps({"Responses": [({"Item": self.items[g["Get"]["Key"]["pk"]["S"]]} if g["Get"]["Key"]["pk"]["S"] in self.items else {}) for g in gets]}), ""
         if args[:2] == ["cloudfront", "get-distribution"]:   # one distribution: an update goes InProgress, Deployed at the next read
             d = self.dist
