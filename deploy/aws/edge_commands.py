@@ -36,7 +36,8 @@ Refused, Unreadable, Busy, Pending, Run = x.Refused, x.Unreadable, x.Busy, x.Pen
 read_owner, said, edge, last, stops, can_take_direct = x.read_owner, x.said, x.edge, x.last, x.stops, x.can_take_direct
 deliver, settle, cloudfront, finish, present, begin = x.deliver, x.settle, x.cloudfront, x.finish, x.present, x.begin
 USAGE = ("usage: make setup-edge ARGS=\"--to-origin [--id <id>] | --to-alb [--id <id>] | --to-alb --retry --id <id> | "
-         "--to-alb --without-owner <id|new> --approved '<who approved, when, where>' | --cancel <id> | --route-status\"")
+         "--to-alb --without-owner <id|new> --approved '<who approved, when, where>' | --cancel <id> | --route-status\"; "
+         "--rehearsal at the end binds the throwaway of make edge-fixture ARGS=\"--create --rehearsal\" (not with --without-owner)")
 
 
 def origin_start(distribution):
@@ -50,6 +51,13 @@ def origin_start(distribution):
     why = can_take_direct(state, r)
     if why:
         return "no", why
+    if route.profile().rehearsal is None:                   # v .6, section 7 step 1: production waits for a rehearsal's clear
+        held = route.inhibitor()
+        if held is not None and held["inhibit"]:
+            return "no", (f"sleeps are inhibited by the rehearsal of run {held['run']} (operation {held['operation']}): production's --to-origin waits "
+                          "until make setup-edge ARGS=\"--to-alb --rehearsal\" clears it at a quiet alb")
+    elif not x.quiet_alb(state, r):                         # section 12.3: a rehearsal begins only at a quiet alb
+        return "no", f"a rehearsal begins only at the owner's quiet alb: {said(state, r)}"
     if (shape, status) != ("alb", "Deployed"):
         return "no", f"the distribution reads the {shape} shape, {status}, not the alb shape, Deployed"
     return "go", None
@@ -80,6 +88,9 @@ def to_origin(run, op, distribution):
             except stops() as bad:
                 return None, f"the owner's state could not be read ({bad}); the watch goes on"
             why = can_take_direct(state, r)
+            if why is None and route.profile().rehearsal is not None:     # section 12.3, the order: D only at a quiet alb, no unseen sleep
+                why = None if x.quiet_alb(state, r) else f"a rehearsal's direct goes only to the owner's quiet alb: {said(state, r)}"
+                why = why or route.unseen_sleep(state, run.clock())
             return ((state, r) if why is None else None), why
         state, r = run.until("the owner able to take a direct", able)
         deliver(run, op, "direct", state["epoch"], r["route_gen"])
@@ -339,8 +350,14 @@ def caller():
 
 
 def parse(argv):
-    """The command's exact form, or ValueError."""
+    """The command's exact form, or ValueError. A trailing --rehearsal (v .6, section 12.2) binds the run to the
+    throwaway: with --to-origin, --to-alb (--id, --retry), --route-status and --cancel; never with --without-owner."""
     a = list(argv)
+    if a[-1:] == ["--rehearsal"]:
+        form = parse(a[:-1])
+        if form["command"] not in ("status", "cancel", "to-origin", "to-alb", "retry"):
+            raise ValueError("--rehearsal goes with --to-origin, --to-alb, --to-alb --retry, --route-status and --cancel only")
+        return dict(form, rehearsal=True)
     if a == ["--route-status"]:
         return {"command": "status"}
     if len(a) == 2 and a[0] == "--cancel":
@@ -372,7 +389,7 @@ def main(argv, run=None):
         route.say(USAGE)
         return 1
     if form["command"] == "status":
-        return route.route_status()
+        return route.route_status(rehearsal=True) if form.get("rehearsal") else route.route_status()
     if form["command"] == "shape-of":                         # read only: the shape of a configuration file
         try:
             print(shapes.classify(json.loads(Path(form["file"]).read_text())))
@@ -393,7 +410,7 @@ def main(argv, run=None):
         out(f"REFUSED: {busy}")
         return 1
     try:
-        bound = route.binding()
+        bound = route.binding(rehearsal=True) if form.get("rehearsal") else route.binding()
         run = run or Run(caller())
         distribution, command, ident = bound["distribution"], form["command"], form.get("id")
         if command == "cancel":

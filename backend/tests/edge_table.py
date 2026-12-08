@@ -1,5 +1,5 @@
 """REQ-594 step 6 part 5: a stand-in for the lifecycle table as the edge tool asks it through the aws command's
-arguments: get-item, update-item and (later) transact-write-items. It evaluates the condition grammar the tool uses
+arguments: get-item, update-item, transact-write-items (Update, Put and ConditionCheck) and transact-get-items. It evaluates the condition grammar the tool uses
 (attribute_not_exists, =, AND, OR, IN, parentheses) and SET with list_append, on typed values as DynamoDB keeps them,
 and applies a transaction whole or not at all. A script of modes per write: ok, lost-applied (applied, the answer
 lost), lost (not applied, the answer lost), late (not applied now, applied just before the next write), refused,
@@ -96,7 +96,7 @@ class Table:
 
     def __init__(self):
         self.items, self.script, self.calls, self.pending, self.other = {}, [], [], None, None
-        self.tx_script, self.transactions = [], []
+        self.tx_script, self.transactions, self.tget_script = [], [], []
         self.dist, self.cf_script, self.cf_sent, self.cf_pending = None, [], [], None
 
     def transaction(self, args):
@@ -116,13 +116,15 @@ class Table:
             reasons = []
             for write in tx:
                 (kind, body), = write.items()
-                pk = (body["Key"] if kind == "Update" else body["Item"])["pk"]["S"]
+                pk = (body["Item"] if kind == "Put" else body["Key"])["pk"]["S"]
                 ok = holds(body["ConditionExpression"], self.items.get(pk), body.get("ExpressionAttributeNames", {}), body.get("ExpressionAttributeValues", {}))
                 reasons.append("None" if ok else "ConditionalCheckFailed")
             if any(r != "None" for r in reasons):
                 return reasons
             for write in tx:
                 (kind, body), = write.items()
+                if kind == "ConditionCheck":             # a condition only: it writes nothing (v .6, the sleep's fence)
+                    continue
                 if kind == "Put":
                     self.items[body["Item"]["pk"]["S"]] = body["Item"]
                     continue
@@ -144,7 +146,7 @@ class Table:
     def __call__(self, *args):
         args = list(args)
         self.calls.append(args[:2])
-        if self.pending and args[1] != "get-item":  # a late write lands just before the next write, after the reads between
+        if self.pending and args[1] not in ("get-item", "transact-get-items"):   # a late write lands just before the next write, after the reads between
             self.pending()
             self.pending = None
         if args[:2] == ["dynamodb", "get-item"]:
@@ -178,12 +180,18 @@ class Table:
             return 0, "", ""
         if args[:2] == ["dynamodb", "transact-write-items"]:
             return self.transaction(args)
+        if args[:2] == ["dynamodb", "transact-get-items"]:   # one atomic snapshot of the items asked, in order (v .6)
+            if self.tget_script and self.tget_script.pop(0) == "fail":
+                return 255, "", "\nRead timeout on endpoint URL: \"https://dynamodb.us-east-2.amazonaws.com/\"\n"
+            gets = json.loads(self.arg(args, "--transact-items"))
+            return 0, json.dumps({"Responses": [({"Item": self.items[g["Get"]["Key"]["pk"]["S"]]} if g["Get"]["Key"]["pk"]["S"] in self.items else {}) for g in gets]}), ""
         if args[:2] == ["cloudfront", "get-distribution"]:   # one distribution: an update goes InProgress, Deployed at the next read
             d = self.dist
             if self.cf_pending:                            # a late update shows from the next read on
                 self.cf_pending()
                 self.cf_pending = None
-            answer = {"ETag": d["etag"], "Distribution": {"Id": d["id"], "Status": d["status"], "DistributionConfig": d["config"]}}
+            answer = {"ETag": d["etag"], "Distribution": {"Id": d["id"], "Status": d["status"], "DistributionConfig": d["config"],
+                                                          **{k: d[key] for k, key in (("ARN", "arn"), ("DomainName", "domain")) if key in d}}}
             d["status"] = "Deployed"
             return 0, json.dumps(answer), ""
         if args[:2] == ["cloudfront", "update-distribution"]:

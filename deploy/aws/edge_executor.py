@@ -115,10 +115,10 @@ def said(state, r):
 
 
 def edge(distribution):
-    """(shape, status, ETag) of the distribution, from one reading."""
+    """(shape, status, ETag) of the distribution, from one reading, by the binding's profile (v .6)."""
     route.bounded()
-    status, etag, config = edge_check.read(distribution)
-    return shapes.classify(config), status, etag
+    status, etag, config = route.dist_read(distribution)
+    return route.dist_shape(config), status, etag
 
 
 def can_take_direct(state, r):
@@ -180,10 +180,28 @@ def present(run, distribution):
 
 def finish(run, op, distribution, what, allowed):
     """The operation's one terminal transition, done; then the present state."""
-    route.change(op, "done", run.clock(), allowed)
+    done(run, op, allowed)
     run.out(f"DONE: {what}")
     present(run, distribution)
     return 0
+
+
+def done(run, op, allowed):
+    """The terminal done. A rehearsal's return leg (direction alb) clears the inhibitor in the same transaction when the
+    owner reads a quiet alb NOW (v .6, section 12.3), its no-op included; every other done leaves the inhibitor as it is."""
+    if "rehearsal" not in (op.item.get("bound") or {}) or op.item.get("direction") != "alb":
+        route.change(op, "done", run.clock(), allowed)
+        return
+
+    def quiet():
+        try:
+            return quiet_alb(*read_owner())
+        except stops():
+            return False
+    if route.done_clearing(op, run.clock(), allowed, quiet):
+        run.out("the inhibitor is CLEARED with this done (the owner at a quiet alb): make sleep is allowed again")
+    else:
+        run.out("the inhibitor stays SET: the owner is not at a quiet alb now; make setup-edge ARGS=\"--to-alb --rehearsal\" at a quiet alb clears it")
 
 
 # --- what is done ------------------------------------------------------------------------------------------------
@@ -262,12 +280,13 @@ def begin(run, direction, start, distribution, bound):
     except stops() as bad:
         verdict, why = "no", f"its start could not be read under the claim ({bad})"
     if verdict == "noop":
-        route.change(op, "done", run.clock(), ("claimed",))
+        done(run, op, ("claimed",))
         run.out(f"DONE (nothing to move): {why}")
         return None
     if verdict == "no":
         route.change(op, "cancelled", run.clock(), ("claimed",))
-        raise Refused(f"{why}; operation {op.ident} held no handoff and no request group: its claim is cancelled, nothing else was changed")
+        kept = "; the inhibitor its acquisition set stays SET (no cancel clears it): make setup-edge ARGS=\"--to-alb --rehearsal\" at a quiet alb clears it" if "rehearsal" in bound else ""
+        raise Refused(f"{why}; operation {op.ident} held no handoff and no request group: its claim is cancelled, nothing else was changed{kept}")
     return op
 
 
@@ -322,7 +341,7 @@ def direction_of(group):
     if hashlib.sha256(data).hexdigest() != first["digest"]:
         raise Refused(f"the stored request {first['artifact']} is not the one recorded (its digest differs); nothing is sent")
     try:
-        return shapes.classify(json.loads(data))
+        return route.dist_shape(json.loads(data))          # by the binding's profile (v .6)
     except ValueError:
         return "other"
 
