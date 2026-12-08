@@ -24,6 +24,12 @@ UNORDERED = ("config.DefaultCacheBehavior.AllowedMethods.Items", "config.Default
 TRUST = {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": {"Service": "lambda.amazonaws.com"}, "Action": "sts:AssumeRole"}]}
 
 
+def names(run):
+    """The run's names: the fixture tool's, and the rehearsal binding's reading of its record (one rule for both)."""
+    name = f"testrobin-edge-fixture-{run}"
+    return {"name": name, "log": f"/aws/lambda/{name}", "reference": f"edge-fixture-{run}", "comment": f"REQ-594 edge fixture {run} (disposable)"}
+
+
 def policy(n, acct):
     return {"Version": "2012-10-17", "Statement": [{"Sid": "OwnLog", "Effect": "Allow", "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
                                                      "Resource": f"arn:aws:logs:{REGION}:{acct}:log-group:{n['log']}:*"}]}
@@ -76,6 +82,36 @@ def intended(n, host, oac, errors=()):
 
 def differs(wanted, config):
     return compare_.differences(config, wanted, HARMLESS, UNORDERED)
+
+
+# --- the rehearsal's distribution (the edge contract v .6, section 12.1) ------------------------------------------
+_edge_spec = importlib.util.spec_from_file_location("setup_edge_for_fixture", Path(__file__).resolve().parent / "setup-edge.py")
+setup_edge = importlib.util.module_from_spec(_edge_spec)
+_edge_spec.loader.exec_module(setup_edge)
+# What CloudFront may show of a behaviour beside the intent, only in these inactive forms (setup-edge.py's AWS_ADDS).
+_SPARE = {"ResponseHeadersPolicyId": ("",), "RealtimeLogConfigArn": ("",)}
+REHEARSAL_HARMLESS = dict(HARMLESS, **{f"config.{where}.{key}": values for where in ("DefaultCacheBehavior", "CacheBehaviors.Items[]")
+                                       for key, values in _SPARE.items()}, **{"config.Origins.Items[].OriginAccessControlId": ("",)})
+REHEARSAL_UNORDERED = UNORDERED
+
+
+def rehearsal_intended(n, host, oac, header):
+    """The rehearsal run's ONE distribution, exactly: setup-edge.py's template (the alb shape) for the run's own values,
+    every optional feature named in its inactive form: the run's caller reference and comment, no alternate name,
+    CloudFront's default certificate, no web ACL, the load balancer's origin at the STAND-IN (the fixture function's URL
+    host, no access control) with the run's own origin header value (never the origin secret), the wake route to the
+    same host with the run's access control. The origin shape is edge_shapes.to_origin() of this, nothing else."""
+    config = setup_edge.template(n["reference"], host, "", "", header, host, oac)
+    config.update(Comment=n["comment"], Aliases={"Quantity": 0}, ViewerCertificate={"CloudFrontDefaultCertificate": True}, WebACLId="",
+                  OriginGroups={"Quantity": 0}, ContinuousDeploymentPolicyId="", Staging=False)
+    inactive = {"GrpcConfig": {"Enabled": False}, "TrustedKeyGroups": {"Enabled": False, "Quantity": 0}, "TrustedSigners": {"Enabled": False, "Quantity": 0}}
+    for one in [config["DefaultCacheBehavior"]] + config["CacheBehaviors"]["Items"]:
+        one.update(inactive)
+    return config
+
+
+def rehearsal_differs(wanted, config):
+    return compare_.differences(config, wanted, REHEARSAL_HARMLESS, REHEARSAL_UNORDERED)
 
 
 RIGHTS = {"cloudfront-url": ("lambda:InvokeFunctionUrl", "StringEquals", "lambda:FunctionUrlAuthType", "aws_iam", ("--function-url-auth-type", "AWS_IAM")),

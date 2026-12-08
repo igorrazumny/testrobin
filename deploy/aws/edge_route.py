@@ -54,9 +54,10 @@ edge_check = _load("edge_check_for_edge_route", HERE / "edge_check.py")  # find,
 origin_ = edge_check.origin_                 # ONE origin.py for both: once(), its aws_ entry and its exceptions, the journal's World
 shapes = _load("edge_shapes_for_edge_route", HERE / "edge_shapes.py")
 commands = _load("commands_for_edge_route", HERE / "lifecycle" / "commands.py")
+rehearsal_ = _load("edge_rehearsal_for_edge_route", HERE / "edge_rehearsal.py")   # v .6, section 12: the throwaway's binding
 aws_, Refused, Unreadable = origin_.aws_, origin_.Refused, origin_.Unreadable
 rec = commands.rec                                                       # DynamoDB's typed values
-TABLE, REGION, KEY = commands.TABLE, commands.REGION, "edge#route"
+TABLE, REGION, KEY, INHIBIT = commands.TABLE, commands.REGION, "edge#route", "edge#inhibit"
 STATE = Path.home() / ".testrobin" / "edge_routes"
 TERMINAL = ("released", "done", "cancelled")
 PHASES = ("claimed", "origin", "alb", "held", "returned-without-owner") + TERMINAL
@@ -298,8 +299,19 @@ def form(item):
             and isinstance(item.get("handoffs"), list) and isinstance(item.get("groups"), list)
             and isinstance(item.get("w"), str) and ID.fullmatch(item["w"])):
         return "its version, id, phase, direction, handoffs, groups or write mark"
-    if not (isinstance(bound, dict) and set(bound) == set(BOUND) and all(isinstance(bound[k], str) and bound[k] for k in BOUND)):
+    return bound_form(bound)
+
+
+def bound_form(bound):
+    """Why a binding is not of this tool's form; None when it is (v .6, section 12.2): production's names exactly the
+    account, region, table, distribution and machine; a rehearsal's adds its run and its profile's digest, both of their
+    forms. A member present in any other form is unreadable, never taken for production."""
+    extra = set(bound) - set(BOUND) if isinstance(bound, dict) else set()
+    if not (isinstance(bound, dict) and set(BOUND) <= set(bound) and all(isinstance(bound[k], str) and bound[k] for k in BOUND)):
         return "its binding (account, region, table, distribution, machine)"
+    if extra and not (extra == {"rehearsal", "profile"} and isinstance(bound["rehearsal"], str) and rehearsal_.RUN.fullmatch(bound["rehearsal"])
+                      and isinstance(bound["profile"], str) and rehearsal_.DIGEST.fullmatch(bound["profile"])):
+        return "its rehearsal binding (the run and the profile's digest)"
     return None
 
 
@@ -379,7 +391,10 @@ class Operation:
 
 
 def acquire(direction, bound, by, now):
-    """ONE conditional write: edge#route absent, or terminal with the version read. A fresh id, phase claimed, the binding."""
+    """ONE conditional write: edge#route absent, or terminal with the version read. A fresh id, phase claimed, the binding.
+    A rehearsal's binding acquires together with the inhibitor's SET, in one transaction (v .6, section 12.3)."""
+    if "rehearsal" in bound:
+        return acquire_inhibiting(direction, bound, by, now)
     version, item = coordinator()
     if item is not None and item["phase"] not in TERMINAL:
         raise Busy(f"edge#route is held by operation {item['id']} ({item['phase']}, {item['direction']}); nothing was changed")
@@ -488,9 +503,10 @@ def receipt_of(intent):
 REASONS = ("None", "ConditionalCheckFailed", "TransactionConflict", "ThrottlingError", "ProvisionedThroughputExceeded", "ValidationError")
 
 
-def sent(path):
+def sent(path, count=3):
     """ONE TransactWriteItems from a stored file, one wire request: ("committed" | "cancelled" | "refused" | "unknown", detail);
-    the cancellation's reasons by position, only when there are exactly three known ones (otherwise unknown)."""
+    the cancellation's reasons by position, only when there are exactly `count` known ones (otherwise unknown): three
+    for a handoff, two for a coordinator transition paired with the inhibitor (v .6)."""
     bounded()                                    # every send, a resend of the same frozen transaction included
     rc, _, err = origin_.once("dynamodb", "transact-write-items", "--region", REGION, "--transact-items", f"file://{path}")
     if rc == 0:
@@ -498,7 +514,7 @@ def sent(path):
     cancelled = re.search(r"\(TransactionCanceledException\).*?\[([^\]]*)\]", err, re.S)
     if cancelled:
         reasons = [r.strip() for r in cancelled.group(1).split(",")]
-        return ("cancelled", reasons) if len(reasons) == 3 and all(r in REASONS for r in reasons) else ("unknown", f"cancellation reasons {reasons}")
+        return ("cancelled", reasons) if len(reasons) == count and all(r in REASONS for r in reasons) else ("unknown", f"cancellation reasons {reasons}")
     code = aws_.code_of(err, "TransactWriteItems")
     return ("refused", code) if code in REFUSALS else ("unknown", code or aws_.first_line(err))
 
@@ -719,14 +735,14 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
     anything is built from the configuration as read now. before_send() runs right before every send, a replay of a
     stored request included (a send keeps its preflights; design v3's reading), and stops it by raising."""
     bounded()
-    status, etag, config = edge_check.read(distribution)
+    status, etag, config = dist_read(distribution)             # by the binding's profile (v .6): production's or the throwaway's
     for group in groups_of(op.item.get("groups")):
         if settled_group(group):
             continue
         if etag != group["etag"]:
             note_group(op, {"kind": "closed", "etag": group["etag"], "why": f"another ETag read: {etag}", "at": now}, now)
             return "progress", f"the request group of ETag {group['etag']} is closed: the distribution has ETag {etag}"
-        if shapes.classify(config) == wanted:
+        if dist_shape(config) == wanted:
             return "pending", f"the {wanted} shape is there at ETag {etag} while a request of its group is unresolved: it waits"
         first = group["members"][0]
         if shapes.fingerprint(config) != first["source"]:
@@ -738,7 +754,7 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
         return "progress", f"the stored request was sent again against ETag {etag}: {outcome} ({detail})"
     if settle_only:
         return "settled", etag
-    shape = shapes.classify(config)
+    shape = dist_shape(config)
     if shape == wanted:
         return ("done", etag) if status == "Deployed" else ("pending", f"the {wanted} shape is there; the distribution is {status}")
     if status != "Deployed":
@@ -818,7 +834,8 @@ def token_problem(state):
 
 
 def wake_page(get=None):
-    """Why GET /_wake/page through app.testrobin.ai does not answer 200; None when it does."""
+    """Why GET /_wake/page through the bound distribution's own domain does not answer 200 (production's:
+    app.testrobin.ai; a rehearsal's: its throwaway's, v .6); None when it does."""
     import urllib.error
     import urllib.request
 
@@ -831,8 +848,9 @@ def wake_page(get=None):
         except OSError:
             return None
     bounded()
-    got = (get or status)(WAKE_PAGE)
-    return None if got == 200 else f"{WAKE_PAGE} answered {got}, not 200"
+    page = profile().wake_page
+    got = (get or status)(page)
+    return None if got == 200 else f"{page} answered {got}, not 200"
 
 
 def door_problem():
@@ -866,9 +884,10 @@ def preflight_origin(distribution, check=None, get=None, world=None):
         if why:
             raise Refused(f"the edge does not move to the origin: {why}; nothing was changed")
     bounded()
-    status, _, config = edge_check.read(distribution)
+    status, _, config = dist_read(distribution)
     origin, behaviour, others = edge_check.found(config)
-    if shapes.classify(config) != "alb" or status != "Deployed" or origin or behaviour or others or edge_check.load().get("open"):
+    trace = profile().rehearsal is None and edge_check.load().get("open")    # edge-check's trace is production's (v .6)
+    if dist_shape(config) != "alb" or status != "Deployed" or origin or behaviour or others or trace:
         raise Refused("the distribution is not exactly the alb shape, Deployed, with no trace of edge-check; nothing was changed")
     again = owner_and_name()                                # right before the CloudFront attempt is authorized
     if again != token:
@@ -876,14 +895,82 @@ def preflight_origin(distribution, check=None, get=None, world=None):
     return token
 
 
-def binding(identify=None):
+class Production:
+    """The production binding's view of its distribution, as merged in #649: edge_check's read (the alias) and
+    edge_shapes' classification (setup-edge.py's managed shape)."""
+    rehearsal, wake_page = None, WAKE_PAGE
+
+    def read(self, distribution):
+        return edge_check.read(distribution)
+
+    def classify(self, config):
+        return shapes.classify(config)
+
+
+class Rehearsal:
+    """A rehearsal binding's view of its throwaway (v .6, sections 12.1 and 12.2): only the recorded distribution, read
+    as the recorded throwaway, classified by its exact profile."""
+
+    def __init__(self, profile):
+        self.profile, self.rehearsal, self.wake_page = profile, profile.run, profile.wake_page
+
+    def read(self, distribution):
+        if distribution != self.profile.distribution:
+            raise Refused(f"the rehearsal is bound to {self.profile.distribution}, not {distribution}; nothing was read or changed")
+        answer = aws_.asked("the distribution", "cloudfront", "get-distribution", "--id", distribution)
+        try:
+            return self.profile.read(answer)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            raise Refused(f"{distribution} did not read as the recorded throwaway (its id, ARN, domain, no alternate name, the run's reference "
+                          "and comment) with its status, ETag and configuration") from None
+
+    def classify(self, config):
+        return self.profile.classify(config)
+
+
+PROFILE = {"now": Production()}            # the binding's view; set by binding(), production's until then
+
+
+def profile():
+    return PROFILE["now"]
+
+
+def dist_read(distribution):
+    """(status, ETag, configuration) of the bound distribution, read as the binding's profile reads it."""
+    return profile().read(distribution)
+
+
+def dist_shape(config):
+    """alb, origin or other, by the binding's profile."""
+    return profile().classify(config)
+
+
+def binding(identify=None, rehearsal=False):
     """This run's binding (design v3, section 3): the account as STS names it, the region, the table, the distribution
-    that carries app.testrobin.ai (edge_check.find) and this machine. Every resume compares the whole of it."""
+    that carries app.testrobin.ai (edge_check.find) and this machine. Every resume compares the whole of it.
+    rehearsal (v .6, section 12.2): the distribution is the fixture record's throwaway, never typed, of this account,
+    region and machine, and never the one that carries app.testrobin.ai, read in the same binding; the binding adds
+    the run and the profile's digest. It sets the view every read and classification of this run goes through."""
     bounded()
     account = aws_.asked("the account", "sts", "get-caller-identity").get("Account")
     if not (isinstance(account, str) and re.fullmatch(r"\d{12}", account)):
         raise Refused("the account could not be read as one; nothing was changed")
-    return {"account": account, "region": REGION, "table": TABLE, "distribution": edge_check.find(), "machine": (identify or machine)()}
+    bound = {"account": account, "region": REGION, "table": TABLE, "distribution": edge_check.find(), "machine": (identify or machine)()}
+    if not rehearsal:
+        PROFILE["now"] = Production()
+        return bound
+    try:
+        state = rehearsal_.record()
+        why = rehearsal_.unusable(state, account, REGION, bound["machine"])
+        if why:
+            raise rehearsal_.Unbound(why)
+        view = Rehearsal(rehearsal_.Profile(state, shapes))
+    except rehearsal_.Unbound as unbound:
+        raise Refused(f"no rehearsal can be bound: {unbound}; nothing was changed") from None
+    if view.profile.distribution == bound["distribution"]:
+        raise Refused(f"the fixture's record names {bound['distribution']}, the distribution that carries app.testrobin.ai: never a rehearsal's; nothing was changed")
+    PROFILE["now"] = view
+    return dict(bound, distribution=view.profile.distribution, rehearsal=view.profile.run, profile=view.profile.digest)
 
 
 # --- the owner's decisions the return reads (contract section 8, step 4; section 6's witness) ----------------------
@@ -929,10 +1016,19 @@ def witness_problem(state, leave):
     return None
 
 
-def route_status(out=say, world=None):
+def route_status(out=say, world=None, rehearsal=False):
     """--route-status (section 10): reads only. Each part that cannot be read is said UNREADABLE, never absent; 1 then,
-    else 0. The token's name evidence is said as HISTORICAL; the name's current reading is its own line."""
+    else 0. The token's name evidence is said as HISTORICAL; the name's current reading is its own line. With
+    --rehearsal (v .6) the distribution is the bound throwaway; the inhibitor is said either way."""
     failed = False
+    try:
+        item = inhibitor()
+        out("inhibitor: " + ("none (edge#inhibit does not exist)" if item is None else
+                             f"SET by the rehearsal of run {item['run']} (operation {item['operation']}, since {item.get('set_at')}): every make sleep is refused"
+                             if item["inhibit"] else f"clear (last set by run {item['run']}; cleared by {item.get('cleared_by')} at {item.get('cleared_at')})"))
+    except (Unreadable, Refused) as bad:
+        failed = True
+        out(f"inhibitor: UNREADABLE ({bad})")
     try:
         version, item = coordinator()
         if item is None:
@@ -946,9 +1042,10 @@ def route_status(out=say, world=None):
         failed = True
         out(f"coordinator: UNREADABLE ({bad})")
     try:
-        distribution = edge_check.find()
-        status, etag, config = edge_check.read(distribution)
-        out(f"distribution: {distribution}, shape {shapes.classify(config)}, {status}, ETag {etag}")
+        distribution = binding(rehearsal=True)["distribution"] if rehearsal else edge_check.find()
+        status, etag, config = dist_read(distribution) if rehearsal else edge_check.read(distribution)
+        out(f"distribution: {distribution}" + (f" (the rehearsal's throwaway, run {profile().rehearsal})" if rehearsal else "")
+            + f", shape {dist_shape(config) if rehearsal else shapes.classify(config)}, {status}, ETag {etag}")
     except (Unreadable, Refused) as bad:
         failed = True
         out(f"distribution: UNREADABLE ({bad})")
@@ -992,3 +1089,219 @@ def release(ident, bound, now):
     if open_:
         raise Busy(f"operation {ident} holds request groups that are not settled (ETag {', '.join(map(str, open_))}): it stays held")
     return change(op, "released", now, ("held",))
+
+
+# --- the inhibitor (contract v .6, section 12.3) --------------------------------------------------------------------
+# edge#inhibit keeps every sleep out while the owner's direct may describe a rehearsal's throwaway: SET inside every
+# rehearsal's acquisition, CLEARED only inside a rehearsal --to-alb's done at a verified quiet alb, read together with
+# edge#route as one snapshot, and fenced in every make sleep (lifecycle/commands.py). The owner never reads it.
+PAIRED = ("acquisition", "done and clear")
+
+
+def inhibit_form(item):
+    """Why edge#inhibit as read is not of this tool's form; None when it is."""
+    if not (isinstance(item.get("inhibit"), bool) and isinstance(item.get("run"), str) and rehearsal_.RUN.fullmatch(item["run"])
+            and isinstance(item.get("operation"), str) and ID.fullmatch(item["operation"]) and _whole(item.get("version")) and item["version"] >= 1
+            and isinstance(item.get("w"), str) and ID.fullmatch(item["w"])):
+        return "its inhibit, run, operation, version or write mark"
+    return None
+
+
+def inhibitor():
+    """edge#inhibit as read (consistent), or None when DynamoDB says it does not exist. One that cannot be read, or of
+    another form, is unreadable: never taken for absent or clear."""
+    item = _item(INHIBIT)
+    why = item is not None and inhibit_form(item)
+    if why:
+        raise Unreadable(f"edge#inhibit is not of this tool's form ({why}); nothing was concluded")
+    return item
+
+
+def joint():
+    """((version, item) of edge#route, (version, item) of edge#inhibit) from ONE TransactGetItems, an atomic snapshot of
+    both. An incomplete or failed read is unreadable, never an absent item."""
+    bounded()
+    keys = [{"Get": {"TableName": TABLE, "Key": {"pk": {"S": pk}}}} for pk in (KEY, INHIBIT)]
+    rc, out, err = aws_.aws("dynamodb", "transact-get-items", "--region", REGION, "--transact-items", json.dumps(keys), "--output", "json")
+    if rc != 0:
+        raise Unreadable(f"edge#route and edge#inhibit could not be read together ({aws_.first_line(err)}); nothing was concluded")
+    try:
+        responses = json.loads(out)["Responses"]
+        if not (isinstance(responses, list) and len(responses) == 2 and all(r is None or isinstance(r, dict) for r in responses)):
+            raise ValueError
+        items = [{k: rec.plain(v) for k, v in r["Item"].items()} if r and "Item" in r else None for r in responses]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Unreadable("edge#route and edge#inhibit did not answer as two items in order; nothing was concluded") from None
+    route_item, inhibit_item = items
+    why = (route_item is not None and form(route_item)) or (inhibit_item is not None and inhibit_form(inhibit_item))
+    if why:
+        raise Unreadable(f"edge#route or edge#inhibit is not of this tool's form ({why}); nothing was concluded")
+    return (route_item["version"] if route_item else 0, route_item), (inhibit_item["version"] if inhibit_item else 0, inhibit_item)
+
+
+def _update(pk, sets, condition, names, values):
+    """One Update of a transaction: SET every member of `sets`, each through an expression attribute name."""
+    return {"Update": {"TableName": TABLE, "Key": {"pk": {"S": pk}}, "UpdateExpression": "SET " + ", ".join(f"#{k} = :{k}" for k in sets),
+                       "ConditionExpression": condition, "ExpressionAttributeNames": dict(names, **{f"#{k}": k for k in sets}),
+                       "ExpressionAttributeValues": dict({k: rec.typed(v) for k, v in values.items()}, **{f":{k}": rec.typed(v) for k, v in sets.items()})}}
+
+
+def paired(record, what, items, versions):
+    """A coordinator transition paired with the inhibitor's: ONE TransactWriteItems, a NEW durable file in the
+    operation's folder before its first send, never rebuilt (section 12.3); settled by settle_paired."""
+    mark, stem = items[0]["Update"]["ExpressionAttributeValues"][":w"]["S"], what.replace(" ", "-")
+    taken = [int(m.group(1)) for line in record.lines() if line.get("what") == f"{what} attempt" and (m := re.search(r"-(\d+)\.json$", str(line.get("path"))))]
+    path = publish(STATE / record.ident / f"{stem}-{next_number(STATE / record.ident, stem, taken, first=0)}.json", json.dumps(items).encode())
+    record.add(what=f"{what} attempt", path=str(path), mark=mark, versions=list(versions))
+    return settle_paired(record, what, path, mark, versions)
+
+
+def settle_paired(record, what, path, mark, versions, lost=False, read_first=False):
+    """The outcome of a paired transition, positive evidence first (section 12.3): "ok" when a mark of ours is read on
+    EITHER item (the whole transaction applied, even if the other item was superseded since); the SAME frozen
+    transaction again while both items are at the versions it is conditioned on; "conflict" when it was cancelled at
+    those versions with nothing lost before (nothing of it applied); "superseded" when a version moved and no mark of
+    ours is left (it can no longer apply; its outcome unconfirmed, never called "never applied"). Unreadable while it
+    stays unresolved. After a lost answer a cancellation or a refusal is that attempt's own result only."""
+    for _ in range(TRIES):
+        if not read_first:
+            outcome, detail = sent(path, 2)
+            record.add(what=f"{what} outcome", outcome=outcome, detail=detail, mark=mark)
+            if outcome == "committed":
+                record.add(what=what, outcome="ok", mark=mark)
+                return "ok"
+            if outcome == "refused" and not lost:
+                record.add(what=what, outcome="refused", mark=mark, detail=detail)
+                raise Refused(f"DynamoDB refused the {what} ({detail}); nothing of it was applied")
+            lost = lost or outcome != "cancelled"
+        read_first = False
+        with settling():                         # the reads that settle it: past the bound too
+            (rv, ritem), (iv, iitem) = joint()
+        if mark in ((ritem or {}).get("w"), (iitem or {}).get("w")):
+            record.add(what=what, outcome="ok", mark=mark, settled_by="its mark read back")
+            return "ok"
+        if [rv, iv] != list(versions):
+            record.add(what=what, outcome="superseded" if lost else "conflict", mark=mark, versions_now=[rv, iv])
+            return "superseded" if lost else "conflict"
+        if not lost and "ConditionalCheckFailed" in detail:
+            record.add(what=what, outcome="conflict", mark=mark, detail=detail)
+            return "conflict"
+    record.add(what=what, outcome="unresolved", mark=mark)
+    raise Unreadable(f"the {what} stays without a known outcome; the record {record.path} holds it: run the same command again")
+
+
+def unresolved(record, what):
+    """The last frozen attempt of `what` in the record when no settled outcome follows it, or None."""
+    lines = record.lines()
+    attempts = [line for line in lines if line.get("what") == f"{what} attempt"]
+    if not attempts:
+        return None
+    last_ = attempts[-1]
+    done = any(line.get("what") == what and line.get("mark") == last_.get("mark") and line.get("outcome") in ("ok", "conflict", "superseded", "refused")
+               for line in lines)
+    return None if done else last_
+
+
+def reconcile():
+    """Every rehearsal record of this machine with a paired write whose outcome is not settled, settled first (section
+    12.3): its marks read before anything is sent, then the SAME frozen transaction while it can still
+    apply, else superseded. A new acquisition is formed only after an old one is positively excluded from applying.
+    Returns [(operation, what, outcome)]."""
+    found = []
+    for path in sorted(STATE.glob("*.jsonl")) if STATE.is_dir() else []:
+        if not ID.fullmatch(path.stem):
+            continue
+        record = Record(path.stem)
+        bound = record.bound()
+        if not (isinstance(bound, dict) and "rehearsal" in bound):
+            continue
+        for what in PAIRED:
+            pending = unresolved(record, what)
+            if pending:
+                found.append((record.ident, what, settle_paired(record, what, Path(pending["path"]), pending["mark"], pending["versions"], lost=True, read_first=True)))
+    return found
+
+
+def acquire_inhibiting(direction, bound, by, now):
+    """A rehearsal's acquisition and the inhibitor's SET in ONE transaction (section 12.3): edge#route absent or terminal
+    at the version read; edge#inhibit absent, or at the version read and clear or this run's."""
+    reconcile()
+    (version, item), (iv, inhibit) = joint()
+    if item is not None and item["phase"] not in TERMINAL:
+        raise Busy(f"edge#route is held by operation {item['id']} ({item['phase']}, {item['direction']}); nothing was changed")
+    if inhibit is not None and inhibit["inhibit"] and inhibit["run"] != bound["rehearsal"]:
+        raise Refused(f"sleeps are inhibited by the rehearsal of run {inhibit['run']} (operation {inhibit['operation']}): the rehearsal of run "
+                      f"{bound['rehearsal']} does not begin before its --to-alb --rehearsal clears it; nothing was changed")
+    record = Record(uuid.uuid4().hex)
+    record.add(what="acquire", bound=bound, direction=direction, version=version, by=by, inhibitor_version=iv)      # the first line binds
+    mark = uuid.uuid4().hex
+    sets = {"version": version + 1, "id": record.ident, "phase": "claimed", "direction": direction, "handoffs": [], "groups": [],
+            "at": now, "by": by, "bound": bound, "w": mark}
+    if item is None:
+        route_part = _update(KEY, sets, "attribute_not_exists(#pk)", {"#pk": "pk"}, {})
+    else:
+        route_part = _update(KEY, sets, "#phase IN (:c_t0, :c_t1, :c_t2) AND #version = :c_v", {},
+                             {":c_v": version, **{f":c_t{i}": p for i, p in enumerate(TERMINAL)}})
+    isets = {"inhibit": True, "run": bound["rehearsal"], "operation": record.ident, "version": iv + 1, "w": mark, "set_at": now, "set_by": by}
+    if inhibit is None:
+        inhibit_part = _update(INHIBIT, isets, "attribute_not_exists(#pk)", {"#pk": "pk"}, {})
+    else:
+        inhibit_part = _update(INHIBIT, isets, "#version = :c_v AND (#inhibit = :c_f OR #run = :c_r)", {}, {":c_v": iv, ":c_f": False, ":c_r": bound["rehearsal"]})
+    outcome = paired(record, "acquisition", [route_part, inhibit_part], (version, iv))
+    if outcome != "ok":
+        raise Busy(f"edge#route or edge#inhibit moved before this acquisition ({outcome}); nothing more was changed: read --route-status --rehearsal")
+    return Operation(record, version + 1, dict(sets))
+
+
+def done_clearing(op, now, allowed, quiet):
+    """A rehearsal --to-alb's terminal done (section 12.3), with the inhibitor's CLEAR in the same transaction when
+    quiet() (a fresh reading of the owner's rule 4 quiet alb) holds; otherwise its plain done, and the inhibitor stays
+    set. While this operation holds the coordinator no commit can be delivered, so the owner cannot reach direct between
+    that reading and the transaction. An unsettled earlier attempt of it is settled first. True when it cleared."""
+    pending = unresolved(op.record, "done and clear")
+    if pending and settle_paired(op.record, "done and clear", Path(pending["path"]), pending["mark"], pending["versions"], lost=True, read_first=True) == "ok":
+        op.version, op.item = op.version + 1, dict(op.item, phase="done")
+        return True
+    bound = op.item["bound"]
+    (rv, ritem), (iv, inhibit) = joint()
+    if ritem is None or ritem["id"] != op.ident or rv != op.version:
+        raise Unreadable(f"edge#route is not operation {op.ident} at its version {op.version}: nothing was written; read --route-status --rehearsal")
+    if not (inhibit and inhibit["inhibit"] and inhibit["run"] == bound["rehearsal"] and inhibit["operation"] == op.ident):
+        raise Unreadable(f"edge#inhibit is not set by operation {op.ident} while it holds the coordinator: nothing was written; read --route-status --rehearsal")
+    if not quiet():
+        change(op, "done", now, allowed)
+        return False
+    mark = uuid.uuid4().hex
+    sets = {"version": op.version + 1, "phase": "done", "at": now, "w": mark}
+    route_part = _update(KEY, sets, "#id = :c_id AND #version = :c_v AND #phase IN (" + ", ".join(f":c_p{i}" for i in range(len(allowed))) + ")",
+                         {"#id": "id"}, {":c_id": op.ident, ":c_v": op.version, **{f":c_p{i}": p for i, p in enumerate(allowed)}})
+    isets = {"inhibit": False, "version": iv + 1, "w": mark, "cleared_at": now, "cleared_by": op.ident}
+    inhibit_part = _update(INHIBIT, isets, "#version = :c_v AND #inhibit = :c_t AND #run = :c_r AND #operation = :c_id", {"#run": "run", "#operation": "operation"},
+                           {":c_v": iv, ":c_t": True, ":c_r": bound["rehearsal"], ":c_id": op.ident})
+    outcome = paired(op.record, "done and clear", [route_part, inhibit_part], (rv, iv))
+    if outcome != "ok":
+        raise Unreadable(f"the done of operation {op.ident} with the inhibitor's clear came out {outcome}, while only it writes either item: read --route-status --rehearsal")
+    op.version, op.item = op.version + 1, dict(op.item, **sets)
+    return True
+
+
+_WORLD = []
+
+
+def owner_world():
+    """The owner's own reading of what is wanted (lifecycle/owner_world.py's wanted_of), loaded once."""
+    if not _WORLD:
+        _WORLD.append(_load("owner_world_for_edge_route", HERE / "lifecycle" / "owner_world.py"))
+    return _WORLD[0]
+
+
+def unseen_sleep(state, now):
+    """Why a rehearsal's D must wait (section 12.3, the order): a sleep the owner has not seen yet is wanted, by the
+    owner's own reading of intent#live (wanted_of). None when none is; at alb the owner refuses it at its next step."""
+    live = _item(commands.LIVE_ITEM) or {}
+    try:
+        want = owner_world().wanted_of(live, now, Unreadable)
+    except Unreadable as bad:
+        raise Unreadable(f"what is wanted could not be read ({bad}); nothing was sent") from None
+    seen = int(state.get("sleep_seen") or 0)
+    return None if int(want["sleep"]) <= seen else f"the sleep intent {want['sleep']} is not seen by the owner yet (its sleep_seen is {seen}): at alb it refuses it at its next step"

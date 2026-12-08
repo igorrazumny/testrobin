@@ -89,9 +89,11 @@ def test_route_status_reads_every_part_and_says_the_tokens_evidence_is_historica
     monkeypatch.setattr(route.edge_check, "read", lambda d: ("Deployed", "E1", {}))
     monkeypatch.setattr(route.shapes, "classify", lambda c: "origin")
     monkeypatch.setattr(route, "owner_state", lambda: (5, copy.deepcopy(w.state)))
+    monkeypatch.setattr(route, "inhibitor", lambda: None)               # v .6: the inhibitor is said too
     code = route.route_status(lines.append, Names({"open": None, "published": {"rev": 12, "address": "18.117.5.1"}}))
     text = "\n".join(lines)
     assert code == 0 and "coordinator: none" in text and "shape origin, Deployed, ETag E1" in text and "route direct" in text
+    assert "inhibitor: none (edge#inhibit does not exist)" in text
     assert "HISTORICAL (revision 8" in text and "the name now: published revision 12 at 18.117.5.1" in text
 
 

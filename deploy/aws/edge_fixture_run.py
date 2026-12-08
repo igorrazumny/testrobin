@@ -197,9 +197,7 @@ def made_by_us(state, resource):
     return any(o["resource"] == resource and o["kind"] == "create" and o["outcome"] != "refused" for o in state["ops"])
 
 
-def names(run):
-    name = f"testrobin-edge-fixture-{run}"
-    return {"name": name, "log": f"/aws/lambda/{name}", "reference": f"edge-fixture-{run}", "comment": f"REQ-594 edge fixture {run} (disposable)"}
+names = shape_.names                    # one naming rule for the tool and the rehearsal binding's reading of its record
 
 
 def package():
