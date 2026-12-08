@@ -146,3 +146,18 @@ def test_an_unseen_sleep_is_refused_by_the_owner_at_alb_before_the_rehearsals_di
 
 def test_without_owner_never_goes_with_rehearsal(rig):
     assert rig.main("--to-alb", "--without-owner", "new", "--approved", "igor", "--rehearsal") == 1 and rig.item() is None
+
+
+def test_a_delayed_legacy_two_item_sleep_after_the_direct_cannot_apply(rig, tmp_path):
+    """The rollout's one case (section 12.3): an old producer's sleep without the fence, read before the rehearsal and
+    arriving after its direct. Every intent advances intent#live's one sequence, so it fails its condition; before the
+    direct it is the unseen sleep the owner refuses at alb (test_an_unseen_sleep_is_refused_by_the_owner_at_alb...)."""
+    r = rig
+    legacy = route.commands.transaction({"kind": "sleep", "at": 5000.0, "by": "old", "id": "c" * 32, "force": False}, 0, None, live=True)
+    assert len(legacy) == 2                                                  # the two-item form, without the inhibitor's check
+    path = tmp_path / "legacy.json"
+    path.write_text(route.json.dumps(legacy))
+    assert r.main("--to-origin", "--rehearsal") == 0, r.lines
+    outcome, detail = route.sent(path, 2)
+    assert outcome == "cancelled" and detail == ["ConditionalCheckFailed", "None"]
+    assert r.plain("intent#live")["op"]["kind"] == "commit" and r.w.state["route"] == "direct" and r.w.state["sleep_seen"] == 0

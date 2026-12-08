@@ -95,16 +95,22 @@ elif cmd == "dynamodb transact-write-items":
         it["seq"] = typed(seq)
         it["op"] = typed({"kind": "wake", "seq": seq, "at": time.time(), "by": "arn:aws:iam::123456789012:user/other", "id": "other%d" % seq})
         save()
+    sent_n = sum(1 for _ in open(os.path.join(D, "transactions.jsonl")))   # this transaction's number, from 1
+    landing = (S.get("inhibit_at_tx") or {}).get(str(sent_n))   # the edge tool's inhibitor written between this command's read and its send (v .6)
+    if landing is not None:
+        items["edge#inhibit"] = landing; save()
     reasons = []
     for w in tx:
         (kind, body), = w.items()
-        pk = body["Key"]["pk"]["S"] if kind == "Update" else body["Item"]["pk"]["S"]
+        pk = body["Item"]["pk"]["S"] if kind == "Put" else body["Key"]["pk"]["S"]
         cur = items.get(pk); cond = body["ConditionExpression"]; vals = body.get("ExpressionAttributeValues", {})
         names = body.get("ExpressionAttributeNames", {})
         assert all(n.startswith("#") for n in names) and set(re.findall(r"#\w+", cond + body.get("UpdateExpression", ""))) <= set(names)
         if cond == "attribute_not_exists(#pk)": ok = cur is None
         elif cond == "attribute_not_exists(#seq)": ok = cur is None or "seq" not in cur      # live: a wake-only item is valid
         elif cond == "#seq = :seq": ok = cur is not None and "seq" in cur and plain(cur["seq"]) == plain(vals[":seq"])
+        elif cond == "#version = :c_v AND #inhibit = :c_f":    # the sleep's fence on the inhibitor read clear (v .6)
+            ok = cur is not None and plain(cur["version"]) == plain(vals[":c_v"]) and plain(cur["inhibit"]) is False
         else: raise SystemExit("unknown condition " + cond)
         reasons.append("None" if ok else "ConditionalCheckFailed")
     if any(r != "None" for r in reasons):
@@ -112,6 +118,7 @@ elif cmd == "dynamodb transact-write-items":
              "Transaction cancelled, please refer cancellation reasons for specific reasons [" + ", ".join(reasons) + "]")
     for w in tx:
         (kind, body), = w.items()
+        if kind == "ConditionCheck": continue                  # a condition only: it writes nothing
         if kind == "Put": items[body["Item"]["pk"]["S"]] = body["Item"]; continue
         pk = body["Key"]["pk"]["S"]; it = items.setdefault(pk, {"pk": {"S": pk}})
         names, vals = body["ExpressionAttributeNames"], body["ExpressionAttributeValues"]
@@ -123,6 +130,9 @@ elif cmd == "dynamodb transact-write-items":
         for n in filter(None, removes.split(", ")): it.pop(names[n], None)
         for part in filter(None, adds.split(", ")):
             n, v = part.split(" "); it[names[n]] = typed(int(plain(it.get(names[n], {"N": "0"}))) + int(plain(vals[v])))
+    after = (S.get("inhibit_after_tx") or {}).get(str(sent_n))   # the inhibitor written right after this transaction applied (v .6)
+    if after is not None:
+        items["edge#inhibit"] = after
     save()
     if what == "lost-then-intervene":   # applied, the answer lost, and another operator's wake lands after it
         it = items["intent#dry-run"]; seq = int(plain(it["seq"])) + 1; it["seq"] = typed(seq)
@@ -204,7 +214,7 @@ def transactions(d):
 def written(d):
     """Every pk any transaction touched."""
     return {(w.get("Update") or w.get("Put"))["Key" if "Update" in w else "Item"]["pk"]["S"]
-            for tx in transactions(d) for w in tx}
+            for tx in transactions(d) for w in tx if "ConditionCheck" not in w}
 
 
 def main(capsys, *argv):

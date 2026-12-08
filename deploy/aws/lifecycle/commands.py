@@ -128,11 +128,31 @@ def intent(kind, by, now, force=False, hours=None):
     return op
 
 
-def transaction(op, seq, hold, live=False):
+INHIBIT_ITEM = "edge#inhibit"     # the edge tool's inhibitor (the edge contract v .6, section 12.3)
+
+
+def inhibit_fence():
+    """The edge tool's inhibitor as read now (consistent), for a live sleep: ("absent", None) when it does not exist,
+    ("clear", its version) when it is clear; this sleep's transaction carries that reading as its condition (the edge
+    contract v .6, section 12.3). Set, unreadable or of another form: Stop, nothing written."""
+    item = get(INHIBIT_ITEM, sending=False)
+    if item is None:
+        return "absent", None
+    if not (isinstance(item.get("inhibit"), bool) and rec._whole(item.get("version")) and item["version"] >= 1 and isinstance(item.get("run"), str)):
+        raise Stop(f"{INHIBIT_ITEM} is not of the edge tool's form; nothing was written")
+    if item["inhibit"]:
+        raise Stop(f"sleeps are inhibited by the edge tool's rehearsal of run {item['run']} (operation {item.get('operation')}, since {item.get('set_at')}): "
+                   "make sleep waits until make setup-edge ARGS=\"--to-alb --rehearsal\" clears it at a quiet alb; nothing was written")
+    return "clear", item["version"]
+
+
+def transaction(op, seq, hold, live=False, fence=None):
     """The two writes of section 3 for the version (seq, hold) read: the operators' item, only while its sequence is
     still seq, and the receipt, only if absent. Every attribute goes through an expression attribute name. Live: the
     first write is conditional on `seq` being absent, not on the item (a wake-only item is valid), and make wake adds
-    one to wake_pending inside the same transaction (the adapter's contract, section 10)."""
+    one to wake_pending inside the same transaction (the adapter's contract, section 10). `fence` (a live sleep's
+    inhibit_fence() reading) adds a third item: the inhibitor's ConditionCheck, still absent or still clear at the
+    version read (the edge contract v .6, section 12.3)."""
     new = seq + 1
     names, values = {"#seq": "seq", "#op": "op"}, {":new": rec.typed(new), ":op": rec.typed(dict(op, seq=new))}
     update = "SET #seq = :new, #op = :op"
@@ -154,11 +174,19 @@ def transaction(op, seq, hold, live=False):
         values[":seq"], condition = rec.typed(seq), "#seq = :seq"
     receipt = {"pk": f"receipt#{op['id']}", "mode": LIVE_MODE if live else MODE, "item": LIVE_ITEM if live else ITEM,
                "seq": new, **op, "expires": int(op["at"]) + RECEIPT_SECONDS}
-    return [{"Update": {"TableName": TABLE, "Key": {"pk": {"S": LIVE_ITEM if live else ITEM}}, "UpdateExpression": update,
-                        "ConditionExpression": condition, "ExpressionAttributeNames": names,
-                        "ExpressionAttributeValues": values}},
-            {"Put": {"TableName": TABLE, "Item": {k: rec.typed(v) for k, v in receipt.items()},
-                     "ConditionExpression": "attribute_not_exists(#pk)", "ExpressionAttributeNames": {"#pk": "pk"}}}]
+    items = [{"Update": {"TableName": TABLE, "Key": {"pk": {"S": LIVE_ITEM if live else ITEM}}, "UpdateExpression": update,
+                         "ConditionExpression": condition, "ExpressionAttributeNames": names,
+                         "ExpressionAttributeValues": values}},
+             {"Put": {"TableName": TABLE, "Item": {k: rec.typed(v) for k, v in receipt.items()},
+                      "ConditionExpression": "attribute_not_exists(#pk)", "ExpressionAttributeNames": {"#pk": "pk"}}}]
+    if fence is not None:
+        kind, version_read = fence
+        check = {"TableName": TABLE, "Key": {"pk": {"S": INHIBIT_ITEM}}, "ConditionExpression": "attribute_not_exists(#pk)", "ExpressionAttributeNames": {"#pk": "pk"}}
+        if kind == "clear":
+            check.update(ConditionExpression="#version = :c_v AND #inhibit = :c_f", ExpressionAttributeNames={"#version": "version", "#inhibit": "inhibit"},
+                         ExpressionAttributeValues={":c_v": rec.typed(version_read), ":c_f": rec.typed(False)})
+        items.append({"ConditionCheck": check})
+    return items
 
 
 def send(items, folder):
@@ -204,6 +232,7 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
                 raise Stop(f"the write's outcome is unresolved after {elapsed:.0f} s: it is not sent again; {look}")
             try:
                 seq, hold, current = version(live)
+                fence = inhibit_fence() if live and op["kind"] == "sleep" else None     # every attempt (v .6, section 12.3)
                 if confirm_again:
                     if confirmed is None:
                         confirmed = seq
@@ -218,7 +247,7 @@ def write(op, confirm_again=None, confirmed=None, clock=time.time, steady=time.m
             if elapsed > RETRY_SECONDS or clock() < started:
                 raise Stop(f"{elapsed:.0f} s passed before the write could be sent, so it is not sent"
                            + (f"; an earlier attempt's outcome is unresolved: {look}" if lost else "; nothing was written"))
-            outcome, detail = send(transaction(op, seq, hold, live), folder)
+            outcome, detail = send(transaction(op, seq, hold, live, fence), folder)
             lost += outcome == "unknown"
             if outcome == "committed":
                 return seq + 1
