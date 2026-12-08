@@ -190,6 +190,8 @@ def setting(mapped, phase):
     state = run_.load()
     if state is None or not state.get("created") or state.get("removed"):
         raise Refused("there is no created run (make edge-fixture ARGS=--create first); nothing was asked")
+    if run_.rehearsal(state):                           # the edge contract v .6, section 12.1: the trials refuse a rehearsal's run
+        raise Refused("the run is the edge tool's REHEARSAL run: the trials do not touch it; nothing was asked")
     run_.bound(state)
     if run_.open_ops(state):                             # a WAIVED request counts too: it can still arrive and change the run's things
         raise Refused("requests of the run are unresolved, waived ones included (make edge-fixture ARGS=--status): this is no quiet experiment; nothing was asked")
@@ -270,6 +272,8 @@ def mapping():
     state = run_.load()
     if state is None or not state.get("created") or state.get("removed"):
         raise Refused("there is no created run; nothing was changed")
+    if run_.rehearsal(state):                           # section 12.1
+        raise Refused("the run is the edge tool's REHEARSAL run: the trials do not touch it; nothing was changed")
     run_.bound(state)
     n, res = run_.names(state["run"]), state["resources"]
     ident = res["distribution"]["id"]

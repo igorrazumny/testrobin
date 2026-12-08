@@ -9,8 +9,19 @@ make edge-fixture ARGS=--create       makes, for one run: a role that may write 
 make edge-fixture ARGS=--status       the record, every resource it names as AWS shows it now, and what is unresolved
 make edge-fixture ARGS=--remove       takes all of it away again, by dependency
 make edge-fixture ARGS="--waive N"    an operator's waiver for one unanswered request (below)
+make edge-fixture ARGS="--create --rehearsal"   the same resources for the edge tool's REHEARSAL (the edge contract v .6,
+                                      section 12, the step 6 edge route design): its ONE
+                                      distribution is setup-edge.py's template exactly (edge_fixture_shape.rehearsal_intended),
+                                      at the fixture function as the load balancer's stand-in; the record holds the kind,
+                                      this machine's identity and the run's own origin header value, made once
 The trials are the next change. Nothing here touches app.testrobin.ai, its distribution, its functions, its table, DNS
 or the app.
+A rehearsal run (section 12.4): its --remove and --waive hold this tool's lock AND the edge tool's executor lock for the
+whole run (always in that order). Starting a removal requires the edge tool's records of this run settled, the inhibitor
+not set for this run and edge#route not held by an operation of this run (read as one snapshot), and the distribution
+exactly the recorded alb configuration, Enabled; "retiring" is then journaled (whole, fsynced) before any mutation and
+the edge tool binds the run no more. Resuming it admits only the recorded teardown states (that configuration Enabled,
+the same disabled, or absent). The other entry points refuse a run of the other kind (the trials a rehearsal's).
 
 The rules it keeps (the measurement tooling's, the parked measurement plan, sections 10
 to 15):
@@ -86,7 +97,43 @@ UNSURE = ("InternalFailure", "InternalError", "InternalServerError", "ServiceExc
 WAIVE_AFTER = 900.0                                 # seconds before a waiver is taken: it proves nothing, it keeps a waiver from being a reflex
 WAIVER = "; an operator who accepts that it may still arrive can say so: make edge-fixture ARGS=\"--waive N\" (a waiver, not a resolution)"
 ROLE_TRIES, PAUSE, DEPLOY_SECONDS, DEPLOY_PAUSE = 12, 5.0, 1200.0, 15.0
-USAGE = 'usage: edge_fixture_run.py --create | --status | --remove | --waive N   (make edge-fixture ARGS=...)'
+USAGE = 'usage: edge_fixture_run.py --create [--rehearsal] | --status | --remove | --waive N   (make edge-fixture ARGS=...)'
+_EDGE = []
+
+
+def edge():
+    """The edge tool's pieces a rehearsal run needs (its executor lock, this machine's identity, the joint reading of
+    edge#route and edge#inhibit and the settlement of its records: deploy/aws/edge_route.py), loaded once, only for one."""
+    if not _EDGE:
+        _EDGE.append(_load("edge_route_for_fixture", HERE / "edge_route.py"))
+    return _EDGE[0]
+
+
+def rehearsal(state):
+    return isinstance(state, dict) and state.get("kind") == "rehearsal"
+
+
+def wanted_of(state, n, host, oac):
+    """(the intended configuration, its complete comparison) by the run's kind."""
+    if rehearsal(state):
+        return shape_.rehearsal_intended(n, host, oac, state["header"]), shape_.rehearsal_differs
+    return intended(n, host, oac, tuple(state.get("mapped") or ())), differs
+
+
+def save_durable(state):
+    """The record written whole and forced to disk with its folder (a rehearsal's retirement journal, section 12.4)."""
+    STATE.parent.mkdir(mode=0o700, exist_ok=True)
+    part = STATE.with_suffix(f".{os.getpid()}.part")
+    with open(part, "w") as f:
+        f.write(json.dumps(state, indent=1, sort_keys=True) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, STATE)
+    fd = os.open(STATE.parent, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def say(text):
@@ -420,7 +467,7 @@ def with_config(config, call):
 
 
 def ensure_distribution(state, n, host, oac):
-    wanted = intended(n, host, oac, tuple(state.get("mapped") or ()))
+    wanted, differs = wanted_of(state, n, host, oac)
     ident = state["resources"].get("distribution", {}).get("id") or find_distribution(n)
     if ident is not None and not made_by_us(state, "distribution"):
         raise Refused(f"the distribution {ident} carries this run's comment and this run's record holds no request that made it; nothing was changed")
@@ -441,7 +488,7 @@ def ensure_distribution(state, n, host, oac):
         raise Refused(f"the distribution {ident} is not the one intended: " + ", ".join(wrong[:8]) + "; nothing is updated or repaired")
     state["resources"]["distribution"].update(arn=got[3], domain=got[4])
     settle(state, "distribution", "create", "found with this run's reference and configuration")
-    return ident, got[3], got[4], wanted
+    return ident, got[3], got[4], wanted, differs
 
 
 def statements(n):
@@ -472,7 +519,7 @@ def ensure_permissions(state, n, function_arn, dist_arn):
         settle(state, f"permission:{sid}", "create", "found")
 
 
-def settled_deployed(ident, wanted):
+def settled_deployed(ident, wanted, differs=differs):
     """Wait for ONE reading that is both as intended and Deployed; that reading."""
     end = time.monotonic() + DEPLOY_SECONDS
     while True:
@@ -489,15 +536,24 @@ def settled_deployed(ident, wanted):
         time.sleep(DEPLOY_PAUSE)
 
 
-def create():
+def create(kind="fixture"):
     state = load()
     zipped, facts = package()
     acct = bound(state)
     if state is None:
         state = {"run": secrets.token_hex(4), "account": acct, "region": REGION, "began": stamp(), "resources": {}, "ops": [], "mapped": [], "removed": False}
+        if kind == "rehearsal":                     # before the first request: the kind, this machine, the run's own header value, once
+            state.update(kind="rehearsal", machine=edge().machine(), header=secrets.token_hex(20))
         save(state)
     if state.get("removed"):
         raise Refused(f"the record {STATE} is of a run that was removed; move it aside to begin another run")
+    if rehearsal(state) != (kind == "rehearsal"):
+        raise Refused(f"the record {STATE} is of a {'rehearsal' if rehearsal(state) else 'fixture'} run: "
+                      + ("make edge-fixture ARGS=\"--create --rehearsal\"" if rehearsal(state) else "make edge-fixture ARGS=--create") + " resumes it; nothing was changed")
+    if rehearsal(state) and state.get("retiring"):
+        raise Refused(f"the rehearsal run {state['run']} is being removed: make edge-fixture ARGS=--remove finishes it; nothing was changed")
+    if rehearsal(state) and state.get("machine") != edge().machine():
+        raise Refused(f"the rehearsal run {state['run']} was made on another machine; nothing was changed")
     n = names(state["run"])
     say(f"run {state['run']} in account {acct}: resources named {n['name']}; the fixture's page is {facts['page_bytes']} bytes, SHA-256 {facts['page_sha256']}")
     role = ensure_role(state, n, acct)
@@ -507,15 +563,17 @@ def create():
     say("the function is the packaged one and nothing but it (code hash, run id, no layer, no network)")
     host = ensure_url(state, n)
     oac = ensure_oac(state, n)
-    ident, dist_arn, domain, wanted = ensure_distribution(state, n, host, oac)
+    ident, dist_arn, domain, wanted, differs = ensure_distribution(state, n, host, oac)
     ensure_permissions(state, n, function_arn, dist_arn)
-    say(f"the distribution {ident} ({domain}) is as intended, with no custom error response yet; waiting for one reading that is both as intended and Deployed")
-    settled_deployed(ident, wanted)
+    say(f"the distribution {ident} ({domain}) is as intended" + (" (the rehearsal's alb shape)" if rehearsal(state) else ", with no custom error response yet")
+        + "; waiting for one reading that is both as intended and Deployed")
+    settled_deployed(ident, wanted, differs)
     if blocking(state):
         raise Refused("requests of this run are still unresolved (make edge-fixture ARGS=--status); the run is not called created")
     state["created"] = stamp()
     save(state)
-    say(f"DONE: run {state['run']} is in place at https://{domain}/ (as intended and Deployed in one reading). The way back: make edge-fixture ARGS=--remove")
+    say(f"DONE: run {state['run']} is in place at https://{domain}/ (as intended and Deployed in one reading). The way back: make edge-fixture ARGS=--remove"
+        + ("; the rehearsal: make setup-edge ARGS=\"--to-origin --rehearsal\", then \"--to-alb --rehearsal\"" if rehearsal(state) else ""))
     return 0
 
 
@@ -557,6 +615,52 @@ def gate(state, resource, there):
         settle(state, resource, "delete", "read as not existing")
 
 
+def retire(state, n, res):
+    """Section 12.4, a rehearsal run's removal. STARTING it: the edge tool's records of this machine settled first
+    (edge_route.reconcile), then ONE snapshot of edge#route and edge#inhibit: the inhibitor not set for this run,
+    edge#route not held by an operation of this run; the distribution exactly the recorded alb configuration, Enabled
+    (absent only for a run never created, which nothing could bind). Then "retiring" is journaled, whole and fsynced,
+    before any mutation. RESUMING it (the record retiring): nothing more here; the teardown admits only the recorded
+    teardown states."""
+    if state.get("retiring"):
+        say(f"the rehearsal run {state['run']} resumes its removal (retiring since {state['retiring']})")
+        return
+    route = edge()
+    try:
+        route.reconcile()                    # a write of this machine's rehearsal records that stays unresolved: nothing is removed
+        (_, held), (_, inhibit) = route.joint()
+    except (route.Unreadable, route.Refused, route.Busy) as stop:
+        raise Refused(f"the edge tool's state does not read settled ({stop}); nothing was removed") from None
+    if inhibit is not None and inhibit["inhibit"] and inhibit["run"] == state["run"]:
+        raise Refused(f"the edge tool's inhibitor is set for this run (operation {inhibit['operation']}): make setup-edge ARGS=\"--to-alb --rehearsal\" "
+                      "clears it at a quiet alb first; nothing was removed")
+    if held is not None and held["phase"] not in route.TERMINAL and held["bound"].get("rehearsal") == state["run"]:
+        raise Refused(f"edge#route is held by operation {held['id']} of this run ({held['phase']}): it ends first; nothing was removed")
+    got = distribution(res["distribution"]["id"]) if res.get("distribution", {}).get("id") else None
+    if got is None and state.get("created"):
+        raise Refused("the run was created and its recorded distribution does not read: nothing is taken for gone at the start of a removal; nothing was removed")
+    if got is not None:
+        alb, compare = wanted_of(state, n, res["url"]["host"], res["oac"]["id"])
+        if (got[3], got[4]) != (res["distribution"]["arn"], res["distribution"]["domain"]) or compare(alb, got[2]):
+            raise Refused(f"the distribution {res['distribution']['id']} is not exactly the recorded alb configuration, Enabled (--to-alb --rehearsal first, "
+                          "or it was changed elsewhere); nothing was removed")
+    state["retiring"] = stamp()
+    save_durable(state)
+    say(f"the rehearsal run {state['run']} is retiring from now on: the edge tool binds it no more; its removal begins")
+
+
+def teardown_state(state, n, res, got):
+    """Section 12.4, resuming: a rehearsal's distribution must read as the recorded alb configuration, Enabled or the
+    same disabled, with its recorded ARN and domain; anything else is drift and nothing is mutated."""
+    host, oac = (res.get("url") or {}).get("host"), (res.get("oac") or {}).get("id")
+    if not (host and oac):
+        raise Refused("the record does not name the function URL's host and the access control its distribution was made with; nothing was mutated")
+    alb, compare = wanted_of(state, n, host, oac)
+    if (got[3], got[4]) != (res["distribution"].get("arn"), res["distribution"].get("domain")) or (compare(alb, got[2]) and compare(dict(alb, Enabled=False), got[2])):
+        raise Refused(f"the distribution {res['distribution']['id']} is neither the recorded alb configuration nor the same disabled: a drift during the teardown; "
+                      "nothing was mutated")
+
+
 def remove():
     state = load()
     if state is None:
@@ -567,6 +671,8 @@ def remove():
         return 0
     bound(state)
     n, res = names(state["run"]), state["resources"]
+    if rehearsal(state):
+        retire(state, n, res)
     # 1. the distribution: disabled, Deployed, deleted, and read as not existing before anything behind it is touched
     ident = res.get("distribution", {}).get("id") or (find_distribution(n) if made_by_us(state, "distribution") else None)
     got = distribution(ident) if ident else None
@@ -574,6 +680,8 @@ def remove():
     if got is not None:
         if got[2].get("CallerReference") != n["reference"]:
             raise Refused(f"the distribution {ident} does not carry this run's caller reference; it is not deleted")
+        if rehearsal(state):
+            teardown_state(state, n, res, got)
         if got[2].get("Enabled"):
             op = with_config(dict(got[2], Enabled=False), lambda path: send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
                                                                         "--id", ident, "--if-match", got[1], "--distribution-config", path))
@@ -688,7 +796,8 @@ def status():
         say(f"there is no record {STATE}: no run")
         return 0
     n, res = names(state["run"]), state["resources"]
-    say(f"run {state['run']}, account {state.get('account')} {state.get('region')}, begun {state['began']}; created {state.get('created')}; "
+    say(f"run {state['run']}" + (" (a REHEARSAL run" + (f", retiring since {state['retiring']}" if state.get("retiring") else "") + ")" if rehearsal(state) else "")
+        + f", account {state.get('account')} {state.get('region')}, begun {state['began']}; created {state.get('created')}; "
         f"removed {state.get('removed')}; mapped codes {state.get('mapped')}")
     ident = res.get("distribution", {}).get("id") or find_distribution(n)
     got = distribution(ident) if ident else None
@@ -708,7 +817,8 @@ def status():
 
 
 def main(argv):
-    if not argv or argv[0] not in ("--create", "--status", "--remove", "--waive") or len(argv) != (2 if argv[0] == "--waive" else 1):
+    forms = (["--create"], ["--create", "--rehearsal"], ["--status"], ["--remove"])
+    if not argv or (list(argv) not in forms and not (argv[0] == "--waive" and len(argv) == 2)):
         print(USAGE, file=sys.stderr)
         return 1
     try:
@@ -720,7 +830,19 @@ def main(argv):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 raise Refused("another make edge-fixture is running; nothing was changed") from None
-            return create() if argv[0] == "--create" else remove() if argv[0] == "--remove" else waive(argv[1])
+            if argv[0] == "--create":
+                return create("rehearsal" if argv[1:] == ["--rehearsal"] else "fixture")
+            fd = None
+            if rehearsal(load()):                    # section 12.4: the edge tool's executor lock too, for the whole run
+                try:
+                    fd = edge().take_lock()
+                except edge().Busy as busy:
+                    raise Refused(str(busy)) from None
+            try:
+                return remove() if argv[0] == "--remove" else waive(argv[1])
+            finally:
+                if fd is not None:
+                    os.close(fd)
     except Refused as stop:
         say(f"NOT DONE: {stop}")
         return 1
