@@ -90,7 +90,8 @@ def test_a_machine_id_of_another_form_refuses(tmp_path):
         route.machine(nothing, tmp_path / "machine-id")
 
 
-@pytest.mark.parametrize("change", [lambda i: i.update(w={"S": "not-a-mark"}), lambda i: i.update(bound=route.rec.typed(dict(BOUND, more="x")))])
+@pytest.mark.parametrize("change", [lambda i: i.update(w={"S": "not-a-mark"}), lambda i: i.update(bound=route.rec.typed(dict(BOUND, more="x"))),
+                                    lambda i: i.update(bound=route.rec.typed({k: v for k, v in BOUND.items() if k != "machine"}))])     # a member missing
 def test_a_coordinator_whose_mark_or_binding_is_of_another_form_is_unreadable(table, change):
     route.acquire("origin", BOUND, "igor", 1000.0)
     change(table.items["edge#route"])

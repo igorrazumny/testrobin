@@ -98,6 +98,12 @@ def test_productions_to_origin_waits_while_the_inhibitor_is_set_and_writes_nothi
     op = route.acquire("origin", dict(r.rbound), "igor", 1.0)
     route.change(op, "cancelled", 2.0, ("claimed",))                         # a rehearsal cancelled before its D: the inhibitor stays
     before = copy.deepcopy(r.t.items)
+    stand_in = route.aws_.aws
+
+    def reads_only(*args):                       # any write fails here at once: a missed refusal never runs on into a long watch
+        assert not {"update-item", "put-item", "delete-item", "transact-write-items", "update-distribution"} & set(args), args[:3]
+        return stand_in(*args)
+    monkeypatch.setattr(route.aws_, "aws", reads_only)
     assert r.main("--to-origin") == 1 and r.said("inhibited by the rehearsal of run a1b2c3d4") and r.t.items == before, r.lines
 
 
