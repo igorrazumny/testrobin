@@ -456,3 +456,68 @@ def test_a_resumed_rehearsal_whose_direct_stays_unknown_is_pending_again(rig, mo
     ident = r.item()["id"]
     r.lines[:] = []
     assert r.main("--to-origin", "--id", ident, "--rehearsal") == 2 and r.said("PENDING") and not r.said("UNREADABLE"), r.lines
+
+
+# --- v .9 -----------------------------------------------------------------------------
+
+def test_a_resumed_direct_is_not_sent_again_once_its_invocations_deadline_passed_while_it_was_resolved(rig, monkeypatch):
+    """settle() resent the frozen direct before the command had made its deadline."""
+    r = rig
+    after_the_admission(monkeypatch, lambda n: setattr(r.t, "tx_script", ["lost"] * route.TRIES) if n == 1 else None)
+    assert r.main("--to-origin", "--rehearsal") == 2
+    ident, start, resolve = r.item()["id"], r.clock, route.resolve
+
+    def slow_resolution(op, logical):
+        outcome = resolve(op, logical)
+        if logical["kind"] == "direct":
+            assert outcome[0] == "live"
+            r.clock += x.WATCH_SECONDS + 1
+            r.w.clock += x.WATCH_SECONDS + 1
+        return outcome
+    monkeypatch.setattr(route, "resolve", slow_resolution)
+    sent_before = len(r.t.transactions)
+    r.lines[:] = []
+    code = r.main("--to-origin", "--id", ident, "--rehearsal")
+    assert r.clock > start + x.WATCH_SECONDS and (code, len(r.t.transactions) - sent_before, r.kinds()) == (2, 0, [])
+    assert r.said("PENDING") and {"command": "to-origin", "id": ident, "rehearsal": True} in [form for _, form in printed(r.lines)]
+
+
+def lose_the_leave(r, monkeypatch, times):
+    original = route.handoff
+
+    def lose_leave(op, kind, *args, **kwargs):
+        if kind == "leave":
+            r.t.tx_script = ["lost"] * times
+        return original(op, kind, *args, **kwargs)
+    monkeypatch.setattr(route, "handoff", lose_leave)
+
+
+def test_an_unsettled_leave_is_pending_on_the_return_and_on_its_named_resume_with_the_operations_command(rig, monkeypatch):
+    """--to-alb --id --rehearsal ended UNREADABLE with no command naming the operation."""
+    r = rig
+    assert r.main("--to-origin", "--rehearsal") == 0
+    lose_the_leave(r, monkeypatch, 2 * route.TRIES)
+    r.lines[:] = []
+    assert r.main("--to-alb", "--rehearsal") == 2 and r.said("PENDING") and not r.said("UNREADABLE"), r.lines
+    ident = r.item()["id"]
+    assert r.item()["phase"] == "alb" and r.inhibitor()["inhibit"]
+    assert {"command": "to-alb", "id": ident, "rehearsal": True} in [form for _, form in printed(r.lines)]
+    assert [h["kind"] for h in route.pending_handoffs(route.resume(ident, r.rbound))] == ["leave"]
+    r.lines[:] = []
+    assert r.main("--to-alb", "--id", ident, "--rehearsal") == 2 and r.said("PENDING") and not r.said("UNREADABLE"), r.lines
+    assert {"command": "to-alb", "id": ident, "rehearsal": True} in [form for _, form in printed(r.lines)]
+    r.lines[:] = []
+    assert r.main("--to-alb", "--id", ident, "--rehearsal") == 0, r.lines           # the answers come again: the same leave, settled as it was
+    assert r.kinds().count("leave") == 1 and r.inhibitor()["inhibit"] is False
+
+
+def test_productions_uncertain_handoff_keeps_its_own_result(monkeypatch, tmp_path):
+    r = base.Rig(monkeypatch, tmp_path, traces.activated(suite.World()))
+    original = route.handoff
+
+    def lose_direct(op, kind, *args, **kwargs):
+        if kind == "direct":
+            r.t.tx_script = ["lost"] * route.TRIES
+        return original(op, kind, *args, **kwargs)
+    monkeypatch.setattr(route, "handoff", lose_direct)
+    assert r.main("--to-origin") == 1 and r.said("UNREADABLE") and not r.said("PENDING"), r.lines

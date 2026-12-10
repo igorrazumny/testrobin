@@ -226,8 +226,20 @@ def no_owner_way(ident, op=None):
 
 # --- what is done ------------------------------------------------------------------------------------------------
 
+def uncertain(run, op, unsure):
+    """Section 12.7 (v .8, v .9): while a handoff of a REHEARSAL operation stays without a known outcome, the command ends
+    PENDING with the resume or retry command of that operation and binding; its payload and frozen transaction are kept
+    and settled first by it. Production's result is unchanged; a definitive refusal (Refused, Busy, Fenced) never comes here."""
+    if (op.item.get("bound") or {}).get("rehearsal") is None:
+        return unsure
+    return run.pending(f"a handoff of rehearsal operation {op.ident} stays without a known outcome ({unsure}); its frozen transaction is kept and is settled first")
+
+
 def deliver(run, op, kind, epoch, gen, token=None, leave=None, at_seq=None):
-    seq = route.handoff(op, kind, epoch, gen, run.clock(), run.by, (op.item["phase"],), token=token, leave=leave, at_seq=at_seq)
+    try:
+        seq = route.handoff(op, kind, epoch, gen, run.clock(), run.by, (op.item["phase"],), token=token, leave=leave, at_seq=at_seq)
+    except Unreadable as unsure:
+        raise uncertain(run, op, unsure) from None
     run.out(f"handed to the owner: {kind} {seq} (epoch {epoch}, generation {gen})")
     route.bounded()                         # a request of its own (v .5)
     route.commands.nudge()                  # a hint, best effort: otherwise the owner reads it at its next scheduled run
@@ -242,9 +254,12 @@ def settle(run, op, sendable):
     for logical in route.pending_handoffs(op):
         kind = logical["kind"]
         if kind not in sendable:
-            state, _ = route.resolve(op, logical)
+            try:
+                state, _ = route.resolve(op, logical)
+            except Unreadable as unsure:
+                raise uncertain(run, op, unsure) from None
             if state == "live":
-                raise Unreadable(f"the {kind} handoff {logical['receipt']} is unresolved at the coordinator's version {op.version}: run the same command again")
+                raise uncertain(run, op, Unreadable(f"the {kind} handoff {logical['receipt']} is unresolved at the coordinator's version {op.version}: run the same command again"))
             run.out(f"the {kind} handoff of the other direction is {state}" + ("" if state == "delivered" else ": the coordinator is past every attempt of it, and it is never sent again"))
             continue
         try:
@@ -255,6 +270,8 @@ def settle(run, op, sendable):
         except route.Moved as moved:        # a rehearsal's direct, tied to its admission's sequence (section 12.7): closed, never rebuilt
             run.out(str(moved))
             continue
+        except Unreadable as unsure:
+            raise uncertain(run, op, unsure) from None
         run.out(f"the {kind} {seq} is delivered: its interrupted handoff, settled as it was")
         route.bounded()
         route.commands.nudge()

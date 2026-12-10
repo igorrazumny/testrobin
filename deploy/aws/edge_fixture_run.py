@@ -444,7 +444,10 @@ def distribution(ident):
         return None
     try:
         one = answer["Distribution"]
-        return one["Status"], answer["ETag"], one["DistributionConfig"], one["ARN"], one["DomainName"], one.get("Id")
+        got = one["Status"], answer["ETag"], one["DistributionConfig"], one["ARN"], one["DomainName"], one.get("Id")
+        if not (all(isinstance(v, str) and v for v in got[:2] + got[3:5]) and isinstance(got[2], dict) and (got[5] is None or (isinstance(got[5], str) and got[5]))):
+            raise TypeError("a member is empty or of another type")     # an incomplete reading is no identity: nothing is adopted or mutated on it
+        return got
     except (KeyError, TypeError):
         raise Refused("the distribution did not read with its status, ETag, configuration, ARN and domain name") from None
 

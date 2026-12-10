@@ -395,3 +395,52 @@ def test_a_live_caller_reference_that_is_not_the_runs_is_named_even_when_the_rec
     world.dists[ident]["config"]["CallerReference"] = "another"
     code, out = go(world, capsys, "--remove")
     assert code == 1 and "(its reference)" in out and not suite.record(world).get("retiring")
+
+
+# --- v .9: an identity only from a complete reading -------------------------------------------
+
+def incomplete(monkeypatch, member, value):
+    read = run.read
+
+    def reading(operation, missing, *args):
+        answer = read(operation, missing, *args)
+        if operation == "GetDistribution" and answer is not None:
+            if member == "ETag":
+                answer["ETag"] = value
+            else:
+                answer["Distribution"][member] = value
+        return answer
+    monkeypatch.setattr(run, "read", reading)
+
+
+@pytest.mark.parametrize("member, value", [("DomainName", None), ("DomainName", ""), ("ARN", None), ("ARN", 7), ("Status", None), ("ETag", ""), ("DistributionConfig", None), ("Id", "")])
+def test_a_late_made_distribution_read_incompletely_is_kept_and_nothing_is_adopted(world, edge, capsys, monkeypatch, member, value):
+    """A null domain was journaled, matched null against null, and the distribution deleted."""
+    ident = retiring_with_a_late_distribution(world, capsys)
+    incomplete(monkeypatch, member, value)
+    before, mark = world.state.read_text(), len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert (code, ident in world.dists, len(world.changes()) - mark) == (1, True, 0) and world.state.read_text() == before
+
+
+@pytest.mark.parametrize("member, value", [("DomainName", None), ("ARN", "")])
+@pytest.mark.parametrize("cut", [(), ("arn", "domain")])
+def test_a_removal_starts_no_retirement_and_fills_nothing_from_an_incomplete_reading(world, edge, capsys, monkeypatch, member, value, cut):
+    state = made(world, capsys, edge)
+    for k in cut:
+        del state["resources"]["distribution"][k]
+    world.state.write_text(json.dumps(state))
+    incomplete(monkeypatch, member, value)
+    before, mark = world.state.read_text(), len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and world.state.read_text() == before and changes_after(world, mark) == [] and len(world.mine()["dists"]) == 1
+
+
+def test_an_incomplete_reading_during_the_teardown_deletes_nothing(world, edge, capsys, monkeypatch):
+    state = made(world, capsys, edge)
+    world.fail["cloudfront delete-distribution"] = [suite.said("AccessDenied", "DeleteDistribution")]
+    assert go(world, capsys, "--remove")[0] == 1 and suite.record(world)["retiring"]
+    incomplete(monkeypatch, "DomainName", None)
+    mark = len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and changes_after(world, mark) == [] and len(world.mine()["dists"]) == 1

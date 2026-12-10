@@ -80,40 +80,30 @@ def to_origin(run, op, distribution):
         raise Refused(f"operation {op.ident} is on its return leg ({op.item['phase']}): {x.instruct('--to-alb --id ' + op.ident, op)}")
     if op.item["phase"] != "origin":
         raise Refused(f"operation {op.ident} is {op.item['phase']}: it is finished")
-    try:
-        settle(run, op, ("direct", "commit"))
-    except Unreadable as unsure:                            # section 12.7: while a rehearsal's delivery is uncertain the run is PENDING
-        if route.profile().rehearsal is None:
-            raise
-        raise run.pending(f"a handoff of the rehearsal stays without a known outcome ({unsure}); its frozen transaction is kept") from None
-    direct = last(op, "direct")
-    if direct is None:
-        def able():
-            try:
-                state, r = read_owner()
-            except stops() as bad:
-                return None, f"the owner's state could not be read ({bad}); the watch goes on"
-            why, seq = can_take_direct(state, r), None
-            if why is None and route.profile().rehearsal is not None:     # section 12.3, the order: D only at a quiet alb, no unseen sleep
-                why = None if x.quiet_alb(state, r) else f"a rehearsal's direct goes only to the owner's quiet alb: {said(state, r)}"
-                if why is None:
-                    why, seq = route.unseen_sleep(state, run.clock())     # with the intent#live sequence of that same read (section 12.7)
-            return ((state, r, seq) if why is None else None), why
-        tied = route.profile().rehearsal is not None
-        deadline = run.steady() + x.WATCH_SECONDS                         # ONE deadline over every re-admission of this run (section 12.7),
-        with (route.bound(deadline, run.steady, "the rehearsal's direct with its admission") if tied else contextlib.nullcontext()):
-            while True:                                                   # held over the admission AND the direct's sends: no new direct after it
+    tied = route.profile().rehearsal is not None
+    deadline = run.steady() + x.WATCH_SECONDS               # ONE deadline of this invocation for a rehearsal's direct (section 12.7, v .8 and v .9):
+    with (route.bound(deadline, run.steady, "the rehearsal's direct with its recovery and its admission") if tied else contextlib.nullcontext()):
+        settle(run, op, ("direct", "commit"))               # over the recovery of a recorded direct (its resend needs the bound; settling reads do not),
+        direct = last(op, "direct")                         # over every admission, and over each direct's sends: nothing new begins at or after it,
+        if direct is None:                                  # and closing a payload starts no fresh deadline
+            def able():
+                try:
+                    state, r = read_owner()
+                except stops() as bad:
+                    return None, f"the owner's state could not be read ({bad}); the watch goes on"
+                why, seq = can_take_direct(state, r), None
+                if why is None and tied:                    # section 12.3, the order: D only at a quiet alb, no unseen sleep
+                    why = None if x.quiet_alb(state, r) else f"a rehearsal's direct goes only to the owner's quiet alb: {said(state, r)}"
+                    if why is None:
+                        why, seq = route.unseen_sleep(state, run.clock())     # with the intent#live sequence of that same read (section 12.7)
+                return ((state, r, seq) if why is None else None), why
+            while True:
                 state, r, seq = run.until("the owner able to take a direct", able)       # its own bound never extends the run's
                 try:
                     deliver(run, op, "direct", state["epoch"], r["route_gen"], at_seq=seq)  # a rehearsal's: tied to the sequence just judged
                     break
-                except route.Moved as moved:                              # another intent landed after the admission: read it all again
+                except route.Moved as moved:                # another intent landed after the admission: read it all again
                     run.out(str(moved))
-                except Unreadable as unsure:
-                    if not tied:
-                        raise
-                    raise run.pending(f"the rehearsal's direct stays without a known outcome ({unsure}); its frozen transaction is kept and is "
-                                      "settled first by the resume") from None
         direct = last(op, "direct")
     D, g, e = direct["seq"], direct["gen"], direct["epoch"]
     shape, status, _ = edge(distribution)
