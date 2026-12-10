@@ -414,13 +414,27 @@ def acquire(direction, bound, by, now):
 
 def resume(ident, bound):
     """The operation `ident` as this machine left it: its own record bound to the same account, region, table,
-    distribution and machine, and the coordinator's current operation with the same id and machine."""
+    distribution and machine, and the coordinator's current operation with the same id and machine. A rehearsal
+    operation's unresolved paired writes (its acquisition, its done and clear) are settled first by section 12.3's rules:
+    a frozen acquisition whose answer was lost can otherwise still apply after a cancel or a resume was refused. One that
+    settles superseded with the coordinator not this operation's is said unconfirmed, never "never acquired"."""
     record = Record(ident)
     if record.bound() is None:
         raise Busy(f"operation {ident} has no record of its own on this machine; nothing was changed")
     if record.bound() != bound:
         raise Busy(f"operation {ident} is bound to another account, region, table, distribution or machine; nothing was changed")
+    acquired = "ok"
+    if isinstance(bound, dict) and bound.get("rehearsal") is not None:      # v .7, section 12.7: a named operation's own paired writes are
+        for what in PAIRED:                                                  # settled under its verified binding BEFORE ownership is read
+            pending = unresolved(record, what)
+            if pending:
+                settle_paired(record, what, Path(pending["path"]), pending["mark"], pending["versions"], lost=True, read_first=True)
+        said = [line.get("outcome") for line in record.lines() if line.get("what") == "acquisition"]
+        acquired = said[-1] if said else "ok"                                # as the record holds it: the same words on every later command
     version, item = coordinator()
+    if acquired == "superseded" and (item is None or item["id"] != ident):
+        raise Busy(f"operation {ident}'s acquisition: outcome unconfirmed ({acquired}); it cannot apply now; there is no current claim to "
+                   f"cancel or resume (edge#route's operation now: {item['id'] if item else 'none'}); nothing was changed")
     if item is None or item["id"] != ident:
         raise Busy(f"operation {ident} is not edge#route's operation now ({item['id'] if item else 'none'}); nothing was changed")
     if item["bound"] != bound:

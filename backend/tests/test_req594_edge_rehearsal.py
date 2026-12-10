@@ -344,3 +344,73 @@ def test_an_incomplete_snapshot_is_unreadable_never_an_absent_item(table):
     table.tget_script = ["short"]
     with pytest.raises(route.Unreadable, match="two items in order"):
         route.joint()
+
+
+# --- v .7, section 12.7: a named operation's own writes are settled before ownership ---
+
+def lost_acquisition(table, applied):
+    """A rehearsal acquisition whose answer never came: applied (and the settling read failed) or never applied."""
+    real = route.joint
+    if applied:
+        table.tx_script, calls = ["lost-applied"], []
+
+        def joint():
+            calls.append(1)
+            if len(calls) > 1:
+                raise route.Unreadable("the read failed")
+            return real()
+        route.joint = joint
+    else:
+        table.tx_script = ["lost"] * route.TRIES
+    try:
+        with pytest.raises(route.Unreadable):
+            route.acquire("origin", rbound(), "igor", 1.0)
+    finally:
+        route.joint = real
+    ident = next(route.STATE.glob("*.jsonl")).stem
+    assert route.unresolved(route.Record(ident), "acquisition")
+    return ident
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_cancel_settles_the_named_operations_lost_acquisition_first_and_then_cancels_its_claim(table, applied):
+    """Cancel read ownership first and refused, and the frozen acquisition applied later."""
+    ident = lost_acquisition(table, applied)
+    assert (plain(table, "edge#route") is not None) == applied
+    route.cancel(ident, rbound(), 2.0)
+    held = plain(table, "edge#route")
+    assert held["id"] == ident and held["phase"] == "cancelled" and plain(table, "edge#inhibit")["inhibit"] is True      # a cancel never clears (12.3)
+    assert route.unresolved(route.Record(ident), "acquisition") is None and route.reconcile() == []
+    attempt = [line for line in route.Record(ident).lines() if line["what"] == "acquisition attempt"][0]
+    assert route.sent(Path(attempt["path"]), 2)[0] == "cancelled"            # the frozen request cannot apply any more
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_resume_by_id_settles_the_lost_acquisition_first_and_then_holds_its_claim(table, applied):
+    ident = lost_acquisition(table, applied)
+    op = route.resume(ident, rbound())
+    assert op.item["phase"] == "claimed" and op.version == 1 and plain(table, "edge#inhibit")["operation"] == ident and route.reconcile() == []
+
+
+@pytest.mark.parametrize("applied", [False, True])
+def test_a_superseded_acquisition_is_said_unconfirmed_never_never_acquired_and_nothing_is_written(table, applied):
+    """Applied and then both marks overwritten, or never applied and overtaken: the same evidence, the same words."""
+    ident = lost_acquisition(table, applied)
+    if applied:                                    # its claim ended and both items were written again since, by other transitions
+        table.items["edge#route"].update(id={"S": "d" * 32}, phase={"S": "cancelled"}, version={"N": "3"}, w={"S": "c" * 32})
+        table.items["edge#inhibit"].update(version={"N": "3"}, w={"S": "b" * 32}, operation={"S": "d" * 32})
+    else:
+        route.change(route.acquire("origin", dict(BOUND), "igor", 4.0), "cancelled", 5.0, ("claimed",))
+    before, sent_before = copy.deepcopy(table.items), len(table.transactions)
+    for command in (lambda: route.cancel(ident, rbound(), 6.0), lambda: route.resume(ident, rbound())):
+        with pytest.raises(route.Busy, match=r"outcome unconfirmed \(superseded\); it cannot apply now; there is no current claim") as said:
+            command()
+        assert "never acquired" not in str(said.value) and "never applied" not in str(said.value)
+    assert table.items == before and len(table.transactions) == sent_before
+    assert [line["outcome"] for line in route.Record(ident).lines() if line["what"] == "acquisition"][-1] == "superseded"
+
+
+def test_a_production_operation_is_resumed_as_before_with_nothing_settled(table):
+    op = route.acquire("origin", dict(BOUND), "igor", 1.0)
+    again = route.resume(op.ident, dict(BOUND))
+    assert again.version == op.version and again.item["phase"] == "claimed" and len(table.transactions) == 0
