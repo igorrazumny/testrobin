@@ -110,3 +110,39 @@ def test_a_wake_and_the_edge_tools_handoffs_carry_no_fence(world, capsys):
     assert fence_of(transactions(world)[0]) is None and len(transactions(world)[0]) == 2
     route_intent = {"kind": "direct", "at": 1.0, "by": "x", "id": "d" * 32, "epoch": "e" * 32, "gen": 0}
     assert len(cmd.transaction(route_intent, 4, None, live=True)) == 2
+
+
+# --- v .7, section 12.7: ONE rule for the inhibitor's form ---------------------------
+
+GOOD = {"inhibit": False, "version": 1, "run": "a1b2c3d4", "operation": "f" * 32, "w": "e" * 32}
+BAD = [("inhibit", "no"), ("inhibit", None), ("version", 0), ("version", True), ("version", "1"), ("version", None), ("run", "invalid"), ("run", None),
+       ("run", 7), ("operation", None), ("operation", "f" * 31), ("operation", 5), ("w", None), ("w", "E" * 32), ("w", 3)]
+
+
+@pytest.mark.parametrize("inhibit", [False, True])
+@pytest.mark.parametrize("member, value", BAD)
+def test_an_inhibitor_of_another_form_clear_or_set_is_refused_by_the_one_rule_both_callers_use(monkeypatch, inhibit, member, value):
+    """A clear item with a malformed run and no operation or mark was accepted here."""
+    from backend.tests.test_req594_edge_rehearsal import route
+    item = dict(GOOD, inhibit=inhibit)
+    if value is None:
+        del item[member]
+    else:
+        item[member] = value
+    if member == "inhibit" and value == "no":
+        item["inhibit"] = "no"
+    assert route.inhibit_form(item) and cmd.inhibit_form(item)                     # the coordinator's judgement and make sleep's are one
+    monkeypatch.setattr(cmd, "get", lambda *args, **kwargs: item)
+    with pytest.raises(cmd.Stop, match="not of the edge tool's form; nothing was written"):
+        cmd.inhibit_fence()
+
+
+def test_a_well_formed_inhibitor_reads_the_same_to_both_callers(monkeypatch):
+    from backend.tests.test_req594_edge_rehearsal import route
+    assert route.inhibit_form(dict(GOOD)) is None and cmd.inhibit_form(dict(GOOD)) is None
+    monkeypatch.setattr(cmd, "get", lambda *args, **kwargs: dict(GOOD, version=4))
+    assert cmd.inhibit_fence() == ("clear", 4)
+    monkeypatch.setattr(cmd, "get", lambda *args, **kwargs: dict(GOOD, inhibit=True))
+    with pytest.raises(cmd.Stop, match="inhibited by the edge tool's rehearsal of run a1b2c3d4"):
+        cmd.inhibit_fence()
+    assert route.inhibit_form.__doc__ and route.commands.inhibit_form(dict(GOOD, run="invalid"))

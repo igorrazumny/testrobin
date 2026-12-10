@@ -1099,12 +1099,9 @@ PAIRED = ("acquisition", "done and clear")
 
 
 def inhibit_form(item):
-    """Why edge#inhibit as read is not of this tool's form; None when it is."""
-    if not (isinstance(item.get("inhibit"), bool) and isinstance(item.get("run"), str) and rehearsal_.RUN.fullmatch(item["run"])
-            and isinstance(item.get("operation"), str) and ID.fullmatch(item["operation"]) and _whole(item.get("version")) and item["version"] >= 1
-            and isinstance(item.get("w"), str) and ID.fullmatch(item["w"])):
-        return "its inhibit, run, operation, version or write mark"
-    return None
+    """Why edge#inhibit as read is not of this tool's form; None when it is. The rule itself is make sleep's too and
+    lives in ONE place, lifecycle/commands.py (v .7, section 12.7)."""
+    return commands.inhibit_form(item)
 
 
 def inhibitor():

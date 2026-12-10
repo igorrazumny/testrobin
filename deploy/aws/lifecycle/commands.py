@@ -129,6 +129,17 @@ def intent(kind, by, now, force=False, hours=None):
 
 
 INHIBIT_ITEM = "edge#inhibit"     # the edge tool's inhibitor (the edge contract v .6, section 12.3)
+INHIBIT_RUN, INHIBIT_ID = re.compile(r"[0-9a-f]{8}"), re.compile(r"[0-9a-f]{32}")    # a fixture run; an operation or a write mark
+
+
+def inhibit_form(item):
+    """Why edge#inhibit as read is not of the edge tool's form; None when it is. THE one rule (the edge contract v .7,
+    section 12.7): the edge tool's coordinator and make sleep's fence both judge by it, clear or set."""
+    if not (isinstance(item, dict) and isinstance(item.get("inhibit"), bool) and isinstance(item.get("run"), str) and INHIBIT_RUN.fullmatch(item["run"])
+            and isinstance(item.get("operation"), str) and INHIBIT_ID.fullmatch(item["operation"]) and rec._whole(item.get("version")) and item["version"] >= 1
+            and isinstance(item.get("w"), str) and INHIBIT_ID.fullmatch(item["w"])):
+        return "its inhibit, run, operation, version or write mark"
+    return None
 
 
 def inhibit_fence():
@@ -138,7 +149,7 @@ def inhibit_fence():
     item = get(INHIBIT_ITEM, sending=False)
     if item is None:
         return "absent", None
-    if not (isinstance(item.get("inhibit"), bool) and rec._whole(item.get("version")) and item["version"] >= 1 and isinstance(item.get("run"), str)):
+    if inhibit_form(item):
         raise Stop(f"{INHIBIT_ITEM} is not of the edge tool's form; nothing was written")
     if item["inhibit"]:
         raise Stop(f"sleeps are inhibited by the edge tool's rehearsal of run {item['run']} (operation {item.get('operation')}, since {item.get('set_at')}): "
