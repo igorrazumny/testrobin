@@ -300,3 +300,25 @@ def test_a_recorded_id_that_does_not_read_and_the_other_evidence_that_does_not_f
     del world.dists[ident]
     code, out = go(world, capsys, "--remove")
     assert code == 1 and "does not read" in out and not suite.record(world).get("retiring")
+
+
+def test_an_unanswered_create_that_made_nothing_yet_starts_no_retirement_and_once_waived_its_late_distribution_is_still_removed(world, edge, capsys):
+    """An unanswered create and the fixture's waiver rules together: while the create can still arrive the run is not retiring; an operator's
+    waiver lets the removal start (never created, never bound); the distribution it then makes late has no recorded id
+    and goes by the fixture's own rule, not by a KeyError."""
+    world.fail["cloudfront create-distribution"] = ["late"]
+    assert go(world, capsys, "--create", "--rehearsal")[0] == 1 and world.mine()["dists"] == []
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "is unanswered and what it makes is not there" in out and "not retiring" in out and not suite.record(world).get("retiring")
+    seq = [o["seq"] for o in suite.record(world)["ops"] if o["resource"] == "distribution" and o["kind"] == "create"][0]
+    world.clock += run.WAIVE_AFTER + 1
+    assert go(world, capsys, "--waive", str(seq))[0] == 0
+    world.fail["lambda remove-permission"] = [suite.said("AccessDeniedException", "RemovePermission")]
+    world.fail["lambda delete-function-url-config"] = [suite.said("AccessDeniedException", "DeleteFunctionUrlConfig")]
+    code, out = go(world, capsys, "--remove")                      # retiring (never created); stopped behind the distribution's step
+    assert suite.record(world)["retiring"] and "distribution" not in suite.record(world)["resources"]
+    world.land()                                                     # the waived create arrives now
+    assert len(world.mine()["dists"]) == 1
+    for _ in range(3):
+        code, out = go(world, capsys, "--remove")
+    assert world.mine()["dists"] == [] and "KeyError" not in out

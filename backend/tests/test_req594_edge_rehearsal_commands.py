@@ -329,6 +329,7 @@ def test_contention_without_end_stops_at_the_one_deadline_of_the_run(rig, tmp_pa
     r = rig
 
     def always(n):
+        assert n <= 30, "the run's one deadline never came"
         r.clock += 100.0                               # each round takes its time; the bound is the run's, not the round's
         r.w.clock += 100.0
         wake_at(r, tmp_path, n)
