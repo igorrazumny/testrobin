@@ -206,6 +206,24 @@ def done(run, op, allowed):
         run.out("the inhibitor stays SET: the owner is not at a quiet alb now; make setup-edge ARGS=\"--to-alb --rehearsal\" at a quiet alb clears it")
 
 
+def instruct(args, op=None):
+    """A command this tool prints for the operator, selecting the binding it is about (section 12.7, v .7): with
+    --rehearsal exactly when the operation's own binding is a rehearsal's (wherever an operation is known), otherwise
+    when this run's profile is one. Every emitted command, parsed again by the tool's own parser, selects that binding."""
+    bound = op.item.get("bound") if op is not None else None
+    rehearsal = bound.get("rehearsal") is not None if isinstance(bound, dict) else route.profile().rehearsal is not None
+    return f"make setup-edge ARGS=\"{args}{' --rehearsal' if rehearsal else ''}\""
+
+
+def no_owner_way(ident, op=None):
+    """The way on when no owner is active: production's --without-owner with approval; a rehearsal has none (section
+    12.2 refuses --without-owner with it): it waits for an active owner, and its own return is named."""
+    bound = op.item.get("bound") if op is not None else None
+    if (bound.get("rehearsal") is not None) if isinstance(bound, dict) else route.profile().rehearsal is not None:
+        return "a rehearsal never goes without the owner: once an owner is active, " + instruct("--to-alb" + ("" if ident == "new" else f" --id {ident}"), op)
+    return f"with approval: make setup-edge ARGS=\"--to-alb --without-owner {ident} --approved '<reference>'\""
+
+
 # --- what is done ------------------------------------------------------------------------------------------------
 
 def deliver(run, op, kind, epoch, gen, token=None, leave=None, at_seq=None):
@@ -300,8 +318,7 @@ def alb_start(distribution):
     owner; ("go", None) otherwise."""
     state, r = read_owner()
     if state is None:
-        return "no", ("no owner is active: the legacy make setup-edge ARGS=--back, or with approval "
-                      "make setup-edge ARGS=\"--to-alb --without-owner new --approved '<reference>'\"")
+        return "no", "no owner is active: " + ("" if route.profile().rehearsal is not None else "the legacy make setup-edge ARGS=--back, or ") + no_owner_way("new")
     shape, status, _ = edge(distribution)
     if quiet_alb(state, r) and (shape, status) == ("alb", "Deployed"):
         return "noop", "already at the load balancer: the owner is at a quiet alb and the distribution reads the alb shape, Deployed"
@@ -311,7 +328,7 @@ def alb_start(distribution):
 # --- --to-alb, --retry, --without-owner (contract sections 8, 8a, 9) ----------------------------------------------
 
 def to_alb(run, op, distribution):
-    run.resume = f"make setup-edge ARGS=\"--to-alb --id {op.ident}\""
+    run.resume = f"{instruct('--to-alb --id ' + op.ident, op)}"
     phase = op.item["phase"]
     if phase == "claimed":                                  # resumed right after its acquisition
         verdict, why = alb_start(distribution)
@@ -375,7 +392,7 @@ def adopt_origin(run, op, distribution):
     direct = last(op, "direct")
     if direct is None:
         raise Refused(f"operation {op.ident} holds an open request toward the origin shape without a delivered direct; nothing was changed: "
-                      "make setup-edge ARGS=--route-status")
+                      + instruct("--route-status", op))
     check = origin_before_send(distribution, direct["seq"], direct["gen"], direct["epoch"])
 
     def before_send():
@@ -383,8 +400,8 @@ def adopt_origin(run, op, distribution):
             check()
         except stops() as bad:
             raise run.pending(f"operation {op.ident} holds an unresolved request toward the origin shape, and --to-origin's preflight for the direct "
-                              f"{direct['seq']} does not hold now ({bad}): it stays in its origin leg; make setup-edge ARGS=\"--to-origin --id {op.ident}\" "
-                              f"or ARGS=\"--to-alb --id {op.ident}\"") from None
+                              f"{direct['seq']} does not hold now ({bad}): it stays in its origin leg; {instruct('--to-origin --id ' + op.ident, op)} "
+                              f"or {instruct('--to-alb --id ' + op.ident, op)}") from None
     run.out(f"operation {op.ident} first settles its open request toward the origin shape, in its own leg")
     cloudfront(run, op, distribution, "origin", before_send, settle_only=True)
 
@@ -459,7 +476,7 @@ def alb_leg(run, op, distribution, manual=False):
     its open request groups settled first; then a delivered back read first (step 1a, v .5: done, accepted and watched,
     or refused); without one, or after a refused one, the leave (the ORIGINAL L once one was delivered), the owner's
     decision on it, the request group to the alb shape and a back, which step 1a then watches to back_done."""
-    run.resume = f"make setup-edge ARGS=\"--to-alb --id {op.ident}\""
+    run.resume = f"{instruct('--to-alb --id ' + op.ident, op)}"
     settle(run, op, ("leave", "back", "retry"))
     cloudfront(run, op, distribution, "alb", alb_preflight(op, manual), settle_only=True)
     refused = None
@@ -470,11 +487,11 @@ def alb_leg(run, op, distribution, manual=False):
             if kind == "done":
                 def unmoved():
                     raise Refused(f"back_done {back['seq']} is there and the distribution does not read the alb shape: nothing is sent after a back; "
-                                  "make setup-edge ARGS=--route-status")
+                                  + instruct("--route-status", op))
                 cloudfront(run, op, distribution, "alb", unmoved)    # every group closed and the alb shape Deployed, in one reading
                 return finish(run, op, distribution, f"back_done {back['seq']}: the route is back at the load balancer", ("alb",))
             if kind == "gone":
-                raise Refused(f"{what}; with approval: make setup-edge ARGS=\"--to-alb --without-owner {op.ident} --approved '<reference>'\"")
+                raise Refused(f"{what}; {no_owner_way(op.ident, op)}")
             if kind == "elsewhere":
                 raise run.pending(what)
             run.out(what)                                    # refused: the witness of L again, then a fresh back
@@ -491,18 +508,18 @@ def leave_and_back(run, op, distribution, manual):
     if leave is None:
         state, r = read_owner()
         if state is None:
-            raise Refused(f"no owner is active to take the leave; with approval: make setup-edge ARGS=\"--to-alb --without-owner {op.ident} --approved '<reference>'\"")
+            raise Refused(f"no owner is active to take the leave; {no_owner_way(op.ident, op)}")
         deliver(run, op, "leave", state["epoch"], r["route_gen"])
         leave = last(op, "leave")
     L, gL, e = leave["seq"], leave["gen"], leave["epoch"]
     while True:
         kind, what = run.until(f"the owner's decision on the leave {L}", lambda: decide(op, L, gL, e))
         if kind == "gone":
-            raise Refused(f"no owner is active; with approval: make setup-edge ARGS=\"--to-alb --without-owner {op.ident} --approved '<reference>'\"")
+            raise Refused(f"no owner is active; {no_owner_way(op.ident, op)}")
         if kind == "hidden":
             raise run.pending(what)
         if kind == "halted":
-            run.resume = f"make setup-edge ARGS=\"--to-alb --retry --id {op.ident}\""
+            run.resume = f"{instruct('--to-alb --retry --id ' + op.ident, op)}"
             raise run.pending(what)
         if kind == "quiet":                                   # the fence holds and nothing was routed: the edge stays, or goes, to alb
             def still_quiet():
@@ -565,7 +582,7 @@ def retry_problem(state, r, L, gL, e):
 def retry_leg(run, op, distribution):
     """Section 8a: another try after a definitive halt, in the SAME operation: an interrupted retry is the SAME R; R' only
     after the owner TOOK R and a new halt names it, or refused R while the halt it was for stands."""
-    run.resume = f"make setup-edge ARGS=\"--to-alb --retry --id {op.ident}\""
+    run.resume = f"{instruct('--to-alb --retry --id ' + op.ident, op)}"
     if op.item["phase"] != "alb":
         raise Refused(f"operation {op.ident} is {op.item['phase']}: --retry is for a return leg (phase alb) whose leave latched; nothing was written")
     settle(run, op, ("leave", "retry"))
@@ -604,7 +621,7 @@ def without_owner(run, ident, approved, bound, distribution):
         how = "--to-alb" + ("" if ident == "new" else f" --id {ident}")
         raise Refused(f"the owner can take the leave now: make setup-edge ARGS=\"{how}\"; nothing was changed")
     op = route.acquire("alb without the owner", bound, run.by, run.clock()) if ident == "new" else route.resume(ident, bound)
-    run.resume = f"make setup-edge ARGS=\"--to-alb --id {op.ident}\" once the owner can act"
+    run.resume = f"{instruct('--to-alb --id ' + op.ident, op)} once the owner can act"
     approval = {"reference": approved, "at": run.clock(), "by": run.by, "blocked": blocked}
     op.record.add(what="approval", **approval)                  # before any effect: what the manual leg rests on
     phase = op.item["phase"]
@@ -619,4 +636,4 @@ def without_owner(run, ident, approved, bound, distribution):
     cloudfront(run, op, distribution, "alb", alb_preflight(op, manual=True))
     route.change(op, "returned-without-owner", run.clock(), ("alb",))
     raise Pending(f"the edge is back at the load balancer (the alb shape, Deployed); no back was written and nothing says the app recovered: "
-                  f"its recovery is blocked by: {blocked}. Once the owner can act: make setup-edge ARGS=\"--to-alb --id {op.ident}\"")
+                  f"its recovery is blocked by: {blocked}. Once the owner can act: {instruct('--to-alb --id ' + op.ident, op)}")

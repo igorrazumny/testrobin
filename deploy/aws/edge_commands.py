@@ -66,7 +66,7 @@ def origin_start(distribution):
 # --- --to-origin (contract section 7) ----------------------------------------------------------------------------
 
 def to_origin(run, op, distribution):
-    run.resume = f"make setup-edge ARGS=\"--to-origin --id {op.ident}\""
+    run.resume = f"{x.instruct('--to-origin --id ' + op.ident, op)}"
     if op.item["phase"] == "claimed":                       # resumed right after its acquisition
         verdict, why = origin_start(distribution)
         if verdict == "noop":
@@ -76,7 +76,7 @@ def to_origin(run, op, distribution):
             raise Refused(f"{why}; operation {op.ident} held no handoff and no request group: its claim is cancelled")
         route.change(op, "origin", run.clock(), ("claimed",))
     if op.item["phase"] in ("alb", "returned-without-owner"):
-        raise Refused(f"operation {op.ident} is on its return leg ({op.item['phase']}): make setup-edge ARGS=\"--to-alb --id {op.ident}\"")
+        raise Refused(f"operation {op.ident} is on its return leg ({op.item['phase']}): {x.instruct('--to-alb --id ' + op.ident, op)}")
     if op.item["phase"] != "origin":
         raise Refused(f"operation {op.ident} is {op.item['phase']}: it is finished")
     settle(run, op, ("direct", "commit"))
@@ -182,7 +182,7 @@ def commit_leg(run, op, distribution, D, g, e):
         if kind == "compensate":
             return compensate(run, op, distribution, what)
         if kind == "stuck":
-            raise Refused(f"{what}; the operation stands: make setup-edge ARGS=--route-status")
+            raise Refused(f"{what}; the operation stands: {x.instruct('--route-status', op)}")
         with run.bounded(x.WATCH_SECONDS, f"the validation of the token of the direct {D}"):
             try:
                 why = validate(what)
@@ -197,7 +197,7 @@ def commit_leg(run, op, distribution, D, g, e):
                 except stops() as bad:
                     now = f"the owner could not be read again after the check ({bad})"
                 raise run.pending(f"the owner's token of the direct {D} cannot be validated now: {why}. {now}. The distribution was moved to "
-                                  f"the origin shape and this token is not committed; to return instead: make setup-edge ARGS=\"--to-alb --id {op.ident}\"")
+                                  f"the origin shape and this token is not committed; to return instead: {x.instruct('--to-alb --id ' + op.ident, op)}")
         deliver(run, op, "commit", e, g, token=what)
 
 

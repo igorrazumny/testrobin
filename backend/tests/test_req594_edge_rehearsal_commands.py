@@ -348,3 +348,63 @@ def test_productions_direct_is_not_tied_and_keeps_its_successor_at_a_new_sequenc
     monkeypatch.setattr(route, "handoff", watched)
     assert rig.main("--to-origin") == 0, rig.lines
     assert seen and all(s is None for s in seen)
+
+
+# --- v .7, section 12.7: every printed command selects its binding ------
+
+def printed(lines):
+    """Every make setup-edge command in the tool's words, as its own parser reads it."""
+    import re
+    import shlex
+    found = [m.group(1) for line in lines for m in re.finditer(r'make setup-edge ARGS="([^"]*)"', line)]
+    return [(text, cmd.parse(shlex.split(text))) for text in found]
+
+
+def interrupted_both_ways(r, flag):
+    """--to-origin and --to-alb, each stopped once by an owner that stops reading (PENDING with its resume), then the
+    wrong direction asked of the return leg, then finished: every command the tool printed on the way."""
+    said, flags = [], list(flag)
+
+    def blind():
+        r.unreadable = 1
+    r.before_step = blind
+    assert r.main("--to-origin", *flags) != 0 and r.said("PENDING") and r.said("resume: make setup-edge"), r.lines
+    ident = r.item()["id"]
+    said += printed(r.lines)
+    r.before_step, r.unreadable, r.lines[:] = None, 0, []
+    assert r.main("--to-origin", "--id", ident, *flags) == 0, r.lines
+    said += printed(r.lines)
+    r.before_step, r.lines[:] = blind, []
+    assert r.main("--to-alb", *flags) != 0 and r.said("PENDING") and r.said("resume: make setup-edge"), r.lines
+    back = r.item()["id"]
+    said += printed(r.lines)
+    r.before_step, r.unreadable, r.lines[:] = None, 0, []
+    assert r.main("--to-origin", "--id", back, *flags) == 1 and r.said("is on its return leg"), r.lines
+    said += printed(r.lines)
+    r.lines[:] = []
+    assert r.main("--to-alb", "--id", back, *flags) == 0, r.lines
+    return said + printed(r.lines), {ident, back}
+
+
+def test_every_command_a_rehearsal_prints_selects_the_rehearsal_binding_when_parsed_again(rig):
+    """PENDING printed a resume without --rehearsal, which selects production, whose binding
+    then refuses the operation."""
+    said, ids = interrupted_both_ways(rig, ("--rehearsal",))
+    assert len(said) >= 3 and all(form.get("rehearsal") is True for _, form in said), said
+    assert {form["command"] for _, form in said} >= {"to-origin", "to-alb"} and {form["id"] for _, form in said if form.get("id")} <= ids
+
+
+def test_every_command_production_prints_selects_production(monkeypatch, tmp_path):
+    said, ids = interrupted_both_ways(base.Rig(monkeypatch, tmp_path, traces.activated(suite.World())), ())
+    assert len(said) >= 3 and not any(form.get("rehearsal") for _, form in said), said
+
+
+def test_an_instruction_follows_the_operations_own_binding_and_a_rehearsal_is_never_sent_without_the_owner(rig):
+    class Op:
+        def __init__(self, bound):
+            self.item, self.ident = {"bound": bound}, "a" * 32
+    ours, production = Op(dict(rig.rbound)), Op(dict(base.BOUND))
+    assert x.instruct("--to-alb --id " + "a" * 32, ours).endswith('--rehearsal"') and "--rehearsal" not in x.instruct("--to-alb --id " + "a" * 32, production)
+    assert "--without-owner" not in x.no_owner_way("a" * 32, ours) and "a rehearsal never goes without the owner" in x.no_owner_way("a" * 32, ours)
+    assert all(form.get("rehearsal") for _, form in printed([x.no_owner_way("a" * 32, ours), x.no_owner_way("new", ours)]))
+    assert printed([x.no_owner_way("a" * 32, production)])[0][1]["command"] == "without-owner"

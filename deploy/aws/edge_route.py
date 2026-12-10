@@ -810,7 +810,7 @@ def move(op, distribution, wanted, now, before_send=None, settle_only=False):
     if status != "Deployed":
         return "pending", f"the distribution is {status}, not Deployed; nothing is sent"
     if shape == "other":
-        raise Refused("the distribution holds neither of this tool's shapes (make setup-edge ARGS=--route-status); nothing is sent")
+        raise Refused("the distribution holds neither of this tool's shapes (make setup-edge ARGS=\"--route-status" + (" --rehearsal" if profile().rehearsal is not None else "") + "\"); nothing is sent")
     if before_send:
         before_send()
     target = shapes.to_origin(config) if wanted == "origin" else shapes.to_alb(config)
