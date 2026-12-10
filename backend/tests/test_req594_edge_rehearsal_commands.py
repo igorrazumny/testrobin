@@ -215,3 +215,136 @@ def test_the_rehearsals_compensating_leg_settles_its_lost_request_by_the_profile
     assert r.main("--to-origin", "--id", ident, "--rehearsal") == 1 and r.said("--to-origin did NOT complete")
     assert [r.profile.classify(sent[1]) for sent in r.t.cf_sent] == ["origin", "origin", "alb"] and r.shape() == "alb"
     assert r.item()["phase"] == "done" and r.inhibitor()["inhibit"] is False and r.inhibitor()["cleared_by"] == ident
+
+
+# --- v .7, section 12.7: the direct is tied to the sequence its admission read ----------
+
+def legacy_sleep(tmp_path, seq=0, ident="c" * 32):
+    path = tmp_path / f"legacy-{ident[:4]}.json"
+    path.write_text(route.json.dumps(route.commands.transaction({"kind": "sleep", "at": 5000.0, "by": "old", "id": ident, "force": False}, seq, None, live=True)))
+    return path
+
+
+def after_the_admission(monkeypatch, act):
+    """act(n) runs right after the n-th admission reading that found no unseen sleep: between that read and the direct."""
+    read, passed = route.unseen_sleep, []
+
+    def then_act(state, now):
+        why, seq = read(state, now)
+        if why is None:
+            passed.append(seq)
+            act(len(passed))
+        return why, seq
+    monkeypatch.setattr(route, "unseen_sleep", then_act)
+    return passed
+
+
+def voids(r):
+    return [line for line in route.Record(r.item()["id"]).lines() if line["what"] == "handoff void"]
+
+
+def test_a_legacy_sleep_landing_between_the_admission_and_the_direct_cancels_that_direct_and_is_seen_first(rig, tmp_path, monkeypatch):
+    """The direct read the sequence again, overwrote the sleep and committed, and the owner
+    stood at direct with sleep_seen 0 beside a successful sleep receipt."""
+    r, path, sent = rig, legacy_sleep(tmp_path), []
+    r.w.clock = 5000.0                                     # the owner's clock and the tool's agree: the sleep is within its window for both
+    passed = after_the_admission(monkeypatch, lambda n: sent.append(route.sent(path, 2)[0]) if n == 1 else None)
+    assert r.main("--to-origin", "--rehearsal") == 0, r.lines
+    assert sent == ["committed"] and r.plain("receipt#" + "c" * 32)["seq"] == 1
+    whats = [d.get("what") for d in r.w.state["done"]]
+    assert "sleep refused" in whats and whats.index("sleep refused") < whats.index("direct taken")      # seen and refused at alb, before any direct
+    assert r.w.state["route"] == "direct" and r.w.state["sleep_seen"] == 1
+    closed = voids(r)
+    assert len(closed) == 1 and closed[0]["tied"] == 0 and r.said("tied to the intent#live sequence 0") and passed[0] == 0 and passed[-1] >= 1
+    direct = [h for h in r.item()["handoffs"] if h["kind"] == "direct"]
+    assert len(direct) == 1 and direct[0]["receipt"] != closed[0]["receipt"] and direct[0]["seq"] == passed[-1] + 1       # a fresh receipt, at the sequence judged
+    assert len(route.attempts_of(route.Record(r.item()["id"]).lines(), closed[0]["receipt"])) == 1      # one transaction, never rebuilt
+
+
+def test_a_direct_whose_answer_was_lost_and_that_applied_is_delivered_by_its_receipt_and_nothing_is_closed(rig, monkeypatch):
+    r = rig
+    after_the_admission(monkeypatch, lambda n: setattr(r.t, "tx_script", ["lost-applied"]) if n == 1 else None)
+    assert r.main("--to-origin", "--rehearsal") == 0, r.lines
+    assert voids(r) == [] and r.kinds() == ["direct", "commit"] and r.w.state["route"] == "direct"
+
+
+def test_a_direct_whose_answer_was_lost_and_that_was_overtaken_is_closed_only_after_its_receipt_was_looked_for(rig, tmp_path, monkeypatch):
+    r, path = rig, legacy_sleep(tmp_path)
+    r.w.clock = 5000.0
+
+    def overtaken(n):
+        if n == 1:
+            assert route.sent(path, 2)[0] == "committed"       # the sleep lands; then the direct's own send gets no answer and applies nothing
+            r.t.tx_script = ["lost"]
+    after_the_admission(monkeypatch, overtaken)
+    assert r.main("--to-origin", "--rehearsal") == 0, r.lines
+    closed = voids(r)
+    lines = route.Record(r.item()["id"]).lines()
+    outcomes = [line["outcome"] for line in lines if line["what"] == "handoff outcome" and line["receipt"] == closed[0]["receipt"]]
+    assert len(closed) == 1 and outcomes[0] not in ("committed", "cancelled") and outcomes[-1] == "cancelled"
+    assert len(route.attempts_of(lines, closed[0]["receipt"])) == 1 and r.w.state["route"] == "direct" and r.w.state["sleep_seen"] == 1
+
+
+def test_a_restart_between_the_cancellations_outcome_and_the_closing_line_closes_the_payload_and_never_rebuilds_it(rig, tmp_path, monkeypatch):
+    """resolve() answers ("live", None) there, and the ordinary path would rebuild the same
+    payload at a newer sequence."""
+    r, path = rig, legacy_sleep(tmp_path)
+    r.w.clock = 5000.0
+    after_the_admission(monkeypatch, lambda n: route.sent(path, 2) if n == 1 else None)
+    real = route.closed
+
+    def crash(op, logical, tied):
+        raise KeyboardInterrupt("the process ends before the closing line")
+    monkeypatch.setattr(route, "closed", crash)
+    with pytest.raises(KeyboardInterrupt):
+        r.main("--to-origin", "--rehearsal")
+    ident = r.item()["id"]
+    lines = route.Record(ident).lines()
+    old = [line["logical"]["receipt"] for line in lines if line["what"] == "handoff"]
+    assert len(old) == 1 and not [line for line in lines if line["what"] == "handoff void"] and route.tied_of(route.Record(ident), old[0]) == 0
+    monkeypatch.setattr(route, "closed", real)
+    assert r.main("--to-origin", "--id", ident, "--rehearsal") == 0, r.lines
+    lines = route.Record(ident).lines()
+    assert [line["receipt"] for line in lines if line["what"] == "handoff void"] == old and len(route.attempts_of(lines, old[0])) == 1
+    direct = [h for h in r.item()["handoffs"] if h["kind"] == "direct"]
+    assert len(direct) == 1 and direct[0]["receipt"] != old[0] and r.w.state["route"] == "direct" and r.w.state["sleep_seen"] == 1
+
+
+def wake_at(r, tmp_path, n):
+    seq = (r.plain("intent#live") or {}).get("seq", 0)
+    path = tmp_path / f"wake-{n}.json"
+    path.write_text(route.json.dumps(route.commands.transaction({"kind": "wake", "at": 5000.0 + r.clock, "by": "igor", "id": f"{n:032x}"}, seq, None, live=True)))
+    assert route.sent(path, 2)[0] == "committed"
+
+
+def test_other_intents_landing_twice_in_between_are_each_read_again_and_then_the_direct_goes(rig, tmp_path, monkeypatch):
+    r = rig
+    passed = after_the_admission(monkeypatch, lambda n: wake_at(r, tmp_path, n) if n <= 2 else None)
+    assert r.main("--to-origin", "--rehearsal") == 0, r.lines
+    assert len(voids(r)) == 2 and [v["tied"] for v in voids(r)] == passed[:2] and r.w.state["route"] == "direct"
+    assert len({v["receipt"] for v in voids(r)} | {h["receipt"] for h in r.item()["handoffs"]}) == 4       # every payload its own receipt
+
+
+def test_contention_without_end_stops_at_the_one_deadline_of_the_run(rig, tmp_path, monkeypatch):
+    r = rig
+
+    def always(n):
+        r.clock += 100.0                               # each round takes its time; the bound is the run's, not the round's
+        r.w.clock += 100.0
+        wake_at(r, tmp_path, n)
+    passed = after_the_admission(monkeypatch, always)
+    assert r.main("--to-origin", "--rehearsal") != 0
+    assert r.said("PENDING") and r.clock <= x.WATCH_SECONDS + 100.0 and len(passed) <= x.WATCH_SECONDS / 100.0 + 1
+    assert r.kinds() == [] and r.w.state["route"] != "direct" and len(passed) - 1 <= len(voids(r)) <= len(passed) and len(voids(r)) >= 5
+
+
+def test_productions_direct_is_not_tied_and_keeps_its_successor_at_a_new_sequence(monkeypatch, tmp_path):
+    rig, seen = base.Rig(monkeypatch, tmp_path, traces.activated(suite.World())), []
+    real = route.handoff
+
+    def watched(*args, **kwargs):
+        seen.append(kwargs.get("at_seq"))
+        return real(*args, **kwargs)
+    monkeypatch.setattr(route, "handoff", watched)
+    assert rig.main("--to-origin") == 0, rig.lines
+    assert seen and all(s is None for s in seen)

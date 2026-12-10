@@ -208,8 +208,8 @@ def done(run, op, allowed):
 
 # --- what is done ------------------------------------------------------------------------------------------------
 
-def deliver(run, op, kind, epoch, gen, token=None, leave=None):
-    seq = route.handoff(op, kind, epoch, gen, run.clock(), run.by, (op.item["phase"],), token=token, leave=leave)
+def deliver(run, op, kind, epoch, gen, token=None, leave=None, at_seq=None):
+    seq = route.handoff(op, kind, epoch, gen, run.clock(), run.by, (op.item["phase"],), token=token, leave=leave, at_seq=at_seq)
     run.out(f"handed to the owner: {kind} {seq} (epoch {epoch}, generation {gen})")
     route.bounded()                         # a request of its own (v .5)
     route.commands.nudge()                  # a hint, best effort: otherwise the owner reads it at its next scheduled run
@@ -233,6 +233,9 @@ def settle(run, op, sendable):
             seq = route.handoff(op, None, None, None, None, None, (op.item["phase"],), logical=logical)
         except route.Fenced as fenced:
             run.out(f"{fenced}; a stage that still needs it issues a fresh one")
+            continue
+        except route.Moved as moved:        # a rehearsal's direct, tied to its admission's sequence (section 12.7): closed, never rebuilt
+            run.out(str(moved))
             continue
         run.out(f"the {kind} {seq} is delivered: its interrupted handoff, settled as it was")
         route.bounded()

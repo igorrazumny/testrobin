@@ -77,6 +77,12 @@ class Fenced(Exception):
     sent again; a stage that still needs its intent issues a fresh one."""
 
 
+class Moved(Exception):
+    """A handoff tied to the intent#live sequence its admission read (a rehearsal's direct; contract section 12.7, v .7)
+    whose sequence has passed with its delivery positively excluded: the payload is closed in the record and never sent
+    again; the admission runs again whole before a fresh one."""
+
+
 def say(text):
     print(text, flush=True)
 
@@ -604,7 +610,22 @@ def resolve(op, logical):
     return "live", tried[-1]
 
 
-def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5, logical=None):
+def closed(op, logical, tied):
+    """A tied payload whose sequence has passed with its delivery positively excluded: closed durably (as void: never
+    sent again, its receipt never used again), then Moved."""
+    op.record.add(what="handoff void", receipt=logical["receipt"], kind=logical["kind"], tied=tied,
+                  why="the intent#live sequence its admission read has passed, and neither its receipt nor the coordinator's history holds it")
+    raise Moved(f"the {logical['kind']} handoff {logical['receipt']} was tied to the intent#live sequence {tied}, which another intent has passed: nothing of it "
+                "was applied and it is closed, never sent again; the admission is read again before a fresh one")
+
+
+def tied_of(record, receipt):
+    """The intent#live sequence the handoff `receipt` is tied to (durable with its payload), or None for an ordinary one."""
+    found = [line.get("tied") for line in record.lines() if line.get("what") == "handoff" and (line.get("logical") or {}).get("receipt") == receipt]
+    return found[0] if found else None
+
+
+def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attempts=5, logical=None, at_seq=None):
     """One route intent delivered to the owner, fenced in its own transaction (contract section 3, v .5): intent#live, its
     receipt, and edge#route's Update conditioned on this id, the version read and a phase in `phases`, appending the
     logical payload with the delivering attempt's sequence. Returns the delivered sequence.
@@ -613,19 +634,29 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
     Positive evidence (the receipt, the coordinator's history) comes before any negative conclusion.
     `logical`, a payload already in the record (a resumed handoff), is resolved first (resolve): delivered returns its
     sequence; fenced or void raise Fenced; live sends its frozen attempt again EXACTLY, or the next attempt of the same
-    payload at that same version."""
+    payload at that same version.
+    `at_seq` TIES a fresh payload to the intent#live sequence its admission read (a rehearsal's direct; section 12.7,
+    v .7), durably, with the payload: its one transaction is conditioned on exactly that sequence, on the first send and
+    on every recovery, and it NEVER takes the successor attempt at a new sequence. Once the sequence has passed with
+    delivery positively excluded (the receipt and the history read first), the payload is closed in the record and
+    Moved is raised: the caller's admission runs again before a fresh payload."""
+    if at_seq is not None and not _whole(at_seq):
+        raise Unreadable("the sequence the admission read is of another shape; nothing was sent")
     if logical is None:
         now = round(float(now), 3)              # as typed() stores it: the receipt is compared field by field
         logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,
                    **({"token": token, "for": token["seq"]} if token is not None else {}), **({"leave": leave} if leave is not None else {})}
-        op.record.add(what="handoff", logical=logical)
-        frozen, lost = None, False
+        op.record.add(what="handoff", logical=logical, **({} if at_seq is None else {"tied": at_seq}))
+        frozen, lost, tied = None, False, at_seq
     else:
+        tied = tied_of(op.record, logical["receipt"])
         state, frozen = resolve(op, logical)
         if state == "delivered":
             return frozen
         if state != "live":
             raise Fenced(f"the {logical['kind']} handoff {logical['receipt']} was never delivered and is {state}: it is never sent again")
+        if tied is not None and frozen is None:  # its last outcome was the sequence-only cancellation and the run stopped before closing it
+            closed(op, logical, tied)
         lost = True                              # an earlier attempt's outcome is not known here: a refusal settles nothing
     receipt, kind, intent = logical["receipt"], logical["kind"], intent_of(logical)
     v, folder = op.version, STATE / op.ident
@@ -646,8 +677,11 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
             frozen = None
             op.record.add(what="handoff attempt again", receipt=receipt, seq=seq + 1, v=v, path=str(path))
         else:
-            live = _item(commands.LIVE_ITEM) or {}
-            seq = live.get("seq", 0) if "seq" in live else 0
+            if tied is not None:                 # exactly the sequence the admission judged: never read again here
+                seq = tied
+            else:
+                live = _item(commands.LIVE_ITEM) or {}
+                seq = live.get("seq", 0) if "seq" in live else 0
             if not _whole(seq):
                 raise Unreadable("intent#live holds a sequence of another shape; nothing was sent")
             mark = uuid.uuid4().hex
@@ -683,6 +717,8 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
                     op.record.add(what="handoff fenced", receipt=receipt, kind=kind, frozen_at=v)
                     raise Busy(f"edge#route moved under operation {op.ident} before the handoff {kind} was applied (fenced); read --route-status")
                 if intent_only(outcome, detail):
+                    if tied is not None:         # the admitted sequence has passed; delivered() above found no receipt and no history
+                        closed(op, logical, tied)
                     break                        # intent#live passed every attempt's sequence: the successor reads it again
                 continue                         # another cancellation: this send applied nothing, an earlier one may: the SAME transaction again
             lost = True                          # unknown: the SAME frozen transaction again (within the bound); it applies at most once
@@ -1307,12 +1343,18 @@ def owner_world():
 
 
 def unseen_sleep(state, now):
-    """Why a rehearsal's D must wait (section 12.3, the order): a sleep the owner has not seen yet is wanted, by the
-    owner's own reading of intent#live (wanted_of). None when none is; at alb the owner refuses it at its next step."""
+    """(why, seq): why a rehearsal's D must wait (section 12.3, the order): a sleep the owner has not seen yet is wanted,
+    by the owner's own reading of intent#live (wanted_of); None when none is (at alb the owner refuses it at its next
+    step). And the intent#live sequence of THAT SAME read: the direct is sent only in a transaction conditioned on it
+    (section 12.7, v .7), so an intent that lands after this reading cancels the direct instead of being overwritten."""
     live = _item(commands.LIVE_ITEM) or {}
+    seq = live.get("seq", 0) if "seq" in live else 0
+    if not _whole(seq):
+        raise Unreadable("intent#live holds a sequence of another shape; nothing was sent")
     try:
         want = owner_world().wanted_of(live, now, Unreadable)
     except Unreadable as bad:
         raise Unreadable(f"what is wanted could not be read ({bad}); nothing was sent") from None
     seen = int(state.get("sleep_seen") or 0)
-    return None if int(want["sleep"]) <= seen else f"the sleep intent {want['sleep']} is not seen by the owner yet (its sleep_seen is {seen}): at alb it refuses it at its next step"
+    why = None if int(want["sleep"]) <= seen else f"the sleep intent {want['sleep']} is not seen by the owner yet (its sleep_seen is {seen}): at alb it refuses it at its next step"
+    return why, seq

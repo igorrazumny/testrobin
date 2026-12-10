@@ -87,13 +87,20 @@ def to_origin(run, op, distribution):
                 state, r = read_owner()
             except stops() as bad:
                 return None, f"the owner's state could not be read ({bad}); the watch goes on"
-            why = can_take_direct(state, r)
+            why, seq = can_take_direct(state, r), None
             if why is None and route.profile().rehearsal is not None:     # section 12.3, the order: D only at a quiet alb, no unseen sleep
                 why = None if x.quiet_alb(state, r) else f"a rehearsal's direct goes only to the owner's quiet alb: {said(state, r)}"
-                why = why or route.unseen_sleep(state, run.clock())
-            return ((state, r) if why is None else None), why
-        state, r = run.until("the owner able to take a direct", able)
-        deliver(run, op, "direct", state["epoch"], r["route_gen"])
+                if why is None:
+                    why, seq = route.unseen_sleep(state, run.clock())     # with the intent#live sequence of that same read (section 12.7)
+            return ((state, r, seq) if why is None else None), why
+        deadline = run.steady() + x.WATCH_SECONDS                         # ONE deadline over every re-admission of this run (section 12.7)
+        while True:
+            state, r, seq = run.until("the owner able to take a direct", able, seconds=max(0, round(deadline - run.steady())))
+            try:
+                deliver(run, op, "direct", state["epoch"], r["route_gen"], at_seq=seq)      # a rehearsal's: tied to the sequence just judged
+                break
+            except route.Moved as moved:                                  # another intent landed after the admission: read it all again
+                run.out(str(moved))
         direct = last(op, "direct")
     D, g, e = direct["seq"], direct["gen"], direct["epoch"]
     shape, status, _ = edge(distribution)
