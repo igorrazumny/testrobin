@@ -652,7 +652,8 @@ def identity(state, n, res):
     alb, compare = wanted_of(state, n, host, oac)
     known = {"id": got[5], "arn": got[3], "domain": got[4], "reference": got[2].get("CallerReference")}
     expected = {"id": ident, "reference": n["reference"], "arn": dist.get("arn"), "domain": dist.get("domain")}     # None: not recorded yet
-    wrong = [k for k in known if expected[k] is not None and known[k] != expected[k]]
+    wrong = [k for k in known if (expected[k] is not None and known[k] != expected[k])          # the run's expected identity,
+             or (dist.get(k) is not None and dist[k] != known[k])]                               # and every member the record already holds
     if wrong or compare(alb, got[2]):
         raise Refused(f"the distribution {ident} is not exactly the recorded alb configuration, Enabled, with the run's identity"
                       + (f" (its {', '.join(wrong)})" if wrong else "") + " (--to-alb --rehearsal first, or it was changed elsewhere); nothing was removed")
@@ -691,6 +692,27 @@ def retire(state, n, res):
     say(f"the rehearsal run {state['run']} is retiring from now on: the edge tool binds it no more; its removal begins")
 
 
+def late(state, n, res, ident, got):
+    """Section 12.7: a rehearsal run retiring with no recorded distribution finds one of its reference (a
+    waived create that arrived late). Before any mutation its identity is verified from the run's evidence (a create
+    request of this run, the id AWS returns, the caller reference, exactly the profile's alb configuration or the same
+    disabled) and journaled durably; every later reading, the one that supplies the delete's ETag included, is then
+    held to it by teardown_state. On evidence that does not suffice the object is kept and nothing is mutated."""
+    host, oac = (res.get("url") or {}).get("host"), (res.get("oac") or {}).get("id")
+    if not made_by_us(state, "distribution"):
+        raise Refused(f"the distribution {ident} carries this run's comment and reference and the record holds no request that made it; it is kept, nothing was mutated")
+    if not (host and oac):
+        raise Refused(f"the distribution {ident} arrived after the retirement began and the record does not name the function URL's host and the access control "
+                      "it was made with: its profile cannot be verified; it is kept, nothing was mutated")
+    alb, compare = wanted_of(state, n, host, oac)
+    if got[5] != ident or got[2].get("CallerReference") != n["reference"] or (compare(alb, got[2]) and compare(dict(alb, Enabled=False), got[2])):
+        raise Refused(f"the distribution {ident} arrived after the retirement began and is neither the run's alb configuration nor the same disabled: "
+                      "it is kept, nothing was mutated")
+    res["distribution"] = {"id": ident, "arn": got[3], "domain": got[4], "reference": n["reference"]}
+    save_durable(state)
+    say(f"the distribution {ident} was made late by a waived create: its identity is verified and recorded before anything is changed")
+
+
 def teardown_state(state, n, res, got):
     """Section 12.4, resuming: a rehearsal's distribution must read as the recorded alb configuration, Enabled or the
     same disabled, with its recorded ARN and domain; anything else is drift and nothing is mutated."""
@@ -724,8 +746,10 @@ def remove():
     if got is not None:
         if got[2].get("CallerReference") != n["reference"]:
             raise Refused(f"the distribution {ident} does not carry this run's caller reference; it is not deleted")
-        bindable = rehearsal(state) and bool(res.get("distribution", {}).get("id"))     # a run retiring with no recorded id was never bound:
-        if bindable:                                                                      # its late-made distribution goes by the fixture's own rule
+        bindable = rehearsal(state)
+        if bindable and not res.get("distribution", {}).get("id"):
+            late(state, n, res, ident, got)              # a waived create that arrived after the retirement began: its identity first
+        if bindable:
             teardown_state(state, n, res, got)
         if got[2].get("Enabled"):
             op = with_config(dict(got[2], Enabled=False), lambda path: send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",

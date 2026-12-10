@@ -642,6 +642,8 @@ def handoff(op, kind, epoch, gen, now, by, phases, token=None, leave=None, attem
     Moved is raised: the caller's admission runs again before a fresh payload."""
     if at_seq is not None and not _whole(at_seq):
         raise Unreadable("the sequence the admission read is of another shape; nothing was sent")
+    if at_seq is not None:
+        bounded()                                # v .8: past the run's one deadline no new payload is even formed
     if logical is None:
         now = round(float(now), 3)              # as typed() stores it: the receipt is compared field by field
         logical = {"receipt": uuid.uuid4().hex, "kind": kind, "at": now, "by": by, "epoch": epoch, "gen": gen,

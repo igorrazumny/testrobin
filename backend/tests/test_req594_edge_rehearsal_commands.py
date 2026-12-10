@@ -409,3 +409,50 @@ def test_an_instruction_follows_the_operations_own_binding_and_a_rehearsal_is_ne
     assert "--without-owner" not in x.no_owner_way("a" * 32, ours) and "a rehearsal never goes without the owner" in x.no_owner_way("a" * 32, ours)
     assert all(form.get("rehearsal") for _, form in printed([x.no_owner_way("a" * 32, ours), x.no_owner_way("new", ours)]))
     assert printed([x.no_owner_way("a" * 32, production)])[0][1]["command"] == "without-owner"
+
+
+# --- v .8 -----------------------------------------------------------------------------
+
+def test_no_direct_is_sent_once_the_runs_one_deadline_passed_during_the_last_admission(rig, tmp_path, monkeypatch):
+    """The deadline bound only the admission's watch, and a direct went out after it."""
+    r = rig
+
+    def after_read(n):
+        if n == 1:
+            wake_at(r, tmp_path, n)
+        elif n == 2:
+            r.clock += x.WATCH_SECONDS + 1
+            r.w.clock += x.WATCH_SECONDS + 1
+    passed = after_the_admission(monkeypatch, after_read)
+    sends = len(r.t.transactions)
+    assert r.main("--to-origin", "--rehearsal") == 2 and r.said("PENDING") and r.said("--rehearsal"), r.lines
+    assert len(passed) == 2 and r.clock > x.WATCH_SECONDS and "direct" not in r.kinds() and r.w.state["route"] != "direct"
+    lines = route.Record(r.item()["id"]).lines()
+    assert len([line for line in lines if line["what"] == "handoff"]) == 1            # the closed one only: no new payload after the deadline
+
+
+def test_a_direct_whose_outcome_stays_unknown_ends_pending_with_a_resume_that_settles_it(rig, monkeypatch):
+    """UNREADABLE, 'run the same command again', and that command then refused."""
+    r = rig
+    after_the_admission(monkeypatch, lambda n: setattr(r.t, "tx_script", ["lost"] * route.TRIES) if n == 1 else None)
+    assert r.main("--to-origin", "--rehearsal") == 2, r.lines
+    ident = r.item()["id"]
+    assert r.said("PENDING") and not r.said("UNREADABLE") and r.inhibitor()["inhibit"] and r.item()["phase"] == "origin"
+    said = [form for text, form in printed(r.lines) if form.get("id") == ident]
+    assert said and all(form == {"command": "to-origin", "id": ident, "rehearsal": True} for form in said)
+    attempts = [line for line in route.Record(ident).lines() if line["what"] == "handoff attempt"]
+    r.lines[:] = []
+    assert r.main("--to-origin", "--id", ident, "--rehearsal") == 0, r.lines            # the printed command: the frozen transaction settled first
+    lines = route.Record(ident).lines()
+    assert [line["path"] for line in lines if line["what"] in ("handoff attempt", "handoff attempt again")][:1] == [attempts[0]["path"]]
+    assert len({line["path"] for line in lines if line["what"] in ("handoff attempt", "handoff attempt again") and line["receipt"] == attempts[0]["receipt"]}) == 1
+    assert r.kinds() == ["direct", "commit"] and r.w.state["route"] == "direct"
+
+
+def test_a_resumed_rehearsal_whose_direct_stays_unknown_is_pending_again(rig, monkeypatch):
+    r = rig
+    after_the_admission(monkeypatch, lambda n: setattr(r.t, "tx_script", ["lost"] * (2 * route.TRIES)) if n == 1 else None)
+    assert r.main("--to-origin", "--rehearsal") == 2
+    ident = r.item()["id"]
+    r.lines[:] = []
+    assert r.main("--to-origin", "--id", ident, "--rehearsal") == 2 and r.said("PENDING") and not r.said("UNREADABLE"), r.lines

@@ -322,3 +322,59 @@ def test_an_unanswered_create_that_made_nothing_yet_starts_no_retirement_and_onc
     for _ in range(3):
         code, out = go(world, capsys, "--remove")
     assert world.mine()["dists"] == [] and "KeyError" not in out
+
+
+# --- v .8 -----------------------------------------------------------------------------
+
+def retiring_with_a_late_distribution(world, capsys):
+    """A waived create that arrives after the retirement began: (the late distribution's id)."""
+    world.fail["cloudfront create-distribution"] = ["late"]
+    assert go(world, capsys, "--create", "--rehearsal")[0] == 1
+    seq = next(o["seq"] for o in suite.record(world)["ops"] if o["operation"] == "CreateDistribution")
+    world.clock += run.WAIVE_AFTER + 1
+    assert go(world, capsys, "--waive", str(seq))[0] == 0
+    world.fail["lambda delete-function-url-config"] = [suite.said("AccessDeniedException", "DeleteFunctionUrlConfig")]
+    assert go(world, capsys, "--remove")[0] == 1 and suite.record(world)["retiring"] and "distribution" not in suite.record(world)["resources"]
+    world.land()
+    late_id, = world.mine()["dists"]
+    return late_id
+
+
+def test_a_late_made_distributions_identity_is_recorded_before_any_change_and_a_change_after_its_disable_deletes_nothing(world, edge, capsys, monkeypatch):
+    """With no recorded id the teardown's checks were skipped, and a fresh ETag of an
+    edited distribution deleted it."""
+    late_id = retiring_with_a_late_distribution(world, capsys)
+    changed = drift_after_disable(world, monkeypatch, lambda d: d["config"].update(Comment="edited after disable"))
+    code, out = go(world, capsys, "--remove")
+    kept = suite.record(world)["resources"]["distribution"]
+    assert code == 1 and "drift during the teardown" in out and changed == [late_id] and late_id in world.dists
+    assert kept["id"] == late_id and kept["arn"].endswith(late_id) and kept["reference"] == run.names(suite.record(world)["run"])["reference"]
+    assert "made late by a waived create" in out and not [c for c in world.changes() if c[1] == "delete-distribution"]
+
+
+@pytest.mark.parametrize("how", ["another form", "no host"])
+def test_a_late_made_distribution_that_cannot_be_verified_is_kept_and_nothing_is_mutated(world, edge, capsys, how):
+    late_id = retiring_with_a_late_distribution(world, capsys)
+    if how == "another form":
+        world.dists[late_id]["config"]["Origins"]["Items"][0]["CustomHeaders"]["Items"][0]["HeaderValue"] = "f" * 40
+    else:
+        state = suite.record(world)
+        del state["resources"]["url"]["host"]
+        world.state.write_text(json.dumps(state))
+    mark = len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "it is kept, nothing was mutated" in out and changes_after(world, mark) == [] and late_id in world.dists
+    assert "distribution" not in suite.record(world)["resources"]
+
+
+@pytest.mark.parametrize("member, value", [("reference", "different-recorded-reference"), ("id", "EOTHER")])
+def test_a_recorded_identity_member_that_conflicts_is_never_replaced_by_the_live_one(world, edge, capsys, member, value):
+    """A conflicting recorded caller reference was overwritten and the run retired."""
+    state = made(world, capsys, edge)
+    real = state["resources"]["distribution"]["id"]
+    state["resources"]["distribution"][member] = value
+    world.state.write_text(json.dumps(state))
+    before, mark = world.state.read_text(), len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and world.state.read_text() == before and changes_after(world, mark) == [] and real in world.dists
+    assert not suite.record(world).get("retiring")
