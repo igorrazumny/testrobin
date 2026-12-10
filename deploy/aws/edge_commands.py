@@ -103,7 +103,7 @@ def to_origin(run, op, distribution):
         deadline = run.steady() + x.WATCH_SECONDS                         # ONE deadline over every re-admission of this run (section 12.7),
         with (route.bound(deadline, run.steady, "the rehearsal's direct with its admission") if tied else contextlib.nullcontext()):
             while True:                                                   # held over the admission AND the direct's sends: no new direct after it
-                state, r, seq = run.until("the owner able to take a direct", able, seconds=max(0, round(deadline - run.steady())))
+                state, r, seq = run.until("the owner able to take a direct", able)       # its own bound never extends the run's
                 try:
                     deliver(run, op, "direct", state["epoch"], r["route_gen"], at_seq=seq)  # a rehearsal's: tied to the sequence just judged
                     break

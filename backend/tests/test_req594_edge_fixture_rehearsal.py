@@ -345,7 +345,14 @@ def test_a_late_made_distributions_identity_is_recorded_before_any_change_and_a_
     edited distribution deleted it."""
     late_id = retiring_with_a_late_distribution(world, capsys)
     changed = drift_after_disable(world, monkeypatch, lambda d: d["config"].update(Comment="edited after disable"))
+    durable, journal, mark = run.save_durable, [], len(world.changes())
+
+    def journaled(state):                          # whole and fsynced, with the identity in it, before the first change
+        journal.append((state["resources"].get("distribution", {}).get("id"), len(world.changes()) - mark))
+        return durable(state)
+    monkeypatch.setattr(run, "save_durable", journaled)
     code, out = go(world, capsys, "--remove")
+    assert journal[:1] == [(late_id, 0)]
     kept = suite.record(world)["resources"]["distribution"]
     assert code == 1 and "drift during the teardown" in out and changed == [late_id] and late_id in world.dists
     assert kept["id"] == late_id and kept["arn"].endswith(late_id) and kept["reference"] == run.names(suite.record(world)["run"])["reference"]
@@ -378,3 +385,13 @@ def test_a_recorded_identity_member_that_conflicts_is_never_replaced_by_the_live
     code, out = go(world, capsys, "--remove")
     assert code == 1 and world.state.read_text() == before and changes_after(world, mark) == [] and real in world.dists
     assert not suite.record(world).get("retiring")
+
+
+def test_a_live_caller_reference_that_is_not_the_runs_is_named_even_when_the_record_holds_none_yet(world, edge, capsys):
+    state = made(world, capsys, edge)
+    ident = state["resources"]["distribution"]["id"]
+    del state["resources"]["distribution"]["reference"]
+    world.state.write_text(json.dumps(state))
+    world.dists[ident]["config"]["CallerReference"] = "another"
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "(its reference)" in out and not suite.record(world).get("retiring")
