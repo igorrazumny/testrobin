@@ -113,6 +113,14 @@ def rehearsal(state):
     return isinstance(state, dict) and state.get("kind") == "rehearsal"
 
 
+def own_machine(state):
+    """Section 12.7: a rehearsal run's record is this machine's, or nothing is read of AWS and nothing written. A
+    copied record holds only the other machine's locks: its removal could delete what the first machine still binds."""
+    if rehearsal(state) and state.get("machine") != edge().machine():
+        raise Refused(f"the rehearsal run {state.get('run')} was made on another machine" + ("" if state.get("machine") else " (its record names none)")
+                      + ": only that machine creates, removes or waives it; nothing was read of AWS and nothing was changed")
+
+
 def wanted_of(state, n, host, oac):
     """(the intended configuration, its complete comparison) by the run's kind."""
     if rehearsal(state):
@@ -429,13 +437,14 @@ def ensure_oac(state, n):
 
 
 def distribution(ident):
-    """(status, ETag, configuration, ARN, domain) of a distribution, or None when CloudFront says it does not exist."""
+    """(status, ETag, configuration, ARN, domain, the id AWS returned) of a distribution, or None when CloudFront says it
+    does not exist."""
     answer = read("GetDistribution", ("NoSuchDistribution",), "cloudfront", "get-distribution", "--id", ident)
     if answer is None:
         return None
     try:
         one = answer["Distribution"]
-        return one["Status"], answer["ETag"], one["DistributionConfig"], one["ARN"], one["DomainName"]
+        return one["Status"], answer["ETag"], one["DistributionConfig"], one["ARN"], one["DomainName"], one.get("Id")
     except (KeyError, TypeError):
         raise Refused("the distribution did not read with its status, ETag, configuration, ARN and domain name") from None
 
@@ -538,6 +547,7 @@ def settled_deployed(ident, wanted, differs=differs):
 
 def create(kind="fixture"):
     state = load()
+    own_machine(state)                              # before the account's read (section 12.7)
     zipped, facts = package()
     acct = bound(state)
     if state is None:
@@ -552,8 +562,6 @@ def create(kind="fixture"):
                       + ("make edge-fixture ARGS=\"--create --rehearsal\"" if rehearsal(state) else "make edge-fixture ARGS=--create") + " resumes it; nothing was changed")
     if rehearsal(state) and state.get("retiring"):
         raise Refused(f"the rehearsal run {state['run']} is being removed: make edge-fixture ARGS=--remove finishes it; nothing was changed")
-    if rehearsal(state) and state.get("machine") != edge().machine():
-        raise Refused(f"the rehearsal run {state['run']} was made on another machine; nothing was changed")
     n = names(state["run"])
     say(f"run {state['run']} in account {acct}: resources named {n['name']}; the fixture's page is {facts['page_bytes']} bytes, SHA-256 {facts['page_sha256']}")
     role = ensure_role(state, n, acct)
@@ -615,6 +623,45 @@ def gate(state, resource, there):
         settle(state, resource, "delete", "read as not existing")
 
 
+def identity(state, n, res):
+    """Section 12.7: the distribution's WHOLE identity in the record before a removal journals retiring. Returns its
+    reading, or None for a run that never made one. A recorded id: read by it, every member already recorded, the id AWS
+    returns, the caller reference and the complete alb profile verified, then only the missing members filled. No id:
+    this run's create evidence and discovery by its reference. A recorded successful create is never taken for 'never
+    created'; evidence that does not read or conflicts refuses, and the run is not retiring."""
+    dist = res.get("distribution") or {}
+    ident = dist.get("id")
+    if ident is None:
+        made = [o for o in state["ops"] if o["resource"] == "distribution" and o["kind"] == "create" and o["outcome"] != "refused"]
+        ident = find_distribution(n) if made else None
+        if ident is None:
+            if any(o["outcome"] == "done" for o in made):
+                raise Refused("the record holds an answered create of the distribution, names no id, and none is listed with this run's comment and reference: "
+                              "it is not taken for never created; nothing was removed and the run is not retiring")
+            if blocking(state, "distribution", "create"):
+                op = blocking(state, "distribution", "create")[0]
+                raise Refused(f"request {op['seq']} (CreateDistribution of {op['at']}) is unanswered and what it makes is not there: it can still arrive; "
+                              "nothing was removed and the run is not retiring. Run --remove again later" + WAIVER.replace(" N", f" {op['seq']}"))
+            return None                              # never asked, refused, or waived by an operator: as before
+    got = distribution(ident)
+    if got is None:
+        raise Refused(f"the recorded distribution {ident} does not read: nothing is taken for gone at the start of a removal; nothing was removed")
+    host, oac = (res.get("url") or {}).get("host"), (res.get("oac") or {}).get("id")
+    if not (host and oac):
+        raise Refused("the record does not name the function URL's host and the access control its distribution was made with; nothing was removed")
+    alb, compare = wanted_of(state, n, host, oac)
+    known = {"id": got[5], "arn": got[3], "domain": got[4], "reference": got[2].get("CallerReference")}
+    expected = {"id": ident, "reference": n["reference"], "arn": dist.get("arn"), "domain": dist.get("domain")}     # None: not recorded yet
+    wrong = [k for k in known if expected[k] is not None and known[k] != expected[k]]
+    if wrong or compare(alb, got[2]):
+        raise Refused(f"the distribution {ident} is not exactly the recorded alb configuration, Enabled, with the run's identity"
+                      + (f" (its {', '.join(wrong)})" if wrong else "") + " (--to-alb --rehearsal first, or it was changed elsewhere); nothing was removed")
+    if any(dist.get(k) != v for k, v in known.items()):
+        res["distribution"] = dict(dist, **known)    # only what was missing: every recorded member was verified equal
+        save_durable(state)
+    return got
+
+
 def retire(state, n, res):
     """Section 12.4, a rehearsal run's removal. STARTING it: the edge tool's records of this machine settled first
     (edge_route.reconcile), then ONE snapshot of edge#route and edge#inhibit: the inhibitor not set for this run,
@@ -636,14 +683,9 @@ def retire(state, n, res):
                       "clears it at a quiet alb first; nothing was removed")
     if held is not None and held["phase"] not in route.TERMINAL and held["bound"].get("rehearsal") == state["run"]:
         raise Refused(f"edge#route is held by operation {held['id']} of this run ({held['phase']}): it ends first; nothing was removed")
-    got = distribution(res["distribution"]["id"]) if res.get("distribution", {}).get("id") else None
+    got = identity(state, n, res)            # the whole identity verified and journaled first (section 12.7); the alb form, Enabled
     if got is None and state.get("created"):
         raise Refused("the run was created and its recorded distribution does not read: nothing is taken for gone at the start of a removal; nothing was removed")
-    if got is not None:
-        alb, compare = wanted_of(state, n, res["url"]["host"], res["oac"]["id"])
-        if (got[3], got[4]) != (res["distribution"]["arn"], res["distribution"]["domain"]) or compare(alb, got[2]):
-            raise Refused(f"the distribution {res['distribution']['id']} is not exactly the recorded alb configuration, Enabled (--to-alb --rehearsal first, "
-                          "or it was changed elsewhere); nothing was removed")
     state["retiring"] = stamp()
     save_durable(state)
     say(f"the rehearsal run {state['run']} is retiring from now on: the edge tool binds it no more; its removal begins")
@@ -656,7 +698,8 @@ def teardown_state(state, n, res, got):
     if not (host and oac):
         raise Refused("the record does not name the function URL's host and the access control its distribution was made with; nothing was mutated")
     alb, compare = wanted_of(state, n, host, oac)
-    if (got[3], got[4]) != (res["distribution"].get("arn"), res["distribution"].get("domain")) or (compare(alb, got[2]) and compare(dict(alb, Enabled=False), got[2])):
+    if ((got[5], got[3], got[4], got[2].get("CallerReference")) != (res["distribution"].get("id"), res["distribution"].get("arn"), res["distribution"].get("domain"), n["reference"])
+            or (compare(alb, got[2]) and compare(dict(alb, Enabled=False), got[2]))):
         raise Refused(f"the distribution {res['distribution']['id']} is neither the recorded alb configuration nor the same disabled: a drift during the teardown; "
                       "nothing was mutated")
 
@@ -669,6 +712,7 @@ def remove():
     if state.get("removed"):
         say(f"run {state['run']} was removed at {state.get('removed_at')}; its record authorises nothing more and nothing is sent. --status reads what AWS shows now")
         return 0
+    own_machine(state)                              # a fresh removal and a resumed one alike, before the account's read (section 12.7)
     bound(state)
     n, res = names(state["run"]), state["resources"]
     if rehearsal(state):
@@ -680,7 +724,8 @@ def remove():
     if got is not None:
         if got[2].get("CallerReference") != n["reference"]:
             raise Refused(f"the distribution {ident} does not carry this run's caller reference; it is not deleted")
-        if rehearsal(state):
+        bindable = rehearsal(state) and bool(res.get("distribution", {}).get("id"))     # a run retiring with no recorded id was never bound:
+        if bindable:                                                                      # its late-made distribution goes by the fixture's own rule
             teardown_state(state, n, res, got)
         if got[2].get("Enabled"):
             op = with_config(dict(got[2], Enabled=False), lambda path: send(state, "update", "distribution", "UpdateDistribution", "cloudfront", "update-distribution",
@@ -691,6 +736,8 @@ def remove():
         end = time.monotonic() + DEPLOY_SECONDS
         while True:
             got = distribution(ident)
+            if got is not None and bindable:             # section 12.7: each reading, and so the one whose ETag deletes
+                teardown_state(state, n, res, got)
             if got is None or (got[0] == "Deployed" and not got[2].get("Enabled")):
                 break
             if time.monotonic() >= end:
@@ -775,6 +822,7 @@ def waive(seq):
     state = load()
     if state is None:
         raise Refused("there is no record")
+    own_machine(state)
     bound(state)
     found = [o for o in blocking(state) if str(o["seq"]) == seq]
     if not found:
@@ -799,6 +847,8 @@ def status():
     say(f"run {state['run']}" + (" (a REHEARSAL run" + (f", retiring since {state['retiring']}" if state.get("retiring") else "") + ")" if rehearsal(state) else "")
         + f", account {state.get('account')} {state.get('region')}, begun {state['began']}; created {state.get('created')}; "
         f"removed {state.get('removed')}; mapped codes {state.get('mapped')}")
+    if rehearsal(state) and state.get("machine") != edge().machine():
+        say("  THIS RECORD IS OF ANOTHER MACHINE: only that machine creates, removes or waives the run; this one only reads")
     ident = res.get("distribution", {}).get("id") or find_distribution(n)
     got = distribution(ident) if ident else None
     say(f"  distribution: {ident or 'no id recorded and none listed with this run comment'}: "

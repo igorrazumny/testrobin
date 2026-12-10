@@ -178,3 +178,125 @@ def test_the_trials_refuse_a_rehearsal_run(world, capsys, edge, monkeypatch):
     for argv in (["--unmapped"], ["--map"]):                                # each refuses on its own
         assert trials.main(argv) == 1, argv
         assert "REHEARSAL run" in capsys.readouterr().out, argv
+
+
+# --- v .7, section 12.7 -------------------------------------------------------
+
+@pytest.mark.parametrize("entry", [("--remove",), ("--waive", "1"), ("--create", "--rehearsal")])
+@pytest.mark.parametrize("machine", ["cd" * 32, None])
+def test_a_record_of_another_machine_or_of_none_is_refused_before_anything_is_read_of_aws(world, edge, capsys, monkeypatch, entry, machine):
+    """A copied record removed the distribution under the second machine's locks only."""
+    made(world, capsys, edge)
+    if machine is None:
+        world.state.write_text(json.dumps({k: v for k, v in suite.record(world).items() if k != "machine"}))
+    else:
+        monkeypatch.setattr(edge, "machine", lambda: machine)
+    before, calls = world.state.read_text(), len(world.calls)
+    code, out = go(world, capsys, *entry)
+    assert code == 1 and "another machine" in out and "nothing was read of AWS" in out
+    assert len(world.calls) == calls and world.state.read_text() == before and len(world.mine()["dists"]) == 1
+
+
+def test_a_resumed_removal_on_another_machine_is_refused_too_and_status_says_whose_record_it_is(world, edge, capsys, monkeypatch):
+    made(world, capsys, edge)
+    world.fail["cloudfront update-distribution"] = [suite.said("AccessDenied", "UpdateDistribution")]
+    assert go(world, capsys, "--remove")[0] == 1 and suite.record(world)["retiring"]
+    monkeypatch.setattr(edge, "machine", lambda: "cd" * 32)
+    before, mark = world.state.read_text(), len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "another machine" in out and world.state.read_text() == before and changes_after(world, mark) == []
+    code, out = go(world, capsys, "--status")
+    assert code == 0 and "THIS RECORD IS OF ANOTHER MACHINE" in out
+
+
+def drift_after_disable(world, monkeypatch, change):
+    read, changed = run.distribution, []
+
+    def after_disable(ident):
+        d = world.dists.get(ident)
+        if d and not changed and not d["config"]["Enabled"]:
+            change(d)
+            d["etag"] = "E77"
+            changed.append(ident)
+        return read(ident)
+    monkeypatch.setattr(run, "distribution", after_disable)
+    return changed
+
+
+@pytest.mark.parametrize("change", [lambda d: d["config"].update(Comment="Changed by another operator"),
+                                    lambda d: d["config"].update(Aliases={"Quantity": 1, "Items": ["x.example.com"]})])
+def test_a_change_after_the_disable_is_drift_and_the_fresh_etag_deletes_nothing(world, edge, capsys, monkeypatch, change):
+    """The polling read checked only Deployed and disabled, and its ETag then deleted."""
+    state = made(world, capsys, edge)
+    changed = drift_after_disable(world, monkeypatch, change)
+    code, out = go(world, capsys, "--remove")
+    ident = state["resources"]["distribution"]["id"]
+    assert code == 1 and "drift during the teardown" in out and changed == [ident] and world.mine()["dists"] == [ident]
+    assert not [c for c in world.changes() if c[1] == "delete-distribution"]
+
+
+def test_a_reading_that_names_another_id_supplies_no_delete(world, edge, capsys, monkeypatch):
+    state = made(world, capsys, edge)
+    read = run.distribution
+
+    def another_id(ident):
+        got = read(ident)
+        return got if got is None or got[2].get("Enabled") else got[:5] + ("EOTHER",)
+    monkeypatch.setattr(run, "distribution", another_id)
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "drift during the teardown" in out and len(world.mine()["dists"]) == 1
+
+
+@pytest.mark.parametrize("cut", [("distribution",), ("distribution", "arn"), ("distribution", "domain"), ("distribution", "arn", "domain")])
+def test_a_create_interrupted_before_its_identity_was_journaled_is_established_first_and_then_removed(world, edge, capsys, cut):
+    """Both interruption points (before the id, and between the id and its ARN and
+    domain): the removal journaled retiring, then raised KeyError, and --create refused the retiring record."""
+    state = made(world, capsys, edge)
+    whole = dict(state["resources"]["distribution"])
+    del state["created"]
+    if cut == ("distribution",):
+        del state["resources"]["distribution"]
+    else:
+        for member in cut[1:]:
+            del state["resources"]["distribution"][member]
+    world.state.write_text(json.dumps(state))
+    world.fail["cloudfront update-distribution"] = [suite.said("AccessDenied", "UpdateDistribution")]      # stop right after retiring
+    code, out = go(world, capsys, "--remove")
+    kept = suite.record(world)
+    assert code == 1 and kept["retiring"] and {k: kept["resources"]["distribution"][k] for k in ("id", "arn", "domain", "reference")} == {k: whole[k] for k in ("id", "arn", "domain", "reference")}
+    code, out = go(world, capsys, "--remove")
+    assert code == 0 and "REMOVED" in out and world.mine()["dists"] == []
+
+
+@pytest.mark.parametrize("member, value", [("arn", "arn:aws:cloudfront::000000000000:distribution/EOTHER"), ("domain", "dother.cloudfront.net")])
+def test_a_conflicting_identity_leaves_the_retirement_unstarted_and_the_creates_recovery_available(world, edge, capsys, member, value):
+    state = made(world, capsys, edge)
+    state["resources"]["distribution"][member] = value
+    world.state.write_text(json.dumps(state))
+    mark = len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and f"its {member}" in out and not suite.record(world).get("retiring") and changes_after(world, mark) == []
+
+
+def test_an_answered_create_whose_distribution_is_not_listed_is_never_taken_for_never_created(world, edge, capsys):
+    state = made(world, capsys, edge)
+    ident = state["resources"]["distribution"]["id"]
+    del state["created"], state["resources"]["distribution"]
+    world.state.write_text(json.dumps(state))
+    gone = world.dists.pop(ident)
+    mark = len(world.changes())
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "not taken for never created" in out and not suite.record(world).get("retiring") and changes_after(world, mark) == []
+    world.dists[ident] = gone
+    assert go(world, capsys, "--create", "--rehearsal")[0] == 0                # not retiring: the create's own recovery still works
+
+
+def test_a_recorded_id_that_does_not_read_and_the_other_evidence_that_does_not_fit_start_no_retirement(world, edge, capsys):
+    state = made(world, capsys, edge)
+    ident = state["resources"]["distribution"]["id"]
+    world.dists[ident]["config"]["CallerReference"] = "another"
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and not suite.record(world).get("retiring")
+    del world.dists[ident]
+    code, out = go(world, capsys, "--remove")
+    assert code == 1 and "does not read" in out and not suite.record(world).get("retiring")
