@@ -602,6 +602,11 @@ def retry_leg(run, op, distribution):
     run.resume = f"{instruct('--to-alb --retry --id ' + op.ident, op)}"
     if op.item["phase"] != "alb":
         raise Refused(f"operation {op.ident} is {op.item['phase']}: --retry is for a return leg (phase alb) whose leave latched; nothing was written")
+    if any(logical.get("kind") == "back" for logical in route.pending_handoffs(op)):
+        # section 12.7, v .10: its retry was taken and the return had frozen its back. This leg never sends a back, so stopping
+        # on it would print a command that cannot settle it: the ordinary return of the same operation settles it as it was.
+        run.out(f"operation {op.ident} holds an undelivered back of its return: the retry goes on through the return, which settles it as it was")
+        return alb_leg(run, op, distribution)
     settle(run, op, ("leave", "retry"))
     leave = last(op, "leave")
     if leave is None:

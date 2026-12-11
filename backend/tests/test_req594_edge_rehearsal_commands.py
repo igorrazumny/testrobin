@@ -521,3 +521,47 @@ def test_productions_uncertain_handoff_keeps_its_own_result(monkeypatch, tmp_pat
         return original(op, kind, *args, **kwargs)
     monkeypatch.setattr(route, "handoff", lose_direct)
     assert r.main("--to-origin") == 1 and r.said("UNREADABLE") and not r.said("PENDING"), r.lines
+
+
+# --- v .10: a printed recovery command can settle what is outstanding ---------------------------
+
+def halted_return(make, monkeypatch, tmp_path):
+    """A return whose leave latched and halted, its retry taken, and the run stopped right before its frozen back is sent."""
+    owner = suite.asleep_world()
+    owner.scale_mode = ["refused"]
+    r = make(monkeypatch, tmp_path, owner)
+    return r, owner
+
+
+def interrupted_before_the_back(r, monkeypatch, retry):
+    send = route.sent
+
+    def interrupt_back(path, *args):
+        put = next((i["Put"] for i in route.json.loads(Path(path).read_text()) if "Put" in i), {})
+        if put.get("Item", {}).get("kind", {}).get("S") == "back":
+            raise KeyboardInterrupt
+        return send(path, *args)
+    monkeypatch.setattr(route, "sent", interrupt_back)
+    with pytest.raises(KeyboardInterrupt):
+        r.main(*retry)
+    monkeypatch.setattr(route, "sent", send)
+
+
+def test_a_retry_restarted_with_its_back_frozen_and_unsent_goes_on_through_the_return_and_settles_that_back(monkeypatch, tmp_path):
+    """The restarted retry ended PENDING with the retry command again, which never sends a back."""
+    r, owner = halted_return(RRig, monkeypatch, tmp_path)
+    r.t.dist["config"] = copy.deepcopy(r.profile.origin)
+    assert r.main("--to-alb", "--rehearsal") == 2
+    ident = r.item()["id"]
+    retry = ("--to-alb", "--retry", "--id", ident, "--rehearsal")
+    assert r.said("--retry") and r.kinds() == ["leave"]
+    interrupted_before_the_back(r, monkeypatch, retry)
+    assert r.kinds() == ["leave", "retry"]
+    frozen = [line["path"] for line in route.Record(ident).lines() if line["what"] == "handoff attempt"][-1]
+    assert [h["kind"] for h in route.pending_handoffs(route.resume(ident, r.rbound))] == ["back"]
+    r.lines[:] = []
+    assert r.main(*retry) == 0, r.lines
+    assert r.kinds() == ["leave", "retry", "back"] and r.inhibitor()["inhibit"] is False and r.said("goes on through the return")
+    again = [line["path"] for line in route.Record(ident).lines() if line["what"] == "handoff attempt again"]
+    assert again and set(again) == {frozen}                                   # the frozen back itself: no fresh retry, no new payload
+    assert len([line for line in route.Record(ident).lines() if line["what"] == "handoff"]) == 3
