@@ -110,8 +110,23 @@ def rehearsal_intended(n, host, oac, header):
     return config
 
 
+def by_origin_id(config, wanted):
+    """The configuration with its origins in the intent's order, when they are exactly the intent's Ids, each once: CloudFront
+    answers an update with the origins in an order of its own (the edge contract v .11, section 12.7). Anything else is left
+    as it is, so the comparison reports it. The cache behaviours are never reordered: their order decides precedence."""
+    try:
+        got, want = config["Origins"]["Items"], [o["Id"] for o in wanted["Origins"]["Items"]]
+        ids = [o["Id"] for o in got]
+    except (KeyError, TypeError):
+        return config
+    if len(set(ids)) != len(ids) or sorted(ids) != sorted(want):
+        return config
+    order = {ident: n for n, ident in enumerate(want)}
+    return dict(config, Origins=dict(config["Origins"], Items=sorted(got, key=lambda o: order[o["Id"]])))
+
+
 def rehearsal_differs(wanted, config):
-    return compare_.differences(config, wanted, REHEARSAL_HARMLESS, REHEARSAL_UNORDERED)
+    return compare_.differences(by_origin_id(config, wanted), wanted, REHEARSAL_HARMLESS, REHEARSAL_UNORDERED)
 
 
 RIGHTS = {"cloudfront-url": ("lambda:InvokeFunctionUrl", "StringEquals", "lambda:FunctionUrlAuthType", "aws_iam", ("--function-url-auth-type", "AWS_IAM")),

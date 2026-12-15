@@ -414,3 +414,33 @@ def test_a_production_operation_is_resumed_as_before_with_nothing_settled(table)
     op = route.acquire("origin", dict(BOUND), "igor", 1.0)
     again = route.resume(op.ident, dict(BOUND))
     assert again.version == op.version and again.item["phase"] == "claimed" and len(table.transactions) == 0
+
+
+# --- v .11: the origins by their Id (the first live run met CloudFront's own order) -----------------------------------
+
+def cloudfront_order(config):
+    """As CloudFront answered the live update of 2026-12-15: the origin the update added comes first."""
+    got = copy.deepcopy(config)
+    items = got["Origins"]["Items"]
+    got["Origins"]["Items"] = [items[-1]] + items[:-1]
+    return got
+
+
+def test_the_origin_shape_in_cloudfronts_own_order_of_origins_is_still_the_origin_shape():
+    p = profile()
+    seen = cloudfront_order(p.origin)
+    assert [o["Id"] for o in seen["Origins"]["Items"]] != [o["Id"] for o in p.origin["Origins"]["Items"]]
+    assert p.classify(seen) == "origin" and p.classify(cloudfront_order(seen)) == "origin"
+    assert p.classify(cloudfront_order(p.alb)) == "alb"
+
+
+@pytest.mark.parametrize("change", [lambda items: items.append(copy.deepcopy(items[0])),          # an Id twice
+                                    lambda items: items[0].update(Id="another"),                  # an Id not in the intent
+                                    lambda items: items.pop(),                                    # one missing
+                                    lambda items: items[0].update(OriginPath="/x")])              # an origin itself changed
+def test_reordering_never_hides_an_origin_twice_missing_foreign_or_changed(change):
+    p = profile()
+    seen = cloudfront_order(p.origin)
+    change(seen["Origins"]["Items"])
+    assert p.classify(seen) == "other"
+
