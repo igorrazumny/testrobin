@@ -437,7 +437,12 @@ def test_the_origin_shape_in_cloudfronts_own_order_of_origins_is_still_the_origi
 @pytest.mark.parametrize("change", [lambda items: items.append(copy.deepcopy(items[0])),          # an Id twice
                                     lambda items: items[0].update(Id="another"),                  # an Id not in the intent
                                     lambda items: items.pop(),                                    # one missing
-                                    lambda items: items[0].update(OriginPath="/x")])              # an origin itself changed
+                                    lambda items: items[0].update(OriginPath="/x"),               # an origin itself changed
+                                    lambda items: items[0].update(Id=None),                       # an Id of another type
+                                    lambda items: items[1].update(Id=7),
+                                    lambda items: items[0].update(Id=["testrobin-alb"]),          # unhashable
+                                    lambda items: items[2].update(Id={"x": 1}),
+                                    lambda items: items.__setitem__(0, "not an origin")])
 def test_reordering_never_hides_an_origin_twice_missing_foreign_or_changed(change):
     p = profile()
     seen = cloudfront_order(p.origin)

@@ -119,6 +119,8 @@ def by_origin_id(config, wanted):
         ids = [o["Id"] for o in got]
     except (KeyError, TypeError):
         return config
+    if not all(isinstance(i, str) for i in ids + want):      # an Id of another type: left to the comparison, never an exception here
+        return config
     if len(set(ids)) != len(ids) or sorted(ids) != sorted(want):
         return config
     order = {ident: n for n, ident in enumerate(want)}
